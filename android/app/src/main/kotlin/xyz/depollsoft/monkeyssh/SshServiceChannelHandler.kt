@@ -95,6 +95,8 @@ object SshServiceChannelHandler {
                     status = SshConnectionService.ConnectionStatus(
                         connectionCount = connectionCount,
                         connectedCount = connectedCount,
+                        workingCount = call.argument<Int>("workingCount") ?: 0,
+                        waitingCount = call.argument<Int>("waitingCount") ?: 0,
                     ),
                 )
                 result.success(null)

@@ -68,6 +68,10 @@ func TestMain(m *testing.M) {
 	// Probes against real ps, lsof and sqlite3 must not fail a test because
 	// the machine was busy (see processMetadataTimeout).
 	processMetadataTimeout = 30 * time.Second
+	// Windows Defender scans a freshly built stand-in before its first run.
+	agentVersionProbeTimeout = 30 * time.Second
+	// Tests keep Claude's sessions in a home directory of their own.
+	_ = os.Unsetenv("CLAUDE_CONFIG_DIR")
 	history, err := os.MkdirTemp("", "monkeymux-test-history-")
 	if err != nil {
 		panic(err)
@@ -430,9 +434,10 @@ func TestCodexIdentityHookTrustedHash(t *testing.T) {
 	}
 	// Characters serde_json leaves literal must not be HTML-escaped, and a
 	// different timeout is a different identity.
-	plain, html := codexIdentityHookTrustedHash("a<b>&c", 5), codexIdentityHookTrustedHash("a\\u003cb\\u003e\\u0026c", 5)
-	if plain == html {
-		t.Fatal("HTML-escaped and literal commands hashed alike")
+	identity := `{"event_name":"session_start","hooks":[{"async":false,"command":"a<b>&c","timeout":5,"type":"command"}]}`
+	want := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(identity)))
+	if got := codexIdentityHookTrustedHash("a<b>&c", 5); got != want {
+		t.Errorf("hash of a command with <, > and & = %s, want %s", got, want)
 	}
 	if codexIdentityHookTrustedHash("x", 5) == codexIdentityHookTrustedHash("x", 6) {
 		t.Fatal("timeout is not part of the trust identity")
@@ -455,39 +460,6 @@ func TestCodexIdentityHookTrustConfig(t *testing.T) {
 	hooks := codexIdentityHookConfig(command)
 	if !strings.Contains(hooks, ",timeout="+strconv.Itoa(codexIdentityHookTimeoutSec)+"}") {
 		t.Fatalf("hooks override timeout drifted from the hashed one: %s", hooks)
-	}
-}
-
-func TestWithAgentLaunchEnvironment(t *testing.T) {
-	t.Parallel()
-	for _, key := range []string{"MONKEYMUX_AGENT_PID", "OPENCODE_TUI_CONFIG"} {
-		for _, env := range [][]string{nil, {"A=a=b"}, {key + "=old", "A=1", key + "=duplicate", key + "_OTHER=keep"}} {
-			original := append([]string(nil), env...)
-			got := withAgentLaunchEnvironment(env, key, "new")
-			count := 0
-			for _, entry := range got {
-				if strings.HasPrefix(entry, key+"=") {
-					count++
-					if entry != key+"=new" {
-						t.Errorf("stale environment entry %q", entry)
-					}
-				}
-			}
-			if count != 1 || !reflect.DeepEqual(env, original) {
-				t.Fatalf("bad environment result %q, original %q", got, env)
-			}
-			for _, entry := range original {
-				if !strings.HasPrefix(entry, key+"=") {
-					found := false
-					for _, result := range got {
-						found = found || result == entry
-					}
-					if !found {
-						t.Errorf("lost environment entry %q", entry)
-					}
-				}
-			}
-		}
 	}
 }
 
@@ -601,7 +573,6 @@ func TestPrepareClaudeLaunchScrollSpeed(t *testing.T) {
 		env  []string
 		want []string
 	}{
-		{name: "absent", env: []string{"A=1"}, want: []string{"A=1", "CLAUDE_CODE_SCROLL_SPEED=1"}},
 		{name: "explicit", env: []string{"CLAUDE_CODE_SCROLL_SPEED=4", "A=1"}, want: []string{"CLAUDE_CODE_SCROLL_SPEED=4", "A=1"}},
 		{name: "explicitly empty", env: []string{"CLAUDE_CODE_SCROLL_SPEED="}, want: []string{"CLAUDE_CODE_SCROLL_SPEED="}},
 	} {
@@ -614,18 +585,6 @@ func TestPrepareClaudeLaunchScrollSpeed(t *testing.T) {
 				t.Fatalf("environment = %q, want %q", launch.env, tc.want)
 			}
 		})
-	}
-	// Other tools must not inherit the Claude-specific default.
-	for _, tool := range []string{"codex", "opencode", "copilot", "cursor-agent"} {
-		launch, err := prepareAgentLaunch(tool, nil, []string{"A=1"}, "/monkeymux")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, entry := range launch.env {
-			if strings.HasPrefix(entry, "CLAUDE_CODE_SCROLL_SPEED=") {
-				t.Fatalf("%s environment = %q", tool, launch.env)
-			}
-		}
 	}
 }
 

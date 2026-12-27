@@ -11,6 +11,7 @@ import '../../../domain/services/app_privacy_cover_service.dart';
 import '../../../domain/services/auth_service.dart';
 import '../../../domain/services/settings_service.dart';
 import '../../../domain/services/telemetry_service.dart';
+import '../../widgets/pin_retry_button.dart';
 import '../settings_labels.dart';
 import 'settings_components.dart';
 import 'settings_selection.dart';
@@ -415,6 +416,9 @@ class _ChangePinDialogState extends ConsumerState<_ChangePinDialog> {
   }
 
   Future<void> _submit() async {
+    if (_isChanging || ref.read(authServiceProvider).pinRetry.secondsLeft > 0) {
+      return;
+    }
     if (!(_formKey.currentState?.validate() ?? false)) {
       return;
     }
@@ -545,15 +549,10 @@ class _ChangePinDialogState extends ConsumerState<_ChangePinDialog> {
         onPressed: _isChanging ? null : () => Navigator.pop(context),
         child: const Text('Cancel'),
       ),
-      FilledButton(
+      PinRetryButton(
+        status: ref.watch(authServiceProvider).pinRetry,
+        label: 'Change',
         onPressed: _isChanging ? null : _submit,
-        child: _isChanging
-            ? const SizedBox(
-                height: 20,
-                width: 20,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : const Text('Change'),
       ),
     ],
   );

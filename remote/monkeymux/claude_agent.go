@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"iter"
 	"os"
 	"path/filepath"
 	"slices"
@@ -48,11 +49,19 @@ func claudePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	return prefix, env, nil
 }
 
+// claudeConfigDirectory is where Claude keeps its projects and sessions.
+func claudeConfigDirectory(home string) string {
+	if configured := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); configured != "" {
+		return configured
+	}
+	return filepath.Join(home, ".claude")
+}
+
 func claudeSessionExistsInStore(home, id string) bool {
-	if childRegularFileExists(filepath.Join(home, ".claude", "projects"), id+".jsonl") {
+	if childRegularFileExists(filepath.Join(claudeConfigDirectory(home), "projects"), id+".jsonl") {
 		return true
 	}
-	root := filepath.Join(home, ".claude", "sessions")
+	root := filepath.Join(claudeConfigDirectory(home), "sessions")
 	entries, _ := os.ReadDir(root)
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
@@ -73,7 +82,7 @@ func readClaudeSessionCandidates(home string) []agentSessionCandidate {
 	if home == "" {
 		return nil
 	}
-	root := filepath.Join(home, ".claude", "projects")
+	root := filepath.Join(claudeConfigDirectory(home), "projects")
 	candidates := readCachedSessionFiles(root, 2, isClaudeProjectSessionPath, func(path string) (string, string) {
 		return claudeSessionIDFromProjectFile(path), ""
 	})
@@ -81,7 +90,7 @@ func readClaudeSessionCandidates(home string) []agentSessionCandidate {
 }
 
 func readClaudeSessionRegistry(home string) []agentSessionCandidate {
-	paths, _ := filepath.Glob(filepath.Join(home, ".claude", "sessions", "*.json"))
+	paths, _ := filepath.Glob(filepath.Join(claudeConfigDirectory(home), "sessions", "*.json"))
 	var candidates []agentSessionCandidate
 	for _, path := range paths {
 		if candidate := readClaudeSessionRegistryEntry(path); candidate.id != "" {
@@ -115,7 +124,7 @@ func readClaudeSessionRegistryEntry(path string) agentSessionCandidate {
 }
 
 func claudeFollowRegistryForPID(home string, pid int) agentSessionCandidate {
-	return readClaudeSessionRegistryEntry(filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json"))
+	return readClaudeSessionRegistryEntry(filepath.Join(claudeConfigDirectory(home), "sessions", strconv.Itoa(pid)+".json"))
 }
 
 func claudeForeignOwners(home string) []agentSessionOwner {
@@ -154,7 +163,7 @@ func claudeRecentSessionsProvider() func(string) []recentAgentSession {
 		if !loaded {
 			loaded = true
 			if home, err := os.UserHomeDir(); err == nil {
-				files = readCachedSessionFiles(filepath.Join(home, ".claude", "projects"), 2, isClaudeProjectSessionPath, func(path string) (string, string) {
+				files = readCachedSessionFiles(filepath.Join(claudeConfigDirectory(home), "projects"), 2, isClaudeProjectSessionPath, func(path string) (string, string) {
 					return claudeSessionIDFromProjectFile(path), ""
 				})
 				slices.SortFunc(files, func(a, b agentSessionCandidate) int {
@@ -201,29 +210,27 @@ func claudeSessionMatchesWorkingDirectory(path string, workingDirectory string) 
 	if projectDir != "" && projectDir == claudeEncodedProjectDirName(workingDirectory) {
 		return true
 	}
-	recorded := claudeRecordedWorkingDirectories(path)
-	for _, dir := range recorded {
+	ranHere := false
+	for dir := range claudeRecordedWorkingDirectories(path) {
 		// The project directory encodes a directory this very session recorded,
 		// so the name is accounted for and names somewhere else: the session
-		// has moved on from workingDirectory.
+		// has moved on from workingDirectory. No other record changes that, so
+		// this ends the read. A record of workingDirectory must not: a later one
+		// can still show the move.
 		if projectDir != "" && claudeEncodedProjectDirName(dir) == projectDir {
 			return false
 		}
+		ranHere = ranHere || normalizedMetadataPath(dir) == workingDirectory
 	}
-	for _, dir := range recorded {
-		if normalizedMetadataPath(dir) == workingDirectory {
-			return true
-		}
-	}
-	return false
+	return ranHere
 }
 
-// claudeRecordedWorkingDirectories returns the distinct `cwd` values a session
+// claudeRecordedWorkingDirectories yields the distinct `cwd` values a session
 // file records, read from its first and last sessionFileScanChunkBytes. A
 // relocated session names its new directory from the move onwards, so the two
 // ends together cover both the directory the session opened in and the one it
 // is using now, however long the transcript in between grew.
-func claudeRecordedWorkingDirectories(path string) []string {
+func claudeRecordedWorkingDirectories(path string) iter.Seq[string] {
 	return jsonStringFieldValuesFromFileEnds(path, "cwd")
 }
 
@@ -261,7 +268,8 @@ func claudeSessionIDFromProjectFile(path string) string {
 
 func isClaudeProjectSessionPath(path string) bool {
 	normalized := filepath.ToSlash(path)
-	if !strings.Contains(normalized, "/.claude/projects/") {
+	configured := filepath.ToSlash(filepath.Join(claudeConfigDirectory(""), "projects")) + "/"
+	if !strings.Contains(normalized, "/.claude/projects/") && !strings.HasPrefix(normalized, configured) {
 		return false
 	}
 	return strings.HasSuffix(normalized, ".jsonl")
@@ -353,13 +361,13 @@ func (scan *claudeSessionTitleScan) observe(line []byte, truncated bool) {
 	}
 }
 
-// claudeSessionFile finds `<id>.jsonl` under ~/.claude/projects: first in the
+// claudeSessionFile finds `<id>.jsonl` in Claude's projects: first in the
 // directory for the session's usual project, then in any project directory.
 func claudeSessionFile(home, sessionID string) string {
 	if !safePiSessionIDPattern.MatchString(sessionID) {
 		return ""
 	}
-	root := filepath.Join(home, ".claude", "projects")
+	root := filepath.Join(claudeConfigDirectory(home), "projects")
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return ""

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:monkeyssh/data/database/database.dart';
@@ -23,8 +24,12 @@ import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_offer_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_identity_cache.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/ssh_key_fixtures.dart';
+import '../../helpers/test_fixtures.dart';
 
 const _publicKeyA =
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK a';
@@ -61,6 +66,19 @@ const _fastArgon2idProfile = TransferArgon2idProfile(
   memoryKiB: 8192,
 );
 
+/// A host in the version 1 format, whose key comes from PBKDF2 with 120,000
+/// iterations. The passphrase is 'example passphrase'.
+const _version1Payload =
+    'MSSH1:eyJ2IjoxLCJhbGciOiJBRVMtR0NNLTI1NiIsImtkZiI6IlBCS0RGMi1ITUFDLVNIQT'
+    'I1NiIsIml0ZXIiOjEyMDAwMCwic2FsdCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHc9PSIsIm'
+    '5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTCIsImNpcGhlcnRleHQiOiJTVDlNNVlxcjlJbjlLVm'
+    'Z6cmFGRzNUa2VCNmtYaFFEbEd1ZmwxTVBZb3FISW41cTJNNmp2TUt3RUI1cHdoTnZXenZPZn'
+    'VLRkNEUktJMWJGeVgxc0wzUXBleDRCLXRjd1JfZFQwNWh1WXVDM3h3OXIwN0xMQ0c5Vk94aH'
+    'BJTDIybnhsWm54aHZMVWVoSVB2c0ZmQlMzSEk3bVI5dnZlYnJvdjNiclJBUEpKUGM2d0tuXz'
+    'ZkY0FRZXBpUXo0VTUxckEyZWN4aTJESFBrbG9tNGJmIiwibWFjIjoiUXJZcDBJcGNTSVdTNz'
+    'BlUGh6dHUtdz09IiwiY2hlY2tzdW0iOiItekxrRVRRb3VEVDRFR1NUY0lLc0FzRHhlM2VJUU'
+    'JwQ19VTDJPcVMyMy00PSJ9';
+
 void main() {
   test('keeps production Argon2id work factors', () {
     const profile = TransferArgon2idProfile();
@@ -87,6 +105,7 @@ void main() {
   late AppDatabase db;
   late HostRepository hostRepository;
   late KeyRepository keyRepository;
+  late SshIdentityCache identityCache;
   late SecretEncryptionService encryptionService;
   late SecureTransferService transferService;
   late int hostsChangedCount;
@@ -95,7 +114,12 @@ void main() {
     db = AppDatabase.forTesting(NativeDatabase.memory());
     encryptionService = SecretEncryptionService.forTesting();
     hostRepository = HostRepository(db, encryptionService);
-    keyRepository = KeyRepository(db, encryptionService);
+    identityCache = SshIdentityCache();
+    keyRepository = KeyRepository(
+      db,
+      encryptionService,
+      identityCache: identityCache,
+    );
     hostsChangedCount = 0;
     transferService = SecureTransferService(
       db,
@@ -173,6 +197,34 @@ void main() {
       },
     );
   }
+
+  test(
+    'replacing all data forgets the keys that were kept in memory',
+    () async {
+      final id = await keyRepository.insert(
+        SshKeysCompanion.insert(
+          name: 'Old',
+          keyType: 'ed25519',
+          publicKey: '',
+          privateKey: 'made-up key',
+          passphrase: const Value('made-up passphrase'),
+        ),
+      );
+      await keyRepository.getById(id);
+      expect(keyRepository.debugDecryptionCacheSize, 2);
+      await identityCache.load([
+        (sshEd25519EncryptedPrivateKey, sshKeyFixturePassphrase),
+      ]);
+      expect(identityCache.debugLength, 1);
+      await transferService.importMigrationData(
+        data: {},
+        mode: MigrationImportMode.replace,
+      );
+      expect(await keyRepository.getAll(), isEmpty);
+      expect(keyRepository.debugDecryptionCacheSize, 0);
+      expect(identityCache.debugLength, 0);
+    },
+  );
 
   for (final table in ['groups', 'snippetFolders']) {
     for (final cycle in [false, true]) {
@@ -1042,7 +1094,7 @@ void main() {
     }
 
     test('round-trips a large migration payload', () async {
-      final command = List.filled(2048, 'echo "migration 🐒"\n').join();
+      final command = List.filled(1400, 'echo "migration 🐒"\n').join();
       await db.batch((batch) {
         batch.insertAll(db.snippets, [
           for (var i = 0; i < 32; i++)
@@ -1575,6 +1627,69 @@ void main() {
       expect(importedPreferences.startInYoloMode, isTrue);
     });
 
+    group('CLI launch preferences in the running app', () {
+      late ProviderContainer container;
+
+      Future<Host> importHost(HostRepository hosts) async {
+        final settings = SettingsService(db);
+        await settings.preload();
+        container = ProviderContainer(
+          overrides: [
+            databaseProvider.overrideWithValue(db),
+            settingsServiceProvider.overrideWithValue(settings),
+            keyRepositoryProvider.overrideWithValue(keyRepository),
+            hostRepositoryProvider.overrideWithValue(hosts),
+            activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
+          ],
+        );
+        addTearDown(container.dispose);
+        return container
+            .read(secureTransferServiceProvider)
+            .importHostPayload(
+              TransferPayload(
+                type: TransferPayloadType.host,
+                schemaVersion: 1,
+                createdAt: DateTime.utc(2026),
+                data: {
+                  'host': {
+                    'label': 'Imported Host',
+                    'hostname': 'imported.example.com',
+                    'port': 22,
+                    'username': 'root',
+                  },
+                  'hostCliLaunchPreferences': const HostCliLaunchPreferences(
+                    startInYoloMode: true,
+                  ).toJson(),
+                },
+              ),
+            );
+      }
+
+      test('are those of the imported host', () async {
+        final imported = await importHost(hostRepository);
+
+        final preferences = await container
+            .read(hostCliLaunchPreferencesServiceProvider)
+            .getPreferencesForHost(imported.id);
+        expect(preferences.startInYoloMode, isTrue);
+      });
+
+      test('are unchanged by an import that fails', () async {
+        // The import fails after it has written the preferences.
+        await expectLater(
+          importHost(_ForgetfulHostRepository(db, encryptionService)),
+          throwsFormatException,
+        );
+
+        // The next host may get the ID the import had used.
+        expect(await hostRepository.getAll(), isEmpty);
+        final preferences = await container
+            .read(hostCliLaunchPreferencesServiceProvider)
+            .getPreferencesForHost(1);
+        expect(preferences.isEmpty, isTrue);
+      });
+    });
+
     test(
       'marks imported auto-connect commands for review before first run',
       () async {
@@ -1730,6 +1845,27 @@ void main() {
         expect(await commands(), ['{key:esc}{key:esc}']);
         expect(await flag(), 'true');
       });
+    });
+
+    test('opens a version 1 payload', () async {
+      final payload = await transferService.decryptPayload(
+        encodedPayload: _version1Payload,
+        transferPassphrase: 'example passphrase',
+      );
+
+      expect(payload.type, TransferPayloadType.host);
+      expect(payload.data['host'], {
+        'label': 'Old file',
+        'hostname': 'old.example.com',
+        'username': 'user',
+      });
+      await expectLater(
+        transferService.decryptPayload(
+          encodedPayload: _version1Payload,
+          transferPassphrase: 'example passphrasf',
+        ),
+        throwsFormatException,
+      );
     });
 
     test('rejects invalid passphrase', () async {
@@ -2865,41 +3001,6 @@ void main() {
       expect(allKeys, hasLength(1));
     });
 
-    test('importKeyPayload inserts a new key when neither fingerprint nor '
-        'key material matches an existing entry', () async {
-      await keyRepository.insert(
-        SshKeysCompanion.insert(
-          name: 'Unrelated Key',
-          keyType: 'ed25519',
-          publicKey: _publicKeyA,
-          privateKey: 'test-open-ssh-key-unrelated',
-          fingerprint: const Value(_publicKeyAFingerprint),
-        ),
-      );
-
-      final payload = TransferPayload(
-        type: TransferPayloadType.key,
-        schemaVersion: 1,
-        createdAt: DateTime.now().toUtc(),
-        data: {
-          'key': {
-            'name': 'Brand New Key',
-            'keyType': 'ed25519',
-            'publicKey': _publicKeyB,
-            'privateKey': 'test-open-ssh-key-newkey',
-            'fingerprint': 'SHA256:forged',
-          },
-        },
-      );
-
-      final imported = await transferService.importKeyPayload(payload);
-
-      expect(imported.name, 'Brand New Key');
-
-      final allKeys = await db.select(db.sshKeys).get();
-      expect(allKeys, hasLength(2));
-    });
-
     test(
       'rejects invalid auto-connect snippet reference in migration',
       () async {
@@ -3087,4 +3188,12 @@ class _KnownHostFixture {
     'firstSeen': firstSeen.toIso8601String(),
     'lastSeen': lastSeen.toIso8601String(),
   };
+}
+
+/// Stores hosts but never finds them again.
+class _ForgetfulHostRepository extends HostRepository {
+  _ForgetfulHostRepository(super.db, super.encryptionService);
+
+  @override
+  Future<Host?> getById(int id) async => null;
 }

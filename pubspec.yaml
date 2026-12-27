@@ -26,7 +26,7 @@ dependencies:
   path: ^1.9.1
 
   # SSH
-  dartssh2: ^4.3.0
+  dartssh2: ^4.5.1
 
   # Terminal
   # Vendored fork of xterm.dart 4.0.0 (upstream unmaintained since 2024-02).
@@ -52,6 +52,7 @@ dependencies:
   share_plus: ^13.3.0
   cryptography: ^2.9.0
   crypto: ^3.0.7
+  ffi: ^2.2.0
   pointycastle: ^4.0.0
 
   # UI
@@ -62,7 +63,7 @@ dependencies:
   # maintained continuation of the discontinued official flutter_markdown; the
   # markdown parser is a direct dependency because custom code-block builders
   # reference its AST types.
-  flutter_markdown_plus: ^1.0.12
+  flutter_markdown_plus: ^1.1.0
   markdown: ^7.3.1
   # Parses the HTML that READMEs mix into Markdown (<img>, <p align>,
   # <details>) so the SFTP document view renders it instead of dropping it.
@@ -114,7 +115,7 @@ dependency_overrides:
   # A process on a host with SSH agent forwarding could stall the app and
   # exhaust its memory through the forwarded agent channel, and OpenSSH's
   # refusal of a repeated agent request failed later sessions. Patched copy of
-  # 4.3.0 until the fix ships upstream; see third_party/dartssh2/README.md.
+  # 4.5.1 until the fix ships upstream; see third_party/dartssh2/README.md.
   dartssh2:
     path: third_party/dartssh2
   # The SOCKS browser keeps each host's website data in its own iOS 17
@@ -123,7 +124,7 @@ dependency_overrides:
   # that configuration; see third_party/webview_flutter_wkwebview/UPSTREAM.md.
   webview_flutter_wkwebview:
     path: third_party/webview_flutter_wkwebview
-  # flutter_markdown_plus 1.0.12 still builds on the Flutter SDK's deprecated
+  # flutter_markdown_plus 1.1.0 still builds on the Flutter SDK's deprecated
   # Material library, whose Theme and SelectableText are different classes
   # from material_ui's, so it ignored the app theme. Same code with its
   # imports moved; see third_party/flutter_markdown_plus/UPSTREAM.md.

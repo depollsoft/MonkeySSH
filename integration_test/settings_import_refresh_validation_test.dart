@@ -13,10 +13,12 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 
 import '../test/support/settings_import_test_helpers.dart';
@@ -75,6 +77,9 @@ void main() {
           authServiceProvider.overrideWithValue(FakeAuthService()),
           authStateProvider.overrideWith(MockAuthStateNotifier.new),
           secureTransferServiceProvider.overrideWithValue(transferService),
+          monetizationServiceProvider.overrideWithValue(
+            buildProMonetizationService(),
+          ),
           themeModeNotifierProvider.overrideWith(StaticThemeModeNotifier.new),
           fontSizeNotifierProvider.overrideWith(StaticFontSizeNotifier.new),
           fontFamilyNotifierProvider.overrideWith(StaticFontFamilyNotifier.new),
@@ -110,12 +115,9 @@ void main() {
     final initialKeyBuilds = keyBuilds;
     final initialGroupBuilds = groupBuilds;
 
-    await tester.scrollUntilVisible(
-      find.text('Import migration package'),
-      300,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await tester.tap(find.text('Import migration package'));
+    await tester.tap(find.byKey(SettingsCategory.transfer.hubKey));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Import app data'));
     await tester.pumpAndSettle();
 
     await tester.enterText(find.byType(TextField).last, '1234');
@@ -129,6 +131,6 @@ void main() {
     expect(hostBuilds, greaterThan(initialHostBuilds));
     expect(keyBuilds, greaterThan(initialKeyBuilds));
     expect(groupBuilds, greaterThan(initialGroupBuilds));
-    expect(find.text('Migration import completed'), findsOneWidget);
+    expect(find.text('Import completed'), findsOneWidget);
   });
 }

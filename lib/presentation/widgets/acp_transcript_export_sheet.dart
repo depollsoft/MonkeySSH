@@ -14,6 +14,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/utf16_prefix.dart';
 import '../models/acp_transcript_markdown.dart';
 import 'acp_resource_chip.dart';
 
@@ -269,9 +270,7 @@ class _AcpTranscriptExportSheetState extends State<AcpTranscriptExportSheet> {
     final scheme = theme.colorScheme;
     final export = _export;
     final markdown = export.markdown;
-    final preview = markdown.length <= kAcpExportPreviewChars
-        ? markdown
-        : markdown.substring(0, kAcpExportPreviewChars);
+    final preview = utf16Prefix(markdown, kAcpExportPreviewChars);
     final muted = theme.textTheme.bodySmall?.copyWith(
       color: scheme.onSurfaceVariant,
     );

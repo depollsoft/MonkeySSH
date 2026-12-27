@@ -8,6 +8,8 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
@@ -30,6 +32,7 @@ import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
@@ -154,6 +157,7 @@ class _InMemoryBridge {
   MonkeyMuxAcpProviderState state = MonkeyMuxAcpProviderState.running;
   int connectCount = 0;
   int promptCount = 0;
+  Object? lastPrompt;
   int newSessionCount = 0;
   bool failPromptsWithAuthRequired = false;
   bool forkSession = false;
@@ -276,6 +280,7 @@ class _InMemoryBridge {
             return;
           }
           promptCount++;
+          lastPrompt = (request.params! as Map<String, Object?>)['prompt'];
           final gate = holdPrompt;
           if (gate != null) {
             await gate.future;
@@ -439,11 +444,14 @@ class _RestartTestConnector
   Future<bool> supportsInPlaceBridgeReplacement(int hostId) async =>
       inPlaceSupported;
 
+  bool returnLegacyGuard = true;
+
   @override
   Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
     int hostId, {
     String? cwd,
   }) async {
+    if (!returnLegacyGuard) return null;
     events.add('acquireLegacyGuard');
     final hook = onAcquireLegacyRestartWorkspaceGuard;
     if (hook != null) {
@@ -680,9 +688,12 @@ void main() {
 
       // A caller arriving after invalidation must NOT join the obsolete probe;
       // it starts a fresh probe at the new revision and publishes 2.1.55.
+      // Only one low-priority command runs at a time, so a second one would
+      // wait here until the first had timed out.
       final postInvalidation = await service.probeInstalledVersion(
         session,
         claude,
+        priority: SshExecPriority.normal,
       );
       expect(postInvalidation, '2.1.55');
       expect(probeCalls, 2);
@@ -2497,12 +2508,6 @@ void main() {
       });
       expect(legacyServer!.agentVersion, isNull);
       expect(legacyServer.agentResumable, isNull);
-
-      const status = MonkeyMuxServerStatus(
-        version: '0.1.295',
-        capabilities: {monkeyMuxWindowRestartCapability},
-      );
-      expect(status.supportsWindowRestart, isTrue);
     });
   });
 
@@ -4068,6 +4073,254 @@ void main() {
       ], '');
       expect(afterEmptyMuxProbe.single.activeAgentProcessPid, isNull);
     });
+  });
+
+  group('AcpSessionManager.handOffSession', () {
+    test(
+      'hands an Antigravity conversation to Codex with the first skill prompt',
+      () async {
+        final connector = _RestartTestConnector()
+          ..sessionIdsToCreate.addAll(['agy-chat', 'codex-chat']);
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: _MemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.antigravity,
+          cwd: '/work',
+        );
+        final oldKey = (started as AcpSessionLaunchStarted).key;
+        await manager.prompt(oldKey, const [
+          AcpTextContent('Investigate the parser'),
+        ]);
+        final source = manager.state.byKeyValue(oldKey.value)!;
+        final context = buildAcpHandoffContext(
+          timeline: source.timeline,
+          sourceAgentLabel: source.providerLabel,
+        )!;
+        final result = await manager.handOffSession(
+          oldKey,
+          providerId: AcpBuiltinProviderIds.codex,
+          cwd: source.cwd,
+          pendingHandoffContext: context,
+        );
+        final next = (result as AcpSessionLaunchStarted).key;
+        expect(connector.replacedBridges, [oldKey.bridgeId]);
+        expect(
+          manager.state.byKeyValue(next.value)!.pendingHandoffContext,
+          context,
+        );
+
+        const task = AcpTextContent('/doit implement the fix');
+        await manager.prompt(next, const [task]);
+        final codex = connector.bridges[next.bridgeId]!;
+        expect(codex.lastPrompt, [
+          AcpTextContent(context.note).toJson(),
+          task.toJson(),
+        ]);
+        final delivered = manager.state.byKeyValue(next.value)!;
+        expect(delivered.pendingHandoffContext, isNull);
+        final carried = buildAcpHandoffContext(
+          timeline: delivered.timeline,
+          sourceAgentLabel: delivered.providerLabel,
+        )!;
+        expect(carried.note, contains('Investigate the parser'));
+        expect(carried.note, contains(task.text));
+
+        const followUp = AcpTextContent('Run the tests');
+        await manager.prompt(next, const [followUp]);
+        expect(codex.lastPrompt, [followUp.toJson()]);
+      },
+    );
+
+    test('replaces the bridge in place for a fresh target session and emits rekey events', () async {
+      final connector = _RestartTestConnector()
+        ..sessionIdsToCreate.addAll(['claude-sess-1', 'codex-sess-1']);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => false,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      final rekeys = <AcpSessionRekey>[];
+      final rekeySub = manager.sessionRekeys.listen(rekeys.add);
+      addTearDown(rekeySub.cancel);
+
+      const pendingContext = AcpPendingHandoffContext(
+        sourceAgentLabel: 'Claude Code',
+        note: 'carried context',
+      );
+      final published = <AcpSessionKey>[];
+      final result = await manager.handOffSession(
+        oldKey,
+        providerId: AcpBuiltinProviderIds.codex,
+        cwd: '/work',
+        launchCommandOverride: AcpLaunchCommand(
+          executable: '/usr/bin/codex-acp',
+        ),
+        pendingHandoffContext: pendingContext,
+        onSessionPublished: published.add,
+      );
+      expect(result, isA<AcpSessionLaunchStarted>());
+      final nextKey = (result as AcpSessionLaunchStarted).key;
+      expect(nextKey.providerId, AcpBuiltinProviderIds.codex);
+      expect(nextKey.bridgeId, isNot(oldKey.bridgeId));
+      expect(nextKey.acpSessionId, 'codex-sess-1');
+
+      // Replaced in place inside the same window without a separate stopBridge
+      // or resuming the outgoing provider's session id.
+      expect(connector.replacedBridges, [oldKey.bridgeId]);
+      expect(connector.replaceResumeSessionIds, [null]);
+      expect(connector.replaceRefreshFlags, [false]);
+      expect(connector.stoppedBridges, isEmpty);
+
+      // Published provisional key immediately and emitted rekeys for drafts.
+      expect(published, hasLength(1));
+      expect(published.single.providerId, AcpBuiltinProviderIds.codex);
+      expect(published.single.bridgeId, nextKey.bridgeId);
+      expect(published.single.acpSessionId, isEmpty);
+      await Future<void>.delayed(Duration.zero);
+      expect(rekeys, [
+        (from: oldKey, to: published.single),
+        (from: published.single, to: nextKey),
+      ]);
+
+      final nextState = manager.state.byKeyValue(nextKey.value);
+      expect(nextState?.pendingHandoffContext, pendingContext);
+      expect(manager.state.byKeyValue(oldKey.value), isNull);
+    });
+
+    test('restores the outgoing session when in-place handoff fails while old bridge stays live', () async {
+      final connector = _RestartTestConnector()
+        ..sessionIdsToCreate.addAll(['claude-sess-1']);
+      final manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: _MemoryRecentSessions(),
+        isProUnlocked: () => true,
+      );
+      addTearDown(manager.dispose);
+
+      final started = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/work',
+      );
+      final oldKey = (started as AcpSessionLaunchStarted).key;
+      connector.onReplaceBridge = (hostId, replaceBridgeId) async {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          'Codex could not start right now.',
+        );
+      };
+
+      final published = <AcpSessionKey>[];
+      final result = await manager.handOffSession(
+        oldKey,
+        providerId: AcpBuiltinProviderIds.codex,
+        cwd: '/work',
+        onSessionPublished: published.add,
+      );
+      expect(result, isA<AcpSessionLaunchFailed>());
+      expect(published, isEmpty);
+      expect(
+        manager.state.byKeyValue(oldKey.value)?.status,
+        AcpConnectionStatus.ready,
+      );
+      expect(manager.isReplacingBridge(oldKey), isFalse);
+    });
+
+    test(
+      'does not replace a shared bridge when handing off a forked session',
+      () async {
+        final connector = _RestartTestConnector()
+          ..forkSession = true
+          ..sessionIdsToCreate.addAll(['claude-sess-1', 'codex-sess-1']);
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: _MemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/work',
+        );
+        final originalKey = (started as AcpSessionLaunchStarted).key;
+        connector.bridges[originalKey.bridgeId]!.nextForkSessionId =
+            'claude-fork-1';
+        final forked = await manager.forkSession(originalKey);
+        final forkKey = (forked as AcpSessionLaunchStarted).key;
+        expect(forkKey.bridgeId, originalKey.bridgeId);
+
+        final result = await manager.handOffSession(
+          forkKey,
+          providerId: AcpBuiltinProviderIds.codex,
+          cwd: '/work',
+        );
+        expect(result, isA<AcpSessionLaunchStarted>());
+        final nextKey = (result as AcpSessionLaunchStarted).key;
+        expect(nextKey.providerId, AcpBuiltinProviderIds.codex);
+        expect(connector.replacedBridges, isEmpty);
+        expect(connector.stoppedBridges, isEmpty);
+        // Original sibling session stays live on the shared bridge.
+        expect(
+          manager.state.byKeyValue(originalKey.value)?.status,
+          AcpConnectionStatus.ready,
+        );
+        expect(manager.state.byKeyValue(forkKey.value), isNull);
+      },
+    );
+
+    test(
+      'clears replacement flag when stopping standalone outgoing bridge fails',
+      () async {
+        final connector = _RestartTestConnector(inPlaceSupported: false)
+          ..returnLegacyGuard = false
+          ..sessionIdsToCreate.addAll(['claude-sess-1', 'codex-sess-1']);
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: _MemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/work',
+        );
+        final oldKey = (started as AcpSessionLaunchStarted).key;
+        connector.onStopBridge = (hostId, bridgeId, waitForExit) async {
+          if (bridgeId == oldKey.bridgeId) {
+            throw const MonkeyMuxAcpBridgeException(
+              MonkeyMuxAcpBridgeErrorKind.sshChannel,
+              'SSH dropped while stopping old bridge',
+            );
+          }
+        };
+
+        final result = await manager.handOffSession(
+          oldKey,
+          providerId: AcpBuiltinProviderIds.codex,
+          cwd: '/work',
+        );
+        expect(result, isA<AcpSessionLaunchStarted>());
+        expect(manager.isReplacingBridge(oldKey), isFalse);
+      },
+    );
   });
 }
 

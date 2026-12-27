@@ -72,6 +72,7 @@ class _FakeRemoteFileService extends RemoteFileService {
     required String remotePath,
     required Uint8List bytes,
     bool applyPrivateMode = true,
+    bool expectNew = false,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
@@ -1075,6 +1076,47 @@ void main() {
     );
   }
 
+  test(
+    'installs and finds the helper when the login profile prints text',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('monkeymux-test');
+      addTearDown(() => directory.delete(recursive: true));
+      final home = '${directory.path}/home';
+      // It ends without a newline, as `echo -n` does.
+      const noisyProfile =
+          r"printf 'Welcome!\nLinux\nx86_64\n/root'; "
+          r'uname() { [ "$1" = -s ] && echo Darwin || echo arm64; }; ';
+      final harness = _InstallHarness(
+        remote: _FakeRemoteFileService(homeDirectory: home, writeUploads: true),
+      );
+      when(() => harness.client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.single as String;
+            final result = await Process.run(
+              '/bin/sh',
+              ['-c', '$noisyProfile$command'],
+              environment: {'HOME': home},
+            );
+            return _execSession(result.stdout as String);
+          });
+      Future<MonkeyMuxInstallation> ensure() => harness.installer
+          .ensureInstalled(harness.session, confirmInstall: (_) async => true);
+
+      final installed = await ensure();
+      expect(installed.installedDuringCall, isTrue);
+      expect(
+        await File(installed.executablePath).readAsBytes(),
+        harness.binary,
+      );
+
+      harness.installer.clearCache(harness.session.connectionId);
+      final found = await ensure();
+      expect(found.installedDuringCall, isFalse);
+      expect(found.executablePath, installed.executablePath);
+    },
+    skip: Platform.isWindows,
+  );
+
   for (final scenario in [
     'sha256sum',
     'shasum',
@@ -1153,7 +1195,7 @@ void main() {
         harness.commands.where((command) => command.contains('.tmp')),
         hasLength(1),
       );
-    });
+    }, skip: Platform.isWindows);
   }
 
   test(

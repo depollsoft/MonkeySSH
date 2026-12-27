@@ -33,6 +33,11 @@
     "aad": "v1.k1",
     "plaintext": "{\"t\":\"fcm-vector-token:APA91bExampleTokenForTestVectorsOnly\",\"d\":\"pX7cQe2LrV0sNw4yJk9aTg\",\"i\":1760000000,\"p\":\"ios\"}",
     "ticket": "v1.k1.48ZmHjXl3WB85npqIAa8_-6obH03YrLCqAcuySD-l6tctY6nHKJiDvXHA3x8XSEk8dMz9A5iWtbnHklRyrdunqS3AgntAydk0HdkAUbmQtPGfzZukcDN1arwETYpwVOxUqWEurRU7RBgu4HRO8rt0SS68ZxEithx-y9y9CRgAoC4G0DnR7cRIeA2lvGuy40",
+    "activity": {
+      "nonceLabel": "monkeyssh push vector activity ticket nonce",
+      "plaintext": "{\"f\":\"cVectorFidForTests_001\",\"d\":\"pX7cQe2LrV0sNw4yJk9aTg\",\"i\":1760000000,\"p\":\"ios\",\"l\":\"17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab17ab\"}",
+      "ticket": "v1.k1.9Xifk_0U38XTCrDhq5FmEMjKTWQSnkgp-pYC9Uml9DFsKzKBE66pev6jOPi39xUemwYAY1Lj6am7TfTGsV8iS31aTs-BZRha3EU8nbOgLcDnGFxQao1KucyuknOmD3tf8PVGv38zdlGUgYao7JhXmy3-dc3Ug4KXeTRBB9EgNOcXu3SkU5nRZCVkQ7KIzSphZ_fcxBlu4fPpHHEaBMc3DccBKHZkJYEU-_gY5mBHyEplJnfvbtC09Pm-5CUHc_c0Vn-8ip_DBrlx0XaQBZoG5War-FCAFY3Y5HNLRSBHhnDrPMJ2kFLYlTMrn8Xk1-OXM7dFgisXqQ"
+    },
     "fid": {
       "description": "A ticket from an app that registers its Firebase Installation ID: f replaces t. The token ticket above is what earlier builds hold.",
       "nonceLabel": "monkeyssh push vector fid ticket nonce",

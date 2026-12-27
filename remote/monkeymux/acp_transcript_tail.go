@@ -70,8 +70,10 @@ type acpTranscriptState struct {
 	spills      []*acpSpillFile
 	spillFailed bool
 	// epoch counts the times earlier conversation was replaced or removed,
-	// after which positions a view was told no longer hold.
-	epoch uint64
+	// after which positions a view was told need not hold, and epochs has what
+	// began the last of them.
+	epoch  uint64
+	epochs []acpTranscriptEpoch
 }
 
 type acpTranscriptPrompt struct {
@@ -321,7 +323,7 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 		}
 		return
 	}
-	b.transcript.epoch++
+	b.beginEpochLocked(acpTranscriptEpoch{sessionID: load.sessionID})
 	// The load replayed the conversation of its session and descendants, so
 	// their entries from before it are superseded copies. Other sessions on
 	// the bridge, such as forks, keep theirs.
@@ -1000,11 +1002,11 @@ func (b *acpBridge) forgetTranscriptRequestLocked(id string) {
 // succeeds the earlier history is the conversation, and a view sent both
 // could not take back the partial copy if the load failed.
 //
-// Entries that takes leaves out are not sent, nor are older ones that are in a
-// file, which a view that pages asks for by itself.
+// What tail leaves out is not sent, nor are older entries that are in a file,
+// which a view that pages asks for by itself.
 func (b *acpBridge) appendTranscriptTailLocked(
 	frames []acpWireMessage,
-	takes func(*acpTranscriptEntry) acpTranscriptTake,
+	tail acpTranscriptView,
 ) []acpWireMessage {
 	add := func(data json.RawMessage) {
 		frames = append(frames, acpWireMessage{
@@ -1036,7 +1038,7 @@ func (b *acpBridge) appendTranscriptTailLocked(
 			continue
 		}
 		var data json.RawMessage
-		switch take := takes(entry); {
+		switch take := tail.takes(entry); {
 		case take == acpTakeNote:
 			data = acpHistoryStandIn(b.entryDataLocked(entry))
 		case take == acpTakeEntry && entry.spilled.file == nil:
@@ -1055,7 +1057,7 @@ func (b *acpBridge) appendTranscriptTailLocked(
 		announce(child)
 	}
 	for _, cursor := range b.transcript.cursors {
-		if cursor.stale || b.childSessionLocked(cursor.sessionID) {
+		if cursor.stale || b.childSessionLocked(cursor.sessionID) || !tail.has(cursor) {
 			continue
 		}
 		if data, ok := acpTranscriptCursorFrame(cursor); ok {

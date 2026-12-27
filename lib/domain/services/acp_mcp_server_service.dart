@@ -325,7 +325,12 @@ final acpMcpServerServiceProvider = Provider<AcpMcpServerService>(
   ),
 );
 
-/// Streams the configured MCP servers.
-final acpMcpServersProvider = StreamProvider<List<AcpMcpServerConfig>>(
-  (ref) => ref.watch(acpMcpServerServiceProvider).watchServers(),
-);
+/// Streams the configured MCP servers while something shows them.
+///
+/// It must dispose itself. Pausing it does not pause the query, because
+/// `asyncMap` on a broadcast stream does not pass the pause on, so a provider
+/// left behind decrypts every secret again on each settings write.
+final acpMcpServersProvider =
+    StreamProvider.autoDispose<List<AcpMcpServerConfig>>(
+      (ref) => ref.watch(acpMcpServerServiceProvider).watchServers(),
+    );

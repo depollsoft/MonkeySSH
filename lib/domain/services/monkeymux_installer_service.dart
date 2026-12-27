@@ -22,6 +22,7 @@ const monkeyMuxManifestAssetPath = 'assets/monkeymux/manifest.json';
 
 const _monkeyMuxInstallTimeout = Duration(seconds: 20);
 const _macLauncherCurrent = 'launcher-current';
+const _monkeyMuxExecStartMarker = '__monkeymux_exec_start__';
 const _monkeyMuxExecMarker = '__monkeymux_exec_done__';
 const _helperCheckMarker = '__monkeymux_helper_check__';
 
@@ -1603,7 +1604,8 @@ Future<String> _runRawRemoteCommand(
 }, priority: priority);
 
 String _markRemoteCommandDone(String command) =>
-    '{ $command; __monkeymux_status__=\$?; '
+    '{ printf ${shellEscapePosixArg('\n$_monkeyMuxExecStartMarker\n')}; '
+    '$command; __monkeymux_status__=\$?; '
     'printf ${shellEscapePosixArg('\n$_monkeyMuxExecMarker:%s\n')} '
     r'"$__monkeymux_status__"; }';
 
@@ -1629,7 +1631,13 @@ Future<String> _readStdoutUntilMarker(
     if (result.status != 0) {
       throw _commandFailed(result.status!);
     }
-    return result.output.trimRight();
+    // The host's login profile can print text before the command runs.
+    final text = result.output;
+    final start = text.indexOf('$_monkeyMuxExecStartMarker\n');
+    return (start < 0
+            ? text
+            : text.substring(start + _monkeyMuxExecStartMarker.length + 1))
+        .trimRight();
   } on CommandOutputMarkerMissingException {
     throw const MonkeyMuxInstallException(
       'Remote command closed before completion marker.',

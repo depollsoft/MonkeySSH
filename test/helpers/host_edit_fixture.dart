@@ -82,10 +82,15 @@ class FakeSnippetRepository extends SnippetRepository {
 }
 
 class FakePortForwardRepository extends PortForwardRepository {
-  FakePortForwardRepository({required AppDatabase database}) : super(database);
+  FakePortForwardRepository({
+    required AppDatabase database,
+    this.portForwards = const [],
+  }) : super(database);
+
+  final List<PortForward> portForwards;
 
   @override
-  Future<List<PortForward>> getByHostId(int hostId) async => const [];
+  Future<List<PortForward>> getByHostId(int hostId) async => portForwards;
 }
 
 class HostEditFixture {
@@ -107,6 +112,7 @@ class HostEditFixture {
     WidgetTester tester, {
     bool createHost = false,
     List<Snippet> snippets = const [],
+    List<PortForward> portForwards = const [],
     List<Override> overrides = const [],
     HostRepository? hostRepository,
     KeyRepository? keyRepository,
@@ -143,7 +149,10 @@ class HostEditFixture {
             FakeSnippetRepository(snippets: snippets, database: database),
           ),
           portForwardRepositoryProvider.overrideWithValue(
-            FakePortForwardRepository(database: database),
+            FakePortForwardRepository(
+              database: database,
+              portForwards: portForwards,
+            ),
           ),
           ...overrides,
         ],

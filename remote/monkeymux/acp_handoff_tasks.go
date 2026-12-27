@@ -133,6 +133,8 @@ type handoffTask struct {
 	quiet bool
 	// stopRequested ends the current turn as stopped.
 	stopRequested bool
+	// stopCause tells the calling agent why a task it did not stop was.
+	stopCause string
 	// timedOut records that the turn hit its timeout_seconds deadline.
 	timedOut bool
 	// waiters counts tool calls waiting for the current turn; delivering
@@ -1154,6 +1156,9 @@ func (s *handoffBridgeState) runTurn(
 	if task.turn != turn {
 		s.mu.Unlock()
 		return
+	}
+	if status == handoffTaskCancelled && task.stopCause != "" {
+		result = task.stopCause + " " + result
 	}
 	task.status = status
 	task.result = handoffResultText(result)

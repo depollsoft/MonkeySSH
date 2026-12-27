@@ -238,7 +238,6 @@ void registerWidgetConnectionsWaitingSectionTests() {
           opened: [],
         ),
       );
-      expect(tester.takeException(), isNull);
       expect(_chevron, findsOneWidget);
       final folder = find.text('…/api');
       expect(

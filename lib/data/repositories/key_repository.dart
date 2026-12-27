@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../domain/services/ssh_identity_cache.dart';
 import '../database/database.dart';
 import '../security/secret_encryption_service.dart';
 import 'plaintext_cache.dart';
@@ -32,23 +33,29 @@ class SshKeyLoadResult {
 /// Repository for managing SSH keys.
 class KeyRepository {
   /// Creates a new [KeyRepository].
+  ///
+  /// [identityCache] is cleared together with this repository's own secrets.
   KeyRepository(
     this._db,
     this._secretEncryptionService, {
     DiagnosticsLogService? diagnosticsLog,
-  }) : _diagnosticsLog = diagnosticsLog ?? DiagnosticsLogService.instance;
+    SshIdentityCache? identityCache,
+  }) : _diagnosticsLog = diagnosticsLog ?? DiagnosticsLogService.instance,
+       _identityCache = identityCache;
 
   final AppDatabase _db;
   final SecretEncryptionService _secretEncryptionService;
   final DiagnosticsLogService _diagnosticsLog;
+  final SshIdentityCache? _identityCache;
   late final _decryptCache = PlaintextCache(_secretEncryptionService);
   final _undecryptablePrivateKeyIds = <int>{};
   final _undecryptablePassphraseKeyIds = <int>{};
   final _loggedUndecryptableKeyIds = <int>{};
 
-  /// Clears cached decrypted secret plaintexts.
+  /// Clears cached decrypted secret plaintexts and parsed identities.
   void clearDecryptionCache() {
     _decryptCache.clear();
+    _identityCache?.clear();
   }
 
   /// Whether the saved private key needs to be re-entered after a failed read.
@@ -125,6 +132,7 @@ class KeyRepository {
           ),
         );
     if (updated) {
+      _identityCache?.clear();
       if (!preservesUnreadablePrivateKey) {
         _undecryptablePrivateKeyIds.remove(key.id);
         _decryptCache
@@ -162,6 +170,7 @@ class KeyRepository {
       return (_db.delete(_db.sshKeys)..where((k) => k.id.equals(id))).go();
     });
     if (deleted > 0) {
+      _identityCache?.clear();
       _undecryptablePrivateKeyIds.remove(id);
       _undecryptablePassphraseKeyIds.remove(id);
       _loggedUndecryptableKeyIds.remove(id);
@@ -340,6 +349,7 @@ final keyRepositoryProvider = Provider<KeyRepository>((ref) {
   final repository = KeyRepository(
     ref.watch(databaseProvider),
     ref.watch(secretEncryptionServiceProvider),
+    identityCache: ref.watch(sshIdentityCacheProvider),
   );
   ref.listen<AuthState>(authStateProvider, (_, next) {
     if (next == AuthState.locked) {

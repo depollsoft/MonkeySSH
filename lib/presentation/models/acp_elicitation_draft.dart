@@ -306,11 +306,13 @@ final class AcpElicitationDraft extends ChangeNotifier {
       for (final option in field.options)
         if (selected.contains(option.value)) option.value,
     ]);
+    String options(int? limit) => limit == 1 ? 'option' : 'options';
     return switch (error) {
       final message? when message.startsWith('Choose at least') =>
-        '$message options',
+        '$message ${options(field.minItems)}',
       final message? when message.startsWith('Choose at most') =>
-        '${message.replaceFirst('Choose at most', 'Choose up to')} options',
+        '${message.replaceFirst('Choose at most', 'Choose up to')} '
+            '${options(field.maxItems)}',
       _ => error,
     };
   }

@@ -2,7 +2,10 @@
 
 import 'dart:convert';
 
+import 'package:drift/drift.dart'
+    show ApplyInterceptor, QueryExecutor, QueryInterceptor;
 import 'package:drift/native.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
@@ -53,6 +56,33 @@ AcpAgentCapabilities _caps({
   mcp: AcpMcpCapabilities(http: http, sse: sse),
   session: AcpSessionCapabilities(additionalDirectories: directories),
 );
+
+class _CountingEncryptionService extends SecretEncryptionService {
+  _CountingEncryptionService() : super.forTesting();
+
+  int decrypts = 0;
+
+  @override
+  Future<String?> decryptNullable(String? storedValue) {
+    decrypts++;
+    return super.decryptNullable(storedValue);
+  }
+}
+
+/// Counts reads of the row that holds the MCP servers.
+class _ServerRowReads extends QueryInterceptor {
+  int count = 0;
+
+  @override
+  Future<List<Map<String, Object?>>> runSelect(
+    QueryExecutor executor,
+    String statement,
+    List<Object?> args,
+  ) {
+    if (args.contains(SettingKeys.acpMcpServers)) count++;
+    return super.runSelect(executor, statement, args);
+  }
+}
 
 /// Registers tests from acp_mcp_server_service_test.dart.
 void registerDomainServicesAcpMcpServerServiceTests() {
@@ -376,6 +406,94 @@ void registerDomainServicesAcpMcpServerServiceTests() {
         final values = await emissions;
         expect(values.first, isEmpty);
         expect(values.last.single.name, 'filesystem');
+      });
+    });
+
+    group('acpMcpServersProvider', () {
+      late _ServerRowReads reads;
+      late _CountingEncryptionService encryption;
+      late SettingsService settings;
+      late AcpMcpServerService service;
+      late ProviderContainer container;
+
+      setUp(() async {
+        reads = _ServerRowReads();
+        encryption = _CountingEncryptionService();
+        final database = AppDatabase.forTesting(
+          NativeDatabase.memory().interceptWith(reads),
+        );
+        addTearDown(database.close);
+        container = ProviderContainer(
+          overrides: [
+            databaseProvider.overrideWithValue(database),
+            secretEncryptionServiceProvider.overrideWithValue(encryption),
+          ],
+        );
+        addTearDown(container.dispose);
+        settings = container.read(settingsServiceProvider);
+        service = container.read(acpMcpServerServiceProvider);
+        await service.saveServer(_stdio());
+      });
+
+      /// Listens as the MCP servers screen does, collecting each list shown.
+      Future<(ProviderSubscription<Object?>, List<List<AcpMcpServerConfig>>)>
+      open() async {
+        final shown = <List<AcpMcpServerConfig>>[];
+        final subscription = container.listen(acpMcpServersProvider, (_, next) {
+          if (next.value case final servers?) shown.add(servers);
+        }, fireImmediately: true);
+        await container.read(acpMcpServersProvider.future);
+        await pumpEventQueue();
+        return (subscription, shown);
+      }
+
+      Future<void> openAndClose() async {
+        final (subscription, shown) = await open();
+        expect(shown, [
+          [_stdio()],
+        ]);
+        subscription.close();
+        await pumpEventQueue();
+      }
+
+      Future<void> writeUnrelatedSettings() async {
+        for (var i = 0; i < 10; i++) {
+          await settings.setString('unrelated', '$i');
+          await pumpEventQueue();
+        }
+      }
+
+      test('stops reading and decrypting once nothing listens', () async {
+        await openAndClose();
+        reads.count = 0;
+        encryption.decrypts = 0;
+
+        await writeUnrelatedSettings();
+
+        expect(reads.count, 0);
+        expect(encryption.decrypts, 0);
+      });
+
+      test('delivers one current list when listened to again', () async {
+        await openAndClose();
+        await writeUnrelatedSettings();
+
+        final (_, shown) = await open();
+
+        expect(shown, [
+          [_stdio()],
+        ]);
+      });
+
+      test('shows an edit made while nothing listened', () async {
+        await openAndClose();
+        await service.saveServer(_stdio(name: 'renamed'));
+
+        final (_, shown) = await open();
+
+        expect(shown, [
+          [_stdio(name: 'renamed')],
+        ]);
       });
     });
   });

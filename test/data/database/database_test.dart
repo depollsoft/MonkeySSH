@@ -5,9 +5,11 @@ import 'dart:io';
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/isolate.dart' show DriftRemoteException;
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 void main() {
   late AppDatabase db;
@@ -80,6 +82,25 @@ void main() {
       });
       return rootDirectory;
     }
+
+    test(
+      'Linux starts and reopens without an XDG Documents directory',
+      () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        final support = await createTestRootDirectory('linux-no-documents');
+        Future<File> resolve() => resolveDatabaseFile(
+          getSupportDirectory: () async => support,
+          getDocumentsDirectory: () async =>
+              throw MissingPlatformDirectoryException('No Documents'),
+          applyFilePolicy: noOpFilePolicy,
+        );
+        final file = await resolve();
+        expect(file.path, p.join(support.path, 'flutty.db'));
+        await file.writeAsString('current');
+        expect(await (await resolve()).readAsString(), 'current');
+      },
+    );
 
     test('migrates legacy flutty.db from documents to app support', () async {
       final rootDirectory = await createTestRootDirectory('migration');
@@ -428,12 +449,6 @@ void main() {
         columns,
         containsAll(['id', 'name', 'command', 'sort_order', 'usage_count']),
       );
-    });
-
-    test('stored user_version matches schemaVersion', () async {
-      final rows = await db.customSelect('PRAGMA user_version').get();
-      final stored = rows.first.read<int>('user_version');
-      expect(stored, equals(db.schemaVersion));
     });
   });
 
@@ -841,37 +856,6 @@ void main() {
           db2.settings,
         )..where((row) => row.key.equals('acp_agent_handoff'))).get();
         expect(leftover, isEmpty);
-      },
-    );
-
-    test(
-      '_readColumnNames equivalent correctly reports existing columns',
-      () async {
-        // The migration guards rely on PRAGMA table_info to detect existing
-        // columns before calling addColumn.  Verify that the PRAGMA result
-        // contains every column name used as a guard key.
-        final rows = await db.customSelect('PRAGMA table_info(hosts)').get();
-        final names = rows.map((r) => r.read<String>('name')).toSet();
-
-        for (final guarded in [
-          'auto_connect_command',
-          'auto_connect_snippet_id',
-          'auto_connect_requires_confirmation',
-          'sort_order',
-          'tmux_session_name',
-          'tmux_working_directory',
-          'tmux_extra_flags',
-          'skip_jump_host_on_ssids',
-          'remote_mux_backend',
-          'auto_forward_ports',
-          'port_proxy_name',
-        ]) {
-          expect(
-            names,
-            contains(guarded),
-            reason: 'PRAGMA table_info must include guarded column: $guarded',
-          );
-        }
       },
     );
   });

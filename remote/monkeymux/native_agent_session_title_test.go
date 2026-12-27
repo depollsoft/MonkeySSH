@@ -67,6 +67,39 @@ func TestClaudeSessionTitleScanFollowsClaudesTitlePrecedence(t *testing.T) {
 	}
 }
 
+func TestClaudeSessionsAreFoundInTheConfiguredDirectory(t *testing.T) {
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	project := filepath.Join(config, "projects", "-work-repo")
+	registry := filepath.Join(config, "sessions")
+	for _, dir := range []string{project, registry} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(project, nativeTitleTestSessionID+".jsonl")
+	appendPiTitleTestRecords(t, path, `{"type":"user","message":{"role":"user","content":"Fix the build"}}`+"\n")
+	const liveID = "9d1c4b7a-6e5f-4a3b-8c2d-1f0e9d8c7b6a"
+	if err := os.WriteFile(filepath.Join(registry, "42.json"), []byte(`{"pid":42,"sessionId":"`+liveID+`","cwd":"/work"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	home := t.TempDir()
+	var scan claudeSessionTitleScan
+	if got := scan.title(home, nativeTitleTestSessionID, time.Now()); got != "Fix the build" {
+		t.Fatalf("title = %q", got)
+	}
+	if !claudeSessionExistsInStore(home, nativeTitleTestSessionID) || !claudeSessionExistsInStore(home, liveID) {
+		t.Fatal("a session in the configured directory was reported missing")
+	}
+	if got := claudeFollowRegistryForPID(home, 42); got.id != liveID {
+		t.Fatalf("session of process 42 = %q", got.id)
+	}
+	if got := readClaudeSessionCandidates(home); len(got) != 2 {
+		t.Fatalf("candidates = %+v", got)
+	}
+}
+
 func TestCodexSessionTitleScanPrefersTheThreadName(t *testing.T) {
 	t.Parallel()
 	codexHome := t.TempDir()

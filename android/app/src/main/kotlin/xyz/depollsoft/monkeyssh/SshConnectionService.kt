@@ -42,7 +42,15 @@ class SshConnectionService : Service() {
     data class ConnectionStatus(
         val connectionCount: Int,
         val connectedCount: Int,
-    )
+        val workingCount: Int = 0,
+        val waitingCount: Int = 0,
+    ) {
+        val workSummary: String
+            get() = listOfNotNull(
+                if (waitingCount > 0) "$waitingCount waiting on you" else null,
+                if (workingCount > 0) "$workingCount working" else null,
+            ).joinToString(" · ")
+    }
 
     companion object {
         private const val TAG = "SshConnectionService"
@@ -502,13 +510,14 @@ class SshConnectionService : Service() {
             } else {
                 "${status.connectedCount}/${status.connectionCount} connected"
             }
-        val detailText = "Keeping SSH connections alive in the background"
+        val work = status.workSummary
+        val detailText = work.ifEmpty { "Keeping SSH connections alive in the background" }
 
         val notification =
             NotificationCompat
                 .Builder(this, CHANNEL_ID)
                 .setContentTitle(title)
-                .setContentText(summary)
+                .setContentText(work.ifEmpty { summary })
                 .setSmallIcon(R.drawable.ic_notification_monkey)
                 .setOngoing(true)
                 .setAutoCancel(false)

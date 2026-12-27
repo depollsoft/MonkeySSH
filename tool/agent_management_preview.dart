@@ -1,4 +1,5 @@
 // Development-only native preview with deterministic agent states. No SSH runs.
+// Opening a changelog reads the agent's real release notes from the web.
 // flutter run --flavor private -t tool/agent_management_preview.dart -d <device>
 // Use --dart-define=AGENT_PREVIEW_PRO=false to preview the locked state.
 
@@ -91,10 +92,10 @@ class _PreviewManagement extends Fake implements AgentManagementService {
     };
     final installed = status != AgentRuntimeStatus.notInstalled;
     final version = switch (id) {
-      'cli:claude' => '2.1.44',
-      'cli:codex' => '0.114.0',
-      'cli:copilot' => '0.0.412',
-      'cli:opencode' => '1.2.8',
+      'cli:claude' => '2.1.352',
+      'cli:codex' => '0.177.4',
+      'cli:copilot' => '1.0.129',
+      'cli:opencode' => '2.6.7',
       _ => '1.4.0',
     };
     return AgentRuntimeInfo(
@@ -102,7 +103,7 @@ class _PreviewManagement extends Fake implements AgentManagementService {
       status: status,
       installedVersion: installed ? version : null,
       latestVersion: status == AgentRuntimeStatus.updateAvailable
-          ? (id == 'cli:claude' ? '2.1.51' : '0.115.0')
+          ? (id == 'cli:claude' ? '2.1.358' : '0.180.0')
           : version,
       executablePath: installed
           ? '/opt/homebrew/bin/${definition.executableNames.first}'

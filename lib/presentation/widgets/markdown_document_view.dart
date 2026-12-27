@@ -501,7 +501,7 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
         horizontal: 12,
         vertical: 8,
       ),
-      tableColumnWidth: const IntrinsicColumnWidth(),
+      tableColumnWidth: const _ReadableTableColumnWidth(),
       tableScrollbarThumbVisibility: false,
       tableVerticalAlignment: TableCellVerticalAlignment.middle,
       horizontalRuleDecoration: BoxDecoration(
@@ -577,18 +577,22 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
             horizontal,
             widget.padding.bottom + mediaPadding.bottom,
           ),
-          child: _MarkdownColumnWidth(
-            width: columnWidth,
-            child: SelectionArea(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (widget.header != null) widget.header!,
-                  if (widget.data.trim().isEmpty)
-                    const _MarkdownEmptyDocument()
-                  else
-                    body,
-                ],
+          child: MediaQuery.removePadding(
+            context: context,
+            removeBottom: true,
+            child: _MarkdownColumnWidth(
+              width: columnWidth,
+              child: SelectionArea(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (widget.header != null) widget.header!,
+                    if (widget.data.trim().isEmpty)
+                      const _MarkdownEmptyDocument()
+                    else
+                      body,
+                  ],
+                ),
               ),
             ),
           ),
@@ -631,6 +635,30 @@ class _MarkdownEmptyDocument extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Sizes table columns to their content, letting long cells wrap to fit the
+/// reading column while keeping prose columns wide enough to stay readable
+/// when a wide table scrolls horizontally.
+class _ReadableTableColumnWidth extends IntrinsicColumnWidth {
+  const _ReadableTableColumnWidth();
+
+  /// Minimum width a wrapping column keeps before the table scrolls
+  /// horizontally instead of squeezing prose into a few characters per line.
+  static const _minWrappedWidth = 160.0;
+
+  @override
+  double minIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) {
+    final minWidth = super.minIntrinsicWidth(cells, containerWidth);
+    final maxWidth = super.maxIntrinsicWidth(cells, containerWidth);
+    return math.min(maxWidth, math.max(minWidth, _minWrappedWidth));
+  }
+
+  @override
+  bool operator ==(Object other) => other is _ReadableTableColumnWidth;
+
+  @override
+  int get hashCode => runtimeType.hashCode;
 }
 
 /// Width of the reading column, so images never outgrow it even inside a
@@ -810,6 +838,25 @@ class _MarkdownInlineRenderer {
     );
   }
 
+  /// The items of [list], one per line, each with its marker before its text.
+  Widget centeredList(md.Element list) {
+    final style = styleSheet.p!;
+    final items = (list.children ?? const <md.Node>[]).whereType<md.Element>();
+    return Text.rich(
+      TextSpan(
+        style: style,
+        children: [
+          for (final (index, item) in items.indexed) ...[
+            if (index > 0) const TextSpan(text: '\n'),
+            TextSpan(text: list.tag == 'ol' ? '${index + 1}. ' : '• '),
+            ...spans(item, style),
+          ],
+        ],
+      ),
+      textAlign: TextAlign.center,
+    );
+  }
+
   List<InlineSpan> spans(
     md.Element element,
     TextStyle style, {
@@ -938,8 +985,11 @@ class _MarkdownCenteredBuilder extends MarkdownElementBuilder {
         return;
       }
       if (node.tag == markdownDocumentCenterTag ||
-          node.tag == markdownDocumentHtmlBlockTag) {
+          node.tag == markdownDocumentHtmlBlockTag ||
+          node.tag == 'blockquote') {
         (node.children ?? const <md.Node>[]).forEach(add);
+      } else if (node.tag == 'ul' || node.tag == 'ol') {
+        blocks.add(renderer.centeredList(node));
       } else if (markdownHeadingTags.contains(node.tag)) {
         blocks.add(renderer.heading(node, centered: true));
       } else if (node.tag == 'hr') {

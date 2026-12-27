@@ -1,6 +1,7 @@
 #include "my_application.h"
 
 #include <flutter_linux/flutter_linux.h>
+#include <libsecret/secret.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
 #endif
@@ -19,9 +20,39 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
 }
 
+// The storage plugin can terminate on its first read if the session has no
+// Secret Service or the desktop cannot unlock the collection. Ask the desktop
+// to unlock it before starting Flutter. New profiles may have no collection.
+static gboolean keyring_ready() {
+  g_autoptr(SecretService) service = secret_service_get_sync(
+      SECRET_SERVICE_OPEN_SESSION, nullptr, nullptr);
+  if (!service) return FALSE;
+  g_autoptr(GError) error = nullptr;
+  g_autoptr(SecretCollection) collection = secret_collection_for_alias_sync(
+      service, SECRET_COLLECTION_DEFAULT, SECRET_COLLECTION_NONE, nullptr, &error);
+  if (!collection) return error == nullptr;
+  if (!secret_collection_get_locked(collection)) return TRUE;
+
+  GList item = {collection, nullptr, nullptr};
+  return secret_service_unlock_sync(service, &item, nullptr, nullptr, nullptr) > 0;
+}
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  if (!keyring_ready()) {
+    GtkWidget* dialog = gtk_message_dialog_new(
+        nullptr, GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
+        "MonkeySSH needs a desktop keyring");
+    gtk_message_dialog_format_secondary_text(
+        GTK_MESSAGE_DIALOG(dialog),
+        "Start and unlock a Secret Service provider such as GNOME Keyring, then reopen "
+        "MonkeySSH. Your saved credentials stay protected.");
+    gtk_window_set_title(GTK_WINDOW(dialog), "MonkeySSH");
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    return;
+  }
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 

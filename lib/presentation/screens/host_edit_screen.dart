@@ -14,7 +14,6 @@ import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_notifications.dart';
 import '../../domain/models/monetization.dart';
-import '../../domain/models/port_forward_type.dart';
 import '../../domain/models/port_proxy_name.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
@@ -41,6 +40,7 @@ import '../widgets/host_agent_features_section.dart';
 import '../widgets/host_agent_forwarding_section.dart';
 import '../widgets/host_notifications_section.dart';
 import '../widgets/host_port_forward_editor_sheet.dart';
+import '../widgets/port_forward_fields.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';
 import '../widgets/system_vertical_bar.dart';
@@ -572,7 +572,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                                   textInputAction: TextInputAction.next,
                                   autocorrect: false,
                                   validator: (value) {
-                                    if (value == null || value.isEmpty) {
+                                    if (value == null || value.trim().isEmpty) {
                                       return 'Please enter a hostname';
                                     }
                                     if (value.length > 255) {
@@ -628,7 +628,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                                 textInputAction: TextInputAction.next,
                                 autocorrect: false,
                                 validator: (value) {
-                                  if (value == null || value.isEmpty) {
+                                  if (value == null || value.trim().isEmpty) {
                                     return 'Please enter a username';
                                   }
                                   if (value.length > 255) {
@@ -1086,7 +1086,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               ? (value) {
                   setState(() => _startClisInYoloMode = value ?? false);
                   _updateDirtyState();
-                  _syncAutoConnectCommandFromPreset();
                 }
               : null,
         ),
@@ -1289,7 +1288,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                   }
                   setState(() => _selectedAgentLaunchTool = value);
                   _updateDirtyState();
-                  _syncAutoConnectCommandFromPreset();
                 }
               : null,
         ),
@@ -1322,7 +1320,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                   }
                   setState(() => _selectedAgentMuxBackend = value);
                   _updateDirtyState();
-                  _syncAutoConnectCommandFromPreset();
                 }
               : null,
         ),
@@ -1393,7 +1390,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                 ? (value) {
                     setState(() => _disableAgentTmuxStatusBar = value ?? false);
                     _updateDirtyState();
-                    _syncAutoConnectCommandFromPreset();
                   }
                 : null,
           ),
@@ -1948,9 +1944,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       }
     });
     _updateDirtyState();
-    if (value == HostStartupMode.agent) {
-      _syncAutoConnectCommandFromPreset();
-    }
   }
 
   Future<void> _loadPresetSessionNames() async {
@@ -2064,7 +2057,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         }
       });
       _updateDirtyState();
-      _syncAutoConnectCommandFromPreset();
     } else {
       await _handleStartupModeSelection(HostStartupMode.monkeyMux);
     }
@@ -2153,6 +2145,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             : _passwordController.text,
         keyId: _selectedKeyId,
         jumpHostId: _selectedJumpHostId,
+        skipJumpHostOnSsids: encodeSkipJumpHostSsids(_skipJumpHostOnSsids),
         fromHostId: widget.hostId,
       );
       if (!mounted) {
@@ -2318,40 +2311,20 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
 
   void _handleAgentPresetFieldChanged() {
     setState(() {});
-    _syncAutoConnectCommandFromPreset();
   }
 
   String? _validateAgentTmuxExtraFlags(String? value) =>
       validateAgentTmuxExtraFlags(value, _currentDraft());
 
   String? _tryBuildAgentLaunchCommand(
-    AgentLaunchPreset? preset, {
-    bool? startInYoloMode,
+    AgentLaunchPreset preset, {
+    required bool startInYoloMode,
   }) {
-    if (preset == null) {
-      return null;
-    }
     try {
-      return buildAgentLaunchCommand(
-        preset,
-        startInYoloMode: startInYoloMode ?? _startClisInYoloMode,
-      );
+      return buildAgentLaunchCommand(preset, startInYoloMode: startInYoloMode);
     } on FormatException {
       return null;
     }
-  }
-
-  void _syncAutoConnectCommandFromPreset() {
-    final preset = _buildCurrentAgentLaunchPreset();
-    if (preset == null) {
-      return;
-    }
-    final command = _tryBuildAgentLaunchCommand(preset);
-    if (command == null) {
-      _autoConnectCommandController.clear();
-      return;
-    }
-    _autoConnectCommandController.text = command;
   }
 
   Future<void> _selectTheme({required bool isLight}) async {
@@ -2828,10 +2801,7 @@ class _PortForwardTile extends StatelessWidget {
         style: theme.textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w500),
       ),
       subtitle: Text(
-        isDynamicPortForwardType(portForward.forwardType)
-            ? '${dynamicPortForwardListenerLabel(portForward.localPort)} · SOCKS5'
-            : '${portForward.localPort} → '
-                  '${portForward.remoteHost}:${portForward.remotePort}',
+        portForwardEndpointLabel(portForward),
         style: FluttyTheme.monoStyle.copyWith(
           fontSize: 12,
           color: colorScheme.onSurfaceVariant,

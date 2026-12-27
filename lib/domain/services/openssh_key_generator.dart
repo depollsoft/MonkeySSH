@@ -29,7 +29,7 @@ List<SSHKeyPair> _parseOpenSshPrivateKey((String, String?) params) =>
 
 /// Parses and decrypts several PEM identities in one background isolate.
 ///
-/// A key that is malformed, or whose passphrase is missing or wrong, yields
+/// A key that is malformed or unsupported, or whose passphrase is missing or wrong, yields
 /// an empty list at its position instead of failing the batch.
 Future<List<List<SSHKeyPair>>> parseOpenSshPrivateKeys(
   List<(String, String?)> keys,
@@ -46,6 +46,11 @@ List<List<SSHKeyPair>> _parseOpenSshPrivateKeys(List<(String, String?)> keys) =>
           } on FormatException {
             return const <SSHKeyPair>[];
           } on SSHError {
+            return const <SSHKeyPair>[];
+            // Connections share a batch, so a key type or cipher that is not
+            // supported must not fail the other keys in it.
+            // ignore: avoid_catching_errors
+          } on UnsupportedError {
             return const <SSHKeyPair>[];
           }
         }(),
