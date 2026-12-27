@@ -317,6 +317,7 @@ class MonetizationState {
     this.activeOfferId,
     this.entitlementUpdatedAt,
     this.storeVerifiedAt,
+    this.storeVerifiedLifetime = false,
     this.storeWithdrawn = false,
     this.nearbyPro = false,
     this.lastError,
@@ -360,6 +361,10 @@ class MonetizationState {
 
   /// Most recent positive store check in this process, never a cached unlock.
   final DateTime? storeVerifiedAt;
+
+  /// True only when the verified transaction itself was a lifetime purchase.
+  /// The local lifetime label can outlive the store transaction.
+  final bool storeVerifiedLifetime;
 
   /// The store explicitly reported no purchase, even if local lifetime
   /// access is preserved. A failed query never sets this flag.
@@ -437,6 +442,7 @@ class MonetizationState {
     Object? activeOfferId = _unsetField,
     Object? entitlementUpdatedAt = _unsetField,
     Object? storeVerifiedAt = _unsetField,
+    bool? storeVerifiedLifetime,
     bool? storeWithdrawn,
     bool? nearbyPro,
     Object? lastError = _unsetField,
@@ -458,6 +464,7 @@ class MonetizationState {
         : entitlementUpdatedAt as DateTime?,
     nearbyPro: nearbyPro ?? this.nearbyPro,
     storeWithdrawn: storeWithdrawn ?? this.storeWithdrawn,
+    storeVerifiedLifetime: storeVerifiedLifetime ?? this.storeVerifiedLifetime,
     storeVerifiedAt: identical(storeVerifiedAt, _unsetField)
         ? this.storeVerifiedAt
         : storeVerifiedAt as DateTime?,

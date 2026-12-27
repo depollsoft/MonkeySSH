@@ -309,7 +309,10 @@ class MonetizationService {
     }
     if (!_isApplePlatform) return;
     await initialize();
-    if (!await _settings.getBool(SettingKeys.monetizationProUnlocked)) {
+    // A paired device may regain its subscription after a previous empty
+    // query cleared the local cache. Keep checking it on resume.
+    if (!await _settings.getBool(SettingKeys.monetizationProUnlocked) &&
+        await _settings.getString(SettingKeys.nearbySyncKey) == null) {
       return;
     }
     await _startAppleReconciliation(queryStore: true);
@@ -927,6 +930,17 @@ class MonetizationService {
         _state.activeProductId,
       );
       if (currentIsLifetime && !isLifetime) {
+        // Keep the local lifetime purchase, but share only the subscription
+        // StoreKit actually returned, with its original verification deadline.
+        _emit(
+          _state.copyWith(
+            isLoading: isStillLoading(),
+            storeVerifiedAt: DateTime.now(),
+            storeVerifiedLifetime: false,
+            storeWithdrawn: false,
+            lastError: null,
+          ),
+        );
         return MonetizationActionResult.success(successMessage);
       }
 
@@ -968,6 +982,7 @@ class MonetizationService {
           entitlementUpdatedAt: timestamp,
           storeWithdrawn: false,
           storeVerifiedAt: DateTime.now(),
+          storeVerifiedLifetime: isLifetime,
           lastError: null,
         ),
       );
@@ -1024,6 +1039,7 @@ class MonetizationService {
           isLoading: false,
           lastError: null,
           storeVerifiedAt: null,
+          storeVerifiedLifetime: false,
           storeWithdrawn: true,
         ),
       );
@@ -1044,6 +1060,7 @@ class MonetizationService {
         activeOfferId: null,
         entitlementUpdatedAt: null,
         storeVerifiedAt: null,
+        storeVerifiedLifetime: false,
         storeWithdrawn: true,
         lastError: null,
       ),
@@ -1284,6 +1301,7 @@ class MonetizationService {
           _state.copyWith(
             storeWithdrawn: false,
             storeVerifiedAt: DateTime.now(),
+            storeVerifiedLifetime: isLifetime,
           ),
         );
         return;
@@ -1301,6 +1319,7 @@ class MonetizationService {
           activeProductId: selected.productID,
           storeWithdrawn: false,
           storeVerifiedAt: DateTime.now(),
+          storeVerifiedLifetime: isLifetime,
           activeOfferId: isLifetime ? null : _state.activeOfferId,
         ),
       );

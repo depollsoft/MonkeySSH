@@ -449,6 +449,15 @@ class DeploymentContractsTest(unittest.TestCase):
         signer = self.workflows['sign-windows-desktop.yml']['jobs']['sign']
         self.assertIn('monkeyssh-update.exe', json.dumps(signer['steps']))
 
+    def test_desktop_releases_regenerate_production_plugin_registrants(self):
+        steps = self.workflows['release.yml']['jobs']['build-desktop']['steps']
+        builds = [s['run'] for s in steps if 'flutter build' in s.get('run', '')]
+        self.assertEqual(len(builds), 1)
+        builds.append((ROOT / 'scripts/build_direct_macos.sh').read_text())
+        for script in builds:
+            self.assertIn('--release', script)
+            self.assertNotIn('--no-pub', script)
+
     def test_desktop_signer_runs_without_a_checkout_or_cache(self):
         job = self.workflows['sign-windows-desktop.yml']['jobs']['sign']
         self.assertIn("github.event_name == 'release'", job['if'])

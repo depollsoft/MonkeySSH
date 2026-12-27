@@ -131,6 +131,7 @@ class NearbySyncController extends ChangeNotifier {
     if (_disposed) return;
     if (before?.storeWithdrawn != next?.storeWithdrawn ||
         before?.storeVerifiedAt != next?.storeVerifiedAt ||
+        before?.storeVerifiedLifetime != next?.storeVerifiedLifetime ||
         before?.activeProductId != next?.activeProductId) {
       unawaited(_network?.sync());
     }

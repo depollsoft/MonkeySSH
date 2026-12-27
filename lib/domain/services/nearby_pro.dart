@@ -125,7 +125,7 @@ class NearbyProSources {
     // present at least once a month, just like a subscription source.
     final until = withdrawn
         ? 0
-        : state.isLifetimeUnlocked
+        : state.storeVerifiedLifetime
         ? _clock + _month.inMilliseconds
         : verified!.add(_month).millisecondsSinceEpoch;
     if (until == (previous?.until ?? 0) ||

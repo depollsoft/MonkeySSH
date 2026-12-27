@@ -15,6 +15,46 @@ import '../../helpers/permission_channel_test_helper.dart';
 import 'acp_notification_location_cases.dart';
 import 'acp_notification_target_cases.dart';
 
+class _DesktopNotifications extends Fake
+    implements FlutterLocalNotificationsPlugin {
+  bool ready = false;
+  bool launchQueried = false;
+  bool canInitialize = true;
+  NotificationDetails? shown;
+
+  @override
+  Future<bool?> initialize({
+    required InitializationSettings settings,
+    DidReceiveNotificationResponseCallback? onDidReceiveNotificationResponse,
+    DidReceiveBackgroundNotificationResponseCallback?
+    onDidReceiveBackgroundNotificationResponse,
+  }) async => ready = canInitialize;
+
+  @override
+  Future<NotificationAppLaunchDetails?>
+  getNotificationAppLaunchDetails() async {
+    launchQueried = true;
+    if (!ready) throw StateError('Plugin is not initialized');
+    return null;
+  }
+
+  @override
+  T? resolvePlatformSpecificImplementation<
+    T extends FlutterLocalNotificationsPlatform
+  >() => null;
+
+  @override
+  Future<void> show({
+    required int id,
+    String? title,
+    String? body,
+    NotificationDetails? notificationDetails,
+    String? payload,
+  }) async {
+    shown = notificationDetails;
+  }
+}
+
 /// Registers tests from local_notification_service_test.dart.
 void registerDomainServicesLocalNotificationServiceTests() {
   group('local_notification_service', () {
@@ -22,6 +62,45 @@ void registerDomainServicesLocalNotificationServiceTests() {
       TestWidgetsFlutterBinding.ensureInitialized();
       // Unit tests do not run the native plugin registrant.
       AndroidFlutterLocalNotificationsPlugin.registerWith();
+
+      test('Windows initializes before querying launch details', () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        final plugin = _DesktopNotifications();
+        final service = LocalNotificationService(plugin: plugin);
+        addTearDown(service.dispose);
+        expect(await service.initialize(), isTrue);
+        expect(plugin.ready, isTrue);
+        expect(plugin.launchQueried, isTrue);
+        final unavailable = _DesktopNotifications()..canInitialize = false;
+        final failed = LocalNotificationService(plugin: unavailable);
+        addTearDown(failed.dispose);
+        expect(await failed.initialize(), isFalse);
+        expect(unavailable.launchQueried, isFalse);
+      });
+
+      test(
+        'Linux suppresses sound for ordinary agent and tmux alerts',
+        () async {
+          debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+          addTearDown(() => debugDefaultTargetPlatformOverride = null);
+          final plugin = _DesktopNotifications();
+          final service = LocalNotificationService(plugin: plugin);
+          addTearDown(service.dispose);
+          await service.showTmuxAlert(
+            notificationId: 42,
+            title: 'Ready',
+            body: 'Done',
+            payload: const TmuxAlertNotificationPayload(
+              hostId: 7,
+              connectionId: 21,
+              tmuxSessionName: 'main',
+              windowIndex: 1,
+            ),
+          );
+          expect(plugin.shown?.linux?.suppressSound, isTrue);
+        },
+      );
 
       test(
         'terminal dispatch preserves permission and missing-plugin results',
@@ -1038,6 +1117,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
         expect(quiet.android?.importance, Importance.low);
         expect(quiet.android?.priority, Priority.low);
         expect(quiet.android?.playSound, isFalse);
+        expect(quiet.linux?.suppressSound, isTrue);
         expect(quiet.android?.silent, isTrue);
         expect(quiet.android?.timeoutAfter, 1250);
         expect(quiet.iOS?.presentSound, isFalse);
@@ -1054,6 +1134,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
         expect(critical.android?.importance, Importance.max);
         expect(critical.android?.priority, Priority.max);
         expect(critical.android?.playSound, isTrue);
+        expect(critical.linux?.suppressSound, isFalse);
         expect(critical.iOS?.presentSound, isTrue);
         expect(critical.iOS?.interruptionLevel, InterruptionLevel.active);
 

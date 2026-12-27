@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:async/async.dart';
+import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 
@@ -200,6 +201,9 @@ class NearbyGroup {
       // Bump the schema before changing portable columns or merge units.
       // Neither side reads credentials until the peer proves membership
       // and confirms it understands the complete library.
+      // A peer can send its remaining lifetimes as soon as it sees our
+      // proof. Include time spent receiving and processing its proof.
+      final proofStarted = clock.now();
       await send('proof', {
         'schema': schemaVersion,
         if (previewOnly) 'preview': true,
@@ -223,12 +227,11 @@ class NearbyGroup {
       final sharing = pro;
       NearbyProSources? previewSources;
       if (sharing != null && proof['p'] == 1) {
-        final start = DateTime.now();
         final sources = previewOnly ? NearbyProSources() : await sharing.read();
-        await send('sources', sources.toWire(DateTime.now()));
+        await send('sources', sources.toWire(clock.now()));
         final incoming = NearbyProSources.fromWire(
           await receive('sources', limit: 16384),
-          start,
+          proofStarted,
         );
         check();
         if (previewOnly) {

@@ -67,7 +67,7 @@ func (i installation) install(u *update) error {
 			return err
 		}
 		now, err := os.Lstat(i.image)
-		if err != nil || !os.SameFile(now, i.original) {
+		if err != nil || !os.SameFile(now, i.original) || !u.unchanged() {
 			return errInvalid
 		}
 		if err = os.Chmod(u.file, 0755); err != nil {

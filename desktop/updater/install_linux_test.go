@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,7 +29,17 @@ func TestAppImageReplacementIsAtomicAndRefusesStaleLaunchers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer old.Close()
-	u := &update{tag: "v2.0.0", file: filepath.Join(dir, "new")}
+	sum := sha256.Sum256([]byte("12345678AI\x02new"))
+	u := &update{tag: "v2.0.0", file: filepath.Join(dir, "new"), digest: sum[:]}
+	if err := os.WriteFile(u.file, []byte("altered"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.install(u); err == nil {
+		t.Fatal("accepted tampered image")
+	}
+	if b, err := os.ReadFile(file); err != nil || string(b) != "12345678AI\x02old" {
+		t.Fatal("changed installed image on error")
+	}
 	if err := os.WriteFile(u.file, []byte("12345678AI\x02new"), 0600); err != nil {
 		t.Fatal(err)
 	}

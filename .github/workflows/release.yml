@@ -458,7 +458,8 @@ jobs:
       - name: Build release from the published tag
         shell: bash
         run: |
-          flutter build "$TARGET" --release --no-pub --no-tree-shake-icons \
+          # A release build must regenerate native plugin registrants without dev dependencies.
+          flutter build "$TARGET" --release --no-tree-shake-icons \
             --dart-define=MONKEYSSH_DESKTOP_UPDATES=true \
             --build-name="$VERSION" --build-number="$BUILD_NUMBER"
 

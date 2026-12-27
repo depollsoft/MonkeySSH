@@ -16,6 +16,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
+import 'package:monkeyssh/domain/services/nearby_pro.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -2189,6 +2190,58 @@ void registerDomainServicesMonetizationServiceTests() {
               );
             },
           );
+
+          test(
+            'enrolled Apple device rediscovers a subscription after a lapse',
+            () async {
+              await settings.setString(SettingKeys.nearbySyncKey, 'paired');
+              when(() => inAppPurchase.restorePurchases())
+                  .thenAnswer((_) async {});
+              final service = await startWithCachedUnlock(
+                MonetizationProductIds.iosMonthlyProd,
+              );
+              expect(service.currentState.isProUnlocked, isFalse);
+              final restored = acceptedPurchase(
+                MonetizationProductIds.iosMonthlyProd,
+                status: PurchaseStatus.restored,
+              );
+              when(() => inAppPurchase.restorePurchases())
+                  .thenAnswer((_) async {
+                    purchaseController.add([restored]);
+                  });
+              await service.refreshStoreEntitlement();
+              expect(service.currentState.storeVerifiedAt, isNotNull);
+              expect(service.currentState.storeWithdrawn, isFalse);
+              expect(
+                await settings.getBool(SettingKeys.monetizationProUnlocked),
+                isTrue,
+              );
+            },
+          );
+
+          test('a restored subscription shares only its remaining month when lifetime is cached', () async {
+            final restored = acceptedPurchase(
+              MonetizationProductIds.iosMonthlyProd,
+              status: PurchaseStatus.restored,
+            );
+            when(() => inAppPurchase.restorePurchases()).thenAnswer((_) async {
+              purchaseController.add([restored]);
+            });
+            final service = await startWithCachedUnlock(
+              MonetizationProductIds.iosProLifetimeProd,
+            );
+            final state = service.currentState;
+            expect(state.isLifetimeUnlocked, isTrue);
+            expect(state.storeVerifiedAt, isNotNull);
+            final later = state.storeVerifiedAt!.add(const Duration(days: 12));
+            final grants = NearbyProSources()
+              ..observe(later)
+              ..publish('12345678-0000-4000-8000-000000000001', state);
+            expect(
+              grants.sharedUntil()!.millisecondsSinceEpoch,
+              later.add(const Duration(days: 18)).millisecondsSinceEpoch,
+            );
+          });
 
           test('startup keeps a subscription StoreKit still lists', () async {
             final restored = _purchase(

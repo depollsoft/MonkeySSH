@@ -177,6 +177,10 @@ type update struct {
 
 // The user may keep the app open for days between verification and installation.
 func (u *update) unchanged() bool {
+	info, err := os.Lstat(u.file)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
 	f, err := os.Open(u.file)
 	if err != nil {
 		return false

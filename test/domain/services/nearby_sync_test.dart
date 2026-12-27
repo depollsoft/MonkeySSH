@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:bonsoir/bonsoir.dart';
+import 'package:clock/clock.dart';
 import 'package:drift/drift.dart' hide isNotNull, isNull;
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
@@ -164,6 +165,8 @@ Future<void> _exchange(
   _Device b, {
   bool failCommit = false,
   void Function()? onPaused,
+  void Function()? clientAuthenticated,
+  Clock? clientClock,
   NearbyProExchange? clientPro,
   NearbyProExchange? serverPro,
   int schema = 1,
@@ -176,19 +179,26 @@ Future<void> _exchange(
   final name = NearbyGroup(b.code).advertise();
   try {
     await Future.wait([
-      (preview == null
-              ? NearbyGroup(a.code, pro: clientPro)
-              : NearbyGroup.preview(a.code, pro: clientPro))
-          .exchange(
-            client,
-            initiator: true,
-            onPaused: onPaused,
-            advertisement: name,
-            snapshot: a.snapshot,
-            accept: preview == null ? a.accept : (data) async => preview(data),
-            active: () => true,
-            proofTimeout: const Duration(seconds: 30),
-          ),
+      withClock(
+        clientClock ?? clock,
+        () =>
+            (preview == null
+                    ? NearbyGroup(a.code, pro: clientPro)
+                    : NearbyGroup.preview(a.code, pro: clientPro))
+                .exchange(
+                  client,
+                  initiator: true,
+                  onPaused: onPaused,
+                  onAuthenticated: clientAuthenticated,
+                  advertisement: name,
+                  snapshot: a.snapshot,
+                  accept: preview == null
+                      ? a.accept
+                      : (data) async => preview(data),
+                  active: () => true,
+                  proofTimeout: const Duration(seconds: 30),
+                ),
+      ),
       NearbyGroup(b.code, pro: serverPro).exchange(
         server,
         initiator: false,
@@ -383,6 +393,48 @@ void main() {
           throwsFormatException,
         );
       }
+    });
+
+    test('only a verified lifetime transaction renews from presence alone', () {
+      final state = paid(start).copyWith(
+        activeProductId: MonetizationProductIds.iosProLifetimeProd,
+        storeVerifiedLifetime: true,
+      );
+      final sources = NearbyProSources()
+        ..observe(day(28))
+        ..publish(phone, state);
+      expect(sources.sharedUntil()!.isAtSameMomentAs(day(58)), isTrue);
+    });
+
+    test('proof processing delay cannot extend a relayed deadline', () async {
+      var now = start;
+      final source = NearbyProSources()
+        ..observe(start)
+        ..publish(phone, paid(start));
+      final relay = NearbyProSources();
+      await withClock(
+        Clock.fixed(start),
+        () => _exchange(
+          a,
+          b,
+          clientClock: Clock(() => now),
+          clientAuthenticated: () => now = day(1),
+          clientPro: (
+            read: () async => relay,
+            receive: (peer) async => relay.merge(peer),
+            allowed: () => true,
+          ),
+          serverPro: (
+            read: () async => source,
+            receive: (_) async {},
+            allowed: () => true,
+          ),
+        ),
+      );
+      expect(
+        relay.sharedUntil()?.millisecondsSinceEpoch,
+        day(30).millisecondsSinceEpoch,
+      );
     });
 
     test('real sockets carry a purchase through a relay, then stop both libraries on revocation', () async {

@@ -21,7 +21,8 @@ mkdir -p build/direct
 export FLUTTER_XCODE_CODE_SIGNING_ALLOWED=NO
 export FLUTTER_XCODE_ONLY_ACTIVE_ARCH=NO
 export FLUTTER_XCODE_ARCHS="arm64 x86_64"
-flutter build macos --release --no-pub --no-tree-shake-icons \
+# Let Flutter regenerate the release registrant without development plugins.
+flutter build macos --release --no-tree-shake-icons \
   --build-name="$version" --build-number="$number" \
   --dart-define=MONKEYSSH_DIRECT_MAC=true \
   --dart-define=MONKEYSSH_DESKTOP_UPDATES=true

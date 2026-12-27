@@ -112,6 +112,7 @@ NotificationDetails buildTerminalNotificationDetails({
   );
   return NotificationDetails(
     android: androidDetails,
+    linux: LinuxNotificationDetails(suppressSound: !playsSound),
     iOS: darwinDetails,
     macOS: darwinDetails,
   );
@@ -1534,6 +1535,7 @@ class LocalNotificationService {
         onlyAlertOnce: true,
         subText: subtitle,
       ),
+      linux: const LinuxNotificationDetails(suppressSound: true),
       iOS: darwinDetails,
       macOS: darwinDetails,
     );
@@ -1597,6 +1599,13 @@ class LocalNotificationService {
           requestSoundPermission: false,
         ),
       );
+      // Windows rejects the launch query until initialization has completed.
+      final initialized = await _plugin.initialize(
+        settings: initializationSettings,
+        onDidReceiveNotificationResponse: _handleNotificationResponse,
+      );
+      if (initialized == false) return false;
+
       // Linux handles taps while running, but has no launch-details API.
       final launchDetails = defaultTargetPlatform == TargetPlatform.linux
           ? null
@@ -1610,11 +1619,6 @@ class LocalNotificationService {
       );
       _launchAcpNotification = AcpNotificationPayload.decode(launchPayload);
       _launchPushPayload = decodePushTapPayload(launchPayload);
-
-      await _plugin.initialize(
-        settings: initializationSettings,
-        onDidReceiveNotificationResponse: _handleNotificationResponse,
-      );
 
       final androidImplementation = _plugin
           .resolvePlatformSpecificImplementation<
