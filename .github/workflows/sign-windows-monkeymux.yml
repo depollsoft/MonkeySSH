@@ -6,6 +6,10 @@ name: Sign Windows MonkeyMux helpers
 # with scripts/windows_monkeymux_signing.py. See docs/monkeymux-assets.md.
 on:
   workflow_call:
+    outputs:
+      signing-environment:
+        description: Environment authorized for this source and event
+        value: ${{ jobs.authorize.outputs.environment }}
     inputs:
       source-ref:
         required: true
