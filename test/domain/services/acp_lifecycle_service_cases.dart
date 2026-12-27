@@ -468,6 +468,40 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     }
 
     test(
+      'closing a restored window also closes its unadopted chat on Home',
+      () async {
+        final key = await startSession(hostId: 1);
+        await manager.detachSession(
+          key,
+          reason: AcpDetachReason.connectionLost,
+        );
+        focusedBridge = key.bridge;
+        cachedBridge = key.bridgeId;
+        windows
+          ..add(
+            MonkeyMuxSessionWindowState(
+              hostId: 1,
+              sessionName: 'work',
+              connectionId: 2,
+              bridgeOwners: {key.bridgeId: 'restored', 'restored': 'restored'},
+            ),
+          )
+          ..add(
+            const MonkeyMuxSessionWindowState(
+              hostId: 1,
+              sessionName: 'work',
+              connectionId: 2,
+              closedBridgeIds: {'restored'},
+            ),
+          );
+        await _pump();
+        expect(manager.state.byKeyValue(key.value), isNull);
+        expect(focusedBridge, isNull);
+        expect(connector.stoppedBridges, isEmpty);
+      },
+    );
+
+    test(
       'a stale ancestor cannot report the restored window missing',
       () async {
         final key = await startSession(hostId: 1);

@@ -206,11 +206,37 @@ class MonkeyMuxWindowTracker {
   // Each missing bridge can have several witnesses. A new list supersedes
   // only that connection's report. Keep the daemon ID for close routing.
   final _omissions = <(int, String, String), Map<int, String?>>{};
+  final _revisions = <(int, String, String), (int?, int?)>{};
+
+  // Connection-local layout filtering cannot order two observers of the
+  // same server. Compare structural revisions first, then state within one
+  // layout, just as MonkeyMuxWindowLayoutController does.
+  bool _acceptList(MonkeyMuxSessionWindowState list) {
+    final server = list.serverId;
+    final order = list.orderRevision;
+    final revision = list.stateRevision;
+    if (server == null || (order == null && revision == null)) return true;
+    final key = (list.hostId, list.sessionName, server);
+    final (lastOrder, lastState) = _revisions[key] ?? (null, null);
+    final changedOrder =
+        order != null && lastOrder != null && order != lastOrder;
+    if (changedOrder
+        ? order < lastOrder
+        : revision != null && lastState != null && revision < lastState) {
+      return false;
+    }
+    _revisions[key] = (
+      order ?? lastOrder,
+      revision ?? (changedOrder ? null : lastState),
+    );
+    return true;
+  }
 
   /// Includes explicit closes and those inferred from complete window lists.
   Stream<MonkeyMuxSessionWindowState> get states => _updates.stream;
 
   void _onState(MonkeyMuxSessionWindowState state) {
+    if (state.bridgeOwners != null && !_acceptList(state)) return;
     final workspace = (state.hostId, state.sessionName);
     final known = _windowBridges.putIfAbsent(
       workspace,
@@ -221,6 +247,10 @@ class MonkeyMuxWindowTracker {
     if (retained == null) {
       // A confirmed close command or window_removed is authoritative.
       closed.addAll(state.closedBridgeIds);
+      for (final MapEntry(key: id, value: owner) in known.entries) {
+        // A device on Home may still track the chat by its former ID.
+        if (state.closedBridgeIds.contains(owner)) closed.add(id);
+      }
     } else {
       // A list only proves that this connection lost the window ID.
       // Check its bridge against other connections and restored windows,
@@ -249,8 +279,18 @@ class MonkeyMuxWindowTracker {
         final key = (state.hostId, state.sessionName, id);
         if (presentOwners.contains(owner)) {
           final reporters = _omissions[key];
-          reporters?.remove(state.connectionId);
-          if (reporters != null && reporters.isEmpty) _omissions.remove(key);
+          if (reporters == null) continue;
+          // A current versioned list supersedes earlier omissions from
+          // every connection to this daemon, even if they remain cached.
+          reporters.removeWhere(
+            (connection, server) =>
+                connection == state.connectionId ||
+                (server != null &&
+                    server == state.serverId &&
+                    (state.orderRevision != null ||
+                        state.stateRevision != null)),
+          );
+          if (reporters.isEmpty) _omissions.remove(key);
         } else if (!_isListed(state.hostId, id)) {
           closed.add(id);
         } else if (state.connectionId case final connection?) {
@@ -275,6 +315,8 @@ class MonkeyMuxWindowTracker {
         sessionName: state.sessionName,
         connectionId: state.connectionId,
         serverId: state.serverId,
+        orderRevision: state.orderRevision,
+        stateRevision: state.stateRevision,
         liveWindowIds: state.liveWindowIds,
         bridgeOwners: retained,
         closedWindowIds: state.closedWindowIds,
@@ -330,6 +372,8 @@ class MonkeyMuxSessionWindowState {
     required this.sessionName,
     this.connectionId,
     this.serverId,
+    this.orderRevision,
+    this.stateRevision,
     this.liveWindowIds,
     this.bridgeOwners,
     this.repeatedList = false,
@@ -349,6 +393,12 @@ class MonkeyMuxSessionWindowState {
 
   /// Daemon that reported the change, if known to the source connection.
   final String? serverId;
+
+  /// Structural revision of this complete list within [serverId].
+  final int? orderRevision;
+
+  /// Revision including non-structural changes within [serverId].
+  final int? stateRevision;
 
   /// When non-null, the complete authoritative set of open window ids in this
   /// session. Any notification for another window of this session is stale.
@@ -4019,6 +4069,8 @@ class MonkeyMuxService
           sessionName: key.sessionName,
           connectionId: key.connectionId,
           serverId: state.layoutController.activeServerId,
+          orderRevision: orderRevision,
+          stateRevision: stateRevision,
           liveWindowIds: liveIds,
           bridgeOwners: bridgeOwners,
           repeatedList: !liveChanged && closedIds.isEmpty,

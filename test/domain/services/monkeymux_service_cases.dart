@@ -4962,82 +4962,97 @@ exit 17
         },
       );
 
-      for (final listedOld in [false, true]) {
-        test(
-          'an empty list after a peer restores a chat, old window previously listed $listedOld',
-          () async {
-            const old = '0123456789abcdef0123456789abcdef';
-            const restored = 'fedcba9876543210fedcba9876543210';
-            const first = 88904;
-            const second = 88905;
-            final connections = {first, second};
-            final installer = _MockMonkeyMuxInstaller();
-            final service = MonkeyMuxService(installer: installer);
-            final outputs = <int, StreamController<Uint8List>>{};
-            final tracker = MonkeyMuxWindowTracker(
-              isListed: (_, id) =>
-                  MonkeyMuxService.cachedWindowForAcpBridge(
-                    connections,
-                    id,
-                    includePrevious: true,
-                  ) !=
-                  null,
+      for (final scenario in [
+        'unchanged empty list',
+        'removed window ID',
+        'older order revision',
+        'older state revision',
+        'older omission followed by a newer live list',
+        'new daemon',
+      ]) {
+        test('window reconciliation across connections: $scenario', () async {
+          const old = '0123456789abcdef0123456789abcdef';
+          const restored = 'fedcba9876543210fedcba9876543210';
+          const first = 88904;
+          const second = 88905;
+          final connections = {first, second};
+          final installer = _MockMonkeyMuxInstaller();
+          final service = MonkeyMuxService(installer: installer);
+          final outputs = <int, StreamController<Uint8List>>{};
+          final tracker = MonkeyMuxWindowTracker(
+            isListed: (_, id) =>
+                MonkeyMuxService.cachedWindowForAcpBridge(
+                  connections,
+                  id,
+                  includePrevious: true,
+                ) !=
+                null,
+          );
+          addTearDown(tracker.dispose);
+          final states = <MonkeyMuxSessionWindowState>[];
+          addTearDown(tracker.states.listen(states.add).cancel);
+          for (final id in connections) {
+            final client = MockSshClient();
+            when(() => client.isClosed).thenReturn(false);
+            final session = _buildSession(client, connectionId: id);
+            when(
+              () => installer.ensureInstalled(
+                session,
+                priority: any(named: 'priority'),
+              ),
+            ).thenAnswer((_) async => _fakeInstallation);
+            final output = outputs[id] = StreamController<Uint8List>();
+            final control = _buildSilentControlSession(output);
+            when(() => client.execute(any(), pty: any(named: 'pty')))
+                .thenAnswer((_) async => control);
+            addTearDown(() => service.clearCache(id));
+            addTearDown(
+              service.watchWindowChanges(session, 'work').listen((_) {}).cancel,
             );
-            addTearDown(tracker.dispose);
-            final states = <MonkeyMuxSessionWindowState>[];
-            addTearDown(tracker.states.listen(states.add).cancel);
-            for (final id in connections) {
-              final client = MockSshClient();
-              when(() => client.isClosed).thenReturn(false);
-              final session = _buildSession(client, connectionId: id);
-              when(
-                () => installer.ensureInstalled(
-                  session,
-                  priority: any(named: 'priority'),
-                ),
-              ).thenAnswer((_) async => _fakeInstallation);
-              final output = outputs[id] = StreamController<Uint8List>();
-              final control = _buildSilentControlSession(output);
-              when(() => client.execute(any(), pty: any(named: 'pty')))
-                  .thenAnswer((_) async => control);
-              addTearDown(() => service.clearCache(id));
-              addTearDown(
-                service
-                    .watchWindowChanges(session, 'work')
-                    .listen((_) {})
-                    .cancel,
-              );
-            }
+          }
+          await pumpEventQueue();
+
+          Future<void> report(
+            int connection, {
+            String? bridge,
+            int? revision,
+            String server = 'daemon',
+          }) async {
+            final frame = jsonEncode({
+              'type': 'window_list',
+              'status': 'ok',
+              'serverId': server,
+              if (revision != null) ...{
+                'orderRevision': scenario == 'older state revision'
+                    ? 1
+                    : revision,
+                'stateRevision': revision,
+              },
+              'windows': [
+                if (bridge != null)
+                  {
+                    ..._fakeWindowJson,
+                    'id': '@1',
+                    'index': 0,
+                    'nativeAcpBridgeId': bridge,
+                    if (bridge == restored) 'nativeAcpPreviousBridgeIds': [old],
+                  },
+              ],
+            });
+            outputs[connection]!.add(
+              Uint8List.fromList(utf8.encode('$frame\n')),
+            );
             await pumpEventQueue();
+          }
 
-            Future<void> report(int connection, [String? bridge]) async {
-              final frame = jsonEncode({
-                'type': 'window_list',
-                'status': 'ok',
-                'windows': [
-                  if (bridge != null)
-                    {
-                      ..._fakeWindowJson,
-                      'id': '@1',
-                      'index': 0,
-                      'nativeAcpBridgeId': bridge,
-                      if (bridge == restored)
-                        'nativeAcpPreviousBridgeIds': [old],
-                    },
-                ],
-              });
-              outputs[connection]!.add(
-                Uint8List.fromList(utf8.encode('$frame\n')),
-              );
-              await pumpEventQueue();
-            }
-
-            await report(second, old);
-            await report(first, listedOld ? old : null);
-            await report(second, restored);
+          final listedOld = scenario == 'removed window ID';
+          final unversioned = listedOld || scenario == 'unchanged empty list';
+          if (unversioned) {
+            await report(second, bridge: old);
+            await report(first, bridge: listedOld ? old : null);
+            await report(second, bridge: restored);
             expect(states, hasLength(3));
             await report(first);
-            expect(states.expand((state) => state.closedBridgeIds), isEmpty);
             if (listedOld) {
               expect(states.last.closedWindowIds, {'@1'});
             } else {
@@ -5047,20 +5062,37 @@ exit 17
                 reason: 'no duplicate update for the UI',
               );
             }
-            connections.remove(second);
-            tracker.handleSessionEvent(
-              const ActiveSessionDisconnectedEvent(
-                hostId: 1,
-                connectionId: second,
-                explicit: false,
-              ),
+          } else if (scenario ==
+              'older omission followed by a newer live list') {
+            await report(second, bridge: old, revision: 1);
+            await report(first, revision: 2);
+            await report(second, bridge: old, revision: 3);
+          } else {
+            await report(first, revision: 1);
+            await report(second, bridge: old, revision: 2);
+            await report(
+              first,
+              revision: 1,
+              server: scenario == 'new daemon' ? 'next' : 'daemon',
             );
-            expect(
-              states.expand((state) => state.closedBridgeIds),
-              unorderedEquals([old, restored]),
-            );
-          },
-        );
+          }
+          expect(states.expand((state) => state.closedBridgeIds), isEmpty);
+          connections.remove(second);
+          tracker.handleSessionEvent(
+            const ActiveSessionDisconnectedEvent(
+              hostId: 1,
+              connectionId: second,
+              explicit: false,
+            ),
+          );
+          expect(
+            states.expand((state) => state.closedBridgeIds),
+            unorderedEquals([
+              if (unversioned || scenario == 'new daemon') old,
+              if (unversioned) restored,
+            ]),
+          );
+        });
       }
 
       test('emits sessionWindowStates for initial lists, window_removed, and missing windows', () async {
