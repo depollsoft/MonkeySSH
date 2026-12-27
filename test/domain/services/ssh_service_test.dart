@@ -8708,6 +8708,57 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
     }
 
+    test('a project adopts an unused restored connection and shares it with siblings', () async {
+      final host = _automaticForwardHost(enabled: false).copyWith(
+        projectDirectories: const Value(
+          '[{"name":"app","directory":"/app"},{"name":"api","directory":"/api"}]',
+        ),
+      );
+      final repository = MockHostRepository();
+      when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+      when(() => repository.updateLastConnected(host.id))
+          .thenAnswer((_) async => true);
+      final service = _CapturingSshService(
+        hostRepository: repository,
+        keyRepository: null,
+      );
+      addTearDown(service.disconnectAll);
+      final client = MockSshClient();
+      when(client.close).thenAnswer((_) async {});
+      when(() => client.isClosed).thenReturn(false);
+      service.result = SshConnectionResult(success: true, client: client);
+      final restored = await service.connectToHost(
+        host.id,
+        cancellationToken: SshConnectionCancellationToken.forAutoRestore(
+          expectedHostIdentity: computeOpenHostRestoreIdentity(host),
+        ),
+      );
+      expect(restored.success, isTrue);
+      final session = service.getSession(restored.connectionId!)!;
+      expect(session.project, isNull);
+      // Any additional SSH handshake would now fail.
+      service.result = const SshConnectionResult(success: false);
+      Future<SshConnectionResult> open(String name) => service.connectToHost(
+        host.id,
+        cancellationToken: SshConnectionCancellationToken(projectName: name),
+      );
+      session.remoteMuxSessionName = 'elsewhere';
+      expect((await open('app')).success, isFalse);
+      session.remoteMuxSessionName = null;
+      final api = await open('api');
+      expect(api.connectionId, restored.connectionId);
+      expect(api.reusedConnection, isTrue);
+      expect(session.loginDirectory, '/api');
+      final app = await open('app');
+      expect(app.success, isTrue);
+      expect(app.connectionId, isNot(api.connectionId));
+      expect(service.getSessionsForHost(host.id), hasLength(2));
+      await api.closeAll();
+      verifyNever(client.close);
+      await app.closeAll();
+      verify(client.close).called(1);
+    });
+
     test('projects do not reuse changed credentials, closed clients or ordinary connections', () async {
       var host = _automaticForwardHost(enabled: false).copyWith(
         password: const Value('old'),

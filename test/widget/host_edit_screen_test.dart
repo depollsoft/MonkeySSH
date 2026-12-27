@@ -875,6 +875,33 @@ void main() {
       });
     }
 
+    testWidgets(
+      'switching to tmux requires fixing incompatible project names',
+      (tester) async {
+        final harness = await _pumpHostCreateScreen(tester);
+        await _fillRequiredHostFields(tester);
+        await tester.ensureVisible(find.text('Add project'));
+        await tester.tap(find.text('Add project'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.enterText(
+          find.byKey(const Key('project-directory')),
+          '/src/v1.2',
+        );
+        await tester.enterText(
+          find.byKey(const Key('project-workspace')),
+          'v1.2',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await _selectStartupMode(tester, 'tmux');
+        await _tapBottomSave(tester);
+        expect(harness.hostRepository.insertedHost, isNull);
+        expect(find.textContaining('Rename “v1.2”'), findsOneWidget);
+      },
+    );
+
     testWidgets('choosing MonkeyMux names the workspace after the label', (
       tester,
     ) async {

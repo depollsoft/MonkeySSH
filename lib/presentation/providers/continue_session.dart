@@ -130,12 +130,8 @@ extension ContinueIdentity on ContinueTarget {
   bool canAdoptRestoredConnection(Host host, SshSession session) =>
       connection == null &&
       durable &&
-      session.isAutoRestored &&
-      matchesContinueHost(host, session) &&
-      session.terminal == null &&
-      session.resumableShell == null &&
-      session.remoteMuxSessionName == null &&
-      session.activeNativeAcpSessionKey == null;
+      session.isUnclaimedRestore &&
+      matchesContinueHost(host, session);
 
   /// Reconnect to the same remote work after the original transport died.
   ContinueTarget get detached => (

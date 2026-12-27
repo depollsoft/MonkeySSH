@@ -1906,20 +1906,23 @@ class SshService {
   int _nextConnectionId = 1;
   final _projectOpens = KeyedTaskGate<int>();
 
-  _ProjectTransport? _findProjectTransport(
+  SshSession? _findProjectSession(
     int hostId,
     String identity,
     SshConnectionConfig config,
   ) {
     for (final session in _sessions.values) {
       if (session._projectTransport != null &&
+          (session.project != null ||
+              (session.isUnclaimedRestore &&
+                  !session.clipboardAccessSuspended)) &&
           session.hostId == hostId &&
           session.connectedHostIdentity == identity &&
           !session.isClosing &&
           !session._transportLost &&
           !session._isClientClosed &&
           session.config._sameTransport(config)) {
-        return session._projectTransport;
+        return session;
       }
     }
     return null;
@@ -1955,7 +1958,10 @@ class SshService {
       return await cancellationToken.guard(
         _projectOpens.run(hostId, open),
         onAbandonedValue: (result) {
-          if (result.connectionId case final id?) unawaited(disconnect(id));
+          if (result.connectionId case final id?
+              when !result.reusedConnection) {
+            unawaited(disconnect(id));
+          }
         },
       );
     } on SshConnectionCancelledException {
@@ -2102,10 +2108,31 @@ class SshService {
           name == null || cancellationToken!.deferAutomaticForwarding
           ? null
           : host.projects.where((entry) => entry.name == name).firstOrNull;
-      final pool = project != null;
-      final shared = pool
-          ? _findProjectTransport(hostId, connectedHostIdentity, config)
-          : null;
+      // A restored login remains unassigned until a project or a continuation
+      // opens it. Only project opens may claim it, under the per-host gate and
+      // after checking the same identity and credentials as a shared login.
+      final existing = project == null
+          ? null
+          : _findProjectSession(hostId, connectedHostIdentity, config);
+      if (existing != null && existing.isUnclaimedRestore) {
+        existing
+          .._project = project
+          .._projectBackend = host.projectBackend
+          .._notifyMetadataChanged();
+        return SshConnectionResult(
+          success: true,
+          connectionId: existing.connectionId,
+          client: existing.client,
+          dependentClients: existing.dependentClients,
+          reusedConnection: true,
+          releaseSession: () => disconnect(existing.connectionId),
+        );
+      }
+      final pool =
+          project != null ||
+          (cancellationToken?.isAutoRestore == true &&
+              host.projects.isNotEmpty);
+      final shared = existing?._projectTransport;
       final result =
           shared?.result ??
           await connect(
@@ -4560,13 +4587,15 @@ class SshSession {
     this.terminalThemeDarkId,
     this.terminalFontSize,
     this.connectedHostIdentity,
-    this.project,
-    this.projectBackend,
+    HostProject? project,
+    RemoteMuxBackend? projectBackend,
     this.isAutoRestored = false,
     bool clipboardSharingEnabled = false,
     bool localClipboardReadEnabled = false,
     String? monkeyMuxClientId,
-  }) : _clipboardSharingEnabled = clipboardSharingEnabled,
+  }) : _project = project,
+       _projectBackend = projectBackend,
+       _clipboardSharingEnabled = clipboardSharingEnabled,
        _localClipboardReadEnabled = localClipboardReadEnabled,
        monkeyMuxClientId =
            monkeyMuxClientId ?? _createMonkeyMuxClientId(connectionId),
@@ -4618,10 +4647,21 @@ class SshSession {
   final int hostId;
 
   /// The project this logical session was opened for, independent of later host edits.
-  final HostProject? project;
+  HostProject? get project => _project;
+  HostProject? _project;
 
   /// Null for a plain login shell.
-  final RemoteMuxBackend? projectBackend;
+  RemoteMuxBackend? get projectBackend => _projectBackend;
+  RemoteMuxBackend? _projectBackend;
+
+  /// A recovery login can be claimed only before anything has attached.
+  bool get isUnclaimedRestore =>
+      isAutoRestored &&
+      project == null &&
+      terminal == null &&
+      resumableShell == null &&
+      remoteMuxSessionName == null &&
+      activeNativeAcpSessionKey == null;
 
   /// Only plain shells set their directory at login. Muxes set it on creation.
   String? get loginDirectory =>
@@ -9105,30 +9145,31 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       );
       return const SshConnectionResult.userCancelled();
     }
+    void markReused(int existingConnectionId) {
+      // A reused session has no new handshake to settle the preparing state.
+      if (identical(_progressOwners[hostId], cancellationToken._progressKey)) {
+        _connectionAttempts.remove(hostId);
+        state = {...state};
+      }
+      DiagnosticsLogService.instance.info(
+        'ssh.active',
+        'reuse_connection',
+        fields: {'hostId': hostId, 'connectionId': existingConnectionId},
+      );
+      unawaited(_queueBackgroundStatusSync());
+      unawaited(
+        telemetry.logTerminalSessionStarted(
+          reusedConnection: true,
+          usedBackgroundService: false,
+        ),
+      );
+      unawaited(reconfigureAutomaticPortForwardingForHost(hostId));
+    }
+
     if (!forceNew) {
       final existingConnectionId = getPreferredConnectionForHost(hostId);
       if (existingConnectionId != null) {
-        // A reused session has no new handshake to settle the preparing state.
-        if (identical(
-          _progressOwners[hostId],
-          cancellationToken._progressKey,
-        )) {
-          _connectionAttempts.remove(hostId);
-          state = {...state};
-        }
-        DiagnosticsLogService.instance.info(
-          'ssh.active',
-          'reuse_connection',
-          fields: {'hostId': hostId, 'connectionId': existingConnectionId},
-        );
-        unawaited(_queueBackgroundStatusSync());
-        unawaited(
-          telemetry.logTerminalSessionStarted(
-            reusedConnection: true,
-            usedBackgroundService: false,
-          ),
-        );
-        unawaited(reconfigureAutomaticPortForwardingForHost(hostId));
+        markReused(existingConnectionId);
         return SshConnectionResult(
           success: true,
           connectionId: existingConnectionId,
@@ -9181,6 +9222,10 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
 
     if (result.success && result.connectionId != null) {
       final connectionId = result.connectionId!;
+      if (result.reusedConnection) {
+        markReused(connectionId);
+        return result;
+      }
       _connectionHostIds[connectionId] = hostId;
       // Publish the hold with this new connection, never while the host
       // lookup or SSH handshake is pending. A late cancellation disconnects

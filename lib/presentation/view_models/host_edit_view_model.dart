@@ -11,6 +11,7 @@ import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/tmux_state.dart';
@@ -422,6 +423,22 @@ class HostEditViewModel extends Notifier<HostEditState> {
                 ? 'Fix tmux session name to save this host'
                 : 'Fix MonkeyMux workspace name to save this host',
           );
+        }
+        if (draft.selectedStartupMode == HostStartupMode.tmux) {
+          for (final project in decodeHostProjects(draft.projectDirectories)) {
+            final issue = validateProjectName(
+              project.name,
+              const [],
+              backend: RemoteMuxBackend.tmux,
+            );
+            if (issue != null) {
+              return HostEditValidationIssue(
+                target: HostEditValidationTarget.tmuxSession,
+                message:
+                    'Rename “${project.name}” in Additional projects. $issue.',
+              );
+            }
+          }
         }
         return null;
       case HostStartupMode.agent:
