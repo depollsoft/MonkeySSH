@@ -348,19 +348,17 @@ class AuthService {
     // verification leaves this attempt charged, even across restarts.
     final next = count < _maxAttempts ? count + 1 : _maxAttempts;
     final at = pinRetry._now();
+    final wait = _waitSeconds[next];
+    pinRetry._showUntil(
+      wait == 0 ? 0 : at + wait * Duration.microsecondsPerSecond,
+    );
     await _saveAttempts(next, at);
     final inputHash = await _derivePinHash(
       pin: pin,
       salt: salt,
       iterations: pinRecord.iterations,
     );
-    if (!_constantTimeEquals(pinRecord.hash, inputHash)) {
-      final wait = _waitSeconds[next];
-      pinRetry._showUntil(
-        wait == 0 ? 0 : at + wait * Duration.microsecondsPerSecond,
-      );
-      return false;
-    }
+    if (!_constantTimeEquals(pinRecord.hash, inputHash)) return false;
     await _clearAttempts();
     return true;
   }

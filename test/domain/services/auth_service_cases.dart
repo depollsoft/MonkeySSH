@@ -305,6 +305,7 @@ void registerUnitAuthServiceTests() {
           });
           await expectLater(authService.verifyPin('123456'), throwsStateError);
           expect(saved[attempts], isNot(original));
+          expect(authService.pinRetry.secondsLeft, 30);
           expect(await service().verifyPin('123456'), isFalse);
         });
         test(
