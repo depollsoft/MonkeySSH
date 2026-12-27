@@ -429,6 +429,30 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       },
     );
 
+    test(
+      'a new block on a physical row ends the table even inside link-like text',
+      () {
+        const header = '| A | B |\n|---|---|\n';
+        final start = '$header${'| one | two |\n' * 9}';
+        final text =
+            '$start| a | [the\n# heading](a.md)\n${'plain text\n' * 60}';
+        final document = md.Document(
+          extensionSet: md.ExtensionSet.gitHubFlavored,
+        );
+        final nodes = document.parseLines(const LineSplitter().convert(text));
+        expect(nodes.whereType<md.Element>().map((e) => e.tag), [
+          'table',
+          'h1',
+          'p',
+        ]);
+        final split = splitAcpMarkdownForVirtualizationIncremental(
+          text,
+          targetChars: 64,
+        );
+        expect(split.chunks.last, isNot(contains(header)));
+      },
+    );
+
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(
         1200,

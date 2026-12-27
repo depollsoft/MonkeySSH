@@ -598,7 +598,10 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   }
 
   while (pos < normalizedSource.length) {
-    final newline = fenceMarker == null && html.active == null
+    // Markdown parses a table one physical row at a time. Link-like
+    // text cannot join rows or hide the block that ends the table.
+    final newline =
+        fenceMarker == null && html.active == null && tableHeader == null
         ? _lineBreakOutsideLinks(normalizedSource, pos, targetChars)
         : normalizedSource.indexOf('\n', pos);
     final String originalLine;
