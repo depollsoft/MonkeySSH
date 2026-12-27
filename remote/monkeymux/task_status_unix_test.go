@@ -103,13 +103,54 @@ func TestPendingTaskCannotSettle(t *testing.T) {
 	}
 }
 
+func TestFirstTaskReportCannotFollowAReplacement(t *testing.T) {
+	original := foregroundProcessGroupForWindow
+	t.Cleanup(func() { foregroundProcessGroupForWindow = original })
+	foregroundProcessGroupForWindow = func(w *muxWindow) int { return w.foregroundPid }
+	for _, change := range []string{"session", "process", "agent"} {
+		t.Run(change, func(t *testing.T) {
+			s := newMuxServer("replacement")
+			w := &muxWindow{id: "@1", envToken: "token", command: "codex", agentSessionID: "one", foregroundPid: 9}
+			s.windows = []*muxWindow{w}
+			token := s.terminalTaskInput(w.envToken)
+			if token == 0 {
+				t.Fatal("missing input generation")
+			}
+			req := controlMessage{
+				Type: "report_task_status", Orchestrator: true, WindowToken: w.envToken, TaskInput: token,
+				TaskReport: &taskReport{Status: "settled", Complete: true, Merged: true, NoFollowUp: true},
+			}
+			switch change {
+			case "session":
+				w.agentSessionID = "two"
+			case "process":
+				w.foregroundPid++
+			case "agent":
+				w.command = "claude"
+			}
+			s.handleTaskStatus(&controlClient{}, req)
+			if w.task.Status != "" {
+				t.Fatalf("replacement inherited %s", w.task.Status)
+			}
+			req.TaskInput = s.terminalTaskInput(w.envToken)
+			if req.TaskInput == token {
+				t.Fatal("replacement reused old generation")
+			}
+			s.handleTaskStatus(&controlClient{}, req)
+			if w.task.Status != "settled" {
+				t.Fatal("replacement's own report rejected")
+			}
+		})
+	}
+}
+
 func TestSettledTerminalExpiry(t *testing.T) {
 	original := foregroundProcessGroupForWindow
 	t.Cleanup(func() { foregroundProcessGroupForWindow = original })
 	foregroundProcessGroupForWindow = func(w *muxWindow) int { return w.foregroundPid }
 	s := newMuxServer("expiry")
 	now := time.Now()
-	task := windowTask{Status: "settled", SessionID: "abc", SettledAt: now.Add(-settledRetention).Unix(), processGroup: 9}
+	task := windowTask{Status: "settled", SessionID: "abc", SettledAt: now.Add(-settledRetention).Unix(), processGroup: 9, agentTool: "codex"}
 	w := &muxWindow{id: "@1", command: "codex", agentSessionID: "abc", foregroundPid: 9, task: task}
 	s.windows = []*muxWindow{w, {id: "@2", command: "zsh"}}
 	w.lastActivity = now

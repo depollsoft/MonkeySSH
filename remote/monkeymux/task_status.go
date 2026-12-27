@@ -40,6 +40,7 @@ type windowTask struct {
 	Input     uint64 `json:"input,omitempty"`
 	// A terminal can return to its shell or start a different agent.
 	processGroup int
+	agentTool    string
 	// Bounded by mouseReportPrefixLen. Kept only until the next input.
 	inputPrefix string
 	// The wheel timer for this prefix, even if the mouse mode changes.
@@ -82,8 +83,9 @@ func (c *orchestratorClient) toolReportTaskStatus(ctx context.Context, raw json.
 	return orchestratorJSONOutcome(map[string]any{"window": resp.Window.ID, "taskStatus": report.Status})
 }
 
-// A window token identifies the terminal. This generation identifies the
-// work before the next keystroke, even while the first report is in flight.
+// A window token identifies a terminal, which can outlive its agent.
+// Remember the owner from the start of the first report, before there is
+// any visible status. A replacement must obtain its own generation.
 func (s *muxServer) terminalTaskInput(token string) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -91,13 +93,23 @@ func (s *muxServer) terminalTaskInput(token string) uint64 {
 		if w.closed || w.closing || w.nativeAcpBridgeID != "" || w.envToken != token {
 			continue
 		}
+		group := w.foregroundProcessGroupLocked()
+		if w.taskInput != 0 && !w.task.belongsToTerminalLocked(w, group) {
+			s.resumeTaskLocked(w)
+		}
 		if w.taskInput == 0 {
 			s.nextTerminalTaskInput++
 			w.taskInput = s.nextTerminalTaskInput
+			w.task = windowTask{SessionID: w.agentSessionID, processGroup: group, agentTool: w.liveAgentToolForRestartLocked()}
 		}
 		return w.taskInput
 	}
 	return 0
+}
+
+func (task windowTask) belongsToTerminalLocked(w *muxWindow, group int) bool {
+	return task.SessionID == w.agentSessionID && task.processGroup == group &&
+		task.agentTool == w.liveAgentToolForRestartLocked()
 }
 
 func (s *muxServer) handleTaskStatus(client *controlClient, request controlMessage) {
@@ -146,10 +158,14 @@ func (s *muxServer) handleTaskStatus(client *controlClient, request controlMessa
 				client.sendError(request, errors.New("terminal input superseded the report"))
 				return
 			}
-			task.SessionID = w.agentSessionID
-			task.processGroup = w.foregroundProcessGroupLocked()
-			// A report must not swallow a still ambiguous Escape.
-			task.inputPrefix, task.inputFlushGen = w.task.inputPrefix, w.task.inputFlushGen
+			if !w.task.belongsToTerminalLocked(w, w.foregroundProcessGroupLocked()) {
+				s.resumeTaskLocked(w)
+				client.sendError(request, errors.New("the terminal agent has changed"))
+				return
+			}
+			// Keep the verified owner and any still ambiguous Escape.
+			task = w.task
+			task.Status, task.SettledAt = request.TaskReport.Status, 0
 		}
 		if task.Status == "settled" {
 			task.SettledAt = time.Now().Unix()
@@ -343,8 +359,8 @@ func (e taskExpiry) matchesLocked(s *muxServer, w *muxWindow) bool {
 	}
 	// Never retire a replacement process, an interactive shell or a busy
 	// terminal merely because the previous agent said it was done.
-	if w.interactiveShell || !w.agentResumableLocked() || w.agentSessionID != e.task.SessionID ||
-		e.task.processGroup <= 0 || w.foregroundProcessGroupLocked() != e.task.processGroup ||
+	if w.interactiveShell || !w.agentResumableLocked() || e.task.processGroup <= 0 ||
+		!e.task.belongsToTerminalLocked(w, w.foregroundProcessGroupLocked()) ||
 		e.now.Sub(w.lastActivity) < 5*time.Minute || w.terminalProgress != nil {
 		return false
 	}
