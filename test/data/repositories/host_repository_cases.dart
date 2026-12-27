@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/port_proxy_name.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -1118,6 +1119,56 @@ void registerHostRepositoryTests() {
           expect(staleHost.autoForwardPorts, isFalse);
         },
       );
+
+      test('adding a folder preserves concurrent edits and checks the destination again', () async {
+        final id = await repository.insert(
+          HostsCompanion.insert(
+            label: 'Studio',
+            hostname: 'studio.example.com',
+            username: 'demo',
+          ),
+        );
+        final original = (await repository.getById(id))!;
+        const api = (name: 'api', directory: '/src/api');
+        const app = (name: 'app', directory: '/src/app');
+        await repository.updateFields(
+          id,
+          HostsCompanion(
+            label: const Value('Studio 2'),
+            projectDirectories: Value(encodeHostProjects([api])),
+          ),
+        );
+        expect(
+          await repository.addProject(original, (
+            name: 'api',
+            directory: '/other',
+          )),
+          isFalse,
+        );
+        expect(
+          await repository.addProject(original, (
+            name: 'other',
+            directory: '/src/api',
+          )),
+          isFalse,
+        );
+        expect(await repository.addProject(original, app), isTrue);
+        final updated = (await repository.getById(id))!;
+        expect(updated.projects, [api, app]);
+        expect(updated.label, 'Studio 2');
+        await repository.updateFields(
+          id,
+          const HostsCompanion(hostname: Value('elsewhere.example.com')),
+        );
+        expect(
+          await repository.addProject(original, (
+            name: 'docs',
+            directory: '/docs',
+          )),
+          isFalse,
+        );
+        expect((await repository.getById(id))!.projects, [api, app]);
+      });
 
       test('updateFields ignores password changes', () async {
         const plaintextPassword = 'field-update-pass';

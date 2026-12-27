@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/port_proxy_name.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
@@ -478,6 +479,52 @@ class HostRepository {
         );
     return updatedRows > 0;
   }
+
+  /// Append to the latest project list so edits from another screen or
+  /// a sync group aren't overwritten while the folder sheet is open.
+  Future<bool> addProject(Host original, HostProject project) =>
+      _db.transaction(() async {
+        final host = await (_db.select(
+          _db.hosts,
+        )..where((h) => h.id.equals(original.id))).getSingleOrNull();
+        if (host == null ||
+            !host.supportsProjects ||
+            host.createdAt != original.createdAt ||
+            host.hostname != original.hostname ||
+            host.port != original.port ||
+            host.username != original.username ||
+            host.jumpHostId != original.jumpHostId ||
+            host.keyId != original.keyId ||
+            host.projectBackend != original.projectBackend ||
+            host.tmuxSessionName != original.tmuxSessionName) {
+          return false;
+        }
+        final entries = decodeHostProjects(host.projectDirectories);
+        final taken = [
+          if (host.tmuxSessionName != null) host.tmuxSessionName!.trim(),
+          for (final entry in entries) entry.name,
+        ];
+        if (validateProjectName(
+                  project.name,
+                  taken,
+                  backend: host.projectBackend,
+                ) !=
+                null ||
+            validateProjectDirectory(project.directory) != null ||
+            host.tmuxWorkingDirectory?.trim() == project.directory ||
+            entries.any((entry) => entry.directory == project.directory)) {
+          return false;
+        }
+        return updateFields(
+          host.id,
+          HostsCompanion(
+            projectDirectories: Value(
+              encodeHostProjects([...entries, project]),
+            ),
+            updatedAt: Value(DateTime.now()),
+          ),
+        );
+      });
 
   /// Enable or disable automatic forwarding of newly opened remote ports.
   Future<bool> setAutoForwardPorts(int id, {required bool enabled}) =>

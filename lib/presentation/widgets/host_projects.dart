@@ -86,15 +86,37 @@ class HostProjectTile extends StatelessWidget {
   }
 }
 
+/// A cancelled sheet returns null. A removed project returns a null entry.
+Future<({HostProject? project})?> showHostProjectEditor(
+  BuildContext context, {
+  required Iterable<String> taken,
+  required RemoteMuxBackend? backend,
+  HostProject? project,
+  String? folder,
+}) => showModalBottomSheet<({HostProject? project})>(
+  context: context,
+  useSafeArea: true,
+  isScrollControlled: true,
+  builder: (_) => _HostProjectEditor(
+    taken: taken,
+    backend: backend,
+    project: project,
+    folder: folder,
+  ),
+);
+
 /// Edits the extra projects in the current host draft.
-class HostProjectEditor extends StatefulWidget {
+class _HostProjectEditor extends StatefulWidget {
   /// Creates a project editor. A null [project] adds a new workspace.
-  const HostProjectEditor({
+  const _HostProjectEditor({
     required this.taken,
     required this.backend,
     this.project,
-    super.key,
+    this.folder,
   });
+
+  /// The folder selected in the remote file browser.
+  final String? folder;
 
   /// Other workspace names already used on this host.
   final Iterable<String> taken;
@@ -106,14 +128,16 @@ class HostProjectEditor extends StatefulWidget {
   final HostProject? project;
 
   @override
-  State<HostProjectEditor> createState() => _HostProjectEditorState();
+  State<_HostProjectEditor> createState() => _HostProjectEditorState();
 }
 
-class _HostProjectEditorState extends State<HostProjectEditor> {
+class _HostProjectEditorState extends State<_HostProjectEditor> {
   final _formKey = GlobalKey<FormState>();
-  late final _name = TextEditingController(text: widget.project?.name);
+  late final _name = TextEditingController(
+    text: widget.project?.name ?? _suggestName(widget.folder ?? ''),
+  );
   late final _directory = TextEditingController(
-    text: widget.project?.directory,
+    text: widget.project?.directory ?? widget.folder,
   );
   late bool _suggest = widget.project == null;
 
@@ -122,6 +146,20 @@ class _HostProjectEditorState extends State<HostProjectEditor> {
     _name.dispose();
     _directory.dispose();
     super.dispose();
+  }
+
+  String _suggestName(String value) {
+    final parts = value
+        .trim()
+        .split(RegExp(r'[/\\]'))
+        .where((part) => part.isNotEmpty);
+    return parts.isEmpty
+        ? ''
+        : suggestMuxSessionName(
+            label: parts.last,
+            hostname: '',
+            taken: widget.taken,
+          );
   }
 
   void _save() {
@@ -158,7 +196,8 @@ class _HostProjectEditorState extends State<HostProjectEditor> {
               TextFormField(
                 key: const Key('project-directory'),
                 controller: _directory,
-                autofocus: !editing,
+                autofocus: !editing && widget.folder == null,
+                readOnly: widget.folder != null,
                 autocorrect: false,
                 textInputAction: TextInputAction.next,
                 decoration: const InputDecoration(
@@ -167,18 +206,7 @@ class _HostProjectEditorState extends State<HostProjectEditor> {
                   prefixIcon: Icon(Icons.folder_outlined),
                 ),
                 onChanged: (value) {
-                  if (!_suggest) return;
-                  final parts = value
-                      .trim()
-                      .split(RegExp(r'[/\\]'))
-                      .where((part) => part.isNotEmpty);
-                  _name.text = parts.isEmpty
-                      ? ''
-                      : suggestMuxSessionName(
-                          label: parts.last,
-                          hostname: '',
-                          taken: widget.taken,
-                        );
+                  if (_suggest) _name.text = _suggestName(value);
                 },
                 validator: (value) => validateProjectDirectory(value!.trim()),
               ),

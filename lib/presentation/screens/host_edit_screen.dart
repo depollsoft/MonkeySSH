@@ -1138,20 +1138,16 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   }
 
   Future<void> _editProject([int? index]) async {
-    final result = await showModalBottomSheet<({HostProject? project})>(
-      context: context,
-      useSafeArea: true,
-      isScrollControlled: true,
-      builder: (context) => HostProjectEditor(
-        backend: _selectedStartupMode.remoteMuxBackend,
-        project: index == null ? null : _projects[index],
-        taken: [
-          if (_selectedStartupMode.usesRemoteMultiplexer)
-            _tmuxSessionController.text.trim(),
-          for (final (i, entry) in _projects.indexed)
-            if (i != index) entry.name,
-        ],
-      ),
+    final result = await showHostProjectEditor(
+      context,
+      backend: _selectedStartupMode.remoteMuxBackend,
+      project: index == null ? null : _projects[index],
+      taken: [
+        if (_selectedStartupMode.usesRemoteMultiplexer)
+          _tmuxSessionController.text.trim(),
+        for (final (i, entry) in _projects.indexed)
+          if (i != index) entry.name,
+      ],
     );
     if (!mounted || result == null) return;
     setState(() {
