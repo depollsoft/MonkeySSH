@@ -15,6 +15,7 @@ const (
 	sessionMetadataSchemaVersion = 1
 	sessionMetadataMaxEntries    = 500
 	sessionMetadataTTL           = 90 * 24 * time.Hour
+	maxWindowWorktreePaths       = 16
 )
 
 var (
@@ -23,8 +24,8 @@ var (
 	sessionMetadataNow = time.Now
 
 	// sessionMetadataStatePath is the per-user file mapping agent sessions to
-	// durable MonkeyMux metadata (such as the active git worktree), shared
-	// across workspaces so resumed sessions keep their state.
+	// durable MonkeyMux metadata (such as active git worktrees), shared across
+	// workspaces so resumed sessions keep their state.
 	sessionMetadataStatePath = func() (string, error) {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -39,19 +40,104 @@ type sessionMetadataKey struct {
 	sessionID string
 }
 
+func primaryWorktreePath(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	return paths[0]
+}
+
+func normalizeWorktreePaths(paths []string, legacyPrimary string) []string {
+	var raw []string
+	if len(paths) > 0 {
+		raw = paths
+	} else if trimmed := strings.TrimSpace(legacyPrimary); trimmed != "" {
+		raw = []string{trimmed}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, min(len(raw), maxWindowWorktreePaths))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" || strings.ContainsRune(trimmed, 0) || len(trimmed) > maxWorktreePathBytes {
+			continue
+		}
+		cleaned := filepath.Clean(trimmed)
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+		if len(out) >= maxWindowWorktreePaths {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func applyWindowWorktreeChange(existing []string, action, resolvedPath string) []string {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "clear":
+		return nil
+	case "remove":
+		if resolvedPath == "" || len(existing) == 0 {
+			return slices.Clone(existing)
+		}
+		target := filepath.Clean(resolvedPath)
+		kept := make([]string, 0, len(existing))
+		for _, p := range existing {
+			if filepath.Clean(p) != target {
+				kept = append(kept, p)
+			}
+		}
+		if len(kept) == 0 {
+			return nil
+		}
+		return kept
+	case "replace":
+		if resolvedPath == "" {
+			return nil
+		}
+		return []string{filepath.Clean(resolvedPath)}
+	default: // "add" or empty
+		if resolvedPath == "" {
+			return nil
+		}
+		target := filepath.Clean(resolvedPath)
+		out := make([]string, 0, min(len(existing)+1, maxWindowWorktreePaths))
+		out = append(out, target)
+		for _, p := range existing {
+			cleaned := filepath.Clean(p)
+			if cleaned == target {
+				continue
+			}
+			out = append(out, cleaned)
+			if len(out) >= maxWindowWorktreePaths {
+				break
+			}
+		}
+		return out
+	}
+}
+
 // sessionMetadataRecord stores durable metadata for one agent session.
 // Unknown JSON fields are retained across updates so older helpers do not drop
 // fields written by newer versions sharing the same schema version.
 type sessionMetadataRecord struct {
-	Tool         string
-	SessionID    string
-	WorktreePath string
-	UpdatedAt    int64
-	extra        map[string]json.RawMessage
+	Tool          string
+	SessionID     string
+	WorktreePaths []string
+	UpdatedAt     int64
+	extra         map[string]json.RawMessage
 }
 
 func (r sessionMetadataRecord) isEmpty() bool {
-	return strings.TrimSpace(r.WorktreePath) == "" && len(r.extra) == 0
+	return len(r.WorktreePaths) == 0 && len(r.extra) == 0
 }
 
 func (r *sessionMetadataRecord) UnmarshalJSON(data []byte) error {
@@ -60,6 +146,7 @@ func (r *sessionMetadataRecord) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	var out sessionMetadataRecord
+	var legacyWorktree string
 	for k, v := range raw {
 		switch k {
 		case "tool":
@@ -71,7 +158,11 @@ func (r *sessionMetadataRecord) UnmarshalJSON(data []byte) error {
 				return err
 			}
 		case "worktreePath":
-			if err := json.Unmarshal(v, &out.WorktreePath); err != nil {
+			if err := json.Unmarshal(v, &legacyWorktree); err != nil {
+				return err
+			}
+		case "worktreePaths":
+			if err := json.Unmarshal(v, &out.WorktreePaths); err != nil {
 				return err
 			}
 		case "updatedAt":
@@ -85,21 +176,25 @@ func (r *sessionMetadataRecord) UnmarshalJSON(data []byte) error {
 			out.extra[k] = append(json.RawMessage(nil), v...)
 		}
 	}
+	out.WorktreePaths = normalizeWorktreePaths(out.WorktreePaths, legacyWorktree)
 	*r = out
 	return nil
 }
 
 func (r sessionMetadataRecord) MarshalJSON() ([]byte, error) {
-	out := make(map[string]any, len(r.extra)+4)
+	out := make(map[string]any, len(r.extra)+5)
 	for k, v := range r.extra {
 		out[k] = v
 	}
 	out["tool"] = r.Tool
 	out["sessionId"] = r.SessionID
-	if trimmed := strings.TrimSpace(r.WorktreePath); trimmed != "" {
-		out["worktreePath"] = trimmed
+	normalized := normalizeWorktreePaths(r.WorktreePaths, "")
+	if len(normalized) > 0 {
+		out["worktreePath"] = normalized[0]
+		out["worktreePaths"] = normalized
 	} else {
 		delete(out, "worktreePath")
+		delete(out, "worktreePaths")
 	}
 	out["updatedAt"] = r.UpdatedAt
 	return json.Marshal(out)
@@ -168,13 +263,9 @@ func pruneSessionMetadata(state *sessionMetadataFile, now time.Time) {
 		if entry.UpdatedAt <= 0 || now.Sub(time.Unix(entry.UpdatedAt, 0)) > sessionMetadataTTL {
 			continue
 		}
-		wt := strings.TrimSpace(entry.WorktreePath)
-		if strings.ContainsRune(wt, 0) || len(wt) > maxWorktreePathBytes {
-			wt = ""
-		}
 		entry.Tool = key.tool
 		entry.SessionID = key.sessionID
-		entry.WorktreePath = wt
+		entry.WorktreePaths = normalizeWorktreePaths(entry.WorktreePaths, "")
 		if entry.isEmpty() {
 			continue
 		}
@@ -284,34 +375,56 @@ func mutateSessionMetadata(
 	return writePrivateStateFile(path, ".session-metadata-*.json", data, os.Rename)
 }
 
-func lookupSessionWorktree(key sessionMetadataKey) string {
+func lookupSessionWorktrees(key sessionMetadataKey) []string {
 	record, ok := lookupSessionMetadata(key)
 	if !ok {
-		return ""
+		return nil
 	}
-	return record.WorktreePath
+	return slices.Clone(record.WorktreePaths)
 }
 
-// hydrateSessionWorktree returns the persisted worktree for key when that
-// directory still exists on disk. Missing directories are skipped without
-// deleting the record so temporarily unmounted volumes stay recoverable.
-func hydrateSessionWorktree(key sessionMetadataKey) string {
-	saved := lookupSessionWorktree(key)
-	if saved == "" || !directoryExists(saved) {
-		return ""
+func lookupSessionWorktree(key sessionMetadataKey) string {
+	return primaryWorktreePath(lookupSessionWorktrees(key))
+}
+
+// hydrateSessionWorktrees returns the persisted worktrees for key whose
+// directories still exist on disk, preserving recency order. Missing
+// directories are skipped without deleting the record so temporarily unmounted
+// volumes stay recoverable.
+func hydrateSessionWorktrees(key sessionMetadataKey) []string {
+	saved := lookupSessionWorktrees(key)
+	if len(saved) == 0 {
+		return nil
 	}
-	return saved
+	live := make([]string, 0, len(saved))
+	for _, p := range saved {
+		if directoryExists(p) {
+			live = append(live, p)
+		}
+	}
+	if len(live) == 0 {
+		return nil
+	}
+	return live
+}
+
+func hydrateSessionWorktree(key sessionMetadataKey) string {
+	return primaryWorktreePath(hydrateSessionWorktrees(key))
+}
+
+func saveSessionWorktrees(key sessionMetadataKey, paths []string) error {
+	normalized := normalizeWorktreePaths(paths, "")
+	return mutateSessionMetadata(key, len(normalized) > 0, func(record *sessionMetadataRecord) bool {
+		if len(normalized) == 0 && len(record.WorktreePaths) == 0 {
+			return false
+		}
+		record.WorktreePaths = normalized
+		return true
+	})
 }
 
 func saveSessionWorktree(key sessionMetadataKey, worktreePath string) error {
-	trimmed := strings.TrimSpace(worktreePath)
-	return mutateSessionMetadata(key, trimmed != "", func(record *sessionMetadataRecord) bool {
-		if trimmed == "" && record.WorktreePath == "" {
-			return false
-		}
-		record.WorktreePath = trimmed
-		return true
-	})
+	return saveSessionWorktrees(key, normalizeWorktreePaths(nil, worktreePath))
 }
 
 func (s *muxServer) scheduleWindowSessionWorktreeSyncLocked(w *muxWindow) {
@@ -326,9 +439,9 @@ func (s *muxServer) scheduleWindowSessionWorktreeSyncLocked(w *muxWindow) {
 	go s.syncWindowSessionWorktree(windowID)
 }
 
-// syncWindowSessionWorktree persists a worktree that was reported before the
+// syncWindowSessionWorktree persists worktrees that were reported before the
 // window's agent session ID was known, or hydrates/updates the window's
-// worktree when a session is resumed or switched.
+// worktrees when a session is resumed or switched.
 func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 	if s == nil || windowID == "" {
 		return
@@ -349,11 +462,11 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 		return
 	}
 	if w.worktreeSessionPending {
-		pendingPath := w.worktreePath
+		pendingPaths := slices.Clone(w.worktreePaths)
 		w.worktreeSessionPending = false
 		w.worktreeSessionKey = key
 		s.mu.Unlock()
-		_ = saveSessionWorktree(key, pendingPath)
+		_ = saveSessionWorktrees(key, pendingPaths)
 		return
 	}
 	if w.worktreeSessionKey == key {
@@ -362,9 +475,9 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 	}
 	s.mu.Unlock()
 
-	hydrated := hydrateSessionWorktree(key)
+	hydrated := hydrateSessionWorktrees(key)
 
-	var persistPath string
+	var persistPaths []string
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -382,15 +495,15 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 	}
 	prevKey := w.worktreeSessionKey
 	w.worktreeSessionKey = key
-	nextPath := hydrated
-	if nextPath == "" && prevKey == (sessionMetadataKey{}) && w.worktreePath != "" {
-		// Preserve a worktree carried over from a window restore or promote/demote
-		// when no entry was stored yet, and persist it under the newly bound session.
-		nextPath = w.worktreePath
-		persistPath = nextPath
+	nextPaths := hydrated
+	if len(nextPaths) == 0 && prevKey == (sessionMetadataKey{}) && len(w.worktreePaths) > 0 {
+		// Preserve worktrees carried over from a window restore or promote/demote
+		// when no entry was stored yet, and persist them under the newly bound session.
+		nextPaths = slices.Clone(w.worktreePaths)
+		persistPaths = slices.Clone(nextPaths)
 	}
-	if w.worktreePath != nextPath {
-		w.worktreePath = nextPath
+	if !slices.Equal(w.worktreePaths, nextPaths) {
+		w.worktreePaths = nextPaths
 		snapshot := s.snapshotLocked(w)
 		serverID := s.serverIDLocked()
 		orderRevision := s.orderRevisionLocked()
@@ -407,7 +520,7 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 	}
 	s.mu.Unlock()
 
-	if persistPath != "" {
-		_ = saveSessionWorktree(key, persistPath)
+	if len(persistPaths) > 0 {
+		_ = saveSessionWorktrees(key, persistPaths)
 	}
 }

@@ -150,6 +150,9 @@ func TestSessionMetadataStorePreservesUnknownFields(t *testing.T) {
 	if _, hasWT := parsed.Entries[0]["worktreePath"]; hasWT {
 		t.Fatalf("expected cleared worktreePath to be omitted, got %+v", parsed.Entries[0])
 	}
+	if _, hasWTs := parsed.Entries[0]["worktreePaths"]; hasWTs {
+		t.Fatalf("expected cleared worktreePaths to be omitted, got %+v", parsed.Entries[0])
+	}
 }
 
 func TestSessionMetadataStorePrunesExpiredCapsEntriesAndRespectsNewerSchema(t *testing.T) {
@@ -180,10 +183,10 @@ func TestSessionMetadataStorePrunesExpiredCapsEntriesAndRespectsNewerSchema(t *t
 	state := sessionMetadataFile{Version: sessionMetadataSchemaVersion}
 	for i := range sessionMetadataMaxEntries + 5 {
 		state.Entries = append(state.Entries, sessionMetadataRecord{
-			Tool:         "codex",
-			SessionID:    fmt.Sprintf("sess-%04d", i),
-			WorktreePath: wt,
-			UpdatedAt:    now.Unix() + int64(i),
+			Tool:          "codex",
+			SessionID:     fmt.Sprintf("sess-%04d", i),
+			WorktreePaths: []string{wt},
+			UpdatedAt:     now.Unix() + int64(i),
 		})
 	}
 	pruneSessionMetadata(&state, now)
@@ -198,7 +201,7 @@ func TestSessionMetadataStorePrunesExpiredCapsEntriesAndRespectsNewerSchema(t *t
 	statePath, _ := sessionMetadataStatePath()
 	future, _ := json.Marshal(sessionMetadataFile{
 		Version: sessionMetadataSchemaVersion + 1,
-		Entries: []sessionMetadataRecord{{Tool: "codex", SessionID: "future", WorktreePath: wt, UpdatedAt: now.Unix()}},
+		Entries: []sessionMetadataRecord{{Tool: "codex", SessionID: "future", WorktreePaths: []string{wt}, UpdatedAt: now.Unix()}},
 	})
 	if err := os.WriteFile(statePath, future, 0o600); err != nil {
 		t.Fatalf("write future schema: %v", err)

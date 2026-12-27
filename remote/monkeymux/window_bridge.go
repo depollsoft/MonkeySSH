@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -87,7 +88,7 @@ func (s *muxServer) promoteWindowToAcp(
 	oldWindowID := window.id
 	oldName := window.name
 	oldCwd := firstNonEmptyString(request.Cwd, window.cwd)
-	oldWorktreePath := window.worktreePath
+	oldWorktreePaths := slices.Clone(window.worktreePaths)
 	oldPinned := window.pinned
 	oldOrchestratorMcpDisable := window.orchestratorMcpDisabled
 	muxSession := s.session
@@ -231,7 +232,7 @@ func (s *muxServer) promoteWindowToAcp(
 		name:                       firstNonEmptyString(oldName, request.Provider),
 		pinned:                     oldPinned,
 		cwd:                        oldCwd,
-		worktreePath:               oldWorktreePath,
+		worktreePaths:              oldWorktreePaths,
 		args:                       windowArgs,
 		nativeAcpBridgeID:          bridgeID,
 		nativeAcpPreviousBridgeIDs: window.nativeAcpPreviousBridgeIDs,
@@ -369,7 +370,7 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	oldWindowID := window.id
 	oldName := window.name
 	oldCwd := firstNonEmptyString(request.Cwd, window.cwd)
-	oldWorktreePath := window.worktreePath
+	oldWorktreePaths := slices.Clone(window.worktreePaths)
 	oldPinned := window.pinned
 	oldOrchestratorMcpDisable := window.orchestratorMcpDisabled
 	providerID := strings.TrimSpace(window.nativeAcpProviderID)
@@ -484,7 +485,8 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 		Pinned:                     oldPinned,
 		NativeAcpPreviousBridgeIDs: previousNativeAcpBridgeIDs(window.nativeAcpPreviousBridgeIDs, bridgeID, ""),
 		Cwd:                        oldCwd,
-		WorktreePath:               oldWorktreePath,
+		WorktreePath:               primaryWorktreePath(oldWorktreePaths),
+		WorktreePaths:              oldWorktreePaths,
 		AgentTool:                  tool,
 		AgentToolConfirmed:         true,
 		AgentSessionID:             sessionID,

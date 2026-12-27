@@ -27,6 +27,8 @@ const (
 
 	customInstructionsPromptHeader = "[MonkeySSH: MonkeyMux custom instructions for this workspace, not typed by the user.]"
 	customInstructionsPromptFooter = "[End MonkeyMux Custom Instructions]"
+
+	orchestratorWorktreeSystemPrompt = "When you create, enter, switch, or leave a git worktree outside this window's starting directory, call the `monkeymux` MCP `set_worktree` tool with the worktree path (or `action: \"remove\"` / `clear: true` when leaving) so MonkeySSH shows working-tree diffs from the right location."
 )
 
 type customInstructionSource struct {
@@ -43,6 +45,27 @@ type customInstructionsBundle struct {
 
 func (b customInstructionsBundle) HasInstructions() bool {
 	return len(b.Sources) > 0 && strings.TrimSpace(b.Combined) != ""
+}
+
+func (b customInstructionsBundle) withBuiltinInstruction(text string) customInstructionsBundle {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return b
+	}
+	source := customInstructionSource{
+		Scope:       "builtin",
+		DisplayPath: "monkeymux",
+		Content:     trimmed,
+	}
+	sources := append(slices.Clone(b.Sources), source)
+	combined := trimmed
+	if strings.TrimSpace(b.Combined) != "" {
+		combined = strings.TrimSpace(b.Combined) + "\n\n" + trimmed
+	}
+	return customInstructionsBundle{
+		Sources:  sources,
+		Combined: combined,
+	}
 }
 
 // customInstructionsEnabled reports whether automatic loading of

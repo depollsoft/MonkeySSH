@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3435,14 +3436,14 @@ func TestOrchestratorMcpSetWorktree(t *testing.T) {
 	}
 	readWindowUpdated(other.id, wtB)
 
-	// 5. Restore and recovery snapshots preserve worktreePath.
+	// 5. Restore and recovery snapshots preserve worktreePaths.
 	server.mu.Lock()
 	restoredState := server.restoreWindowStateLocked(initial)
 	snaps := server.snapshotsLocked()
 	recov := windowRecovery{Windows: server.recoveryWindowsLocked()}
 	server.mu.Unlock()
-	if restoredState.WorktreePath != wtA {
-		t.Fatalf("restoreWindowStateLocked worktreePath = %q, want %q", restoredState.WorktreePath, wtA)
+	if restoredState.WorktreePath != wtA || !slices.Equal(restoredState.WorktreePaths, []string{wtA}) {
+		t.Fatalf("restoreWindowStateLocked worktrees = (%q, %v), want %q", restoredState.WorktreePath, restoredState.WorktreePaths, wtA)
 	}
 	fromSnaps := restoreFromWindowSnapshots(snaps)
 	if len(fromSnaps.Windows) < 2 || fromSnaps.Windows[0].WorktreePath != wtA || fromSnaps.Windows[1].WorktreePath != wtB {
@@ -3453,9 +3454,62 @@ func TestOrchestratorMcpSetWorktree(t *testing.T) {
 		t.Fatalf("windowRecovery.restore did not preserve worktreePath: %+v", recovRestore.Windows)
 	}
 	opts := createWindowOptionsForRestore(restoredState, false)
-	if opts.worktreePath != wtA {
-		t.Fatalf("createWindowOptionsForRestore worktreePath = %q, want %q", opts.worktreePath, wtA)
+	if !slices.Equal(opts.worktreePaths, []string{wtA}) {
+		t.Fatalf("createWindowOptionsForRestore worktreePaths = %v, want [%q]", opts.worktreePaths, wtA)
 	}
+
+	// 5b. Multiple worktrees on one window: add promotes newest to primary,
+	// remove drops one (even if already deleted on disk), replace swaps list.
+	wtC := filepath.Join(baseDir, "wt-c")
+	if err := os.MkdirAll(wtC, 0o755); err != nil {
+		t.Fatalf("mkdir wtC: %v", err)
+	}
+	addSecond := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"path": wtC,
+	})
+	if addSecond["worktreePath"] != wtC {
+		t.Fatalf("add second worktreePath = %v, want %q", addSecond["worktreePath"], wtC)
+	}
+	gotPaths := addSecond["worktreePaths"].([]any)
+	if len(gotPaths) != 2 || gotPaths[0] != wtC || gotPaths[1] != wtA {
+		t.Fatalf("add second worktreePaths = %v, want [%q, %q]", gotPaths, wtC, wtA)
+	}
+	readWindowUpdated(initial.id, wtC)
+
+	ctxMulti := sendControlRequestAndWait(t, sock, controlMessage{
+		ID:   "ctx-multi",
+		Type: "query_active_context",
+	})
+	if ctxMulti.WorktreePath != wtC || !slices.Equal(ctxMulti.WorktreePaths, []string{wtC, wtA}) {
+		t.Fatalf("active_context multi = (%q, %v), want (%q, [%q %q])",
+			ctxMulti.WorktreePath, ctxMulti.WorktreePaths, wtC, wtC, wtA)
+	}
+
+	// Remove wtC even after removing it from disk; wtA becomes primary again.
+	if err := os.Remove(wtC); err != nil {
+		t.Fatalf("remove wtC: %v", err)
+	}
+	removed := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"path":   wtC,
+		"action": "remove",
+	})
+	if removed["worktreePath"] != wtA {
+		t.Fatalf("after remove worktreePath = %v, want %q", removed["worktreePath"], wtA)
+	}
+	readWindowUpdated(initial.id, wtA)
+
+	// Replace swaps the list to [wtB].
+	replaced := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"path":   wtB,
+		"action": "replace",
+	})
+	if replaced["worktreePath"] != wtB {
+		t.Fatalf("after replace worktreePath = %v, want %q", replaced["worktreePath"], wtB)
+	}
+	if rp := replaced["worktreePaths"].([]any); len(rp) != 1 || rp[0] != wtB {
+		t.Fatalf("after replace worktreePaths = %v, want [%q]", rp, wtB)
+	}
+	readWindowUpdated(initial.id, wtB)
 
 	// 6. Clear via clear: true.
 	cleared := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
@@ -3556,7 +3610,7 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("create resumedTerm: %v", err)
 	}
 	server.mu.Lock()
-	gotTermWT := resumedTerm.worktreePath
+	gotTermWT := primaryWorktreePath(resumedTerm.worktreePaths)
 	server.mu.Unlock()
 	if gotTermWT != wtA {
 		t.Fatalf("resumed terminal worktreePath = %q, want %q", gotTermWT, wtA)
@@ -3576,7 +3630,7 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	}
 	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-alpha")
 	server.mu.Lock()
-	gotAcpWT := acpWin.worktreePath
+	gotAcpWT := primaryWorktreePath(acpWin.worktreePaths)
 	server.mu.Unlock()
 	if gotAcpWT != wtA {
 		t.Fatalf("resumed native ACP worktreePath = %q, want %q", gotAcpWT, wtA)
@@ -3586,31 +3640,32 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	// the window's worktree without erasing sess-alpha's persisted record.
 	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-beta")
 	server.mu.Lock()
-	gotBetaWT := acpWin.worktreePath
+	gotBetaWT := primaryWorktreePath(acpWin.worktreePaths)
 	server.mu.Unlock()
 	if gotBetaWT != "" {
 		t.Fatalf("switched native ACP worktreePath = %q, want empty", gotBetaWT)
 	}
 
-	// Setting wtB on sess-beta persists independently of sess-alpha.
+	// Setting wtB and wtA on sess-beta persists both worktrees in recency order.
 	acpClient := newOrchestratorClient(sock, "orch-wt-resume", acpWin.id, "")
 	acpClient.bridgeID = "bridge-wt-1"
+	callOrchestratorToolJSON(t, acpClient, "set_worktree", map[string]any{"path": wtA})
 	callOrchestratorToolJSON(t, acpClient, "set_worktree", map[string]any{"path": wtB})
 
-	// Switching back to sess-alpha restores wtA; switching to sess-beta restores wtB.
+	// Switching back to sess-alpha restores [wtA]; switching to sess-beta restores [wtB, wtA].
 	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-alpha")
 	server.mu.Lock()
-	gotBackAlpha := acpWin.worktreePath
+	gotBackAlpha := slices.Clone(acpWin.worktreePaths)
 	server.mu.Unlock()
-	if gotBackAlpha != wtA {
-		t.Fatalf("switched back to sess-alpha: worktreePath = %q, want %q", gotBackAlpha, wtA)
+	if !slices.Equal(gotBackAlpha, []string{wtA}) {
+		t.Fatalf("switched back to sess-alpha: worktreePaths = %v, want [%q]", gotBackAlpha, wtA)
 	}
 	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-beta")
 	server.mu.Lock()
-	gotBackBeta := acpWin.worktreePath
+	gotBackBeta := slices.Clone(acpWin.worktreePaths)
 	server.mu.Unlock()
-	if gotBackBeta != wtB {
-		t.Fatalf("switched back to sess-beta: worktreePath = %q, want %q", gotBackBeta, wtB)
+	if !slices.Equal(gotBackBeta, []string{wtB, wtA}) {
+		t.Fatalf("switched back to sess-beta: worktreePaths = %v, want [%q, %q]", gotBackBeta, wtB, wtA)
 	}
 
 	// 5. Clearing sess-beta via set_worktree(clear: true) prevents resurrection on next resume.
@@ -3629,7 +3684,7 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("create resumedBeta: %v", err)
 	}
 	server.mu.Lock()
-	gotResumedBeta := resumedBeta.worktreePath
+	gotResumedBeta := primaryWorktreePath(resumedBeta.worktreePaths)
 	server.mu.Unlock()
 	if gotResumedBeta != "" {
 		t.Fatalf("resumed cleared session worktreePath = %q, want empty", gotResumedBeta)

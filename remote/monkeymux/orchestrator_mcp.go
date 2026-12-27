@@ -181,13 +181,52 @@ func (s *muxServer) renameWindow(windowID, rawName string) (windowSnapshot, erro
 	return updated, nil
 }
 
-func (s *muxServer) setWindowWorktree(windowID, rawPath string) (windowSnapshot, string, uint64, uint64, error) {
+func resolveWorktreePathForRemove(rawPath, fallbackCwd string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("worktree path contains NUL byte")
+	}
+	expanded, err := expandHomePath(trimmed)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(expanded) {
+		base := fallbackCwd
+		if base == "" {
+			base, _ = os.Getwd()
+		}
+		if base != "" {
+			expanded = filepath.Join(base, expanded)
+		}
+	}
+	return filepath.Clean(expanded), nil
+}
+
+func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowSnapshot, string, uint64, uint64, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if strings.ContainsRune(trimmed, 0) {
 		return windowSnapshot{}, "", 0, 0, errors.New("worktree path contains NUL byte")
 	}
 	if len(trimmed) > maxWorktreePathBytes {
 		return windowSnapshot{}, "", 0, 0, errors.New("worktree path is too long")
+	}
+	normalizedAction := strings.ToLower(strings.TrimSpace(action))
+	switch normalizedAction {
+	case "":
+		if trimmed == "" {
+			normalizedAction = "clear"
+		} else {
+			normalizedAction = "add"
+		}
+	case "add", "replace", "remove", "clear":
+	default:
+		return windowSnapshot{}, "", 0, 0, fmt.Errorf("invalid worktree action %q", action)
+	}
+	if normalizedAction != "clear" && trimmed == "" {
+		return windowSnapshot{}, "", 0, 0, fmt.Errorf("worktree path is required for action %q", normalizedAction)
 	}
 
 	s.mu.Lock()
@@ -203,9 +242,14 @@ func (s *muxServer) setWindowWorktree(windowID, rawPath string) (windowSnapshot,
 	s.mu.Unlock()
 
 	resolvedPath := ""
-	if trimmed != "" {
+	if normalizedAction != "clear" {
 		var err error
-		resolvedPath, err = resolveOrchestratorCwd(trimmed, windowCwd)
+		if normalizedAction == "remove" {
+			// Allow unregistering a worktree that was already removed from disk.
+			resolvedPath, err = resolveWorktreePathForRemove(trimmed, windowCwd)
+		} else {
+			resolvedPath, err = resolveOrchestratorCwd(trimmed, windowCwd)
+		}
 		if err != nil {
 			return windowSnapshot{}, "", 0, 0, err
 		}
@@ -221,6 +265,7 @@ func (s *muxServer) setWindowWorktree(windowID, rawPath string) (windowSnapshot,
 	}
 
 	var persistKey sessionMetadataKey
+	var persistPaths []string
 	shouldPersist := false
 	s.mu.Lock()
 	window = s.windowByIDLocked(windowID)
@@ -231,15 +276,16 @@ func (s *muxServer) setWindowWorktree(windowID, rawPath string) (windowSnapshot,
 	if discoveredNativeSessionID != "" && window.nativeAcpBridgeID == bridgeID && window.nativeAcpSessionID == "" {
 		window.nativeAcpSessionID = discoveredNativeSessionID
 	}
-	window.worktreePath = resolvedPath
+	window.worktreePaths = applyWindowWorktreeChange(window.worktreePaths, normalizedAction, resolvedPath)
 	if key, ok := window.sessionMetadataKeyLocked(); ok {
 		window.worktreeSessionKey = key
 		window.worktreeSessionPending = false
 		persistKey = key
+		persistPaths = slices.Clone(window.worktreePaths)
 		shouldPersist = true
 	} else {
 		window.worktreeSessionKey = sessionMetadataKey{}
-		window.worktreeSessionPending = resolvedPath != ""
+		window.worktreeSessionPending = len(window.worktreePaths) > 0
 	}
 	updated := s.snapshotLocked(window)
 	snapshots := s.snapshotsLocked()
@@ -265,7 +311,7 @@ func (s *muxServer) setWindowWorktree(windowID, rawPath string) (windowSnapshot,
 	s.mu.Unlock()
 
 	if shouldPersist {
-		_ = saveSessionWorktree(persistKey, resolvedPath)
+		_ = saveSessionWorktrees(persistKey, persistPaths)
 	}
 	return updated, serverID, orderRevision, stateRevision, nil
 }
@@ -1616,21 +1662,31 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 	{
 		Name:  "set_worktree",
 		Title: "Report active git worktree for a window",
-		Description: "Notify MonkeyMux that a window is working in a git worktree so MonkeySSH shows " +
-			"working-tree diffs from that location instead of the window's starting directory. Call this " +
-			"when entering or switching worktrees, and pass `clear: true` (or `path: \"\"`) when leaving " +
-			"the worktree. Defaults to your own window if `window` is omitted.",
+		Description: "Notify MonkeyMux when a window is working in one or more git worktrees so MonkeySSH shows " +
+			"working-tree diffs from the right location instead of the window's starting directory. By default " +
+			"(`action: \"add\"`), passing `path` adds or promotes that worktree as the active primary while " +
+			"keeping other active worktrees selectable in MonkeySSH. Use `action: \"replace\"` to replace the " +
+			"list with one worktree, `action: \"remove\"` with `path` to unregister one worktree, or " +
+			"`clear: true` / `action: \"clear\"` / `path: \"\"` to clear all reported worktrees. Defaults to " +
+			"your own window if `window` is omitted.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
 			"workspace": orchestratorWorkspaceParamSchema,
 			"window":    orchestratorWindowParamSchema,
 			"path": map[string]any{
 				"type": "string",
-				"description": "Path to the active git worktree directory (absolute, ~-prefixed, or relative " +
-					"to the window's current directory). Pass \"\" (or set `clear: true`) to clear the override.",
+				"description": "Path to the git worktree directory (absolute, ~-prefixed, or relative " +
+					"to the window's current directory). Pass \"\" (or set `clear: true`) to clear all reported worktrees.",
+			},
+			"action": map[string]any{
+				"type": "string",
+				"enum": []string{"add", "replace", "remove", "clear"},
+				"description": "How to update the window's active worktrees: \"add\" (default when `path` is non-empty: " +
+					"add or move `path` to primary), \"replace\" (keep only `path`), \"remove\" (remove `path`), " +
+					"or \"clear\" (remove all).",
 			},
 			"clear": map[string]any{
 				"type":        "boolean",
-				"description": "Set true to clear the reported worktree and return diffs to the window's normal directory.",
+				"description": "Shorthand for `action: \"clear\"`: clear all reported worktrees and return diffs to the window's normal directory.",
 			},
 		}),
 	},

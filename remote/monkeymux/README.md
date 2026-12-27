@@ -767,10 +767,10 @@ Tools exposed by `monkeymux mcp`:
 - `configure_window` (switch `model`, `mode`, `thought_level`, or
   `config_options` on a live native ACP window), `resize_window` (set explicit
   terminal `cols`/`rows`), `select_window`, `rename_window`, `set_worktree`
-  (report or clear an active git worktree path for a window so MonkeySSH reads
-  working-tree diffs from that location, persisted per agent session in
-  `~/.monkeyssh/state/session-metadata.json` across resumes and terminal/ACP
-  switches), and `close_window`
+  (add, replace, remove, or clear active git worktree paths for a window so
+  MonkeySSH reads working-tree diffs from the right location, persisted per
+  agent session in `~/.monkeyssh/state/session-metadata.json` across resumes
+  and terminal/ACP switches), and `close_window`
   (closing the caller's own window requires `allow_self: true`).
 - `read_window` for plain-text terminal screen/scrollback or native ACP
   status, options, subagents, pending requests, and transcript items, with

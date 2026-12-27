@@ -401,6 +401,7 @@ type orchestratorWindowInfo struct {
 	Progress           *int                    `json:"progress,omitempty"`
 	Cwd                string                  `json:"cwd,omitempty"`
 	WorktreePath       string                  `json:"worktreePath,omitempty"`
+	WorktreePaths      []string                `json:"worktreePaths,omitempty"`
 	CurrentCommand     string                  `json:"currentCommand,omitempty"`
 	PaneTitle          string                  `json:"paneTitle,omitempty"`
 	PanePid            int                     `json:"panePid,omitempty"`
@@ -560,6 +561,7 @@ func classifyOrchestratorWindowWithMeta(
 		Kind:               kind,
 		Cwd:                w.CurrentPath,
 		WorktreePath:       w.WorktreePath,
+		WorktreePaths:      slices.Clone(w.WorktreePaths),
 		CurrentCommand:     w.CurrentCommand,
 		PaneTitle:          w.PaneTitle,
 		PanePid:            w.PanePid,
@@ -1992,17 +1994,43 @@ func (c *orchestratorClient) toolSetWorktree(ctx context.Context, rawArgs json.R
 		Workspace string  `json:"workspace"`
 		Window    string  `json:"window"`
 		Path      *string `json:"path"`
+		Action    string  `json:"action"`
 		Clear     bool    `json:"clear"`
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
 	hasPath := args.Path != nil && strings.TrimSpace(*args.Path) != ""
-	if args.Clear && hasPath {
-		return orchestratorErrorOutcome("pass either `path` or `clear: true`, not both")
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	if args.Clear {
+		if action != "" && action != "clear" {
+			return orchestratorErrorOutcome("cannot combine `clear: true` with `action: %q`", args.Action)
+		}
+		if hasPath {
+			return orchestratorErrorOutcome("pass either `path` or `clear: true`, not both")
+		}
+		action = "clear"
 	}
-	if !args.Clear && args.Path == nil {
-		return orchestratorErrorOutcome("`path` or `clear: true` is required")
+	switch action {
+	case "":
+		if args.Path == nil {
+			return orchestratorErrorOutcome("`path` or `clear: true` is required")
+		}
+		if hasPath {
+			action = "add"
+		} else {
+			action = "clear"
+		}
+	case "clear":
+		if hasPath {
+			return orchestratorErrorOutcome("`action: \"clear\"` cannot be combined with a non-empty `path`")
+		}
+	case "add", "replace", "remove":
+		if !hasPath {
+			return orchestratorErrorOutcome("`path` is required for `action: %q`", action)
+		}
+	default:
+		return orchestratorErrorOutcome("invalid `action` %q (expected add, replace, remove, or clear)", args.Action)
 	}
 	_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
@@ -2017,32 +2045,43 @@ func (c *orchestratorClient) toolSetWorktree(ctx context.Context, rawArgs json.R
 		return orchestratorErrorOutcome("%v", err)
 	}
 	worktreePath := ""
-	if !args.Clear && hasPath {
+	if action != "clear" {
 		fallbackCwd := firstNonEmptyString(resolved.CurrentPath, c.callerFallbackCwd(ctx, args.Workspace))
-		worktreePath, err = resolveOrchestratorCwd(*args.Path, fallbackCwd)
+		if action == "remove" {
+			worktreePath, err = resolveWorktreePathForRemove(*args.Path, fallbackCwd)
+		} else {
+			worktreePath, err = resolveOrchestratorCwd(*args.Path, fallbackCwd)
+		}
 		if err != nil {
 			return orchestratorErrorOutcome("%v", err)
 		}
 	}
 	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
-		Type:         "set_window_worktree",
-		WindowID:     resolved.ID,
-		WorktreePath: worktreePath,
+		Type:           "set_window_worktree",
+		WindowID:       resolved.ID,
+		WorktreePath:   worktreePath,
+		WorktreeAction: action,
 	})
 	if err != nil {
 		return orchestratorErrorOutcome("failed to update window worktree: %v", err)
 	}
 	var info *orchestratorWindowInfo
-	reportedPath := worktreePath
+	reportedPath := ""
+	var reportedPaths []string
 	if resp.Window != nil {
 		reportedPath = resp.Window.WorktreePath
+		reportedPaths = slices.Clone(resp.Window.WorktreePaths)
 		classified := classifyOrchestratorWindowLive(ctx, *resp.Window, callerID, orchestratorNow())
 		info = &classified
 	}
+	if reportedPaths == nil {
+		reportedPaths = []string{}
+	}
 	return orchestratorJSONOutcome(map[string]any{
-		"workspace":    resp.Session,
-		"worktreePath": reportedPath,
-		"window":       info,
+		"workspace":     resp.Session,
+		"worktreePath":  reportedPath,
+		"worktreePaths": reportedPaths,
+		"window":        info,
 	})
 }
 
