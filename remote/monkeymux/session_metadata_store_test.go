@@ -211,3 +211,91 @@ func TestSessionMetadataStorePrunesExpiredCapsEntriesAndRespectsNewerSchema(t *t
 		t.Fatalf("expected errSessionMetadataVersion, got %v", err)
 	}
 }
+
+func TestSessionMetadataStoreRejectsSupersededOrderedWrites(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+
+	wt := filepath.Join(home, "wt")
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	key, _ := makeSessionMetadataKey("claude", "sess-order-test")
+	seqSeed := nextSessionMetadataWriteSeq()
+	seqOlder := nextSessionMetadataWriteSeq()
+	seqNewer := nextSessionMetadataWriteSeq()
+
+	// Seed with an initial save at an earlier sequence.
+	if err := saveSessionWorktreesOrdered(key, []string{wt}, seqSeed); err != nil {
+		t.Fatalf("seed save: %v", err)
+	}
+	// Newer clear wins first.
+	if err := saveSessionWorktreesOrdered(key, nil, seqNewer); err != nil {
+		t.Fatalf("newer clear: %v", err)
+	}
+	// Stale older write arrives late and must be rejected.
+	if err := saveSessionWorktreesOrdered(key, []string{wt}, seqOlder); err != nil {
+		t.Fatalf("stale write: %v", err)
+	}
+	if got := lookupSessionWorktrees(key); len(got) != 0 {
+		t.Fatalf("stale write resurrected worktrees: %v", got)
+	}
+}
+
+func TestBuiltinWorktreeGuidanceSurvivesCLIArgTruncation(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	project := filepath.Join(home, "project")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	// Oversized user instructions + oversized Codex config.toml instructions.
+	huge := ""
+	for len(huge) < customInstructionsMaxCLIArgBytesPOSIX+8192 {
+		huge += "User workspace rule line that should be truncated before built-in guidance.\n"
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
+		t.Fatalf("mkdir .codex: %v", err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(home, ".codex", "config.toml"),
+		[]byte("developer_instructions = "+quoteTOMLBasicString(huge)+"\n"),
+		0o600,
+	); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	bundle := customInstructionsBundle{
+		Sources: []customInstructionSource{{
+			Scope:       "project",
+			DisplayPath: ".agents/monkeymux.md",
+			Content:     huge,
+		}},
+		Combined: huge,
+	}.withBuiltinInstruction(orchestratorWorktreeSystemPrompt)
+
+	env := []string{"HOME=" + home, "USERPROFILE=" + home}
+	for _, goos := range []string{"linux", "windows"} {
+		claudeArgs := claudeCustomInstructionsArgsForOS(bundle, nil, goos)
+		if len(claudeArgs) != 2 || !customInstructionsCLIArgFits(claudeArgs[1], goos) {
+			t.Fatalf("claude(%s) exceeded limit or missing: len=%d", goos, len(claudeArgs))
+		}
+		if !containsWorktreePrompt(claudeArgs[1]) {
+			t.Fatalf("claude(%s) truncated away built-in worktree guidance", goos)
+		}
+
+		codexArgs := codexCustomInstructionsArgsForOS(bundle, nil, env, project, goos)
+		if len(codexArgs) != 2 || !customInstructionsCLIArgFits(codexArgs[1], goos) {
+			t.Fatalf("codex(%s) exceeded limit or missing: len=%d", goos, len(codexArgs))
+		}
+		val, ok := parseTopLevelTOMLStringKey(codexArgs[1], "developer_instructions")
+		if !ok || !containsWorktreePrompt(val) {
+			t.Fatalf("codex(%s) truncated away built-in worktree guidance", goos)
+		}
+	}
+}
+
+func containsWorktreePrompt(text string) bool {
+	return len(text) >= len(orchestratorWorktreeSystemPrompt) &&
+		text[len(text)-len(orchestratorWorktreeSystemPrompt):] == orchestratorWorktreeSystemPrompt
+}

@@ -272,13 +272,17 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		orchestratorWindowTokenEnvVar + "=tok123",
 	}
 
-	// Claude: --mcp-config precedes --settings so variadic --mcp-config cannot
-	// consume trailing positional prompts.
+	// Claude: --mcp-config precedes --append-system-prompt and --settings so
+	// variadic --mcp-config cannot consume trailing positional prompts.
 	claudeLaunch, err := prepareAgentLaunch("claude", []string{"fix the tests"}, env, exe)
 	if err != nil {
 		t.Fatalf("claude prepareAgentLaunch: %v", err)
 	}
-	if len(claudeLaunch.args) < 4 || claudeLaunch.args[0] != "--mcp-config" || claudeLaunch.args[2] != "--settings" {
+	if len(claudeLaunch.args) < 6 ||
+		claudeLaunch.args[0] != "--mcp-config" ||
+		claudeLaunch.args[2] != "--append-system-prompt" ||
+		!strings.Contains(claudeLaunch.args[3], "set_worktree") ||
+		claudeLaunch.args[4] != "--settings" {
 		t.Fatalf("unexpected claude args ordering: %q", claudeLaunch.args)
 	}
 	if claudeLaunch.args[len(claudeLaunch.args)-1] != "fix the tests" {

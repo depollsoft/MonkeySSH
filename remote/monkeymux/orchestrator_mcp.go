@@ -266,6 +266,7 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowS
 
 	var persistKey sessionMetadataKey
 	var persistPaths []string
+	var persistSeq uint64
 	shouldPersist := false
 	s.mu.Lock()
 	window = s.windowByIDLocked(windowID)
@@ -282,10 +283,13 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowS
 		window.worktreeSessionPending = false
 		persistKey = key
 		persistPaths = slices.Clone(window.worktreePaths)
+		persistSeq = nextSessionMetadataWriteSeq()
 		shouldPersist = true
 	} else {
+		// Keep explicit clears/removals pending too so later session binding
+		// deletes any saved entry instead of hydrating stale worktrees.
 		window.worktreeSessionKey = sessionMetadataKey{}
-		window.worktreeSessionPending = len(window.worktreePaths) > 0
+		window.worktreeSessionPending = true
 	}
 	updated := s.snapshotLocked(window)
 	snapshots := s.snapshotsLocked()
@@ -311,7 +315,7 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowS
 	s.mu.Unlock()
 
 	if shouldPersist {
-		_ = saveSessionWorktrees(persistKey, persistPaths)
+		_ = saveSessionWorktreesOrdered(persistKey, persistPaths, persistSeq)
 	}
 	return updated, serverID, orderRevision, stateRevision, nil
 }

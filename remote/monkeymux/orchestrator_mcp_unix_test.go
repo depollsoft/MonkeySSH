@@ -682,7 +682,10 @@ func runFakeOrchestratorAcpProvider() {
 			_ = json.Unmarshal(msg.Params, &params)
 			text := ""
 			if len(params.Prompt) > 0 {
-				text = params.Prompt[0].Text
+				// Providers without session.systemPrompt receive MonkeyMux's
+				// built-in instructions as a prepended text block on turn 1;
+				// the user's message is the last block.
+				text = params.Prompt[len(params.Prompt)-1].Text
 			}
 			if text == "WAIT_CANCEL" {
 				pendingPromptID = append(json.RawMessage(nil), msg.ID...)
@@ -3688,5 +3691,41 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	server.mu.Unlock()
 	if gotResumedBeta != "" {
 		t.Fatalf("resumed cleared session worktreePath = %q, want empty", gotResumedBeta)
+	}
+
+	// 6. A clear issued BEFORE session ID binds stays pending and deletes the
+	// previously saved worktree once the session ID binds, instead of hydrating it.
+	gammaKey, _ := makeSessionMetadataKey("claude", "sess-gamma")
+	if err := saveSessionWorktrees(gammaKey, []string{wtA}); err != nil {
+		t.Fatalf("seed sess-gamma: %v", err)
+	}
+	gammaWin, err := server.createWindow(createWindowOptions{
+		name:                   "claude-gamma",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create gammaWin: %v", err)
+	}
+	gammaClient := newOrchestratorClient(sock, "orch-wt-resume", gammaWin.id, gammaWin.envToken)
+	callOrchestratorToolJSON(t, gammaClient, "set_worktree", map[string]any{"clear": true})
+
+	server.mu.Lock()
+	gammaWin.agentSessionID = "sess-gamma"
+	gammaWin.agentSessionIdentityExact = true
+	server.mu.Unlock()
+	server.syncWindowSessionWorktree(gammaWin.id)
+
+	server.mu.Lock()
+	gotGamma := slices.Clone(gammaWin.worktreePaths)
+	server.mu.Unlock()
+	if len(gotGamma) != 0 {
+		t.Fatalf("pending clear was overridden by hydration: %v", gotGamma)
+	}
+	if persisted := lookupSessionWorktrees(gammaKey); len(persisted) != 0 {
+		t.Fatalf("pending clear did not erase persisted worktree: %v", persisted)
 	}
 }

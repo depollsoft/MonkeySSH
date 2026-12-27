@@ -10936,19 +10936,18 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 	}
 	providerID := window.nativeAcpProviderID
 	pending := window.worktreeSessionPending
-	pendingPaths := slices.Clone(window.worktreePaths)
 	prevKey := window.worktreeSessionKey
 	s.mu.Unlock()
 
 	key, hasKey := makeSessionMetadataKey(providerID, sessionID)
 	var hydrated []string
-	if hasKey && pending {
-		_ = saveSessionWorktrees(key, pendingPaths)
-	} else if hasKey && prevKey != key {
+	if hasKey && !pending && prevKey != key {
 		hydrated = hydrateSessionWorktrees(key)
 	}
 
-	var persistRestoredPaths []string
+	var persistPaths []string
+	var persistSeq uint64
+	shouldPersist := false
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -10970,16 +10969,18 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 		if window.worktreeSessionPending {
 			window.worktreeSessionPending = false
 			window.worktreeSessionKey = key
-			if !slices.Equal(window.worktreePaths, pendingPaths) {
-				persistRestoredPaths = slices.Clone(window.worktreePaths)
-			}
+			persistPaths = slices.Clone(window.worktreePaths)
+			persistSeq = nextSessionMetadataWriteSeq()
+			shouldPersist = true
 		} else if window.worktreeSessionKey != key {
 			priorKey := window.worktreeSessionKey
 			window.worktreeSessionKey = key
 			nextPaths := hydrated
 			if len(nextPaths) == 0 && priorKey == (sessionMetadataKey{}) && len(window.worktreePaths) > 0 {
 				nextPaths = slices.Clone(window.worktreePaths)
-				persistRestoredPaths = slices.Clone(nextPaths)
+				persistPaths = slices.Clone(nextPaths)
+				persistSeq = nextSessionMetadataWriteSeq()
+				shouldPersist = true
 			}
 			window.worktreePaths = nextPaths
 		}
@@ -10999,8 +11000,8 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 	})
 	s.mu.Unlock()
 
-	if len(persistRestoredPaths) > 0 && hasKey {
-		_ = saveSessionWorktrees(key, persistRestoredPaths)
+	if shouldPersist && hasKey {
+		_ = saveSessionWorktreesOrdered(key, persistPaths, persistSeq)
 	}
 }
 

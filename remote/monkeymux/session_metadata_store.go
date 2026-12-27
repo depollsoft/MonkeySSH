@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,6 +24,13 @@ var (
 	errSessionMetadataVersion = errors.New("session metadata state was written by a newer MonkeyMux")
 
 	sessionMetadataNow = time.Now
+
+	// sessionMetadataWriteSeq assigns monotonic mutation sequence numbers under
+	// s.mu so out-of-order unlocked saves cannot overwrite a newer worktree
+	// update or clear.
+	sessionMetadataWriteSeq   atomic.Uint64
+	sessionMetadataPersistMu  sync.Mutex
+	sessionMetadataAppliedSeq = map[sessionMetadataKey]uint64{}
 
 	// sessionMetadataStatePath is the per-user file mapping agent sessions to
 	// durable MonkeyMux metadata (such as active git worktrees), shared across
@@ -423,6 +432,29 @@ func saveSessionWorktrees(key sessionMetadataKey, paths []string) error {
 	})
 }
 
+func nextSessionMetadataWriteSeq() uint64 {
+	return sessionMetadataWriteSeq.Add(1)
+}
+
+// saveSessionWorktreesOrdered serializes persistence in-process and drops any
+// write whose mutation sequence was superseded by a newer update for the same
+// session key.
+func saveSessionWorktreesOrdered(key sessionMetadataKey, paths []string, seq uint64) error {
+	if key.tool == "" || key.sessionID == "" {
+		return nil
+	}
+	sessionMetadataPersistMu.Lock()
+	defer sessionMetadataPersistMu.Unlock()
+	if seq > 0 && seq < sessionMetadataAppliedSeq[key] {
+		return nil
+	}
+	err := saveSessionWorktrees(key, paths)
+	if err == nil && seq > 0 {
+		sessionMetadataAppliedSeq[key] = seq
+	}
+	return err
+}
+
 func saveSessionWorktree(key sessionMetadataKey, worktreePath string) error {
 	return saveSessionWorktrees(key, normalizeWorktreePaths(nil, worktreePath))
 }
@@ -465,8 +497,9 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 		pendingPaths := slices.Clone(w.worktreePaths)
 		w.worktreeSessionPending = false
 		w.worktreeSessionKey = key
+		seq := nextSessionMetadataWriteSeq()
 		s.mu.Unlock()
-		_ = saveSessionWorktrees(key, pendingPaths)
+		_ = saveSessionWorktreesOrdered(key, pendingPaths, seq)
 		return
 	}
 	if w.worktreeSessionKey == key {
@@ -478,6 +511,7 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 	hydrated := hydrateSessionWorktrees(key)
 
 	var persistPaths []string
+	var persistSeq uint64
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -501,6 +535,7 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 		// when no entry was stored yet, and persist them under the newly bound session.
 		nextPaths = slices.Clone(w.worktreePaths)
 		persistPaths = slices.Clone(nextPaths)
+		persistSeq = nextSessionMetadataWriteSeq()
 	}
 	if !slices.Equal(w.worktreePaths, nextPaths) {
 		w.worktreePaths = nextPaths
@@ -521,6 +556,6 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 	s.mu.Unlock()
 
 	if len(persistPaths) > 0 {
-		_ = saveSessionWorktrees(key, persistPaths)
+		_ = saveSessionWorktreesOrdered(key, persistPaths, persistSeq)
 	}
 }
