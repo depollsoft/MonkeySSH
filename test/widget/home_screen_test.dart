@@ -578,6 +578,20 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('1 SSH connection'), findsOneWidget);
+      // Matching workspace names on independent logins don't resume projects.
+      expect(find.text('Resume'), findsNothing);
+      sessions.setSessions([
+        for (final (i, connection) in connections.indexed)
+          SshSession(
+            connectionId: connection.connectionId,
+            hostId: 1,
+            client: client,
+            config: connection.config,
+            project: host.projects[i],
+            projectBackend: host.projectBackend,
+          ),
+      ]);
+      await tester.pumpAndSettle();
       expect(find.text('Resume'), findsNWidgets(2));
       await tester.tap(find.text('~/src/api'));
       await tester.pumpAndSettle();

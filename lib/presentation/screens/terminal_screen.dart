@@ -1141,7 +1141,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _reserveMuxChromeBeforeActivation = false;
   _InitialTmuxWindowTarget? _pendingInitialTmuxWindowTarget;
   late ContinueTarget? _continuationTarget = widget.continueTarget;
-  late final _continuationToken = SshConnectionCancellationToken();
+  late final _continuationToken = SshConnectionCancellationToken(
+    projectName: _host == null
+        ? null
+        : _continuationTarget?.projectFor(_host!)?.name,
+  );
   bool _leaveContinueWhenVisible = false;
   Object? _continuationChatLease;
   AcpResumeDecision? _finishContinueDispatch;
@@ -4210,25 +4214,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ? projects.firstOrNull
           : projects.where((p) => p.name == requested).firstOrNull;
     }
-    if (_selectedProject case final project?) {
-      // Only an exact match can resume a project. Even an unopened connection
-      // may already belong to a different project on the same host.
-      final identity = computeOpenHostRestoreIdentity(host!);
-      connectionId = liveActiveSessions()
-          .where(
-            (session) =>
-                session.hostId == widget.hostId &&
-                session.connectedHostIdentity == identity &&
-                session.project != null &&
-                (session.remoteMuxBackend ?? session.projectBackend) ==
-                    host.projectBackend &&
-                (session.remoteMuxSessionName ?? session.project?.name) ==
-                    project.name,
-          )
-          .firstOrNull
-          ?.connectionId;
-      forceNew = connectionId == null;
-    } else if (connectionId == null) {
+    // SshService resolves the current credentials and jump chain before
+    // choosing a terminal for a named project. Only explicit connection IDs
+    // may resume a session without rechecking that configuration.
+    if (_selectedProject == null && connectionId == null) {
       final choice = resolveMuxSessionConnection(
         hostId: widget.hostId,
         sessionName: _initialTmuxSessionName,
@@ -4460,6 +4449,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         connectGeneration: connectGeneration,
       );
       if (opened) {
+        // Notification targets control the initial attachment. Once confirmed,
+        // a later reconnect should keep the project that owns that session.
+        if (widget.openedFromNotification) {
+          _selectedProject ??= reusedSession.project;
+        }
         return true;
       }
       if (_connectionCancelled) {
@@ -4603,7 +4597,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
 
-      if (result.reusedConnection && !shouldForceNew) {
+      if (result.reusedConnection &&
+          (!shouldForceNew || _selectedProject != null)) {
         if (await openReusedSession(session)) {
           return;
         }
@@ -17484,7 +17479,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // Scope the saved appearance to this project, independent of siblings
     // using the same SSH client.
     if (_host != null) {
-      final project = _selectedProject;
+      final project = _selectedProject ?? _activeSession()?.project;
       final destination = project == null ? 'Host' : 'Project';
       final scaffoldMessenger = ScaffoldMessenger.of(context);
 

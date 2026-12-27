@@ -6649,6 +6649,100 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
     }
 
+    test('silent recovery registers only matching projects on one transport and resumes by name', () async {
+      final host = _automaticForwardHost(enabled: false).copyWith(
+        projectDirectories: const Value(
+          '[{"name":"app","directory":"/app"},{"name":"api","directory":"/api","themes":{"dark":"nord"}},{"name":"edited","directory":"/new"}]',
+        ),
+      );
+      final hosts = MockHostRepository();
+      when(() => hosts.getById(host.id)).thenAnswer((_) async => host);
+      when(() => hosts.updateLastConnected(host.id))
+          .thenAnswer((_) async => true);
+      final service = _CapturingSshService(
+        hostRepository: hosts,
+        keyRepository: null,
+      );
+      final client = MockSshClient();
+      when(client.close).thenAnswer((_) async {});
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.done).thenAnswer((_) => Completer<void>().future);
+      service.result = SshConnectionResult(success: true, client: client);
+      final local = ProviderContainer.test(
+        overrides: [
+          sshServiceProvider.overrideWithValue(service),
+          telemetryServiceProvider.overrideWithValue(telemetry),
+          hostRepositoryProvider.overrideWithValue(hosts),
+          portForwardRepositoryProvider.overrideWithValue(
+            _emptyPortForwardRepository(),
+          ),
+          localNotificationServiceProvider.overrideWithValue(
+            notificationService,
+          ),
+          appReviewPromptServiceProvider.overrideWithValue(
+            _RecordingAppReviewPromptService(),
+          ),
+        ],
+      );
+      final notifier = local.read(activeSessionsProvider.notifier);
+      addTearDown(() async {
+        await notifier.disconnectAll();
+        await pumpEventQueue();
+      });
+      final connected = <String?>[];
+      notifier.addLifecycleListener((event) {
+        if (event is ActiveSessionConnectedEvent) {
+          connected.add(event.projectIdentity);
+        }
+      });
+      final previous = projectRestoreIdentity(
+        const HostProject(name: 'edited', directory: '/old'),
+        null,
+      );
+      SshConnectionCancellationToken restore(Set<String> ids) =>
+          SshConnectionCancellationToken.forAutoRestore(
+            expectedHostIdentity: computeOpenHostRestoreIdentity(host),
+            restoreProjects: ids,
+          );
+      expect(
+        (await notifier.connect(
+          host.id,
+          cancellationToken: restore({previous}),
+        )).success,
+        isFalse,
+      );
+      expect(service.capturedConfig, isNull);
+      final ids = host.projects
+          .take(2)
+          .map((p) => projectRestoreIdentity(p, null))
+          .toSet();
+      final result = await notifier.connect(
+        host.id,
+        cancellationToken: restore({...ids, previous}),
+      );
+      expect(result.success, isTrue);
+      expect(connected, unorderedEquals(ids));
+      final sessions = service.getSessionsForHost(host.id);
+      expect(sessions.map((s) => s.loginDirectory), ['/app', '/api']);
+      expect(
+        sessions.every((s) => s.isUnopenedRestore && s.client == client),
+        isTrue,
+      );
+      expect(notifier.getConnectionsForHost(host.id), hasLength(2));
+      expect(sessions.last.terminalThemeDarkId, 'nord');
+      service.result = const SshConnectionResult(success: false);
+      final resumed = await notifier.connect(
+        host.id,
+        cancellationToken: SshConnectionCancellationToken(projectName: 'api'),
+      );
+      expect(resumed.connectionId, sessions.last.connectionId);
+      expect(resumed.reusedConnection, isTrue);
+      await notifier.disconnect(sessions.first.connectionId);
+      verifyNever(client.close);
+      await notifier.disconnect(sessions.last.connectionId);
+      verify(client.close).called(1);
+    });
+
     test('a cancelled share cannot overwrite the newer same-host connection progress', () async {
       final service = _CancellableConnectSshService(expectedAttempts: 2);
       final hosts = MockHostRepository();
@@ -8737,6 +8831,18 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
             sessions.first.getOrCreateTerminal(),
             isNot(same(sessions.last.getOrCreateTerminal())),
           );
+          // Even with a sibling first in the pool, reopening api must select
+          // the existing terminal. A borrowed result owns no extra channel.
+          final reopened = await service.connectToHost(
+            host.id,
+            cancellationToken: SshConnectionCancellationToken(
+              projectName: 'api',
+            ),
+          );
+          expect(reopened.reusedConnection, isTrue);
+          expect(reopened.connectionId, sessions.last.connectionId);
+          await reopened.closeAll();
+          expect(service.getSessionsForHost(host.id), hasLength(2));
           await results.first.closeAll();
           verifyNever(fixture.client.close);
           expect(
@@ -8801,6 +8907,63 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       verify(client.close).called(1);
     });
 
+    test(
+      'project reuse compares automatic credentials, ignoring key labels',
+      () async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final keys = KeyRepository(db, SecretEncryptionService.forTesting());
+        final id = await keys.insert(
+          SshKeysCompanion.insert(
+            name: 'before',
+            keyType: 'ed25519',
+            publicKey: 'public',
+            privateKey: 'private',
+          ),
+        );
+        final host = _automaticForwardHost(enabled: false).copyWith(
+          projectDirectories: const Value(
+            '[{"name":"app","directory":"/app"},{"name":"api","directory":"/api"}]',
+          ),
+        );
+        final hosts = MockHostRepository();
+        when(() => hosts.getById(host.id)).thenAnswer((_) async => host);
+        when(() => hosts.updateLastConnected(host.id))
+            .thenAnswer((_) async => true);
+        final service = _CapturingSshService(
+          hostRepository: hosts,
+          keyRepository: keys,
+        );
+        addTearDown(service.disconnectAll);
+        Future<SshConnectionResult> open(String name) {
+          final client = MockSshClient();
+          when(client.close).thenAnswer((_) async {});
+          when(() => client.isClosed).thenReturn(false);
+          service.result = SshConnectionResult(success: true, client: client);
+          return service.connectToHost(
+            host.id,
+            cancellationToken: SshConnectionCancellationToken(
+              projectName: name,
+            ),
+          );
+        }
+
+        final app = await open('app');
+        final renamed = (await keys.getById(id))!.copyWith(name: 'after');
+        await keys.update(renamed);
+        final api = await open('api');
+        expect(app.client, isNotNull);
+        expect(api.client, same(app.client));
+        await keys.update(
+          renamed.copyWith(passphrase: const Value('different')),
+        );
+        final changed = await open('api');
+        expect(changed.client, isNotNull);
+        expect(changed.client, isNot(same(api.client)));
+        expect(changed.connectionId, isNot(api.connectionId));
+      },
+    );
+
     test('projects do not reuse changed credentials, closed clients or ordinary connections', () async {
       var host = _automaticForwardHost(enabled: false).copyWith(
         password: const Value('old'),
@@ -8841,6 +9004,16 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       host = host.copyWith(password: const Value('new'));
       await open('app');
       await open(null);
+      var jump = _automaticForwardHost(
+        enabled: false,
+        id: 73,
+      ).copyWith(hostname: 'gateway');
+      when(() => repository.getById(jump.id)).thenAnswer((_) async => jump);
+      host = host.copyWith(jumpHostId: Value(jump.id));
+      await open('app');
+      jump = jump.copyWith(hostname: 'other-gateway');
+      await open('app');
+      expect(service.capturedConfig?.jumpHost?.hostname, 'other-gateway');
       service.capturedConfig = null;
       final missing = await service.connectToHost(
         host.id,

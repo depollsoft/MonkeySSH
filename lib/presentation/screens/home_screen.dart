@@ -2317,19 +2317,28 @@ class _HostProjects extends ConsumerWidget {
     final open = <String>{};
     for (final id in connectionIds) {
       final session = sessions.getSession(id);
+      if (session != null && !session.isClosing) clients.add(session.client);
       final assignment = ref.watch(connectionProjectProvider(id));
+      if (assignment == null) continue;
       final workspace = ref.watch(
         activeConnectionProvider(id).select(
           (connection) =>
               connection?.state == SshConnectionState.connected &&
-                  (connection?.remoteMuxBackend ?? assignment?.backend) ==
+                  (connection?.remoteMuxBackend ?? assignment.backend) ==
                       backend
-              ? connection?.remoteMuxSessionName ?? assignment?.project.name
+              ? connection?.remoteMuxSessionName ?? assignment.project.name
               : null,
         ),
       );
-      if (workspace != null) open.add(workspace);
-      if (session != null && !session.isClosing) clients.add(session.client);
+      if (workspace != null &&
+          (backend != null ||
+              projects.any(
+                (entry) =>
+                    entry.name == workspace &&
+                    entry.directory == assignment.project.directory,
+              ))) {
+        open.add(workspace);
+      }
     }
     final count = clients.length;
     return Padding(

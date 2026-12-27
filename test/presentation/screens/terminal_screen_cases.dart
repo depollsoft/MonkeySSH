@@ -3967,59 +3967,60 @@ void registerTerminalScreenTests({
         );
       }
 
-      testWidgets(
-        'save theme from a resumed project changes only that project',
-        (tester) async {
-          const project = HostProject(
-            name: 'website',
-            directory: '/src/website',
-          );
-          host = host.copyWith(
-            projectDirectories: Value(encodeHostProjects([project])),
-          );
-          session = SshSession(
-            connectionId: session.connectionId,
-            hostId: host.id,
-            client: sshClient,
-            config: session.config,
-            project: project,
-          )..getOrCreateTerminal();
-          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((_) async => shellChannel);
-          const chosen = monkey_themes.TerminalThemes.dracula;
-          when(
-            () => hostRepository.saveProjectTheme(
-              host,
-              project,
-              chosen.id,
-              isDark: false,
-            ),
-          ).thenAnswer((_) async => true);
-          await tester.pumpWidget(buildScreen());
-          await _settle(tester);
-          await openTerminalOverflowSubmenu(tester, 'Options');
-          await tester.tap(terminalMenuItemButton('Change theme'));
-          await _settle(tester);
-          tester
-              .widget<TerminalThemePicker>(find.byType(TerminalThemePicker))
-              .onThemeSelected(chosen);
-          await _settle(tester);
-          await tester.tap(find.text('Save to Project'));
-          await _settle(tester);
-          verify(
-            () => hostRepository.saveProjectTheme(
-              host,
-              project,
-              chosen.id,
-              isDark: false,
-            ),
-          ).called(1);
-          verifyNever(() => hostRepository.updateFields(any(), any()));
-          expect(find.text('Theme saved to website'), findsOneWidget);
-          await tester.pumpWidget(const SizedBox.shrink());
-        },
-      );
-
+      for (final notification in [false, true]) {
+        testWidgets(
+          'save theme from a resumed project changes only that project (notification=$notification)',
+          (tester) async {
+            const project = HostProject(
+              name: 'website',
+              directory: '/src/website',
+            );
+            host = host.copyWith(
+              projectDirectories: Value(encodeHostProjects([project])),
+            );
+            session = SshSession(
+              connectionId: session.connectionId,
+              hostId: host.id,
+              client: sshClient,
+              config: session.config,
+              project: project,
+            )..getOrCreateTerminal();
+            when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+                .thenAnswer((_) async => shellChannel);
+            const chosen = monkey_themes.TerminalThemes.dracula;
+            when(
+              () => hostRepository.saveProjectTheme(
+                host,
+                project,
+                chosen.id,
+                isDark: false,
+              ),
+            ).thenAnswer((_) async => true);
+            await pumpScreen(tester, openedFromNotification: notification);
+            await _settle(tester);
+            await openTerminalOverflowSubmenu(tester, 'Options');
+            await tester.tap(terminalMenuItemButton('Change theme'));
+            await _settle(tester);
+            tester
+                .widget<TerminalThemePicker>(find.byType(TerminalThemePicker))
+                .onThemeSelected(chosen);
+            await _settle(tester);
+            await tester.tap(find.text('Save to Project'));
+            await _settle(tester);
+            verify(
+              () => hostRepository.saveProjectTheme(
+                host,
+                project,
+                chosen.id,
+                isDark: false,
+              ),
+            ).called(1);
+            verifyNever(() => hostRepository.updateFields(any(), any()));
+            expect(find.text('Theme saved to website'), findsOneWidget);
+            await tester.pumpWidget(const SizedBox.shrink());
+          },
+        );
+      }
       testWidgets('theme picker previews drive the app theme until cancelled', (
         tester,
       ) async {
@@ -7965,14 +7966,19 @@ void registerTerminalScreenTests({
                     '[{"name":"api","directory":"/project/api"}]',
                   ),
                 );
-            // An open project at the previous address must not win a name match.
+            // Neither an old endpoint nor obsolete credentials may win
+            // a name match before the SSH service checks the current route.
             final existing = SshSession(
               connectionId: session.connectionId,
               hostId: host.id,
               client: sshClient,
-              config: session.config,
+              config: SshConnectionConfig.fromHost(
+                host.copyWith(password: const Value('old-password')),
+              ),
               connectedHostIdentity: computeOpenHostRestoreIdentity(
-                host.copyWith(hostname: 'old.example.com'),
+                target == null
+                    ? host.copyWith(hostname: 'old.example.com')
+                    : host,
               ),
               project: target == null
                   ? host.projects.first

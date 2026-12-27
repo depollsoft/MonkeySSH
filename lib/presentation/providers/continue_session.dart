@@ -10,6 +10,7 @@ import '../../data/repositories/host_repository.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/tmux_state.dart';
@@ -125,13 +126,24 @@ extension ContinueIdentity on ContinueTarget {
           : window!.backend == RemoteMuxBackend.monkeyMux &&
                 window!.server != null);
 
-  /// Whether [session] is an unattached SSH connection created by startup
-  /// unexpected-close recovery that a cold-start bookmark can safely adopt.
+  /// The saved project for this workspace, if it still exists.
+  HostProject? projectFor(Host host) {
+    final mux = window;
+    if (mux == null || host.projectBackend != mux.backend) return null;
+    return host.projects.firstWhereOrNull(
+      (entry) => entry.name == mux.workspace,
+    );
+  }
+
+  /// A cold bookmark can only adopt a new login or its exact saved project.
   bool canAdoptRestoredConnection(Host host, SshSession session) =>
       connection == null &&
       durable &&
-      session.isUnclaimedRestore &&
-      matchesContinueHost(host, session);
+      session.isUnopenedRestore &&
+      matchesContinueHost(host, session) &&
+      (session.project == null ||
+          (session.projectBackend == window?.backend &&
+              session.project?.name == projectFor(host)?.name));
 
   /// Reconnect to the same remote work after the original transport died.
   ContinueTarget get detached => (
@@ -363,6 +375,7 @@ class LastSession extends Notifier<ContinueTarget?> {
       target.durable &&
               (window == null ||
                   window.workspace == host.tmuxSessionName?.trim() ||
+                  target.projectFor(host) != null ||
                   window.workspace == presetWorkspace?.trim())
           ? <String, dynamic>{
               'host': host.id,
@@ -454,6 +467,8 @@ class LastSession extends Notifier<ContinueTarget?> {
       final name =
           [
             host.tmuxSessionName?.trim(),
+            if (host.projectBackend == RemoteMuxBackend.monkeyMux)
+              for (final project in host.projects) project.name,
             if (preset?.usesMonkeyMuxSession ?? false)
               preset?.tmuxSessionName?.trim(),
           ].nonNulls.firstWhereOrNull(
@@ -549,6 +564,7 @@ final continueSessionProvider = Provider.autoDispose<ContinueRow?>((ref) {
       var count = 0;
       var matches = 0;
       var adoptable = 0;
+      var assigned = false;
       int? number;
       var hasLive = false;
       for (final id in states.keys) {
@@ -564,11 +580,16 @@ final continueSessionProvider = Provider.autoDispose<ContinueRow?>((ref) {
           number = _windowNumber(target, session, mux);
         } else if (target.canAdoptRestoredConnection(host, session)) {
           adoptable++;
+          assigned = session.project != null;
         }
       }
       final attemptInProgress =
           sessions.getConnectionAttempt(host.id)?.isInProgress == true;
-      final canAdopt = count == 1 && adoptable == 1 && !attemptInProgress;
+      final canAdopt =
+          matches == 0 &&
+          (count == 1 || assigned) &&
+          adoptable == 1 &&
+          !attemptInProgress;
       final canConnect =
           target.connection == null && count == 0 && !attemptInProgress;
       return (

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' show Tristate;
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -17,6 +18,7 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/connection_attention.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
@@ -83,6 +85,7 @@ class _Sessions extends TestActiveSessionsNotifier {
 
   int attempts = 0;
   int ordinaryConnects = 0;
+  String? reconnectProject;
 
   @override
   Future<SshConnectionResult> connect(
@@ -92,6 +95,10 @@ class _Sessions extends TestActiveSessionsNotifier {
     bool useHostThemeOverrides = true,
   }) async {
     ordinaryConnects++;
+    reconnectProject = cancellationToken?.projectName;
+    if (getConnectionsForHost(hostId).isEmpty) {
+      return const SshConnectionResult.userCancelled();
+    }
     final id = getConnectionsForHost(hostId).single;
     return SshConnectionResult(
       success: true,
@@ -202,6 +209,8 @@ class _Terminal extends SshSession {
     int id, {
     bool cold = false,
     super.isAutoRestored = false,
+    super.project,
+    super.projectBackend,
   }) : _shellOpened = !cold,
        super(
          hostId: host.id,
@@ -267,6 +276,7 @@ void main() {
 
   ProviderContainer makeContainer({
     bool cold = false,
+    Host? savedHost,
     List<SshSession>? initialSessions,
     MockMonkeyMuxService? mux,
     _Installer? installer,
@@ -293,7 +303,7 @@ void main() {
         ),
         allHostsProvider.overrideWith(
           (_) => Stream.value([
-            host,
+            savedHost ?? host,
             if (requests != null) testHost(id: 2, label: 'Build runner'),
           ]),
         ),
@@ -663,6 +673,55 @@ void main() {
     },
   );
 
+  testWidgets('cold Continue picks only the restored secondary project', (
+    tester,
+  ) async {
+    const project = HostProject(name: 'api', directory: '/src/api');
+    final saved = testHost(
+      tmuxSessionName: 'main',
+      remoteMuxBackend: 'monkey_mux',
+    ).copyWith(projectDirectories: Value(encodeHostProjects([project])));
+    when(() => hosts.getById(saved.id)).thenAnswer((_) async => saved);
+    final live =
+        _Terminal(
+            saved,
+            8,
+            project: project,
+            projectBackend: saved.projectBackend,
+          )
+          ..remoteMuxBackend = saved.projectBackend
+          ..remoteMuxSessionName = project.name
+          ..activeMuxWindowSessionName = project.name
+          ..activeMuxWindowId = '@2';
+    container
+        .read(lastSessionProvider.notifier)
+        .remember(saved, live, serverId: 'daemon');
+    await tester.pump();
+    final data = await settings.getString(SettingKeys.lastSession);
+    expect(data, isNotNull);
+    expect(data, isNot(contains(project.directory)));
+    expect(data, isNot(contains(project.name)));
+    final restored = [
+      for (final (index, entry) in saved.projects.indexed)
+        _Terminal(
+          saved,
+          20 + index,
+          cold: true,
+          isAutoRestored: true,
+          project: entry,
+          projectBackend: saved.projectBackend,
+        ),
+    ];
+    container = makeContainer(savedHost: saved, initialSessions: restored);
+    await pumpTile(tester);
+    final target = container.read(lastSessionProvider)!;
+    expect(target.window?.workspace, project.name);
+    expect(target.canAdoptRestoredConnection(saved, restored.first), isFalse);
+    expect(target.canAdoptRestoredConnection(saved, restored.last), isTrue);
+    expect(find.text(_title), findsOneWidget);
+    expect(find.text('Choose a connection'), findsNothing);
+  });
+
   testWidgets('a cold bookmark cannot follow a renamed workspace', (
     tester,
   ) async {
@@ -894,6 +953,32 @@ void main() {
     expect(first.commands, isEmpty);
     expect(sessions.attempts, 0);
     expect(container.read(lastSessionProvider), bookmark);
+  });
+
+  testWidgets('Continue keeps the plain project on reconnect after a drop', (
+    tester,
+  ) async {
+    const project = HostProject(name: 'api', directory: '/src/api');
+    final saved = testHost().copyWith(
+      projectDirectories: Value(encodeHostProjects([project])),
+    );
+    when(() => hosts.getById(saved.id)).thenAnswer((_) async => saved);
+    final live = _Terminal(saved, 8, project: project);
+    when(() => tmux.foregroundSessionNameOrThrow(live))
+        .thenAnswer((_) async => null);
+    container = makeContainer(savedHost: saved, initialSessions: [live]);
+    container.read(lastSessionProvider.notifier).remember(saved, live);
+    await pumpHome(tester);
+    await tester.tap(find.text(_title));
+    await tester.pumpAndSettle();
+    expect(find.byType(TerminalScreen), findsOneWidget);
+    live.lost = true;
+    sessions.close(live.connectionId);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Reconnect'));
+    await tester.pumpAndSettle();
+    expect(sessions.ordinaryConnects, 1);
+    expect(sessions.reconnectProject, 'api');
   });
 
   testWidgets('a settings refresh preserves the exact live selection', (

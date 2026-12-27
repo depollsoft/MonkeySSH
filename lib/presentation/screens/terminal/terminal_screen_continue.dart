@@ -395,22 +395,21 @@ extension _TerminalContinuation on _TerminalScreenState {
               when session.hostId == host.id)
             session,
       ];
-      var session = candidates
-          .where(
-            (s) =>
-                sessions.getState(s.connectionId) ==
-                    SshConnectionState.connected &&
-                target.matchesConnection(host, s),
-          )
-          .singleOrNull;
-      if (session == null &&
-          candidates.length == 1 &&
-          sessions.getConnectionAttempt(host.id)?.isInProgress != true &&
-          sessions.getState(candidates.single.connectionId) ==
-              SshConnectionState.connected &&
-          target.canAdoptRestoredConnection(host, candidates.single)) {
-        session = candidates.single;
-        adoptedSession = session;
+      final connected = candidates.where(
+        (s) =>
+            sessions.getState(s.connectionId) == SshConnectionState.connected,
+      );
+      final matches = connected.where((s) => target.matchesConnection(host, s));
+      var session = matches.singleOrNull;
+      if (matches.isEmpty &&
+          sessions.getConnectionAttempt(host.id)?.isInProgress != true) {
+        final available = connected
+            .where((s) => target.canAdoptRestoredConnection(host, s))
+            .singleOrNull;
+        if (available != null &&
+            (candidates.length == 1 || available.project != null)) {
+          adoptedSession = session = available;
+        }
       }
       if (session == null) {
         if (target.connection != null ||
@@ -493,6 +492,8 @@ extension _TerminalContinuation on _TerminalScreenState {
         unawaited(ref.read(acpSessionManagerProvider).selectSession(chat));
       }
       opened = true;
+      // Keep the verified assignment after the live session disappears.
+      _selectedProject = session.project;
       _updateState(() => _continuationTarget = null);
       // _openShell initialized these preferences. Honor changes made during
       // verification instead of restoring the previous screen's permissions.
