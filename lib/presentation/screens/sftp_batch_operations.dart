@@ -253,8 +253,9 @@ class SftpBatchProgress extends ChangeNotifier {
 ///
 /// Items start in order, up to [width] at once. With [sizeOf], those running
 /// together stay within [sftpBatchBytes]; an item larger than that, or of
-/// unknown size, runs by itself. An item that the server refuses while others
-/// run, as one with too many open files does, gets a second try by itself.
+/// unknown size, runs by itself. Enable [retryRefused] only for safe reads.
+/// A generic refusal during overlapping reads can mean too many open
+/// handles. Retry that read once with no other files running.
 /// If that works for any of those refused, the batch goes on with half as many
 /// at once.
 ///
@@ -273,6 +274,7 @@ Future<SftpBatchReport> runSftpBatch<T>({
   bool stopOnFailure = false,
   String stoppedDetail = 'Not attempted',
   int width = 1,
+  bool retryRefused = false,
   int? Function(T item, int index)? sizeOf,
   bool Function(T first, T second)? clash,
   Future<void> Function(T item, int index)? runAlone,
@@ -297,7 +299,11 @@ Future<SftpBatchReport> runSftpBatch<T>({
           !(clash != null &&
               running.keys.any((i) => clash(items[i], items[index]))));
 
-  Future<void> attempt(int index, {required bool alone}) async {
+  var next = 0;
+  Future<void> attempt(int index, {bool retry = false}) async {
+    // Width is only a ceiling. The byte budget can keep files serial.
+    // A peer either existed on entry or started before this attempt ended.
+    final hadPeer = running.isNotEmpty;
     final name = nameOf(items[index]);
     void record(
       SftpBatchOutcome outcome, {
@@ -310,7 +316,9 @@ Future<SftpBatchReport> runSftpBatch<T>({
 
     progress.start(index, name);
     try {
-      await (alone ? runAlone ?? run : run)(items[index], index);
+      progress.throwIfCancelled();
+      final alone = retry || limit == 1 || items.length == 1 || sizeAt(index)>sftpBatchBytes;
+      await (alone ? runAlone ?? run : run)(items[index],index);
       record(SftpBatchOutcome.done);
     } on SftpBatchItemSkipped catch (skip) {
       record(SftpBatchOutcome.skipped, detail: skip.detail);
@@ -323,7 +331,11 @@ Future<SftpBatchReport> runSftpBatch<T>({
           detail: 'Cancelled',
           interrupted: true,
         );
-      } else if (!alone && _isSftpRefusal(error)) {
+      } else if (retryRefused &&
+          !retry &&
+          (hadPeer || next > index + 1) &&
+          error is SftpStatusError &&
+          error.code == SftpStatusCode.failure) {
         refused.add(index);
         progress.start(index, name);
       } else {
@@ -335,27 +347,19 @@ Future<SftpBatchReport> runSftpBatch<T>({
     }
   }
 
-  var next = 0;
   for (;;) {
     if (!stopped && !cancelled && !progress.cancelRequested) {
       if (refused.isEmpty) {
         if (next < items.length && fits(next)) {
           final index = next++;
-          running[index] =
-              attempt(
-                index,
-                alone:
-                    limit == 1 ||
-                    items.length == 1 ||
-                    sizeAt(index) > sftpBatchBytes,
-              ).whenComplete(() {
-                running.remove(index);
-              });
+          running[index] = attempt(index).whenComplete(() {
+            running.remove(index);
+          });
           continue;
         }
       } else if (running.isEmpty) {
         final index = refused.removeAt(0);
-        await attempt(index, alone: true);
+        await attempt(index, retry: true);
         tooMany |= results[index]?.outcome == SftpBatchOutcome.done;
         if (refused.isEmpty && tooMany) {
           limit = math.max(1, limit ~/ 2);
@@ -368,6 +372,9 @@ Future<SftpBatchReport> runSftpBatch<T>({
     await Future.any(running.values);
   }
 
+  for (final index in refused) {
+    progress.end(index, cancelled: true);
+  }
   if (progress.cancelRequested && results.contains(null)) cancelled = true;
   return SftpBatchReport(
     [
@@ -384,13 +391,6 @@ Future<SftpBatchReport> runSftpBatch<T>({
   );
 }
 
-/// Whether the server refused a request without saying why, as it does when
-/// it has too many files open.
-bool _isSftpRefusal(Object error) =>
-    error is SftpStatusError &&
-    error.code != SftpStatusCode.noSuchFile &&
-    error.code != SftpStatusCode.permissionDenied;
-
 /// Whether [error] reports a user cancellation.
 bool isSftpBatchCancellation(Object error) =>
     error is SftpBatchCancelledException ||
@@ -404,7 +404,7 @@ String describeSftpBatchError(Object error) => switch (error) {
   SftpStatusError() => 'The server refused it',
   TimeoutException() => 'Timed out',
   FileSystemException() => 'Could not save it on this device',
-  SSHError() || SocketException() => 'Connection lost',
+  SSHError() || SftpAbortError() || SocketException() => 'Connection lost',
   _ => 'Failed',
 };
 
@@ -535,9 +535,12 @@ Future<(SftpBatchReport, List<SftpDownloadedFile>)> downloadSftpFiles({
     nameOf: nameOf,
     progress: progress,
     width: sftpBatchWidth,
+    retryRefused: true,
     sizeOf: (file, _) => file.sizeBytes,
     run: (file, index) async {
-      progress.start(index, file.displayName, totalBytes: file.sizeBytes);
+      progress
+        ..start(index, file.displayName, totalBytes: file.sizeBytes)
+        ..throwIfCancelled();
       final local = File(reserveLocalExportPath(folder.path, file.displayName));
       final cancelToken = RemoteFileDownloadCancelToken();
       final removeCancel = progress.onCancel(cancelToken.cancel);

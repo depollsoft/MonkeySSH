@@ -328,7 +328,16 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         nameOf: (file) => file.displayName,
         progress: progress,
         width: sftpBatchWidth,
-        run: (file, _) => sftp.remove(file.remotePath),
+        run: (file, _) async {
+          try {
+            await sftp.remove(file.remotePath);
+          } on Object catch (error) {
+            // Cancel cannot retract a request already sent to the server.
+            // Keep its error visible instead of marking it as unattempted.
+            if (!progress.cancelRequested) rethrow;
+            throw SftpBatchItemFailure(describeSftpBatchError(error));
+          }
+        },
       );
     } finally {
       _endBatch(progress);
