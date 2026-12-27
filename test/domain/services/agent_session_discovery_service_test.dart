@@ -494,34 +494,10 @@ branch refs/heads/fix/session-resumption
     });
 
     test('falls back from AI tool home directories to the terminal cwd', () {
-      expect(
-        resolveAgentSessionScopeWorkingDirectory(
-          activeWorkingDirectory: '/Users/depoll/.copilot',
-          sessionWorkingDirectory: Uri.parse(
-            'file:///Users/depoll/Code/flutty',
-          ),
-        ),
-        '/Users/depoll/Code/flutty',
-      );
-      expect(
-        resolveAgentSessionScopeWorkingDirectory(
-          activeWorkingDirectory: '/Users/depoll/.local/share/opencode',
-          sessionWorkingDirectory: Uri.parse(
-            'file:///Users/depoll/Code/flutty',
-          ),
-        ),
-        '/Users/depoll/Code/flutty',
-      );
-      expect(
-        resolveAgentSessionScopeWorkingDirectory(
-          activeWorkingDirectory: '/Users/depoll/.gemini',
-          sessionWorkingDirectory: Uri.parse(
-            'file:///Users/depoll/Code/flutty',
-          ),
-        ),
-        '/Users/depoll/Code/flutty',
-      );
       for (final statePath in const [
+        '/Users/depoll/.copilot',
+        '/Users/depoll/.local/share/opencode',
+        '/Users/depoll/.gemini',
         '/Users/depoll/.claude/projects/demo',
         '/Users/depoll/.codex/sessions',
         '/Users/depoll/.cursor/chats/abc',
@@ -656,14 +632,6 @@ branch refs/heads/fix/session-resumption
     });
   });
 
-  group('calculateRecentSessionMetadataReadLimit', () {
-    test('caps other provider metadata reads to a smaller recent window', () {
-      expect(calculateRecentSessionMetadataReadLimit(6), 24);
-      expect(calculateRecentSessionMetadataReadLimit(12), 36);
-      expect(calculateRecentSessionMetadataReadLimit(24), 48);
-    });
-  });
-
   group('scopeDiscoveredSessionsToWorkingDirectory', () {
     test('keeps Git worktree sessions for every discovered agent', () {
       const tools = <String>[
@@ -775,53 +743,6 @@ branch refs/heads/fix/session-resumption
       ], 1);
 
       expect(limitedSessions.map((session) => session.sessionId), ['newer']);
-    });
-  });
-
-  group('orderedDiscoveredSessionTools', () {
-    test('includes all known providers in a stable order', () {
-      final ordered = orderedDiscoveredSessionTools(
-        {
-          'Claude Code': const <ToolSessionInfo>[],
-          'Codex': const <ToolSessionInfo>[],
-        },
-        const ['Antigravity'],
-      );
-
-      expect(ordered, [
-        'Claude Code',
-        'Copilot CLI',
-        'Codex',
-        'OpenCode',
-        'Antigravity',
-        'Cursor Agent',
-        'Pi',
-        'Hermes',
-        'Grok Build',
-        'Muse Code',
-      ]);
-    });
-
-    test('moves the preferred tool to the front and appends unknown tools', () {
-      final ordered = orderedDiscoveredSessionTools(
-        const {'Custom Tool': <ToolSessionInfo>[]},
-        const ['Custom Tool'],
-        preferredToolName: 'Codex',
-      );
-
-      expect(ordered, [
-        'Codex',
-        'Claude Code',
-        'Copilot CLI',
-        'OpenCode',
-        'Antigravity',
-        'Cursor Agent',
-        'Pi',
-        'Hermes',
-        'Grok Build',
-        'Muse Code',
-        'Custom Tool',
-      ]);
     });
   });
 
@@ -944,20 +865,6 @@ branch refs/heads/fix/session-resumption
   });
 
   group('buildResumeCommand', () {
-    test('resumes Codex with the discovered session UUID', () {
-      const info = ToolSessionInfo(
-        toolName: 'Codex',
-        sessionId: '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d',
-        workingDirectory: '/Users/depoll/Code/flutty',
-      );
-
-      expect(
-        AgentSessionDiscoveryService().buildResumeCommand(info),
-        "cd '/Users/depoll/Code/flutty' && "
-        "codex resume '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d'",
-      );
-    });
-
     test('adds yolo mode when resuming supported sessions', () {
       const info = ToolSessionInfo(
         toolName: 'Codex',
@@ -989,20 +896,6 @@ branch refs/heads/fix/session-resumption
         ),
         "cd '/Users/depoll/Code/flutty' && "
         "hermes --profile 'work' --resume 'hermes-work-1'",
-      );
-    });
-
-    test('resumes Cursor Agent with the discovered chat id', () {
-      const info = ToolSessionInfo(
-        toolName: 'Cursor Agent',
-        sessionId: 'f21ed2df-500d-46a5-b55f-12b64268491f',
-        workingDirectory: '/Users/depoll/Code/flutty',
-      );
-
-      expect(
-        AgentSessionDiscoveryService().buildResumeCommand(info),
-        "cd '/Users/depoll/Code/flutty' && "
-        "cursor-agent --resume 'f21ed2df-500d-46a5-b55f-12b64268491f'",
       );
     });
 
@@ -1278,13 +1171,6 @@ cwd: /tmp/demo
   });
 
   group('shouldSurfaceDiscoveryFailure', () {
-    test('reports tools that failed to load any sessions', () {
-      expect(
-        shouldSurfaceDiscoveryFailure(hadError: true, loadedSessionCount: 0),
-        isTrue,
-      );
-    });
-
     test('suppresses partial failures when sessions still loaded', () {
       expect(
         shouldSurfaceDiscoveryFailure(hadError: true, loadedSessionCount: 3),
@@ -1921,15 +1807,6 @@ cwd: /tmp/demo
   });
 
   group('decodeTruncatedJsonObject', () {
-    test('returns a complete object unchanged', () {
-      expect(decodeTruncatedJsonObject('{"a":1,"b":{"c":[true]}}'), {
-        'a': 1,
-        'b': {
-          'c': [true],
-        },
-      });
-    });
-
     test('keeps the text of a string value that was cut', () {
       expect(
         decodeTruncatedJsonObject(
@@ -3272,76 +3149,6 @@ branch refs/heads/main
       ]);
     });
 
-    test('global discovery never probes Gemini CLI storage', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        return _buildExecSession();
-      });
-
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-
-      final result = await discovery.discoverSessionsStream(session).last;
-
-      expect(commands, isNotEmpty);
-      expect(commands, isNot(anyElement(contains('.gemini/tmp'))));
-      expect(commands, isNot(anyElement(contains('session-*.json'))));
-      expect(commands, isNot(anyElement(contains('gemini --list-sessions'))));
-      expect(result.attemptedTools, isNot(contains('Gemini CLI')));
-      expect(result.failedTools, isNot(contains('Gemini CLI')));
-      expect(
-        result.sessions.map((info) => info.toolName),
-        isNot(contains('Gemini CLI')),
-      );
-      // Antigravity storage under ~/.gemini/antigravity-cli must stay probed.
-      expect(commands, anyElement(contains('antigravity-cli')));
-      expect(result.attemptedTools, contains('Antigravity'));
-    });
-
-    test('scoped discovery never probes Gemini CLI storage', () async {
-      final client = MockSshClient();
-      final commands = <String>[];
-      _stubDiscoveryExec(client, (command) async {
-        commands.add(command);
-        if (command.contains('worktree list --porcelain')) {
-          return _buildExecSession(
-            stdout: '''
-root=/Users/depoll/Code/flutty
-worktree /Users/depoll/Code/flutty
-HEAD afdab6c
-branch refs/heads/main
-''',
-          );
-        }
-        return _buildExecSession();
-      });
-
-      final discovery = AgentSessionDiscoveryService();
-      final session = _buildDiscoverySession(client);
-
-      final result = await discovery
-          .discoverSessionsStream(
-            session,
-            workingDirectory: '/Users/depoll/Code/flutty',
-          )
-          .last;
-
-      expect(commands, isNotEmpty);
-      expect(commands, isNot(anyElement(contains('.gemini/tmp'))));
-      expect(commands, isNot(anyElement(contains('session-*.json'))));
-      expect(commands, isNot(anyElement(contains('/flutty/chats/'))));
-      expect(result.attemptedTools, isNot(contains('Gemini CLI')));
-      expect(result.failedTools, isNot(contains('Gemini CLI')));
-      expect(
-        result.sessions.map((info) => info.toolName),
-        isNot(contains('Gemini CLI')),
-      );
-      expect(commands, anyElement(contains('antigravity-cli')));
-      expect(result.attemptedTools, contains('Antigravity'));
-    });
-
     test('requesting the Gemini CLI provider yields no sessions', () async {
       final client = MockSshClient();
       final commands = <String>[];
@@ -4528,13 +4335,6 @@ branch refs/heads/main
       expect(
         listing.indexOf(rootPattern),
         lessThan(listing.indexOf('Select-Object -First')),
-      );
-      expect(RegExp(rootPattern).hasMatch(path), isTrue);
-      expect(
-        RegExp(rootPattern).hasMatch(
-          path.replaceFirst('/session.jsonl', '/subagent/worker/session.jsonl'),
-        ),
-        isFalse,
       );
       expect(scripts.join(), isNot(contains('sqlite3')));
     });

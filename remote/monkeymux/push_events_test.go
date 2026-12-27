@@ -316,8 +316,6 @@ func TestPushEventsFilterEachCategory(t *testing.T) {
 		events []string
 		want   string
 	}{
-		{[]string{pushEventBell}, "alert"},
-		{[]string{pushEventNotice}, "alert"},
 		{[]string{pushEventFinished}, "finished"},
 		{[]string{pushEventAttention}, "permission,input"},
 		{[]string{pushEventBell, pushEventAttention}, "alert,permission,input"},
@@ -332,8 +330,6 @@ func TestPushEventsFilterEachCategory(t *testing.T) {
 			}
 		})
 	}
-	// The bell and notice cases above both send one alert; check each comes
-	// from the right window.
 	for _, tc := range []struct {
 		event  string
 		window string

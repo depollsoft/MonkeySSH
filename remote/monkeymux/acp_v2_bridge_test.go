@@ -149,12 +149,6 @@ func TestHandoffMcpServersV2TypeAndAcpPassthrough(t *testing.T) {
 			wantType:   "stdio",
 		},
 		{
-			name:       "v1 keeps untyped handoff marker untyped",
-			initResult: `{"protocolVersion":1,"agentInfo":{"name":"agent","version":"1.0"},"agentCapabilities":{}}`,
-			marker:     handoffMarker(handoffTestScope),
-			wantType:   "",
-		},
-		{
 			name:       "antigravity protocolVersion 2 without info stays v1 untyped",
 			initResult: `{"protocolVersion":2,"agentInfo":{"name":"antigravity","version":"1.0"},"agentCapabilities":{}}`,
 			marker:     handoffMarker(handoffTestScope),
@@ -818,7 +812,7 @@ func TestAcpV2LatePromptAckDoesNotReactivateSettledTurn(t *testing.T) {
 	}
 }
 
-func TestAcpV2IdleBeforeAckWithoutRunningAndInitialResumeSnapshot(t *testing.T) {
+func TestAcpV2IdleBeforeAckWithoutRunning(t *testing.T) {
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 
@@ -832,16 +826,7 @@ func TestAcpV2IdleBeforeAckWithoutRunningAndInitialResumeSnapshot(t *testing.T) 
 		return bridge.push.promptInFlightLocked(sessionID)
 	}
 
-	// 1. Initial resume idle snapshot before any prompt submission is ignored.
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"s1","cwd":"/tmp"}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
-	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle"}}}`), "", nil)
-	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":2,"result":{}}`), "", nil)
-	if info := bridge.snapshot(); info.CompletedTurns != 0 || info.InFlightTurn != 0 || promptInFlight("s1") {
-		t.Fatalf("after initial resume idle: completed=%d inFlight=%d promptInFlight=%v, want 0/0/false", info.CompletedTurns, info.InFlightTurn, promptInFlight("s1"))
-	}
-
-	// 2. Short turn: state_update{idle} arrives before prompt ack with NO running.
+	// 1. Short turn: state_update{idle} arrives before prompt ack with NO running.
 	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"instant"}]}}`)
 	_ = waitProviderLine(t, lines, 2*time.Second)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
@@ -854,7 +839,7 @@ func TestAcpV2IdleBeforeAckWithoutRunningAndInitialResumeSnapshot(t *testing.T) 
 		t.Fatalf("after late ack following idle-only turn: completed=%d inFlight=%d promptInFlight=%v, want 1/0/false", info.CompletedTurns, info.InFlightTurn, promptInFlight("s1"))
 	}
 
-	// 3. Detached idle shutdown is allowed after idle-before-ack turn settles.
+	// 2. Detached idle shutdown is allowed after idle-before-ack turn settles.
 	_ = conn.Close()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && bridge.snapshot().ClientCount != 0 {

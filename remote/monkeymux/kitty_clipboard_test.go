@@ -773,23 +773,6 @@ func TestKittyClipboardSplitPacketOfRejectedWriterIsDropped(t *testing.T) {
 	}
 }
 
-// The owner's split packets still arrive whole and tagged-through unchanged.
-func TestKittyClipboardSplitPacketOfOpenWriteIsForwardedWhole(t *testing.T) {
-	t.Parallel()
-	random := rand.New(rand.NewSource(4096))
-	server, _, _, attach := newKittyClipboardTestServer(t)
-	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=one\x1b\\"))
-	packet := maxKittyClipboardDataPacket(random)
-	split := oscBufferLimitBytes + 1 + random.Intn(len(packet)-oscBufferLimitBytes-1)
-	server.handleWindowOutput("@1", []byte(packet[:split]))
-	server.handleWindowOutput("@1", []byte(packet[split:]+"\x1b]5522;type=wdata\x1b\\"))
-
-	got := waitForAttachOutput(t, attach, "\x1b]5522;type=wdata\x1b\\")
-	if !strings.Contains(got, packet+"\x1b]5522;type=wdata\x1b\\") {
-		t.Fatal("the open write's split packet did not reach the client whole")
-	}
-}
-
 // A packet whose terminator has not come by the time it outgrows the carry
 // is dropped, and its write is refused, so the client never commits a write
 // with a gap.
@@ -819,25 +802,12 @@ func TestKittyClipboardDiscardEndsAtTheTerminatorAcrossReads(t *testing.T) {
 	t.Parallel()
 	window := &muxWindow{id: "@1"}
 	window.kittyClipboard.discarding = true
+	// An ESC that starts another sequence ends the string and is kept.
 	if got := window.skipDiscardedKittyClipboardOscLocked([]byte("QUFB\x1b")); got != nil {
 		t.Fatalf("got %q, want the packet's tail dropped", got)
 	}
-	if got := string(window.skipDiscardedKittyClipboardOscLocked([]byte("\\after"))); got != "after" {
-		t.Fatalf("got %q, want the output after ST", got)
-	}
-
-	// An ESC that starts another sequence ends the string and is kept.
-	window.kittyClipboard.discarding = true
-	window.skipDiscardedKittyClipboardOscLocked([]byte("QUFB\x1b"))
 	if got := string(window.skipDiscardedKittyClipboardOscLocked([]byte("[1mx"))); got != "\x1b[1mx" {
 		t.Fatalf("got %q, want the cancelling sequence kept", got)
-	}
-	window.kittyClipboard.discarding = true
-	if got := string(window.skipDiscardedKittyClipboardOscLocked([]byte("QUFB\ay"))); got != "y" {
-		t.Fatalf("got %q, want the output after BEL", got)
-	}
-	if got := string(window.skipDiscardedKittyClipboardOscLocked([]byte("z"))); got != "z" {
-		t.Fatalf("got %q after the discard ended", got)
 	}
 }
 

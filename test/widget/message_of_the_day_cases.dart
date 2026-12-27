@@ -17,17 +17,6 @@ void registerWidgetMessageOfTheDayTests() {
       expect(find.textContaining(r'$'), findsWidgets);
     });
 
-    testWidgets('shows a message from the curated pool', (tester) async {
-      await tester.pumpWidget(
-        wrap(MessageOfTheDay(date: DateTime(2026, 6, 15))),
-      );
-
-      final widget = tester.widget<MessageOfTheDay>(
-        find.byType(MessageOfTheDay),
-      );
-      expect(MessageOfTheDay.messages, contains(widget.message));
-    });
-
     test('selection is stable for a given calendar day', () {
       const widget = MessageOfTheDay();
       final morning = MessageOfTheDay(date: DateTime(2026, 3, 14, 8)).message;

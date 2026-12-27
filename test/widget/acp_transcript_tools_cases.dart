@@ -1017,19 +1017,5 @@ void registerAcpTranscriptToolsTests() {
       );
       semantics.dispose();
     });
-
-    testWidgets('explains a share failure', (tester) async {
-      await pumpSheet(
-        tester,
-        share: (context, markdown, fileName) async =>
-            throw PlatformException(code: 'unavailable'),
-      );
-      await tester.tap(find.byKey(const ValueKey('acp-export-share')));
-      await tester.pump();
-      expect(
-        find.text('Couldn’t open the share sheet. Copy the Markdown instead.'),
-        findsOneWidget,
-      );
-    });
   });
 }

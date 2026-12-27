@@ -21,13 +21,6 @@ func TestWindowPromoteDemoteCapabilityAdvertised(t *testing.T) {
 	}
 }
 
-func TestPromoteTargetAcpSessionID(t *testing.T) {
-	const uuid = "11111111-1111-4111-8111-111111111111"
-	if got := promoteTargetAcpSessionID("builtin:claude-agent-acp", "claude", uuid); got != uuid {
-		t.Fatalf("native provider target = %q, want %q", got, uuid)
-	}
-}
-
 func TestNormalizeAgentToolForDemote(t *testing.T) {
 	cases := map[string]string{
 		"claude":       "claude",

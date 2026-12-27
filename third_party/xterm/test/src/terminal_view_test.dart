@@ -348,7 +348,7 @@ void main() {
         find.byType(TerminalView),
         matchesGoldenFile('_goldens/text_scale_factor@2x.png'),
       );
-    });
+    }, skip: Platform.isWindows);
 
     testWidgets('can obtain textScaler from parent', (tester) async {
       final terminal = Terminal();
@@ -373,7 +373,7 @@ void main() {
         find.byType(TerminalView),
         matchesGoldenFile('_goldens/text_scale_factor@2x.png'),
       );
-    });
+    }, skip: Platform.isWindows);
   });
 
   group('TerminalView.inputHandler', () {

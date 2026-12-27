@@ -73,8 +73,14 @@ jobs at 5, and `preview-ios.yml` holds one of them for the same commit.
 - **`push` to `main`** is cache warming only. Actions caches written from a
   `gh-readonly-queue/...` ref are scoped to that throwaway ref, so only a run on
   `main` can write caches that later PRs restore. It runs `changes`,
-  `monkeymux-assets`, and when a dependency lockfile moved (`deps`),
+  `monkeymux-assets`, `warm-linux-tests`, and when a dependency lockfile moved (`deps`),
   `build-ios` / `build-macos`. Every other job carries `github.event_name != 'push'`.
+
+Test shards start from a compiled copy of every suite (`scripts/ci_test_kernel.py`)
+that `warm-linux-tests` saves once a day. Flutter compares it with the sources by
+content and compiles only what differs, which takes seconds instead of half a minute.
+After a change to a `pubspec` file or the Flutter version there is no copy until the
+change reaches `main`, so those runs compile everything.
 
 MonkeyMux payload changes set `go` and `run_check` but not the platform builds: the
 Go binary ships as an opaque blob under `assets/monkeymux/`, and `go-test` plus the
@@ -110,6 +116,14 @@ which jactionlint accepts (upstream actionlint 1.7.12 does not).
 The `tooling` job fails when a workflow is missing from the lockfile. Dependabot updates
 lockfile entries for workflows that are already onboarded, but it never onboards new ones.
 Never edit the lockfile by hand.
+
+## Repeated local tests
+
+When editing one widget or service repeatedly on macOS or Linux, run
+`python3 scripts/flutter_test_warm.py test/foo_test.dart [--plain-name ...]`.
+The first run uses `flutter_test_fast.py` and starts a compiler. Later runs can reuse it.
+A compiler can use about 2 GB and stops after ten idle minutes. Use `--stop` to end it sooner.
+Windows, CI, unsupported flags and custom engine settings go through `flutter_test_fast.py`.
 
 ## Background steps in ci.yml
 

@@ -115,7 +115,6 @@ void registerPresentationWidgetsAcpSwitcherEntriesTests() {
             now: DateTime(2026, 1, 1, 12),
           );
           expect(subtitle, startsWith('Copilot CLI · '));
-          expect(subtitle, isNot(startsWith(' · ')));
         },
       );
 

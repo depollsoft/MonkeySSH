@@ -185,7 +185,11 @@ extension AcpTimelineRecording on AcpTimelineBuilder {
       turnStartOrder: _turnStartOrder,
       lastChunkOrder: _lastChunkOrder,
       overflowed: _overflowed,
-      openMessages: Map.unmodifiable(_openMessages),
+      openMessages: Map.unmodifiable({
+        for (final MapEntry(:key, value: (:position, :order, :plain))
+            in _openMessages.entries)
+          key: (index: position - _dropped, order: order, plain: plain),
+      }),
       openTailMeta: _openTailMeta,
       openTailExtensions: _openTailExtensions,
       userMessageAliases: Map.unmodifiable(_userMessageAliases()),
@@ -208,12 +212,13 @@ extension AcpTimelineRecording on AcpTimelineBuilder {
 AcpTimelineBuilder acpTimelineBuilderFromRecord(
   AcpJsonMap json, {
   DateTime Function()? clock,
+  AcpTimelineLimits limits = const AcpTimelineLimits(),
 }) {
   try {
     if (json['version'] != kAcpTimelineRecordVersion) {
       throw const FormatException('Unknown timeline record version');
     }
-    final builder = AcpTimelineBuilder(clock: clock)
+    final builder = AcpTimelineBuilder(clock: clock, limits: limits)
       .._nextOrder = json['nextOrder']! as int
       .._nextLocalUserMessageId = json['nextLocalId']! as int
       .._nextActivityUpdateSequence = json['activitySequence']! as int
@@ -235,7 +240,11 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
     for (final item in json['open'] as List? ?? const <Object?>[]) {
       final [scope as String?, index as int, order as int, plain as bool] =
           item! as List;
-      builder._openMessages[scope] = (index: index, order: order, plain: plain);
+      builder._openMessages[scope] = (
+        position: index,
+        order: order,
+        plain: plain,
+      );
     }
     // Drops an open message whose entry is not there.
     builder._rebuildIndexes();

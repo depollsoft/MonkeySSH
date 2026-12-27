@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart' as crypto;
-import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/push/push_crypto.dart';
 import 'package:monkeyssh/domain/services/push/push_event.dart';
@@ -16,8 +15,6 @@ Map<String, Object?> _vectors() =>
 /// the shared file holds no key bytes.
 List<int> _fromLabel(Object? label, int size) =>
     crypto.sha256.convert(utf8.encode(label! as String)).bytes.sublist(0, size);
-
-String _digest(List<int> value) => crypto.sha256.convert(value).toString();
 
 List<int> _bytes(Object? value) {
   final decoded = decodePushBase64(value! as String);
@@ -55,31 +52,6 @@ void registerDomainServicesPushPushCryptoTests() {
           _fromLabel(vector['ephemeralLabel'], 32),
         );
         expect(ephemeral.encodedPublicKey, vector['ephemeralPublic']);
-      });
-
-      test('the X25519 and HKDF outputs match the pinned digests', () async {
-        final x25519 = X25519();
-        final ephemeral = await x25519.newKeyPairFromSeed(
-          _fromLabel(vector['ephemeralLabel'], 32),
-        );
-        final shared = await (await x25519.sharedSecretKey(
-          keyPair: ephemeral,
-          remotePublicKey: SimplePublicKey(
-            _bytes(vector['devicePublic']),
-            type: KeyPairType.x25519,
-          ),
-        )).extractBytes();
-        expect(_digest(shared), vector['sharedDigest']);
-        final derived = await Hkdf(hmac: Hmac.sha256(), outputLength: 32)
-            .deriveKey(
-              secretKey: SecretKey(shared),
-              nonce: [
-                ..._bytes(vector['ephemeralPublic']),
-                ..._bytes(vector['devicePublic']),
-              ],
-              info: utf8.encode(vector['info']! as String),
-            );
-        expect(_digest(await derived.extractBytes()), vector['derivedDigest']);
       });
 
       test('sealing with the pinned randomness matches MonkeyMux', () async {

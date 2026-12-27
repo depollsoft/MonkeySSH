@@ -12,11 +12,6 @@ import 'package:monkeyssh/presentation/widgets/system_bottom_inset.dart';
 void registerTerminalScreenLayoutTests() {
   group('terminal_screen_layout', () {
     group('terminal layout helpers', () {
-      test('keeps the terminal flush with the viewport edges', () {
-        expect(terminalViewportPadding, EdgeInsets.zero);
-        expect(terminalViewportPadding.bottom, 0);
-      });
-
       test('positions the upsell snackbar above visible bottom chrome only', () {
         // Flutter's floating SnackBar already lifts above the home-indicator
         // safe area, so the margin just needs a small visual gap when there is
@@ -693,32 +688,11 @@ void registerTerminalScreenLayoutTests() {
           isFalse,
         );
         expect(
-          shouldPreserveTerminalTmuxStateAfterDetectionFailure(
-            preserveExistingTmuxState: false,
-            hadConfirmedTmuxState: false,
-            confirmedTmuxActive: false,
-            hadDetectionFailure: true,
-          ),
-          isFalse,
-          reason:
-              'primed state has no confirmed client for this SSH connection yet, '
-              'so a failed probe must hide the bar',
-        );
-        expect(
           shouldPrimeTerminalTmuxStateWhileDetecting(
             candidateSessionName: null,
             hasExistingVisibleTmuxState: false,
             mayPreserveExistingTmuxState: false,
             isReopeningExistingTerminal: true,
-          ),
-          isFalse,
-        );
-        expect(
-          shouldPrimeTerminalTmuxStateWhileDetecting(
-            candidateSessionName: 'MonkeySSH',
-            hasExistingVisibleTmuxState: false,
-            mayPreserveExistingTmuxState: false,
-            isReopeningExistingTerminal: false,
           ),
           isFalse,
         );

@@ -2547,7 +2547,17 @@ class AcpTimelineBuilder {
   final AcpTimelineLimits _limits;
   final Object _source = Object();
   final List<AcpTimelineEntry> _entries = <AcpTimelineEntry>[];
-  final Map<String, int> _toolCallIndex = <String, int>{};
+
+  /// How many entries were dropped from the start of [_entries] since
+  /// [_rebuildIndexes].
+  ///
+  /// [_toolCallPositions] and [_openMessages] count these too, so that
+  /// dropping the oldest entry moves no position: an entry's index in
+  /// [_entries] is its position less this.
+  int _dropped = 0;
+
+  /// The position of the newest entry of each tool call.
+  final _toolCallPositions = <String, int>{};
   final Map<String, AcpToolCallEntry> _toolCallDefaults;
   DateTime Function() _clock;
   final bool _recordTimestamps;
@@ -2557,7 +2567,7 @@ class AcpTimelineBuilder {
   int _lastResponseOrder = -1;
   int _nextActivityUpdateSequence;
   int _legacyPlanUpdateSequence = 0;
-  final _openMessages = <String?, ({int index, int order, bool plain})>{};
+  final _openMessages = <String?, ({int position, int order, bool plain})>{};
   int? _lastChunkOrder;
   // An echo adopts the replayed row's earlier order. Its later chunks and
   // edits must never consume a second replayed prompt.
@@ -2698,7 +2708,7 @@ class AcpTimelineBuilder {
     var parent = parentToolCallId;
     if (childSessionId != null) {
       parent = acpChildGroup(childSessionId);
-    } else if (_toolCallIndex[toolCallId] case final index?) {
+    } else if (_toolCallIndex(toolCallId) case final index?) {
       parent ??= (_entries[index] as AcpToolCallEntry).parentToolCallId;
     }
     final entry = AcpQuestionResponseEntry(
@@ -2717,7 +2727,8 @@ class AcpTimelineBuilder {
     _totalBytes += bytes;
     _lastResponseOrder = entry.order;
     if (_openMessages[childSessionId] case final open?
-        when (_entries[open.index] as AcpMessageEntry).parentToolCallId ==
+        when (_entries[open.position - _dropped] as AcpMessageEntry)
+                .parentToolCallId ==
             parent) {
       _openMessages.remove(childSessionId);
     }
@@ -3759,7 +3770,7 @@ class AcpTimelineBuilder {
         mcpUiAttachments: <McpUiAttachment>[incomingAttachment],
       ),
     );
-    _toolCallIndex[syntheticId] = _entries.length;
+    _toolCallPositions[syntheticId] = _dropped + _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
     _openMessages.remove(null);
@@ -3922,8 +3933,8 @@ class AcpTimelineBuilder {
     _openAtRewind
       ..clear()
       ..addAll({
-        for (final (:index, :order, plain: _) in _openMessages.values)
-          order: acpTimelineEntryIdentity(_entries[index]),
+        for (final (:position, :order, plain: _) in _openMessages.values)
+          order: acpTimelineEntryIdentity(_entries[position - _dropped]),
       });
     _clearPendingUserEcho();
     _ambiguousReplayEcho = null;
@@ -4002,7 +4013,7 @@ class AcpTimelineBuilder {
         );
         _openMessages.updateAll(
           (_, open) => open.order == entry.order
-              ? (index: open.index, order: order, plain: open.plain)
+              ? (position: open.position, order: order, plain: open.plain)
               : open,
         );
       } else if (isSince) {
@@ -4194,7 +4205,7 @@ class AcpTimelineBuilder {
 
   /// Whether tool call [id] is here and has ended.
   bool hasFinishedToolCall(String id) {
-    final index = _toolCallIndex[id];
+    final index = _toolCallIndex(id);
     if (index == null) return false;
     final entry = _entries[index];
     return entry is AcpToolCallEntry && _isTerminalToolStatus(entry.status);
@@ -4204,7 +4215,7 @@ class AcpTimelineBuilder {
   /// Replayed tools already inherited their defaults before applying updates.
   void retainPendingToolCalls(Set<String> pendingToolCallIds) {
     for (final id in pendingToolCallIds) {
-      if (_toolCallIndex.containsKey(id) ||
+      if (_toolCallPositions.containsKey(id) ||
           !_toolCallDefaults.containsKey(id)) {
         continue;
       }
@@ -4283,7 +4294,8 @@ class AcpTimelineBuilder {
     // the IDs are identical.
     final tail = _openMessages[child];
     if (tail != null) {
-      final open = _entries[tail.index];
+      final index = tail.position - _dropped;
+      final open = _entries[index];
       if (open is AcpMessageEntry &&
           open.role == role &&
           open.messageId == messageId &&
@@ -4305,13 +4317,13 @@ class AcpTimelineBuilder {
                       _openTailExtensions,
                     ));
         _replaceEntry(
-          tail.index,
+          index,
           open.appendContent(
             block,
             maxCoalescedTextChars: coalesce ? _maxCoalescedTextChars : 0,
           ),
         );
-        _rememberOpenTail(child, tail.index, update);
+        _rememberOpenTail(child, index, update);
         return;
       }
     }
@@ -4725,7 +4737,7 @@ class AcpTimelineBuilder {
         : messageIndex;
     final order = _entries[index].order;
     _openMessages[child] = (
-      index: index,
+      position: _dropped + index,
       order: order,
       plain: update.meta.isEmpty && update.extensions.isEmpty,
     );
@@ -5034,7 +5046,7 @@ class AcpTimelineBuilder {
     if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
       _clearPendingUserEcho();
     }
-    final existingIndex = _toolCallIndex[id];
+    final existingIndex = _toolCallIndex(id);
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
       if (existing is AcpToolCallEntry) {
@@ -5045,7 +5057,7 @@ class AcpTimelineBuilder {
         final absorbed = child == null
             ? _absorbMatchingSyntheticMcpUi(merged)
             : merged;
-        final currentIndex = _toolCallIndex[id] ?? existingIndex;
+        final currentIndex = _toolCallIndex(id) ?? existingIndex;
         if (currentIndex < _entries.length) {
           _replaceEntry(currentIndex, absorbed);
         }
@@ -5066,7 +5078,7 @@ class AcpTimelineBuilder {
         !acpMetaIsSubagentTurn(update.meta)) {
       _settleReplayEcho();
     }
-    _toolCallIndex[id] = _entries.length;
+    _toolCallPositions[id] = _dropped + _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
     // A tool call interrupts streaming in its own session.
@@ -5083,7 +5095,7 @@ class AcpTimelineBuilder {
     if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
       _clearPendingUserEcho();
     }
-    final existingIndex = _toolCallIndex[id];
+    final existingIndex = _toolCallIndex(id);
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
       if (existing is AcpToolCallEntry) {
@@ -5109,7 +5121,7 @@ class AcpTimelineBuilder {
         !acpMetaIsSubagentTurn(update.meta)) {
       _settleReplayEcho();
     }
-    _toolCallIndex[id] = _entries.length;
+    _toolCallPositions[id] = _dropped + _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
     _openMessages.remove(child);
@@ -5679,25 +5691,34 @@ class AcpTimelineBuilder {
 
   /// Drops the oldest entries so the timeline stays within its entry-count
   /// and total-byte budgets, preserving the most recent context.
+  ///
+  /// At the limit every new entry drops one, so this takes out only what
+  /// points at the dropped entries rather than call [_rebuildIndexes].
   void _enforceLimits() {
-    var droppedThisCall = false;
+    final droppedBefore = _dropped;
     while (_entries.length > _limits.maxEntries ||
         (_totalBytes > _limits.maxTotalBytes && _entries.length > 1)) {
       final dropped = _entries.removeAt(0);
+      final position = _dropped++;
       _totalBytes -= approximateTimelineEntryBytes(dropped);
       _overflowed = true;
-      droppedThisCall = true;
       if (dropped is AcpMessageEntry) {
         if (dropped.messageId case final id?) {
           _forgetSteerEcho(id, enforceLimits: false);
           _forgetEchoedRemoteUserMessageIds(id);
         }
+      } else if (dropped is AcpToolCallEntry) {
+        // Unless a newer entry has the ID.
+        if (_toolCallPositions[dropped.toolCallId] == position) {
+          _toolCallPositions.remove(dropped.toolCallId);
+        }
       } else if (dropped is AcpActivityRecord && dropped.kind == 'child') {
         _markChildEvicted(dropped.id);
       }
     }
-    if (droppedThisCall) {
-      _rebuildIndexes();
+    if (_dropped != droppedBefore) {
+      _openMessages.removeWhere((_, open) => open.position < _dropped);
+      _forgetPendingPromptIfGone();
     }
   }
 
@@ -5804,29 +5825,51 @@ class AcpTimelineBuilder {
     _evictedChildren.add(id);
   }
 
+  /// The index of the newest entry of tool call [id].
+  int? _toolCallIndex(String? id) => switch (_toolCallPositions[id]) {
+    final position? => position - _dropped,
+    null => null,
+  };
+
+  /// How often all positions were found again, for tests.
+  @visibleForTesting
+  int debugIndexRebuilds = 0;
+
+  /// Finds all positions again, which must change nothing that shows.
+  @visibleForTesting
+  void debugRebuildIndexes() => _rebuildIndexes();
+
+  /// Finds every position again after entries were moved or were removed
+  /// from between others.
   void _rebuildIndexes() {
+    debugIndexRebuilds++;
     final openByOrder = {
       for (final entry in _openMessages.entries) entry.value.order: entry,
     };
+    _dropped = 0;
     _openMessages.clear();
-    _toolCallIndex.clear();
+    _toolCallPositions.clear();
     for (var i = 0; i < _entries.length; i++) {
       final entry = _entries[i];
       final open = openByOrder[entry.order];
       if (open != null) {
         _openMessages[open.key] = (
-          index: i,
+          position: i,
           order: entry.order,
           plain: open.value.plain,
         );
       }
       if (entry is AcpToolCallEntry) {
-        _toolCallIndex[entry.toolCallId] = i;
+        _toolCallPositions[entry.toolCallId] = i;
       }
     }
+    _forgetPendingPromptIfGone();
+  }
+
+  void _forgetPendingPromptIfGone() {
     final pendingId = _pendingLocalUserMessageId;
     if (pendingId != null &&
-        !_entries.whereType<AcpMessageEntry>().any(
+        !_entries.reversed.whereType<AcpMessageEntry>().any(
           (entry) => entry.messageId == pendingId,
         )) {
       _clearPendingUserEcho();

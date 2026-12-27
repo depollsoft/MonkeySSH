@@ -187,7 +187,8 @@ class AcpChatScrollState {
     this.expandedActivities = const <String>{},
   });
 
-  /// Logical scroll offset from the viewport's center anchor.
+  /// Scroll offset in a transcript that starts at [anchor]: how much of that
+  /// row is above the viewport.
   final double offset;
 
   /// Whether new output should continue following the bottom.
@@ -198,8 +199,7 @@ class AcpChatScrollState {
   /// the top rather than the newest lines.
   final bool targetAtTop;
 
-  /// Transcript child at scroll offset `0.0`, so restoring [offset] aligns
-  /// with the same origin across remounts.
+  /// The topmost row on screen.
   final AcpThreadScrollAnchor? anchor;
 
   /// Activity and large-prompt disclosure keys expanded when this state was
@@ -443,6 +443,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   late AcpChatScrollState? _retainedScroll = widget.initialScrollState;
   late bool _targetAtTop = _retainedScroll?.targetAtTop ?? false;
   late AcpThreadScrollAnchor? _scrollAnchor = _retainedScroll?.anchor;
+  late double _scrollOffset = _retainedScroll?.offset ?? 0;
   late Set<String> _expandedActivities = Set<String>.unmodifiable(
     widget.initialScrollState?.expandedActivities ?? const <String>{},
   );
@@ -578,14 +579,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (!_hasRetainedPlace()) {
       _retainedScroll = null;
       _scrollAnchor = null;
+      _scrollOffset = 0;
       _targetAtTop = false;
       _autoScroll = true;
       _history.showLatest();
     }
     _awayFromLatest = !_autoScroll;
-    _scroll = ScrollController(
-      initialScrollOffset: _retainedScroll?.offset ?? 0,
-    );
+    _scroll = ScrollController(initialScrollOffset: _scrollOffset);
     final manager = ref.read(acpSessionManagerProvider)
       ..markSessionViewed(_key);
     _composer = AcpComposerController(
@@ -1761,7 +1761,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     widget.onScrollChanged?.call(
       _key,
       AcpChatScrollState(
-        offset: _scroll.offset,
+        offset: _scrollOffset,
         autoScroll: _autoScroll,
         targetAtTop: _targetAtTop,
         anchor: _scrollAnchor,
@@ -1841,6 +1841,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         return;
       }
       final position = _scroll.position;
+      // The transcript may be sliding there, and stays at the end after that.
+      if (position.isScrollingNotifier.value) return;
       if ((position.pixels - position.maxScrollExtent).abs() > 0.5) {
         _scroll.jumpTo(position.maxScrollExtent);
       }
@@ -2400,8 +2402,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _publishScrollState();
   }
 
-  void _handleScrollAnchorChanged(AcpThreadScrollAnchor? anchor) {
-    _scrollAnchor = anchor;
+  void _handleReaderMoved(AcpThreadScrollAnchor row, double offset) {
+    _scrollAnchor = row;
+    _scrollOffset = offset;
     _publishScrollState();
   }
 
@@ -3800,7 +3803,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 initialTargetAtTop: _targetAtTop,
                 onTargetAtTopChanged: _handleTargetAtTopChanged,
                 initialScrollAnchor: _scrollAnchor,
-                onScrollAnchorChanged: _handleScrollAnchorChanged,
+                onReaderMoved: _handleReaderMoved,
                 initialExpandedActivities: _expandedActivities,
                 onExpandedActivitiesChanged: _handleExpandedActivitiesChanged,
                 onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
