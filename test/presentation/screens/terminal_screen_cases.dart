@@ -31692,7 +31692,7 @@ void registerTerminalScreenTests({
             lessThanOrEqualTo(keyboardTop),
           );
 
-          await tester.drag(menuScrollable, const Offset(0, -320));
+          await tester.drag(menuScrollable, const Offset(0, -420));
           await _settle(tester);
 
           expect(find.text('Disconnect'), findsOneWidget);

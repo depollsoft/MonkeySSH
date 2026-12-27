@@ -96,23 +96,36 @@ class _QrPainter extends CustomPainter {
 }
 
 /// Shows [sshKey]'s public key as a QR code with copy and share actions,
-/// including a one-line command that authorizes it on a server.
-Future<void> showPublicKeyShareSheet(BuildContext context, SshKey sshKey) =>
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (context) => PublicKeyShareSheet(sshKey: sshKey),
-    );
+/// including a one-line command that authorizes it on a POSIX server unless
+/// [forWindowsHost] is true.
+Future<void> showPublicKeyShareSheet(
+  BuildContext context,
+  SshKey sshKey, {
+  bool forWindowsHost = false,
+}) => showModalBottomSheet<void>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  showDragHandle: true,
+  builder: (context) =>
+      PublicKeyShareSheet(sshKey: sshKey, forWindowsHost: forWindowsHost),
+);
 
 /// Body of [showPublicKeyShareSheet].
 class PublicKeyShareSheet extends StatelessWidget {
   /// Creates the sheet for [sshKey].
-  const PublicKeyShareSheet({required this.sshKey, super.key});
+  const PublicKeyShareSheet({
+    required this.sshKey,
+    this.forWindowsHost = false,
+    super.key,
+  });
 
   /// The key to share. Only its public half is shown.
   final SshKey sshKey;
+
+  /// Whether the target host runs Windows OpenSSH, where POSIX `mkdir`/`chmod`
+  /// install commands do not apply.
+  final bool forWindowsHost;
 
   @override
   Widget build(BuildContext context) {
@@ -124,7 +137,7 @@ class PublicKeyShareSheet extends StatelessWidget {
     } on FormatException {
       keyLine = null;
     }
-    final command = keyLine == null
+    final command = keyLine == null || forWindowsHost
         ? null
         : buildManualAuthorizedKeyCommand(keyLine);
     final publicKey = keyLine ?? sshKey.publicKey.trim();
@@ -145,8 +158,13 @@ class PublicKeyShareSheet extends StatelessWidget {
           ),
           const SizedBox(height: FluttyTheme.spacingXs),
           Text(
-            'Scan it from another device, or send the install command and '
-            'paste it into a terminal on the server.',
+            forWindowsHost
+                ? 'Scan it from another device, or copy or share this key and '
+                      r'add it to %USERPROFILE%\.ssh\authorized_keys (or '
+                      r'C:\ProgramData\ssh\administrators_authorized_keys '
+                      'for administrators) on the Windows host.'
+                : 'Scan it from another device, or send the install command '
+                      'and paste it into a terminal on the server.',
             style: theme.textTheme.bodyMedium?.copyWith(
               color: colorScheme.onSurfaceVariant,
             ),
@@ -186,6 +204,20 @@ class PublicKeyShareSheet extends StatelessWidget {
                 ),
                 icon: const Icon(Icons.ios_share),
                 label: const Text('Share Install Command'),
+              ),
+            )
+          else if (forWindowsHost)
+            Builder(
+              builder: (buttonContext) => FilledButton.icon(
+                onPressed: () => SharePlus.instance.share(
+                  ShareParams(
+                    text: publicKey,
+                    subject: 'SSH public key',
+                    sharePositionOrigin: _originOf(buttonContext),
+                  ),
+                ),
+                icon: const Icon(Icons.ios_share),
+                label: const Text('Share Key'),
               ),
             ),
           const SizedBox(height: FluttyTheme.spacingSm),

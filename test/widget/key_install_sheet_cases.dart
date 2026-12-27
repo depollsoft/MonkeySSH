@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+
 import 'package:collection/collection.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/drift.dart' show Value;
@@ -46,9 +48,17 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
   AuthorizedKeyInstallOutcome outcome = AuthorizedKeyInstallOutcome.added;
   KeyLoginVerification verification = const KeyLoginVerification(success: true);
   Object? installError;
+  Future<bool> Function(SshSession session, Host host)? sessionMatchesOverride;
   final installedKeyIds = <int>[];
   final verifiedKeyIds = <int>[];
   final switches = <({int hostId, int keyId, bool removePassword})>[];
+
+  @override
+  Future<bool> sessionMatchesSavedHost(SshSession session, Host host) {
+    final override = sessionMatchesOverride;
+    if (override != null) return override(session, host);
+    return super.sessionMatchesSavedHost(session, host);
+  }
 
   @override
   Future<AuthorizedKeyInstallOutcome> installKey(
@@ -98,6 +108,7 @@ class _CountingKeyService extends KeyService {
   _CountingKeyService(super.keyRepository);
 
   int generated = 0;
+  Object? generateError;
 
   @override
   Future<SshKey?> generateKey({
@@ -106,6 +117,11 @@ class _CountingKeyService extends KeyService {
     String? passphrase,
     int kdfRounds = 16,
   }) async {
+    if (generateError case final error?) {
+      // Simulate storage or crypto failure escaping KeyService.generateKey.
+      // ignore: only_throw_errors
+      throw error;
+    }
     generated++;
     return SshKey(
       id: 40 + generated,
@@ -666,7 +682,108 @@ void registerWidgetKeyInstallSheetTests() {
           await tester.pumpAndSettle();
 
           expect(find.byType(PublicKeyShareSheet), findsOneWidget);
+          expect(find.text('Share Install Command'), findsNothing);
+          expect(find.text('Copy Command'), findsNothing);
           expect(service.installedKeyIds, isEmpty);
+        },
+      );
+
+      testWidgets(
+        'Windows Generate & Share Key catches errors and stays retryable',
+        (tester) async {
+          keyService.generateError = StateError('keychain unavailable');
+          await pumpAuthorizedKeySheet(
+            tester,
+            remoteIsWindows: true,
+            keys: const [],
+          );
+
+          expect(find.text('Generate & Share Key'), findsOneWidget);
+          await tester.tap(find.text('Generate & Share Key'));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.text('Couldn’t generate a key. Try again.'),
+            findsOneWidget,
+          );
+          final button = tester.widget<FilledButton>(
+            find.byType(FilledButton).first,
+          );
+          expect(button.onPressed, isNotNull);
+        },
+      );
+
+      testWidgets(
+        'stale jump-host match result cannot overwrite a newer direct match',
+        (tester) async {
+          final jumpCheck = Completer<bool>();
+          service.sessionMatchesOverride = (_, _) => jumpCheck.future;
+          final hostController = StreamController<Host?>.broadcast();
+          addTearDown(hostController.close);
+
+          final jumpHost = _host(password: null)
+              .copyWith(jumpHostId: const Value(99));
+          final directHost = _host(password: null);
+
+          when(() => session.remoteIsWindows).thenReturn(false);
+          when(() => session.config).thenReturn(
+            const SshConnectionConfig(
+              hostname: 'build.example.com',
+              port: 22,
+              username: 'me',
+            ),
+          );
+
+          final savedKey = SshKey(
+            id: 9,
+            name: 'Laptop key',
+            keyType: 'ssh-ed25519',
+            publicKey: _publicKey,
+            privateKey: 'PRIVATE',
+            createdAt: DateTime(2026),
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                databaseProvider.overrideWithValue(db),
+                hostRepositoryProvider.overrideWithValue(hosts),
+                hostByIdProvider(1).overrideWith((_) => hostController.stream),
+                keyRepositoryProvider.overrideWithValue(
+                  KeyRepository(db, SecretEncryptionService.forTesting()),
+                ),
+                allKeysProvider.overrideWith((_) => Stream.value([savedKey])),
+                keyServiceProvider.overrideWithValue(keyService),
+                authorizedKeyInstallServiceProvider.overrideWithValue(service),
+                sshServiceProvider.overrideWithValue(_FakeSshService(session)),
+              ],
+              child: MaterialApp(
+                home: Scaffold(
+                  body: KeyInstallSheet(
+                    host: jumpHost,
+                    session: session,
+                    mode: KeyInstallMode.authorizedKey,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+
+          // Host switches to direct endpoint matching session while the old
+          // jump-host check is still pending.
+          hostController.add(directHost);
+          await tester.pump();
+
+          // Stale check finishes with false; it must be ignored.
+          jumpCheck.complete(false);
+          await tester.pumpAndSettle();
+
+          expect(
+            find.byKey(const Key('key-install-update-host-switch')),
+            findsOneWidget,
+          );
+          expect(find.text('Install & Use Key'), findsOneWidget);
         },
       );
 

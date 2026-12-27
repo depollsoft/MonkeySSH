@@ -164,6 +164,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     );
     if (_lastCheckedMatchSignature == signature) return;
     _lastCheckedMatchSignature = signature;
+    final generation = ++_sessionMatchCheckGeneration;
 
     final directMatch = _directSessionMatch(session, host);
     if (directMatch != null) {
@@ -171,7 +172,6 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       return;
     }
 
-    final generation = ++_sessionMatchCheckGeneration;
     unawaited(() async {
       var matches = false;
       try {
@@ -328,10 +328,15 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     List<SshKey> usableKeys,
     Host liveHost, {
     required int effectiveSelectedId,
+    required bool forWindowsHost,
   }) async {
     final chosenKey = _chosenKey(usableKeys, selectedId: effectiveSelectedId);
     if (chosenKey != null) {
-      await showPublicKeyShareSheet(context, chosenKey);
+      await showPublicKeyShareSheet(
+        context,
+        chosenKey,
+        forWindowsHost: forWindowsHost,
+      );
       return;
     }
     setState(() => _busy = true);
@@ -345,7 +350,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       if (!mounted) return;
       if (generated == null) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Couldn’t generate a key.')),
+          const SnackBar(content: Text('Couldn’t generate a key. Try again.')),
         );
         return;
       }
@@ -356,7 +361,21 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       unawaited(
         ref.read(telemetryServiceProvider).logKeyAdded(method: 'generated'),
       );
-      await showPublicKeyShareSheet(context, generated);
+      await showPublicKeyShareSheet(
+        context,
+        generated,
+        forWindowsHost: forWindowsHost,
+      );
+    } on Object catch (error) {
+      DiagnosticsLogService.instance.warning(
+        'onboarding.key',
+        'share_generate_failed',
+        fields: {'hostId': liveHost.id, 'errorType': error.runtimeType},
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Couldn’t generate a key. Try again.')),
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -909,6 +928,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
                   keys,
                   liveHost,
                   effectiveSelectedId: effectiveSelectedId,
+                  forWindowsHost: isRemoteWindows,
                 ),
               ),
         icon: const Icon(Icons.qr_code_2),
@@ -1211,7 +1231,13 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
           const SizedBox(height: FluttyTheme.spacingSm),
         ] else if (key != null) ...[
           OutlinedButton.icon(
-            onPressed: () => showPublicKeyShareSheet(context, key),
+            onPressed: () => showPublicKeyShareSheet(
+              context,
+              key,
+              forWindowsHost:
+                  _outcome == AuthorizedKeyInstallOutcome.unsupportedPlatform ||
+                  (widget.session?.remoteIsWindows ?? false),
+            ),
             icon: const Icon(Icons.qr_code_2),
             label: const Text('Add the Key by Hand'),
           ),

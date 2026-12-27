@@ -1528,7 +1528,17 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       return;
     }
 
-    final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
+    final shouldRestoreNativeComposerKeyboard =
+        _isMobilePlatform &&
+        _activeNativeAcpSessionKey != null &&
+        _nativeComposerFocusController.hasFocus;
+    final shouldRestoreKeyboard =
+        !shouldRestoreNativeComposerKeyboard &&
+        _temporarilyDismissTerminalKeyboard();
+    if (shouldRestoreNativeComposerKeyboard) {
+      _nativeComposerFocusController.dismissKeyboard();
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
+    }
     try {
       await showKeyInstallSheet(
         context,
@@ -1537,6 +1547,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         mode: KeyInstallMode.authorizedKey,
         requestFocus: terminalOverlayRouteRequestFocus(context),
       );
+      if (!mounted) return;
       final refreshedHost = await ref
           .read(hostRepositoryProvider)
           .getById(widget.hostId);
@@ -1544,7 +1555,13 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         _host = refreshedHost;
       }
     } finally {
-      _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
+      if (shouldRestoreNativeComposerKeyboard) {
+        if (mounted && _activeNativeAcpSessionKey != null) {
+          _nativeComposerFocusController.showKeyboard();
+        }
+      } else {
+        _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
+      }
     }
   }
 
