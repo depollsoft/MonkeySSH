@@ -55,6 +55,14 @@ class ClassificationTest(unittest.TestCase):
                 self.assertTrue(result['run_check'])
                 self.assertFalse(result['windows_native'])
 
+    def test_native_pin_inputs_run_the_mac_build_on_pull_requests(self):
+        for path in ('lib/data/security/pbkdf2_sha256.dart',
+                     'test/data/security/pbkdf2_sha256_cases.dart'):
+            with self.subTest(path=path):
+                result = self.assert_platforms([path], ['macos'])
+                self.assertTrue(result['run_check'])
+                self.assertTrue(result['macos_native'])
+
     def test_ios_test_inputs_run_the_ios_build_on_pull_requests(self):
         for path in sorted(changes.IOS_TEST_INPUTS):
             with self.subTest(path=path):
@@ -593,6 +601,13 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertNotIn('scripts/validate_store_screenshots.py', commands)
         self.assertIn('--require-screenshots', commands)
         self.assertIn('scripts/validate_store_demo_videos.py', commands)
+
+    def test_mac_build_exercises_the_native_pin_implementation(self):
+        steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
+        tests = [s for s in steps if 'PBKDF2-HMAC-SHA256' in s.get('run', '')]
+        self.assertEqual(len(tests), 1)
+        self.assertIn('flutter test --no-pub test/unit/unit_bundle_test.dart', tests[0]['run'])
+        self.assertIn("github.event_name != 'push'", tests[0]['if'])
 
     def test_ios_notification_text_test_runs_in_build_ios(self):
         steps = self.workflows['ci.yml']['jobs']['build-ios']['steps']
