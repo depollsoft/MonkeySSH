@@ -6,13 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: 'Deployment channel'
+        description: 'mac-direct publishes only a DMG from a published vX.Y.Z tag and ignores the store selections'
         required: true
         type: choice
         default: production
         options:
           - production
           - internal
+          - mac-direct
       ios:
         description: 'Release iOS'
         required: true
@@ -82,6 +83,7 @@ jobs:
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_IOS: ${{ inputs.ios }}
           INPUT_MACOS: ${{ inputs.macos }}
+          GH_TOKEN: ${{ github.token }}
           INPUT_ANDROID: ${{ inputs.android }}
           PREPARE_APP_STORE: ${{ github.event_name == 'release' || (inputs.channel == 'production' && (inputs.ios || inputs.macos)) }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
@@ -97,6 +99,17 @@ jobs:
             RELEASE_MACOS=true
             RELEASE_ANDROID=true
             REQUESTED_VERSION="${RELEASE_TAG#v}"
+          elif [ "$INPUT_CHANNEL" = "mac-direct" ]; then
+            if [[ ! "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Run mac-direct on the published vX.Y.Z release tag."
+              exit 1
+            fi
+            [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" == false ]]
+            CHANNEL=mac-direct
+            RELEASE_IOS=false
+            RELEASE_MACOS=false
+            RELEASE_ANDROID=false
+            REQUESTED_VERSION="${GITHUB_REF_NAME#v}"
           else
             CHANNEL="$INPUT_CHANNEL"
             RELEASE_IOS="$INPUT_IOS"
@@ -105,7 +118,7 @@ jobs:
             REQUESTED_VERSION="${INPUT_VERSION#v}"
           fi
 
-          if [ "$RELEASE_IOS" != "true" ] && [ "$RELEASE_MACOS" != "true" ] && [ "$RELEASE_ANDROID" != "true" ]; then
+          if [ "$CHANNEL" != "mac-direct" ] && [ "$RELEASE_IOS" != "true" ] && [ "$RELEASE_MACOS" != "true" ] && [ "$RELEASE_ANDROID" != "true" ]; then
             echo "::error title=No release platform selected::Select iOS, macOS, Android, or a combination."
             exit 1
           fi
@@ -193,6 +206,7 @@ jobs:
 
   deploy:
     name: Build & Deploy Release
+    if: needs.compute-version.outputs.channel != 'mac-direct'
     needs: [compute-version, monkeymux-assets]
     permissions:
       actions: read
@@ -236,11 +250,386 @@ jobs:
       FIREBASE_IOS_PRODUCTION_GOOGLE_SERVICE_INFO_PLIST: ${{ secrets.FIREBASE_IOS_PRODUCTION_GOOGLE_SERVICE_INFO_PLIST }}
       FIREBASE_IOS_PRIVATE_GOOGLE_SERVICE_INFO_PLIST: ${{ secrets.FIREBASE_IOS_PRIVATE_GOOGLE_SERVICE_INFO_PLIST }}
 
+  build-direct-mac:
+    name: Build MonkeySSH Direct for Apple silicon and Intel
+    needs: [compute-version, monkeymux-assets]
+    if: github.event_name == 'release' || inputs.channel == 'mac-direct'
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.compute-version.outputs.build-name }}
+      BUILD_NUMBER: ${{ needs.compute-version.outputs.build-number }}
+    steps:
+      - name: Require Developer ID signing
+        env:
+          ENABLED: ${{ vars.MONKEYMUX_DEVELOPER_ID }}
+        run: |
+          if [[ "$ENABLED" != true ]]; then
+            echo "::error::The direct Mac release requires MONKEYMUX_DEVELOPER_ID=true."
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: $/.github/actions/fetch-monkeymux-assets
+        with:
+          source: artifact
+          artifact-name: monkeymux-assets-main
+      - uses: $/.github/actions/flutter-setup
+        with:
+          flutter-version: '3.50.4'
+          sqlite-targets: macos-arm64 macos-x64
+          apple-only-sdk: 'true'
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: desktop/updater/go.mod
+          cache-dependency-path: desktop/updater/go.sum
+      - name: Test the direct Mac distribution flags
+        run: >-
+          flutter test --no-pub --dart-define=MONKEYSSH_DIRECT_MAC=true
+          --dart-define=MONKEYSSH_DESKTOP_UPDATES=true
+          test/widget/direct_mac_distribution_test.dart
+      - name: Build direct app and universal updater without signing credentials
+        run: bash scripts/build_direct_macos.sh "$VERSION" "$BUILD_NUMBER"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-direct-unsigned
+          path: build/direct/unsigned.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  sign-direct-mac:
+    name: Sign and notarize the Mac app and disk image
+    needs: [compute-version, build-direct-mac]
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: macos-direct-unsigned
+          path: build/direct
+      - uses: ruby/setup-ruby@v1.353.0
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: Import the existing Developer ID Application identity
+        working-directory: ios
+        env:
+          MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+          BUNDLE_GEMFILE: ${{ github.workspace }}/Gemfile
+        run: bundle exec fastlane setup_monkeymux_signing
+      - name: Verify signatures and staple both notary tickets
+        env:
+          VERSION: ${{ needs.compute-version.outputs.build-name }}
+          BUILD_NUMBER: ${{ needs.compute-version.outputs.build-number }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_CONTENT: ${{ secrets.APP_STORE_CONNECT_API_KEY_CONTENT }}
+        run: python3 scripts/package_direct_macos.py build/direct/unsigned.zip build/signed "$VERSION" "$BUILD_NUMBER"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-direct-notarized
+          path: build/signed/*.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # The DMG and its attestation can be published independently of the stores.
+  publish-direct-mac:
+    name: Verify and publish the direct Mac download
+    needs: [compute-version, sign-direct-mac]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    env:
+      DMG: MonkeySSH-${{ needs.compute-version.outputs.build-name }}-macos-universal.dmg
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: macos-direct-notarized
+          path: direct
+      - uses: actions/attest@v4.2.2
+        id: attest
+        with:
+          subject-path: direct/${{ env.DMG }}
+          create-storage-record: false
+      - name: Verify the tag and attach the disk image, proof and checksum
+        working-directory: direct
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$DMG" == "MonkeySSH-${GITHUB_REF_NAME#v}-macos-universal.dmg" ]]
+          gh attestation verify "$DMG" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref "$GITHUB_REF"
+          cp "$BUNDLE" macos.sigstore.jsonl
+          sha256sum "$DMG" > "$DMG.sha256"
+          gh release upload "$GITHUB_REF_NAME" "$DMG" "$DMG.sha256" macos.sigstore.jsonl \
+            --repo "$GITHUB_REPOSITORY"
+
+  build-desktop:
+    name: Build ${{ matrix.platform }} release
+    needs: [compute-version, monkeymux-assets]
+    if: github.event_name == 'release'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-24.04
+          - platform: windows
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.compute-version.outputs.build-name }}
+      BUILD_NUMBER: ${{ needs.compute-version.outputs.build-number }}
+      TARGET: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Require the same signing approval as the bundled helpers
+        shell: bash
+        env:
+          APPROVAL: ${{ needs.monkeymux-assets.outputs.windows-environment }}
+        run: |
+          case "$APPROVAL" in
+            windows-signing|windows-signing-review) ;;
+            *) echo "::error::No Windows signing authorization for this release."; exit 1 ;;
+          esac
+
+      - name: Install Linux build and packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libstdc++-12-dev libsecret-1-dev desktop-file-utils \
+            file imagemagick squashfs-tools
+
+      - uses: $/.github/actions/fetch-monkeymux-assets
+        with:
+          source: artifact
+          artifact-name: monkeymux-assets-main
+
+      - uses: $/.github/actions/flutter-setup
+        with:
+          flutter-version: '3.50.4'
+          sqlite-targets: ${{ matrix.platform }}-x64
+
+      - name: Prepare Windows Firebase libraries
+        if: runner.os == 'Windows'
+        run: python scripts/fetch_windows_firebase_sdk.py --dest "$env:RUNNER_TEMP/firebase-cpp-sdk"
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: desktop/updater/go.mod
+          cache-dependency-path: desktop/updater/go.sum
+
+      - name: Build the release verifier and updater
+        working-directory: desktop/updater
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go test -mod=readonly ./...
+          flags="-s -w -X main.current=$VERSION"
+          binary=monkeyssh-update
+          if [[ "$TARGET" == windows ]]; then
+            flags="$flags -H=windowsgui"
+            binary+=.exe
+          fi
+          go build -mod=readonly -trimpath -ldflags "$flags" -o "../../build/$binary" .
+
+      - name: Build release from the published tag
+        shell: bash
+        run: |
+          # A release build must regenerate native plugin registrants without dev dependencies.
+          flutter build "$TARGET" --release --no-tree-shake-icons \
+            --dart-define=MONKEYSSH_DESKTOP_UPDATES=true \
+            --build-name="$VERSION" --build-number="$BUILD_NUMBER"
+
+      - name: Package and check Linux downloads
+        if: runner.os == 'Linux'
+        run: bash scripts/package_linux.sh "$VERSION"
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: linux-desktop
+          path: |
+            build/desktop/*.deb
+            build/desktop/*.AppImage
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Stage Windows application and runtime libraries
+        if: runner.os == 'Windows'
+        run: ./scripts/package_windows.ps1 -Phase stage -Version $env:VERSION
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: windows-app-unsigned
+          path: |
+            build/desktop/windows/monkeyssh.exe
+            build/desktop/windows/monkeyssh-update.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: windows-bundle
+          path: build/desktop/windows/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-windows-app:
+    needs: [build-desktop, monkeymux-assets]
+    permissions:
+      id-token: write
+    uses: ./.github/workflows/sign-windows-desktop.yml
+    with:
+      target: app
+      signing-environment: ${{ needs.monkeymux-assets.outputs.windows-environment }}
+
+  package-windows:
+    needs: [compute-version, sign-windows-app]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.compute-version.outputs.build-name }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: windows-bundle
+          path: build/desktop/windows
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: windows-app-signed
+          path: signed
+
+      - name: Verify the signed executable matches the build
+        shell: pwsh
+        run: |
+          foreach ($name in 'monkeyssh.exe', 'monkeyssh-update.exe') {
+            python -c "import sys; sys.path.insert(0, 'scripts'); from pathlib import Path; from windows_monkeymux_signing import check_contents; check_contents(Path('build/desktop/windows/$name').read_bytes(), Path('signed/$name').read_bytes())"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Copy-Item -LiteralPath "signed/$name" -Destination "build/desktop/windows/$name" -Force
+          }
+
+      - name: Build installer and portable ZIP from the same signed app
+        run: ./scripts/package_windows.ps1 -Phase package -Version $env:VERSION
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-portable
+          path: build/desktop/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-setup-unsigned
+          path: build/desktop/*-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  sign-windows-setup:
+    needs: [package-windows, monkeymux-assets]
+    permissions:
+      id-token: write
+    uses: ./.github/workflows/sign-windows-desktop.yml
+    with:
+      target: setup
+      signing-environment: ${{ needs.monkeymux-assets.outputs.windows-environment }}
+
+  attest-desktop:
+    needs: [compute-version, sign-windows-setup]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: linux-desktop
+          path: desktop
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: windows-portable
+          path: desktop
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: windows-setup-signed
+          path: desktop
+
+      - name: Require all four release packages
+        env:
+          VERSION: ${{ needs.compute-version.outputs.build-name }}
+        run: |
+          for suffix in linux-x64.AppImage linux-amd64.deb windows-x64.zip windows-x64-setup.exe; do
+            test -s "desktop/MonkeySSH-$VERSION-$suffix"
+          done
+
+      - name: Sign desktop downloads with GitHub's Sigstore identity
+        id: attest
+        uses: actions/attest@v4.2.2
+        with:
+          subject-path: desktop/*
+          create-storage-record: false
+
+      - name: Verify the release identity for every download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          for asset in desktop/*; do
+            gh attestation verify "$asset" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref "$GITHUB_REF"
+          done
+          cp "$BUNDLE" desktop/desktop.sigstore.jsonl
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: signed-desktop
+          path: desktop/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
   upload-release-artifacts:
     name: Upload to GitHub Release
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [compute-version, deploy]
+    needs: [compute-version, deploy, attest-desktop]
     if: github.event_name == 'release'
     permissions:
       contents: write
@@ -263,9 +652,17 @@ jobs:
           name: macos-production-${{ needs.compute-version.outputs.build-name }}-${{ needs.compute-version.outputs.build-number }}.pkg
           path: artifacts/macos
 
+      - name: Download signed desktop packages
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: signed-desktop
+          path: artifacts/desktop
+
       - name: Generate release checksums
         working-directory: artifacts
-        run: shasum -a 256 android/*.aab ios/*.ipa macos/*.pkg > SHA256SUMS.txt
+        shell: bash
+        run: |
+          shasum -a 256 android/*.aab ios/*.ipa macos/*.pkg desktop/* | sed 's|  [^/]*/|  |' > SHA256SUMS.txt
 
       - name: Upload to release
         uses: softprops/action-gh-release@v3.1.1
@@ -274,4 +671,5 @@ jobs:
             artifacts/android/*.aab
             artifacts/ios/*.ipa
             artifacts/macos/*.pkg
+            artifacts/desktop/*
             artifacts/SHA256SUMS.txt

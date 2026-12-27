@@ -159,6 +159,13 @@ class ClassificationTest(unittest.TestCase):
                 self.assertTrue(result['go'])
                 self.assertTrue(result['run_check'])
 
+    def test_desktop_updater_go_changes_do_not_rebuild_the_remote_payload(self):
+        for path in ['desktop/updater/main.go', 'desktop/updater/go.mod', 'desktop/updater/go.sum']:
+            with self.subTest(path=path):
+                result = self.assert_platforms([path], [])
+                self.assertTrue(result['go'])
+                self.assertFalse(result['run_check'])
+
     def test_daemon_tests_only_run_go_and_readme_is_documentation(self):
         for path in ['remote/monkeymux/main_test.go', 'remote/monkeymux/internal/example_test.go']:
             with self.subTest(path=path):

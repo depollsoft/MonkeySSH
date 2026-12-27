@@ -1511,6 +1511,76 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     }
   }
 
+  Future<void> _openInstallAuthorizedKey() async {
+    final connectionId = _connectionId;
+    final session = connectionId == null
+        ? null
+        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
+    if (connectionId == null || session == null) {
+      _showTerminalLinkMessage('Connect before installing an authorized key');
+      return;
+    }
+    final host =
+        await ref.read(hostRepositoryProvider).getById(widget.hostId) ?? _host;
+    if (!mounted) return;
+    if (host == null) {
+      _showTerminalLinkMessage('Save this host before installing a key');
+      return;
+    }
+
+    final activeNativeComposerFocused =
+        _isMobilePlatform &&
+        _activeNativeAcpSessionKey != null &&
+        _nativeComposerFocusController.hasFocus;
+    final shouldRestoreNativeComposerKeyboard =
+        activeNativeComposerFocused &&
+        resolveTerminalSystemKeyboardVisible(
+          bottomInset: MediaQuery.viewInsetsOf(context).bottom,
+          platformKeyboardVisible: _systemKeyboardVisibilityController.visible,
+          terminalInputConnectionVisible: false,
+          nativeComposerInputOwner: true,
+        );
+    final previousInlineTerminalTarget = shouldRestoreNativeComposerKeyboard
+        ? _nativeComposerFocusController.activeInlineTerminalTarget
+        : null;
+    final shouldRestoreKeyboard =
+        !activeNativeComposerFocused && _temporarilyDismissTerminalKeyboard();
+    if (activeNativeComposerFocused) {
+      _nativeComposerFocusController.dismissKeyboard();
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
+    }
+    try {
+      await showKeyInstallSheet(
+        context,
+        host,
+        session: session,
+        mode: KeyInstallMode.authorizedKey,
+        requestFocus: terminalOverlayRouteRequestFocus(context),
+      );
+      if (!mounted) return;
+      final refreshedHost = await ref
+          .read(hostRepositoryProvider)
+          .getById(widget.hostId);
+      if (mounted && refreshedHost != null) {
+        _host = refreshedHost;
+      }
+    } finally {
+      if (shouldRestoreNativeComposerKeyboard) {
+        if (mounted && _activeNativeAcpSessionKey != null) {
+          if (previousInlineTerminalTarget != null) {
+            if (previousInlineTerminalTarget.focusNode.context != null) {
+              previousInlineTerminalTarget.showKeyboard();
+            }
+          } else {
+            _nativeComposerFocusController.showKeyboard();
+          }
+        }
+      } else {
+        _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
+      }
+    }
+  }
+
   /// Opens the read-only git changes sheet for this window's directory. An
   /// "Ask agent" prompt goes to the native composer, or into the terminal
   /// through the same review as a clipboard paste, but only into the window
