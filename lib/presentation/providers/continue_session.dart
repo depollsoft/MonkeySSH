@@ -474,7 +474,7 @@ class LastSession extends Notifier<ContinueTarget?> {
           ].nonNulls.firstWhereOrNull(
             (value) => value.isNotEmpty && _digest(value) == data['workspace'],
           );
-      if (name == null || name.startsWith('-')) return;
+      if (name == null) return;
       window = (
         backend: RemoteMuxBackend.monkeyMux,
         workspace: name,

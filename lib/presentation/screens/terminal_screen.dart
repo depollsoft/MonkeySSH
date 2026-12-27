@@ -4431,9 +4431,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           !widget.openedFromLink &&
           !widget.openedFromNotification &&
           _continuationTarget == null) {
-        _selectedProject =
-            _host?.projects.where((p) => p.name == attached).firstOrNull ??
-            reusedSession.project;
+        _selectedProject = attached == reusedSession.project?.name
+            ? reusedSession.project
+            : _host?.projects.where((p) => p.name == attached).firstOrNull ??
+                  reusedSession.project;
       }
       if (widget.openedFromNotification && !_retriedNotificationReconnect) {
         _unconfirmedNotificationReuseConnectionId = reusedSession.connectionId;
@@ -4607,6 +4608,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
 
       _connectionId = result.connectionId;
+      // The project can move between the initial host lookup and a reconnect.
+      // Use the assignment actually resolved for this shell.
+      if (session.project != null) _selectedProject = session.project;
       final opened = await _openShell(
         session,
         connectGeneration: connectGeneration,
@@ -7189,9 +7193,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   String? get _projectDirectory =>
       _host?.projectBackend == null && _selectedProject != null
       ? _selectedProject!.directory
-      : _host?.directoryForWorkspace(
-          _tmuxSessionName ?? _initialTmuxSessionName,
-        );
+      : _directoryForWorkspace(_tmuxSessionName ?? _initialTmuxSessionName);
+
+  String? _directoryForWorkspace(String? name) {
+    final project = _selectedProject;
+    if (project != null && project.name == name) {
+      return project.directory.isEmpty ? null : project.directory;
+    }
+    return _host?.directoryForWorkspace(name);
+  }
 
   Future<_PreparedRemoteMuxCommand?> _prepareRemoteMuxAttachCommand(
     SshSession session,
@@ -7506,7 +7516,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           recovery: prepared.recovery,
           terminalColumns: viewportCellSize.columns,
           terminalRows: viewportCellSize.rows,
-          workingDirectory: host.directoryForWorkspace(sessionName),
+          workingDirectory: _directoryForWorkspace(sessionName),
           terminalThemeReports: terminalThemeReports,
           terminalCapabilityReports: buildTerminalCapabilityHintReports(),
           serverUpdatePolicy: prepared.updatePolicy,
@@ -7523,7 +7533,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return (
       command: buildTmuxCommand(
         sessionName: sessionName,
-        workingDirectory: host.directoryForWorkspace(sessionName),
+        workingDirectory: _directoryForWorkspace(sessionName),
         extraFlags: host.tmuxExtraFlags,
       ),
       backend: RemoteMuxBackend.tmux,
@@ -8607,7 +8617,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     agentPreset: _autoConnectAgentPreset,
     backend: backend,
     sessionName: sessionName,
-    hostWorkingDirectory: _host?.directoryForWorkspace(sessionName),
+    hostWorkingDirectory: _directoryForWorkspace(sessionName),
   );
 
   PushPageFocusNotifier? _pushFocus;

@@ -676,7 +676,7 @@ void main() {
   testWidgets('cold Continue picks only the restored secondary project', (
     tester,
   ) async {
-    const project = HostProject(name: 'api', directory: '/src/api');
+    const project = HostProject(name: '--existing', directory: '/src/api');
     final saved = testHost(
       tmuxSessionName: 'main',
       remoteMuxBackend: 'monkey_mux',

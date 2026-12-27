@@ -3967,9 +3967,9 @@ void registerTerminalScreenTests({
         );
       }
 
-      for (final notification in [false, true]) {
+      for (final source in ['id', 'notification', 'reconnect']) {
         testWidgets(
-          'save theme from a resumed project changes only that project (notification=$notification)',
+          'save theme from a resumed project changes only that project ($source)',
           (tester) async {
             const project = HostProject(
               name: 'website',
@@ -3985,19 +3985,49 @@ void registerTerminalScreenTests({
               config: session.config,
               project: project,
             )..getOrCreateTerminal();
-            when(() => sshClient.execute(any(), pty: any(named: 'pty')))
-                .thenAnswer((_) async => shellChannel);
+            when(
+              () => sshClient.execute(
+                any(),
+                pty: any(named: 'pty', that: isNotNull),
+              ),
+            ).thenAnswer((_) async => shellChannel);
+            const moved = HostProject(
+              name: 'website',
+              directory: '/new/website',
+            );
+            final expected = source == 'reconnect' ? moved : project;
+            final sessions = _TestActiveSessionsNotifier(session);
             const chosen = monkey_themes.TerminalThemes.dracula;
             when(
               () => hostRepository.saveProjectTheme(
                 host,
-                project,
+                expected,
                 chosen.id,
                 isDark: false,
               ),
             ).thenAnswer((_) async => true);
-            await pumpScreen(tester, openedFromNotification: notification);
+            await pumpScreen(
+              tester,
+              activeSessions: sessions,
+              openedFromNotification: source == 'notification',
+            );
             await _settle(tester);
+            if (source == 'reconnect') {
+              // The host editor moved the project after the original open.
+              // The new SSH session has the latest directory from the database.
+              await sessions.disconnect(session.connectionId);
+              await _settle(tester);
+              sessions.reconnectSession = SshSession(
+                connectionId: 8,
+                hostId: host.id,
+                client: sshClient,
+                config: session.config,
+                project: moved,
+              );
+              await tester.tap(find.text('Reconnect'));
+              await _settle(tester);
+              expect(sessions.projectNames, ['website']);
+            }
             await openTerminalOverflowSubmenu(tester, 'Options');
             await tester.tap(terminalMenuItemButton('Change theme'));
             await _settle(tester);
@@ -4010,7 +4040,7 @@ void registerTerminalScreenTests({
             verify(
               () => hostRepository.saveProjectTheme(
                 host,
-                project,
+                expected,
                 chosen.id,
                 isDark: false,
               ),
