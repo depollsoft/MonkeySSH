@@ -39,7 +39,10 @@ class ClassificationTest(unittest.TestCase):
             'test/domain/services/monkeymux_windows_cleanup_test.dart',
         ]:
             with self.subTest(path=path):
-                result = self.assert_platforms([path], ['windows'])
+                mac_test = 'monkeymux_installer_service' in path
+                platforms = ['windows', 'macos'] if mac_test else ['windows']
+                result = self.assert_platforms([path], platforms)
+                self.assertEqual(result['macos_native'], mac_test)
                 self.assertTrue(result['run_check'])
                 self.assertFalse(result['go'])
                 # These live outside windows/, but they are the reason the
@@ -608,6 +611,15 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(len(tests), 1)
         self.assertIn('flutter test --no-pub test/unit/unit_bundle_test.dart', tests[0]['run'])
         self.assertIn("github.event_name != 'push'", tests[0]['if'])
+
+    def test_mac_installer_uses_only_existing_signed_builds(self):
+        steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
+        verify = next(step for step in steps if 'MONKEYMUX_SIGNED_TEST_CACHE' in step.get('env', {}))
+        self.assertIn('monkeymux_installer_service_test.dart', verify['run'])
+        self.assertIn("github.event_name != 'push'", verify['if'])
+        restore = next(step for step in steps if step.get('id') == 'signed-helper-fixture')
+        self.assertIn('actions/cache/restore@', restore['uses'])
+        self.assertEqual(restore['with']['path'], verify['env']['MONKEYMUX_SIGNED_TEST_CACHE'])
 
     def test_ios_notification_text_test_runs_in_build_ios(self):
         steps = self.workflows['ci.yml']['jobs']['build-ios']['steps']

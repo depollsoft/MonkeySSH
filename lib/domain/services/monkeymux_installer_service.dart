@@ -161,6 +161,7 @@ class MonkeyMuxManifestEntry {
 typedef _HostProbe = ({
   String platform,
   String? home,
+  bool checkInterrupted,
   ({int status, String output})? helperCheck,
 });
 
@@ -514,6 +515,7 @@ class MonkeyMuxInstallerService {
             entry,
             manifest.version,
             (path) => shellEscapePosixArg(joinRemotePath(homeDirectory, path)),
+            checkLauncher: !probe.checkInterrupted,
           ),
           priority: priority,
         ),
@@ -788,6 +790,10 @@ class MonkeyMuxInstallerService {
             version: manifest.version,
             installedDuringCall: !reused,
           );
+      // A blocked launcher path may have stalled the probe. We have
+      // independently verified the signed selection again. Do not touch
+      // that path a second time under the install lock during this attach.
+      if (signedMac && reused && probe.checkInterrupted) return installation;
       // Attach runs the versioned helper, not the launcher, so a reused helper
       // is ready now. A signed Mac helper still waits when its launcher needs
       // work: mac-launcher then holds the install lock that attach asks for,
@@ -830,8 +836,9 @@ class MonkeyMuxInstallerService {
   String _helperCheckCommand(
     MonkeyMuxManifestEntry entry,
     String version,
-    String Function(String path) homePath,
-  ) {
+    String Function(String path) homePath, {
+    bool checkLauncher = true,
+  }) {
     final path = homePath('${entry._installDirectory(version)}/monkeymux');
     if (!entry._isSignedMac) {
       return '(sha256sum $path 2>/dev/null || '
@@ -839,11 +846,14 @@ class MonkeyMuxInstallerService {
           r"awk '{print $1}'";
     }
     final launcher = homePath('.local/bin/monkeymux');
+    final check = checkLauncher
+        ? ' && { [ "\$(/usr/bin/readlink $launcher 2>/dev/null)" != $path ] '
+              '|| echo $_macLauncherCurrent; }'
+        : '';
     return 'if [ -f $path ] && [ -x $path ] && [ ! -L $path ] && '
         '$_verifyMacHelper $path 2>/dev/null; then '
-        '$path mac-select ${_macSelectionRequest(entry, version)} && '
-        '{ [ "\$(/usr/bin/readlink $launcher 2>/dev/null)" != $path ] '
-        '|| echo $_macLauncherCurrent; }; else echo missing; fi';
+        '$path mac-select ${_macSelectionRequest(entry, version)}$check; '
+        'else echo missing; fi';
   }
 
   ({MonkeyMuxInstallation installation, bool launcherCurrent})?
@@ -1104,21 +1114,18 @@ class MonkeyMuxInstallerService {
   Future<String> probePlatform(
     SshSession session, {
     SshExecPriority priority = SshExecPriority.low,
-  }) async => (await _probeHost(
-    session,
-    await _manifestFuture,
-    priority: priority,
-  )).platform;
+  }) async => (await _probeHost(session, null, priority: priority)).platform;
 
   Future<_HostProbe> _probeHost(
     SshSession session,
-    MonkeyMuxManifest manifest, {
+    MonkeyMuxManifest? manifest, {
     required SshExecPriority priority,
   }) async {
     final probe = session.remoteIsWindows
         ? (
             platform: await _probeWindowsPlatform(session, priority: priority),
             home: null,
+            checkInterrupted: false,
             helperCheck: null,
           )
         : await _probePosixHost(session, manifest, priority: priority);
@@ -1136,7 +1143,10 @@ class MonkeyMuxInstallerService {
 
   /// Prints the platform and home directory, then checks the helper for that
   /// platform, so a host that has it needs no second command.
-  String _posixProbeCommand(MonkeyMuxManifest manifest) {
+  String _posixProbeCommand(MonkeyMuxManifest? manifest) {
+    if (manifest == null) {
+      return 'uname -s 2>/dev/null; uname -m 2>/dev/null';
+    }
     final checks = StringBuffer();
     for (final entry in manifest.entries) {
       final system = switch (entry.platform) {
@@ -1161,18 +1171,20 @@ class MonkeyMuxInstallerService {
     }
     return r'__monkeymux_os__=$(uname -s 2>/dev/null); '
         r'__monkeymux_arch__=$(uname -m 2>/dev/null); '
-        r'printf "%s\n%s\n%s\n" '
-        r'"$__monkeymux_os__" "$__monkeymux_arch__" "$HOME"; '
+        r'printf "%s\n%s\n" "$__monkeymux_os__" "$__monkeymux_arch__"; '
+        // Only a single absolute line can be used in the framed response.
+        // Let SFTP resolve everything else before running a helper check.
+        r'case "$HOME" in *[[:cntrl:]]*) ;; /*) printf "%s\n" "$HOME"; '
         r'case "$__monkeymux_os__-$__monkeymux_arch__" in '
-        '$checks*) ;; esac';
+        '$checks*) ;; esac ;; esac';
   }
 
   Future<_HostProbe> _probePosixHost(
     SshSession session,
-    MonkeyMuxManifest manifest, {
+    MonkeyMuxManifest? manifest, {
     required SshExecPriority priority,
   }) async {
-    var received = '';
+    final received = StringBuffer();
     var finished = true;
     String output;
     try {
@@ -1180,7 +1192,7 @@ class MonkeyMuxInstallerService {
         session,
         _posixProbeCommand(manifest),
         priority: priority,
-        onOutput: (chunk) => received += chunk,
+        onOutput: received.write,
       );
     } on Exception catch (error) {
       if (error is! MonkeyMuxInstallException && error is! TimeoutException) {
@@ -1190,14 +1202,16 @@ class MonkeyMuxInstallerService {
       // that was already reported. The separate check then decides, whatever
       // this one printed.
       finished = false;
-      output = received.substring(0, received.lastIndexOf('\n') + 1);
+      final partial = _withoutLoginBanner(received.toString());
+      output = partial.substring(0, partial.lastIndexOf('\n') + 1);
       final platform = _parsePosixPlatform(output);
-      if (platform == null || manifest.entryForPlatform(platform) == null) {
+      if (platform == null || manifest?.entryForPlatform(platform) == null) {
         if (error is TimeoutException) rethrow;
         output = '';
       }
     }
-    // $HOME can contain a line that looks like the marker; the real one is last.
+    // An interrupted command proves neither the end of the home line nor
+    // the start of the check. Use only its platform and get the path afresh.
     final marker = RegExp(
       '^$_helperCheckMarker:([a-z0-9-]+):([0-9]+)\$\n?',
       multiLine: true,
@@ -1205,10 +1219,11 @@ class MonkeyMuxInstallerService {
     final host = marker == null ? output : output.substring(0, marker.start);
     final platform = _parsePosixPlatform(host);
     if (platform != null) {
-      final home = _parsePosixHomeDirectory(host);
+      final home = finished ? _parsePosixHomeDirectory(host) : null;
       // Trust the check only if it looked where the app will look: the shell
       // used $HOME as it is, while the app normalizes it.
       final checked =
+          manifest != null &&
           finished &&
           marker != null &&
           marker[1] == platform &&
@@ -1218,6 +1233,7 @@ class MonkeyMuxInstallerService {
       return (
         platform: platform,
         home: home,
+        checkInterrupted: !finished,
         helperCheck: checked
             ? (
                 status: int.parse(marker[2]!),
@@ -1231,7 +1247,12 @@ class MonkeyMuxInstallerService {
     // probe that self-validates before being trusted.
     final arch = await _probeWindowsArch(session, priority: priority);
     if (arch != null) {
-      return (platform: 'windows-$arch', home: null, helperCheck: null);
+      return (
+        platform: 'windows-$arch',
+        home: null,
+        checkInterrupted: false,
+        helperCheck: null,
+      );
     }
     throw const MonkeyMuxInstallException(
       'Could not detect remote MonkeyMux platform.',
@@ -1609,6 +1630,14 @@ String _markRemoteCommandDone(String command) =>
     'printf ${shellEscapePosixArg('\n$_monkeyMuxExecMarker:%s\n')} '
     r'"$__monkeymux_status__"; }';
 
+// Use the same framing for completed probes and partial platform output.
+String _withoutLoginBanner(String text) {
+  final start = text.indexOf('$_monkeyMuxExecStartMarker\n');
+  return start < 0
+      ? text
+      : text.substring(start + _monkeyMuxExecStartMarker.length + 1);
+}
+
 Future<String> _readStdoutUntilMarker(
   SSHSession execSession,
   void Function(String chunk)? onOutput,
@@ -1631,13 +1660,7 @@ Future<String> _readStdoutUntilMarker(
     if (result.status != 0) {
       throw _commandFailed(result.status!);
     }
-    // The host's login profile can print text before the command runs.
-    final text = result.output;
-    final start = text.indexOf('$_monkeyMuxExecStartMarker\n');
-    return (start < 0
-            ? text
-            : text.substring(start + _monkeyMuxExecStartMarker.length + 1))
-        .trimRight();
+    return _withoutLoginBanner(result.output).trimRight();
   } on CommandOutputMarkerMissingException {
     throw const MonkeyMuxInstallException(
       'Remote command closed before completion marker.',
