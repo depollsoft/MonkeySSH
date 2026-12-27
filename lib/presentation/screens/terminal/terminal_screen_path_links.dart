@@ -1511,6 +1511,43 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     }
   }
 
+  Future<void> _openInstallAuthorizedKey() async {
+    final connectionId = _connectionId;
+    final session = connectionId == null
+        ? null
+        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
+    if (connectionId == null || session == null) {
+      _showTerminalLinkMessage('Connect before installing an authorized key');
+      return;
+    }
+    final host =
+        await ref.read(hostRepositoryProvider).getById(widget.hostId) ?? _host;
+    if (!mounted) return;
+    if (host == null) {
+      _showTerminalLinkMessage('Save this host before installing a key');
+      return;
+    }
+
+    final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
+    try {
+      await showKeyInstallSheet(
+        context,
+        host,
+        session: session,
+        mode: KeyInstallMode.authorizedKey,
+        requestFocus: terminalOverlayRouteRequestFocus(context),
+      );
+      final refreshedHost = await ref
+          .read(hostRepositoryProvider)
+          .getById(widget.hostId);
+      if (mounted && refreshedHost != null) {
+        _host = refreshedHost;
+      }
+    } finally {
+      _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
+    }
+  }
+
   /// Opens the read-only git changes sheet for this window's directory. An
   /// "Ask agent" prompt goes to the native composer, or into the terminal
   /// through the same review as a clipboard paste, but only into the window

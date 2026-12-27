@@ -1,6 +1,6 @@
-/// One flow that moves a password-login host to key login: pick or generate
-/// a key, append it to `~/.ssh/authorized_keys` over the open session, prove
-/// a key-only reconnect works, then offer to delete the saved password.
+/// Installs a saved or freshly generated SSH public key into a remote
+/// `~/.ssh/authorized_keys`, and optionally verifies key-only login and
+/// updates the saved host to select that key.
 library;
 
 import 'dart:async';
@@ -13,6 +13,7 @@ import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/key_repository.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/services/authorized_key_install_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/key_service.dart';
@@ -23,17 +24,39 @@ import '../../domain/services/tmux_service.dart';
 import '../providers/connection_actions.dart';
 import '../providers/entity_list_providers.dart';
 import 'connection_attempt_dialog.dart';
+import 'key_details_sheet.dart' show sshKeyIcon, sshKeyTypeLabel;
 import 'public_key_share_sheet.dart';
 
-/// Opens the key-login flow for [host].
-Future<void> showKeyInstallSheet(BuildContext context, Host host) =>
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (context) => KeyInstallSheet(host: host),
-    );
+/// How [KeyInstallSheet] frames the install flow.
+enum KeyInstallMode {
+  /// Host setup checklist flow that moves a password-login host to key login.
+  hostKeyLogin,
+
+  /// Active session flow from the overflow menu: install any key into
+  /// `~/.ssh/authorized_keys` and optionally update the saved host to use it.
+  authorizedKey,
+}
+
+/// Opens the SSH key install sheet for [host].
+///
+/// When [session] is supplied (such as from an active terminal session), the
+/// key is installed directly over that session without opening a second
+/// connection first.
+Future<void> showKeyInstallSheet(
+  BuildContext context,
+  Host host, {
+  SshSession? session,
+  KeyInstallMode mode = KeyInstallMode.hostKeyLogin,
+  bool? requestFocus,
+}) => showModalBottomSheet<void>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  showDragHandle: true,
+  requestFocus: requestFocus,
+  builder: (context) =>
+      KeyInstallSheet(host: host, session: session, mode: mode),
+);
 
 /// Stages of the install flow, in order.
 enum KeyInstallStage {
@@ -57,13 +80,30 @@ enum _Phase { choose, working, verified, failed, finished }
 /// Sentinel for "generate a new key" in the key picker.
 const _generateNewKey = -1;
 
-/// The key-login flow body.
-class KeyInstallSheet extends ConsumerStatefulWidget {
-  /// Creates the flow for [host].
-  const KeyInstallSheet({required this.host, super.key});
+/// Height below which the footer actions scroll with the body so short
+/// landscape and propped-fold viewports keep room for the key list.
+const _minPinnedFooterHeight = 420.0;
 
-  /// Host that currently signs in with a password.
+/// Modal bottom sheet body for installing an SSH public key into
+/// `~/.ssh/authorized_keys` and optionally switching the saved host to it.
+class KeyInstallSheet extends ConsumerStatefulWidget {
+  /// Creates the install flow for [host].
+  const KeyInstallSheet({
+    required this.host,
+    this.session,
+    this.mode = KeyInstallMode.hostKeyLogin,
+    super.key,
+  });
+
+  /// Target host record.
   final Host host;
+
+  /// Live SSH session to install over, if the sheet was opened from an active
+  /// session.
+  final SshSession? session;
+
+  /// Presentation and host-update mode.
+  final KeyInstallMode mode;
 
   @override
   ConsumerState<KeyInstallSheet> createState() => _KeyInstallSheetState();
@@ -71,16 +111,82 @@ class KeyInstallSheet extends ConsumerStatefulWidget {
 
 class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
   int? _selectedKeyId;
+  var _updateHostPreference = true;
   var _phase = _Phase.choose;
   final _stages = <KeyInstallStage, _StageState>{};
   String? _error;
   String? _errorDetail;
   SshKey? _key;
   AuthorizedKeyInstallOutcome? _outcome;
+  var _plannedUpdateHost = true;
+  var _hostUpdated = false;
   var _passwordRemoved = false;
+  var _savedPasswordPresent = false;
+  String? _previousHostKeyName;
   var _busy = false;
+  var _sessionMatchesSavedHost = true;
+  Object? _lastCheckedMatchSignature;
+  var _sessionMatchCheckGeneration = 0;
 
-  bool get _usesSavedPassword => widget.host.password?.isNotEmpty ?? false;
+  @override
+  void initState() {
+    super.initState();
+    _savedPasswordPresent = widget.host.password?.isNotEmpty ?? false;
+    final session = widget.session;
+    if (session != null) {
+      final directMatch = _directSessionMatch(session, widget.host);
+      if (directMatch != null) {
+        _sessionMatchesSavedHost = directMatch;
+      }
+      _scheduleSessionMatchCheck(session, widget.host);
+    }
+  }
+
+  /// Synchronously compares [session] and [host] when neither uses a jump host.
+  /// Returns null when a jump chain must be resolved asynchronously.
+  static bool? _directSessionMatch(SshSession session, Host host) {
+    if (host.jumpHostId != null || session.config.jumpHost != null) {
+      return null;
+    }
+    return session.config.username == host.username &&
+        session.config.hostname.toLowerCase() == host.hostname.toLowerCase() &&
+        session.config.port == host.port;
+  }
+
+  void _scheduleSessionMatchCheck(SshSession session, Host host) {
+    final signature = (
+      session.connectionId,
+      host.id,
+      host.username,
+      host.hostname.toLowerCase(),
+      host.port,
+      host.jumpHostId,
+    );
+    if (_lastCheckedMatchSignature == signature) return;
+    _lastCheckedMatchSignature = signature;
+
+    final directMatch = _directSessionMatch(session, host);
+    if (directMatch != null) {
+      _sessionMatchesSavedHost = directMatch;
+      return;
+    }
+
+    final generation = ++_sessionMatchCheckGeneration;
+    unawaited(() async {
+      var matches = false;
+      try {
+        matches = await ref
+            .read(authorizedKeyInstallServiceProvider)
+            .sessionMatchesSavedHost(session, host);
+      } on Object {
+        matches = false;
+      }
+      if (!mounted || generation != _sessionMatchCheckGeneration) return;
+      if (_sessionMatchesSavedHost != matches) {
+        setState(() => _sessionMatchesSavedHost = matches);
+      }
+    }());
+  }
 
   List<SshKey> _usableKeys(List<SshKey> keys) {
     final repository = ref.read(keyRepositoryProvider);
@@ -103,6 +209,59 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     }
   }
 
+  static String _shortKeyType(SshKey key) {
+    final label = sshKeyTypeLabel(key);
+    return label.startsWith('SSH-') ? label.substring(4) : label;
+  }
+
+  static String? _shortFingerprint(SshKey key) {
+    var raw = key.fingerprint?.trim();
+    if (raw == null || raw.isEmpty) {
+      try {
+        raw = computeOpenSshPublicKeyFingerprint(key.publicKey);
+      } on FormatException {
+        return null;
+      }
+    }
+    if (raw.startsWith('SHA256:') && raw.length > 18) {
+      final body = raw.substring(7);
+      return 'SHA256:${body.substring(0, 6)}…${body.substring(body.length - 4)}';
+    }
+    return raw;
+  }
+
+  static String _formatTargetSubtitle(Host host, SshSession? session) {
+    final username = session?.config.username ?? host.username;
+    final hostname = session?.config.hostname ?? host.hostname;
+    final port = session?.config.port ?? host.port;
+    final endpoint = port == 22
+        ? '$username@$hostname'
+        : '$username@$hostname:$port';
+    final label = host.label.trim();
+    if (label.isEmpty ||
+        label.toLowerCase() == hostname.toLowerCase() ||
+        label.toLowerCase() == endpoint.toLowerCase()) {
+      return endpoint;
+    }
+    return '$label · $endpoint';
+  }
+
+  int _defaultSelectedKeyId(List<SshKey> usableKeys, Host liveHost) {
+    if (usableKeys.isEmpty) return _generateNewKey;
+    if (widget.mode == KeyInstallMode.authorizedKey && liveHost.keyId != null) {
+      final others = usableKeys.where((key) => key.id != liveHost.keyId);
+      if (others.isNotEmpty) {
+        return others
+            .reduce((a, b) => b.createdAt.isAfter(a.createdAt) ? b : a)
+            .id;
+      }
+    }
+    // Default to the newest key; people usually reuse the one they just made.
+    return usableKeys
+        .reduce((a, b) => b.createdAt.isAfter(a.createdAt) ? b : a)
+        .id;
+  }
+
   void _setStage(KeyInstallStage stage, _StageState state) {
     if (!mounted) return;
     setState(() => _stages[stage] = state);
@@ -121,57 +280,146 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
   /// The saved key [_selectedKeyId] names, or null to generate one. A key
   /// this sheet generated on an earlier attempt counts even before the key
   /// list catches up, so Try Again reuses it rather than making another.
-  SshKey? _chosenKey(List<SshKey> usableKeys) {
-    final selectedId = _selectedKeyId;
-    if (selectedId == null || selectedId < 0) return null;
+  SshKey? _chosenKey(List<SshKey> usableKeys, {int? selectedId}) {
+    final id = selectedId ?? _selectedKeyId;
+    if (id == null || id < 0) return null;
     final previous = _key;
-    return usableKeys.firstWhereOrNull((key) => key.id == selectedId) ??
-        (previous?.id == selectedId ? previous : null);
+    return usableKeys.firstWhereOrNull((key) => key.id == id) ??
+        (previous?.id == id ? previous : null);
+  }
+
+  String _verifyFailureMessage(Host host) {
+    if (host.keyId != null) {
+      final previousName = _previousHostKeyName;
+      if (previousName != null) {
+        return 'The server didn’t accept the key on its own, so '
+            '${host.label} still uses $previousName.';
+      }
+      return 'The server didn’t accept the key on its own, so '
+          '${host.label} still uses its current key.';
+    }
+    if (host.password?.isNotEmpty ?? false) {
+      return 'The server didn’t accept the key on its own, so the host still '
+          'uses the password.';
+    }
+    return 'The server didn’t accept the key on its own, so ${host.label} '
+        'wasn’t changed.';
   }
 
   /// What the user reads when [stage] throws instead of returning a result.
-  static String _unexpectedFailure(KeyInstallStage stage) => switch (stage) {
-    KeyInstallStage.generate => 'Couldn’t generate a key.',
-    KeyInstallStage.connect => 'Couldn’t connect with the saved login.',
-    KeyInstallStage.install =>
-      'Couldn’t run the install command on the server.',
-    KeyInstallStage.verify =>
-      'Couldn’t finish checking the key, so the host still uses the '
-          'password.',
-  };
+  String _unexpectedFailure(KeyInstallStage stage, Host host) =>
+      switch (stage) {
+        KeyInstallStage.generate => 'Couldn’t generate a key.',
+        KeyInstallStage.connect => 'Couldn’t connect with the saved login.',
+        KeyInstallStage.install =>
+          'Couldn’t run the install command on the server.',
+        KeyInstallStage.verify =>
+          host.keyId != null
+              ? 'Couldn’t finish checking the key, so ${host.label} still '
+                    'uses its current key.'
+              : (host.password?.isNotEmpty ?? false)
+              ? 'Couldn’t finish checking the key, so the host still uses '
+                    'the password.'
+              : 'Couldn’t finish checking the key, so ${host.label} wasn’t '
+                    'changed.',
+      };
 
-  Future<void> _start(List<SshKey> usableKeys) async {
-    final chosenKey = _chosenKey(usableKeys);
+  Future<void> _shareSelectedKey(
+    List<SshKey> usableKeys,
+    Host liveHost, {
+    required int effectiveSelectedId,
+  }) async {
+    final chosenKey = _chosenKey(usableKeys, selectedId: effectiveSelectedId);
+    if (chosenKey != null) {
+      await showPublicKeyShareSheet(context, chosenKey);
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final generated = await ref
+          .read(keyServiceProvider)
+          .generateKey(
+            name: _generatedKeyName(liveHost.label),
+            keyType: SshKeyType.ed25519,
+          );
+      if (!mounted) return;
+      if (generated == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Couldn’t generate a key.')),
+        );
+        return;
+      }
+      setState(() {
+        _key = generated;
+        _selectedKeyId = generated.id;
+      });
+      unawaited(
+        ref.read(telemetryServiceProvider).logKeyAdded(method: 'generated'),
+      );
+      await showPublicKeyShareSheet(context, generated);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _start(
+    List<SshKey> usableKeys,
+    Host liveHost, {
+    required bool updateHost,
+    required int effectiveSelectedId,
+  }) async {
+    final chosenKey = _chosenKey(usableKeys, selectedId: effectiveSelectedId);
     final generate = chosenKey == null;
+    final liveSession = widget.session;
+    final previousKeyName = liveHost.keyId == null
+        ? null
+        : usableKeys.firstWhereOrNull((key) => key.id == liveHost.keyId)?.name;
+
     setState(() {
       _phase = _Phase.working;
       _error = null;
       _errorDetail = null;
       _outcome = null;
+      _plannedUpdateHost = updateHost;
+      _hostUpdated = false;
+      _passwordRemoved = false;
+      _savedPasswordPresent = liveHost.password?.isNotEmpty ?? false;
+      _previousHostKeyName = previousKeyName;
       _stages
         ..clear()
         ..addAll({
           if (generate) KeyInstallStage.generate: _StageState.pending,
-          KeyInstallStage.connect: _StageState.pending,
+          if (liveSession == null) KeyInstallStage.connect: _StageState.pending,
           KeyInstallStage.install: _StageState.pending,
-          KeyInstallStage.verify: _StageState.pending,
+          if (updateHost) KeyInstallStage.verify: _StageState.pending,
         });
     });
 
-    final hostId = widget.host.id;
+    final hostId = liveHost.id;
     final service = ref.read(authorizedKeyInstallServiceProvider);
     final sshService = ref.read(sshServiceProvider);
     final tmuxService = ref.read(tmuxServiceProvider);
     final monkeyMuxService = ref.read(monkeyMuxServiceProvider);
     final sessions = ref.read(activeSessionsProvider.notifier);
     int? openedConnectionId;
+    var activeHost = liveHost;
     // The stage running now, so an unexpected error marks the right row.
-    var stage = generate ? KeyInstallStage.generate : KeyInstallStage.connect;
+    var stage = generate
+        ? KeyInstallStage.generate
+        : (liveSession == null
+              ? KeyInstallStage.connect
+              : KeyInstallStage.install);
 
     DiagnosticsLogService.instance.info(
       'onboarding.key',
       'flow_started',
-      fields: {'hostId': hostId, 'generatesKey': generate},
+      fields: {
+        'hostId': hostId,
+        'generatesKey': generate,
+        'updateHost': updateHost,
+        'mode': widget.mode.name,
+        'usesLiveSession': liveSession != null,
+      },
     );
     try {
       final SshKey key;
@@ -180,7 +428,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         final generated = await ref
             .read(keyServiceProvider)
             .generateKey(
-              name: _generatedKeyName(widget.host.label),
+              name: _generatedKeyName(liveHost.label),
               keyType: SshKeyType.ed25519,
             );
         if (generated == null) {
@@ -200,44 +448,74 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       _key = key;
       if (!mounted) return;
 
-      stage = KeyInstallStage.connect;
-      _setStage(KeyInstallStage.connect, _StageState.active);
-      // Install and verify against the host as it is saved now. An open
-      // session from before the host was edited may be logged in to another
-      // account or through other jump hosts, so only a matching one is
-      // reused.
-      final savedHost = await ref.read(hostRepositoryProvider).getById(hostId);
-      if (savedHost == null) {
-        _fail(KeyInstallStage.connect, 'This saved host no longer exists.');
-        return;
-      }
-      var session = await service.reusableSessionFor(
-        savedHost,
-        sshService.getSessionsForHost(hostId),
-      );
-      if (session == null) {
-        if (!mounted) return;
-        final connection = await connectToHostWithProgressDialog(
-          context,
-          ref,
-          savedHost,
-        );
-        final connectionId = connection.connectionId;
-        if (!connection.success || connectionId == null) {
-          _fail(
-            KeyInstallStage.connect,
-            connection.error ?? 'Couldn’t connect with the saved login.',
+      SshSession session;
+      Host? savedHost;
+      if (liveSession != null) {
+        session = liveSession;
+        if (updateHost) {
+          stage = KeyInstallStage.install;
+          savedHost = await ref.read(hostRepositoryProvider).getById(hostId);
+          if (savedHost == null) {
+            _fail(KeyInstallStage.install, 'This saved host no longer exists.');
+            return;
+          }
+          activeHost = savedHost;
+          final matches = await service.sessionMatchesSavedHost(
+            session,
+            savedHost,
           );
+          if (!matches) {
+            if (mounted) setState(() => _sessionMatchesSavedHost = false);
+            _fail(
+              KeyInstallStage.install,
+              'Host login settings changed since connecting, so '
+              '${savedHost.label} wasn’t updated.',
+            );
+            return;
+          }
+        }
+      } else {
+        stage = KeyInstallStage.connect;
+        _setStage(KeyInstallStage.connect, _StageState.active);
+        // Install and verify against the host as it is saved now. An open
+        // session from before the host was edited may be logged in to another
+        // account or through other jump hosts, so only a matching one is
+        // reused.
+        savedHost = await ref.read(hostRepositoryProvider).getById(hostId);
+        if (savedHost == null) {
+          _fail(KeyInstallStage.connect, 'This saved host no longer exists.');
           return;
         }
-        openedConnectionId = connectionId;
-        session = sshService.getSession(connectionId);
-        if (session == null) {
-          _fail(KeyInstallStage.connect, 'The connection closed.');
-          return;
+        activeHost = savedHost;
+        var resolvedSession = await service.reusableSessionFor(
+          savedHost,
+          sshService.getSessionsForHost(hostId),
+        );
+        if (resolvedSession == null) {
+          if (!mounted) return;
+          final connection = await connectToHostWithProgressDialog(
+            context,
+            ref,
+            savedHost,
+          );
+          final connectionId = connection.connectionId;
+          if (!connection.success || connectionId == null) {
+            _fail(
+              KeyInstallStage.connect,
+              connection.error ?? 'Couldn’t connect with the saved login.',
+            );
+            return;
+          }
+          openedConnectionId = connectionId;
+          resolvedSession = sshService.getSession(connectionId);
+          if (resolvedSession == null) {
+            _fail(KeyInstallStage.connect, 'The connection closed.');
+            return;
+          }
         }
+        session = resolvedSession;
+        _setStage(KeyInstallStage.connect, _StageState.done);
       }
-      _setStage(KeyInstallStage.connect, _StageState.done);
 
       stage = KeyInstallStage.install;
       _setStage(KeyInstallStage.install, _StageState.active);
@@ -252,28 +530,40 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       }
       _setStage(KeyInstallStage.install, _StageState.done);
 
+      if (!updateHost) {
+        if (!mounted) return;
+        setState(() {
+          _hostUpdated = false;
+          _phase = _Phase.finished;
+        });
+        return;
+      }
+
       stage = KeyInstallStage.verify;
       _setStage(KeyInstallStage.verify, _StageState.active);
+      final targetHost = savedHost ?? activeHost;
       final verification = await service.verifyKeyOnlyLogin(
         session,
         key,
-        savedHost: savedHost,
+        savedHost: targetHost,
       );
       if (!verification.success) {
         _fail(
           KeyInstallStage.verify,
-          'The server didn’t accept the key on its own, so the host still '
-          'uses the password.',
+          _verifyFailureMessage(targetHost),
           detail: verification.error,
         );
         return;
       }
       await service.switchHostToKey(hostId, key.id, removePassword: false);
       _setStage(KeyInstallStage.verify, _StageState.done);
+      final hasSavedPassword = targetHost.password?.isNotEmpty ?? false;
       if (!mounted) return;
-      setState(
-        () => _phase = _usesSavedPassword ? _Phase.verified : _Phase.finished,
-      );
+      setState(() {
+        _hostUpdated = true;
+        _savedPasswordPresent = hasSavedPassword;
+        _phase = hasSavedPassword ? _Phase.verified : _Phase.finished;
+      });
       // dartssh2's SSHError types are neither Exception nor Error, and a
       // write to a closed channel throws StateError. Whatever escapes, the
       // sheet must show it and offer Try Again rather than sit on "working".
@@ -287,7 +577,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
           'errorType': error.runtimeType,
         },
       );
-      _fail(stage, _unexpectedFailure(stage));
+      _fail(stage, _unexpectedFailure(stage, activeHost));
     } finally {
       if (openedConnectionId != null) {
         unawaited(
@@ -329,281 +619,1288 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    final keys = _usableKeys(
-      ref.watch(allKeysProvider).asData?.value ?? const <SshKey>[],
-    );
-    if (_selectedKeyId == null && keys.isNotEmpty) {
-      // Default to the newest key; people usually reuse the one they just made.
-      _selectedKeyId = keys
-          .reduce((a, b) => b.createdAt.isAfter(a.createdAt) ? b : a)
-          .id;
+    final liveHost =
+        ref.watch(hostByIdProvider(widget.host.id)).asData?.value ??
+        widget.host;
+    final liveSession = widget.session;
+    if (liveSession != null) {
+      _scheduleSessionMatchCheck(liveSession, liveHost);
     }
 
-    final body = switch (_phase) {
-      _Phase.choose => _buildChoose(context, keys),
-      _Phase.working || _Phase.failed => _buildProgress(context),
-      _Phase.verified => _buildVerified(context),
-      _Phase.finished => _buildFinished(context),
+    final trackedState = liveSession == null
+        ? null
+        : ref.watch(
+            activeSessionsProvider.select(
+              (states) => states[liveSession.connectionId],
+            ),
+          );
+    final isLiveSessionDisconnected =
+        liveSession != null &&
+        (trackedState != null
+            ? trackedState != SshConnectionState.connected
+            : ref
+                      .read(sshServiceProvider)
+                      .getSession(liveSession.connectionId) ==
+                  null);
+    final isRemoteWindows = liveSession?.remoteIsWindows ?? false;
+
+    final keysAsync = ref.watch(allKeysProvider);
+    final allRawKeys = keysAsync.asData?.value ?? const <SshKey>[];
+    final keys = _usableKeys(allRawKeys);
+    final keysLoading = keysAsync.isLoading && !keysAsync.hasValue;
+    final keysError = keysAsync.hasError && !keysAsync.hasValue;
+
+    final effectiveSelectedId = _resolveSelectedKeyId(keys, liveHost);
+    final selectedKey = _chosenKey(keys, selectedId: effectiveSelectedId);
+    final currentHostKey = liveHost.keyId == null
+        ? null
+        : allRawKeys.firstWhereOrNull((key) => key.id == liveHost.keyId);
+    final isAlreadyHostKey =
+        selectedKey != null && liveHost.keyId == selectedKey.id;
+    final canUpdateHost =
+        !isRemoteWindows &&
+        !isAlreadyHostKey &&
+        (liveSession == null || _sessionMatchesSavedHost);
+    final effectiveUpdateHost =
+        widget.mode == KeyInstallMode.hostKeyLogin ||
+        (canUpdateHost && _updateHostPreference);
+
+    final sheetTitle = widget.mode == KeyInstallMode.authorizedKey
+        ? 'Install Authorized Key'
+        : 'Key Login';
+    final targetSubtitle = _formatTargetSubtitle(liveHost, liveSession);
+    final reducedMotion = MediaQuery.disableAnimationsOf(context);
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.88;
+
+    final (bodyChildren, footer) = switch (_phase) {
+      _Phase.choose => _buildChoose(
+        context,
+        liveHost: liveHost,
+        keys: keys,
+        keysLoading: keysLoading,
+        keysError: keysError,
+        effectiveSelectedId: effectiveSelectedId,
+        selectedKey: selectedKey,
+        currentHostKey: currentHostKey,
+        isAlreadyHostKey: isAlreadyHostKey,
+        effectiveUpdateHost: effectiveUpdateHost,
+        isLiveSessionDisconnected: isLiveSessionDisconnected,
+        isRemoteWindows: isRemoteWindows,
+      ),
+      _Phase.working || _Phase.failed => _buildProgress(
+        context,
+        liveHost: liveHost,
+        reducedMotion: reducedMotion,
+      ),
+      _Phase.verified => _buildVerified(
+        context,
+        liveHost: liveHost,
+        reducedMotion: reducedMotion,
+      ),
+      _Phase.finished => _buildFinished(
+        context,
+        liveHost: liveHost,
+        currentHostKey: currentHostKey,
+      ),
     };
 
-    return SafeArea(
-      top: false,
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(
-          FluttyTheme.spacingMd,
-          0,
-          FluttyTheme.spacingMd,
-          FluttyTheme.spacingMd,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              'Key Login',
-              style: FluttyTheme.displayMono(color: colorScheme.onSurface),
-            ),
-            const SizedBox(height: FluttyTheme.spacingXs),
-            Text(
-              widget.host.label,
-              style: FluttyTheme.monoStyle.copyWith(
-                color: colorScheme.onSurfaceVariant,
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final pinFooter =
+              footer != null &&
+              (!bounds.hasBoundedHeight ||
+                  bounds.maxHeight >= _minPinnedFooterHeight);
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _SheetHeader(
+                title: sheetTitle,
+                subtitle: targetSubtitle,
+                onClose: () => Navigator.of(context).maybePop(),
               ),
-            ),
-            const SizedBox(height: FluttyTheme.spacingMd),
-            ...body,
-          ],
-        ),
-      ),
-    );
-  }
-
-  List<Widget> _buildChoose(BuildContext context, List<SshKey> keys) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    return [
-      Text.rich(
-        TextSpan(
-          children: [
-            const TextSpan(text: 'MonkeySSH adds a public key to '),
-            TextSpan(
-              text: '~/.ssh/authorized_keys',
-              style: FluttyTheme.monoStyle.copyWith(
-                fontSize: 13,
-                color: colorScheme.onSurface,
-              ),
-            ),
-            const TextSpan(
-              text:
-                  ' on this host, then reconnects with only the key to check '
-                  'it works. The saved password stays until you choose to '
-                  'remove it.',
-            ),
-          ],
-        ),
-        style: theme.textTheme.bodyMedium?.copyWith(
-          color: colorScheme.onSurfaceVariant,
-        ),
-      ),
-      const SizedBox(height: FluttyTheme.spacingMd),
-      Text('Key', style: theme.textTheme.titleSmall),
-      const SizedBox(height: FluttyTheme.spacingXs),
-      RadioGroup<int>(
-        groupValue: keys.isEmpty ? _generateNewKey : _selectedKeyId,
-        onChanged: (value) => setState(() => _selectedKeyId = value),
-        child: Column(
-          children: [
-            for (final key in keys.reversed)
-              RadioListTile<int>(
-                value: key.id,
-                contentPadding: EdgeInsets.zero,
-                title: Text(key.name, overflow: TextOverflow.ellipsis),
-                subtitle: Text(
-                  key.keyType.toUpperCase(),
-                  style: FluttyTheme.monoStyle.copyWith(
-                    fontSize: 11,
-                    color: colorScheme.onSurfaceVariant,
+              const Divider(height: 1),
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+                  child: AnimatedSwitcher(
+                    duration: reducedMotion
+                        ? Duration.zero
+                        : const Duration(milliseconds: 150),
+                    switchInCurve: Curves.easeOut,
+                    switchOutCurve: Curves.easeOut,
+                    child: Column(
+                      key: ValueKey(_phase),
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        ...bodyChildren,
+                        if (footer != null && !pinFooter) ...[
+                          const SizedBox(height: FluttyTheme.spacingMd),
+                          footer,
+                        ],
+                      ],
+                    ),
                   ),
                 ),
               ),
-            RadioListTile<int>(
-              value: _generateNewKey,
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Generate a new Ed25519 key'),
-              subtitle: Text(
-                'Stored on this device only.',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
+              if (pinFooter) ...[
+                const Divider(height: 1),
+                SafeArea(
+                  top: false,
+                  minimum: const EdgeInsets.fromLTRB(
+                    FluttyTheme.spacingMd,
+                    12,
+                    FluttyTheme.spacingMd,
+                    FluttyTheme.spacingMd,
+                  ),
+                  child: footer,
                 ),
-              ),
-            ),
-          ],
-        ),
+              ] else
+                const SafeArea(top: false, child: SizedBox.shrink()),
+            ],
+          );
+        },
       ),
-      const SizedBox(height: FluttyTheme.spacingMd),
-      FilledButton.icon(
-        onPressed: () => unawaited(_start(keys)),
-        icon: const Icon(Icons.vpn_key_outlined),
-        label: const Text('Install Key'),
-      ),
-    ];
+    );
   }
 
-  List<Widget> _buildProgress(BuildContext context) {
+  int _resolveSelectedKeyId(List<SshKey> usableKeys, Host liveHost) {
+    final current = _selectedKeyId;
+    if (current == _generateNewKey) return _generateNewKey;
+    if (current != null &&
+        (usableKeys.any((key) => key.id == current) || _key?.id == current)) {
+      return current;
+    }
+    return _defaultSelectedKeyId(usableKeys, liveHost);
+  }
+
+  (List<Widget>, Widget?) _buildChoose(
+    BuildContext context, {
+    required Host liveHost,
+    required List<SshKey> keys,
+    required bool keysLoading,
+    required bool keysError,
+    required int effectiveSelectedId,
+    required SshKey? selectedKey,
+    required SshKey? currentHostKey,
+    required bool isAlreadyHostKey,
+    required bool effectiveUpdateHost,
+    required bool isLiveSessionDisconnected,
+    required bool isRemoteWindows,
+  }) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final usesSavedPassword = liveHost.password?.isNotEmpty ?? false;
+    final displayKeys = keys.reversed.toList(growable: false);
+
+    final body = <Widget>[
+      if (isLiveSessionDisconnected) ...[
+        const _StatusBanner(
+          icon: Icons.link_off_rounded,
+          tone: _BannerTone.error,
+          message:
+              'Connection closed. Reconnect before installing an authorized '
+              'key.',
+        ),
+        const SizedBox(height: FluttyTheme.spacingMd),
+      ] else if (isRemoteWindows) ...[
+        const _StatusBanner(
+          icon: Icons.info_outline_rounded,
+          tone: _BannerTone.warning,
+          message:
+              'Windows hosts keep authorized keys outside '
+              '~/\u2060.ssh/\u2060authorized_keys. Select a key below to copy '
+              'or share its public key instead.',
+        ),
+        const SizedBox(height: FluttyTheme.spacingMd),
+      ] else ...[
+        _buildIntroCopy(context),
+        const SizedBox(height: FluttyTheme.spacingMd),
+      ],
+      const _SectionLabel('public key'),
+      const SizedBox(height: FluttyTheme.spacingSm),
+      if (keysLoading)
+        const _GroupedSurface(child: _KeyListSkeleton())
+      else ...[
+        if (keysError) ...[
+          _StatusBanner(
+            icon: Icons.warning_amber_rounded,
+            tone: _BannerTone.warning,
+            message:
+                'Couldn’t load saved keys. You can still generate a new '
+                'key below.',
+            actionLabel: 'Retry',
+            onAction: () => ref.invalidate(allKeysProvider),
+          ),
+          const SizedBox(height: FluttyTheme.spacingSm),
+        ],
+        _GroupedSurface(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var index = 0; index < displayKeys.length; index++) ...[
+                _KeyOptionRow(
+                  icon: sshKeyIcon(displayKeys[index].keyType),
+                  title: displayKeys[index].name,
+                  subtitle: _formatKeyMetadata(displayKeys[index]),
+                  badge: liveHost.keyId == displayKeys[index].id
+                      ? 'current'
+                      : null,
+                  selected: effectiveSelectedId == displayKeys[index].id,
+                  onTap: () =>
+                      setState(() => _selectedKeyId = displayKeys[index].id),
+                ),
+                Divider(
+                  height: 1,
+                  indent:
+                      effectiveSelectedId == displayKeys[index].id ||
+                          (index + 1 < displayKeys.length
+                              ? effectiveSelectedId == displayKeys[index + 1].id
+                              : effectiveSelectedId == _generateNewKey)
+                      ? 0
+                      : FluttyTheme.spacingMd,
+                  endIndent:
+                      effectiveSelectedId == displayKeys[index].id ||
+                          (index + 1 < displayKeys.length
+                              ? effectiveSelectedId == displayKeys[index + 1].id
+                              : effectiveSelectedId == _generateNewKey)
+                      ? 0
+                      : FluttyTheme.spacingMd,
+                  color: colorScheme.outlineVariant,
+                ),
+              ],
+              _KeyOptionRow(
+                icon: Icons.add_circle_outline_rounded,
+                title: 'Generate a new Ed25519 key',
+                subtitle: 'Stored on this device only.',
+                subtitleIsMono: false,
+                selected: effectiveSelectedId == _generateNewKey,
+                onTap: () => setState(() => _selectedKeyId = _generateNewKey),
+              ),
+            ],
+          ),
+        ),
+      ],
+      if (widget.mode == KeyInstallMode.authorizedKey && !isRemoteWindows) ...[
+        const SizedBox(height: FluttyTheme.spacingMd),
+        const _SectionLabel('host sign-in'),
+        const SizedBox(height: FluttyTheme.spacingSm),
+        _buildHostUpdateCard(
+          context,
+          liveHost: liveHost,
+          currentHostKey: currentHostKey,
+          isAlreadyHostKey: isAlreadyHostKey,
+          usesSavedPassword: usesSavedPassword,
+          isLiveSessionDisconnected: isLiveSessionDisconnected,
+        ),
+      ],
+    ];
+
+    final Widget footer;
+    if (isRemoteWindows) {
+      footer = FilledButton.icon(
+        onPressed: keysLoading || _busy
+            ? null
+            : () => unawaited(
+                _shareSelectedKey(
+                  keys,
+                  liveHost,
+                  effectiveSelectedId: effectiveSelectedId,
+                ),
+              ),
+        icon: const Icon(Icons.qr_code_2),
+        label: Text(
+          selectedKey == null ? 'Generate & Share Key' : 'Share Public Key',
+        ),
+      );
+    } else {
+      final actionLabel = widget.mode == KeyInstallMode.hostKeyLogin
+          ? 'Install Key'
+          : (effectiveUpdateHost ? 'Install & Use Key' : 'Install Key');
+      footer = FilledButton.icon(
+        onPressed: keysLoading || isLiveSessionDisconnected || _busy
+            ? null
+            : () => unawaited(
+                _start(
+                  keys,
+                  liveHost,
+                  updateHost: effectiveUpdateHost,
+                  effectiveSelectedId: effectiveSelectedId,
+                ),
+              ),
+        icon: const Icon(Icons.vpn_key_outlined),
+        label: Text(actionLabel),
+      );
+    }
+
+    return (body, footer);
+  }
+
+  Widget _buildIntroCopy(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final monoSpan = TextSpan(
+      text: '~/\u2060.ssh/\u2060authorized_keys',
+      style: FluttyTheme.monoStyle.copyWith(
+        fontSize: 13,
+        color: colorScheme.onSurface,
+      ),
+    );
+    return Text.rich(
+      TextSpan(
+        children: widget.mode == KeyInstallMode.authorizedKey
+            ? [
+                const TextSpan(text: 'Appends a public key to '),
+                monoSpan,
+                const TextSpan(text: ' without changing existing entries.'),
+              ]
+            : [
+                const TextSpan(text: 'MonkeySSH adds a public key to '),
+                monoSpan,
+                const TextSpan(
+                  text:
+                      ' on this host, then reconnects with only the key to '
+                      'check it works. The saved password stays until you '
+                      'choose to remove it.',
+                ),
+              ],
+      ),
+      style: theme.textTheme.bodyMedium?.copyWith(
+        color: colorScheme.onSurfaceVariant,
+      ),
+    );
+  }
+
+  static String _formatKeyMetadata(SshKey key) {
+    final typeLabel = _shortKeyType(key);
+    final fp = _shortFingerprint(key);
+    return fp == null ? typeLabel : '$typeLabel · $fp';
+  }
+
+  Widget _buildHostUpdateCard(
+    BuildContext context, {
+    required Host liveHost,
+    required SshKey? currentHostKey,
+    required bool isAlreadyHostKey,
+    required bool usesSavedPassword,
+    required bool isLiveSessionDisconnected,
+  }) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    if (isAlreadyHostKey) {
+      return _GroupedSurface(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Icon(
+                  Icons.check_circle_outline_rounded,
+                  size: 20,
+                  color: colorScheme.onPrimaryContainer,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Already selected on ${liveHost.label}',
+                      style: FluttyTheme.itemTitle(
+                        theme,
+                        background: colorScheme.surfaceContainerHighest,
+                        fontSize: 15,
+                        selected: true,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Installing ensures this key is present in '
+                      '~/.ssh/authorized_keys.',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (widget.session != null && !_sessionMatchesSavedHost) {
+      return _StatusBanner(
+        icon: Icons.info_outline_rounded,
+        tone: _BannerTone.warning,
+        message:
+            'Host login settings changed since connecting. The key will be '
+            'added to this session’s account without updating '
+            '${liveHost.label}.',
+      );
+    }
+
+    final String subtitle;
+    if (_updateHostPreference) {
+      if (currentHostKey != null) {
+        subtitle =
+            'Verifies key-only sign-in, then switches from '
+            '${currentHostKey.name}.';
+      } else if (usesSavedPassword) {
+        subtitle =
+            'Verifies key-only sign-in before switching. Your saved password '
+            'stays until you remove it.';
+      } else {
+        subtitle =
+            'Verifies key-only sign-in, then selects this key for future '
+            'connections.';
+      }
+    } else {
+      if (currentHostKey != null) {
+        subtitle =
+            'Adds to authorized_keys only. ${liveHost.label} keeps using '
+            '${currentHostKey.name}.';
+      } else if (usesSavedPassword) {
+        subtitle =
+            'Adds to authorized_keys only. ${liveHost.label} keeps using its '
+            'saved password.';
+      } else {
+        subtitle =
+            'Adds to authorized_keys only without changing ${liveHost.label}.';
+      }
+    }
+
+    return _GroupedSurface(
+      child: SwitchListTile.adaptive(
+        key: const Key('key-install-update-host-switch'),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+        title: Text(
+          'Use this key for ${liveHost.label}',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: FluttyTheme.itemTitle(
+            theme,
+            background: colorScheme.surfaceContainerHighest,
+            fontSize: 15,
+            selected: true,
+          ),
+        ),
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Text(
+            subtitle,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+        value: _updateHostPreference,
+        onChanged: isLiveSessionDisconnected
+            ? null
+            : (value) => setState(() => _updateHostPreference = value),
+      ),
+    );
+  }
+
+  (List<Widget>, Widget?) _buildProgress(
+    BuildContext context, {
+    required Host liveHost,
+    required bool reducedMotion,
+  }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final error = _error;
     final detail = _errorDetail;
     final key = _key;
-    return [
-      for (final entry in _stages.entries)
-        _StageRow(stage: entry.key, state: entry.value),
-      if (error != null) ...[
-        const SizedBox(height: FluttyTheme.spacingSm),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.error_outline, size: 20, color: colorScheme.error),
-            const SizedBox(width: FluttyTheme.spacingSm),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    error,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: colorScheme.onSurface,
-                    ),
-                  ),
-                  // What the server or SSH library said, kept apart and
-                  // quieter so the sentence above reads on its own.
-                  if (detail != null && detail.trim().isNotEmpty) ...[
-                    const SizedBox(height: FluttyTheme.spacingXs),
-                    Text(detail.trim(), style: theme.textTheme.bodySmall),
-                  ],
-                ],
-              ),
-            ),
-          ],
-        ),
+
+    final body = <Widget>[
+      if (key != null) ...[
+        _SelectedKeyStrip(sshKey: key),
         const SizedBox(height: FluttyTheme.spacingMd),
+      ],
+      _StageListCard(stages: _stages, reducedMotion: reducedMotion),
+      if (error != null) ...[
+        const SizedBox(height: FluttyTheme.spacingMd),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: colorScheme.errorContainer,
+            borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+            border: Border.all(color: colorScheme.outlineVariant),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.error_outline_rounded,
+                  size: 20,
+                  color: colorScheme.onErrorContainer,
+                ),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        error,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: legibleColor(
+                            colorScheme.onSurface,
+                            background: colorScheme.errorContainer,
+                          ),
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      // What the server or SSH library said, kept apart and
+                      // quieter so the sentence above reads on its own.
+                      if (detail != null && detail.trim().isNotEmpty) ...[
+                        const SizedBox(height: FluttyTheme.spacingXs),
+                        Text(
+                          detail.trim(),
+                          style: FluttyTheme.monoStyle.copyWith(
+                            fontSize: 12,
+                            color: colorScheme.onErrorContainer,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    ];
+
+    if (error == null) {
+      return (body, null);
+    }
+
+    final footer = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
         // sshd keeps using the first, restricted line for this key, so
         // adding the same key by hand can't help; a fresh key can.
-        if (_outcome == AuthorizedKeyInstallOutcome.restrictedCopy)
+        if (_outcome == AuthorizedKeyInstallOutcome.restrictedCopy) ...[
           OutlinedButton.icon(
             onPressed: () {
               setState(() => _selectedKeyId = _generateNewKey);
-              unawaited(_start(const []));
+              unawaited(
+                _start(
+                  const [],
+                  liveHost,
+                  updateHost: _plannedUpdateHost,
+                  effectiveSelectedId: _generateNewKey,
+                ),
+              );
             },
             icon: const Icon(Icons.enhanced_encryption_outlined),
             label: const Text('Generate a New Key'),
-          )
-        else if (key != null)
+          ),
+          const SizedBox(height: FluttyTheme.spacingSm),
+        ] else if (key != null) ...[
           OutlinedButton.icon(
             onPressed: () => showPublicKeyShareSheet(context, key),
             icon: const Icon(Icons.qr_code_2),
             label: const Text('Add the Key by Hand'),
           ),
-        const SizedBox(height: FluttyTheme.spacingSm),
+          const SizedBox(height: FluttyTheme.spacingSm),
+        ],
         FilledButton(
           onPressed: () => setState(() => _phase = _Phase.choose),
           child: const Text('Try Again'),
         ),
       ],
-    ];
+    );
+
+    return (body, footer);
   }
 
-  List<Widget> _buildVerified(BuildContext context) {
+  (List<Widget>, Widget?) _buildVerified(
+    BuildContext context, {
+    required Host liveHost,
+    required bool reducedMotion,
+  }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    return [
-      for (final entry in _stages.entries)
-        _StageRow(stage: entry.key, state: entry.value),
-      const SizedBox(height: FluttyTheme.spacingMd),
-      Text('Remove the saved password?', style: theme.textTheme.titleMedium),
-      const SizedBox(height: FluttyTheme.spacingXs),
-      Text(
-        'Key login works. Without the saved password, MonkeySSH signs in to '
-        'this host with ${_key?.name ?? 'the key'} only.',
-        style: theme.textTheme.bodyMedium?.copyWith(
-          color: colorScheme.onSurfaceVariant,
-        ),
-      ),
-      const SizedBox(height: FluttyTheme.spacingMd),
-      FilledButton(
-        onPressed: _busy ? null : () => _finish(removePassword: true),
-        child: const Text('Remove Password'),
-      ),
-      const SizedBox(height: FluttyTheme.spacingSm),
-      OutlinedButton(
-        onPressed: _busy ? null : () => _finish(removePassword: false),
-        child: const Text('Keep Password'),
-      ),
-    ];
-  }
+    final key = _key;
 
-  List<Widget> _buildFinished(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    return [
-      Row(
-        children: [
-          Icon(Icons.check_circle, color: colorScheme.onSurface),
-          const SizedBox(width: FluttyTheme.spacingSm),
-          Expanded(
-            child: Text(
-              'This host now signs in with ${_key?.name ?? 'the key'}.',
-              style: theme.textTheme.titleMedium,
-            ),
+    final body = <Widget>[
+      if (key != null) ...[
+        _SelectedKeyStrip(sshKey: key),
+        const SizedBox(height: FluttyTheme.spacingMd),
+      ],
+      _StageListCard(stages: _stages, reducedMotion: reducedMotion),
+      const SizedBox(height: FluttyTheme.spacingMd),
+      _GroupedSurface(
+        child: Padding(
+          padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Remove the saved password?',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: FluttyTheme.spacingXs),
+              Text(
+                'Key login works. Without the saved password, MonkeySSH signs '
+                'in to ${liveHost.label} with ${key?.name ?? 'the key'} only.',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
           ),
-        ],
-      ),
-      const SizedBox(height: FluttyTheme.spacingXs),
-      Text(
-        _passwordRemoved || !_usesSavedPassword
-            ? 'No password is saved for it.'
-            : 'The saved password is kept as a fallback.',
-        style: theme.textTheme.bodyMedium?.copyWith(
-          color: colorScheme.onSurfaceVariant,
         ),
       ),
-      const SizedBox(height: FluttyTheme.spacingMd),
-      FilledButton(
-        onPressed: () => Navigator.of(context).pop(),
-        child: const Text('Done'),
+    ];
+
+    final footer = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FilledButton(
+          onPressed: _busy
+              ? null
+              : () => unawaited(_finish(removePassword: true)),
+          child: const Text('Remove Password'),
+        ),
+        const SizedBox(height: FluttyTheme.spacingSm),
+        OutlinedButton(
+          onPressed: _busy
+              ? null
+              : () => unawaited(_finish(removePassword: false)),
+          child: const Text('Keep Password'),
+        ),
+      ],
+    );
+
+    return (body, footer);
+  }
+
+  (List<Widget>, Widget?) _buildFinished(
+    BuildContext context, {
+    required Host liveHost,
+    required SshKey? currentHostKey,
+  }) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final key = _key;
+    final keyName = key?.name ?? 'the key';
+    final alreadyPresent =
+        _outcome == AuthorizedKeyInstallOutcome.alreadyPresent;
+
+    final String headline;
+    final String detail;
+    if (_hostUpdated) {
+      headline = 'This host now signs in with $keyName.';
+      detail = _passwordRemoved || !_savedPasswordPresent
+          ? 'No password is saved for it.'
+          : 'The saved password is kept as a fallback.';
+    } else {
+      headline = alreadyPresent
+          ? '$keyName is already authorized.'
+          : '$keyName added to authorized_keys.';
+      if (liveHost.keyId == key?.id) {
+        detail = '${liveHost.label} is already configured to use this key.';
+      } else if (currentHostKey != null) {
+        detail =
+            '${liveHost.label} still signs in with ${currentHostKey.name}.';
+      } else if (_savedPasswordPresent) {
+        detail = '${liveHost.label} still signs in with its saved password.';
+      } else {
+        detail = '${liveHost.label}’s sign-in settings weren’t changed.';
+      }
+    }
+
+    final body = <Widget>[
+      if (key != null) ...[
+        _SelectedKeyStrip(sshKey: key),
+        const SizedBox(height: FluttyTheme.spacingMd),
+      ],
+      DecoratedBox(
+        decoration: BoxDecoration(
+          color: colorScheme.primaryContainer,
+          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+          border: Border.all(color: colorScheme.outlineVariant),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Icon(
+                  Icons.check_circle_rounded,
+                  size: 22,
+                  color: colorScheme.onPrimaryContainer,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      headline,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        color: legibleColor(
+                          colorScheme.onSurface,
+                          background: colorScheme.primaryContainer,
+                        ),
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: FluttyTheme.spacingXs),
+                    Text(
+                      detail,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: legibleColor(
+                          colorScheme.onSurfaceVariant,
+                          background: colorScheme.primaryContainer,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: FluttyTheme.spacingSm),
+                    Text(
+                      alreadyPresent
+                          ? 'already in ~/.ssh/authorized_keys'
+                          : 'added to ~/.ssh/authorized_keys',
+                      style: FluttyTheme.monoStyle.copyWith(
+                        fontSize: 12,
+                        color: colorScheme.onPrimaryContainer,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     ];
+
+    final footer = FilledButton(
+      onPressed: () => Navigator.of(context).pop(),
+      child: const Text('Done'),
+    );
+
+    return (body, footer);
   }
 }
 
-class _StageRow extends StatelessWidget {
-  const _StageRow({required this.stage, required this.state});
+class _SheetHeader extends StatelessWidget {
+  const _SheetHeader({
+    required this.title,
+    required this.subtitle,
+    required this.onClose,
+  });
 
-  final KeyInstallStage stage;
-  final _StageState state;
+  final String title;
+  final String subtitle;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        FluttyTheme.spacingMd,
+        0,
+        FluttyTheme.spacingSm,
+        12,
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: FluttyTheme.displayMono(
+                    fontSize: 18,
+                    color: colorScheme.onSurface,
+                  ),
+                ),
+                const SizedBox(height: FluttyTheme.spacingXs),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: FluttyTheme.monoStyle.copyWith(
+                    fontSize: 12,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
+            onPressed: onClose,
+            icon: const Icon(Icons.close),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SectionLabel extends StatelessWidget {
+  const _SectionLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: Text(
+      text,
+      style: FluttyTheme.displayMono(
+        fontSize: 12,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+        letterSpacing: 0.2,
+      ),
+    ),
+  );
+}
+
+class _GroupedSurface extends StatelessWidget {
+  const _GroupedSurface({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Material(
+      color: colorScheme.surfaceContainerHighest,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+        side: BorderSide(color: colorScheme.outline),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: child,
+    );
+  }
+}
+
+class _KeyOptionRow extends StatelessWidget {
+  const _KeyOptionRow({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.selected,
+    required this.onTap,
+    this.badge,
+    this.subtitleIsMono = true,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final String? badge;
+  final bool selected;
+  final bool subtitleIsMono;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final (icon, color, status) = switch (state) {
-      _StageState.pending => (
-        Icons.radio_button_unchecked,
-        colorScheme.onSurfaceVariant,
-        'waiting',
+    final rowBackground = selected
+        ? colorScheme.primaryContainer
+        : colorScheme.surfaceContainerHighest;
+    final foreground = selected
+        ? colorScheme.onPrimaryContainer
+        : colorScheme.onSurfaceVariant;
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      inMutuallyExclusiveGroup: true,
+      label: badge == null ? '$title, $subtitle' : '$title ($badge), $subtitle',
+      child: Material(
+        color: selected ? colorScheme.primaryContainer : Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 56),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(
+                children: [
+                  Icon(icon, size: 20, color: foreground),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: FluttyTheme.itemTitle(
+                                theme,
+                                background: rowBackground,
+                                fontSize: 15,
+                                selected: selected,
+                              ),
+                            ),
+                            if (badge != null)
+                              DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: selected
+                                      ? colorScheme.surface.withAlpha(180)
+                                      : colorScheme.surfaceContainerHigh,
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(
+                                    color: colorScheme.outlineVariant,
+                                  ),
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1.5,
+                                  ),
+                                  child: Text(
+                                    badge!,
+                                    style: FluttyTheme.displayMono(
+                                      fontSize: 10,
+                                      color: foreground,
+                                      letterSpacing: 0.1,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: subtitleIsMono
+                              ? FluttyTheme.monoStyle.copyWith(
+                                  fontSize: 11.5,
+                                  color: foreground,
+                                )
+                              : theme.textTheme.bodySmall?.copyWith(
+                                  color: foreground,
+                                ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  ExcludeSemantics(
+                    child: Icon(
+                      selected
+                          ? Icons.check_circle_rounded
+                          : Icons.radio_button_unchecked,
+                      size: 20,
+                      color: selected
+                          ? colorScheme.onPrimaryContainer
+                          : colorScheme.outline,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
-      _StageState.active => (
-        Icons.more_horiz,
-        colorScheme.onSurface,
-        'working',
+    );
+  }
+}
+
+class _KeyListSkeleton extends StatelessWidget {
+  const _KeyListSkeleton();
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final fill = colorScheme.onSurface.withAlpha(20);
+    Widget row(double widthFactor) => ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 56),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: fill,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: const SizedBox.square(dimension: 20),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  FractionallySizedBox(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: widthFactor,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: fill,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: const SizedBox(height: 12),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  FractionallySizedBox(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: widthFactor + 0.22,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: fill,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: const SizedBox(height: 10),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            DecoratedBox(
+              decoration: BoxDecoration(color: fill, shape: BoxShape.circle),
+              child: const SizedBox.square(dimension: 20),
+            ),
+          ],
+        ),
       ),
-      _StageState.done => (
-        Icons.check_circle,
-        colorScheme.onSurfaceVariant,
-        'done',
+    );
+
+    return ExcludeSemantics(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          row(0.48),
+          Divider(
+            height: 1,
+            indent: FluttyTheme.spacingMd,
+            endIndent: FluttyTheme.spacingMd,
+            color: colorScheme.outlineVariant,
+          ),
+          row(0.58),
+        ],
       ),
-      _StageState.failed => (Icons.error, colorScheme.error, 'failed'),
+    );
+  }
+}
+
+class _SelectedKeyStrip extends StatelessWidget {
+  const _SelectedKeyStrip({required this.sshKey});
+
+  final SshKey sshKey;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final meta = _KeyInstallSheetState._formatKeyMetadata(sshKey);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colorScheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+        border: Border.all(color: colorScheme.outlineVariant),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            Icon(
+              sshKeyIcon(sshKey.keyType),
+              size: 18,
+              color: colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    sshKey.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: FluttyTheme.itemTitle(
+                      theme,
+                      background: colorScheme.surfaceContainerLow,
+                      selected: true,
+                    ),
+                  ),
+                  Text(
+                    meta,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: FluttyTheme.monoStyle.copyWith(
+                      fontSize: 11.5,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+enum _BannerTone { warning, error }
+
+class _StatusBanner extends StatelessWidget {
+  const _StatusBanner({
+    required this.icon,
+    required this.tone,
+    required this.message,
+    this.actionLabel,
+    this.onAction,
+  });
+
+  final IconData icon;
+  final _BannerTone tone;
+  final String message;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final (background, foreground) = switch (tone) {
+      _BannerTone.warning => (
+        colorScheme.tertiaryContainer,
+        colorScheme.onTertiaryContainer,
+      ),
+      _BannerTone.error => (
+        colorScheme.errorContainer,
+        colorScheme.onErrorContainer,
+      ),
+    };
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+        border: Border.all(color: colorScheme.outlineVariant),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Icon(icon, size: 18, color: foreground),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                message,
+                style: theme.textTheme.bodySmall?.copyWith(color: foreground),
+              ),
+            ),
+            if (actionLabel != null && onAction != null) ...[
+              const SizedBox(width: FluttyTheme.spacingSm),
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: foreground,
+                  minimumSize: const Size(48, 36),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+                onPressed: onAction,
+                child: Text(actionLabel!),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _StageListCard extends StatelessWidget {
+  const _StageListCard({required this.stages, required this.reducedMotion});
+
+  final Map<KeyInstallStage, _StageState> stages;
+  final bool reducedMotion;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final entries = stages.entries.toList(growable: false);
+    return _GroupedSurface(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var index = 0; index < entries.length; index++) ...[
+            _StageRow(
+              stage: entries[index].key,
+              state: entries[index].value,
+              reducedMotion: reducedMotion,
+            ),
+            if (index < entries.length - 1)
+              Divider(
+                height: 1,
+                indent: FluttyTheme.spacingMd,
+                endIndent: FluttyTheme.spacingMd,
+                color: colorScheme.outlineVariant,
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _StageRow extends StatelessWidget {
+  const _StageRow({
+    required this.stage,
+    required this.state,
+    required this.reducedMotion,
+  });
+
+  final KeyInstallStage stage;
+  final _StageState state;
+  final bool reducedMotion;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final status = switch (state) {
+      _StageState.pending => 'waiting',
+      _StageState.active => 'working',
+      _StageState.done => 'done',
+      _StageState.failed => 'failed',
     };
     final label = switch (stage) {
       KeyInstallStage.generate => 'Generate an Ed25519 key',
@@ -611,26 +1908,78 @@ class _StageRow extends StatelessWidget {
       KeyInstallStage.install => 'Add the key to authorized_keys',
       KeyInstallStage.verify => 'Reconnect with only the key',
     };
+
+    final leading = switch (state) {
+      _StageState.pending => Icon(
+        Icons.radio_button_unchecked,
+        size: 20,
+        color: colorScheme.outline,
+      ),
+      _StageState.active =>
+        reducedMotion
+            ? Icon(Icons.more_horiz, size: 20, color: colorScheme.onSurface)
+            : RepaintBoundary(
+                child: SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: colorScheme.primary,
+                  ),
+                ),
+              ),
+      _StageState.done => Icon(
+        Icons.check_circle_rounded,
+        size: 20,
+        color: colorScheme.onPrimaryContainer,
+      ),
+      _StageState.failed => Icon(
+        Icons.error_outline_rounded,
+        size: 20,
+        color: colorScheme.error,
+      ),
+    };
+
+    final statusColor = switch (state) {
+      _StageState.pending => colorScheme.onSurfaceVariant,
+      _StageState.active => colorScheme.onSurface,
+      _StageState.done => colorScheme.onPrimaryContainer,
+      _StageState.failed => colorScheme.error,
+    };
+
     return Semantics(
       label: '$label, $status',
       excludeSemantics: true,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 44),
-        child: Row(
-          children: [
-            Icon(icon, size: 20, color: color),
-            const SizedBox(width: FluttyTheme.spacingSm),
-            Expanded(child: Text(label, style: theme.textTheme.bodyMedium)),
-            Text(
-              status,
-              style: FluttyTheme.monoStyle.copyWith(
-                fontSize: 12,
-                color: state == _StageState.failed
-                    ? colorScheme.error
-                    : colorScheme.onSurfaceVariant,
+        constraints: const BoxConstraints(minHeight: 48),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            children: [
+              SizedBox(width: 22, child: Center(child: leading)),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  label,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: state == _StageState.pending
+                        ? colorScheme.onSurfaceVariant
+                        : colorScheme.onSurface,
+                    fontWeight: state == _StageState.active
+                        ? FontWeight.w500
+                        : null,
+                  ),
+                ),
               ),
-            ),
-          ],
+              const SizedBox(width: FluttyTheme.spacingSm),
+              Text(
+                status,
+                style: FluttyTheme.monoStyle.copyWith(
+                  fontSize: 12,
+                  color: statusColor,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
