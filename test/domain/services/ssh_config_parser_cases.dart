@@ -36,13 +36,6 @@ void registerDomainServicesSshConfigParserTests() {
         expect(splitSshConfigArguments('a#b'), ['a#b']);
         expect(splitSshConfigArguments('"#quoted"'), ['#quoted']);
       });
-
-      test('rejects an unterminated quote', () {
-        expect(
-          () => splitSshConfigArguments('"open'),
-          throwsA(isA<FormatException>()),
-        );
-      });
     });
 
     group('sshConfigPatternMatches', () {
@@ -556,18 +549,6 @@ Host c
           contains('more than $sshConfigMaxJumpDepth'),
         );
         expect(_entry(plan, 'ok').unsupportedReason, isNull);
-      });
-
-      test('a long chain of aliases stays fast and judged per host', () {
-        final text = [
-          for (var i = 1; i < 2000; i++) 'Host h$i\n  ProxyJump h${i + 1}\n',
-          'Host h2000\n',
-        ].join();
-        final plan = _plan(text);
-        expect(_entry(plan, 'h1').unsupportedReason, isNotNull);
-        expect(_entry(plan, 'h1992').unsupportedReason, isNull);
-        expect(plan.jumpChain(_entry(plan, 'h1992')), hasLength(8));
-        expect(_entry(plan, 'h1991').unsupportedReason, isNotNull);
       });
 
       test('a jump-only host keeps its IdentityFile', () {

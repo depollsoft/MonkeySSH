@@ -88,6 +88,14 @@ void registerDomainServicesOfficialAgentInstallersTests() {
     });
 
     final urls = {
+      'cli:claude': [
+        'https://claude.ai/install.sh',
+        'https://claude.ai/install.ps1',
+      ],
+      'cli:codex': [
+        'https://chatgpt.com/codex/install.sh',
+        'https://chatgpt.com/codex/install.ps1',
+      ],
       'cli:antigravity': [
         'https://antigravity.google/cli',
         'https://antigravity.google/cli/install.ps1',
@@ -105,7 +113,6 @@ void registerDomainServicesOfficialAgentInstallersTests() {
         '${entry.key} uses its official installer and preserves native updates',
         () {
           expect(definition.posixInstallerUrl, entry.value[0]);
-          expect(definition.windowsInstallerUrl, entry.value[1]);
           final posix = buildAgentInstallCommand(
             definition,
             windows: false,
@@ -114,10 +121,18 @@ void registerDomainServicesOfficialAgentInstallersTests() {
           expect(posix, contains(entry.value[0]));
           expect(posix, contains('if curl -fLsS'));
           expect(posix, isNot(contains('| bash')));
+          expect(posix, isNot(contains('npm install')));
+          final shell = entry.key == 'cli:codex' ? 'sh' : 'bash';
+          expect(posix, contains('then $shell "\$__fl_file";'));
+          if (entry.key == 'cli:codex') {
+            // Codex skips setting up PATH if the probe added ~/.local/bin.
+            expect(posix, isNot(contains(r'$HOME/.local/bin')));
+          }
           final windows = _decodeInstaller(
             buildAgentInstallCommand(definition, windows: true, update: false)!,
           );
           expect(windows, contains(entry.value[1]));
+          expect(windows, isNot(contains('npm install')));
           expect(windows, contains(r'-File $__flFile'));
           expect(windows, contains('finally {Remove-Item'));
           final update = _decodeInstaller(

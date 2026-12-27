@@ -365,6 +365,9 @@ final class AcpJsonRpcConnection {
   final _serverRequests = StreamController<AcpJsonRpcServerRequest>.broadcast(
     sync: true,
   );
+  final _unclaimedResponses = StreamController<AcpJsonMap>.broadcast(
+    sync: true,
+  );
   final _errors = StreamController<AcpJsonRpcException>.broadcast(sync: true);
   late final StreamSubscription<Object?> _incomingSubscription;
   Future<void> _writeTail = Future<void>.value();
@@ -376,6 +379,11 @@ final class AcpJsonRpcConnection {
 
   /// Received server-to-client JSON-RPC requests.
   Stream<AcpJsonRpcServerRequest> get serverRequests => _serverRequests.stream;
+
+  /// Responses to requests this connection has none of open: on a transport
+  /// shared with other clients, the answers to theirs, and the ones to requests
+  /// sent before this client connected.
+  Stream<AcpJsonMap> get unclaimedResponses => _unclaimedResponses.stream;
 
   /// Protocol and transport failures observed by the connection.
   Stream<AcpJsonRpcException> get errors => _errors.stream;
@@ -647,7 +655,10 @@ final class AcpJsonRpcConnection {
       return;
     }
     final pending = _pending.remove(id);
-    if (pending == null) return;
+    if (pending == null) {
+      _unclaimedResponses.add(message);
+      return;
+    }
     pending.timer?.cancel();
     pending.cancellation?._unbind(pending);
     // An answer proves the request arrived, even if it came back before the
@@ -872,6 +883,7 @@ final class AcpJsonRpcConnection {
     }
     await _notifications.close();
     await _serverRequests.close();
+    await _unclaimedResponses.close();
     await _errors.close();
   }
 

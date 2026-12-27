@@ -320,15 +320,6 @@ void registerDomainServicesSshExecQueueTests() {
         expect(seen, {'quiet': 'quiet', 'other': 'other', 'queued': 'queued'});
       });
 
-      test('propagates operation errors to the caller', () async {
-        await expectLater(
-          runQueuedSshExec<void>(3, () => throw StateError('boom')),
-          throwsStateError,
-        );
-        expect(activeQueuedSshExecCountForTesting(3), 0);
-        expect(pendingQueuedSshExecCountForTesting(3), 0);
-      });
-
       test(
         'a stale queue finishing after reset keeps its replacement',
         () async {

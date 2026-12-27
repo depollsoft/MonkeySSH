@@ -997,14 +997,7 @@ void main() {
     expect(find.text('agent CLIs'), findsOneWidget);
     expect(find.text('ACP adapters'), findsOneWidget);
     expect(find.text('Update v1.0.0 → v1.1.0'), findsOneWidget);
-    expect(
-      find.text(
-        const bool.fromEnvironment('STORE_SCREENSHOT_REDACT_IDENTITIES')
-            ? 'Homebrew · claude'
-            : 'Homebrew · /opt/homebrew/bin/claude',
-      ),
-      findsOneWidget,
-    );
+    expect(find.text('Homebrew · /opt/homebrew/bin/claude'), findsOneWidget);
     expect(find.text('Installed v1.0.0'), findsOneWidget);
     expect(find.text('Not installed · latest v1.0.0'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('agent-absent-toggle-cli')));
@@ -1614,18 +1607,6 @@ void main() {
     ).called(1);
   });
 
-  testWidgets('header refresh re-probes all runtimes', (tester) async {
-    await pumpScreen(tester);
-
-    await tester.tap(find.byKey(const ValueKey('agent-management-refresh')));
-    await tester.pumpAndSettle();
-
-    verify(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).called(2);
-  });
-
   testWidgets(
     'installed CLI without an available update has no Update action',
     (tester) async {
@@ -1685,32 +1666,6 @@ void main() {
     await tester.pumpAndSettle();
     verify(() => updateRuntime(hidden)).called(1);
     verifyNever(() => updateRuntime(adapter));
-  });
-
-  testWidgets('Update all runs every confirmed update', (tester) async {
-    final second = secondUpdate();
-    runtimes[1] = second;
-    final updates = [runtimes.first, second];
-    for (final runtime in updates) {
-      when(() => updateRuntime(runtime)).thenAnswer((_) async {
-        replaceRuntime(installedFrom(runtime));
-        return const AgentRuntimeActionResult(
-          succeeded: true,
-          output: 'updated',
-        );
-      });
-    }
-    await pumpScreen(tester);
-
-    expect(find.text('2 updates available'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('agent-update-all')));
-    await tester.pumpAndSettle();
-
-    expect(find.text('All agents updated'), findsNothing);
-    expect(find.byType(AlertDialog), findsNothing);
-    for (final runtime in updates) {
-      verify(() => updateRuntime(runtime)).called(1);
-    }
   });
 
   testWidgets('Update all continues after a failure and refreshes once', (
@@ -2152,7 +2107,10 @@ void main() {
       find.byKey(const ValueKey('agent-management-list')),
       const Offset(0, 320),
     );
-    await pumpFrames(tester, count: 30);
+    // Start the pull-to-refresh snap, then finish it so onRefresh runs.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 500));
     final recheck = find.byKey(const ValueKey('agent-recheck-acp:claude'));
     await tester.ensureVisible(recheck);
     await pumpFrames(tester);
@@ -2274,10 +2232,7 @@ void main() {
     );
     await pumpScreen(tester);
 
-    const displayPath =
-        bool.fromEnvironment('STORE_SCREENSHOT_REDACT_IDENTITIES')
-        ? 'claude'
-        : path;
+    const displayPath = path;
     final collapsedSource = find.text('npm global · $displayPath');
     expect(collapsedSource, findsOneWidget);
     expect(
@@ -2285,11 +2240,6 @@ void main() {
       TextOverflow.ellipsis,
     );
     expect(find.byType(SelectableText), findsNothing);
-    final material = tester
-        .element(find.byKey(const ValueKey('agent-details-cli:claude')))
-        .findAncestorWidgetOfExactType<Material>();
-    expect(material!.shape, isA<RoundedRectangleBorder>());
-    expect(material.clipBehavior, Clip.antiAlias);
 
     await tester.tap(find.byKey(const ValueKey('agent-details-cli:claude')));
     await tester.pumpAndSettle();

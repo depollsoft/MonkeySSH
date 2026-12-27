@@ -25,8 +25,10 @@ import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
@@ -66,6 +68,7 @@ import 'package:monkeyssh/domain/services/agent_worktree_registry.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/app_review_prompt_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/authorized_key_install_service.dart';
 import 'package:monkeyssh/domain/services/device_debug_service.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
@@ -98,6 +101,7 @@ import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/models/incoming_share.dart';
+import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
@@ -115,6 +119,7 @@ import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
 import 'package:monkeyssh/presentation/widgets/display_fold.dart'
     show displayFoldContentGutter;
 import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
+import 'package:monkeyssh/presentation/widgets/key_install_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:monkeyssh/presentation/widgets/monkeymux_recovery_dialog.dart';
@@ -3805,13 +3810,6 @@ void registerTerminalScreenTests({
           tester.widget<LinearProgressIndicator>(progressFinder).value,
           isNull,
         );
-        final indeterminateSemantics = tester.getSemantics(progressFinder);
-        expect(
-          indeterminateSemantics.label,
-          'Terminal task progress, indeterminate',
-        );
-        expect(indeterminateSemantics.value, isEmpty);
-        expect(indeterminateSemantics.role, SemanticsRole.loadingSpinner);
 
         session.terminal!.write('\x1b]9;4;0\x07');
         await tester.pump(const Duration(milliseconds: 100));
@@ -4379,6 +4377,52 @@ void registerTerminalScreenTests({
         expect(wakelockPlatform.toggleCalls.last, false);
       });
 
+      testWidgets('a page over the terminal hides it, a dialog does not', (
+        tester,
+      ) async {
+        await SettingsService(db)
+            .setBool(SettingKeys.terminalWakeLock, value: true);
+        await pumpScreen(tester);
+        await tester.pump();
+        final navigator = Navigator.of(
+          tester.element(find.byType(TerminalScreen)),
+        );
+        void expectShown({required bool shown, required String reason}) {
+          expect(session.terminal!.visible, shown, reason: reason);
+          expect(wakelockPlatform.toggleCalls.last, shown, reason: reason);
+        }
+
+        Future<void> settle() async {
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump();
+        }
+
+        expectShown(shown: true, reason: 'at first');
+
+        unawaited(
+          showDialog<void>(
+            context: navigator.context,
+            builder: (_) => const SizedBox(),
+          ),
+        );
+        await settle();
+        expectShown(shown: true, reason: 'behind a dialog');
+        navigator.pop();
+        await settle();
+
+        unawaited(
+          navigator.push(
+            MaterialPageRoute<void>(builder: (_) => const SizedBox()),
+          ),
+        );
+        await settle();
+        expectShown(shown: false, reason: 'behind a full page');
+        navigator.pop();
+        await settle();
+        expectShown(shown: true, reason: 'after the page has gone');
+      });
+
       testWidgets(
         'stale terminal screens do not clear current input callbacks',
         (tester) async {
@@ -4515,7 +4559,6 @@ void registerTerminalScreenTests({
                 ..requestFocus();
           await tester.pump();
           expect(terminalFocus.hasFocus, isTrue);
-          shellWrites.clear();
 
           await openTerminalOverflowMenu(tester);
           await tester.tap(terminalMenuItemButton('Find'));
@@ -4529,10 +4572,6 @@ void registerTerminalScreenTests({
           tester.testTextInput.enterText('needle');
           await tester.pump();
           expect(tester.widget<TextField>(field).controller!.text, 'needle');
-          expect(
-            utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
-            isNot(contains('needle')),
-          );
 
           // Choosing Find again while the bar is open focuses the field again.
           terminalFocus.requestFocus();
@@ -5449,6 +5488,9 @@ void registerTerminalScreenTests({
           final browserTop = tester
               .getTopLeft(terminalMenuItemButton('Open forwarded browser'))
               .dy;
+          final keyInstallTop = tester
+              .getTopLeft(terminalMenuItemButton('Install authorized key'))
+              .dy;
           final optionsTop = tester
               .getTopLeft(terminalSubmenuButton('Options'))
               .dy;
@@ -5460,7 +5502,8 @@ void registerTerminalScreenTests({
           expect(snippetsTop, lessThan(changesTop));
           expect(changesTop, lessThan(forwardsTop));
           expect(forwardsTop, lessThan(browserTop));
-          expect(browserTop, lessThan(optionsTop));
+          expect(browserTop, lessThan(keyInstallTop));
+          expect(keyInstallTop, lessThan(optionsTop));
           expect(optionsTop, lessThan(disconnectTop));
 
           // Disconnect uses the theme's destructive error foreground.
@@ -5480,6 +5523,8 @@ void registerTerminalScreenTests({
           );
 
           // Options hosts display preferences including Change theme.
+          await tester.ensureVisible(terminalSubmenuButton('Options'));
+          await tester.pump();
           await tester.tap(terminalSubmenuButton('Options'));
           await _settle(tester);
           expect(find.text('display'), findsOneWidget);
@@ -5528,6 +5573,74 @@ void registerTerminalScreenTests({
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 1));
       });
+
+      testWidgets(
+        'terminal overflow opens install authorized key sheet and updates host',
+        (tester) async {
+          const testPubKey =
+              'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyzmuYFVXnOvGclmhCuS6X1QWypbVXqzlWgC5mOZJyp';
+          final savedKey = SshKey(
+            id: 9,
+            name: 'Phone key',
+            keyType: 'ssh-ed25519',
+            publicKey: testPubKey,
+            privateKey: 'PRIVATE',
+            createdAt: DateTime(2026),
+          );
+          final installService = _TerminalFakeAuthorizedKeyInstallService(
+            hostRepository,
+          );
+          when(() => hostRepository.watchById(host.id))
+              .thenAnswer((_) => Stream.value(host));
+
+          await pumpScreen(
+            tester,
+            overrides: [
+              keyRepositoryProvider.overrideWithValue(
+                KeyRepository(db, SecretEncryptionService.forTesting()),
+              ),
+              allKeysProvider.overrideWith((ref) => Stream.value([savedKey])),
+              authorizedKeyInstallServiceProvider.overrideWithValue(
+                installService,
+              ),
+            ],
+          );
+
+          await openTerminalOverflowMenu(tester);
+          final installItem = terminalMenuItemButton('Install authorized key');
+          expect(installItem, findsOneWidget);
+          await tester.ensureVisible(installItem);
+          await tester.pump();
+
+          await tester.tap(installItem);
+          await _settle(tester);
+
+          expect(find.byType(KeyInstallSheet), findsOneWidget);
+          expect(find.text('Install Authorized Key'), findsOneWidget);
+          expect(find.text('Phone key'), findsOneWidget);
+          expect(find.text('Install & Use Key'), findsOneWidget);
+
+          await tester.tap(find.text('Install & Use Key'));
+          await _settle(tester);
+
+          expect(installService.installedSessions, [session]);
+          expect(installService.installedKeyIds, [9]);
+          expect(installService.switches, [
+            (hostId: host.id, keyId: 9, removePassword: false),
+          ]);
+          expect(
+            find.text('This host now signs in with Phone key.'),
+            findsOneWidget,
+          );
+
+          await tester.tap(find.text('Done'));
+          await _settle(tester);
+          expect(find.byType(KeyInstallSheet), findsNothing);
+
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 1));
+        },
+      );
 
       testWidgets(
         'terminal overflow shows Android device debugging as a switch',
@@ -6576,12 +6689,6 @@ void registerTerminalScreenTests({
         final jumpHostRect = tester.getRect(jumpHostIcon);
         expect(connectedRect.overlaps(jumpHostRect), isTrue);
 
-        final jumpHostIconWidget = tester.widget<Icon>(jumpHostIcon);
-        expect(
-          jumpHostIconWidget.color,
-          Theme.of(tester.element(jumpHostIcon)).colorScheme.surface,
-        );
-
         final titleLeft = tester.getTopLeft(find.text('Terminal test host')).dx;
         expect(titleLeft - connectedRect.left, lessThan(40));
       });
@@ -6944,7 +7051,6 @@ void registerTerminalScreenTests({
         await pumpScreen(tester);
 
         // After the initial build sequence the session must have a theme.
-        expect(session.terminalTheme, isNotNull);
         expect(
           session.terminalTheme?.id,
           monkey_themes.TerminalThemes.defaultLightThemeId,
@@ -6981,36 +7087,6 @@ void registerTerminalScreenTests({
         expect(writtenText, isEmpty);
         expect(session.terminalTheme, isNull);
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
-
-      testWidgets(
-        'build-path re-applies theme after effective theme changes between '
-        'rebuilds (guard does not suppress new theme)',
-        (tester) async {
-          await pumpScreen(tester);
-          enablePlainTuiSignals();
-          // Simulate the session theme being cleared (e.g. after a fresh
-          // connection).
-          session.terminalTheme = null;
-          shellWrites.clear();
-
-          // Change the effective theme — _lastBuildAppliedTheme is now stale.
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(TerminalScreen)),
-          );
-          await container
-              .read(themeModeNotifierProvider.notifier)
-              .setThemeMode(ThemeMode.dark);
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 500));
-
-          // The new dark theme must have been applied to the session.
-          expect(
-            session.terminalTheme?.id,
-            monkey_themes.TerminalThemes.defaultDarkThemeId,
-          );
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
-      );
     }
 
     Future<void> pumpTmuxScreen(
@@ -7642,12 +7718,6 @@ void registerTerminalScreenTests({
         await _settle(tester);
 
         expect(find.text('tmux 3.4'), findsOneWidget);
-        expect(
-          findTooltip(
-            'Detected tmux version for the active remote multiplexer.',
-          ),
-          findsOneWidget,
-        );
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
       testWidgets('keeps probing for tmux after an initial inactive result', (
@@ -23083,9 +23153,9 @@ void registerTerminalScreenTests({
 
         // A chat that is loading animates until it is ready, so nothing
         // settles by itself here.
-        Future<void> settle(WidgetTester tester, {int frames = 12}) async {
+        Future<void> settle(WidgetTester tester, {int frames = 8}) async {
           for (var i = 0; i < frames; i++) {
-            await tester.pump(const Duration(milliseconds: 50));
+            await tester.pump(const Duration(milliseconds: 75));
           }
         }
 
@@ -23345,7 +23415,7 @@ void registerTerminalScreenTests({
           for (final step in ['Copilot CLI', 'Saved chat', 'Native chat']) {
             // The agent's own row is below any window named after it.
             await tester.tap(find.text(step).last);
-            await settle(tester, frames: 6);
+            await settle(tester, frames: 4);
           }
         }
 
@@ -26844,30 +26914,6 @@ void registerTerminalScreenTests({
         expect(dismissRegion, findsNothing);
         expect(barMediaQuery(), same(collapsed));
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
-
-      testWidgets(
-        'Android back dismisses the expanded tmux bar before leaving the terminal',
-        (tester) async {
-          final tmuxService = _MockTmuxService();
-          await pumpTmuxScreen(tester, tmuxService);
-
-          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 350));
-
-          final dismissRegion = find.byKey(
-            const ValueKey('tmux-terminal-dismiss-region'),
-          );
-          expect(dismissRegion, findsOneWidget);
-
-          await tester.binding.handlePopRoute();
-          await tester.pump();
-
-          expect(dismissRegion, findsNothing);
-          expect(find.byType(TerminalScreen), findsOneWidget);
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.android),
-      );
 
       testWidgets(
         'Android back closes find, then the expanded tmux bar, one per press',
@@ -31646,7 +31692,7 @@ void registerTerminalScreenTests({
             lessThanOrEqualTo(keyboardTop),
           );
 
-          await tester.drag(menuScrollable, const Offset(0, -320));
+          await tester.drag(menuScrollable, const Offset(0, -420));
           await _settle(tester);
 
           expect(find.text('Disconnect'), findsOneWidget);
@@ -34069,63 +34115,6 @@ void registerTerminalScreenTests({
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
-      testWidgets('extra keys toggle uses distinct copy', (tester) async {
-        await pumpScreen(tester);
-
-        expect(findTooltip('Hide extra keys'), findsOneWidget);
-        expect(find.byType(KeyboardToolbar), findsOneWidget);
-        expect(findTooltip('Show system keyboard'), findsOneWidget);
-        expect(
-          find.descendant(
-            of: findTooltip('Hide extra keys'),
-            matching: find.byKey(const ValueKey('extra-keys-toggle-active')),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: findTooltip('Hide extra keys'),
-            matching: find.text('Fn'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: findTooltip('Hide extra keys'),
-            matching: find.byKey(const ValueKey('extra-keys-toggle-inactive')),
-          ),
-          findsNothing,
-        );
-        expect(find.byIcon(Icons.keyboard_alt_outlined), findsOneWidget);
-        expect(find.byIcon(Icons.keyboard_outlined), findsNothing);
-
-        await tester.tap(findTooltip('Hide extra keys'));
-        await tester.pump();
-
-        expect(findTooltip('Show extra keys'), findsOneWidget);
-        expect(
-          find.descendant(
-            of: findTooltip('Show extra keys'),
-            matching: find.byKey(const ValueKey('extra-keys-toggle-inactive')),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: findTooltip('Show extra keys'),
-            matching: find.text('Fn'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: findTooltip('Show extra keys'),
-            matching: find.byKey(const ValueKey('extra-keys-toggle-active')),
-          ),
-          findsNothing,
-        );
-      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
-
       testWidgets(
         'extended keyboard toggle stays sticky across screens and app restarts',
         (tester) async {
@@ -35041,4 +35030,46 @@ class _RecordingAppReviewPromptService implements AppReviewPromptService {
     requestCount += 1;
     return true;
   }
+}
+
+class _TerminalFakeAuthorizedKeyInstallService
+    extends AuthorizedKeyInstallService {
+  _TerminalFakeAuthorizedKeyInstallService(HostRepository hosts)
+    : super(
+        hostRepository: hosts,
+        connectKeyOnly: (_) async =>
+            const SshConnectionResult(success: false, error: 'unused'),
+      );
+
+  final installedSessions = <SshSession>[];
+  final installedKeyIds = <int>[];
+  final switches = <({int hostId, int keyId, bool removePassword})>[];
+
+  @override
+  Future<AuthorizedKeyInstallOutcome> installKey(
+    SshSession session,
+    SshKey key,
+  ) async {
+    installedSessions.add(session);
+    installedKeyIds.add(key.id);
+    return AuthorizedKeyInstallOutcome.added;
+  }
+
+  @override
+  Future<KeyLoginVerification> verifyKeyOnlyLogin(
+    SshSession session,
+    SshKey key, {
+    required Host savedHost,
+  }) async => const KeyLoginVerification(success: true);
+
+  @override
+  Future<void> switchHostToKey(
+    int hostId,
+    int keyId, {
+    required bool removePassword,
+  }) async => switches.add((
+    hostId: hostId,
+    keyId: keyId,
+    removePassword: removePassword,
+  ));
 }

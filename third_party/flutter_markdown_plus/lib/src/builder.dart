@@ -13,7 +13,8 @@ import '_functions_io.dart' if (dart.library.js_interop) '_functions_web.dart';
 import 'style_sheet.dart';
 import 'widget.dart';
 
-final List<String> _kBlockTags = <String>[
+// A set, because each [MarkdownBuilder.build] adds the tags of its block builders.
+final Set<String> _kBlockTags = <String>{
   'p',
   'h1',
   'h2',
@@ -32,7 +33,7 @@ final List<String> _kBlockTags = <String>[
   'tbody',
   'tr',
   'section',
-];
+};
 
 const List<String> _kListTags = <String>['ul', 'ol'];
 
@@ -40,13 +41,47 @@ bool _isBlockTag(String? tag) => _kBlockTags.contains(tag);
 
 bool _isListTag(String tag) => _kListTags.contains(tag);
 
+/// What decides, besides an element itself, how a block element looks.
+typedef _BlockContext = ({
+  String? blockTag,
+  bool isInBlockquote,
+  int listDepth,
+  String? listTag,
+  int index,
+});
+
 class _BlockElement {
-  _BlockElement(this.tag);
+  _BlockElement(this.tag, {this.context, this.firstLink = 0});
 
   final String? tag;
+  final _BlockContext? context;
+
+  /// How many links there were before this block.
+  final int firstLink;
   final List<Widget> children = <Widget>[];
 
   int nextListIndex = 0;
+}
+
+/// What a [MarkdownBuilder] made of a block element.
+class _BuiltBlock {
+  const _BuiltBlock({
+    required this.context,
+    required this.result,
+    required this.links,
+    required this.nextBlockTag,
+    required this.endsInBlockquote,
+  });
+
+  final _BlockContext context;
+
+  /// The [Widget], or the [TableRow] of a `tr`.
+  final Object result;
+  final List<GestureRecognizer> links;
+
+  /// The state in which the builder went on after the element.
+  final String? nextBlockTag;
+  final bool endsInBlockquote;
 }
 
 class _TableElement {
@@ -119,6 +154,7 @@ class MarkdownBuilder implements md.NodeVisitor {
     this.onTapText,
     this.contextMenuBuilder,
     this.softLineBreak = false,
+    this.reusesBlocks = false,
   });
 
   /// A delegate that controls how link and `pre` elements behave.
@@ -178,6 +214,26 @@ class MarkdownBuilder implements md.NodeVisitor {
   /// specification on soft line breaks when lines of text are joined.
   final bool softLineBreak;
 
+  /// Whether [build] returns the same widget again for a block element that an
+  /// earlier call was given in the same place.
+  ///
+  /// Flutter skips a widget that is the same instance as before. So a caller
+  /// that shows a growing document can keep one builder for it and pass the
+  /// [md.Element] objects that did not change again, however deep in a list or
+  /// table: only the others are built. All that the widgets depend on besides
+  /// the element must then stay the same for as long as the builder is used.
+  ///
+  /// Defaults to false.
+  final bool reusesBlocks;
+
+  late final Expando<_BuiltBlock>? _builtBlocks = reusesBlocks ? Expando<_BuiltBlock>() : null;
+
+  /// Not if a new row can move the columns: Flutter 3.50.1 leaves a cell that
+  /// moves, but is otherwise the same, in its old place for a screen reader.
+  late final bool _reusesRows = switch (styleSheet.tableColumnWidth) {
+    FlexColumnWidth() || FixedColumnWidth() || FractionColumnWidth() => true,
+    _ => false,
+  };
   final List<String> _listIndents = <String>[];
   final List<_BlockElement> _blocks = <_BlockElement>[];
   final List<_TableElement> _tables = <_TableElement>[];
@@ -186,6 +242,12 @@ class MarkdownBuilder implements md.NodeVisitor {
   String? _currentBlockTag;
   String? _lastVisitedTag;
   bool _isInBlockquote = false;
+  late final Widget _blockSpacer = SizedBox(height: styleSheet.blockSpacing);
+
+  /// The recognizers in the widgets of the last [build], as made by
+  /// [MarkdownBuilderDelegate.createLink] then or for a block that is reused.
+  List<GestureRecognizer> get links => _links;
+  List<GestureRecognizer> _links = <GestureRecognizer>[];
 
   /// Returns widgets that display the given Markdown nodes.
   ///
@@ -196,6 +258,7 @@ class MarkdownBuilder implements md.NodeVisitor {
     _tables.clear();
     _inlines.clear();
     _linkHandlers.clear();
+    _links = <GestureRecognizer>[];
     _isInBlockquote = false;
 
     builders.forEach((String key, MarkdownElementBuilder value) {
@@ -237,6 +300,26 @@ class MarkdownBuilder implements md.NodeVisitor {
     final bool isBlock = _isBlockTag(tag) || (builders.containsKey(tag) && builders[tag]!.isBlockElement());
     if (isBlock) {
       _addAnonymousBlockIfNeeded();
+      final _BlockContext context = (
+        blockTag: _currentBlockTag,
+        isInBlockquote: _isInBlockquote,
+        listDepth: _listIndents.length,
+        listTag: _listIndents.isEmpty ? null : _listIndents.last,
+        index: tag == 'tr' ? _tables.single.rows.length : _blocks.last.nextListIndex,
+      );
+      final _BuiltBlock? built = _builtBlocks?[element];
+      if (built != null && built.context == context) {
+        switch (built.result) {
+          case final TableRow row:
+            _tables.single.rows.add(row);
+          case final Widget widget:
+            _addBlockChild(widget);
+        }
+        _links.addAll(built.links);
+        _currentBlockTag = built.nextBlockTag;
+        _isInBlockquote = built.endsInBlockquote;
+        return false;
+      }
       if (_isListTag(tag)) {
         _listIndents.add(tag);
         if (element.attributes['start'] != null) {
@@ -266,7 +349,7 @@ class MarkdownBuilder implements md.NodeVisitor {
           children: <Widget>[],
         ));
       }
-      final _BlockElement bElement = _BlockElement(tag);
+      final _BlockElement bElement = _BlockElement(tag, context: context, firstLink: _links.length);
       if (start != null) {
         bElement.nextListIndex = start;
       }
@@ -281,23 +364,23 @@ class MarkdownBuilder implements md.NodeVisitor {
         final String? destination = element.attributes['href'];
         final String title = element.attributes['title'] ?? '';
 
-        _linkHandlers.add(
-          delegate.createLink(text, destination, title),
-        );
+        final GestureRecognizer link = delegate.createLink(text, destination, title);
+        _linkHandlers.add(link);
+        _links.add(link);
       }
 
       _addParentInlineIfNeeded(_blocks.last.tag);
 
-      // The Markdown parser passes empty table data tags for blank
-      // table cells. Insert a text node with an empty string in this
-      // case for the table cell to get properly created.
-      if (element.tag == 'td' && element.children != null && element.children!.isEmpty) {
-        element.children!.add(md.Text(''));
-      }
-
       final TextStyle? parentStyle = _inlines.last.style;
       final TextStyle? tagStyle = styleSheet.styles[tag];
       _inlines.add(_InlineElement(tag, style: parentStyle != null ? parentStyle.merge(tagStyle) : tagStyle));
+
+      // The Markdown parser passes empty table data tags for blank
+      // table cells. Visit a text node with an empty string in this
+      // case for the table cell to get properly created.
+      if (element.tag == 'td' && element.children != null && element.children!.isEmpty) {
+        visitText(md.Text(''));
+      }
     }
 
     return true;
@@ -423,11 +506,8 @@ class MarkdownBuilder implements md.NodeVisitor {
         _listIndents.removeLast();
       } else if (tag == 'li') {
         if (_listIndents.isNotEmpty) {
-          if (element.children!.isEmpty) {
-            element.children!.add(md.Text(''));
-          }
           Widget bullet;
-          final dynamic el = element.children![0];
+          final md.Node? el = element.children!.isEmpty ? null : element.children!.first;
           if (el is md.Element && el.attributes['type'] == 'checkbox') {
             final bool val = el.attributes.containsKey('checked');
             bullet = _buildCheckbox(val);
@@ -522,6 +602,17 @@ class MarkdownBuilder implements md.NodeVisitor {
       }
 
       _addBlockChild(child);
+
+      // The rows of a `thead` or `tbody` go into the table, not into a widget.
+      if (tag != 'thead' && tag != 'tbody' && (tag != 'tr' || _reusesRows)) {
+        _builtBlocks?[element] = _BuiltBlock(
+          context: current.context!,
+          result: tag == 'tr' ? _tables.single.rows.last : child,
+          links: current.firstLink == _links.length ? const <GestureRecognizer>[] : _links.sublist(current.firstLink),
+          nextBlockTag: _currentBlockTag == tag ? null : _currentBlockTag,
+          endsInBlockquote: _isInBlockquote,
+        );
+      }
     } else {
       final _InlineElement current = _inlines.removeLast();
       final _InlineElement parent = _inlines.last;
@@ -780,7 +871,7 @@ class MarkdownBuilder implements md.NodeVisitor {
   void _addBlockChild(Widget child) {
     final _BlockElement parent = _blocks.last;
     if (parent.children.isNotEmpty) {
-      parent.children.add(SizedBox(height: styleSheet.blockSpacing));
+      parent.children.add(_blockSpacer);
     }
     parent.children.add(child);
     parent.nextListIndex += 1;

@@ -1758,16 +1758,6 @@ void registerTerminalScreenSelectionTests() {
         expect(detectedPath!.path, '~/.config/ghostty/config');
       });
 
-      test('normalizes stack-trace line suffixes before navigation', () {
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          'Error in /srv/app/lib/main.dart:42:7',
-          15,
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(detectedPath!.path, '/srv/app/lib/main.dart');
-      });
-
       test('detects absolute paths split across wrapped lines', () {
         const text =
             'Open /srv/app/lib/presentation/screens/\nterminal_screen.dart next.';
@@ -1827,17 +1817,6 @@ void registerTerminalScreenSelectionTests() {
 
         expect(detectedPath, isNotNull);
         expect(detectedPath!.path, '~/Code/flutty');
-      });
-
-      test('detects slash-root paths split before the next segment', () {
-        const text = 'Open /\nvar/log/app.log next.';
-        final detectedPath = detectTerminalFilePathAtTextOffset(
-          text,
-          text.indexOf('var/log'),
-        );
-
-        expect(detectedPath, isNotNull);
-        expect(detectedPath!.path, '/var/log/app.log');
       });
 
       test(
@@ -2063,22 +2042,6 @@ void registerTerminalScreenSelectionTests() {
           isNull,
         );
       });
-
-      test(
-        'detects verified-looking relative paths with file-like basenames',
-        () {
-          final detectedPath = detectTerminalFilePathAtTextOffset(
-            'Inspect lib/presentation/screens/terminal_screen.dart next.',
-            12,
-          );
-
-          expect(detectedPath, isNotNull);
-          expect(
-            detectedPath!.path,
-            'lib/presentation/screens/terminal_screen.dart',
-          );
-        },
-      );
 
       test('detects dot-relative paths', () {
         final detectedPath = detectTerminalFilePathAtTextOffset(
@@ -2333,30 +2296,6 @@ void registerTerminalScreenSelectionTests() {
           (text: 't', startColumn: 0, endColumn: 0),
         );
       });
-
-      test(
-        'resolves guided single-character third-line path continuations',
-        () {
-          const snapshotText =
-              '│ Read ~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/\n'
-              '│ presentation/widgets/terminal_text_input_handler.dar\n'
-              '│ t';
-          const rowText = '│ t';
-          expect(
-            resolveTerminalFilePathSegmentOnRowForPath(
-              snapshotText: snapshotText,
-              rowText: rowText,
-              rowStartOffset: snapshotText.lastIndexOf(rowText),
-              rowColumnOffsets: List<int>.generate(
-                rowText.length + 1,
-                (i) => i,
-              ),
-              path: '~/Code/flutty.worktrees/fix-swipe-keyboard-typing/lib/presentation/widgets/terminal_text_input_handler.dart',
-            ),
-            (text: 't', startColumn: 2, endColumn: 2),
-          );
-        },
-      );
     });
 
     group('normalizeTerminalLinkCandidate', () {

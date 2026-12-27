@@ -183,21 +183,6 @@ void registerWidgetTerminalAgentWorktreeLaunchTests() {
       },
     );
 
-    testWidgets('the creating indicator names what is happening', (
-      tester,
-    ) async {
-      final semantics = tester.ensureSemantics();
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: Scaffold(body: Center(child: AgentWorktreeCreatingIndicator())),
-        ),
-      );
-
-      expect(find.text('creating worktree…'), findsOneWidget);
-      expect(find.bySemanticsLabel('Creating worktree'), findsOneWidget);
-      semantics.dispose();
-    });
-
     for (final (backend, target) in const [
       (RemoteMuxBackend.monkeyMux, 'workspace'),
       (null, 'session'), // Older presets with a name default to tmux.

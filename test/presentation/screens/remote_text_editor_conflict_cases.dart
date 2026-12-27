@@ -143,7 +143,7 @@ void registerPresentationScreensRemoteTextEditorConflictTests() {
         // Include CRLF and a supplementary character across a long-line split.
         final lines = 'log line\r\n' * 13000;
         final longLine = 'x' * (128 * 1024 - 1);
-        final original = '$lines$longLine🐒${'y' * (1024 * 1024)}';
+        final original = '$lines$longLine🐒\n${'y' * (1024 * 1024)}';
         harness.controller.text = original;
         await tester.pumpWidget(harness.build());
         await tester.tap(find.text('Open editor'));

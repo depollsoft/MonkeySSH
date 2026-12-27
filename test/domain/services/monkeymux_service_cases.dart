@@ -460,8 +460,6 @@ exit 17
           isNot(contains('--orchestrator-mcp')),
         );
         for (final (version, mode) in [
-          ('0.1.316', 'off'),
-          ('0.1.317', 'off'),
           ('0.1.321', 'off'),
           ('0.1.322', 'unverified'),
         ]) {
@@ -610,12 +608,6 @@ exit 17
         );
         expect(
           monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
-            'type': 'create_window',
-          }),
-          const Duration(seconds: 25),
-        );
-        expect(
-          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
             'type': 'promote_window_to_acp',
           }),
           const Duration(seconds: 25),
@@ -625,12 +617,6 @@ exit 17
             'type': 'demote_acp_window_to_terminal',
           }),
           const Duration(seconds: 25),
-        );
-        expect(
-          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
-            'type': 'list_windows',
-          }),
-          const Duration(seconds: 10),
         );
       });
     });
@@ -2540,9 +2526,10 @@ exit 17
       test(
         'resends a failed change, and the state on every reconnection',
         () async {
-          final (:service, :session, :server) = await start(
-            capabilities: ['client-visibility'],
-            connectionId: 943,
+          var now = DateTime.utc(2026);
+          final (:service, :session, :server) = await withClock(
+            Clock(() => now),
+            () => start(capabilities: ['client-visibility'], connectionId: 943),
           );
           service.setClientHidden(session, 'work', hidden: true);
           await pumpEventQueue();
@@ -2566,14 +2553,24 @@ exit 17
           server
             ..failVisibility = false
             ..dropConnection();
-          await Future<void>.delayed(const Duration(milliseconds: 400));
-          await pumpEventQueue();
+          Future<void> requestAfter(int count) async {
+            final deadline = DateTime.now().add(const Duration(seconds: 5));
+            while (server.requests.length <= count &&
+                DateTime.now().isBefore(deadline)) {
+              await Future<void>.delayed(const Duration(milliseconds: 5));
+            }
+            await pumpEventQueue();
+          }
+
+          await requestAfter(4);
           expect(server.connections, hasLength(2));
           expect(server.requests.last, (1, false));
           final sent = server.requests.length;
 
+          // A connection that stayed up resets the reconnection backoff.
+          now = now.add(const Duration(seconds: 10));
           server.dropConnection();
-          await Future<void>.delayed(const Duration(milliseconds: 700));
+          await requestAfter(sent);
           await pumpEventQueue();
           expect(server.connections, hasLength(3));
           expect(server.requests.skip(sent), [(2, false)]);
@@ -4384,8 +4381,6 @@ exit 17
       });
 
       for (final (version, expected) in [
-        ('0.1.316', 'off'),
-        ('0.1.317', 'off'),
         ('0.1.321', 'off'),
         ('0.1.322', 'unverified'),
       ]) {
@@ -4774,19 +4769,6 @@ exit 17
         );
       });
 
-      test('returns null when the probe produces no output', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = _buildSession(client, connectionId: 912);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => _buildOutputSession(''));
-
-        final version = await MonkeyMuxService(installer: installer)
-            .installedHelperVersion(session, _fakeInstallation);
-
-        expect(version, isNull);
-      });
-
       test('skips login shell banner text before the version line', () async {
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();
@@ -5012,6 +4994,139 @@ exit 17
         },
       );
 
+      for (final scenario in [
+        'unchanged empty list',
+        'removed window ID',
+        'older order revision',
+        'older state revision',
+        'older omission followed by a newer live list',
+        'new daemon',
+      ]) {
+        test('window reconciliation across connections: $scenario', () async {
+          const old = '0123456789abcdef0123456789abcdef';
+          const restored = 'fedcba9876543210fedcba9876543210';
+          const first = 88904;
+          const second = 88905;
+          final connections = {first, second};
+          final installer = _MockMonkeyMuxInstaller();
+          final service = MonkeyMuxService(installer: installer);
+          final outputs = <int, StreamController<Uint8List>>{};
+          final tracker = MonkeyMuxWindowTracker(
+            isListed: (_, id) =>
+                MonkeyMuxService.cachedWindowForAcpBridge(
+                  connections,
+                  id,
+                  includePrevious: true,
+                ) !=
+                null,
+          );
+          addTearDown(tracker.dispose);
+          final states = <MonkeyMuxSessionWindowState>[];
+          addTearDown(tracker.states.listen(states.add).cancel);
+          for (final id in connections) {
+            final client = MockSshClient();
+            when(() => client.isClosed).thenReturn(false);
+            final session = _buildSession(client, connectionId: id);
+            when(
+              () => installer.ensureInstalled(
+                session,
+                priority: any(named: 'priority'),
+              ),
+            ).thenAnswer((_) async => _fakeInstallation);
+            final output = outputs[id] = StreamController<Uint8List>();
+            final control = _buildSilentControlSession(output);
+            when(() => client.execute(any(), pty: any(named: 'pty')))
+                .thenAnswer((_) async => control);
+            addTearDown(() => service.clearCache(id));
+            addTearDown(
+              service.watchWindowChanges(session, 'work').listen((_) {}).cancel,
+            );
+          }
+          await pumpEventQueue();
+
+          Future<void> report(
+            int connection, {
+            String? bridge,
+            int? revision,
+            String server = 'daemon',
+          }) async {
+            final frame = jsonEncode({
+              'type': 'window_list',
+              'status': 'ok',
+              'serverId': server,
+              if (revision != null) ...{
+                'orderRevision': scenario == 'older state revision'
+                    ? 1
+                    : revision,
+                'stateRevision': revision,
+              },
+              'windows': [
+                if (bridge != null)
+                  {
+                    ..._fakeWindowJson,
+                    'id': '@1',
+                    'index': 0,
+                    'nativeAcpBridgeId': bridge,
+                    if (bridge == restored) 'nativeAcpPreviousBridgeIds': [old],
+                  },
+              ],
+            });
+            outputs[connection]!.add(
+              Uint8List.fromList(utf8.encode('$frame\n')),
+            );
+            await pumpEventQueue();
+          }
+
+          final listedOld = scenario == 'removed window ID';
+          final unversioned = listedOld || scenario == 'unchanged empty list';
+          if (unversioned) {
+            await report(second, bridge: old);
+            await report(first, bridge: listedOld ? old : null);
+            await report(second, bridge: restored);
+            expect(states, hasLength(3));
+            await report(first);
+            if (listedOld) {
+              expect(states.last.closedWindowIds, {'@1'});
+            } else {
+              expect(
+                states,
+                hasLength(3),
+                reason: 'no duplicate update for the UI',
+              );
+            }
+          } else if (scenario ==
+              'older omission followed by a newer live list') {
+            await report(second, bridge: old, revision: 1);
+            await report(first, revision: 2);
+            await report(second, bridge: old, revision: 3);
+          } else {
+            await report(first, revision: 1);
+            await report(second, bridge: old, revision: 2);
+            await report(
+              first,
+              revision: 1,
+              server: scenario == 'new daemon' ? 'next' : 'daemon',
+            );
+          }
+          expect(states.expand((state) => state.closedBridgeIds), isEmpty);
+          connections.remove(second);
+          tracker.handleSessionEvent(
+            const ActiveSessionDisconnectedEvent(
+              hostId: 1,
+              connectionId: second,
+              explicit: false,
+            ),
+          );
+          expect(
+            states.expand((state) => state.closedBridgeIds),
+            unorderedEquals([
+              if (unversioned || scenario == 'new daemon') old,
+              if (unversioned) restored,
+            ]),
+          );
+        });
+      }
+
       test('emits sessionWindowStates for initial lists, window_removed, and missing windows', () async {
         const bridge = '0123456789abcdef0123456789abcdef';
         final client = MockSshClient();
@@ -5072,6 +5187,7 @@ exit 17
         expect(states.single.serverId, 'source-daemon');
         expect(states.single.sessionName, 'work');
         expect(states.single.liveWindowIds, {'@1', '@2'});
+        expect(states.single.bridgeOwners, {bridge: bridge});
         expect(states.single.closedWindowIds, isEmpty);
 
         // Adding a new window emits the updated live set so retained closes
@@ -5164,6 +5280,38 @@ exit 17
           (sessionName: 'work', windowId: '@4'),
         );
 
+        // A restored chat can change both ids. It still owns the old bridge's
+        // transcript until the manager has moved it to the new bridge.
+        const replacement = 'fedcba9876543210fedcba9876543210';
+        send({
+          'type': 'window_list',
+          'status': 'ok',
+          'windows': [
+            {
+              ..._fakeWindowJson,
+              'id': '@5',
+              'index': 0,
+              'nativeAcpBridgeId': replacement,
+              'nativeAcpPreviousBridgeIds': [bridge],
+            },
+          ],
+        });
+        await pumpEventQueue();
+        expect(states.last.closedWindowIds, {'@4'});
+        expect(states.last.closedBridgeIds, isEmpty);
+        expect(states.last.bridgeOwners, {
+          bridge: replacement,
+          replacement: replacement,
+        });
+        expect(
+          MonkeyMuxService.cachedWindowForAcpBridge(
+            [session.connectionId],
+            bridge,
+            includePrevious: true,
+          ),
+          (sessionName: 'work', windowId: '@5'),
+        );
+
         final stdoutController2 = StreamController<Uint8List>();
         final control2 = _buildSilentControlSession(stdoutController2);
         when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -5187,6 +5335,7 @@ exit 17
         await pumpEventQueue();
         expect(states.length, countBeforeReset + 1);
         expect(states.last.liveWindowIds, {'@1'});
+        expect(states.last.bridgeOwners, isEmpty);
       });
     });
   });

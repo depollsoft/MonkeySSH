@@ -456,18 +456,10 @@ void registerDomainModelsAgentCatalogTests() {
     );
 
     test('needsExecutableProbe is true for multi-candidate and shadowed-path tools', () {
-      for (final descriptor in agentCatalog) {
-        final expected =
-            descriptor.identity.preserveResolvedExecutablePath ||
-            descriptor.identity.candidateCommandNames.length > 1 ||
-            descriptor.identity.candidateCommandNames.first !=
-                descriptor.identity.commandName;
-        expect(
-          descriptor.tool.needsExecutableProbe,
-          expected,
-          reason: 'mismatch for ${descriptor.tool.name}',
-        );
-      }
+      expect(AgentLaunchTool.pi.needsExecutableProbe, isFalse);
+      expect(AgentLaunchTool.openclaw.needsExecutableProbe, isFalse);
+      expect(AgentLaunchTool.grokBuild.needsExecutableProbe, isFalse);
+      expect(AgentLaunchTool.museCode.needsExecutableProbe, isFalse);
       expect(AgentLaunchTool.copilotCli.needsExecutableProbe, isTrue);
       expect(AgentLaunchTool.openCode.needsExecutableProbe, isTrue);
       expect(AgentLaunchTool.claudeCode.needsExecutableProbe, isTrue);

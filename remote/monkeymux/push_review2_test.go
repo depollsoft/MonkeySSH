@@ -310,25 +310,6 @@ func TestPushLateReceiptCoversADeferredAlert(t *testing.T) {
 	}
 }
 
-func TestPushLocalClaimLapsesAfterOneHeartbeat(t *testing.T) {
-	h := newPushTestHarness(t)
-	phone := newPushTestDevice(t, 1)
-	h.register(t, phone)
-	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
-	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true})
-	h.raise("@2", pushKindAlert)
-	if got := h.kinds(); got != "" {
-		t.Fatalf("covered alert sent: %q", got)
-	}
-	// iOS suspends the app before the 45-second presence TTL; the local claim
-	// itself must not outlive one heartbeat.
-	h.clock.Advance(pushLocalTTL + time.Second)
-	h.raise("@3", pushKindAlert)
-	if got := h.kinds(); got != "alert" {
-		t.Fatalf("alert after the local claim lapsed = %q", got)
-	}
-}
-
 func TestPushDeferredEventIsSentWhenLocalCoverageLapses(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)

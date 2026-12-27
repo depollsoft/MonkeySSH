@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+
 import 'package:collection/collection.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/drift.dart' show Value;
@@ -17,11 +19,36 @@ import 'package:monkeyssh/domain/services/key_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/key_install_sheet.dart';
+import 'package:monkeyssh/presentation/widgets/public_key_share_sheet.dart';
 
 import '../helpers/mocks.dart';
 
 const _publicKey =
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyzmuYFVXnOvGclmhCuS6X1QWypbVXqzlWgC5mOZJyp';
+const _secondPublicKey =
+    'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJMcXnb+sWojKNyzFyh3SeoBK6kRU2FZdvOxMHyn9SFK';
+
+class _StaticActiveSessionsNotifier extends ActiveSessionsNotifier {
+  _StaticActiveSessionsNotifier(this._initial);
+
+  final Map<int, SshConnectionState> _initial;
+
+  @override
+  Map<int, SshConnectionState> build() => _initial;
+}
+
+class _MutableActiveSessionsNotifier extends ActiveSessionsNotifier {
+  _MutableActiveSessionsNotifier(this._initial);
+
+  final Map<int, SshConnectionState> _initial;
+
+  @override
+  Map<int, SshConnectionState> build() => _initial;
+
+  Map<int, SshConnectionState> get testState => state;
+
+  set testState(Map<int, SshConnectionState> next) => state = next;
+}
 
 class _FakeInstallService extends AuthorizedKeyInstallService {
   _FakeInstallService(HostRepository hosts)
@@ -34,8 +61,17 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
   AuthorizedKeyInstallOutcome outcome = AuthorizedKeyInstallOutcome.added;
   KeyLoginVerification verification = const KeyLoginVerification(success: true);
   Object? installError;
+  Future<bool> Function(SshSession session, Host host)? sessionMatchesOverride;
   final installedKeyIds = <int>[];
+  final verifiedKeyIds = <int>[];
   final switches = <({int hostId, int keyId, bool removePassword})>[];
+
+  @override
+  Future<bool> sessionMatchesSavedHost(SshSession session, Host host) {
+    final override = sessionMatchesOverride;
+    if (override != null) return override(session, host);
+    return super.sessionMatchesSavedHost(session, host);
+  }
 
   @override
   Future<AuthorizedKeyInstallOutcome> installKey(
@@ -58,6 +94,7 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
     SshKey key, {
     required Host savedHost,
   }) async {
+    verifiedKeyIds.add(key.id);
     verifiedHost = savedHost;
     return verification;
   }
@@ -84,6 +121,7 @@ class _CountingKeyService extends KeyService {
   _CountingKeyService(super.keyRepository);
 
   int generated = 0;
+  Object? generateError;
 
   @override
   Future<SshKey?> generateKey({
@@ -92,6 +130,11 @@ class _CountingKeyService extends KeyService {
     String? passphrase,
     int kdfRounds = 16,
   }) async {
+    if (generateError case final error?) {
+      // Simulate storage or crypto failure escaping KeyService.generateKey.
+      // ignore: only_throw_errors
+      throw error;
+    }
     generated++;
     return SshKey(
       id: 40 + generated,
@@ -116,13 +159,14 @@ class _FakeSshService extends SshService {
   SshSession? getSession(int connectionId) => session;
 }
 
-Host _host() => Host(
+Host _host({String? password = 'hunter2', int? keyId}) => Host(
   id: 1,
   label: 'build-box',
   hostname: 'build.example.com',
   port: 22,
   username: 'me',
-  password: 'hunter2',
+  password: password,
+  keyId: keyId,
   isFavorite: false,
   createdAt: DateTime(2026),
   updatedAt: DateTime(2026),
@@ -354,6 +398,643 @@ void registerWidgetKeyInstallSheetTests() {
         findsOneWidget,
       );
       expect(service.switches, isEmpty);
+    });
+
+    group('session authorizedKey mode', () {
+      Future<void> pumpAuthorizedKeySheet(
+        WidgetTester tester, {
+        Host? host,
+        List<SshKey>? keys,
+        SshConnectionConfig? sessionConfig,
+        bool remoteIsWindows = false,
+        Map<int, SshConnectionState>? activeSessionStates,
+      }) async {
+        final targetHost = host ?? _host(password: null);
+        final storedKeys =
+            keys ??
+            [
+              SshKey(
+                id: 9,
+                name: 'Laptop key',
+                keyType: 'ssh-ed25519',
+                publicKey: _publicKey,
+                privateKey: 'PRIVATE',
+                createdAt: DateTime(2026),
+              ),
+            ];
+        await tester.runAsync(() async {
+          for (final key in storedKeys) {
+            await db
+                .into(db.sshKeys)
+                .insert(
+                  SshKeysCompanion.insert(
+                    id: Value(key.id),
+                    name: key.name,
+                    keyType: key.keyType,
+                    publicKey: key.publicKey,
+                    privateKey: key.privateKey,
+                    createdAt: Value(key.createdAt),
+                  ),
+                );
+          }
+          await hosts.insert(
+            HostsCompanion.insert(
+              label: targetHost.label,
+              hostname: targetHost.hostname,
+              port: Value(targetHost.port),
+              username: targetHost.username,
+              password: Value(targetHost.password),
+              keyId: Value(targetHost.keyId),
+            ),
+          );
+        });
+        when(() => session.remoteIsWindows).thenReturn(remoteIsWindows);
+        when(() => session.config).thenReturn(
+          sessionConfig ??
+              SshConnectionConfig(
+                hostname: targetHost.hostname,
+                port: targetHost.port,
+                username: targetHost.username,
+              ),
+        );
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              hostRepositoryProvider.overrideWithValue(hosts),
+              keyRepositoryProvider.overrideWithValue(
+                KeyRepository(db, SecretEncryptionService.forTesting()),
+              ),
+              allKeysProvider.overrideWith((ref) => Stream.value(storedKeys)),
+              keyServiceProvider.overrideWithValue(keyService),
+              authorizedKeyInstallServiceProvider.overrideWithValue(service),
+              sshServiceProvider.overrideWithValue(_FakeSshService(session)),
+              if (activeSessionStates != null)
+                activeSessionsProvider.overrideWith(
+                  () => _StaticActiveSessionsNotifier(activeSessionStates),
+                ),
+            ],
+            child: MaterialApp(
+              home: Scaffold(
+                body: KeyInstallSheet(
+                  host: targetHost,
+                  session: session,
+                  mode: KeyInstallMode.authorizedKey,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      testWidgets(
+        'installs over the live session and updates host when toggle is on',
+        (tester) async {
+          await pumpAuthorizedKeySheet(tester);
+
+          expect(find.text('Install Authorized Key'), findsOneWidget);
+          expect(find.text('build-box · me@build.example.com'), findsOneWidget);
+          expect(find.text('Use this key for build-box'), findsOneWidget);
+          expect(find.text('Install & Use Key'), findsOneWidget);
+
+          await tester.tap(find.text('Install & Use Key'));
+          await tester.pumpAndSettle();
+
+          expect(service.installedKeyIds, [9]);
+          expect(service.verifiedKeyIds, [9]);
+          expect(service.switches, [
+            (hostId: 1, keyId: 9, removePassword: false),
+          ]);
+          expect(
+            find.text('This host now signs in with Laptop key.'),
+            findsOneWidget,
+          );
+          expect(find.text('added to ~/.ssh/authorized_keys'), findsOneWidget);
+        },
+      );
+
+      testWidgets('installs only when update host toggle is turned off', (
+        tester,
+      ) async {
+        await pumpAuthorizedKeySheet(tester, host: _host());
+
+        await tester.tap(
+          find.byKey(const Key('key-install-update-host-switch')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Install Key'), findsOneWidget);
+        expect(find.text('Install & Use Key'), findsNothing);
+
+        await tester.tap(find.text('Install Key'));
+        await tester.pumpAndSettle();
+
+        expect(service.installedKeyIds, [9]);
+        expect(service.verifiedKeyIds, isEmpty);
+        expect(service.switches, isEmpty);
+        expect(
+          find.text('Laptop key added to authorized_keys.'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('build-box still signs in with its saved password.'),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets(
+        'defaults to another key, badges current host key, and skips host '
+        'update when current key is selected',
+        (tester) async {
+          final currentKey = SshKey(
+            id: 9,
+            name: 'Laptop key',
+            keyType: 'ssh-ed25519',
+            publicKey: _publicKey,
+            privateKey: 'PRIVATE',
+            createdAt: DateTime(2026, 2),
+          );
+          final secondKey = SshKey(
+            id: 10,
+            name: 'Workstation key',
+            keyType: 'ssh-ed25519',
+            publicKey: _secondPublicKey,
+            privateKey: 'PRIVATE-2',
+            createdAt: DateTime(2026),
+          );
+          await pumpAuthorizedKeySheet(
+            tester,
+            host: _host(password: null, keyId: 9),
+            keys: [secondKey, currentKey],
+          );
+
+          // The non-current key is selected by default so rotating is one tap.
+          expect(find.text('current'), findsOneWidget);
+          expect(find.text('Install & Use Key'), findsOneWidget);
+          expect(
+            find.textContaining('switches from Laptop key'),
+            findsOneWidget,
+          );
+
+          // Selecting the already-configured host key hides the switch and
+          // installs into authorized_keys without modifying the host.
+          await tester.tap(find.text('Laptop key'));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.byKey(const Key('key-install-update-host-switch')),
+            findsNothing,
+          );
+          expect(find.text('Already selected on build-box'), findsOneWidget);
+          expect(find.text('Install Key'), findsOneWidget);
+
+          await tester.tap(find.text('Install Key'));
+          await tester.pumpAndSettle();
+
+          expect(service.installedKeyIds, [9]);
+          expect(service.verifiedKeyIds, isEmpty);
+          expect(service.switches, isEmpty);
+          expect(
+            find.text('build-box is already configured to use this key.'),
+            findsOneWidget,
+          );
+        },
+      );
+
+      testWidgets('key rotation names previous key if verification fails', (
+        tester,
+      ) async {
+        service.verification = const KeyLoginVerification(
+          success: false,
+          error: 'Authentication failed',
+        );
+        final currentKey = SshKey(
+          id: 9,
+          name: 'Laptop key',
+          keyType: 'ssh-ed25519',
+          publicKey: _publicKey,
+          privateKey: 'PRIVATE',
+          createdAt: DateTime(2026),
+        );
+        final nextKey = SshKey(
+          id: 10,
+          name: 'Backup key',
+          keyType: 'ssh-ed25519',
+          publicKey: _secondPublicKey,
+          privateKey: 'PRIVATE-2',
+          createdAt: DateTime(2026, 2),
+        );
+        await pumpAuthorizedKeySheet(
+          tester,
+          host: _host(password: null, keyId: 9),
+          keys: [currentKey, nextKey],
+        );
+
+        await tester.tap(find.text('Install & Use Key'));
+        await tester.pumpAndSettle();
+
+        expect(service.installedKeyIds, [10]);
+        expect(service.switches, isEmpty);
+        expect(
+          find.textContaining('so build-box still uses Laptop key.'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('password'), findsNothing);
+      });
+
+      testWidgets(
+        'disables host update when live session endpoint differs from saved host',
+        (tester) async {
+          await pumpAuthorizedKeySheet(
+            tester,
+            host: _host(password: null),
+            sessionConfig: const SshConnectionConfig(
+              hostname: 'build.example.com',
+              port: 22,
+              username: 'deploy',
+            ),
+          );
+
+          expect(
+            find.text('build-box · deploy@build.example.com'),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const Key('key-install-update-host-switch')),
+            findsNothing,
+          );
+          expect(
+            find.textContaining('Host login settings changed since connecting'),
+            findsOneWidget,
+          );
+          expect(find.text('Install Key'), findsOneWidget);
+
+          await tester.tap(find.text('Install Key'));
+          await tester.pumpAndSettle();
+
+          expect(service.installedKeyIds, [9]);
+          expect(service.verifiedKeyIds, isEmpty);
+          expect(service.switches, isEmpty);
+        },
+      );
+
+      testWidgets(
+        'Windows session offers manual public key share instead of install',
+        (tester) async {
+          await pumpAuthorizedKeySheet(tester, remoteIsWindows: true);
+
+          expect(
+            find.textContaining('Windows hosts keep authorized keys outside'),
+            findsOneWidget,
+          );
+          expect(find.text('Share Public Key'), findsOneWidget);
+          expect(find.text('Install & Use Key'), findsNothing);
+
+          await tester.tap(find.text('Share Public Key'));
+          await tester.pumpAndSettle();
+
+          expect(find.byType(PublicKeyShareSheet), findsOneWidget);
+          expect(find.text('Share Install Command'), findsNothing);
+          expect(find.text('Copy Command'), findsNothing);
+          expect(service.installedKeyIds, isEmpty);
+        },
+      );
+
+      testWidgets(
+        'Windows Generate & Share Key catches errors and stays retryable',
+        (tester) async {
+          keyService.generateError = StateError('keychain unavailable');
+          await pumpAuthorizedKeySheet(
+            tester,
+            remoteIsWindows: true,
+            keys: const [],
+          );
+
+          expect(find.text('Generate & Share Key'), findsOneWidget);
+          await tester.tap(find.text('Generate & Share Key'));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.text('Couldn’t generate a key. Try again.'),
+            findsOneWidget,
+          );
+          final button = tester.widget<FilledButton>(
+            find.byType(FilledButton).first,
+          );
+          expect(button.onPressed, isNotNull);
+        },
+      );
+
+      testWidgets(
+        'stale jump-host match result cannot overwrite a newer direct match',
+        (tester) async {
+          final jumpCheck = Completer<bool>();
+          service.sessionMatchesOverride = (_, _) => jumpCheck.future;
+          final hostController = StreamController<Host?>.broadcast();
+          addTearDown(hostController.close);
+
+          final jumpHost = _host(password: null)
+              .copyWith(jumpHostId: const Value(99));
+          final directHost = _host(password: null);
+
+          when(() => session.remoteIsWindows).thenReturn(false);
+          when(() => session.config).thenReturn(
+            const SshConnectionConfig(
+              hostname: 'build.example.com',
+              port: 22,
+              username: 'me',
+            ),
+          );
+
+          final savedKey = SshKey(
+            id: 9,
+            name: 'Laptop key',
+            keyType: 'ssh-ed25519',
+            publicKey: _publicKey,
+            privateKey: 'PRIVATE',
+            createdAt: DateTime(2026),
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                databaseProvider.overrideWithValue(db),
+                hostRepositoryProvider.overrideWithValue(hosts),
+                hostByIdProvider(1).overrideWith((_) => hostController.stream),
+                keyRepositoryProvider.overrideWithValue(
+                  KeyRepository(db, SecretEncryptionService.forTesting()),
+                ),
+                allKeysProvider.overrideWith((_) => Stream.value([savedKey])),
+                keyServiceProvider.overrideWithValue(keyService),
+                authorizedKeyInstallServiceProvider.overrideWithValue(service),
+                sshServiceProvider.overrideWithValue(_FakeSshService(session)),
+              ],
+              child: MaterialApp(
+                home: Scaffold(
+                  body: KeyInstallSheet(
+                    host: jumpHost,
+                    session: session,
+                    mode: KeyInstallMode.authorizedKey,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+
+          // Host switches to direct endpoint matching session while the old
+          // jump-host check is still pending.
+          hostController.add(directHost);
+          await tester.pump();
+
+          // Stale check finishes with false; it must be ignored.
+          jumpCheck.complete(false);
+          await tester.pumpAndSettle();
+
+          expect(
+            find.byKey(const Key('key-install-update-host-switch')),
+            findsOneWidget,
+          );
+          expect(find.text('Install & Use Key'), findsOneWidget);
+        },
+      );
+
+      testWidgets(
+        'rechecks session match when an ancestor jump host endpoint changes',
+        (tester) async {
+          final allHostsController = StreamController<List<Host>>.broadcast();
+          addTearDown(allHostsController.close);
+
+          var matchResult = false;
+          service.sessionMatchesOverride = (_, _) async => matchResult;
+
+          final jumpHostV1 = _host(password: null).copyWith(
+            id: 2,
+            label: 'bastion',
+            hostname: 'old-jump.example.com',
+            username: 'jumper',
+          );
+          final jumpHostV2 = jumpHostV1.copyWith(
+            hostname: 'new-jump.example.com',
+          );
+          final targetHost = _host(password: null)
+              .copyWith(jumpHostId: const Value(2));
+
+          when(() => session.remoteIsWindows).thenReturn(false);
+          when(() => session.config).thenReturn(
+            const SshConnectionConfig(
+              hostname: 'build.example.com',
+              port: 22,
+              username: 'me',
+              jumpHost: SshConnectionConfig(
+                hostname: 'new-jump.example.com',
+                port: 22,
+                username: 'jumper',
+              ),
+            ),
+          );
+
+          final savedKey = SshKey(
+            id: 9,
+            name: 'Laptop key',
+            keyType: 'ssh-ed25519',
+            publicKey: _publicKey,
+            privateKey: 'PRIVATE',
+            createdAt: DateTime(2026),
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                databaseProvider.overrideWithValue(db),
+                hostRepositoryProvider.overrideWithValue(hosts),
+                hostByIdProvider(1)
+                    .overrideWith((_) => Stream.value(targetHost)),
+                allHostsProvider.overrideWith((_) => allHostsController.stream),
+                keyRepositoryProvider.overrideWithValue(
+                  KeyRepository(db, SecretEncryptionService.forTesting()),
+                ),
+                allKeysProvider.overrideWith((_) => Stream.value([savedKey])),
+                keyServiceProvider.overrideWithValue(keyService),
+                authorizedKeyInstallServiceProvider.overrideWithValue(service),
+                sshServiceProvider.overrideWithValue(_FakeSshService(session)),
+              ],
+              child: MaterialApp(
+                home: Scaffold(
+                  body: KeyInstallSheet(
+                    host: targetHost,
+                    session: session,
+                    mode: KeyInstallMode.authorizedKey,
+                  ),
+                ),
+              ),
+            ),
+          );
+          allHostsController.add([targetHost, jumpHostV1]);
+          await tester.pumpAndSettle();
+
+          expect(
+            find.byKey(const Key('key-install-update-host-switch')),
+            findsNothing,
+          );
+
+          // Ancestor jump host is updated to match the live session; target's
+          // jumpHostId did not change, so observing allHosts must recheck.
+          matchResult = true;
+          allHostsController.add([targetHost, jumpHostV2]);
+          await tester.pumpAndSettle();
+
+          expect(
+            find.byKey(const Key('key-install-update-host-switch')),
+            findsOneWidget,
+          );
+          expect(find.text('Install & Use Key'), findsOneWidget);
+        },
+      );
+
+      testWidgets(
+        'restrictedCopy Generate a New Key is disabled when session closes',
+        (tester) async {
+          service.outcome = AuthorizedKeyInstallOutcome.restrictedCopy;
+          late _MutableActiveSessionsNotifier sessionsNotifier;
+          final targetHost = _host(password: null);
+          final savedKey = SshKey(
+            id: 9,
+            name: 'Laptop key',
+            keyType: 'ssh-ed25519',
+            publicKey: _publicKey,
+            privateKey: 'PRIVATE',
+            createdAt: DateTime(2026),
+          );
+          await tester.runAsync(
+            () => hosts.insert(
+              HostsCompanion.insert(
+                label: targetHost.label,
+                hostname: targetHost.hostname,
+                port: Value(targetHost.port),
+                username: targetHost.username,
+              ),
+            ),
+          );
+          when(() => session.remoteIsWindows).thenReturn(false);
+          when(() => session.config).thenReturn(
+            SshConnectionConfig(
+              hostname: targetHost.hostname,
+              port: targetHost.port,
+              username: targetHost.username,
+            ),
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                databaseProvider.overrideWithValue(db),
+                hostRepositoryProvider.overrideWithValue(hosts),
+                keyRepositoryProvider.overrideWithValue(
+                  KeyRepository(db, SecretEncryptionService.forTesting()),
+                ),
+                allKeysProvider.overrideWith((_) => Stream.value([savedKey])),
+                keyServiceProvider.overrideWithValue(keyService),
+                authorizedKeyInstallServiceProvider.overrideWithValue(service),
+                sshServiceProvider.overrideWithValue(_FakeSshService(session)),
+                activeSessionsProvider.overrideWith(
+                  () => sessionsNotifier = _MutableActiveSessionsNotifier({
+                    1: SshConnectionState.connected,
+                  }),
+                ),
+              ],
+              child: MaterialApp(
+                home: Scaffold(
+                  body: KeyInstallSheet(
+                    host: targetHost,
+                    session: session,
+                    mode: KeyInstallMode.authorizedKey,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          await tester.tap(find.text('Install & Use Key'));
+          await tester.pumpAndSettle();
+          expect(find.text('Generate a New Key'), findsOneWidget);
+
+          sessionsNotifier.testState = {1: SshConnectionState.disconnected};
+          await tester.pumpAndSettle();
+
+          final retryButton = tester.widget<OutlinedButton>(
+            find.ancestor(
+              of: find.text('Generate a New Key'),
+              matching: find.byType(OutlinedButton),
+            ),
+          );
+          expect(retryButton.onPressed, isNull);
+          expect(keyService.generated, 0);
+        },
+      );
+
+      testWidgets(
+        'disconnected live session shows alert banner and disables install',
+        (tester) async {
+          await pumpAuthorizedKeySheet(
+            tester,
+            activeSessionStates: const {1: SshConnectionState.disconnected},
+          );
+
+          expect(find.textContaining('Connection closed'), findsOneWidget);
+          final button = tester.widget<FilledButton>(
+            find.byType(FilledButton).first,
+          );
+          expect(button.onPressed, isNull);
+        },
+      );
+
+      testWidgets(
+        'alreadyPresent in install-only mode reports key is already authorized',
+        (tester) async {
+          service.outcome = AuthorizedKeyInstallOutcome.alreadyPresent;
+          await pumpAuthorizedKeySheet(tester, host: _host(password: null));
+
+          await tester.tap(
+            find.byKey(const Key('key-install-update-host-switch')),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Install Key'));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.text('Laptop key is already authorized.'),
+            findsOneWidget,
+          );
+          expect(
+            find.text('already in ~/.ssh/authorized_keys'),
+            findsOneWidget,
+          );
+        },
+      );
+
+      testWidgets('generates a new key and updates host when toggle is on', (
+        tester,
+      ) async {
+        await pumpAuthorizedKeySheet(
+          tester,
+          host: _host(password: null),
+          keys: const [],
+        );
+
+        expect(find.text('Install & Use Key'), findsOneWidget);
+        await tester.tap(find.text('Install & Use Key'));
+        await tester.pumpAndSettle();
+
+        expect(keyService.generated, 1);
+        expect(service.installedKeyIds, [41]);
+        expect(service.verifiedKeyIds, [41]);
+        expect(service.switches, [
+          (hostId: 1, keyId: 41, removePassword: false),
+        ]);
+      });
     });
   });
 }

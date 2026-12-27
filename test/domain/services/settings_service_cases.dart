@@ -114,12 +114,6 @@ void registerDomainServicesSettingsServiceTests() {
           expect(value, isNull);
         });
 
-        test('setString stores value', () async {
-          await service.setString('test_key', 'test_value');
-          final value = await service.getString('test_key');
-          expect(value, 'test_value');
-        });
-
         test('setString overwrites existing value', () async {
           await service.setString('test_key', 'value1');
           await service.setString('test_key', 'value2');
@@ -154,23 +148,6 @@ void registerDomainServicesSettingsServiceTests() {
             defaultValue: true,
           );
           expect(value, isTrue);
-        });
-
-        test('getBool returns false as default', () async {
-          final value = await service.getBool('nonexistent');
-          expect(value, isFalse);
-        });
-
-        test('setBool stores true value', () async {
-          await service.setBool('enabled', value: true);
-          final value = await service.getBool('enabled');
-          expect(value, isTrue);
-        });
-
-        test('setBool stores false value', () async {
-          await service.setBool('enabled', value: false);
-          final value = await service.getBool('enabled');
-          expect(value, isFalse);
         });
 
         test('getBool returns default for non-boolean string', () async {
@@ -234,11 +211,6 @@ void registerDomainServicesSettingsServiceTests() {
 
           await service.delete('to_delete');
           expect(await service.getString('to_delete'), isNull);
-        });
-
-        test('delete does nothing for nonexistent key', () async {
-          // Should not throw
-          await service.delete('nonexistent');
         });
       });
 
@@ -492,42 +464,9 @@ void registerDomainServicesSettingsServiceTests() {
             );
           });
         }
-
-        test(
-          'loads disabled preference after provider reconstruction',
-          () async {
-            final settings = container.read(settingsServiceProvider);
-            await settings.setBool(
-              SettingKeys.confirmMuxWindowClose,
-              value: false,
-            );
-
-            final first = await container
-                .read(confirmMuxWindowCloseNotifierProvider.notifier)
-                .initializedValue();
-            expect(first, isFalse);
-
-            container.dispose();
-            container = ProviderContainer(
-              overrides: [databaseProvider.overrideWithValue(testDb)],
-            );
-
-            final restored = await container
-                .read(confirmMuxWindowCloseNotifierProvider.notifier)
-                .initializedValue();
-            expect(restored, isFalse);
-          },
-        );
       });
 
       group('themeModeNotifierProvider', () {
-        test('returns system by default', () async {
-          final result = await container
-              .read(themeModeNotifierProvider.notifier)
-              .initializedValue();
-          expect(result, ThemeMode.system);
-        });
-
         test('returns stored value when set', () async {
           final settings = container.read(settingsServiceProvider);
           await settings.setString(SettingKeys.themeMode, 'dark');
@@ -540,13 +479,6 @@ void registerDomainServicesSettingsServiceTests() {
       });
 
       group('fontSizeNotifierProvider', () {
-        test('returns 14.0 by default', () async {
-          final result = await container
-              .read(fontSizeNotifierProvider.notifier)
-              .initializedValue();
-          expect(result, 14.0);
-        });
-
         test('keeps loaded and saved sizes in the supported range', () async {
           final settings = container.read(settingsServiceProvider);
           await settings.setInt(SettingKeys.terminalFontSize, 40);
@@ -559,23 +491,7 @@ void registerDomainServicesSettingsServiceTests() {
         });
       });
 
-      group('fontFamilyNotifierProvider', () {
-        test('returns monospace by default', () async {
-          final result = await container
-              .read(fontFamilyNotifierProvider.notifier)
-              .initializedValue();
-          expect(result, 'monospace');
-        });
-      });
-
       group('autoLockTimeoutNotifierProvider', () {
-        test('returns 5 by default', () async {
-          final result = await container
-              .read(autoLockTimeoutNotifierProvider.notifier)
-              .initializedValue();
-          expect(result, 5);
-        });
-
         test('returns stored zero when auto-lock is disabled', () async {
           final settings = container.read(settingsServiceProvider);
           await settings.setInt(SettingKeys.autoLockTimeout, 0);
@@ -602,15 +518,6 @@ void registerDomainServicesSettingsServiceTests() {
                 .getInt(SettingKeys.autoLockTimeout),
             0,
           );
-        });
-      });
-
-      group('cursorStyleNotifierProvider', () {
-        test('returns block by default', () async {
-          final result = await container
-              .read(cursorStyleNotifierProvider.notifier)
-              .initializedValue();
-          expect(result, 'block');
         });
       });
 

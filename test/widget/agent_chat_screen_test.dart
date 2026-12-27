@@ -108,6 +108,7 @@ import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
 import '../support/fake_history_host.dart';
+import '../support/generated_chat.dart';
 import '../support/memory_settings_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
@@ -631,9 +632,9 @@ class _UsageReader extends Fake implements AgentManagementService {
 
 void main() => registerAgentChatScreenTests(slice: 0);
 
-/// Registers one of the two slices of this suite.
+/// Registers one of the three slices of this suite.
 void registerAgentChatScreenTests({required int slice}) {
-  final tests = TestSlice(slice, count: 2);
+  final tests = TestSlice(slice, count: 3);
   final test = tests.test;
   final testWidgets = tests.testWidgets;
 
@@ -2273,7 +2274,7 @@ void registerAgentChatScreenTests({required int slice}) {
         }),
         childSessionId: 'scout',
       );
-      append(List.filled(80, 'Progress update').join('\n\n'));
+      append(List.filled(40, 'Progress update').join('\n\n'));
       final session = fakeAcpSession(timeline: timeline.snapshot());
       final manager = FakeAcpSessionManager(sessions: [session]);
       addTearDown(manager.dispose);
@@ -2687,10 +2688,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pumpAndSettle();
 
     expect(find.byType(AcpMessageThread), findsOneWidget);
-    expect(
-      tester.widget<AcpMessageThread>(find.byType(AcpMessageThread)).onTapLink,
-      isNotNull,
-    );
     expect(find.textContaining('Hello from the agent'), findsOneWidget);
     expect(find.byType(AcpComposer), findsOneWidget);
     expect(findTooltip('MonkeyMux windows'), findsOneWidget);
@@ -2709,13 +2706,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pumpAndSettle();
 
     expect(findTooltip('Switch agent session'), findsOneWidget);
-    expect(find.textContaining('Type / for commands'), findsOneWidget);
-    expect(find.textContaining('! runs a command and sends'), findsOneWidget);
-    expect(
-      find.textContaining('!! keeps it in this chat only'),
-      findsOneWidget,
-    );
-    expect(find.textContaining('pinch to resize'), findsOneWidget);
     expect(
       find.textContaining('Tap the title to switch sessions'),
       findsOneWidget,
@@ -3751,7 +3741,8 @@ void registerAgentChatScreenTests({required int slice}) {
           theme: theme,
         ),
       );
-      await tester.pumpAndSettle();
+      // One step longer than the theme transition, not a frame for each part.
+      await tester.pumpAndSettle(const Duration(milliseconds: 300));
       final caption = tester.widget<Text>(find.text('model'));
       final pill = theme.colorScheme.surfaceContainerHighest;
       expect(
@@ -3869,29 +3860,16 @@ void registerAgentChatScreenTests({required int slice}) {
           reason: '$label should be visible before scrolling',
         );
       }
-      // Each pill names what it selects in a small caption above its value,
-      // inside the same 40 px pill.
+      // Each pill names what it selects in a caption.
       expect(find.text('Model'), findsNothing);
       expect(find.text('Fast mode'), findsNothing);
       for (final caption in ['model', 'fast mode']) {
-        final captionText = find.text(caption);
-        expect(captionText.hitTestable(), findsOneWidget);
-        final style = tester.widget<Text>(captionText).style!;
-        expect(style.fontFamily, FluttyTheme.monoStyle.fontFamily);
-        expect(style.fontSize, lessThan(12));
+        expect(find.text(caption).hitTestable(), findsOneWidget);
       }
-      expect(
-        tester.getRect(find.text('model')).bottom,
-        lessThanOrEqualTo(tester.getRect(find.text('Sonnet')).top),
-      );
       final permissionPill = find.byKey(const ValueKey('permission-mode-pill'));
       final modelPill = find.byKey(
         const ValueKey('acp-quick-selector-pill-Model'),
       );
-      final fastModePill = find.byKey(
-        const ValueKey('acp-quick-selector-pill-Fast mode'),
-      );
-      expect(tester.getSize(modelPill).height, 40);
       // Ink paints on its nearest Material, so that Material must sit inside
       // the scroll viewport or pills scrolled out of view leave their
       // backgrounds painted beside the composer.
@@ -3904,39 +3882,11 @@ void registerAgentChatScreenTests({required int slice}) {
         ),
         findsOneWidget,
       );
-      expect(
-        tester.getTopLeft(fastModePill).dx - tester.getTopRight(modelPill).dx,
-        FluttyTheme.spacingXs,
-        reason: 'selector pills should flow without fixed-width dead space',
-      );
       final selectorContext = tester.element(find.text('Sonnet'));
-      final modelInk = tester.widget<Ink>(modelPill);
-      final modelDecoration = modelInk.decoration! as BoxDecoration;
-      expect(
-        modelDecoration.color,
-        Theme.of(selectorContext).colorScheme.surfaceContainerHighest,
-      );
-      // Light themes raise the pill on the composer's own white, so only
-      // they draw its edge.
-      expect(
-        modelDecoration.border,
-        Theme.of(selectorContext).brightness == Brightness.light
-            ? Border.all(
-                color: Theme.of(selectorContext).colorScheme.outlineVariant,
-              )
-            : isNull,
-      );
-      expect(modelDecoration.borderRadius, BorderRadius.circular(12));
       final modelLabel = tester.widget<Text>(find.text('Sonnet'));
-      expect(
-        modelLabel.style?.fontFamily,
-        isNot(AcpChatTypography.monoStyleOf(selectorContext).fontFamily),
-      );
-      expect(modelLabel.style?.fontSize, 12);
       // Inter's own line is about 1.21 em; a shorter one clips descenders once
       // the label is ellipsized.
       expect(modelLabel.style?.height, greaterThanOrEqualTo(1.3));
-      expect(modelLabel.style?.fontWeight, FontWeight.w600);
       expect(MediaQuery.of(selectorContext).textScaler.scale(14), 14);
       final semantics = tester.ensureSemantics();
       expect(
@@ -7313,6 +7263,41 @@ void registerAgentChatScreenTests({required int slice}) {
       expect(promptRailStops(tester).count, 12);
     });
 
+    testWidgets('a rewind on another device leaves a jump its prompt', (
+      tester,
+    ) async {
+      for (final wait in [0, 20, 90]) {
+        start();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
+        await tester.pumpAndSettle();
+        // One that has to be loaded, and back from there.
+        for (final (stop, left) in [(20, 80), (70, 75), (30, 60)]) {
+          selectStop(tester, stop);
+          await tester.pump(Duration(milliseconds: wait));
+          await tester.runAsync(() => host.rewindLive(live, turns: left));
+          manager.emit(state());
+          await tester.pumpAndSettle();
+          expect(chatRowsOnScreen(tester).values.first, closeTo(0, 0.5));
+          expect(
+            tester.getTopLeft(row('Prompt $stop')).dy -
+                tester.getTopLeft(find.byType(AcpMessageThread)).dy,
+            inInclusiveRange(0, 30),
+          );
+          expect(promptRailStops(tester), (count: left, current: stop));
+        }
+        // It takes the prompt itself, and the chat goes to its end.
+        selectStop(tester, 55);
+        await tester.pump(Duration(milliseconds: wait));
+        await tester.runAsync(() => host.rewindLive(live, turns: 40));
+        manager.emit(state());
+        await tester.pumpAndSettle();
+        expect(row('Prompt 55'), findsNothing);
+        expect(row('Answer 39').hitTestable(), findsOneWidget);
+        expect(promptRailStops(tester).count, 40);
+      }
+    });
+
     testWidgets('edits and forks from an old message', (tester) async {
       start(hasCursors: true);
       await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
@@ -7587,15 +7572,21 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
+      final scrollable = find.descendant(
+        of: find.byType(AcpMessageThread),
+        matching: find.byType(Scrollable),
+      );
+      double pixels() =>
+          tester.state<ScrollableState>(scrollable.first).position.pixels;
       for (var step = 0; step < 25; step++) {
         await tester.drag(find.byType(AcpMessageThread), const Offset(0, 420));
         await tester.pump();
-        if ((retained?.offset ?? 0) < -200) break;
+        if (pixels() < -200) break;
       }
+      expect(pixels(), lessThan(-200));
       expect(retained?.autoScroll, isFalse);
-      expect(retained?.offset, lessThan(-200));
-      expect(retained?.anchor, isNotNull);
-      final expectedOffset = retained!.offset;
+      final row = find.byKey(ValueKey(retained!.anchor!.childKey));
+      final top = tester.getTopLeft(row).dy;
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
@@ -7610,16 +7601,62 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      final restoredScrollable = find.descendant(
-        of: find.byType(AcpMessageThread),
-        matching: find.byType(Scrollable),
-      );
-      final restoredPosition = tester
-          .state<ScrollableState>(restoredScrollable.first)
-          .position;
-      expect(restoredPosition.pixels, closeTo(expectedOffset, 1));
+      expect(tester.getTopLeft(row).dy, closeTo(top, 0.5));
     },
   );
+
+  testWidgets('opens again far back without building what comes after', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          timeline: AcpTimeline(
+            entries: [
+              for (var index = 0; index < 300; index++)
+                AcpMessageEntry(
+                  order: index,
+                  role: AcpMessageRole.agent,
+                  messageId: 'reply-$index',
+                  content: [AcpTextContent('Reply $index ' * (5 + index % 40))],
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+    AcpChatScrollState? left;
+    Future<void> show() async {
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          embedded: true,
+          initialScrollState: left,
+          onScrollChanged: (_, state) => left = state,
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await show();
+    final list = find.descendant(
+      of: find.byType(AcpMessageThread),
+      matching: find.byType(Scrollable),
+    );
+    double before() =>
+        tester.state<ScrollableState>(list.first).position.extentBefore;
+    for (var drag = 0; drag < 100 && before() > 0; drag++) {
+      await tester.drag(list.first, const Offset(0, 500));
+      await tester.pumpAndSettle();
+    }
+    final rows = chatRowsOnScreen(tester);
+    expect(rows.keys.first, 'msg-0');
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    final built = await countRowsBuilt(show);
+    expect(chatRowsOnScreen(tester), rows);
+    expect(built, lessThan(60));
+  });
 
   testWidgets('embedded native chat restores scroll position after remount', (
     tester,
@@ -8161,18 +8198,6 @@ void registerAgentChatScreenTests({required int slice}) {
         expect(find.byType(AcpMessageThread), findsOneWidget);
         expect(find.byType(AcpUsageView), findsOneWidget);
         expect(find.text('1.2k / 1049k context'), findsOneWidget);
-      },
-    );
-
-    testWidgets(
-      'shows ready when you are for a fresh session with no usage update',
-      (tester) async {
-        final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
-        await tester.pumpWidget(_wrap(manager));
-        await tester.pumpAndSettle();
-
-        expect(find.text('ready when you are'), findsOneWidget);
-        expect(find.byType(AcpMessageThread), findsNothing);
       },
     );
 

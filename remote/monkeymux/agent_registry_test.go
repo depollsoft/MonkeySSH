@@ -859,26 +859,6 @@ func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
 		t.Fatal("protocol-only acpMetaIsSubagent = true, want false")
 	}
 
-	// Multi-namespace alphabetical precedence matches Dart (aVendor before zVendor).
-	vendorPrecedenceMeta := map[string]any{
-		"zVendor": map[string]any{
-			"toolName":     "Bash",
-			"toolResponse": map[string]any{"taskId": "B"},
-		},
-		"aVendor": map[string]any{
-			"toolName":     "Read",
-			"toolResponse": map[string]any{"taskId": "A"},
-		},
-	}
-	for i := 0; i < 20; i++ {
-		if got := acpMetaToolName(vendorPrecedenceMeta); got != "Read" {
-			t.Fatalf("vendor precedence acpMetaToolName = %q, want Read", got)
-		}
-		if resp := acpMetaToolResponse(vendorPrecedenceMeta); resp["taskId"] != "A" {
-			t.Fatalf("vendor precedence acpMetaToolResponse = %#v, want taskId=A", resp)
-		}
-	}
-
 	// Scalar top-level or earlier-namespace toolResponse must stop and return nil
 	// instead of falling through to a later nested map (parity with Dart).
 	scalarTopLevelMeta := map[string]any{

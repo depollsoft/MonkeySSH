@@ -139,6 +139,11 @@ class AcpComposerFocusController {
   /// Whether an inline miniature terminal currently owns focus.
   bool get hasInlineTerminalFocus => _focusedInlineTerminal != null;
 
+  /// The currently focused inline miniature terminal target, or `null` when
+  /// none owns focus.
+  AcpInlineTerminalInputTarget? get activeInlineTerminalTarget =>
+      _focusedInlineTerminal;
+
   /// Backing [Terminal] of the currently focused inline terminal, or `null`
   /// when no inline terminal has focus.
   Terminal? get activeInlineTerminal => _focusedInlineTerminal?.terminal;

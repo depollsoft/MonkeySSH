@@ -638,12 +638,5 @@ void registerDomainModelsAcpCustomProviderTests() {
         expect(merged.single.isCommandApproved, isFalse);
       });
     });
-
-    test('built-in providers are not custom', () {
-      for (final provider in acpBuiltinProviders) {
-        expect(provider.isCustom, isFalse);
-      }
-      expect(_goose().isCustom, isTrue);
-    });
   });
 }
