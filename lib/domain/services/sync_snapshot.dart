@@ -250,6 +250,24 @@ List<_Candidate> _latest(List<_Candidate> copies) => copies
     )
     .toList();
 
+Iterable<String> _projectPreview(String data) sync* {
+  String describe(ProjectThemes themes) => [
+    if (themes.light case final id?) 'Light · $id',
+    if (themes.dark case final id?) 'Dark · $id',
+  ].join(' · ');
+  final settings = decodeHostProjectSettings(data);
+  if (settings.primary != inheritHostThemes) {
+    yield 'Default project · ${describe(settings.primary)}';
+  }
+  for (final project in settings.entries) {
+    yield [
+      project.name,
+      project.directory,
+      if (project.themes != inheritHostThemes) describe(project.themes),
+    ].join(' · ');
+  }
+}
+
 _Candidate _choose(
   String id,
   List<_Candidate> candidates,
@@ -315,8 +333,7 @@ _Candidate _choose(
       if (row != null)
         for (final field in differences.where(preview.contains))
           if (field == 'projectDirectories' && row[field] != null)
-            for (final project in decodeHostProjects(row[field] as String))
-              '${project.name} · ${project.directory}'
+            ..._projectPreview(row[field] as String)
           else
             '${fieldName(field)} — ${row[field] == null ? 'Cleared' : jsonEncode(row[field])}',
     ].join('\n');

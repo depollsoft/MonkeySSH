@@ -515,9 +515,10 @@ void main() {
       await tester.pumpAndSettle();
       final host = (await hosts.getById(id))!;
       expect(host.projects, [
-        if (mode != null) (name: 'mobile-app', directory: '/src'),
-        (name: 'api', directory: '/api'),
-        (name: 'mobile', directory: '$_home/Mobile app'),
+        if (mode != null)
+          const HostProject(name: 'mobile-app', directory: '/src'),
+        const HostProject(name: 'api', directory: '/api'),
+        const HostProject(name: 'mobile', directory: '$_home/Mobile app'),
       ]);
       expect(host.remoteMuxBackend, mode);
       expect(find.text('Mobile app'), findsOneWidget);

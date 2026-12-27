@@ -18,7 +18,6 @@ import '../../domain/models/monetization.dart';
 import '../../domain/models/port_proxy_name.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
-import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
@@ -102,6 +101,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   late TextEditingController _tmuxSessionController;
   late TextEditingController _tmuxWorkingDirectoryController;
   final _projects = <HostProject>[];
+  ProjectThemes _primaryThemes = inheritHostThemes;
   late TextEditingController _tmuxExtraFlagsController;
   late TextEditingController _agentWorkingDirectoryController;
   late TextEditingController _agentTmuxSessionController;
@@ -285,9 +285,11 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       _selectedFontFamily = host.terminalFontFamily;
       _tmuxSessionController.text = host.tmuxSessionName ?? '';
       _tmuxWorkingDirectoryController.text = host.tmuxWorkingDirectory ?? '';
+      final settings = decodeHostProjectSettings(host.projectDirectories);
+      _primaryThemes = settings.primary;
       _projects
         ..clear()
-        ..addAll(decodeHostProjects(host.projectDirectories));
+        ..addAll(settings.entries);
       _tmuxExtraFlagsController.text = stripTmuxDisableStatusBarCommand(
         tmuxExtraFlags,
       );
@@ -389,7 +391,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     autoConnectCommand: _autoConnectCommandController.text,
     tmuxSession: _tmuxSessionController.text,
     tmuxWorkingDirectory: _tmuxWorkingDirectoryController.text,
-    projectDirectories: encodeHostProjects(_projects),
+    projectDirectories: encodeHostProjects(_projects, primary: _primaryThemes),
     tmuxExtraFlags: _tmuxExtraFlagsController.text,
     agentWorkingDirectory: _agentWorkingDirectoryController.text,
     agentTmuxSession: _agentTmuxSessionController.text,
@@ -892,7 +894,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                               const SizedBox(height: 12),
                             ],
                             // Light mode theme
-                            _ThemeSelectionTile(
+                            ThemeSelectionTile(
                               label: 'Light Mode Theme',
                               themeId: _selectedLightThemeId,
                               themes: terminalThemes,
@@ -908,7 +910,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                             ),
                             const SizedBox(height: 8),
                             // Dark mode theme
-                            _ThemeSelectionTile(
+                            ThemeSelectionTile(
                               label: 'Dark Mode Theme',
                               themeId: _selectedDarkThemeId,
                               themes: terminalThemes,
@@ -1105,6 +1107,16 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (!plain &&
+            (_projects.isNotEmpty || _primaryThemes != inheritHostThemes))
+          ProjectThemeFields(
+            label: 'Default project theme',
+            themes: _primaryThemes,
+            onChanged: (value) {
+              setState(() => _primaryThemes = value);
+              _updateDirtyState();
+            },
+          ),
         if (_projects.isNotEmpty) ...[
           const SizedBox(height: 8),
           Text(
@@ -2705,83 +2717,6 @@ class _EndpointFields extends StatelessWidget {
       );
     },
   );
-}
-
-class _ThemeSelectionTile extends StatelessWidget {
-  const _ThemeSelectionTile({
-    required this.label,
-    required this.themeId,
-    required this.themes,
-    required this.defaultLabel,
-    required this.onTap,
-    this.onClear,
-  });
-
-  final String label;
-  final String? themeId;
-  final Iterable<TerminalThemeData> themes;
-  final String defaultLabel;
-  final VoidCallback onTap;
-  final VoidCallback? onClear;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = themeId != null ? _findTheme(themes, themeId!) : null;
-    final colorScheme = Theme.of(context).colorScheme;
-
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      leading: Container(
-        width: 40,
-        height: 40,
-        decoration: BoxDecoration(
-          color: theme?.background ?? colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: colorScheme.outline),
-        ),
-        child: theme != null
-            ? Center(
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    ThemeColorDot(color: theme.red),
-                    ThemeColorDot(color: theme.green),
-                    ThemeColorDot(color: theme.blue),
-                  ],
-                ),
-              )
-            : Icon(
-                Icons.palette_outlined,
-                size: 20,
-                color: colorScheme.onSurfaceVariant,
-              ),
-      ),
-      title: Text(label),
-      subtitle: Text(theme?.name ?? defaultLabel),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (themeId != null)
-            IconButton(
-              icon: const Icon(Icons.clear, size: 18),
-              onPressed: onClear,
-              tooltip: 'Reset to default',
-            ),
-          const Icon(Icons.chevron_right),
-        ],
-      ),
-      onTap: onTap,
-    );
-  }
-
-  TerminalThemeData? _findTheme(Iterable<TerminalThemeData> themes, String id) {
-    for (final theme in themes) {
-      if (theme.id == id) {
-        return theme;
-      }
-    }
-    return TerminalThemes.getById(id);
-  }
 }
 
 class _FontSelectionTile extends StatelessWidget {

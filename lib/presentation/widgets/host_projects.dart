@@ -1,8 +1,16 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/host_project.dart';
+import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
+import '../../domain/models/terminal_themes.dart';
+import '../../domain/services/terminal_theme_service.dart';
+import 'premium_access.dart';
+import 'premium_badge.dart';
+import 'terminal_theme_picker.dart';
+import 'theme_preview_card.dart';
 
 /// One project in the host list or the host editor.
 class HostProjectTile extends StatelessWidget {
@@ -140,6 +148,7 @@ class _HostProjectEditorState extends State<_HostProjectEditor> {
     text: widget.project?.directory ?? widget.folder,
   );
   late bool _suggest = widget.project == null;
+  late ProjectThemes _themes = widget.project?.themes ?? inheritHostThemes;
 
   @override
   void dispose() {
@@ -165,7 +174,11 @@ class _HostProjectEditorState extends State<_HostProjectEditor> {
   void _save() {
     if (!_formKey.currentState!.validate()) return;
     Navigator.pop(context, (
-      project: (name: _name.text.trim(), directory: _directory.text.trim()),
+      project: HostProject(
+        name: _name.text.trim(),
+        directory: _directory.text.trim(),
+        themes: _themes,
+      ),
     ));
   }
 
@@ -243,7 +256,13 @@ class _HostProjectEditorState extends State<_HostProjectEditor> {
                   helperMaxLines: 3,
                 ),
               ),
-              const SizedBox(height: 20),
+              const SizedBox(height: 12),
+              ProjectThemeFields(
+                label: 'Project theme',
+                themes: _themes,
+                onChanged: (value) => setState(() => _themes = value),
+              ),
+              const SizedBox(height: 12),
               FilledButton(
                 onPressed: _save,
                 child: Text(editing ? 'Done' : 'Add project'),
@@ -260,6 +279,92 @@ class _HostProjectEditorState extends State<_HostProjectEditor> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Optional per-project overrides. Each appearance can follow the host.
+class ProjectThemeFields extends ConsumerWidget {
+  /// Creates theme fields for a primary workspace or a project editor.
+  const ProjectThemeFields({
+    required this.label,
+    required this.themes,
+    required this.onChanged,
+    super.key,
+  });
+
+  /// Which project these overrides affect.
+  final String label;
+
+  /// Saved overrides in the current draft.
+  final ProjectThemes themes;
+
+  /// Updates the draft without changing the host defaults.
+  final ValueChanged<ProjectThemes> onChanged;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final available = themes == inheritHostThemes
+        ? TerminalThemes.all
+        : ref.watch(allTerminalThemesProvider).asData?.value ??
+              TerminalThemes.all;
+    final names = [
+      for (final id in [themes.light, themes.dark])
+        if (id != null)
+          TerminalThemes.getById(id, additionalThemes: available)?.name ??
+              'Unavailable',
+    ];
+    Widget field({required bool dark}) {
+      final selected = dark ? themes.dark : themes.light;
+      void update(String? id) => onChanged(
+        dark ? (light: themes.light, dark: id) : (light: id, dark: themes.dark),
+      );
+      return ThemeSelectionTile(
+        label: dark ? 'Dark theme' : 'Light theme',
+        defaultLabel: 'Use host theme',
+        themeId: selected,
+        themes: available,
+        onClear: () => update(null),
+        onTap: () async {
+          final allowed = await requireMonetizationFeatureAccess(
+            context: context,
+            ref: ref,
+            feature: MonetizationFeature.hostSpecificThemes,
+            blockedAction: 'Save this project’s theme',
+            blockedOutcome:
+                'Unlock Pro to choose a terminal theme for this project.',
+          );
+          if (!allowed || !context.mounted) return;
+          final theme = await showThemePickerDialog(
+            context: context,
+            currentThemeId: selected,
+          );
+          if (theme != null && context.mounted) update(theme.id);
+        },
+      );
+    }
+
+    return ExpansionTile(
+      tilePadding: EdgeInsets.zero,
+      shape: const Border(),
+      collapsedShape: const Border(),
+      leading: const Icon(Icons.palette_outlined),
+      title: Row(
+        children: [
+          Flexible(child: Text(label)),
+          const SizedBox(width: 8),
+          const PremiumBadge(),
+        ],
+      ),
+      subtitle: Text(
+        names.isEmpty ? 'Use host theme' : names.join(' · '),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      onExpansionChanged: (open) {
+        if (open) FocusScope.of(context).unfocus();
+      },
+      children: [field(dark: false), field(dark: true)],
     );
   }
 }

@@ -28,6 +28,7 @@ import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
@@ -3524,7 +3525,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           port: 22,
           username: 'demo',
         ),
-        project: (name: 'client', directory: r'~/web app/$(echo hi)'),
+        project: const HostProject(
+          name: 'client',
+          directory: r'~/web app/$(echo hi)',
+        ),
       );
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenThrow(SSHChannelRequestError('exec request rejected'));
@@ -4181,7 +4185,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
             port: 22,
             username: 'demo',
           ),
-          project: (name: 'client', directory: "~/dev/O'Brien [1]"),
+          project: const HostProject(
+            name: 'client',
+            directory: "~/dev/O'Brien [1]",
+          ),
         );
         when(() => client.remoteVersion)
             .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
@@ -8654,8 +8661,27 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           final host = _automaticForwardHost(enabled: false).copyWith(
             remoteMuxBackend: Value(mode),
             tmuxSessionName: Value(mode == null ? null : 'app'),
-            projectDirectories: const Value(
-              '[{"name":"app","directory":"~/src/app"},{"name":"api","directory":"~/src/api"}]',
+            terminalThemeLightId: const Value('host-light'),
+            terminalThemeDarkId: const Value('host-dark'),
+            projectDirectories: Value(
+              encodeHostProjects(
+                [
+                  if (mode == null)
+                    const HostProject(
+                      name: 'app',
+                      directory: '~/src/app',
+                      themes: (light: 'app-light', dark: null),
+                    ),
+                  const HostProject(
+                    name: 'api',
+                    directory: '~/src/api',
+                    themes: (light: null, dark: 'api-dark'),
+                  ),
+                ],
+                primary: mode == null
+                    ? inheritHostThemes
+                    : (light: 'app-light', dark: null),
+              ),
             ),
           );
           final repository = MockHostRepository();
@@ -8683,6 +8709,14 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           final sessions = service.getSessionsForHost(host.id);
           expect(sessions, hasLength(2));
           expect(sessions.map((s) => s.project?.name), ['app', 'api']);
+          expect(sessions.map((s) => s.terminalThemeLightId), [
+            'app-light',
+            'host-light',
+          ]);
+          expect(sessions.map((s) => s.terminalThemeDarkId), [
+            'host-dark',
+            'api-dark',
+          ]);
           expect(
             sessions.last.loginDirectory,
             mode == null ? '~/src/api' : null,
@@ -8711,7 +8745,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('a project adopts an unused restored connection and shares it with siblings', () async {
       final host = _automaticForwardHost(enabled: false).copyWith(
         projectDirectories: const Value(
-          '[{"name":"app","directory":"/app"},{"name":"api","directory":"/api"}]',
+          '[{"name":"app","directory":"/app"},{"name":"api","directory":"/api","themes":{"dark":"iterm2-nord"}}]',
         ),
       );
       final repository = MockHostRepository();
@@ -8749,6 +8783,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(api.connectionId, restored.connectionId);
       expect(api.reusedConnection, isTrue);
       expect(session.loginDirectory, '/api');
+      expect(session.terminalThemeDarkId, 'iterm2-nord');
       final app = await open('app');
       expect(app.success, isTrue);
       expect(app.connectionId, isNot(api.connectionId));

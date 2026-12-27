@@ -1129,8 +1129,8 @@ void registerHostRepositoryTests() {
           ),
         );
         final original = (await repository.getById(id))!;
-        const api = (name: 'api', directory: '/src/api');
-        const app = (name: 'app', directory: '/src/app');
+        const api = HostProject(name: 'api', directory: '/src/api');
+        const app = HostProject(name: 'app', directory: '/src/app');
         await repository.updateFields(
           id,
           HostsCompanion(
@@ -1139,17 +1139,17 @@ void registerHostRepositoryTests() {
           ),
         );
         expect(
-          await repository.addProject(original, (
-            name: 'api',
-            directory: '/other',
-          )),
+          await repository.addProject(
+            original,
+            const HostProject(name: 'api', directory: '/other'),
+          ),
           isFalse,
         );
         expect(
-          await repository.addProject(original, (
-            name: 'other',
-            directory: '/src/api',
-          )),
+          await repository.addProject(
+            original,
+            const HostProject(name: 'other', directory: '/src/api'),
+          ),
           isFalse,
         );
         expect(await repository.addProject(original, app), isTrue);
@@ -1161,13 +1161,81 @@ void registerHostRepositoryTests() {
           const HostsCompanion(hostname: Value('elsewhere.example.com')),
         );
         expect(
-          await repository.addProject(original, (
-            name: 'docs',
-            directory: '/docs',
-          )),
+          await repository.addProject(
+            original,
+            const HostProject(name: 'docs', directory: '/docs'),
+          ),
           isFalse,
         );
         expect((await repository.getById(id))!.projects, [api, app]);
+      });
+
+      test('project theme saves preserve the other appearance, primary and siblings', () async {
+        final id = await repository.insert(
+          HostsCompanion.insert(
+            label: 'Studio',
+            hostname: 'studio.example.com',
+            username: 'demo',
+            tmuxSessionName: const Value('workspace'),
+            remoteMuxBackend: const Value('monkey_mux'),
+            terminalThemeDarkId: const Value('host-dark'),
+            projectDirectories: const Value(
+              '[{"name":"app","directory":"/app"}]',
+            ),
+          ),
+        );
+        final host = (await repository.getById(id))!;
+        final first = host.projects.first;
+        final app = host.projects.last;
+        expect(
+          await repository.saveProjectTheme(
+            host,
+            first,
+            'primary-dark',
+            isDark: true,
+          ),
+          isTrue,
+        );
+        expect(
+          await repository.saveProjectTheme(
+            host,
+            app,
+            'app-light',
+            isDark: false,
+          ),
+          isTrue,
+        );
+        expect(
+          await repository.addProject(
+            host,
+            const HostProject(name: 'api', directory: '/api'),
+          ),
+          isTrue,
+        );
+        expect(
+          await repository.saveProjectTheme(
+            host,
+            app,
+            'app-dark',
+            isDark: true,
+          ),
+          isTrue,
+        );
+        final updated = (await repository.getById(id))!;
+        expect(updated.terminalThemeDarkId, 'host-dark');
+        expect(updated.projects.map((p) => p.themes), [
+          (light: null, dark: 'primary-dark'),
+          (light: 'app-light', dark: 'app-dark'),
+          inheritHostThemes,
+        ]);
+        await repository.updateFields(
+          id,
+          const HostsCompanion(projectDirectories: Value(null)),
+        );
+        expect(
+          await repository.saveProjectTheme(host, app, 'removed', isDark: true),
+          isFalse,
+        );
       });
 
       test('updateFields ignores password changes', () async {

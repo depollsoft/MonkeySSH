@@ -48,6 +48,7 @@ import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -3965,6 +3966,59 @@ void registerTerminalScreenTests({
           },
         );
       }
+
+      testWidgets(
+        'save theme from a resumed project changes only that project',
+        (tester) async {
+          const project = HostProject(
+            name: 'website',
+            directory: '/src/website',
+          );
+          host = host.copyWith(
+            projectDirectories: Value(encodeHostProjects([project])),
+          );
+          session = SshSession(
+            connectionId: session.connectionId,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+            project: project,
+          )..getOrCreateTerminal();
+          when(() => sshClient.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => shellChannel);
+          const chosen = monkey_themes.TerminalThemes.dracula;
+          when(
+            () => hostRepository.saveProjectTheme(
+              host,
+              project,
+              chosen.id,
+              isDark: false,
+            ),
+          ).thenAnswer((_) async => true);
+          await tester.pumpWidget(buildScreen());
+          await _settle(tester);
+          await openTerminalOverflowSubmenu(tester, 'Options');
+          await tester.tap(terminalMenuItemButton('Change theme'));
+          await _settle(tester);
+          tester
+              .widget<TerminalThemePicker>(find.byType(TerminalThemePicker))
+              .onThemeSelected(chosen);
+          await _settle(tester);
+          await tester.tap(find.text('Save to Project'));
+          await _settle(tester);
+          verify(
+            () => hostRepository.saveProjectTheme(
+              host,
+              project,
+              chosen.id,
+              isDark: false,
+            ),
+          ).called(1);
+          verifyNever(() => hostRepository.updateFields(any(), any()));
+          expect(find.text('Theme saved to website'), findsOneWidget);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
 
       testWidgets('theme picker previews drive the app theme until cancelled', (
         tester,

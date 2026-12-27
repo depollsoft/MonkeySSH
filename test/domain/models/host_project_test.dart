@@ -19,8 +19,8 @@ void main() {
       {"name":"api","directory":"~/api"}
     ]''');
     expect(projects, [
-      (name: 'web', directory: '~/web'),
-      (name: 'api', directory: '~/api'),
+      const HostProject(name: 'web', directory: '~/web'),
+      const HostProject(name: 'api', directory: '~/api'),
     ]);
     expect(decodeHostProjects(encodeHostProjects(projects)), projects);
     expect(encodeHostProjects([]), isNull);

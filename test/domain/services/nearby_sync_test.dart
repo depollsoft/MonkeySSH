@@ -1524,8 +1524,12 @@ void main() {
       () async {
         final id = await a.add('work');
         const projects = [
-          (name: 'app', directory: '~/App code'),
-          (name: 'api', directory: '/src/api'),
+          HostProject(name: 'app', directory: '~/App code'),
+          HostProject(
+            name: 'api',
+            directory: '/src/api',
+            themes: (light: 'iterm2-github-light', dark: 'iterm2-dracula'),
+          ),
         ];
         await a.hosts.updateFields(
           id,
@@ -1533,13 +1537,25 @@ void main() {
             tmuxSessionName: Value(mode == null ? null : 'primary'),
             tmuxWorkingDirectory: Value(mode == null ? null : '/main'),
             remoteMuxBackend: Value(mode),
-            projectDirectories: Value(encodeHostProjects(projects)),
+            projectDirectories: Value(
+              encodeHostProjects(
+                projects,
+                primary: mode == null
+                    ? inheritHostThemes
+                    : (light: null, dark: 'iterm2-nord'),
+              ),
+            ),
           ),
         );
         await _exchange(a, b);
         final imported = (await b.hosts.getAll()).single;
         expect(imported.projects, [
-          if (mode != null) (name: 'primary', directory: '/main'),
+          if (mode != null)
+            const HostProject(
+              name: 'primary',
+              directory: '/main',
+              themes: (light: null, dark: 'iterm2-nord'),
+            ),
           ...projects,
         ]);
         expect(imported.remoteMuxBackend, mode);
@@ -1607,7 +1623,10 @@ void main() {
     final saved = (await b.hosts.getAll()).single;
     expect(saved.label, 'renamed');
     expect(saved.remoteMuxBackend, 'tmux');
-    expect(saved.projects.last, (name: 'ui', directory: '/app/ui'));
+    expect(
+      saved.projects.last,
+      const HostProject(name: 'ui', directory: '/app/ui'),
+    );
   });
 
   test('schema mismatches fail before either library is read', () async {
@@ -2278,7 +2297,10 @@ void main() {
           rows.singleWhere((host) => host.label == 'jump').id,
         );
         expect(target.password, 'group value');
-        expect(target.projects.single, (name: 'web', directory: '~/web'));
+        expect(
+          target.projects.single,
+          const HostProject(name: 'web', directory: '~/web'),
+        );
         final raw = await a.db.select(a.db.hosts).get();
         expect(
           raw.singleWhere((h) => h.id == target.id).password,

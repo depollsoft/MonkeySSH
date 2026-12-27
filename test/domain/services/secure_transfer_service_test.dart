@@ -187,8 +187,12 @@ void main() {
 
   test('host transfers and full backups preserve ordered, usable projects for each backend', () async {
     const projects = [
-      (name: 'web', directory: '~/Web client'),
-      (name: 'api', directory: '/src/api'),
+      HostProject(name: 'web', directory: '~/Web client'),
+      HostProject(
+        name: 'api',
+        directory: '/src/api',
+        themes: (light: 'iterm2-github-light', dark: 'iterm2-dracula'),
+      ),
     ];
     final expected = <String, List<HostProject>>{};
     for (final backend in ['tmux', 'monkey_mux', null]) {
@@ -201,12 +205,24 @@ void main() {
           remoteMuxBackend: Value(backend),
           tmuxSessionName: Value(backend == null ? null : 'main'),
           tmuxWorkingDirectory: Value(backend == null ? null : '~/main'),
-          projectDirectories: Value(encodeHostProjects(projects)),
+          projectDirectories: Value(
+            encodeHostProjects(
+              projects,
+              primary: backend == null
+                  ? inheritHostThemes
+                  : (light: null, dark: 'iterm2-nord'),
+            ),
+          ),
         ),
       );
       final host = (await hostRepository.getById(id))!;
       expected[label] = [
-        if (backend != null) (name: 'main', directory: '~/main'),
+        if (backend != null)
+          const HostProject(
+            name: 'main',
+            directory: '~/main',
+            themes: (light: null, dark: 'iterm2-nord'),
+          ),
         ...projects,
       ];
       final payload = await transferService.decryptPayload(

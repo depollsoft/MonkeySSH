@@ -2114,8 +2114,16 @@ class SshService {
       final existing = project == null
           ? null
           : _findProjectSession(hostId, connectedHostIdentity, config);
+      final lightTheme = useHostThemeOverrides
+          ? project?.themes.light ?? host.terminalThemeLightId
+          : null;
+      final darkTheme = useHostThemeOverrides
+          ? project?.themes.dark ?? host.terminalThemeDarkId
+          : null;
       if (existing != null && existing.isUnclaimedRestore) {
         existing
+          ..terminalThemeLightId = lightTheme
+          ..terminalThemeDarkId = darkTheme
           .._project = project
           .._projectBackend = host.projectBackend
           .._notifyMetadataChanged();
@@ -2163,12 +2171,8 @@ class SshService {
           client: result.client!,
           config: shared == null ? config : shared.config,
           dependentClients: result.dependentClients,
-          terminalThemeLightId: useHostThemeOverrides
-              ? host.terminalThemeLightId
-              : null,
-          terminalThemeDarkId: useHostThemeOverrides
-              ? host.terminalThemeDarkId
-              : null,
+          terminalThemeLightId: lightTheme,
+          terminalThemeDarkId: darkTheme,
           connectedHostIdentity: connectedHostIdentity,
           project: project,
           projectBackend: project == null ? null : host.projectBackend,

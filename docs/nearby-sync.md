@@ -111,8 +111,10 @@ Already paired devices continue syncing normally.
 | Changes and deletions of those records | Sessions, agent chats and drafts, files, notification preferences, telemetry choices |
 
 Each host's projects sync in order with its startup settings, including the
-default project and the choice of Plain SSH, tmux or MonkeyMux. Encrypted
-host exports and full backups include the same list. The directories refer
+default project, light and dark theme selections, and the choice of Plain
+SSH, tmux or MonkeyMux. Encrypted host exports and full backups include
+the same list. Sync sends theme IDs, so a custom theme needs to be installed
+on the other device. The directories refer
 to paths on the remote host. Their files and running sessions stay there.
 Update all paired devices to the version that supports projects before
 syncing. Existing groups keep their pairing codes.

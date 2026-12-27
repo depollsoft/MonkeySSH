@@ -22,6 +22,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_preview.dart';
@@ -616,8 +617,8 @@ void main() {
               client: c.connectionId == 2 ? standalone : shared,
               config: c.config,
               project: c.connectionId == 3
-                  ? (name: 'api', directory: '~/api')
-                  : (name: 'app', directory: '~/app'),
+                  ? const HostProject(name: 'api', directory: '~/api')
+                  : const HostProject(name: 'app', directory: '~/app'),
             ),
         ],
       );

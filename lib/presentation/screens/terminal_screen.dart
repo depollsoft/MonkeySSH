@@ -17470,8 +17470,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       reason: 'theme_picker',
     );
 
-    // Show option to save to host
+    // Scope the saved appearance to this project, independent of siblings
+    // using the same SSH client.
     if (_host != null) {
+      final project = _selectedProject;
+      final destination = project == null ? 'Host' : 'Project';
       final scaffoldMessenger = ScaffoldMessenger.of(context);
 
       // Clear any existing snackbar first to prevent stacking
@@ -17486,10 +17489,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 FilledButton.tonal(
                   onPressed: () {
                     scaffoldMessenger.hideCurrentSnackBar();
-                    _saveThemeToHost(theme, isDark: isDark);
+                    _saveThemeToHost(theme, isDark: isDark, project: project);
                   },
                   child: Text(
-                    hasHostThemeAccess ? 'Save to Host' : 'Save to Host (Pro)',
+                    hasHostThemeAccess
+                        ? 'Save to $destination'
+                        : 'Save to $destination (Pro)',
                   ),
                 ),
               ],
@@ -17540,6 +17545,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<void> _saveThemeToHost(
     TerminalThemeData theme, {
     required bool isDark,
+    required HostProject? project,
   }) async {
     // The messenger can keep this snackbar alive after the terminal is closed.
     if (!mounted) return;
@@ -17549,15 +17555,37 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       context: context,
       ref: ref,
       feature: MonetizationFeature.hostSpecificThemes,
-      blockedAction: 'Save this theme to the host',
-      blockedOutcome:
-          'Unlock Pro to keep this host on the selected terminal theme.',
+      blockedAction: project == null
+          ? 'Save this theme to the host'
+          : 'Save this theme to the project',
+      blockedOutcome: project == null
+          ? 'Unlock Pro to keep this host on the selected terminal theme.'
+          : 'Unlock Pro to keep this project on the selected terminal theme.',
     );
     if (!hasAccess || !mounted) {
       return;
     }
 
     final hostRepo = ref.read(hostRepositoryProvider);
+    if (project != null) {
+      final saved = await hostRepo.saveProjectTheme(
+        host,
+        project,
+        theme.id,
+        isDark: isDark,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            saved
+                ? 'Theme saved to ${project.name}'
+                : 'The project changed. Reopen it to save the theme.',
+          ),
+        ),
+      );
+      return;
+    }
     final updatedHost = isDark
         ? host.copyWith(terminalThemeDarkId: drift.Value(theme.id))
         : host.copyWith(terminalThemeLightId: drift.Value(theme.id));
