@@ -13,6 +13,13 @@ upstream; replace this directory with the released package once it does.
 
 ## Patch
 
+The SFTP batch uploader uses two additions in `lib/src/sftp/sftp_client.dart`.
+`createPrivateFile` requests owner-only permissions at exclusive creation.
+The caller verifies them on the handle before writing. On servers advertising
+version 1 of `hardlink@openssh.com`, `hardLink` publishes a completed file
+without replacing a destination created by another client. Its request
+payload lives in `sftp_packet_ext.dart`.
+
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:
 
 - Input goes into a buffer that grows geometrically and is parsed at an
