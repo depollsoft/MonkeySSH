@@ -26,6 +26,17 @@ part 'sftp_file.dart';
 part 'sftp_listing.dart';
 
 const _kVersion = 3;
+// EOF terminates reads but never confirms a mutation.
+void _requireSftpSuccess(SftpResponsePacket reply) {
+  if (reply is! SftpStatusPacket || reply.code == SftpStatusCode.eof) {
+    throw SftpError('Unconfirmed SFTP operation');
+  }
+  if (reply.code != SftpStatusCode.ok) {
+    throw SftpStatusError.fromStatus(reply);
+  }
+}
+
+const _uploadReplyTimeout = Duration(seconds: 10);
 const _kReadChunkSize = 64 * 1024;
 const _kReadMaxPendingRequests = 128;
 // Short replies below this size are treated as a hiccup rather than as the
@@ -129,8 +140,7 @@ class SftpClient {
   /// Sets the attributes of the file at [path].
   Future<void> setStat(String path, SftpFileAttrs attrs) async {
     final reply = await _sendSetStat(path, attrs);
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    _requireSftpSuccess(reply);
   }
 
   /// Opens a file for reading or/and writing.
@@ -152,9 +162,16 @@ class SftpClient {
           SftpFileOpenMode.create |
           SftpFileOpenMode.exclusive,
       SftpFileAttrs(mode: const SftpFileMode.value(0x180)),
+      timeout: _uploadReplyTimeout,
     );
-    if (reply is SftpHandlePacket) return SftpFile(this, reply.handle);
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
+    if (reply is SftpHandlePacket) {
+      return SftpFile(this, reply.handle, timeout: _uploadReplyTimeout);
+    }
+    if (reply is! SftpStatusPacket ||
+        reply.code == SftpStatusCode.ok ||
+        reply.code == SftpStatusCode.eof) {
+      throw SftpError('Unconfirmed exclusive create');
+    }
     throw SftpStatusError.fromStatus(reply);
   }
 
@@ -164,10 +181,12 @@ class SftpClient {
 
   /// Adds a second name to an existing file, failing if newPath exists.
   Future<void> hardLink(String oldPath, String newPath) async {
-    await _checkExtension('hardlink@openssh.com', '1');
-    final reply = await _sendExtended(SftpHardLinkRequest(oldPath, newPath));
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    await _checkExtension('hardlink@openssh.com', '1')
+        .timeout(_uploadReplyTimeout);
+    final request = SftpExtendedPacket(
+        _requestId.next, SftpHardLinkRequest(oldPath, newPath).encode());
+    final reply = await _sendRequest(request, timeout: _uploadReplyTimeout);
+    _requireSftpSuccess(reply);
   }
 
   /// Downloads a remote file from [path] into [destination].
@@ -226,15 +245,13 @@ class SftpClient {
   /// files. Use [rmdir] to remove a directory.
   Future<void> remove(String filename) async {
     final reply = await _sendRemove(filename);
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    _requireSftpSuccess(reply);
   }
 
   /// Makes a directory at the given [path].
   Future<void> mkdir(String path, [SftpFileAttrs? attrs]) async {
     final reply = await _sendMakeDir(path, attrs ?? SftpFileAttrs());
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    _requireSftpSuccess(reply);
   }
 
   /// Removes a directory whose name is [dirname]. This can only be used to
@@ -242,8 +259,7 @@ class SftpClient {
   /// This will fail if the directory is not empty.
   Future<void> rmdir(String dirname) async {
     final reply = await _sendRemoveDir(dirname);
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    _requireSftpSuccess(reply);
   }
 
   /// Returns the absolute path of [path].
@@ -270,8 +286,7 @@ class SftpClient {
         final payload =
             SftpPosixRenameRequest(oldPath: oldPath, newPath: newPath);
         final reply = await _sendExtended(payload);
-        if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-        SftpStatusError.check(reply);
+        _requireSftpSuccess(reply);
         return;
       } on SftpExtensionError {
         // Fall through to standard rename if extension unsupported/mismatched.
@@ -279,8 +294,7 @@ class SftpClient {
     }
 
     final reply = await _sendRename(oldPath, newPath);
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    _requireSftpSuccess(reply);
   }
 
   /// Renames a file or directory from [oldPath] to [newPath] using standard
@@ -290,8 +304,7 @@ class SftpClient {
   /// this suitable for atomic create-if-absent publishing from a staged file.
   Future<void> renameNoReplace(String oldPath, String newPath) async {
     final reply = await _sendRename(oldPath, newPath);
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    _requireSftpSuccess(reply);
   }
 
   /// Reads the target of a symbolic link.
@@ -305,8 +318,7 @@ class SftpClient {
   /// Creates a symbolic link at [targetPath] that points to [linkPath].
   Future<void> link(String linkPath, String targetPath) async {
     final reply = await _sendSymlink(linkPath, targetPath);
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    _requireSftpSuccess(reply);
   }
 
   /// Gets the information about a mounted filesystem. [path] is the pathname of
@@ -389,8 +401,7 @@ class SftpClient {
 
   Future<void> _close(Uint8List handle, {Duration? timeout}) async {
     final reply = await _sendClose(handle, timeout: timeout);
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    _requireSftpSuccess(reply);
   }
 
   void _sendPacket(SftpPacket packet) {
@@ -447,10 +458,11 @@ class SftpClient {
   Future<SftpResponsePacket> _sendOpen(
     String path,
     SftpFileOpenMode mode,
-    SftpFileAttrs attrs,
-  ) async {
+    SftpFileAttrs attrs, {
+    Duration? timeout,
+  }) async {
     final request = SftpOpenPacket(_requestId.next, path, mode.flag, attrs);
-    return await _sendRequest(request);
+    return await _sendRequest(request, timeout: timeout);
   }
 
   Future<SftpResponsePacket> _sendClose(
@@ -494,9 +506,10 @@ class SftpClient {
     return await _sendRequest(request);
   }
 
-  Future<SftpResponsePacket> _sendFStat(Uint8List handle) async {
+  Future<SftpResponsePacket> _sendFStat(Uint8List handle,
+      {Duration? timeout}) async {
     final request = SftpFStatPacket(_requestId.next, handle);
-    return await _sendRequest(request);
+    return await _sendRequest(request, timeout: timeout);
   }
 
   Future<SftpResponsePacket> _sendSetStat(

@@ -91,9 +91,16 @@ class _HostSftp extends Fake implements SftpClient {
   }
 
   final removeGates = <String, Completer<void>>{};
+  bool loseLinkReply = false;
+  bool keepStagingLinks = false;
 
   @override
   Future<void> remove(String filename) async {
+    if (keepStagingLinks && filename.startsWith(_staged)) {
+      return Future<void>.error(
+        SftpStatusError(SftpStatusCode.permissionDenied, 'denied'),
+      );
+    }
     await removeGates[filename]?.future;
     _failIfAsked(filename);
     if (files.remove(filename) == null) _missing();
@@ -118,6 +125,7 @@ class _HostSftp extends Fake implements SftpClient {
       throw SftpStatusError(SftpStatusCode.failure, 'exists');
     }
     files[target] = files[source] ?? _missing();
+    if (loseLinkReply) return Future<void>.error(SftpAbortError('lost'));
   }
 
   @override
@@ -767,6 +775,51 @@ void main() {
     );
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final lost in [true, false]) {
+    testWidgets(
+      'upload warning when ${lost ? 'the reply is lost' : 'a hidden name remains'}',
+      (tester) async {
+        _usePicker(
+          _Picker()
+            ..files = [
+              AppPlatformFile(name: 'a.txt', bytes: Uint8List(2)),
+              AppPlatformFile(name: 'b.txt', bytes: Uint8List(2)),
+            ],
+        );
+        final sftp = _HostSftp()
+          ..loseLinkReply = lost
+          ..keepStagingLinks = !lost;
+        await _pumpBrowser(
+          tester,
+          _container(
+            sftp,
+            store: MemorySftpBrowserViewStore(),
+            files: _TransferService(),
+          ),
+        );
+        await _tapUploadFiles(tester);
+        await tester.pumpAndSettle();
+        expect(sftp.files.keys, containsAll(['$_home/a.txt', '$_home/b.txt']));
+        expect(
+          find.textContaining(
+            lost
+                ? 'Reconnect and check the destination'
+                : 'Temporary files may remain',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('Check the connection and try again'),
+          findsNothing,
+        );
+        if (!lost) {
+          expect(find.textContaining('Uploaded 2 files'), findsOneWidget);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
 
   testWidgets('cancelling an upload removes the partial file', (tester) async {
     final picker = _Picker()

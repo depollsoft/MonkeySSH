@@ -16,6 +16,7 @@ import 'package:path/path.dart' as p;
 
 import '../../helpers/distant_sftp.dart';
 import '../../helpers/in_memory_sftp.dart';
+import '../../helpers/sftp_folder_server.dart';
 
 const _mib = 1024 * 1024;
 
@@ -780,6 +781,38 @@ void registerPresentationScreensSftpBatchPoolTests() {
     }
   });
 
+  test('hard links need a success status and release unanswered requests', () {
+    for (final code in [SftpStatusCode.ok, SftpStatusCode.eof, null]) {
+      fakeAsync((clock) {
+        final server = SftpFolderServer(
+          [],
+          hardLinkStatus: code,
+          dropHardLink: code == null,
+        );
+        Object? result;
+        unawaited(
+          server.sftp
+              .hardLink('/tmp/stage', '/tmp/final')
+              .then<void>(
+                (_) {
+                  result = 'ok';
+                },
+                onError: (Object e) {
+                  result = e;
+                },
+              ),
+        );
+        clock.elapse(const Duration(seconds: 30));
+        expect(result, switch (code) {
+          SftpStatusCode.ok => 'ok',
+          null => isA<TimeoutException>(),
+          _ => isA<SftpError>(),
+        });
+        server.expectNothingLeft(clock);
+      });
+    }
+  });
+
   group('uploadSftpFiles', () {
     AppPlatformFile local(String name, String content) =>
         AppPlatformFile(name: name, bytes: utf8.encode(content));
@@ -1028,6 +1061,8 @@ void registerPresentationScreensSftpBatchPoolTests() {
       final sftp = DistantSftpClient(host)
         ..hardLinkError = SftpAbortError('lost');
       final report = await upload(sftp, [local('a', 'one'), local('b', 'two')]);
+      expect(report.warning, contains('Reconnect'));
+      expect(report.results.first.detail, contains('Check the destination'));
       expect(report.doneCount, 0);
       expect(host.files, isEmpty);
     });
@@ -1091,6 +1126,114 @@ void registerPresentationScreensSftpBatchPoolTests() {
         },
       );
     }
+
+    test(
+      'a generic link failure never retries even when the name is free',
+      () async {
+        final host = emptyHost();
+        final sftp = DistantSftpClient(host)..hardLinkError = _refusal;
+        final report = await upload(sftp, [
+          local('a', 'one'),
+          local('b', 'two'),
+        ]);
+        expect(report.doneCount, 0);
+        expect(host.files, isEmpty);
+        expect(sftp.linksAttempted, 2);
+      },
+    );
+    test(
+      'a lost exclusive open warns about an unconfirmed destination',
+      () async {
+        final host = emptyHost();
+        final sftp = DistantSftpClient(host)..loseOpenReply = true;
+        final report = await upload(sftp, [local('a', 'one')]);
+        expect(report.results.single.detail, contains('Check the destination'));
+        expect(host.files['/to/a'], isEmpty);
+      },
+    );
+    test(
+      'a negative or missing target size fails before uploading through a link',
+      () async {
+        final host = emptyHost()
+          ..omitMetadata = true
+          ..writeFile('/to/target', [1]);
+        host.links['/to/a'] = '/to/target';
+        final report = await upload(DistantSftpClient(host), [
+          local('a', 'one'),
+        ]);
+        expect(report.doneCount, 0);
+        expect(host.modeAtFirstWrite, isEmpty);
+      },
+    );
+    for (final which in ['parent', 'close', 'link']) {
+      test(
+        'a stalled $which reply ends the batch without reporting success',
+        () {
+          final host = emptyHost();
+          final sftp = DistantSftpClient(host)
+            ..hangStat = which == 'parent'
+            ..hangClose = which == 'close'
+            ..hangLink = which == 'link';
+          final took = _timeFor(() async {
+            final report = await upload(sftp, [
+              local('a', 'one'),
+              local('b', 'two'),
+            ]);
+            expect(report.doneCount, 0);
+            expect(sftp.linksAttempted, which == 'link' ? 2 : 0);
+            expect(host.files, isEmpty);
+          });
+          expect(took, lessThanOrEqualTo(const Duration(seconds: 35)));
+        },
+      );
+    }
+    test('cancelling the first parent lookup prevents the rest', () async {
+      final host = emptyHost();
+      final progress = SftpBatchProgress(verb: 'Uploading', total: 2);
+      final sftp = DistantSftpClient(host)
+        ..onRequest = (_) => progress.cancel();
+      final report = await upload(sftp, [
+        local('a', 'one'),
+        local('b', 'two'),
+      ], progress: progress);
+      expect(report.cancelled, isTrue);
+      expect(sftp.requests, 1);
+    });
+    test('Cancel before a zero-byte close stops publication', () async {
+      final host = emptyHost();
+      final progress = SftpBatchProgress(verb: 'Uploading', total: 2);
+      final sftp = DistantSftpClient(host)..onClose = progress.cancel;
+      final report = await upload(sftp, [
+        local('a', ''),
+        local('b', ''),
+      ], progress: progress);
+      expect(report.doneCount, 0);
+      expect(host.files, isEmpty);
+    });
+    test('a growing source cannot overrun its reservation', () async {
+      final host = emptyHost();
+      final report = await upload(DistantSftpClient(host), [
+        AppPlatformFile(name: 'a', bytes: Uint8List(11), size: 2),
+        local('b', 'two'),
+      ]);
+      expect(report.results.first.outcome, SftpBatchOutcome.failed);
+      expect(host.files, isNot(contains('/to/a')));
+      expect(host.modeAtFirstWrite, hasLength(1));
+    });
+
+    test('an earlier failure cannot hide a lost publication reply', () async {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host)
+        ..hardLinkError = SftpAbortError('lost');
+      sftp.failures['/to/a'] = SftpStatusError(
+        SftpStatusCode.permissionDenied,
+        'refused',
+      );
+      final report = await upload(sftp, [local('a', 'one'), local('b', 'two')]);
+      expect(report.firstError, isA<SftpStatusError>());
+      expect(report.results.last.detail, contains('Check the destination'));
+      expect(report.warning, contains('Reconnect'));
+    });
 
     test('the last of several files with one name stays', () async {
       final host = emptyHost()..writeFile('/to/old.txt', 'old'.codeUnits);
@@ -1279,6 +1422,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         for (var i = 0; i < 40; i++) local('$i.txt', '$i'),
       ]);
       expect(report.allDone, isTrue);
+      expect(report.warning, contains('hidden'));
       final content = contentOf(host);
       for (var i = 0; i < 40; i++) {
         expect(content.remove('/to/$i.txt'), '$i');
@@ -1331,10 +1475,15 @@ void registerPresentationScreensSftpBatchPoolTests() {
           expect(report.cancelled, isFalse);
           expect(
             report.firstError,
-            posixRename
-                ? isA<SftpAbortError>()
-                : anyOf(isA<SftpAbortError>(), isA<SftpStatusError>()),
+            anyOf([
+              isA<SftpAbortError>(),
+              isA<RemoteUploadUnconfirmed>(),
+              if (!posixRename) isA<SftpStatusError>(),
+            ]),
           );
+          if (report.firstError is RemoteUploadUnconfirmed) {
+            expect(report.warning, contains('check the destination'));
+          }
           var missing = 0;
           for (final (index, result) in report.results.indexed) {
             final onHost = host.files['/to/$index.bin'];

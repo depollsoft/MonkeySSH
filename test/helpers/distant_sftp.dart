@@ -143,6 +143,7 @@ class DistantSftpClient extends Fake implements SftpClient {
   @override
   Future<SftpFileAttrs> stat(String path, {bool followLink = true}) =>
       _request(path, () async {
+        if (hangStat) return Completer<SftpFileAttrs>().future;
         final attr = await host.stat(_found(path), followLink: followLink);
         // Two link targets of the same length can have identical lstat
         // metadata. Only resolving the link distinguishes them.
@@ -209,6 +210,10 @@ class DistantSftpClient extends Fake implements SftpClient {
   bool hardLinks = true;
   bool shared = false;
   bool hangClose = false;
+  bool hangStat = false;
+  bool hangLink = false;
+  bool loseOpenReply = false;
+  void Function()? onClose;
   bool hangRmdir = false;
   Object? hardLinkError;
   int linksAttempted = 0;
@@ -226,6 +231,10 @@ class DistantSftpClient extends Fake implements SftpClient {
           SftpFileOpenMode.create |
           SftpFileOpenMode.exclusive,
     );
+    if (loseOpenReply) {
+      await file.close();
+      return Future<SftpFile>.error(SftpAbortError('lost'));
+    }
     if (!ignoresPrivateMode) host.modes[_found(path)] = 0x180;
     return file;
   }
@@ -235,6 +244,7 @@ class DistantSftpClient extends Fake implements SftpClient {
     source,
     () async {
       linksAttempted++;
+      if (hangLink) return Completer<void>().future;
       if (hardLinkError case final error?) return Future<void>.error(error);
       final from = _found(source);
       final to = _found(target);
@@ -320,6 +330,7 @@ class _DistantSftpFile extends Fake implements SftpFile {
     _closed = true;
     _client.openFiles--;
     await _file.close();
+    _client.onClose?.call();
     if (_client.hangClose) await Completer<void>().future;
   });
 }

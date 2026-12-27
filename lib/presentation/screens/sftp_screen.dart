@@ -3357,6 +3357,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       _endBatch(progress);
     }
     final uploadedFileCount = report.doneCount;
+    final warning = report.warning;
     if (report.cancelled || report.firstError != null) {
       final error = report.firstError;
       unawaited(
@@ -3370,7 +3371,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               : _sftpTelemetryFailureCategory(error),
         ),
       );
-      if (uploadedFileCount > 0 && mounted) {
+      if ((uploadedFileCount > 0 || warning != null) && mounted) {
         await _loadDirectory(_currentPath);
       }
       if (error == null) {
@@ -3378,10 +3379,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           report,
           title: 'Upload results',
           pastVerb: 'Uploaded',
-          message: uploadedFileCount == 0
-              ? 'Upload cancelled'
-              : 'Upload cancelled. Uploaded $uploadedFileCount of '
-                    '${selectedFiles.length} files.',
+          message:
+              warning ??
+              (uploadedFileCount == 0
+                  ? 'Upload cancelled'
+                  : 'Upload cancelled. Uploaded $uploadedFileCount of '
+                        '${selectedFiles.length} files.'),
         );
         return;
       }
@@ -3392,12 +3395,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       );
       _showUploadFailure(
         report,
-        error is RemoteFileRefusedException
-            ? error.message
-            : uploadedFileCount == 0
-            ? 'Upload failed. Check the connection and try again.'
-            : 'Uploaded $uploadedFileCount of ${selectedFiles.length} files. '
-                  'Upload failed. Check the connection and try again.',
+        warning ??
+            (error is RemoteFileRefusedException
+                ? error.message
+                : uploadedFileCount == 0
+                ? 'Upload failed. Check the connection and try again.'
+                : 'Uploaded $uploadedFileCount of ${selectedFiles.length} files. '
+                      'Upload failed. Check the connection and try again.'),
       );
       return;
     }
@@ -3407,8 +3411,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         final message = selectedFiles.length == 1
             ? 'Uploaded "${selectedFiles.single.name}"'
             : 'Uploaded ${selectedFiles.length} files';
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(message)));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(warning == null ? message : '$message. $warning'),
+          ),
+        );
       }
     }
     unawaited(

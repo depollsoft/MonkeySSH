@@ -47,6 +47,7 @@ class SftpBatchReport {
     this.results, {
     this.firstError,
     this.cancelled = false,
+    this.warning,
   });
 
   /// Per-item results in the order the items were given.
@@ -58,6 +59,9 @@ class SftpBatchReport {
 
   /// Whether the user cancelled the batch.
   final bool cancelled;
+
+  /// A batch-wide warning that applies even after a successful publication.
+  final String? warning;
 
   /// Number of items that completed.
   int get doneCount =>
@@ -649,6 +653,21 @@ Future<SftpBatchReport> uploadSftpFiles({
     }
   }
 
+  // Reject a stale size before a growing file can occupy another
+  // transfer's reservation. A shorter read must not publish a partial file.
+  Stream<List<int>> checkedStream(PlatformFile file, int? reserved) async* {
+    var read = 0;
+    const changed = RemoteFileRefusedException('The local file size changed.');
+    await for (final bytes in file.readAsByteStream()) {
+      read += bytes.length;
+      if (reserved != null && read > reserved) throw changed;
+      yield bytes;
+    }
+    if (reserved != null && read != reserved) throw changed;
+  }
+
+  var cleanupFailed = false;
+  var unconfirmed = false;
   final sizes = await Future.wait(files.map(sizeOf));
   // Only a hard link publishes the finished file without relying on a
   // server's plain rename refusing existing names. Otherwise create one
@@ -659,10 +678,11 @@ Future<SftpBatchReport> uploadSftpFiles({
   Object? setupFailure;
   if (width > 1 && files.length > 1 && !progress.cancelRequested) {
     try {
-      if (await sftp.supportsHardLink) {
+      if (await withSftpOperationTimeout(sftp.supportsHardLink)) {
         stagingOwner = await RemoteFileService.batchStagingOwner(
           sftp,
           destination,
+          checkCancelled: progress.throwIfCancelled,
         );
         stage = true;
       }
@@ -681,7 +701,7 @@ Future<SftpBatchReport> uploadSftpFiles({
       ..start(index, file.name, totalBytes: totalBytes)
       ..throwIfCancelled();
     final remotePath = joinRemotePath(destination, file.name);
-    final found = await _statOrNull(sftp, remotePath);
+    final found = await withSftpOperationTimeout(_statOrNull(sftp, remotePath));
     progress.throwIfCancelled();
     if (found != null) {
       if (createOnly.contains(index)) {
@@ -698,16 +718,18 @@ Future<SftpBatchReport> uploadSftpFiles({
           )
         : null;
     var publishing = false;
+    var wroteBytes = false;
     try {
       await service.uploadStream(
         sftp: sftp,
         remotePath: stagedPath ?? remotePath,
-        stream: file.readAsByteStream(),
+        stream: checkedStream(file, totalBytes),
         createOnly: found == null,
         staging: stagedPath == null ? null : (owner: stagingOwner),
         replacing: found,
         beforeWrite: found == null ? progress.throwIfCancelled : null,
         onProgress: (uploadedBytes) {
+          wroteBytes = uploadedBytes > 0;
           if (found == null &&
               (totalBytes == null || uploadedBytes < totalBytes)) {
             progress.throwIfCancelled();
@@ -717,17 +739,32 @@ Future<SftpBatchReport> uploadSftpFiles({
       );
       if (stagedPath != null) {
         try {
+          if (!wroteBytes) progress.throwIfCancelled();
           publishing = true;
-          await sftp.hardLink(stagedPath, remotePath);
+          try {
+            await sftp
+                .hardLink(stagedPath, remotePath)
+                .timeout(const Duration(seconds: 12));
+          } on SftpStatusError catch (error) {
+            if (error.code == SftpStatusCode.eof ||
+                error.code == SftpStatusCode.connectionLost ||
+                error.code == SftpStatusCode.noConnection) {
+              throw const RemoteUploadUnconfirmed();
+            }
+            rethrow;
+          } on Object {
+            throw const RemoteUploadUnconfirmed();
+          }
         } on SftpStatusError catch (error) {
-          if (await RemoteFileService.exists(sftp, remotePath)) {
+          if (await withSftpOperationTimeout(
+            RemoteFileService.exists(sftp, remotePath),
+          )) {
             throw const SftpBatchItemFailure(_nameTaken);
           }
           // Only definite rejections are safe to retry. A lost answer
           // may mean the link already exists, even after a later deletion.
           if (error.code == SftpStatusCode.opUnsupported ||
-              error.code == SftpStatusCode.permissionDenied ||
-              error.code == SftpStatusCode.failure) {
+              error.code == SftpStatusCode.permissionDenied) {
             stage = false;
             createOnly.add(index);
             throw const _NeedsExclusiveCreate();
@@ -737,12 +774,16 @@ Future<SftpBatchReport> uploadSftpFiles({
           try {
             await withSftpOperationTimeout(sftp.remove(stagedPath));
           } on Object {
-            // The destination already has its own link. A refusal to
-            // clean up must not leave hidden aliases for the whole batch.
+            // A successful publication still counts. Further files run
+            // serially to avoid accumulating hidden aliases.
+            cleanupFailed = true;
             stage = false;
           }
         }
       }
+    } on RemoteUploadUnconfirmed {
+      unconfirmed = true;
+      rethrow;
     } on RemoteFileRefusedException {
       rethrow;
     } on Object catch (error) {
@@ -751,7 +792,7 @@ Future<SftpBatchReport> uploadSftpFiles({
     }
   }
 
-  return runSftpBatch<PlatformFile>(
+  final report = await runSftpBatch<PlatformFile>(
     items: files,
     nameOf: (file) => file.name,
     progress: progress,
@@ -763,6 +804,16 @@ Future<SftpBatchReport> uploadSftpFiles({
     clash: (first, second) =>
         !stage || mayBeSameFileName(first.name, second.name),
     run: upload,
+  );
+  if (!unconfirmed && !cleanupFailed) return report;
+  return SftpBatchReport(
+    report.results,
+    firstError: report.firstError,
+    cancelled: report.cancelled,
+    warning: [
+      if (unconfirmed) 'Upload unconfirmed. Reconnect and check the destination before retrying.',
+      if (cleanupFailed) 'Temporary files may remain. Check for hidden .monkeyssh-upload- files.',
+    ].join(' '),
   );
 }
 

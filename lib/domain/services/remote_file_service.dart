@@ -114,10 +114,16 @@ Future<SftpFileAttrs?> _statOrNull(SftpClient sftp, String path) async {
   }
 }
 
+const _uploadReplyLimit = Duration(seconds: 12);
+
 /// Verify every directory entry that a path-based SFTP rename traverses.
 /// A private scratch folder cannot protect its own name from a writer in
 /// its parent. Only root and the staging account may control this chain.
-Future<int?> _shareParentOwner(SftpClient sftp, String remotePath) async {
+Future<int?> _shareParentOwner(
+  SftpClient sftp,
+  String remotePath, {
+  void Function()? checkCancelled,
+}) async {
   const refused = RemoteFileRefusedException(
     'Cannot verify a private upload path.',
   );
@@ -127,7 +133,8 @@ Future<int?> _shareParentOwner(SftpClient sftp, String remotePath) async {
   int? owner;
   final parts = remotePath.substring(root.length).split('/');
   for (var i = 0; i < parts.length; i++) {
-    final attrs = await _statOrNull(sftp, directory);
+    checkCancelled?.call();
+    final attrs = await _statOrNull(sftp, directory).timeout(_uploadReplyLimit);
     final mode = attrs?.mode;
     final uid = attrs?.userID;
     if (mode == null ||
@@ -587,6 +594,13 @@ class RemoteFileRefusedException implements Exception {
   String toString() => message;
 }
 
+/// A request may have changed the destination before its reply was lost.
+class RemoteUploadUnconfirmed extends RemoteFileRefusedException {
+  /// Warn callers before a further upload can replace the file.
+  const RemoteUploadUnconfirmed()
+    : super('Upload unconfirmed. Check the destination before retrying.');
+}
+
 /// A remote exclusive create found an existing entry at the target path.
 class RemoteFileAlreadyExistsException implements Exception {
   /// Creates the exception.
@@ -805,8 +819,15 @@ class RemoteFileService {
 
   /// Check the directory chain once before staging a batch. A null owner
   /// means every directory belongs to root. An unverified path is refused.
-  static Future<int?> batchStagingOwner(SftpClient sftp, String destination) =>
-      _shareParentOwner(sftp, joinRemotePath(destination, '.monkeyssh-upload'));
+  static Future<int?> batchStagingOwner(
+    SftpClient sftp,
+    String destination, {
+    required void Function() checkCancelled,
+  }) => _shareParentOwner(
+    sftp,
+    joinRemotePath(destination, '.monkeyssh-upload'),
+    checkCancelled: checkCancelled,
+  );
 
   /// Uploads a stream into a remote file path.
   ///
@@ -898,6 +919,7 @@ class RemoteFileService {
     FutureOr<void> Function(int uploadedBytes)? onProgress, {
     void Function()? beforeWrite,
     Future<void>? beforeClose,
+    bool batch = false,
   }) async {
     await _writeOrClose(
       remoteFile,
@@ -906,7 +928,8 @@ class RemoteFileService {
       beforeWrite: beforeWrite,
       beforeClose: beforeClose,
     );
-    await remoteFile.close();
+    final closed = remoteFile.close();
+    await (batch ? closed.timeout(_uploadReplyLimit) : closed);
   }
 
   /// Writes [stream] to [remoteFile] and leaves it open, or closes it if that
@@ -1231,12 +1254,22 @@ class RemoteFileService {
       beforeWrite: beforeWrite,
     );
     if (createOnly) {
-      final file = await sftp.createPrivateFile(remotePath);
+      final SftpFile file;
+      try {
+        file = await sftp
+            .createPrivateFile(remotePath)
+            .timeout(_uploadReplyLimit);
+      } on SftpStatusError {
+        rethrow;
+      } on Object {
+        if (staging == null) throw const RemoteUploadUnconfirmed();
+        rethrow;
+      }
       try {
         try {
           // A server may ignore the requested mode. Do not write any
           // content to a file that another user could already have open.
-          final attrs = await file.stat();
+          final attrs = await file.stat().timeout(_uploadReplyLimit);
           final mode = attrs.mode;
           if ((staging?.owner != null && attrs.userID != staging?.owner) ||
               mode == null ||
@@ -1255,15 +1288,14 @@ class RemoteFileService {
           stream,
           onProgress,
           beforeWrite: beforeWrite,
+          batch: true,
         );
       } on Object {
         // SFTP cannot conditionally unlink by handle. Only our private
         // staging name can be discarded. A direct destination could now
         // belong to another writer, even if the original handle is open.
         if (staging == null) {
-          throw const RemoteFileRefusedException(
-            'Upload interrupted. Check the destination before retrying.',
-          );
+          throw const RemoteUploadUnconfirmed();
         }
         await _batchCleanup(() => sftp.remove(remotePath));
         rethrow;
@@ -1313,7 +1345,12 @@ class RemoteFileService {
         'The path is now a folder on the host.',
       );
     }
-    if (replacing != null && original == null) throw changed;
+    if (replacing != null &&
+        (original?.size == null ||
+            original!.size! < 0 ||
+            original.modifyTime == null)) {
+      throw changed;
+    }
     final isNewFile = original == null;
     if (isNewFile && editorBytes == null) {
       // Exclusive creation protects a file that appears after the stat.
@@ -1422,8 +1459,9 @@ class RemoteFileService {
         // of order could then drop them, so those files go one at a time.
         final inTurn = (mode?.value ?? 0) & _setIdBits != 0;
         final replies = _sendTogether([
-          temporaryFile.close,
-          for (final attrs in access) () => sftp.setStat(temporaryPath, attrs),
+          () => temporaryFile.close().timeout(_uploadReplyLimit),
+          for (final attrs in access)
+            () => sftp.setStat(temporaryPath, attrs).timeout(_uploadReplyLimit),
         ], inTurn: inTurn);
         // A failed close can mean a full disk, where writing in place would
         // destroy the original, so it counts before a refused owner or mode.
@@ -1478,7 +1516,17 @@ class RemoteFileService {
         if (!matches(original!, await _statOrNull(sftp, target))) throw changed;
       }
       try {
-        await sftp.rename(temporaryPath, target);
+        if (replacing != null) {
+          try {
+            await sftp.rename(temporaryPath, target).timeout(_uploadReplyLimit);
+          } on SftpStatusError {
+            rethrow;
+          } on Object {
+            throw const RemoteUploadUnconfirmed();
+          }
+        } else {
+          await sftp.rename(temporaryPath, target);
+        }
       } on SftpStatusError catch (error) {
         if (error.code != SftpStatusCode.failure || replacing != null) rethrow;
         // Without posix-rename the target's name must be free first. The
