@@ -12244,7 +12244,7 @@ class _SessionController {
     MonkeyMuxAcpBridgeMetadata? liveBridge,
     bool attaching = false,
     bool mustLoad = false,
-    bool protectLiveReply = false,
+    AcpTimeline? liveBeforeRefresh,
     bool Function()? cancelled,
   }) async {
     _setupSkipped = false;
@@ -12362,7 +12362,7 @@ class _SessionController {
             existingSessionId,
             workspace,
             cancelled,
-            protectLiveReply: protectLiveReply,
+            liveBeforeRefresh: liveBeforeRefresh,
           );
         } on AcpRemoteException catch (error) {
           // The conversation is already on screen, only with a gap. An agent
@@ -12446,7 +12446,7 @@ class _SessionController {
           existingSessionId,
           workspace,
           cancelled,
-          protectLiveReply: protectLiveReply,
+          liveBeforeRefresh: liveBeforeRefresh,
         );
         _checkSetupAuthorization(cancelled);
         _workspaceUnsent = false;
@@ -12547,7 +12547,7 @@ class _SessionController {
     String sessionId,
     AcpSessionWorkspaceSetup workspace,
     bool Function()? cancelled, {
-    required bool protectLiveReply,
+    required AcpTimeline? liveBeforeRefresh,
   }) async {
     // A load this chat detached from still runs where another chat keeps the
     // connection open. Its replay has to end before the next one starts.
@@ -12564,7 +12564,7 @@ class _SessionController {
         sessionId,
         workspace,
         cancelled,
-        protectLiveReply: protectLiveReply,
+        liveBeforeRefresh: liveBeforeRefresh,
       );
       if (!_loadMissedOutput) _lossyHistoryLoads = 0;
       return result;
@@ -12707,47 +12707,60 @@ class _SessionController {
     _diagnostics.info('acp.session', 'abandoned_history_load_cancelled');
   }
 
-  bool _missingLiveReply(AcpTimelineBuilder replay) {
-    final last = _timelineBuilder
-        .snapshot()
-        .entries
-        .reversed
-        .whereType<AcpMessageEntry>()
-        .firstWhereOrNull((message) => message.parentToolCallId == null);
-    if (last == null ||
-        last.startedAt == null ||
-        last.role != AcpMessageRole.agent) {
-      return false;
-    }
-    // Match an identified reply by ID. Without an ID the last root
-    // message must agree: earlier turns may contain exactly the same text.
-    // A provider can replay several live chunks as a single text block.
-    final messages = replay
-        .snapshot()
-        .entries
-        .reversed
-        .whereType<AcpMessageEntry>()
-        .where((message) => message.parentToolCallId == null);
-    final candidate = last.messageId == null
-        ? messages.firstOrNull
-        : messages.firstWhereOrNull((m) => m.messageId == last.messageId) ??
-              messages.firstOrNull;
-    if (candidate == null ||
-        candidate.role != last.role ||
-        (candidate.messageId != null &&
-            last.messageId != null &&
-            candidate.messageId != last.messageId)) {
+  /// The response can extend a replayed chunk with no start time. Use the
+  /// transcript seen at the hint, before another peer can add a new prompt.
+  bool _missingLiveReply(AcpTimeline live, AcpTimelineBuilder replay) {
+    Iterable<AcpMessageEntry> messages(AcpTimeline timeline) =>
+        timeline.entries.reversed.whereType<AcpMessageEntry>().where(
+          (m) => m.parentToolCallId == null && m.role != AcpMessageRole.thought,
+        );
+
+    final previous = messages(live);
+    final last = previous.firstOrNull;
+    if (last == null || last.role != AcpMessageRole.agent) return false;
+    if (!identical(messages(_timelineBuilder.snapshot()).firstOrNull, last)) {
       return true;
     }
-    if (last.content.every((b) => b is AcpTextContent) &&
-        candidate.content.every((b) => b is AcpTextContent)) {
-      String textOf(AcpMessageEntry entry) =>
-          entry.content.cast<AcpTextContent>().map((b) => b.text).join();
-      return !textOf(candidate).endsWith(textOf(last));
+
+    final history = messages(replay.snapshot());
+    final candidate = last.messageId == null
+        ? history.firstOrNull
+        : history.firstWhereOrNull(
+                (message) =>
+                    message.role == last.role &&
+                    message.messageId == last.messageId,
+              ) ??
+              history.firstOrNull;
+    if (candidate == null || candidate.role != last.role) return true;
+    final identified = candidate.messageId != null && last.messageId != null;
+    if (identified && candidate.messageId != last.messageId) return true;
+
+    // Without IDs, two different turns can both say "Done.". Check the
+    // prompt as well, if we saw it. Do not splice an ambiguous tail into a
+    // replay, which can duplicate rows or associate a reply with another turn.
+    if (!identified) {
+      AcpMessageEntry? prompt(Iterable<AcpMessageEntry> entries) => entries
+          .firstWhereOrNull((entry) => entry.role == AcpMessageRole.user);
+      final sent = prompt(previous);
+      final echoed = prompt(history);
+      if (sent != null &&
+          (echoed == null || !_sameMessageContent(sent, echoed))) {
+        return true;
+      }
     }
-    return !const DeepCollectionEquality().equals(
-      last.content.map((block) => block.toJson()).toList(),
-      candidate.content.map((block) => block.toJson()).toList(),
+    return !_sameMessageContent(last, candidate);
+  }
+
+  bool _sameMessageContent(AcpMessageEntry a, AcpMessageEntry b) {
+    if (a.content.every((part) => part is AcpTextContent) &&
+        b.content.every((part) => part is AcpTextContent)) {
+      String textOf(AcpMessageEntry entry) =>
+          entry.content.cast<AcpTextContent>().map((part) => part.text).join();
+      return textOf(a) == textOf(b);
+    }
+    return const DeepCollectionEquality().equals(
+      a.content.map((block) => block.toJson()).toList(),
+      b.content.map((block) => block.toJson()).toList(),
     );
   }
 
@@ -12755,7 +12768,7 @@ class _SessionController {
     String sessionId,
     AcpSessionWorkspaceSetup workspace,
     bool Function()? cancelled, {
-    required bool protectLiveReply,
+    required AcpTimeline? liveBeforeRefresh,
   }) async {
     // session/load replays the whole conversation, including messages already
     // retained locally or delivered by the bridge. Pi's chunks have no message
@@ -13030,8 +13043,8 @@ class _SessionController {
           !revoked &&
           loaded &&
           hasHistory &&
-          protectLiveReply &&
-          _missingLiveReply(replayed!);
+          liveBeforeRefresh != null &&
+          _missingLiveReply(liveBeforeRefresh, replayed!);
       if (behind) {
         _state = _state.copyWith(earlierMessages: AcpEarlierMessages.onHost);
       }
@@ -19181,7 +19194,9 @@ class _SessionController {
       await _establishSession(
         _key.acpSessionId,
         init,
-        protectLiveReply: protectLiveReply,
+        liveBeforeRefresh: protectLiveReply
+            ? _timelineBuilder.snapshot()
+            : null,
         cancelled: () => epoch != _listeningEpoch,
       );
     } on Object catch (error) {

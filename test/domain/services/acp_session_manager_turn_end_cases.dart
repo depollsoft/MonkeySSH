@@ -1,12 +1,14 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
+import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -16,6 +18,7 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
@@ -24,6 +27,26 @@ import '../../helpers/acp_test_fakes.dart';
 Future<void> _pump() => pumpAcpEventLoop();
 
 const _endTurn = {'stopReason': 'end_turn'};
+
+/// The first session update came from a saved bridge frame, the rest are live.
+class _ReplayedPrefix extends FakeAcpTransport implements AcpDecodedTransport {
+  _ReplayedPrefix({super.onRequest});
+
+  bool _replayed = false;
+  @override
+  Stream<AcpDecodedFrame> get incomingFrames => incoming.map((bytes) {
+    final message = AcpJson.immutableObject(
+      (jsonDecode(utf8.decode(bytes)) as Map).cast<String, Object?>(),
+    );
+    final prefix = !_replayed && message['method'] == 'session/update';
+    if (prefix) _replayed = true;
+    return AcpDecodedFrame(
+      message: message,
+      byteLength: bytes.length,
+      isReplay: prefix,
+    );
+  });
+}
 
 /// A connector whose status answers can be held back, as by a slow network.
 class _Connector extends FakeAcpBridgeConnector {
@@ -53,6 +76,7 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
     var turnsInFlight = 0;
     var statusReadsFail = false;
     var protocolVersion = 1;
+    var replayPrefix = false;
     // Runs during the setup of a connection, once the chat listens to it.
     void Function(FakeAcpTransport wire)? duringSetup;
     // Runs as the agent is asked for the conversation.
@@ -77,6 +101,7 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       turnsInFlight = 0;
       statusReadsFail = false;
       protocolVersion = 1;
+      replayPrefix = false;
       duringSetup = null;
       onLoad = null;
       promptIds = [];
@@ -89,7 +114,10 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
           );
         },
         transportFactory: (_, _, _, {required takeOver}) {
-          final wire = FakeAcpTransport(
+          final make = replayPrefix
+              ? _ReplayedPrefix.new
+              : FakeAcpTransport.new;
+          final wire = make(
             onRequest: (wire, id, method, _) {
               if (method == 'initialize' && protocolVersion == 2) {
                 wire.reply(id, const {
@@ -627,6 +655,90 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
         expect(connector.statusCount, checks + 1);
       });
     });
+
+    void replayText(
+      FakeAcpTransport wire,
+      AcpSessionKey key,
+      String text, {
+      bool user = false,
+    }) => wire.notify('session/update', {
+      'sessionId': key.acpSessionId,
+      'update': {
+        'sessionUpdate': user ? 'user_message_chunk' : 'agent_message_chunk',
+        'content': {'type': 'text', 'text': text},
+      },
+    });
+
+    test('a replayed prefix and live suffix survive a stale refresh', () async {
+      final key = await start();
+      replayPrefix = true;
+      duringSetup = (wire) => replayText(wire, key, 'prefix');
+      await joinTurn(key);
+      agentSays(key, ' suffix');
+      await _pump();
+      expect(textsOf(key).join(), 'prefix suffix');
+      expect(
+        manager.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .single
+            .startedAt,
+        isNull,
+      );
+      onLoad = (wire) => replayText(wire, key, 'prefix');
+      turnsInFlight = 0;
+      wireOf(key).reply('prompt-phone', _endTurn);
+      await untilIdle(key);
+      expect(textsOf(key).join(), 'prefix suffix');
+    });
+
+    test('an older identical reply cannot hide the current prompt', () async {
+      final key = await start();
+      await joinTurn(key);
+      replayText(wireOf(key), key, 'current prompt', user: true);
+      agentSays(key, 'Done.');
+      await _pump();
+      onLoad = (wire) {
+        replayText(wire, key, 'previous prompt', user: true);
+        replayText(wire, key, 'Done.');
+      };
+      turnsInFlight = 0;
+      wireOf(key).reply('prompt-phone', _endTurn);
+      await untilIdle(key);
+      expect(textsOf(key), ['current prompt', 'Done.']);
+    });
+
+    test(
+      'a peer prompt during a stale refresh keeps the previous reply',
+      () async {
+        final key = await start();
+        await joinTurn(key);
+        agentSays(key, 'final message');
+        await _pump();
+        onLoad = (wire) {
+          onLoad = null;
+          replayText(wire, key, 'older', user: true);
+          wire.notify(kAcpPeerPromptMethod, {
+            'sessionId': key.acpSessionId,
+            'requestId': 'new-turn',
+            'prompt': [
+              {'type': 'text', 'text': 'follow up'},
+            ],
+          });
+        };
+        turnsInFlight = 0;
+        wireOf(key).reply('prompt-phone', _endTurn);
+        for (var i = 0; i < 10; i++) {
+          await _pump();
+        }
+        expect(
+          textsOf(key),
+          containsAllInOrder(['final message', 'follow up']),
+        );
+      },
+    );
 
     for (final complete in [false, true]) {
       test('replayed history with the same words in an earlier turn '
