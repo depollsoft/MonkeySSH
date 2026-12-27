@@ -37,6 +37,19 @@ class _StaticActiveSessionsNotifier extends ActiveSessionsNotifier {
   Map<int, SshConnectionState> build() => _initial;
 }
 
+class _MutableActiveSessionsNotifier extends ActiveSessionsNotifier {
+  _MutableActiveSessionsNotifier(this._initial);
+
+  final Map<int, SshConnectionState> _initial;
+
+  @override
+  Map<int, SshConnectionState> build() => _initial;
+
+  Map<int, SshConnectionState> get testState => state;
+
+  set testState(Map<int, SshConnectionState> next) => state = next;
+}
+
 class _FakeInstallService extends AuthorizedKeyInstallService {
   _FakeInstallService(HostRepository hosts)
     : super(
@@ -784,6 +797,181 @@ void registerWidgetKeyInstallSheetTests() {
             findsOneWidget,
           );
           expect(find.text('Install & Use Key'), findsOneWidget);
+        },
+      );
+
+      testWidgets(
+        'rechecks session match when an ancestor jump host endpoint changes',
+        (tester) async {
+          final allHostsController = StreamController<List<Host>>.broadcast();
+          addTearDown(allHostsController.close);
+
+          var matchResult = false;
+          service.sessionMatchesOverride = (_, _) async => matchResult;
+
+          final jumpHostV1 = _host(password: null).copyWith(
+            id: 2,
+            label: 'bastion',
+            hostname: 'old-jump.example.com',
+            username: 'jumper',
+          );
+          final jumpHostV2 = jumpHostV1.copyWith(
+            hostname: 'new-jump.example.com',
+          );
+          final targetHost = _host(password: null)
+              .copyWith(jumpHostId: const Value(2));
+
+          when(() => session.remoteIsWindows).thenReturn(false);
+          when(() => session.config).thenReturn(
+            const SshConnectionConfig(
+              hostname: 'build.example.com',
+              port: 22,
+              username: 'me',
+              jumpHost: SshConnectionConfig(
+                hostname: 'new-jump.example.com',
+                port: 22,
+                username: 'jumper',
+              ),
+            ),
+          );
+
+          final savedKey = SshKey(
+            id: 9,
+            name: 'Laptop key',
+            keyType: 'ssh-ed25519',
+            publicKey: _publicKey,
+            privateKey: 'PRIVATE',
+            createdAt: DateTime(2026),
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                databaseProvider.overrideWithValue(db),
+                hostRepositoryProvider.overrideWithValue(hosts),
+                hostByIdProvider(1)
+                    .overrideWith((_) => Stream.value(targetHost)),
+                allHostsProvider.overrideWith((_) => allHostsController.stream),
+                keyRepositoryProvider.overrideWithValue(
+                  KeyRepository(db, SecretEncryptionService.forTesting()),
+                ),
+                allKeysProvider.overrideWith((_) => Stream.value([savedKey])),
+                keyServiceProvider.overrideWithValue(keyService),
+                authorizedKeyInstallServiceProvider.overrideWithValue(service),
+                sshServiceProvider.overrideWithValue(_FakeSshService(session)),
+              ],
+              child: MaterialApp(
+                home: Scaffold(
+                  body: KeyInstallSheet(
+                    host: targetHost,
+                    session: session,
+                    mode: KeyInstallMode.authorizedKey,
+                  ),
+                ),
+              ),
+            ),
+          );
+          allHostsController.add([targetHost, jumpHostV1]);
+          await tester.pumpAndSettle();
+
+          expect(
+            find.byKey(const Key('key-install-update-host-switch')),
+            findsNothing,
+          );
+
+          // Ancestor jump host is updated to match the live session; target's
+          // jumpHostId did not change, so observing allHosts must recheck.
+          matchResult = true;
+          allHostsController.add([targetHost, jumpHostV2]);
+          await tester.pumpAndSettle();
+
+          expect(
+            find.byKey(const Key('key-install-update-host-switch')),
+            findsOneWidget,
+          );
+          expect(find.text('Install & Use Key'), findsOneWidget);
+        },
+      );
+
+      testWidgets(
+        'restrictedCopy Generate a New Key is disabled when session closes',
+        (tester) async {
+          service.outcome = AuthorizedKeyInstallOutcome.restrictedCopy;
+          late _MutableActiveSessionsNotifier sessionsNotifier;
+          final targetHost = _host(password: null);
+          final savedKey = SshKey(
+            id: 9,
+            name: 'Laptop key',
+            keyType: 'ssh-ed25519',
+            publicKey: _publicKey,
+            privateKey: 'PRIVATE',
+            createdAt: DateTime(2026),
+          );
+          await tester.runAsync(
+            () => hosts.insert(
+              HostsCompanion.insert(
+                label: targetHost.label,
+                hostname: targetHost.hostname,
+                port: Value(targetHost.port),
+                username: targetHost.username,
+              ),
+            ),
+          );
+          when(() => session.remoteIsWindows).thenReturn(false);
+          when(() => session.config).thenReturn(
+            SshConnectionConfig(
+              hostname: targetHost.hostname,
+              port: targetHost.port,
+              username: targetHost.username,
+            ),
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                databaseProvider.overrideWithValue(db),
+                hostRepositoryProvider.overrideWithValue(hosts),
+                keyRepositoryProvider.overrideWithValue(
+                  KeyRepository(db, SecretEncryptionService.forTesting()),
+                ),
+                allKeysProvider.overrideWith((_) => Stream.value([savedKey])),
+                keyServiceProvider.overrideWithValue(keyService),
+                authorizedKeyInstallServiceProvider.overrideWithValue(service),
+                sshServiceProvider.overrideWithValue(_FakeSshService(session)),
+                activeSessionsProvider.overrideWith(
+                  () => sessionsNotifier = _MutableActiveSessionsNotifier({
+                    1: SshConnectionState.connected,
+                  }),
+                ),
+              ],
+              child: MaterialApp(
+                home: Scaffold(
+                  body: KeyInstallSheet(
+                    host: targetHost,
+                    session: session,
+                    mode: KeyInstallMode.authorizedKey,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          await tester.tap(find.text('Install & Use Key'));
+          await tester.pumpAndSettle();
+          expect(find.text('Generate a New Key'), findsOneWidget);
+
+          sessionsNotifier.testState = {1: SshConnectionState.disconnected};
+          await tester.pumpAndSettle();
+
+          final retryButton = tester.widget<OutlinedButton>(
+            find.ancestor(
+              of: find.text('Generate a New Key'),
+              matching: find.byType(OutlinedButton),
+            ),
+          );
+          expect(retryButton.onPressed, isNull);
+          expect(keyService.generated, 0);
         },
       );
 

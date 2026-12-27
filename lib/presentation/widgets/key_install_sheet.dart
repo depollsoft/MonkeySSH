@@ -125,7 +125,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
   String? _previousHostKeyName;
   var _busy = false;
   var _sessionMatchesSavedHost = true;
-  Object? _lastCheckedMatchSignature;
+  List<Object>? _lastCheckedMatchSignature;
   var _sessionMatchCheckGeneration = 0;
 
   @override
@@ -153,16 +153,50 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         session.config.port == host.port;
   }
 
-  void _scheduleSessionMatchCheck(SshSession session, Host host) {
-    final signature = (
+  void _scheduleSessionMatchCheck(
+    SshSession session,
+    Host host, {
+    List<Host>? allHosts,
+  }) {
+    final signature = <Object>[
       session.connectionId,
-      host.id,
-      host.username,
-      host.hostname.toLowerCase(),
-      host.port,
-      host.jumpHostId,
-    );
-    if (_lastCheckedMatchSignature == signature) return;
+      (
+        host.id,
+        host.username,
+        host.hostname.toLowerCase(),
+        host.port,
+        host.jumpHostId,
+      ),
+    ];
+    if (host.jumpHostId != null && allHosts != null) {
+      final byId = {for (final entry in allHosts) entry.id: entry};
+      final visited = {host.id};
+      for (
+        var jumpId = host.jumpHostId;
+        jumpId != null && visited.length <= 8;
+      ) {
+        if (!visited.add(jumpId)) break;
+        final jump = byId[jumpId];
+        if (jump == null) {
+          signature.add(('missing', jumpId));
+          break;
+        }
+        signature.add((
+          jump.id,
+          jump.username,
+          jump.hostname.toLowerCase(),
+          jump.port,
+          jump.jumpHostId,
+        ));
+        jumpId = jump.jumpHostId;
+      }
+    }
+    if (const ListEquality<Object>().equals(
+      _lastCheckedMatchSignature,
+      signature,
+    )) {
+      return;
+    }
     _lastCheckedMatchSignature = signature;
     final generation = ++_sessionMatchCheckGeneration;
 
@@ -381,6 +415,13 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     }
   }
 
+  bool _isLiveSessionDisconnected(SshSession session) {
+    final trackedState = ref.read(activeSessionsProvider)[session.connectionId];
+    return trackedState != null
+        ? trackedState != SshConnectionState.connected
+        : ref.read(sshServiceProvider).getSession(session.connectionId) == null;
+  }
+
   Future<void> _start(
     List<SshKey> usableKeys,
     Host liveHost, {
@@ -441,6 +482,14 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       },
     );
     try {
+      if (liveSession != null && _isLiveSessionDisconnected(liveSession)) {
+        _fail(
+          KeyInstallStage.install,
+          'Connection closed. Reconnect before installing an authorized key.',
+        );
+        return;
+      }
+
       final SshKey key;
       if (chosenKey == null) {
         _setStage(KeyInstallStage.generate, _StageState.active);
@@ -642,8 +691,11 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         ref.watch(hostByIdProvider(widget.host.id)).asData?.value ??
         widget.host;
     final liveSession = widget.session;
+    final allHosts = liveSession != null && liveHost.jumpHostId != null
+        ? ref.watch(allHostsProvider).asData?.value
+        : null;
     if (liveSession != null) {
-      _scheduleSessionMatchCheck(liveSession, liveHost);
+      _scheduleSessionMatchCheck(liveSession, liveHost, allHosts: allHosts);
     }
 
     final trackedState = liveSession == null
@@ -710,6 +762,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         context,
         liveHost: liveHost,
         reducedMotion: reducedMotion,
+        isLiveSessionDisconnected: isLiveSessionDisconnected,
       ),
       _Phase.verified => _buildVerified(
         context,
@@ -1134,6 +1187,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     BuildContext context, {
     required Host liveHost,
     required bool reducedMotion,
+    required bool isLiveSessionDisconnected,
   }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
@@ -1214,17 +1268,19 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         // adding the same key by hand can't help; a fresh key can.
         if (_outcome == AuthorizedKeyInstallOutcome.restrictedCopy) ...[
           OutlinedButton.icon(
-            onPressed: () {
-              setState(() => _selectedKeyId = _generateNewKey);
-              unawaited(
-                _start(
-                  const [],
-                  liveHost,
-                  updateHost: _plannedUpdateHost,
-                  effectiveSelectedId: _generateNewKey,
-                ),
-              );
-            },
+            onPressed: isLiveSessionDisconnected
+                ? null
+                : () {
+                    setState(() => _selectedKeyId = _generateNewKey);
+                    unawaited(
+                      _start(
+                        const [],
+                        liveHost,
+                        updateHost: _plannedUpdateHost,
+                        effectiveSelectedId: _generateNewKey,
+                      ),
+                    );
+                  },
             icon: const Icon(Icons.enhanced_encryption_outlined),
             label: const Text('Generate a New Key'),
           ),

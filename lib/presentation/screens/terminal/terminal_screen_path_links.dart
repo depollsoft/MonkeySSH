@@ -1528,14 +1528,24 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       return;
     }
 
-    final shouldRestoreNativeComposerKeyboard =
+    final activeNativeComposerFocused =
         _isMobilePlatform &&
         _activeNativeAcpSessionKey != null &&
         _nativeComposerFocusController.hasFocus;
+    final shouldRestoreNativeComposerKeyboard =
+        activeNativeComposerFocused &&
+        resolveTerminalSystemKeyboardVisible(
+          bottomInset: MediaQuery.viewInsetsOf(context).bottom,
+          platformKeyboardVisible: _systemKeyboardVisibilityController.visible,
+          terminalInputConnectionVisible: false,
+          nativeComposerInputOwner: true,
+        );
+    final previousInlineTerminalTarget = shouldRestoreNativeComposerKeyboard
+        ? _nativeComposerFocusController.activeInlineTerminalTarget
+        : null;
     final shouldRestoreKeyboard =
-        !shouldRestoreNativeComposerKeyboard &&
-        _temporarilyDismissTerminalKeyboard();
-    if (shouldRestoreNativeComposerKeyboard) {
+        !activeNativeComposerFocused && _temporarilyDismissTerminalKeyboard();
+    if (activeNativeComposerFocused) {
       _nativeComposerFocusController.dismissKeyboard();
       unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
     }
@@ -1557,7 +1567,13 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     } finally {
       if (shouldRestoreNativeComposerKeyboard) {
         if (mounted && _activeNativeAcpSessionKey != null) {
-          _nativeComposerFocusController.showKeyboard();
+          if (previousInlineTerminalTarget != null) {
+            if (previousInlineTerminalTarget.focusNode.context != null) {
+              previousInlineTerminalTarget.showKeyboard();
+            }
+          } else {
+            _nativeComposerFocusController.showKeyboard();
+          }
         }
       } else {
         _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
