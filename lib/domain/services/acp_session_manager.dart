@@ -403,6 +403,10 @@ class AcpSessionManager {
   // on one that fails ended on purpose. Bounded: bridge ids are not reused.
   final LinkedHashSet<String> _closedWindowBridges = LinkedHashSet<String>();
 
+  // A reconnect can wait longer than the history above. Keep its close
+  // until the entire request (including retries) finishes.
+  final _reconnectingWindows = <Future<AcpSessionLaunchResult>, String>{};
+
   // Prompts that were held for a failed setup and could not run after all,
   // by session key, until that session's chat takes them back.
   final Map<String, List<_ReturnedPrompt>> _returnedPrompts =
@@ -1200,8 +1204,13 @@ class AcpSessionManager {
       background: background,
       stillWanted: stillWanted,
     );
-    if (background == null) return result;
-    return _finishBackgroundAttach(result, background, onResumeReady);
+    return _trackWindowReconnect(
+      hostId,
+      bridgeId,
+      background == null
+          ? result
+          : _finishBackgroundAttach(result, background, onResumeReady),
+    );
   }
 
   Future<AcpSessionLaunchResult> _finishBackgroundAttach(
@@ -1463,6 +1472,9 @@ class AcpSessionManager {
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
     );
+    // Only a new request made after a close can reopen it from Recents.
+    // Adoption may itself be interrupted by a close, leaving no controller.
+    final closedAtStart = isClosingMuxWindow(key.bridge);
     if (_bridgeAdoptions[key.value] case final adoption?) {
       await adoption;
       if (_disposed) throw const AcpConnectionClosedException();
@@ -1473,7 +1485,9 @@ class AcpSessionManager {
     var recoveredWindow =
         restoredWindow ||
         (snapshot != null && snapshot.attachment.bridgeKey != key.bridge);
+    final reopening = snapshot == null && closedAtStart;
     bool cancelled() =>
+        (selectOnSuccess && !reopening && isClosingMuxWindow(key.bridge)) ||
         (recoveredWindow && _appLocked) ||
         ((background?.userInitiated == true ||
                 (selectOnSuccess && stillWanted != null)) &&
@@ -1681,28 +1695,36 @@ class AcpSessionManager {
         if (selectOnSuccess) _select(key.value);
         return _Done(AcpSessionLaunchStarted(key));
       }
-      Future<AcpSessionLaunchResult> again() => _reconnectSession(
-        restoredWindow: recoveredWindow,
-        hostId: hostId,
-        providerId: providerId,
-        bridgeId: bridgeId,
-        acpSessionId: acpSessionId,
-        cwd: cwd,
-        confirmInstall: confirmInstall,
-        chooseAuthentication: chooseAuthentication,
-        launchCommandOverride: launchCommandOverride,
-        providerLabelOverride: providerLabelOverride,
-        permissionPolicy: permissionPolicy,
-        preserveHostYoloPermissions: preserveHostYoloPermissions,
-        selectOnSuccess: selectOnSuccess,
-        knownRemoteBridge: null,
-        replace: const <AcpSessionKey>[],
-        workspace: workspace,
-        takeOver: takeOver,
-        onSessionPublished: onSessionPublished,
-        background: background,
-        stillWanted: stillWanted,
-      );
+      Future<AcpSessionLaunchResult> again() async {
+        // A retry after a slot wait or stale history is still the original
+        // request. A close during that wait must not count as a new open.
+        if (cancelled()) {
+          return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
+        }
+        return _reconnectSession(
+          restoredWindow: recoveredWindow,
+          hostId: hostId,
+          providerId: providerId,
+          bridgeId: bridgeId,
+          acpSessionId: acpSessionId,
+          cwd: cwd,
+          confirmInstall: confirmInstall,
+          chooseAuthentication: chooseAuthentication,
+          launchCommandOverride: launchCommandOverride,
+          providerLabelOverride: providerLabelOverride,
+          permissionPolicy: permissionPolicy,
+          preserveHostYoloPermissions: preserveHostYoloPermissions,
+          selectOnSuccess: selectOnSuccess,
+          knownRemoteBridge: null,
+          replace: const <AcpSessionKey>[],
+          workspace: workspace,
+          takeOver: takeOver,
+          onSessionPublished: onSessionPublished,
+          background: background,
+          stillWanted: stillWanted,
+        );
+      }
+
       // What was looked up about the bridge may be stale now.
       if (_bridgeEpoch(key.bridge) != epoch) return _Continue(again());
 
@@ -1765,9 +1787,10 @@ class AcpSessionManager {
             reservation.release();
             return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
           }
+          // The old window can close while the helper starts its replacement.
           final restarted = await _startBridgeAndSession(
             hostId: hostId,
-            cancelled: foregroundCancelled,
+            cancelled: cancelled,
             launch: resolvedLaunch,
             cwd: resolvedCwd,
             confirmInstall: confirmInstall,
@@ -3847,6 +3870,35 @@ class AcpSessionManager {
         controller._replacementSessionId == controller.state.key.acpSessionId;
   }
 
+  Future<AcpSessionLaunchResult> _trackWindowReconnect(
+    int hostId,
+    String bridgeId,
+    Future<AcpSessionLaunchResult> result,
+  ) {
+    _reconnectingWindows[result] = AcpBridgeKey(
+      host: AcpHostKey(hostId),
+      bridgeId: bridgeId,
+    ).value;
+    return result.whenComplete(() {
+      _reconnectingWindows.remove(result);
+      _trimClosedWindows();
+    });
+  }
+
+  void _trimClosedWindows() {
+    final excess = _closedWindowBridges.length - _maxSetupFailures;
+    if (excess <= 0) return;
+    final expired = _closedWindowBridges
+        .take(excess)
+        .where((id) => !_reconnectingWindows.containsValue(id))
+        .toList();
+    _closedWindowBridges.removeAll(expired);
+  }
+
+  /// Whether a local close or an earlier window event owns this teardown.
+  bool isClosingMuxWindow(AcpBridgeKey bridge) =>
+      _closedWindowBridges.contains(bridge.value);
+
   /// Notes that the user is closing [bridgeId]'s MonkeyMux window, before
   /// the close is sent. Nothing queued in its sessions is sent from now on,
   /// even if a setup finishes first, and a setup on it that fails ended on
@@ -3863,9 +3915,7 @@ class AcpSessionManager {
     _closedWindowBridges
       ..remove(value)
       ..add(value);
-    while (_closedWindowBridges.length > _maxSetupFailures) {
-      _closedWindowBridges.remove(_closedWindowBridges.first);
-    }
+    _trimClosedWindows();
     // Held until its sessions are released with the window.
     final held = [
       for (final controller in _controllers.values.toSet())
@@ -5424,7 +5474,7 @@ class AcpSessionManager {
       'session_joined_running_bridge',
       fields: {'hostId': hostId, 'bridgeId': bridgeId},
     );
-    return _reconnectSession(
+    final result = _reconnectSession(
       restoredWindow: false,
       hostId: hostId,
       providerId: launch.providerId,
@@ -5445,6 +5495,7 @@ class AcpSessionManager {
       background: null,
       stillWanted: cancelled == null ? null : () => !cancelled(),
     );
+    return _trackWindowReconnect(hostId, bridgeId, result);
   }
 
   Future<AcpSessionLaunchResult> _attachAndOpen({

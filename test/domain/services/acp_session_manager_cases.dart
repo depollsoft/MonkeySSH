@@ -10374,6 +10374,33 @@ void registerDomainServicesAcpSessionManagerTests() {
           return gate;
         }
 
+        test(
+          'closing a window while its replacement starts cancels the resume',
+          () async {
+            final gate = heldGate();
+            connector.startGate = gate.future;
+            final opening = manager.reconnectSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              bridgeId: 'expired',
+              acpSessionId: 'saved',
+              cwd: '/repo',
+            );
+            await _pump();
+            expect(connector.startedBridges, hasLength(1));
+
+            final closing = manager.releaseSessionsForClosingMuxWindow(
+              hostId: 1,
+              bridgeId: 'expired',
+            );
+            gate.complete();
+            expect(await opening, isA<AcpSessionLaunchFailed>());
+            await closing;
+            expect(connector.stoppedBridges, connector.startedBridges);
+            expect(manager.state.sessions, isEmpty);
+          },
+        );
+
         test('locking while replacing an exited recovery from Recents prevents attach', () async {
           final gate = heldGate();
           connector
@@ -10488,6 +10515,75 @@ void registerDomainServicesAcpSessionManagerTests() {
             expect(connector.servers[next.bridgeId], isNull);
           },
         );
+
+        test(
+          'a close cancels a reconnect waiting for a free session slot',
+          () async {
+            final key = await start(manager);
+            await manager.dispose();
+            final fresh = buildManagerWith(connector);
+            final gate = heldGate();
+            connector.startGate = gate.future;
+            final competing = fresh.startNewSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              cwd: '/repo',
+            );
+            await _pump();
+            expect(connector.startedBridges, hasLength(2));
+
+            final opening = reconnect(fresh, key);
+            await _pump();
+            connector.availableBridges.remove(key.bridgeId);
+            await fresh.releaseSessionsForClosingMuxWindow(
+              hostId: key.hostId,
+              bridgeId: key.bridgeId,
+            );
+
+            // Long waits can outlive the bounded history of recent closes.
+            for (var i = 0; i < 20; i++) {
+              await fresh.releaseSessionsForClosingMuxWindow(
+                hostId: key.hostId,
+                bridgeId: 'other-$i',
+              );
+            }
+
+            // The competing launch frees its slot without opening a chat.
+            connector.startGate = null;
+            gate.completeError(StateError('launch failed'));
+            expect(await competing, isA<AcpSessionLaunchFailed>());
+            expect(await opening, isDeferred());
+            expect(connector.startedBridges, hasLength(2));
+            expect(fresh.state.sessions, isEmpty);
+          },
+        );
+
+        test('a close while reconnect waits for bridge adoption cancels the resume', () async {
+          isPro = true;
+          final old = await start(manager);
+          final next = AcpSessionKey(
+            host: old.host,
+            provider: old.provider,
+            bridgeId: 'restored',
+            acpSessionId: old.acpSessionId,
+          );
+          final detaching = manager.detachSession(
+            old,
+            reason: AcpDetachReason.connectionLost,
+          );
+          manager.adoptRestoredBridge(next, previousBridgeIds: [old.bridgeId]);
+          expect(manager.pendingBridgeAdoption(next), isNotNull);
+          final opening = reconnect(manager, next);
+          final closing = manager.releaseSessionsForClosingMuxWindow(
+            hostId: next.hostId,
+            bridgeId: next.bridgeId,
+          );
+          await detaching;
+          await closing;
+          expect(await opening, isDeferred());
+          expect(connector.startedBridges, [old.bridgeId]);
+          expect(manager.state.byKeyValue(next.value), isNull);
+        });
 
         test(
           'a retry on a cold restored bridge still checks the lock',
