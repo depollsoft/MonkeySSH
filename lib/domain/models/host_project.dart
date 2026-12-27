@@ -5,6 +5,10 @@ import 'package:flutter/foundation.dart' show immutable;
 import '../../data/database/database.dart';
 import 'remote_multiplexer.dart';
 
+/// A removed or renamed project must never silently open the default shell.
+const missingProjectMessage =
+    'This project is no longer available. Choose a project in Hosts.';
+
 /// A null entry inherits the host theme for that brightness.
 typedef ProjectThemes = ({String? light, String? dark});
 

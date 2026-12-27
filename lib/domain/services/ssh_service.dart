@@ -2019,6 +2019,18 @@ class SshService {
         },
       );
 
+      final name = cancellationToken?.projectName;
+      final project =
+          name == null || cancellationToken!.deferAutomaticForwarding
+          ? null
+          : host.projects.where((entry) => entry.name == name).firstOrNull;
+      if (name != null && project == null) {
+        return const SshConnectionResult(
+          success: false,
+          error: missingProjectMessage,
+        );
+      }
+
       if (isAppReviewDemoHost(host)) {
         if (cancellationToken?.expectedHostIdentity != null) {
           return const SshConnectionResult(
@@ -2103,11 +2115,6 @@ class SshService {
 
       preflightPhase = 'connect';
       cancellationToken?.throwIfCancelled();
-      final name = cancellationToken?.projectName;
-      final project =
-          name == null || cancellationToken!.deferAutomaticForwarding
-          ? null
-          : host.projects.where((entry) => entry.name == name).firstOrNull;
       // A restored login remains unassigned until a project or a continuation
       // opens it. Only project opens may claim it, under the per-host gate and
       // after checking the same identity and credentials as a shared login.

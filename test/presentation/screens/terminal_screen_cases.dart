@@ -7892,6 +7892,64 @@ void registerTerminalScreenTests({
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      testWidgets('a removed project route never falls back to a plain shell', (
+        tester,
+      ) async {
+        final sessions = _TestActiveSessionsNotifier(session);
+        await tester.pumpWidget(
+          buildScreen(
+            activeSessions: sessions,
+            child: MaterialApp(
+              home: TerminalScreen(
+                hostId: host.id,
+                initialProjectName: 'removed',
+              ),
+            ),
+          ),
+        );
+        await _settle(tester);
+        expect(sessions.connectForceNewValues, isEmpty);
+        verifyNever(() => sshClient.execute(any(), pty: any(named: 'pty')));
+        expect(
+          find.textContaining('project is no longer available'),
+          findsOneWidget,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets('an independent mux login stays independent on reconnect', (
+        tester,
+      ) async {
+        host =
+            _buildHost(
+              id: host.id,
+              tmuxSessionName: 'app',
+              remoteMuxBackend: RemoteMuxBackend.tmux,
+            ).copyWith(
+              projectDirectories: const Value(
+                '[{"name":"api","directory":"/api"}]',
+              ),
+            );
+        session
+          ..remoteMuxBackend = RemoteMuxBackend.tmux
+          ..remoteMuxSessionName = 'app';
+        final tmux = _MockTmuxService();
+        stubTmuxWindows(tmux, 'app', const []);
+        when(() => tmux.clearCache(any())).thenAnswer((_) async {});
+        final sessions = _TestActiveSessionsNotifier(
+          session,
+          connectCompleter: Completer<void>(),
+        );
+        await pumpScreen(tester, activeSessions: sessions, tmuxService: tmux);
+        await sessions.disconnect(session.connectionId);
+        await _settle(tester);
+        await tester.tap(find.text('Reconnect'));
+        await tester.pump();
+        expect(sessions.connectForceNewValues, [true]);
+        expect(sessions.projectNames, [null]);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
       for (final target in [null, 'api']) {
         testWidgets(
           'tmux project opens ${target ?? 'the default from a host shortcut'} in its configured directory',
@@ -7907,7 +7965,20 @@ void registerTerminalScreenTests({
                     '[{"name":"api","directory":"/project/api"}]',
                   ),
                 );
-            final existing = session;
+            // An open project at the previous address must not win a name match.
+            final existing = SshSession(
+              connectionId: session.connectionId,
+              hostId: host.id,
+              client: sshClient,
+              config: session.config,
+              connectedHostIdentity: computeOpenHostRestoreIdentity(
+                host.copyWith(hostname: 'old.example.com'),
+              ),
+              project: target == null
+                  ? host.projects.first
+                  : host.projects.last,
+              projectBackend: host.projectBackend,
+            );
             session = SshSession(
               connectionId: 8,
               hostId: host.id,

@@ -8834,7 +8834,16 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       host = host.copyWith(password: const Value('new'));
       await open('app');
       await open(null);
-      await open('unknown');
+      service.capturedConfig = null;
+      final missing = await service.connectToHost(
+        host.id,
+        cancellationToken: SshConnectionCancellationToken(
+          projectName: 'removed',
+        ),
+      );
+      expect(missing.success, isFalse);
+      expect(missing.error, contains('project'));
+      expect(service.capturedConfig, isNull);
     });
 
     test('connectToHost fails without host repository', () async {

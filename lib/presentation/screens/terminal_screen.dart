@@ -4213,12 +4213,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_selectedProject case final project?) {
       // Only an exact match can resume a project. Even an unopened connection
       // may already belong to a different project on the same host.
+      final identity = computeOpenHostRestoreIdentity(host!);
       connectionId = liveActiveSessions()
           .where(
             (session) =>
                 session.hostId == widget.hostId &&
+                session.connectedHostIdentity == identity &&
+                session.project != null &&
                 (session.remoteMuxBackend ?? session.projectBackend) ==
-                    host?.projectBackend &&
+                    host.projectBackend &&
                 (session.remoteMuxSessionName ?? session.project?.name) ==
                     project.name,
           )
@@ -4382,6 +4385,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool showProgressDialog = false,
   }) async {
     if (!mounted || _connectionCancelled) return;
+    if (widget.initialProjectName != null && _selectedProject == null) {
+      setState(() {
+        _isConnecting = false;
+        _error = missingProjectMessage;
+      });
+      return;
+    }
     final connectGeneration = ++_connectGeneration;
     bool isCurrentConnect() =>
         mounted &&
@@ -4423,7 +4433,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // reopen and reconnect even when it differs from the host default.
       final attached =
           reusedSession.remoteMuxSessionName ?? reusedSession.project?.name;
-      if ((_host?.projectBackend ==
+      if (reusedSession.project != null &&
+          (_host?.projectBackend ==
               (reusedSession.remoteMuxBackend ??
                   reusedSession.projectBackend)) &&
           attached != null &&
@@ -4431,9 +4442,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           !widget.openedFromLink &&
           !widget.openedFromNotification &&
           _continuationTarget == null) {
-        _selectedProject = _host?.projects
-            .where((p) => p.name == attached)
-            .firstOrNull;
+        _selectedProject =
+            _host?.projects.where((p) => p.name == attached).firstOrNull ??
+            reusedSession.project;
       }
       if (widget.openedFromNotification && !_retriedNotificationReconnect) {
         _unconfirmedNotificationReuseConnectionId = reusedSession.connectionId;
