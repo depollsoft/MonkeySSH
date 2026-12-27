@@ -6414,6 +6414,7 @@ class SshSession {
     _execQueueId,
     () => _whileOpen(operation),
     priority: priority,
+    isProjectCommand: project != null,
   );
 
   /// Enables or disables automatic forwarding for this SSH session.

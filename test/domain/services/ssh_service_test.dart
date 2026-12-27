@@ -8936,6 +8936,43 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         await Future.wait([active, closed, sibling]);
         expect(started, [0, 1, 4, 2, 3, 6]);
 
+        // Two native chats stay attached, but a third waiting for capacity
+        // must not block either foreground or discovery commands.
+        final second = MockSessionWithChannel();
+        final secondDone = Completer<void>();
+        when(() => second.done).thenAnswer((_) => secondDone.future);
+        await projects[2].openNativeChatChannel(() async => second);
+        final third = MockSessionWithChannel();
+        final thirdDone = Completer<void>();
+        when(() => third.done).thenAnswer((_) => thirdDone.future);
+        final order = <String>[];
+        final waiting = projects.last.openNativeChatChannel(() async {
+          order.add('third');
+          return third;
+        });
+        final release = Completer<void>();
+        final probe = projects[1].runQueuedExec(() {
+          order.add('probe');
+          return release.future;
+        });
+        final discovery = projects.last.runQueuedExec(
+          () async => order.add('discovery'),
+          priority: SshExecPriority.low,
+        );
+        await pumpEventQueue();
+        final duringProbe = [...order];
+        release.complete();
+        await pumpEventQueue();
+        final beforeDetach = [...order];
+        secondDone.complete();
+        await pumpEventQueue();
+        thirdDone.complete();
+        await waiting;
+        await Future.wait([probe, discovery]);
+        expect(duringProbe, ['probe']);
+        expect(beforeDetach, ['probe', 'discovery']);
+        expect(order, ['probe', 'discovery', 'third']);
+
         // Side chats have their own single slot, even after the original owner
         // of the shared queue ID has disconnected.
         final side = MockSessionWithChannel();

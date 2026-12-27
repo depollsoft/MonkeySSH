@@ -1493,7 +1493,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   // Theme state
   Host? _host;
-  AgentLaunchPreset? _autoConnectAgentPreset;
+  // Sync can replace host startup settings while leaving a device-local
+  // preset behind. It must not launch or override a project's directory.
+  AgentLaunchPreset? _savedAgentPreset;
+  AgentLaunchPreset? get _autoConnectAgentPreset =>
+      _selectedProject == null ? _savedAgentPreset : null;
   bool _hasUnsupportedAutoConnectAgentPreset = false;
   bool _startClisInYoloMode = false;
   TerminalThemeData? _currentTheme;
@@ -4129,7 +4133,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       widget.hostId,
     );
     if (!mounted) return;
-    _autoConnectAgentPreset = presetState.preset;
+    _savedAgentPreset = presetState.preset;
     _hasUnsupportedAutoConnectAgentPreset = presetState.isUnsupported;
     final cliLaunchPreferences = await cliPreferencesService
         .getPreferencesForHost(widget.hostId);
@@ -4204,10 +4208,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         !widget.openedFromLink &&
         !widget.openedFromNotification &&
         nativeTarget == null &&
-        _pendingInitialNativeAcpBridgeId == null &&
-        _autoConnectAgentPreset == null) {
-      // An unreadable local preset suppresses its cached command, but cannot
-      // override a project. Host.projects already excludes commands and snippets.
+        _pendingInitialNativeAcpBridgeId == null) {
+      // Host.projects excludes hosts configured with commands or snippets.
       final requested =
           widget.initialProjectName ?? widget.initialTmuxSessionName;
       final projects = host.projects;
@@ -6686,7 +6688,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         .read(agentLaunchPresetServiceProvider)
         .getPresetStateForHost(host.id);
     if (!mounted || !identical(session, _activeSession())) return null;
-    _autoConnectAgentPreset = preset.preset;
+    _savedAgentPreset = session.project == null ? preset.preset : null;
     _hasUnsupportedAutoConnectAgentPreset = preset.isUnsupported;
     if ((!cached.autoConnectRequiresConfirmation &&
             host.autoConnectRequiresConfirmation) ||

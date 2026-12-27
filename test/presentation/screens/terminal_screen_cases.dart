@@ -8009,17 +8009,29 @@ void registerTerminalScreenTests({
         await tester.pumpWidget(const SizedBox.shrink());
       });
 
-      for (final (target, unsupported) in [
-        (null, false),
-        ('api', false),
-        ('api', true),
+      for (final (target, preset) in [
+        (null, null),
+        (null, 'local'),
+        ('api', null),
+        ('api', 'unsupported'),
+        ('api', 'local'),
       ]) {
         testWidgets(
           'tmux project opens ${target ?? 'the default from a host shortcut'} in its configured directory'
-          "${unsupported ? ' with an unsupported agent preset' : ''}",
+          "${preset == null ? '' : ' with agent preset $preset'}",
           (tester) async {
             final settings = SettingsService(db);
-            if (unsupported) {
+            if (preset == 'local') {
+              await AgentLaunchPresetService(settings).setPresetForHost(
+                host.id,
+                AgentLaunchPreset(
+                  tool: AgentLaunchTool.codex,
+                  workingDirectory: '/old',
+                  tmuxSessionName: target ?? 'app',
+                  remoteMuxBackend: RemoteMuxBackend.tmux,
+                ),
+              );
+            } else if (preset == 'unsupported') {
               await settings.setJson(SettingKeys.agentLaunchPresets, {
                 '${host.id}': {'tool': 'unknown', 'workingDirectory': '/old'},
               });
@@ -8078,7 +8090,7 @@ void registerTerminalScreenTests({
               buildScreen(
                 activeSessions: sessions,
                 overrides: [
-                  if (unsupported)
+                  if (preset != null)
                     settingsServiceProvider.overrideWithValue(settings),
                   tmuxServiceProvider.overrideWithValue(tmux),
                 ],
@@ -8098,6 +8110,8 @@ void registerTerminalScreenTests({
             final written = utf8.decode(
               shellWrites.expand((chunk) => chunk).toList(),
             );
+            expect(written, isNot(contains('codex')));
+            expect(written, isNot(contains('/old')));
             expect(
               written,
               contains(
