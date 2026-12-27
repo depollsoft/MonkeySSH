@@ -844,6 +844,20 @@ jobs:
             CGO_ENABLED=0 python3 ../../scripts/go_test_parallel.py --shards 4 --part "$PART"
           fi
 
+      - name: Test desktop updater
+        if: matrix.name == 'windows' || matrix.name == 'linux 1/3'
+        working-directory: desktop/updater
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet -mod=readonly ./...
+          go test -mod=readonly ./...
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            GOOS=darwin GOARCH=arm64 go vet -mod=readonly ./...
+            GOOS=darwin GOARCH=amd64 go vet -mod=readonly ./...
+          fi
+
       # Vet the platform-gated sources (including their tests) that this
       # runner's own GOOS excludes from the checks above.
       - name: Vet other platforms

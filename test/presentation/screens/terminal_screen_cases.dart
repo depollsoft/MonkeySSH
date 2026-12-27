@@ -25,8 +25,10 @@ import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
@@ -66,6 +68,7 @@ import 'package:monkeyssh/domain/services/agent_worktree_registry.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/app_review_prompt_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/authorized_key_install_service.dart';
 import 'package:monkeyssh/domain/services/device_debug_service.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
@@ -98,6 +101,7 @@ import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/models/incoming_share.dart';
+import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
@@ -115,6 +119,7 @@ import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
 import 'package:monkeyssh/presentation/widgets/display_fold.dart'
     show displayFoldContentGutter;
 import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
+import 'package:monkeyssh/presentation/widgets/key_install_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:monkeyssh/presentation/widgets/monkeymux_recovery_dialog.dart';
@@ -5485,6 +5490,9 @@ void registerTerminalScreenTests({
           final browserTop = tester
               .getTopLeft(terminalMenuItemButton('Open forwarded browser'))
               .dy;
+          final keyInstallTop = tester
+              .getTopLeft(terminalMenuItemButton('Install authorized key'))
+              .dy;
           final optionsTop = tester
               .getTopLeft(terminalSubmenuButton('Options'))
               .dy;
@@ -5496,7 +5504,8 @@ void registerTerminalScreenTests({
           expect(snippetsTop, lessThan(changesTop));
           expect(changesTop, lessThan(forwardsTop));
           expect(forwardsTop, lessThan(browserTop));
-          expect(browserTop, lessThan(optionsTop));
+          expect(browserTop, lessThan(keyInstallTop));
+          expect(keyInstallTop, lessThan(optionsTop));
           expect(optionsTop, lessThan(disconnectTop));
 
           // Disconnect uses the theme's destructive error foreground.
@@ -5516,6 +5525,8 @@ void registerTerminalScreenTests({
           );
 
           // Options hosts display preferences including Change theme.
+          await tester.ensureVisible(terminalSubmenuButton('Options'));
+          await tester.pump();
           await tester.tap(terminalSubmenuButton('Options'));
           await _settle(tester);
           expect(find.text('display'), findsOneWidget);
@@ -5564,6 +5575,74 @@ void registerTerminalScreenTests({
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 1));
       });
+
+      testWidgets(
+        'terminal overflow opens install authorized key sheet and updates host',
+        (tester) async {
+          const testPubKey =
+              'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyzmuYFVXnOvGclmhCuS6X1QWypbVXqzlWgC5mOZJyp';
+          final savedKey = SshKey(
+            id: 9,
+            name: 'Phone key',
+            keyType: 'ssh-ed25519',
+            publicKey: testPubKey,
+            privateKey: 'PRIVATE',
+            createdAt: DateTime(2026),
+          );
+          final installService = _TerminalFakeAuthorizedKeyInstallService(
+            hostRepository,
+          );
+          when(() => hostRepository.watchById(host.id))
+              .thenAnswer((_) => Stream.value(host));
+
+          await pumpScreen(
+            tester,
+            overrides: [
+              keyRepositoryProvider.overrideWithValue(
+                KeyRepository(db, SecretEncryptionService.forTesting()),
+              ),
+              allKeysProvider.overrideWith((ref) => Stream.value([savedKey])),
+              authorizedKeyInstallServiceProvider.overrideWithValue(
+                installService,
+              ),
+            ],
+          );
+
+          await openTerminalOverflowMenu(tester);
+          final installItem = terminalMenuItemButton('Install authorized key');
+          expect(installItem, findsOneWidget);
+          await tester.ensureVisible(installItem);
+          await tester.pump();
+
+          await tester.tap(installItem);
+          await _settle(tester);
+
+          expect(find.byType(KeyInstallSheet), findsOneWidget);
+          expect(find.text('Install Authorized Key'), findsOneWidget);
+          expect(find.text('Phone key'), findsOneWidget);
+          expect(find.text('Install & Use Key'), findsOneWidget);
+
+          await tester.tap(find.text('Install & Use Key'));
+          await _settle(tester);
+
+          expect(installService.installedSessions, [session]);
+          expect(installService.installedKeyIds, [9]);
+          expect(installService.switches, [
+            (hostId: host.id, keyId: 9, removePassword: false),
+          ]);
+          expect(
+            find.text('This host now signs in with Phone key.'),
+            findsOneWidget,
+          );
+
+          await tester.tap(find.text('Done'));
+          await _settle(tester);
+          expect(find.byType(KeyInstallSheet), findsNothing);
+
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 1));
+        },
+      );
 
       testWidgets(
         'terminal overflow shows Android device debugging as a switch',
@@ -31686,7 +31765,7 @@ void registerTerminalScreenTests({
             lessThanOrEqualTo(keyboardTop),
           );
 
-          await tester.drag(menuScrollable, const Offset(0, -320));
+          await tester.drag(menuScrollable, const Offset(0, -420));
           await _settle(tester);
 
           expect(find.text('Disconnect'), findsOneWidget);
@@ -35024,4 +35103,46 @@ class _RecordingAppReviewPromptService implements AppReviewPromptService {
     requestCount += 1;
     return true;
   }
+}
+
+class _TerminalFakeAuthorizedKeyInstallService
+    extends AuthorizedKeyInstallService {
+  _TerminalFakeAuthorizedKeyInstallService(HostRepository hosts)
+    : super(
+        hostRepository: hosts,
+        connectKeyOnly: (_) async =>
+            const SshConnectionResult(success: false, error: 'unused'),
+      );
+
+  final installedSessions = <SshSession>[];
+  final installedKeyIds = <int>[];
+  final switches = <({int hostId, int keyId, bool removePassword})>[];
+
+  @override
+  Future<AuthorizedKeyInstallOutcome> installKey(
+    SshSession session,
+    SshKey key,
+  ) async {
+    installedSessions.add(session);
+    installedKeyIds.add(key.id);
+    return AuthorizedKeyInstallOutcome.added;
+  }
+
+  @override
+  Future<KeyLoginVerification> verifyKeyOnlyLogin(
+    SshSession session,
+    SshKey key, {
+    required Host savedHost,
+  }) async => const KeyLoginVerification(success: true);
+
+  @override
+  Future<void> switchHostToKey(
+    int hostId,
+    int keyId, {
+    required bool removePassword,
+  }) async => switches.add((
+    hostId: hostId,
+    keyId: keyId,
+    removePassword: removePassword,
+  ));
 }

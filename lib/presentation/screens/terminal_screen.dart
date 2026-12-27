@@ -152,6 +152,7 @@ import '../widgets/cursor_block.dart';
 import '../widgets/device_debug_sheet.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/incoming_share.dart';
+import '../widgets/key_install_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/keyboard_toolbar.dart';
 import '../widgets/monkey_terminal_view.dart';
@@ -15894,6 +15895,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Open forwarded browser',
           action: 'open_port_forward_browser',
         ),
+      if (_host == null || !isAppReviewDemoHost(_host!))
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.key_outlined,
+          label: 'Install authorized key',
+          action: 'install_authorized_key',
+          enabled:
+              _connectionId != null &&
+              connectionState == SshConnectionState.connected,
+        ),
       if (showsDeviceDebugAction)
         _terminalOverflowSwitchMenuItem(
           context: context,
@@ -19429,6 +19440,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         break;
       case 'port_forwards':
         await _openPortForwardsFromTerminal();
+        break;
+      case 'install_authorized_key':
+        await _openInstallAuthorizedKey();
         break;
       case 'working_tree_changes':
         await _openWorkingTreeChanges();

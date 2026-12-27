@@ -351,6 +351,128 @@ class DeploymentContractsTest(unittest.TestCase):
             'ubicloud-standard-8',
         )
 
+    def test_direct_mac_dispatch_requires_a_release_tag_and_ignores_store_inputs(self):
+        jobs = self.workflows['release.yml']['jobs']
+        self.assertIn("channel != 'mac-direct'", jobs['deploy']['if'])
+        self.assertNotIn('deploy', jobs['build-direct-mac']['needs'])
+        resolve = next(s for s in jobs['compute-version']['steps'] if s.get('id') == 'release')
+        self.assertIn("inputs.channel == 'production'", resolve['env']['PREPARE_APP_STORE'])
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / 'pubspec.yaml').write_text('version: 1.0.0+1\n')
+            (folder / 'gh').write_text('#!/bin/bash\necho "$DRAFT"\n')
+            (folder / 'gh').chmod(0o755)
+            output = folder / 'out'
+            for ref, draft, ok in [('heads/main', 'false', False), ('tags/v1.2.3', 'true', False),
+                                   ('tags/store-assets', 'false', False), ('tags/v1.2.3', 'false', True)]:
+                with self.subTest(ref=ref, draft=draft):
+                    output.write_text('')
+                    result = subprocess.run(['bash', '-ec', resolve['run']], cwd=temp, capture_output=True, env={
+                        **os.environ, 'PATH': temp + os.pathsep + os.environ['PATH'], 'DRAFT': draft,
+                        'EVENT_NAME': 'workflow_dispatch', 'INPUT_CHANNEL': 'mac-direct',
+                        'INPUT_IOS': 'true', 'INPUT_MACOS': 'true', 'INPUT_ANDROID': 'true',
+                        'INPUT_VERSION': '9.9.9', 'PREPARE_APP_STORE': 'false', 'GITHUB_REF': 'refs/' + ref,
+                        'GITHUB_REF_NAME': ref.split('/')[-1], 'GITHUB_OUTPUT': str(output)})
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
+                    if ok:
+                        self.assertEqual(dict(line.split('=', 1) for line in output.read_text().splitlines()),
+                                         {'build-name': '1.2.3', 'channel': 'mac-direct', 'release-ios': 'false',
+                                          'release-macos': 'false', 'release-android': 'false'})
+
+    def test_direct_mac_publication_requires_signed_notarized_artifacts(self):
+        jobs = self.workflows['release.yml']['jobs']
+        build = jobs['build-direct-mac']
+        self.assertNotIn('secrets.', json.dumps(build))
+        self.assertIn("github.event_name == 'release'", build['if'])
+        self.assertIn("inputs.channel == 'mac-direct'", build['if'])
+        self.assertIn('monkeymux-assets', build['needs'])
+        self.assertIn('macos-arm64 macos-x64', json.dumps(build))
+        signing = jobs['sign-direct-mac']
+        self.assertIn('build-direct-mac', signing['needs'])
+        self.assertIn('setup_monkeymux_signing', json.dumps(signing))
+        self.assertIn('package_direct_macos.py', json.dumps(signing))
+        publish = jobs['publish-direct-mac']
+        self.assertIn('sign-direct-mac', publish['needs'])
+        self.assertNotIn('actions/checkout', json.dumps(publish))
+        self.assertEqual(publish['steps'][0]['with']['name'], signing['steps'][-1]['with']['name'])
+        upload = publish['steps'][-1]['run']
+        self.assertLess(upload.index('gh attestation verify'), upload.index('gh release upload'))
+        self.assertIn('macos.sigstore.jsonl', upload)
+        self.assertNotIn('desktop.sigstore.jsonl', upload)
+
+    def test_desktop_releases_sign_both_windows_stages_and_attest_all_downloads(self):
+        jobs = self.workflows['release.yml']['jobs']
+        build = jobs['build-desktop']
+        self.assertEqual(build['if'], "github.event_name == 'release'")
+        self.assertIn('monkeymux-assets', build['needs'])
+        self.assertEqual({entry['platform'] for entry in build['strategy']['matrix']['include']},
+                         {'windows', 'linux'})
+        flutter = next(step for step in build['steps'] if step.get('uses', '').endswith('/flutter-setup'))
+        self.assertEqual(flutter['with']['flutter-version'], self.workflows['ci.yml']['env']['FLUTTER_VERSION'])
+        for target, previous in [('app', 'build-desktop'), ('setup', 'package-windows')]:
+            job = jobs['sign-windows-' + target]
+            self.assertEqual(job['uses'], './.github/workflows/sign-windows-desktop.yml')
+            self.assertIn(previous, job['needs'])
+            self.assertEqual(job['with']['target'], target)
+            self.assertEqual(job['with']['signing-environment'],
+                             '${{ needs.monkeymux-assets.outputs.windows-environment }}')
+        self.assertIn('sign-windows-app', jobs['package-windows']['needs'])
+        self.assertIn('sign-windows-setup', jobs['attest-desktop']['needs'])
+        self.assertIn('attest-desktop', jobs['upload-release-artifacts']['needs'])
+        self.assertIn('artifacts/desktop/*', jobs['upload-release-artifacts']['steps'][-1]['with']['files'])
+        attest = jobs['attest-desktop']['steps']
+        check = next(step for step in attest if step.get('name') == 'Require all four release packages')
+        with tempfile.TemporaryDirectory() as temp:
+            desktop = Path(temp) / 'desktop'
+            desktop.mkdir()
+            for suffix in ['linux-x64.AppImage', 'linux-amd64.deb', 'windows-x64.zip', 'windows-x64-setup.exe']:
+                (desktop / f'MonkeySSH-1.2.3-{suffix}').write_bytes(b'package')
+            for missing in [None, *desktop.iterdir()]:
+                if missing:
+                    missing.rename(Path(temp) / missing.name)
+                code = subprocess.run(['bash', '-ec', check['run']], cwd=temp,
+                                      env={**os.environ, 'VERSION': '1.2.3'}).returncode
+                self.assertEqual(code == 0, missing is None)
+                if missing:
+                    (Path(temp) / missing.name).rename(missing)
+
+    def test_release_signs_and_ships_the_updater_alongside_the_app(self):
+        jobs = self.workflows['release.yml']['jobs']
+        steps = jobs['build-desktop']['steps']
+        updater = next(s for s in steps if s.get('working-directory') == 'desktop/updater')
+        self.assertIn('main.current=$VERSION', updater['run'])
+        self.assertIn('MONKEYSSH_DESKTOP_UPDATES=true', json.dumps(steps))
+        upload = next(s for s in steps if s.get('with', {}).get('name') == 'windows-app-unsigned')
+        self.assertEqual(set(upload['with']['path'].splitlines()), {
+            'build/desktop/windows/monkeyssh.exe', 'build/desktop/windows/monkeyssh-update.exe'})
+        self.assertIn('monkeyssh-update.exe', json.dumps(jobs['package-windows']))
+        signer = self.workflows['sign-windows-desktop.yml']['jobs']['sign']
+        self.assertIn('monkeyssh-update.exe', json.dumps(signer['steps']))
+
+    def test_desktop_releases_regenerate_production_plugin_registrants(self):
+        steps = self.workflows['release.yml']['jobs']['build-desktop']['steps']
+        builds = [s['run'] for s in steps if 'flutter build' in s.get('run', '')]
+        self.assertEqual(len(builds), 1)
+        builds.append((ROOT / 'scripts/build_direct_macos.sh').read_text())
+        for script in builds:
+            self.assertIn('--release', script)
+            self.assertNotIn('--no-pub', script)
+
+    def test_desktop_signer_runs_without_a_checkout_or_cache(self):
+        job = self.workflows['sign-windows-desktop.yml']['jobs']['sign']
+        self.assertIn("github.event_name == 'release'", job['if'])
+        self.assertIn('windows-signing-review', job['if'])
+        self.assertEqual(job['permissions'], {'id-token': 'write'})
+        actions = [step['uses'].split('@')[0] for step in job['steps'] if 'uses' in step]
+        self.assertEqual(actions, ['actions/download-artifact', 'azure/login',
+                                   'azure/artifact-signing-action', 'actions/upload-artifact'])
+        signer, = [step for step in job['steps'] if step.get('uses', '').startswith('azure/artifact-signing-action@')]
+        self.assertFalse(signer['with']['cache-dependencies'])
+        self.assertEqual(signer['with']['timestamp-digest'], 'SHA256')
+        verify = job['steps'][-2]['run']
+        for field in ['Get-AuthenticodeSignature', 'TimeStamperCertificate', 'PUBLISHER', 'Valid']:
+            self.assertIn(field, verify)
+
     def test_only_distribution_jobs_can_sign_monkeymux(self):
         name = 'monkeymux-release-assets.yml'
         callers = {filename: job for filename, workflow in self.workflows.items()

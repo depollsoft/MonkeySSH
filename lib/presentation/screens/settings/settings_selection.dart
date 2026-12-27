@@ -120,6 +120,9 @@ enum SettingsControl {
   /// Diagnostics log.
   diagnostics,
 
+  /// Desktop release checks.
+  desktopUpdates,
+
   /// App version & licenses.
   about,
 }

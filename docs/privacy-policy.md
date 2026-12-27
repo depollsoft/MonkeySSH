@@ -12,6 +12,16 @@ When you connect to a server, your device sends the information required by SSH,
 
 Saved credentials and private keys are stored locally using platform security features where available. MonkeySSH supports PIN and biometric app unlock to help protect local app data. You are responsible for the servers, accounts, and keys you add to the app.
 
+## Desktop updates
+
+MonkeySSH Direct for Mac and the Windows and Linux builds from GitHub Releases
+check GitHub for a stable release
+by default. GitHub and its download providers see the network address and the
+requested release files. When verifying a download, the updater also requests
+public signing metadata from Sigstore. No saved hosts, SSH credentials, session
+content or account identifiers are sent. Turn off future automatic checks in
+**Settings → About**. You can still check and update manually.
+
 ## Nearby sync
 
 If you enable nearby sync, MonkeySSH advertises a temporary service name and port
@@ -19,7 +29,12 @@ on your local network while the app is open and unlocked. Devices on that networ
 can see the advertisement, network addresses and any local host name published by the operating system. Paired devices exchange encrypted
 copies of hosts, passwords, SSH keys and passphrases, snippets, folders, forwarding
 rules and their change history directly. Each group member can read and change
-those records. MonkeySSH operates no relay or storage for this feature.
+those records. Paired devices also share Pro access. They exchange a group-specific
+device identifier, a revision number and the remaining time for shared access.
+They do not exchange store receipts, payment details or account identifiers.
+While library sync is paused for lack of Pro, paired devices can still discover
+each other and check for renewed access. MonkeySSH operates no relay or storage
+for this feature.
 
 When you preview a group, the joining device receives encrypted copies from
 responding members to compare the libraries locally. It sends none of its

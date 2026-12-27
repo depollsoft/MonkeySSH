@@ -40,10 +40,19 @@ void registerWidgetPublicKeyShareSheetTests() {
           .setMockMethodCallHandler(SystemChannels.platform, null),
     );
 
-    Future<void> pump(WidgetTester tester, SshKey key) async {
+    Future<void> pump(
+      WidgetTester tester,
+      SshKey key, {
+      bool forWindowsHost = false,
+    }) async {
       await tester.pumpWidget(
         MaterialApp(
-          home: Scaffold(body: PublicKeyShareSheet(sshKey: key)),
+          home: Scaffold(
+            body: PublicKeyShareSheet(
+              sshKey: key,
+              forWindowsHost: forWindowsHost,
+            ),
+          ),
         ),
       );
       await tester.pumpAndSettle();
@@ -89,6 +98,24 @@ void registerWidgetPublicKeyShareSheetTests() {
       expect(find.text('ssh-unknown AAAA'), findsOneWidget);
       expect(find.text('Share Install Command'), findsNothing);
       expect(find.text('Copy Command'), findsNothing);
+    });
+
+    testWidgets('Windows host hides POSIX install commands and shares key', (
+      tester,
+    ) async {
+      await pump(tester, _key(), forWindowsHost: true);
+
+      expect(
+        find.textContaining('administrators_authorized_keys'),
+        findsOneWidget,
+      );
+      expect(find.text('Share Install Command'), findsNothing);
+      expect(find.text('Copy Command'), findsNothing);
+      expect(find.text('Share Key'), findsOneWidget);
+
+      await tester.tap(find.text('Copy Key'));
+      await tester.pump();
+      expect(clipboard, ['$_publicKey Phone-key']);
     });
   });
 }
