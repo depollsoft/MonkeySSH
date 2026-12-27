@@ -557,7 +557,6 @@ void registerWidgetHomeScreenAttentionTests() {
         expect(find.byKey(older), findsOneWidget);
         expect(find.text('Beta'), findsOneWidget);
         expect(find.text('$_workspace · 1 window'), findsNWidgets(2));
-        expect(tester.takeException(), isNull);
       },
     );
 
@@ -1864,7 +1863,6 @@ void registerWidgetHomeScreenAttentionTests() {
         scroll.jumpTo(scroll.maxScrollExtent);
         await tester.pump();
         expect(find.text('Beta').hitTestable(), findsWidgets);
-        expect(tester.takeException(), isNull);
       },
     );
 

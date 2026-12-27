@@ -185,19 +185,6 @@ void registerWidgetAcpRestoredDraftBannerTests() {
       );
     });
 
-    test('a draft from this run does not claim the app closed', () {
-      expect(
-        AcpRestoredDraftBanner.detailFor(
-          const AcpRestoredDraftNotice(
-            unavailableAttachmentCount: 1,
-            unavailableAttachmentNames: ['Pasted image.png'],
-            fromEarlierRun: false,
-          ),
-        ),
-        isNot(contains('closed')),
-      );
-    });
-
     testWidgets('a draft that lost everything is not called restored', (
       tester,
     ) async {

@@ -4,6 +4,10 @@ name: Package MonkeyMux for distribution
 # arbitrary source refs in build-deploy.yml and never enter this workflow.
 on:
   workflow_call:
+    outputs:
+      windows-environment:
+        description: Windows signing environment authorized for this release
+        value: ${{ jobs.sign-windows.outputs.signing-environment }}
     secrets:
       MATCH_GIT_URL:
         required: true
@@ -118,7 +122,7 @@ jobs:
           path: ${{ runner.temp }}/signed-monkeymux
           key: monkeymux-developer-id-v1-${{ steps.monkeymux-fingerprint.outputs.value }}-${{ hashFiles('scripts/sign_monkeymux_assets.py') }}
 
-      - uses: ruby/setup-ruby@v1.345.0
+      - uses: ruby/setup-ruby@v1.353.0
         if: vars.MONKEYMUX_DEVELOPER_ID == 'true' && steps.signed.outputs.cache-hit != 'true'
         with:
           ruby-version: '3.3'

@@ -28,6 +28,9 @@ func newLoadBackpressureClient(t *testing.T, bridge *acpBridge) (*acpBridgeClien
 		done:      make(chan struct{}),
 		room:      make(chan struct{}, 1),
 		displaced: make(chan struct{}),
+		// Such a writer flushes every frame, so without a reader it blocks on
+		// the first one instead of taking more.
+		leaseAware: true,
 	}
 	bridge.mu.Lock()
 	bridge.clients[client.id] = client
@@ -35,6 +38,33 @@ func newLoadBackpressureClient(t *testing.T, bridge *acpBridge) (*acpBridgeClien
 	bridge.mu.Unlock()
 	go bridge.writeClient(client)
 	return client, clientConn
+}
+
+// fillLoadQueues leaves every client, none of which reads, at the high-water
+// mark. Each writer first takes a frame and blocks on it: one that took its
+// first frame later would bring its queue back below the mark.
+func fillLoadQueues(t *testing.T, bridge *acpBridge, update json.RawMessage, clients ...*acpBridgeClient) {
+	t.Helper()
+	publish := func() {
+		if !bridge.publish("output", update, "", nil) {
+			t.Fatal("publish failed")
+		}
+	}
+	publish()
+	deadline := time.Now().Add(10 * time.Second)
+	for _, client := range clients {
+		for client.lastTaken.Load() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("a client's writer never took a frame")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	for _, client := range clients {
+		for len(client.send) < acpLoadQueueHighWater {
+			publish()
+		}
+	}
 }
 
 func writeLoadReplay(output *io.PipeWriter, count int) {
@@ -163,13 +193,7 @@ func TestAcpHistoryLoadExpiresStalledClientsTogether(t *testing.T) {
 		clients = append(clients, client)
 	}
 	update := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}`)
-	for _, client := range clients {
-		for len(client.send) < acpLoadQueueHighWater {
-			if !bridge.publish("output", update, "", nil) {
-				t.Fatal("publish failed")
-			}
-		}
-	}
+	fillLoadQueues(t, bridge, update, clients...)
 
 	started := time.Now()
 	bridge.waitForLoadClients(update)
@@ -194,11 +218,7 @@ func TestAcpHistoryLoadDoesNotHoldBackRequests(t *testing.T) {
 	bridge.loadClientStall = time.Minute
 	client, _ := newLoadBackpressureClient(t, bridge)
 	update := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}`)
-	for len(client.send) < acpLoadQueueHighWater {
-		if !bridge.publish("output", update, "", nil) {
-			t.Fatal("publish failed")
-		}
-	}
+	fillLoadQueues(t, bridge, update, client)
 
 	stdout, output := io.Pipe()
 	defer output.Close()

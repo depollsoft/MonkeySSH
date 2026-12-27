@@ -24,10 +24,15 @@ void main() {
         final barrier =
             '''
 param([string]\$name)
-[IO.File]::WriteAllText(${powerShellSingleQuote(root.path)} + '/' + \$name + '.ready','');
-\$until=[DateTime]::UtcNow.AddSeconds(3);
+\$ready = ${powerShellSingleQuote(root.path)} + '/' + \$name + '.ready';
+[IO.File]::WriteAllText(\$ready, '');
+\$until=[DateTime]::UtcNow.AddSeconds(12);
 while (@(Get-ChildItem -LiteralPath ${powerShellSingleQuote(root.path)} -Filter '*.ready').Count -lt 2) {
-  if ([DateTime]::UtcNow -gt \$until) { exit 1 }; Start-Sleep -Milliseconds 20;
+  if ([DateTime]::UtcNow -gt \$until) {
+    Remove-Item -LiteralPath \$ready -ErrorAction SilentlyContinue;
+    exit 1;
+  };
+  Start-Sleep -Milliseconds 20;
 }; Write-Output '1.2.3'; exit 0;
 ''';
         final gate = File('${root.path}/barrier.ps1');
@@ -59,6 +64,12 @@ while (@(Get-ChildItem -LiteralPath ${powerShellSingleQuote(root.path)} -Filter 
           '\$env:Path=${powerShellSingleQuote(root.path)} + [IO.Path]::PathSeparator + \$env:Path;'
           '${metadata ? r"$env:NPM_CONFIG_REGISTRY='https://npm.internal.test';" : ''}',
         );
+        // Under parallel Windows CI load, cold-starting two nested
+        // powershell.exe processes can exceed the 5s production probe cap;
+        // widen it in the test script so the concurrency barrier decides
+        // pass/fail instead of VM startup jitter.
+        expect(script, contains('WaitForExit(5000)'));
+        script = script.replaceAll('WaitForExit(5000)', 'WaitForExit(15000)');
         if (!Platform.isWindows) {
           script = '\$env:Path=\$env:PATH; $script';
           // .NET process startup uses the case-sensitive Unix PATH variable.
@@ -82,7 +93,7 @@ while (@(Get-ChildItem -LiteralPath ${powerShellSingleQuote(root.path)} -Filter 
           'Bypass',
           '-File',
           probeFile.path,
-        ]).timeout(const Duration(seconds: 30));
+        ]).timeout(const Duration(seconds: 40));
         expect(result.exitCode, 0, reason: '${result.stderr}');
         if (metadata) {
           final values = parseAgentMetadataProbeOutput(result.stdout as String);
@@ -104,6 +115,7 @@ while (@(Get-ChildItem -LiteralPath ${powerShellSingleQuote(root.path)} -Filter 
       },
       skip: ps == null,
       tags: ['windows-ci'],
+      timeout: const Timeout(Duration(seconds: 45)),
     );
   }
 

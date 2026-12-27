@@ -25,6 +25,8 @@
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.widgetkit-extension</string>
 	</dict>
+	<key>MonkeySSHPushKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)$(MONKEYSSH_APP_BUNDLE_ID).push</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 </dict>

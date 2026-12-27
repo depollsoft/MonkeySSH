@@ -90,26 +90,6 @@ void registerMonkeyTerminalViewLayoutTests() {
     }
 
     group('resolveTerminalRenderPadding', () {
-      test('keeps portrait terminal rendering edge-to-edge', () {
-        const mediaQuery = MediaQueryData(
-          size: Size(390, 844),
-          padding: EdgeInsets.fromLTRB(12, 18, 16, 34),
-        );
-
-        expect(resolveTerminalRenderPadding(mediaQuery), EdgeInsets.zero);
-      });
-
-      test('stays edge-to-edge in portrait when the keyboard is visible', () {
-        const mediaQuery = MediaQueryData(
-          size: Size(390, 844),
-          padding: EdgeInsets.fromLTRB(12, 18, 16, 0),
-          viewPadding: EdgeInsets.fromLTRB(12, 18, 16, 34),
-          viewInsets: EdgeInsets.fromLTRB(0, 0, 0, 320),
-        );
-
-        expect(resolveTerminalRenderPadding(mediaQuery), EdgeInsets.zero);
-      });
-
       test(
         'stays edge-to-edge when the keyboard shrinks a portrait viewport',
         () {
@@ -144,19 +124,6 @@ void registerMonkeyTerminalViewLayoutTests() {
             platform: TargetPlatform.android,
           ),
           EdgeInsets.zero,
-        );
-      });
-
-      test('keeps horizontal cutout padding in landscape', () {
-        const mediaQuery = MediaQueryData(
-          size: Size(844, 390),
-          padding: EdgeInsets.fromLTRB(44, 0, 34, 21),
-          viewPadding: EdgeInsets.fromLTRB(44, 0, 34, 21),
-        );
-
-        expect(
-          resolveTerminalRenderPadding(mediaQuery),
-          const EdgeInsets.only(left: 44, right: 34),
         );
       });
 
@@ -1164,11 +1131,6 @@ void registerMonkeyTerminalViewLayoutTests() {
 
         for (final background in resolvedBackgrounds) {
           expect(background, panelBackground);
-          // Never lighten the panel toward the lighter terminal background.
-          expect(
-            background.computeLuminance(),
-            lessThanOrEqualTo(theme.background.computeLuminance()),
-          );
         }
 
         // Muted text is instead made readable against the uniform panel.

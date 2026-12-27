@@ -87,6 +87,97 @@ const iosTicket = sealTicket(keys, {
   platform: "ios",
 });
 
+const liveActivityToken = "ac".repeat(64);
+const activityTicket = sealTicket(keys, {
+  target: { fid },
+  deviceId: "dev_test_device_00001",
+  issuedAt: 1760000000,
+  platform: "ios",
+  liveActivityToken,
+});
+
+test("iOS mirrors accepted alerts silently with only the encrypted payload", async () => {
+  for (const kind of ["permission", "input", "finished", "alert", "test", "clear"]) {
+    const h = harness();
+    const response = await handlePushNotify(post({ ...valid, kind, ticket: activityTicket }), h.deps);
+    assert.equal(response.status, 202);
+    assert.equal(h.sent[0].apns?.liveActivityToken, undefined);
+    if (kind === "test" || kind === "clear") {
+      assert.equal(h.sent.length, 1);
+      continue;
+    }
+    assert.equal(h.sent.length, 2);
+    assert.deepEqual(h.sent[1], {
+      fid,
+      apns: {
+        liveActivityToken,
+        headers: {
+          "apns-push-type": "liveactivity",
+          "apns-priority": "5",
+          "apns-expiration": "1760000300",
+        },
+        payload: {
+          aps: {
+            timestamp: 1760000000,
+            event: "update",
+            "stale-date": 1760000300,
+            "content-state": { payload, updatedAt: 1760000000 },
+          },
+        },
+      },
+    });
+    assertLogsClean(h.logs);
+    assert.ok(!JSON.stringify(h.logs).includes(liveActivityToken));
+  }
+});
+
+test("an invalid activity token never retires the device or retries the alert", async () => {
+  const h = harness();
+  const response = await handlePushNotify(post({ ...valid, ticket: activityTicket }), {
+    ...h.deps,
+    send: async (message) => {
+      if (message.apns?.liveActivityToken) {
+        throw { code: "messaging/installation-id-not-registered", message: liveActivityToken };
+      }
+      return h.deps.send(message);
+    },
+  });
+  assert.equal(response.status, 202);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.logs[0].outcome, "activity_update_failed");
+  assert.ok(!JSON.stringify(h.logs).includes(liveActivityToken));
+});
+
+test("a slow or rejected alert never triggers a second send", async () => {
+  for (const reject of [true, false]) {
+    const h = harness();
+    let now = 1760000000;
+    let sends = 0;
+    const response = await handlePushNotify(post({ ...valid, ticket: activityTicket }), {
+      ...h.deps,
+      nowSeconds: () => now,
+      send: async () => {
+        sends++;
+        if (reject) throw { code: "messaging/unavailable" };
+        now += 7;
+      },
+    });
+    assert.equal(sends, 1);
+    assert.equal(response.status, reject ? 503 : 202);
+  }
+});
+
+test("the activity expires before the ordinary ticket", async () => {
+  const h = harness();
+  const response = await handlePushNotify(post({ ...valid, ticket: activityTicket }), {
+    ...h.deps,
+    nowSeconds: () => 1760000000 + 8 * 3600,
+  });
+  assert.equal(response.status, 202);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].apns?.headers?.["apns-push-type"], "alert");
+});
+
 test("a valid event is sent and answered with 202", async () => {
   const h = harness();
   const response = await handlePushNotify(post(valid), h.deps);

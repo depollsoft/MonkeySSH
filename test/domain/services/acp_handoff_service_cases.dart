@@ -1381,8 +1381,183 @@ void registerDomainServicesAcpHandoffServiceTests() {
           (params['prompt']! as List).cast<Map<String, Object?>>(),
       ];
 
-      test('prepends context on the first non-slash prompt and keeps it across '
-          'non-reset slash commands', () async {
+      test('stopping a Codex skill keeps the delivered conversation', () async {
+        var promptCount = 0;
+        final env = await startWithHandoff(
+          sampleHandoff,
+          onRequest: (transport, id, method, params) {
+            switch (method) {
+              case 'initialize':
+                transport.reply(id, const {
+                  'protocolVersion': 2,
+                  'info': {'name': 'codex-acp', 'version': '2.5.0'},
+                  'capabilities': <String, Object?>{},
+                });
+              case 'session/new':
+                transport.reply(id, const {
+                  'sessionId': 'codex-chat',
+                  'availableCommands': [
+                    {'name': r'$doit', 'description': 'Do the task'},
+                    {'name': 'model', 'description': 'Change the model'},
+                  ],
+                });
+              case 'session/prompt':
+                if (++promptCount == 1) {
+                  transport.reply(id, const {'stopReason': 'end_turn'});
+                  return true;
+                }
+                // Codex echoes the inserted prompt before acknowledging it.
+                transport
+                  ..notify('session/update', {
+                    'sessionId': params['sessionId'],
+                    'update': {
+                      'sessionUpdate': 'user_message',
+                      'messageId': 'prompt-1',
+                      'content': params['prompt'],
+                    },
+                  })
+                  ..reply(id, const {'messageId': 'prompt-1'});
+              default:
+                return false;
+            }
+            return true;
+          },
+        );
+        final wire = env.conn.transports[env.key.bridgeId]!;
+        const control = AcpTextContent('/model other');
+        await env.mgr.prompt(env.key, const [control]);
+        expect(sentPromptBlocks(wire).single, [control.toJson()]);
+        const task = AcpTextContent(r'/$doit fix it');
+        final turn = env.mgr.prompt(env.key, const [task]);
+        await _pump();
+        expect(sentPromptBlocks(wire).last, [
+          AcpTextContent(sampleHandoff.note).toJson(),
+          task.toJson(),
+        ]);
+        wire.notify('session/update', {
+          'sessionId': env.key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'answer',
+            'content': {'type': 'text', 'text': 'Working on it'},
+          },
+        });
+        await _pump();
+        await env.mgr.cancelPrompt(env.key);
+        wire.notify('session/update', {
+          'sessionId': env.key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'state_update',
+            'state': 'idle',
+            'stopReason': 'cancelled',
+          },
+        });
+        await turn;
+        final stopped = env.mgr.state.byKeyValue(env.key.value)!;
+        expect(stopped.lastStopReason?.value, 'cancelled');
+        expect(stopped.pendingHandoffContext, isNull);
+        final messages = stopped.timeline.entries.whereType<AcpMessageEntry>();
+        final users = messages.where(
+          (entry) => entry.role == AcpMessageRole.user,
+        );
+        expect(users, hasLength(2));
+        final prompt = users.last;
+        final parsed = parseAcpHandoffContextBlocks(prompt.content)!;
+        expect(parsed.contextBody, contains('Check parser'));
+        expect(parsed.userBlocks.single.toJson(), task.toJson());
+      });
+
+      test(
+        'a v2 cancellation before insertion keeps the note for retry',
+        () async {
+          final env = await startWithHandoff(
+            sampleHandoff,
+            onRequest: (transport, id, method, params) {
+              if (method == 'initialize') {
+                transport.reply(id, const {
+                  'protocolVersion': 2,
+                  'info': {'name': 'codex-acp', 'version': '2.5.0'},
+                  'capabilities': <String, Object?>{},
+                });
+                return true;
+              }
+              if (method != 'session/prompt' ||
+                  sentPromptBlocks(transport).length > 1) {
+                return false;
+              }
+              transport.replyError(id, -32800, 'Cancelled before insertion');
+              return true;
+            },
+          );
+          final wire = env.conn.transports[env.key.bridgeId]!;
+          final result = await env.mgr.prompt(env.key, const [
+            AcpTextContent('/doit start'),
+          ]);
+          expect(result.stopReason.value, 'cancelled');
+          final stopped = env.mgr.state.byKeyValue(env.key.value)!;
+          expect(stopped.pendingHandoffContext, sampleHandoff);
+          expect(
+            stopped.timeline.entries.whereType<AcpMessageEntry>(),
+            isEmpty,
+          );
+
+          const retry = AcpTextContent('Try again');
+          await env.mgr.prompt(env.key, const [retry]);
+          expect(sentPromptBlocks(wire).last, [
+            AcpTextContent(sampleHandoff.note).toJson(),
+            retry.toJson(),
+          ]);
+          final retried = env.mgr.state.byKeyValue(env.key.value)!;
+          expect(retried.pendingHandoffContext, isNull);
+          expect(
+            retried.timeline.entries.whereType<AcpMessageEntry>(),
+            hasLength(1),
+          );
+        },
+      );
+
+      test('a cancelled v1 prompt does not send its context twice', () async {
+        final env = await startWithHandoff(
+          sampleHandoff,
+          onRequest: (transport, id, method, params) {
+            if (method != 'session/prompt' ||
+                sentPromptBlocks(transport).length > 1) {
+              return false;
+            }
+            transport.replyError(id, -32800, 'Cancelled');
+            return true;
+          },
+        );
+        final wire = env.conn.transports[env.key.bridgeId]!;
+        await env.mgr.prompt(env.key, const [AcpTextContent('Start')]);
+        final stopped = env.mgr.state.byKeyValue(env.key.value)!;
+        final prompt = stopped.timeline.entries
+            .whereType<AcpMessageEntry>()
+            .single;
+        expect(
+          parseAcpHandoffContextBlocks(prompt.content)?.contextBody,
+          contains('Check parser'),
+        );
+        const next = AcpTextContent('What did you find?');
+        await env.mgr.prompt(env.key, const [next]);
+        expect(sentPromptBlocks(wire).last, [next.toJson()]);
+      });
+
+      test('unadvertised /help and /model reach Codex as prompts', () async {
+        for (final text in ['/help with the bug', '/model the fix']) {
+          final env = await startWithHandoff(sampleHandoff);
+          final wire = env.conn.transports[env.key.bridgeId]!;
+          final task = AcpTextContent(text);
+          await env.mgr.prompt(env.key, [task]);
+          expect(sentPromptBlocks(wire).single, [
+            AcpTextContent(sampleHandoff.note).toJson(),
+            task.toJson(),
+          ]);
+        }
+      });
+
+      test('prepends context on the first task and keeps it across '
+          'control commands', () async {
         final env = await startWithHandoff(sampleHandoff);
         final wire = env.conn.transports[env.key.bridgeId]!;
         expect(
@@ -1390,8 +1565,8 @@ void registerDomainServicesAcpHandoffServiceTests() {
           sampleHandoff,
         );
 
-        // Non-reset slash command goes through as-is and keeps context armed.
-        await env.mgr.prompt(env.key, const [AcpTextContent('/help')]);
+        // A control command goes through as-is and keeps context armed.
+        await env.mgr.prompt(env.key, const [AcpTextContent('/status')]);
         expect(
           env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
           sampleHandoff,
@@ -1411,7 +1586,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
 
         final prompts = sentPromptBlocks(wire);
         expect(prompts, hasLength(3));
-        expect(prompts[0], [const AcpTextContent('/help').toJson()]);
+        expect(prompts[0], [const AcpTextContent('/status').toJson()]);
         expect(prompts[1], [
           AcpTextContent(sampleHandoff.note).toJson(),
           const AcpTextContent('Continue fixing it').toJson(),
@@ -1532,7 +1707,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
 
       test('keeps queued prompts local on shared-queue bridges until pending '
           'handoff context is delivered', () async {
-        Completer<void>? releaseHelp;
+        Completer<void>? releaseStatus;
         final env = await startWithHandoff(
           sampleHandoff,
           sharesQueue: true,
@@ -1540,10 +1715,10 @@ void registerDomainServicesAcpHandoffServiceTests() {
             if (method == 'session/prompt') {
               final blocks = (params['prompt']! as List)
                   .cast<Map<String, Object?>>();
-              if (blocks.length == 1 && blocks.single['text'] == '/help') {
-                releaseHelp = Completer<void>();
+              if (blocks.length == 1 && blocks.single['text'] == '/status') {
+                releaseStatus = Completer<void>();
                 unawaited(
-                  releaseHelp!.future.then((_) {
+                  releaseStatus!.future.then((_) {
                     transport.reply(id, const {'stopReason': 'end_turn'});
                   }),
                 );
@@ -1555,9 +1730,9 @@ void registerDomainServicesAcpHandoffServiceTests() {
         );
         final wire = env.conn.transports[env.key.bridgeId]!;
 
-        // Send /help, then queue the first real prompt while /help is active.
-        final helpFuture = env.mgr.prompt(env.key, const [
-          AcpTextContent('/help'),
+        // Send /status, then queue the first real prompt while /status is active.
+        final statusFuture = env.mgr.prompt(env.key, const [
+          AcpTextContent('/status'),
         ]);
         await _pump();
         final followUpFuture = env.mgr.prompt(env.key, const [
@@ -1573,15 +1748,15 @@ void registerDomainServicesAcpHandoffServiceTests() {
           isEmpty,
         );
 
-        releaseHelp!.complete();
-        await Future.wait([helpFuture, followUpFuture]);
+        releaseStatus!.complete();
+        await Future.wait([statusFuture, followUpFuture]);
 
         expect(
           env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
           isNull,
         );
         expect(sentPromptBlocks(wire), [
-          [const AcpTextContent('/help').toJson()],
+          [const AcpTextContent('/status').toJson()],
           [
             AcpTextContent(sampleHandoff.note).toJson(),
             const AcpTextContent('Continue fixing it').toJson(),

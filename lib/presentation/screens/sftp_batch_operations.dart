@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as path;
 
 import '../../app/theme.dart';
 import '../../domain/services/remote_file_service.dart';
+import 'sftp_browser_logic.dart';
 
 /// How one item in a batch ended.
 enum SftpBatchOutcome {
@@ -44,16 +47,21 @@ class SftpBatchReport {
     this.results, {
     this.firstError,
     this.cancelled = false,
+    this.warning,
   });
 
   /// Per-item results in the order the items were given.
   final List<SftpBatchItemResult> results;
 
-  /// The first failure, used for telemetry categories and diagnostics.
+  /// The failure that came first in time, used for telemetry categories and
+  /// diagnostics.
   final Object? firstError;
 
   /// Whether the user cancelled the batch.
   final bool cancelled;
+
+  /// A batch-wide warning that applies even after a successful publication.
+  final String? warning;
 
   /// Number of items that completed.
   int get doneCount =>
@@ -99,6 +107,32 @@ class SftpBatchItemSkipped implements Exception {
   String toString() => detail;
 }
 
+/// Most files a batch works on at once.
+///
+/// Each file costs one or more round trips however small it is, so on a
+/// distant server one at a time is mostly waiting.
+const sftpBatchWidth = 16;
+
+/// Most bytes of files a batch transfers at once. More hardly saves time, but
+/// has a terminal on the same connection wait longer for its turn. Larger
+/// files go one at a time, since each already fills the connection by itself.
+const sftpBatchBytes = 2 * 1024 * 1024;
+
+/// An item of a batch that is being worked on.
+class _SftpBatchItem {
+  _SftpBatchItem(this.name, this.totalBytes);
+
+  final String name;
+  final int? totalBytes;
+  int bytes = 0;
+  bool finishes = false;
+
+  double get fraction => switch (totalBytes) {
+    final total? when total > 0 => (bytes / total).clamp(0.0, 1.0),
+    _ => 0.0,
+  };
+}
+
 /// Live state of a running batch for [SftpBatchProgressBar].
 class SftpBatchProgress extends ChangeNotifier {
   /// Creates progress for [total] items described by [verb], such as
@@ -123,58 +157,77 @@ class SftpBatchProgress extends ChangeNotifier {
   final bool indeterminate;
 
   final _cancelListeners = <VoidCallback>[];
-  int _index = 0;
+  // Items being worked on, the one that started first in front.
+  final _running = <int, _SftpBatchItem>{};
+  int _started = 0;
   String? _currentName;
-  int? _currentBytes;
-  int? _currentTotalBytes;
+  double _fraction = 0;
   bool _cancelRequested = false;
-  bool _currentItemFinishes = false;
 
-  /// Zero-based index of the item in progress.
-  int get index => _index;
+  /// Number of items that ended. With one item at a time, this is the
+  /// zero-based index of the item in progress.
+  int get index => _started - _running.length;
 
-  /// Name of the item in progress.
+  /// Number of items in progress.
+  int get runningCount => _running.length;
+
+  /// Name of the item in progress; with several, of the one that started
+  /// first.
   String? get currentName => _currentName;
 
   /// Whether the user asked to stop.
   bool get cancelRequested => _cancelRequested;
 
-  /// Whether the current item runs to the end after Cancel, which then
-  /// stops the batch before the next item.
-  bool get currentItemFinishes => _currentItemFinishes;
+  /// Whether a current item runs to the end after Cancel, which then stops
+  /// the batch before the next item.
+  bool get currentItemFinishes => finishingCount > 0;
 
-  /// Overall completion between 0 and 1, counting bytes of the current item
-  /// when its size is known.
-  double get fraction {
-    if (total == 0) return 1;
-    final itemTotal = _currentTotalBytes;
-    final itemBytes = _currentBytes;
-    final itemFraction = itemTotal != null && itemTotal > 0 && itemBytes != null
-        ? (itemBytes / itemTotal).clamp(0.0, 1.0)
-        : 0.0;
-    return ((_index + itemFraction) / total).clamp(0.0, 1.0);
-  }
+  /// Number of items in progress that run to the end after Cancel.
+  int get finishingCount =>
+      _running.values.where((item) => item.finishes).length;
 
-  /// Marks item [index] named [name] as started.
+  /// Overall completion between 0 and 1, counting bytes of the current items
+  /// when their size is known. It never goes back, not even when an item has
+  /// to start over.
+  double get fraction => total == 0 ? 1 : _fraction;
+
+  /// Marks item [index] named [name] as started. Items start in order, and
+  /// each one counts as running until [end].
   void start(int index, String name, {int? totalBytes}) {
-    _index = index;
-    _currentName = name;
-    _currentBytes = 0;
-    _currentTotalBytes = totalBytes;
-    _currentItemFinishes = false;
+    _started = math.max(_started, index + 1);
+    _running[index] = _SftpBatchItem(name, totalBytes);
+    _changed();
+  }
+
+  /// Marks item [index] as ended, or as given up when [cancelled].
+  void end(int index, {bool cancelled = false}) {
+    _running.remove(index);
+    if (cancelled) _started--;
+    _changed();
+  }
+
+  /// Marks item [index], or the current item, as one that Cancel must not
+  /// interrupt, such as an upload writing over a file that already existed.
+  void finishCurrentItem({int? index}) {
+    _running[index ?? _running.keys.lastOrNull]?.finishes = true;
     notifyListeners();
   }
 
-  /// Marks the current item as one that Cancel must not interrupt, such as
-  /// an upload writing over a file that already existed.
-  void finishCurrentItem() {
-    _currentItemFinishes = true;
-    notifyListeners();
+  /// Records bytes moved for item [index], or for the current item.
+  void updateBytes(int bytes, {int? index}) {
+    final item = index == null ? _running.values.lastOrNull : _running[index];
+    if (item == null) return;
+    item.bytes = bytes;
+    _changed();
   }
 
-  /// Records bytes moved for the current item.
-  void updateBytes(int bytes) {
-    _currentBytes = bytes;
+  void _changed() {
+    if (_running.isNotEmpty) _currentName = _running.values.first.name;
+    final done = _running.values.fold(
+      index.toDouble(),
+      (sum, item) => sum + item.fraction,
+    );
+    _fraction = math.max(_fraction, (done / total).clamp(0.0, 1.0));
     notifyListeners();
   }
 
@@ -200,10 +253,28 @@ class SftpBatchProgress extends ChangeNotifier {
   }
 }
 
-/// Runs [run] for each item in order and records per-item results.
+// No publication took place. Drain the pool before trying the original
+// request as an exclusive create. Never turn it into a replacement.
+class _NeedsExclusiveCreate implements Exception {
+  const _NeedsExclusiveCreate();
+}
+
+/// Runs [run] for each item and records per-item results in the order given.
 ///
-/// A cancellation marks the current and remaining items as skipped. With
-/// [stopOnFailure], the first failure skips the remaining items too.
+/// Items start in order, up to [width] at once. With [sizeOf], those running
+/// together stay within [sftpBatchBytes]; an item larger than that, or of
+/// unknown size, runs by itself. Enable [retryRefused] only for safe reads.
+/// A generic refusal during overlapping reads can mean too many open
+/// handles. Retry that read once with no other files running.
+/// If that works for any of those refused, the batch goes on with half as many
+/// at once.
+///
+/// Items that [clash] never run together, so that the one given first is done
+/// with before the other one starts.
+///
+/// A cancellation marks the interrupted and remaining items as skipped. With
+/// [stopOnFailure], the first failure skips the remaining items too. Either
+/// way, items that are running come to their own end first.
 Future<SftpBatchReport> runSftpBatch<T>({
   required List<T> items,
   required String Function(T item) nameOf,
@@ -211,68 +282,128 @@ Future<SftpBatchReport> runSftpBatch<T>({
   required SftpBatchProgress progress,
   bool stopOnFailure = false,
   String stoppedDetail = 'Not attempted',
+  int width = 1,
+  bool retryRefused = false,
+  int? Function(T item, int index)? sizeOf,
+  bool Function(T first, T second)? clash,
 }) async {
-  final results = <SftpBatchItemResult>[];
+  final results = List<SftpBatchItemResult?>.filled(items.length, null);
+  final running = <int, Future<void>>{};
+  // Items that wait for a second try by themselves.
+  final refused = <int>[];
+  var tooMany = false;
   Object? firstError;
   var cancelled = false;
-  void skipRest(int from, String detail) {
-    for (final item in items.skip(from)) {
-      results.add(
-        SftpBatchItemResult(
-          nameOf(item),
-          SftpBatchOutcome.skipped,
-          detail: detail,
-        ),
+  var stopped = false;
+  var limit = width;
+
+  int sizeAt(int index) =>
+      sizeOf == null ? 0 : sizeOf(items[index], index) ?? sftpBatchBytes + 1;
+  bool fits(int index) =>
+      running.isEmpty ||
+      (running.length < limit &&
+          running.keys.fold(sizeAt(index), (sum, i) => sum + sizeAt(i)) <=
+              sftpBatchBytes &&
+          !(clash != null &&
+              running.keys.any((i) => clash(items[i], items[index]))));
+
+  var next = 0;
+  Future<void> attempt(int index, {bool retry = false}) async {
+    // Width is only a ceiling. The byte budget can keep files serial.
+    // A peer either existed on entry or started before this attempt ended.
+    final hadPeer = running.isNotEmpty;
+    final name = nameOf(items[index]);
+    void record(
+      SftpBatchOutcome outcome, {
+      String? detail,
+      bool interrupted = false,
+    }) {
+      results[index] = SftpBatchItemResult(name, outcome, detail: detail);
+      progress.end(index, cancelled: interrupted);
+    }
+
+    progress.start(index, name);
+    try {
+      progress.throwIfCancelled();
+      // A long transfer may make progress for hours. Give even the last
+      // pipelined packet time on a slow link, but never wait indefinitely.
+      await SftpClient.withRequestTimeout(
+        const Duration(minutes: 2),
+        () => run(items[index], index),
       );
+      record(SftpBatchOutcome.done);
+    } on SftpBatchItemSkipped catch (skip) {
+      record(SftpBatchOutcome.skipped, detail: skip.detail);
+    } on Object catch (error) {
+      if (isSftpBatchCancellation(error) ||
+          (progress.cancelRequested &&
+              error is! SftpBatchItemFailure &&
+              error is! RemoteFileRefusedException)) {
+        cancelled = true;
+        record(
+          SftpBatchOutcome.skipped,
+          detail: 'Cancelled',
+          interrupted: true,
+        );
+      } else if (!retry &&
+          (error is _NeedsExclusiveCreate ||
+              (retryRefused &&
+                  (hadPeer || next > index + 1) &&
+                  error is SftpStatusError &&
+                  error.code == SftpStatusCode.failure))) {
+        refused.add(index);
+        progress.start(index, name);
+      } else {
+        firstError ??= error;
+        record(SftpBatchOutcome.failed, detail: describeSftpBatchError(error));
+        if (progress.cancelRequested) cancelled = true;
+        if (stopOnFailure) stopped = true;
+      }
     }
   }
 
-  for (var index = 0; index < items.length; index++) {
-    final item = items[index];
-    if (progress.cancelRequested) {
-      cancelled = true;
-      skipRest(index, 'Cancelled');
-      break;
-    }
-    progress.start(index, nameOf(item));
-    try {
-      await run(item, index);
-      results.add(SftpBatchItemResult(nameOf(item), SftpBatchOutcome.done));
-    } on SftpBatchItemSkipped catch (skip) {
-      results.add(
-        SftpBatchItemResult(
-          nameOf(item),
-          SftpBatchOutcome.skipped,
-          detail: skip.detail,
-        ),
-      );
-    } on Object catch (error) {
-      if (isSftpBatchCancellation(error) ||
-          (progress.cancelRequested && error is! SftpBatchItemFailure)) {
-        cancelled = true;
-        skipRest(index, 'Cancelled');
-        break;
-      }
-      firstError ??= error;
-      results.add(
-        SftpBatchItemResult(
-          nameOf(item),
-          SftpBatchOutcome.failed,
-          detail: describeSftpBatchError(error),
-        ),
-      );
-      if (progress.cancelRequested) {
-        cancelled = true;
-        skipRest(index + 1, 'Cancelled');
-        break;
-      }
-      if (stopOnFailure) {
-        skipRest(index + 1, stoppedDetail);
-        break;
+  for (;;) {
+    if (!stopped && !cancelled && !progress.cancelRequested) {
+      if (refused.isEmpty) {
+        if (next < items.length && fits(next)) {
+          final index = next++;
+          running[index] = attempt(index).whenComplete(() {
+            running.remove(index);
+          });
+          continue;
+        }
+      } else if (running.isEmpty) {
+        final index = refused.removeAt(0);
+        await attempt(index, retry: true);
+        tooMany |= results[index]?.outcome == SftpBatchOutcome.done;
+        if (refused.isEmpty && tooMany) {
+          limit = math.max(1, limit ~/ 2);
+          tooMany = false;
+        }
+        continue;
       }
     }
+    if (running.isEmpty) break;
+    await Future.any(running.values);
   }
-  return SftpBatchReport(results, firstError: firstError, cancelled: cancelled);
+
+  for (final index in refused) {
+    progress.end(index, cancelled: true);
+  }
+  if (progress.cancelRequested && results.contains(null)) cancelled = true;
+  return SftpBatchReport(
+    [
+      for (final (index, result) in results.indexed)
+        result ??
+            SftpBatchItemResult(
+              nameOf(items[index]),
+              SftpBatchOutcome.skipped,
+              detail: cancelled ? 'Cancelled' : stoppedDetail,
+            ),
+    ],
+    firstError: firstError,
+    cancelled: cancelled,
+  );
 }
 
 /// Whether [error] reports a user cancellation.
@@ -283,12 +414,13 @@ bool isSftpBatchCancellation(Object error) =>
 /// Short, path-free reason for a failed batch item.
 String describeSftpBatchError(Object error) => switch (error) {
   SftpBatchItemFailure(:final detail) => detail,
+  RemoteFileRefusedException(:final message) => message,
   SftpStatusError(code: SftpStatusCode.noSuchFile) => 'No longer exists',
   SftpStatusError(code: SftpStatusCode.permissionDenied) => 'Permission denied',
   SftpStatusError() => 'The server refused it',
   TimeoutException() => 'Timed out',
   FileSystemException() => 'Could not save it on this device',
-  SSHError() || SocketException() => 'Connection lost',
+  SSHError() || SftpAbortError() || SocketException() => 'Connection lost',
   _ => 'Failed',
 };
 
@@ -394,6 +526,350 @@ String reserveLocalExportPath(
     }
   }
 }
+
+/// A file that [downloadSftpFiles] saved, with its place in the batch.
+typedef SftpDownloadedFile = ({int index, File file, String displayName});
+
+/// Downloads [files] into [folder], several at once, and returns the saved
+/// ones in the order of [files].
+///
+/// Every file gets a platform-safe name of its own in the one folder:
+/// same-named files from two remote folders stay apart (the iOS share sheet
+/// and destination folders identify files by base name), and names holding
+/// `\\` or `:` cannot point outside it.
+Future<(SftpBatchReport, List<SftpDownloadedFile>)> downloadSftpFiles({
+  required SftpClient sftp,
+  required RemoteFileService service,
+  required List<RemoteFileSelection> files,
+  required String Function(RemoteFileSelection file) nameOf,
+  required Directory folder,
+  required SftpBatchProgress progress,
+}) async {
+  final saved = <int, File>{};
+  final report = await runSftpBatch<RemoteFileSelection>(
+    items: files,
+    nameOf: nameOf,
+    progress: progress,
+    width: sftpBatchWidth,
+    retryRefused: true,
+    sizeOf: (file, _) => file.sizeBytes,
+    run: (file, index) async {
+      progress
+        ..start(index, file.displayName, totalBytes: file.sizeBytes)
+        ..throwIfCancelled();
+      final local = File(reserveLocalExportPath(folder.path, file.displayName));
+      final cancelToken = RemoteFileDownloadCancelToken();
+      final removeCancel = progress.onCancel(cancelToken.cancel);
+      try {
+        await service.downloadFile(
+          sftp: sftp,
+          remotePath: file.remotePath,
+          localPath: local.path,
+          onProgress: (bytes) => progress.updateBytes(bytes, index: index),
+          cancelToken: cancelToken,
+        );
+        saved[index] = local;
+      } on Object {
+        try {
+          local.deleteSync();
+        } on FileSystemException {
+          // Temporary storage may already have removed it.
+        }
+        rethrow;
+      } finally {
+        removeCancel();
+      }
+    },
+  );
+  return (
+    report,
+    [
+      for (final (index, file) in files.indexed)
+        if (saved[index] case final local?)
+          (index: index, file: local, displayName: file.displayName),
+    ],
+  );
+}
+
+/// Moves [files] into the remote folder [destination], several at once and
+/// never onto a name that is taken there.
+Future<SftpBatchReport> moveSftpFiles({
+  required SftpClient sftp,
+  required List<RemoteFileSelection> files,
+  required String destination,
+  required SftpBatchProgress progress,
+}) {
+  Future<void> move(RemoteFileSelection file, int index) async {
+    if (parentSftpPath(file.remotePath) == destination) {
+      throw const SftpBatchItemSkipped('Already in this folder');
+    }
+    final target = joinRemotePath(destination, file.displayName);
+    if (await RemoteFileService.exists(sftp, target)) {
+      // posix-rename would replace it, so never rename onto a name.
+      throw const SftpBatchItemFailure(_nameTaken);
+    }
+    progress.throwIfCancelled();
+    try {
+      // Never fall back to an overwriting rename after a refusal.
+      await sftp.renameNoReplace(file.remotePath, target);
+    } on Object catch (error) {
+      if (progress.cancelRequested) {
+        throw SftpBatchItemFailure(describeSftpBatchError(error));
+      }
+      if (error is! SftpStatusError) rethrow;
+      if (await RemoteFileService.exists(sftp, target)) {
+        throw const SftpBatchItemFailure(_nameTaken);
+      }
+      rethrow;
+    }
+  }
+
+  return runSftpBatch<RemoteFileSelection>(
+    items: files,
+    nameOf: (file) => file.displayName,
+    progress: progress,
+    width: sftpBatchWidth,
+    // Two files that get one name both find it free if they ask at the same
+    // time, and one would replace the other.
+    clash: (first, second) =>
+        mayBeSameFileName(first.displayName, second.displayName),
+    run: move,
+  );
+}
+
+/// Uploads [files] into the remote folder [destination], up to [width] at
+/// once. The first failure stops the batch: the rest usually fail the same
+/// way, and a dropped connection would otherwise report every file.
+Future<SftpBatchReport> uploadSftpFiles({
+  required SftpClient sftp,
+  required RemoteFileService service,
+  required List<PlatformFile> files,
+  required String destination,
+  required SftpBatchProgress progress,
+  int width = sftpBatchWidth,
+}) async {
+  // Progress falls back to counting files for one of unknown size.
+  Future<int?> sizeOf(PlatformFile file) async {
+    try {
+      final value = await file.length();
+      return value != null && value >= 0 ? value : null;
+    } on Exception {
+      return null;
+    }
+  }
+
+  // Reject a stale size before a growing file can occupy another
+  // transfer's reservation. A shorter read must not publish a partial file.
+  Stream<List<int>> checkedStream(PlatformFile file, int? reserved) async* {
+    var read = 0;
+    const changed = RemoteFileRefusedException('The local file size changed.');
+    await for (final bytes in file.readAsByteStream()) {
+      read += bytes.length;
+      if (reserved != null && read > reserved) throw changed;
+      yield bytes;
+    }
+    if (reserved != null && read != reserved) throw changed;
+  }
+
+  var cleanupFailed = false;
+  var unconfirmed = false;
+  final sizes = await Future.wait(files.map(sizeOf));
+  // Only a hard link publishes the finished file without relying on a
+  // server's plain rename refusing existing names. Otherwise create one
+  // file at a time, exclusively. Never retry an uncertain publication.
+  var stage = false;
+  int? stagingOwner;
+  final createOnly = <int>{};
+  Object? setupFailure;
+  if (width > 1 && files.length > 1 && !progress.cancelRequested) {
+    try {
+      if (await withSftpOperationTimeout(sftp.supportsHardLink)) {
+        stagingOwner = await RemoteFileService.batchStagingOwner(
+          sftp,
+          destination,
+          checkCancelled: progress.throwIfCancelled,
+        );
+        stage = true;
+      }
+    } on RemoteFileRefusedException {
+      // Do not publish by path where another account can swap our names.
+      stage = false;
+    } on Object catch (error) {
+      setupFailure = error;
+    }
+  }
+  Future<void> upload(PlatformFile file, int index) async {
+    if (setupFailure case final failure?) return Future<void>.error(failure);
+    final stageNew = stage;
+    final totalBytes = sizes[index];
+    progress
+      ..start(index, file.name, totalBytes: totalBytes)
+      ..throwIfCancelled();
+    final remotePath = joinRemotePath(destination, file.name);
+    final found = await withSftpOperationTimeout(_statOrNull(sftp, remotePath));
+    progress.throwIfCancelled();
+    if (found != null) {
+      if (createOnly.contains(index)) {
+        throw const SftpBatchItemFailure(_nameTaken);
+      }
+      progress.finishCurrentItem(index: index);
+    }
+    final stagedPath = stageNew && found == null
+        ? joinRemotePath(
+            destination,
+            '.monkeyssh-upload-'
+            '${math.Random.secure().nextInt(1 << 32).toRadixString(16)}'
+            '${math.Random.secure().nextInt(1 << 32).toRadixString(16)}',
+          )
+        : null;
+    var publishing = false;
+    var wroteBytes = false;
+    try {
+      await service.uploadStream(
+        sftp: sftp,
+        remotePath: stagedPath ?? remotePath,
+        stream: checkedStream(file, totalBytes),
+        createOnly: found == null,
+        staging: stagedPath == null ? null : (owner: stagingOwner),
+        replacing: found,
+        beforeWrite: found == null ? progress.throwIfCancelled : null,
+        onProgress: (uploadedBytes) {
+          wroteBytes = uploadedBytes > 0;
+          if (found == null &&
+              (totalBytes == null || uploadedBytes < totalBytes)) {
+            progress.throwIfCancelled();
+          }
+          progress.updateBytes(uploadedBytes, index: index);
+        },
+      );
+      if (stagedPath != null) {
+        try {
+          if (!wroteBytes) progress.throwIfCancelled();
+          publishing = true;
+          try {
+            await sftp
+                .hardLink(stagedPath, remotePath)
+                .timeout(const Duration(seconds: 12));
+          } on SftpStatusError catch (error) {
+            if (error.code == SftpStatusCode.eof ||
+                error.code == SftpStatusCode.connectionLost ||
+                error.code == SftpStatusCode.noConnection) {
+              throw const RemoteUploadUnconfirmed();
+            }
+            rethrow;
+          } on Object {
+            throw const RemoteUploadUnconfirmed();
+          }
+        } on SftpStatusError catch (error) {
+          if (await withSftpOperationTimeout(
+            RemoteFileService.exists(sftp, remotePath),
+          )) {
+            throw const SftpBatchItemFailure(_nameTaken);
+          }
+          // Only definite rejections are safe to retry. A lost answer
+          // may mean the link already exists, even after a later deletion.
+          if (error.code == SftpStatusCode.opUnsupported ||
+              error.code == SftpStatusCode.permissionDenied) {
+            stage = false;
+            createOnly.add(index);
+            throw const _NeedsExclusiveCreate();
+          }
+          rethrow;
+        } finally {
+          try {
+            await withSftpOperationTimeout(sftp.remove(stagedPath));
+          } on Object {
+            // A successful publication still counts. Further files run
+            // serially to avoid accumulating hidden aliases.
+            cleanupFailed = true;
+            stage = false;
+          }
+        }
+      }
+    } on RemoteStagingOwnerMismatch {
+      // Nothing was written. Leave the untrusted name alone. All pending
+      // files must drain before trying a new, exclusive destination.
+      stage = false;
+      cleanupFailed = true;
+      createOnly.add(index);
+      throw const _NeedsExclusiveCreate();
+    } on RemoteUploadUnconfirmed {
+      unconfirmed = true;
+      rethrow;
+    } on RemoteFileRefusedException {
+      rethrow;
+    } on Object catch (error) {
+      if (!progress.cancelRequested || (found == null && !publishing)) rethrow;
+      throw SftpBatchItemFailure(describeSftpBatchError(error));
+    }
+  }
+
+  final report = await runSftpBatch<PlatformFile>(
+    items: files,
+    nameOf: (file) => file.name,
+    progress: progress,
+    stopOnFailure: true,
+    stoppedDetail: 'Not uploaded',
+    width: stage ? width : 1,
+    sizeOf: (_, index) => sizes[index],
+    // The later one of two files with one name replaces the earlier one.
+    clash: (first, second) =>
+        !stage || mayBeSameFileName(first.name, second.name),
+    run: upload,
+  );
+  if (!unconfirmed && !cleanupFailed) return report;
+  return SftpBatchReport(
+    report.results,
+    firstError: report.firstError,
+    cancelled: report.cancelled,
+    warning: [
+      if (unconfirmed) 'Upload unconfirmed. Reconnect and check the destination before retrying.',
+      if (cleanupFailed) 'Temporary files may remain. Check for hidden .monkeyssh-upload- files.',
+    ].join(' '),
+  );
+}
+
+const _nameTaken = 'A file with this name is already here';
+
+/// What is at [path] itself, or null if there is nothing.
+Future<SftpFileAttrs?> _statOrNull(SftpClient sftp, String path) async {
+  try {
+    return await sftp.stat(path, followLink: false);
+  } on SftpStatusError catch (error) {
+    if (error.code == SftpStatusCode.noSuchFile) return null;
+    rethrow;
+  }
+}
+
+/// Whether some host may take [first] and [second] for the same file name.
+///
+/// Many hosts ignore case. Some also ignore how an accented letter is encoded,
+/// invisible characters, or dots and spaces at the end, so names with any of
+/// that are taken for the same unless their digits differ. And Windows gives
+/// long names a second, short one, such as `NOTES~1.TXT`.
+bool mayBeSameFileName(String first, String second) {
+  if (first.toLowerCase() == second.toLowerCase()) return true;
+  if (_plainFileName.hasMatch(first) && _plainFileName.hasMatch(second)) {
+    return false;
+  }
+  if (_unclearFileName.hasMatch(first) || _unclearFileName.hasMatch(second)) {
+    return true;
+  }
+  String digits(String name) => name.replaceAll(_notDigits, '');
+  return digits(first) == digits(second);
+}
+
+// Only characters that hosts can take for no other than their own capital or
+// small letter, and no dot or space at the end: ASCII without `~`, Latin and
+// Cyrillic letters, kana, and Chinese and Korean characters.
+final _plainFileName = RegExp(
+  r'^[ -}\u00C0-\u00DE\u00E0-\u012F\u0134-\u013E\u0141-\u0148\u014A-\u017E'
+  r'\u0400-\u045F\u3041-\u3096\u30A1-\u30FA\u30FC\u4E00-\u9FFF'
+  r'\uAC00-\uD7A3]*(?<![. ])$',
+);
+// A short name, or digits that may stand for others.
+final _unclearFileName = RegExp(r'~|(?![0-9])\p{N}', unicode: true);
+final _notDigits = RegExp('[^0-9]+');
 
 /// Shows per-file results for a batch.
 Future<void> showSftpBatchResults(
@@ -638,12 +1114,16 @@ class SftpBatchProgressBar extends StatelessWidget {
                 ? progress.verb.toLowerCase()
                 : '${progress.verb.toLowerCase()} $position of ${progress.total}'
           : progress.currentItemFinishes
-          ? 'cancelling after this file'
+          ? progress.finishingCount > 1
+                ? 'cancelling after these files'
+                : 'cancelling after this file'
           : 'cancelling';
       return SftpBottomPanel(
         title: title,
         titleIsLive: true,
-        summary: progress.currentName ?? '',
+        summary: progress.runningCount > 1
+            ? '${progress.currentName} and ${progress.runningCount - 1} more'
+            : progress.currentName ?? '',
         summaryIsMachineText: true,
         actions: [
           if (progress.cancellable)

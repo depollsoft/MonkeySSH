@@ -10,6 +10,7 @@ import '../../../app/routes.dart';
 import '../../../app/theme.dart';
 import '../../../domain/models/monetization.dart';
 import '../../../domain/services/auth_service.dart';
+import '../../../domain/services/desktop_update_service.dart';
 import '../../../domain/services/diagnostics_log_service.dart';
 import '../../../domain/services/monetization_service.dart';
 import '../../../domain/services/nearby_sync_controller.dart';
@@ -473,6 +474,10 @@ class AboutSettingsBody extends ConsumerWidget {
             ),
           ),
         ),
+        if (supportsDesktopUpdates)
+          DesktopUpdateSettings(
+            service: ref.watch(desktopUpdateServiceProvider),
+          ).forSetting(SettingsControl.desktopUpdates),
         const SettingsSectionHeader(title: 'build & links'),
         SettingsGroupCard(
           children: [
@@ -576,4 +581,68 @@ class AboutSettingsBody extends ConsumerWidget {
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('GitHub URL copied')));
   }
+}
+
+/// Update controls for the signed Windows and Linux distributions.
+class DesktopUpdateSettings extends StatelessWidget {
+  /// Uses the same check and pending download as the startup check.
+  const DesktopUpdateSettings({required this.service, super.key});
+
+  /// Per-installation update controller.
+  final DesktopUpdateService service;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: service,
+    builder: (context, _) {
+      final status = service.status;
+      final pending = status == DesktopUpdateStatus.debian;
+      final actionable =
+          pending ||
+          status == DesktopUpdateStatus.idle ||
+          status == DesktopUpdateStatus.current ||
+          status == DesktopUpdateStatus.failed;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const SettingsSectionHeader(title: 'updates'),
+          SettingsGroupCard(
+            children: [
+              SwitchListTile(
+                title: const Text('Automatic updates'),
+                subtitle: const Text(
+                  'Check GitHub daily and download verified releases. Active sessions stay open.',
+                ),
+                value: service.automatic ?? true,
+                onChanged: service.automatic == null
+                    ? null
+                    : service.setAutomatic,
+              ),
+              ListTile(
+                leading: Icon(
+                  pending
+                      ? Icons.install_desktop_rounded
+                      : Icons.system_update_alt_rounded,
+                  size: 22,
+                ),
+                title: Text(
+                  pending
+                      ? 'Install update'
+                      : actionable
+                      ? 'Check for updates'
+                      : 'Update status',
+                ),
+                subtitle: Text(service.message),
+                onTap: !actionable
+                    ? null
+                    : pending
+                    ? service.installDebian
+                    : () => service.check(manual: true),
+              ),
+            ],
+          ),
+        ],
+      );
+    },
+  );
 }

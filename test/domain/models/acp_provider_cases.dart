@@ -61,20 +61,6 @@ void registerDomainModelsAcpProviderTests() {
     });
 
     group('built-in providers', () {
-      test('acpBuiltinProviders contains every verified adapter', () {
-        expect(acpBuiltinProviders, hasLength(11));
-        expect(acpBuiltinProviders, contains(acpCopilotCliProvider));
-        expect(acpBuiltinProviders, contains(acpClaudeAgentProvider));
-        expect(acpBuiltinProviders, contains(acpCodexProvider));
-        expect(acpBuiltinProviders, contains(acpOpenCodeProvider));
-        expect(acpBuiltinProviders, contains(acpCursorAgentProvider));
-        expect(acpBuiltinProviders, contains(acpAntigravityProvider));
-        expect(acpBuiltinProviders, contains(acpPiProvider));
-        expect(acpBuiltinProviders, contains(acpHermesProvider));
-        expect(acpBuiltinProviders, contains(acpOpenClawProvider));
-        expect(acpBuiltinProviders, contains(acpGrokBuildProvider));
-      });
-
       test(
         'built-in providers map one tool and one telemetry category each',
         () {

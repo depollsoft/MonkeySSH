@@ -78,6 +78,7 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
       _update('tool_call_update', {
         'toolCallId': 't1',
         'status': 'completed',
+        'capabilities': null,
         'content': [
           {'type': 'diff', 'path': '/a.dart', 'oldText': 'a', 'newText': 'b'},
           {
@@ -139,6 +140,21 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
         'data': base64.encode(utf8.encode('more\n')),
       }),
     ),
+    // A terminal whose start is not here, cut inside of a character.
+    (
+      null,
+      _update('terminal_output_chunk', {
+        'terminalId': 'cut',
+        'data': base64.encode([0x9F, 0x98]),
+      }),
+    ),
+    (
+      null,
+      _update('terminal_output_chunk', {
+        'terminalId': 'cut',
+        'data': base64.encode([0x80, 0x0A, 0xE2]),
+      }),
+    ),
     // A character the agent sent in three parts.
     for (final part in [
       [0x20, 0xF0, 0x9F],
@@ -157,6 +173,7 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
       _update('terminal_update', {
         'terminalId': 'v2',
         'exitStatus': {'exitCode': 0, 'signal': null},
+        'capabilities': null,
       }),
     ),
     (null, _update('plan', {'entries': <Object?>[]})),
@@ -172,6 +189,8 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
         'capabilities': {'fork': <String, Object?>{}, 'rewind': true},
       }),
     ),
+    // It does not say what the cursor grants.
+    (null, _update('cursor_update', {'cursorId': 'unsaid'})),
   ])
     (child, (builder, child) => builder.apply(update, childSessionId: child)),
   (
@@ -239,6 +258,7 @@ List<Object?> _shown(AcpToolCallEntry tool) => [
   tool.rawInput,
   tool.rawOutput,
   tool.canCancel,
+  tool.hasCapabilities,
   tool.parentToolCallId,
   tool.isSubagent,
   tool.meta,
@@ -320,7 +340,11 @@ void registerDomainModelsAcpTimelineRecordTests() {
       );
       expect(summary.body.isWhole, isTrue);
       expect(after.terminals, before.terminals);
-      expect(after.terminals.values.single.output, 'file\nmore\n \u{1F600}\n');
+      expect(after.terminals['v2']?.output, 'file\nmore\n \u{1F600}\n');
+      final cut = after.terminals['cut']!;
+      expect(cut.output, '\uFFFD\uFFFD\uFFFD\n');
+      expect(cut.strayBytes, [0x9F, 0x98, 0x80]);
+      expect(cut.pendingBytes, [0xE2]);
       expect(after.cursors, before.cursors);
       expect(after.userMessageAliases, before.userMessageAliases);
       expect(after.userMessageAliases, isNotEmpty);

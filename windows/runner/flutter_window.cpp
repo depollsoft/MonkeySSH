@@ -1,8 +1,49 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+
 #include "flutter_window.h"
+
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
 
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+// Friendly names can be localized or renamed. Use the IPv4 interface indices
+// that dart:io reports, and exclude tunnels and virtual switches.
+void RegisterNearbyInterfaces(flutter::BinaryMessenger* messenger) {
+  flutter::MethodChannel<> channel(messenger, "xyz.depollsoft.monkeyssh/nearby",
+                                   &flutter::StandardMethodCodec::GetInstance());
+  channel.SetMethodCallHandler([](const auto& call, auto result) {
+    if (call.method_name() != "lanInterfaces") {
+      result->NotImplemented();
+      return;
+    }
+    PMIB_IF_TABLE2 table = nullptr;
+    if (GetIfTable2(&table) != NO_ERROR) {
+      result->Error("unavailable");
+      return;
+    }
+    flutter::EncodableList indices;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+      const auto& row = table->Table[i];
+      if (row.OperStatus == IfOperStatusUp &&
+          row.InterfaceAndOperStatusFlags.HardwareInterface &&
+          (row.Type == IF_TYPE_ETHERNET_CSMACD || row.Type == IF_TYPE_IEEE80211)) {
+        indices.emplace_back(static_cast<int64_t>(row.InterfaceIndex));
+      }
+    }
+    FreeMibTable(table);
+    result->Success(flutter::EncodableValue(indices));
+  });
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -25,6 +66,7 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  RegisterNearbyInterfaces(flutter_controller_->engine()->messenger());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {

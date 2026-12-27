@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/acp_custom_providers_screen.dart';
+import 'package:monkeyssh/presentation/screens/acp_mcp_servers_screen.dart';
 
 import '../helpers/tooltip_finder.dart';
 
@@ -158,6 +159,31 @@ void main() {
     final stored = (await tester.runAsync(service.listCustomProviders))!;
     expect(stored.single.isCommandApproved, isTrue);
     expect(stored.single.fingerprint, expected.fingerprint);
+    await _unmount(tester);
+  });
+
+  testWidgets('MCP server fields never rewrite dashes or quotes', (
+    tester,
+  ) async {
+    await _pump(tester, db, home: const AcpMcpServerEditScreen());
+
+    void expectExact(int fields) {
+      final exact = tester
+          .widgetList<TextField>(find.byType(TextField))
+          .where((field) => field.decoration?.hintText != 'github');
+      expect(exact, hasLength(fields));
+      for (final field in exact) {
+        final label = field.decoration?.labelText;
+        expect(field.smartDashesType, SmartDashesType.disabled, reason: label);
+        expect(field.smartQuotesType, SmartQuotesType.disabled, reason: label);
+      }
+    }
+
+    await _tapVisible(tester, find.text('Add variable'));
+    // Command, arguments, and the variable's name and value.
+    expectExact(4);
+    await _tapVisible(tester, find.text('HTTP'));
+    expectExact(1);
     await _unmount(tester);
   });
 

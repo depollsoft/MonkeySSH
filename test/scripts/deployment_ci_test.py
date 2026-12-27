@@ -1,18 +1,24 @@
 """Exercise independent build identity and deployment workflow handoffs."""
 
+import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import urllib.error
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
+sys.path.insert(0, str(ROOT / '.github/actions/fetch-monkeymux-assets'))
 import fetch_pr_commits
+import wait_for_artifact
 from metadata_changes import classify
 from preview_build_number import build_number
 
@@ -83,20 +89,94 @@ class PreviewVersionTest(unittest.TestCase):
                 self.assertNotIn('version_codename.py "', text)
 
 
+class WaitForArtifactTest(unittest.TestCase):
+    ASSETS = 'monkeymux-assets / Build MonkeyMux Assets'
+    SIGN = 'monkeymux-assets / Sign Windows Helpers / Sign Windows helpers'
+
+    def wait(self, *rounds, attempt='1', timeout=120):
+        """Run the wait against one (artifact exists, jobs) pair per poll."""
+        now, polls = [0], iter(rounds)
+        state = {}
+
+        def get(path):
+            if path.startswith('/artifacts'):
+                self.assertIn('name=assets+%26+more&', path)
+                return {'artifacts': [{'expired': False}] if state['now'][0] else []}
+            self.assertTrue(path.startswith(f'/attempts/{attempt}/jobs'))
+            state['now'] = next(polls, rounds[-1])
+            if isinstance(state['now'], Exception):
+                raise state['now']
+            return {'jobs': [dict(zip(('name', 'status', 'conclusion'), job)) for job in state['now'][1]]}
+
+        with mock.patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': attempt}), contextlib.redirect_stdout(io.StringIO()):
+            return wait_for_artifact.wait(
+                'assets & more', 'Build MonkeyMux Assets', timeout, get, lambda: now[0],
+                lambda seconds: now.__setitem__(0, now[0] + seconds)), now[0]
+
+    def test_waits_through_producers_and_read_errors(self):
+        done = (True, [(self.ASSETS, 'completed', 'success')])
+        self.assertEqual(self.wait(done), (None, 0))
+        running = (False, [(self.ASSETS, 'in_progress', None),
+                           # A call that reuses this artifact lists a skipped producer.
+                           ('Build Private iOS / Build MonkeyMux Assets', 'completed', 'skipped'),
+                           ('Build Private Android / Build & Deploy Android (private)', 'completed', 'failure')])
+        self.assertEqual(self.wait(running, urllib.error.URLError('reset'), running, done), (None, 30))
+        refused = urllib.error.HTTPError('', 403, 'rate limit', {}, None)
+        self.assertEqual(self.wait(refused, done), (None, 60))
+
+    def test_the_upload_alone_is_not_enough(self):
+        running = (True, [(self.ASSETS, 'in_progress', None)])
+        done = (True, [(self.ASSETS, 'completed', 'success')])
+        for attempt in ['1', '2']:
+            with self.subTest(attempt=attempt):
+                self.assertEqual(self.wait((True, []), running, done, attempt=attempt), (None, 20))
+                # A producer that fails after its upload still stops the build.
+                for job in [self.ASSETS, self.SIGN]:
+                    reason, elapsed = self.wait(
+                        running, (True, [(job, 'completed', 'failure')]), attempt=attempt)
+                    self.assertIn('failure', reason)
+                    self.assertEqual(elapsed, 10)
+
+    def test_stops_when_a_producer_can_no_longer_deliver(self):
+        for status, conclusion, message in [
+            ('completed', 'failure', 'failure'), ('completed', 'cancelled', 'cancelled'),
+            ('completed', 'timed_out', 'timed_out'), ('waiting', None, 'Approve it'),
+        ]:
+            with self.subTest(status=status, conclusion=conclusion):
+                reason, elapsed = self.wait((False, [(self.SIGN, status, conclusion)]))
+                self.assertIn(message, reason)
+                self.assertEqual(elapsed, 0)
+        reason, elapsed = self.wait((False, [(self.ASSETS, 'completed', 'success')]))
+        self.assertIn('without uploading', reason)
+        self.assertLess(elapsed, 120)
+        self.assertIn('120 seconds', self.wait((False, []))[0])
+
+    def test_every_producer_name_matches_a_real_job(self):
+        names = set(re.findall(r'^    name: (.+)$', ''.join(
+            (ROOT / '.github/workflows' / f).read_text()
+            for f in ['sign-windows-monkeymux.yml', 'monkeymux-release-assets.yml']), re.M))
+        self.assertEqual({n for n in names if wait_for_artifact.PRODUCERS.search(f'call / {n}')},
+                         names - {'Sign Windows Helpers'})
+
+
 class FetchPrCommitsTest(unittest.TestCase):
-    def test_subjects_are_newest_first_and_capped_at_one_page(self):
+    def test_keeps_the_newest_commits_and_lists_them_newest_first(self):
+        history = [{'sha': f'{index:040x}', 'commit': {'message': f'subject {index}\n\nbody'}}
+                   for index in range(230)]
         requests = []
 
         def urlopen(request):
             requests.append(request.full_url)
-            page = [{'sha': f'{index:x}' * 40, 'commit': {'message': f'subject {index}\n\nbody'}}
-                    for index in range(100)]
-            return io.BytesIO(json.dumps(page).encode())
+            start = (len(requests) - 1) * 100
+            return io.BytesIO(json.dumps(history[start:start + 100]).encode())
 
         commits = fetch_pr_commits.fetch_commits('owner/repo', '7', 'token', urlopen)
-        self.assertEqual(len(commits), 100)
-        self.assertEqual(requests, ['https://api.github.com/repos/owner/repo/pulls/7/commits?per_page=100&page=1'])
-        self.assertEqual(fetch_pr_commits.env_block(commits[:2], 'EOF'),
+        self.assertEqual(commits, history[130:])
+        self.assertEqual(requests, [
+            f'https://api.github.com/repos/owner/repo/pulls/7/commits?per_page=100&page={page}'
+            for page in (1, 2, 3)])
+        commits = [{**commit, 'sha': str(index) * 40} for index, commit in enumerate(history[:2])]
+        self.assertEqual(fetch_pr_commits.env_block(commits, 'EOF'),
                          'FLUTTY_PR_COMMITS<<EOF\n1111111 subject 1\n0000000 subject 0\nEOF\n')
 
     def test_failures_warn_without_failing_the_step(self):
@@ -271,6 +351,128 @@ class DeploymentContractsTest(unittest.TestCase):
             'ubicloud-standard-8',
         )
 
+    def test_direct_mac_dispatch_requires_a_release_tag_and_ignores_store_inputs(self):
+        jobs = self.workflows['release.yml']['jobs']
+        self.assertIn("channel != 'mac-direct'", jobs['deploy']['if'])
+        self.assertNotIn('deploy', jobs['build-direct-mac']['needs'])
+        resolve = next(s for s in jobs['compute-version']['steps'] if s.get('id') == 'release')
+        self.assertIn("inputs.channel == 'production'", resolve['env']['PREPARE_APP_STORE'])
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / 'pubspec.yaml').write_text('version: 1.0.0+1\n')
+            (folder / 'gh').write_text('#!/bin/bash\necho "$DRAFT"\n')
+            (folder / 'gh').chmod(0o755)
+            output = folder / 'out'
+            for ref, draft, ok in [('heads/main', 'false', False), ('tags/v1.2.3', 'true', False),
+                                   ('tags/store-assets', 'false', False), ('tags/v1.2.3', 'false', True)]:
+                with self.subTest(ref=ref, draft=draft):
+                    output.write_text('')
+                    result = subprocess.run(['bash', '-ec', resolve['run']], cwd=temp, capture_output=True, env={
+                        **os.environ, 'PATH': temp + os.pathsep + os.environ['PATH'], 'DRAFT': draft,
+                        'EVENT_NAME': 'workflow_dispatch', 'INPUT_CHANNEL': 'mac-direct',
+                        'INPUT_IOS': 'true', 'INPUT_MACOS': 'true', 'INPUT_ANDROID': 'true',
+                        'INPUT_VERSION': '9.9.9', 'PREPARE_APP_STORE': 'false', 'GITHUB_REF': 'refs/' + ref,
+                        'GITHUB_REF_NAME': ref.split('/')[-1], 'GITHUB_OUTPUT': str(output)})
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
+                    if ok:
+                        self.assertEqual(dict(line.split('=', 1) for line in output.read_text().splitlines()),
+                                         {'build-name': '1.2.3', 'channel': 'mac-direct', 'release-ios': 'false',
+                                          'release-macos': 'false', 'release-android': 'false'})
+
+    def test_direct_mac_publication_requires_signed_notarized_artifacts(self):
+        jobs = self.workflows['release.yml']['jobs']
+        build = jobs['build-direct-mac']
+        self.assertNotIn('secrets.', json.dumps(build))
+        self.assertIn("github.event_name == 'release'", build['if'])
+        self.assertIn("inputs.channel == 'mac-direct'", build['if'])
+        self.assertIn('monkeymux-assets', build['needs'])
+        self.assertIn('macos-arm64 macos-x64', json.dumps(build))
+        signing = jobs['sign-direct-mac']
+        self.assertIn('build-direct-mac', signing['needs'])
+        self.assertIn('setup_monkeymux_signing', json.dumps(signing))
+        self.assertIn('package_direct_macos.py', json.dumps(signing))
+        publish = jobs['publish-direct-mac']
+        self.assertIn('sign-direct-mac', publish['needs'])
+        self.assertNotIn('actions/checkout', json.dumps(publish))
+        self.assertEqual(publish['steps'][0]['with']['name'], signing['steps'][-1]['with']['name'])
+        upload = publish['steps'][-1]['run']
+        self.assertLess(upload.index('gh attestation verify'), upload.index('gh release upload'))
+        self.assertIn('macos.sigstore.jsonl', upload)
+        self.assertNotIn('desktop.sigstore.jsonl', upload)
+
+    def test_desktop_releases_sign_both_windows_stages_and_attest_all_downloads(self):
+        jobs = self.workflows['release.yml']['jobs']
+        build = jobs['build-desktop']
+        self.assertEqual(build['if'], "github.event_name == 'release'")
+        self.assertIn('monkeymux-assets', build['needs'])
+        self.assertEqual({entry['platform'] for entry in build['strategy']['matrix']['include']},
+                         {'windows', 'linux'})
+        flutter = next(step for step in build['steps'] if step.get('uses', '').endswith('/flutter-setup'))
+        self.assertEqual(flutter['with']['flutter-version'], self.workflows['ci.yml']['env']['FLUTTER_VERSION'])
+        for target, previous in [('app', 'build-desktop'), ('setup', 'package-windows')]:
+            job = jobs['sign-windows-' + target]
+            self.assertEqual(job['uses'], './.github/workflows/sign-windows-desktop.yml')
+            self.assertIn(previous, job['needs'])
+            self.assertEqual(job['with']['target'], target)
+            self.assertEqual(job['with']['signing-environment'],
+                             '${{ needs.monkeymux-assets.outputs.windows-environment }}')
+        self.assertIn('sign-windows-app', jobs['package-windows']['needs'])
+        self.assertIn('sign-windows-setup', jobs['attest-desktop']['needs'])
+        self.assertIn('attest-desktop', jobs['upload-release-artifacts']['needs'])
+        self.assertIn('artifacts/desktop/*', jobs['upload-release-artifacts']['steps'][-1]['with']['files'])
+        attest = jobs['attest-desktop']['steps']
+        check = next(step for step in attest if step.get('name') == 'Require all four release packages')
+        with tempfile.TemporaryDirectory() as temp:
+            desktop = Path(temp) / 'desktop'
+            desktop.mkdir()
+            for suffix in ['linux-x64.AppImage', 'linux-amd64.deb', 'windows-x64.zip', 'windows-x64-setup.exe']:
+                (desktop / f'MonkeySSH-1.2.3-{suffix}').write_bytes(b'package')
+            for missing in [None, *desktop.iterdir()]:
+                if missing:
+                    missing.rename(Path(temp) / missing.name)
+                code = subprocess.run(['bash', '-ec', check['run']], cwd=temp,
+                                      env={**os.environ, 'VERSION': '1.2.3'}).returncode
+                self.assertEqual(code == 0, missing is None)
+                if missing:
+                    (Path(temp) / missing.name).rename(missing)
+
+    def test_release_signs_and_ships_the_updater_alongside_the_app(self):
+        jobs = self.workflows['release.yml']['jobs']
+        steps = jobs['build-desktop']['steps']
+        updater = next(s for s in steps if s.get('working-directory') == 'desktop/updater')
+        self.assertIn('main.current=$VERSION', updater['run'])
+        self.assertIn('MONKEYSSH_DESKTOP_UPDATES=true', json.dumps(steps))
+        upload = next(s for s in steps if s.get('with', {}).get('name') == 'windows-app-unsigned')
+        self.assertEqual(set(upload['with']['path'].splitlines()), {
+            'build/desktop/windows/monkeyssh.exe', 'build/desktop/windows/monkeyssh-update.exe'})
+        self.assertIn('monkeyssh-update.exe', json.dumps(jobs['package-windows']))
+        signer = self.workflows['sign-windows-desktop.yml']['jobs']['sign']
+        self.assertIn('monkeyssh-update.exe', json.dumps(signer['steps']))
+
+    def test_desktop_releases_regenerate_production_plugin_registrants(self):
+        steps = self.workflows['release.yml']['jobs']['build-desktop']['steps']
+        builds = [s['run'] for s in steps if 'flutter build' in s.get('run', '')]
+        self.assertEqual(len(builds), 1)
+        builds.append((ROOT / 'scripts/build_direct_macos.sh').read_text())
+        for script in builds:
+            self.assertIn('--release', script)
+            self.assertNotIn('--no-pub', script)
+
+    def test_desktop_signer_runs_without_a_checkout_or_cache(self):
+        job = self.workflows['sign-windows-desktop.yml']['jobs']['sign']
+        self.assertIn("github.event_name == 'release'", job['if'])
+        self.assertIn('windows-signing-review', job['if'])
+        self.assertEqual(job['permissions'], {'id-token': 'write'})
+        actions = [step['uses'].split('@')[0] for step in job['steps'] if 'uses' in step]
+        self.assertEqual(actions, ['actions/download-artifact', 'azure/login',
+                                   'azure/artifact-signing-action', 'actions/upload-artifact'])
+        signer, = [step for step in job['steps'] if step.get('uses', '').startswith('azure/artifact-signing-action@')]
+        self.assertFalse(signer['with']['cache-dependencies'])
+        self.assertEqual(signer['with']['timestamp-digest'], 'SHA256')
+        verify = job['steps'][-2]['run']
+        for field in ['Get-AuthenticodeSignature', 'TimeStamperCertificate', 'PUBLISHER', 'Valid']:
+            self.assertIn(field, verify)
+
     def test_only_distribution_jobs_can_sign_monkeymux(self):
         name = 'monkeymux-release-assets.yml'
         callers = {filename: job for filename, workflow in self.workflows.items()
@@ -374,6 +576,16 @@ class DeploymentContractsTest(unittest.TestCase):
                 self.assertIn("vars.MONKEYMUX_WINDOWS_SIGNING == 'true'", body['if'])
                 self.assertEqual('pr-number' in body['with'], filename != 'monkeymux-release-assets.yml')
                 consumers = [b for b in self.workflows[filename]['jobs'].values() if job in b.get('needs', [])]
+                if filename in ('preview.yml', 'preview-ios.yml'):
+                    # The preview build starts beside signing and joins it by
+                    # waiting for the verified artifact (WaitForArtifactTest).
+                    self.assertEqual(consumers, [])
+                    self.assertNotIn('needs', body)
+                    build, = [b for b in self.workflows[filename]['jobs'].values()
+                              if b.get('uses') == './.github/workflows/build-deploy.yml']
+                    self.assertEqual(build['with']['signed-windows-artifact-name'],
+                                     "${{ vars.MONKEYMUX_WINDOWS_SIGNING == 'true' && 'monkeymux-windows-signed' || '' }}")
+                    continue
                 self.assertEqual(len(consumers), 1)
                 # Signing may be off, but a failed or rejected run stops the build.
                 for rule in ['!cancelled()', f"needs.{job}.result == 'success'", f"needs.{job}.result == 'skipped'"]:
@@ -474,19 +686,77 @@ class DeploymentContractsTest(unittest.TestCase):
         self.assertIn("inputs.ios-reuse-ipa-artifact-name == ''", mm_if)
         for platform in ['android', 'ios']:
             job = jobs[f'build-{platform}']
-            self.assertIn('!cancelled()', job['if'])
-            self.assertIn("needs.validate-build-inputs.result == 'success'", job['if'])
-            self.assertIn(
-                "(needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped')",
-                job['if'],
-            )
+            if platform == 'ios':
+                self.assertEqual(job['needs'], 'validate-build-inputs')
+                self.assertEqual(job['if'], 'inputs.build-ios')
+            else:
+                self.assertIn('!cancelled()', job['if'])
+                self.assertIn("needs.validate-build-inputs.result == 'success'", job['if'])
+                self.assertIn(
+                    "(needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped')",
+                    job['if'],
+                )
             expected_sha = (
                 f'${{{{ inputs.{platform}-reuse-source-sha || '
-                f'needs.monkeymux-assets.outputs.{platform}-source-sha || '
-                f'inputs.source-ref || github.sha }}}}'
+                f'needs.validate-build-inputs.outputs.source-sha }}}}'
             )
             self.assertEqual(job['env']['SOURCE_SHA'], expected_sha)
             self.assertEqual(job['outputs']['source-sha'], expected_sha)
+
+    def test_the_ios_build_waits_for_the_helpers_before_it_packages_or_deploys(self):
+        jobs = self.workflows['build-deploy.yml']['jobs']
+        steps = jobs['build-ios']['steps']
+        fetch, = [i for i, s in enumerate(steps) if s.get('name') == 'Fetch MonkeyMux assets']
+        self.assertNotIn('if', steps[fetch])
+        self.assertGreater(int(steps[fetch]['with']['wait-seconds']), 0)
+        self.assertLess(fetch, next(i for i, s in enumerate(steps) if s.get('name') == 'Build or configure iOS'))
+        self.assertLess(fetch, next(i for i, s in enumerate(steps) if s.get('id') == 'ios-deploy'))
+        # The others start after the helpers. Android must not idle on a paid
+        # runner while the helper job queues for a Mac.
+        for platform in ['android', 'macos']:
+            self.assertIn('monkeymux-assets', jobs[f'build-{platform}']['needs'])
+        # Every caller must let the jobs read this run's artifacts and jobs.
+        for filename, workflow in self.workflows.items():
+            for name, job in workflow['jobs'].items():
+                if job.get('uses') == './.github/workflows/build-deploy.yml':
+                    with self.subTest(workflow=filename, job=name):
+                        permissions = job.get('permissions', workflow.get('permissions', {}))
+                        self.assertIn(permissions.get('actions'), ['read', 'write'])
+
+    def test_the_job_a_wait_names_uploads_that_artifact(self):
+        action = (ROOT / '.github/actions/fetch-monkeymux-assets/action.yml').read_text()
+        self.assertIn('default: Build MonkeyMux Assets\n', action)
+        for filename, job, artifact in [
+            ('sign-windows-monkeymux.yml', 'Verify signed Windows helpers', 'monkeymux-windows-signed'),
+            ('monkeymux-release-assets.yml', 'Build MonkeyMux Assets', 'monkeymux-assets-main'),
+            ('build-deploy.yml', 'Build MonkeyMux Assets', '${{ inputs.monkeymux-assets-artifact-name }}'),
+        ]:
+            uploads = [step['with']['name'] for body in self.workflows[filename]['jobs'].values()
+                       if body.get('name') == job for step in body['steps']
+                       if step.get('uses', '').startswith('actions/upload-artifact@')]
+            self.assertIn(artifact, uploads, filename)
+        signed, = [s for s in self.workflows['build-deploy.yml']['jobs']['monkeymux-assets']['steps']
+                   if s.get('name') == 'Download signed Windows helpers']
+        self.assertEqual(signed['with']['producer'], 'Verify signed Windows helpers')
+
+    def test_the_source_commit_is_resolved_once_and_never_guessed(self):
+        step, = [s for s in self.workflows['build-deploy.yml']['jobs']['validate-build-inputs']['steps']
+                 if s.get('id') == 'source-sha']
+        sha, resolved = 'a' * 40, 'b' * 40
+        for ref, answer, expected in [('', '', 'c' * 40), (sha, '', sha), ('feat/a b', resolved, resolved),
+                                      ('missing', '', None)]:
+            with self.subTest(ref=ref), tempfile.TemporaryDirectory() as temp:
+                Path(temp, 'gh').write_text(f'#!/bin/sh\necho "$2" > {temp}/asked\necho "{answer}"\n')
+                Path(temp, 'gh').chmod(0o755)
+                output = Path(temp, 'output')
+                output.write_text('')
+                result = subprocess.run(['bash', '-e', '-c', step['run']], capture_output=True, text=True, env={
+                    **os.environ, 'PATH': f"{temp}{os.pathsep}{os.environ['PATH']}", 'SOURCE_REF': ref,
+                    'GITHUB_SHA': 'c' * 40, 'GITHUB_REPOSITORY': 'org/repo', 'GITHUB_OUTPUT': str(output)})
+                self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
+                self.assertEqual(output.read_text(), f'value={expected}\n' if expected else '')
+                if answer:
+                    self.assertEqual(Path(temp, 'asked').read_text(), 'repos/org/repo/commits/feat%2Fa%20b\n')
 
     def test_sync_metadata_has_non_cancelling_concurrency_and_deploy_command_prefilters(self):
         sync = self.workflows['sync-metadata.yml']

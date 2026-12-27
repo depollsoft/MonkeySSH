@@ -75,7 +75,9 @@ String settingsVersionLabel(AsyncValue<AppMetadata> appMetadata) =>
     );
 
 String settingsSubscriptionLabel(MonetizationState state) => state.isProUnlocked
-    ? state.isLifetimeUnlocked
+    ? state.usesNearbyPro
+          ? 'Shared through Nearby sync'
+          : state.isLifetimeUnlocked
           ? 'Lifetime — unlocked on this device'
           : 'Unlocked on this device'
     : 'Unlock transfers, automation, and agent launch presets';

@@ -17,6 +17,16 @@ class BackgroundSshService {
   static final Set<VoidCallback> _explicitAppCloseListeners = {};
   static Future<void> Function()? _connectionCheck;
   static bool _channelHandlerInstalled = false;
+  static ValueChanged<String?>? _activityTokenChanged;
+
+  /// Receives ActivityKit update tokens only while push is enabled on iOS.
+  static Future<void> setLiveActivityPush(ValueChanged<String?>? onToken) {
+    _activityTokenChanged = onToken;
+    _installChannelHandler();
+    return _dispatchStatus('setLiveActivityPush', 'configure live activity', {
+      'enabled': onToken != null,
+    });
+  }
 
   /// Registers [listener] to be notified when the native platform reports an
   /// explicit whole-app close (for example Android finishing the activity or
@@ -45,6 +55,10 @@ class BackgroundSshService {
   }
 
   static Future<void> _handleIncomingMethodCall(MethodCall call) async {
+    if (call.method == 'onLiveActivityToken') {
+      _activityTokenChanged?.call(call.arguments as String?);
+      return;
+    }
     if (call.method == 'onCheckConnections') {
       await _connectionCheck?.call();
       return;
@@ -58,7 +72,8 @@ class BackgroundSshService {
     }
   }
 
-  static bool get _supportsPlatform =>
+  /// Whether this platform has an ongoing connection notification.
+  static bool get isSupported =>
       debugIsSupportedPlatformOverride ??
       (!kIsWeb && (Platform.isAndroid || Platform.isIOS));
   static bool get _supportsBatteryOptimizationControls =>
@@ -84,9 +99,13 @@ class BackgroundSshService {
   static Future<void> updateStatus({
     required int connectionCount,
     required int connectedCount,
+    int workingCount = 0,
+    int waitingCount = 0,
   }) => _dispatchStatus('updateStatus', 'update background SSH status', {
     'connectionCount': connectionCount,
     'connectedCount': connectedCount,
+    if (workingCount > 0) 'workingCount': workingCount,
+    if (waitingCount > 0) 'waitingCount': waitingCount,
   });
 
   /// Tell native background UI whether the app is currently foregrounded.
@@ -104,7 +123,7 @@ class BackgroundSshService {
     String operation, [
     Map<String, Object>? arguments,
   ]) async {
-    if (!_supportsPlatform) return;
+    if (!isSupported) return;
     try {
       await _channel.invokeMethod<void>(method, arguments);
     } on PlatformException catch (error) {

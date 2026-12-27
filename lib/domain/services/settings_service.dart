@@ -22,11 +22,20 @@ import 'settings_json_list.dart';
 
 /// Keys for app settings.
 abstract final class SettingKeys {
+  /// Check GitHub automatically on this desktop installation.
+  static const desktopAutoUpdate = 'desktop_auto_update';
+
+  /// Local timestamp of a successful no-update check.
+  static const desktopLastUpdateCheck = 'desktop_last_update_check';
+
   /// Encrypted local enrollment for nearby sync.
   static const nearbySyncKey = 'nearby_sync_key';
 
   /// Device-local mappings and per-record versions for nearby sync.
   static const nearbySyncState = 'nearby_sync_state';
+
+  /// Encrypted group purchase sightings, unrelated to library revisions.
+  static const nearbyProSources = 'nearby_pro_sources';
 
   /// Theme mode: 'system', 'light', 'dark'.
   static const themeMode = 'theme_mode';
@@ -297,6 +306,7 @@ class SettingsService {
   static const _uncachedPrefixes = <String>[
     SettingKeys.nearbySyncKey,
     SettingKeys.nearbySyncState,
+    SettingKeys.nearbyProSources,
     SettingKeys.acpAgentConfig,
     SettingKeys.acpInlineTranscriptPrefix,
     SettingKeys.acpComposerDraftPrefix,
@@ -352,6 +362,14 @@ class SettingsService {
         });
     _preloadFuture = load;
     return load;
+  }
+
+  /// Reads [key] again after another service wrote it to the database, so that
+  /// the cache does not keep the old value.
+  Future<void> reload(String key) async {
+    _invalidateInFlightPreloadIfNeeded(key);
+    final generation = _cacheGeneration;
+    _updateCacheEntry(key, await _readStringFromDb(key), generation);
   }
 
   /// Drops the in-memory settings cache so subsequent reads query SQLite.

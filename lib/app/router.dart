@@ -36,6 +36,7 @@ import '../presentation/widgets/brand_error_state.dart';
 import '../presentation/widgets/system_vertical_bar.dart';
 import 'app_link_handler.dart';
 import 'keyboard_dismiss_route_observer.dart';
+import 'notification_navigation.dart';
 import 'routes.dart';
 import 'telemetry_route_observer.dart';
 
@@ -83,6 +84,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         name: Routes.home,
         builder: (context, state) => HomeScreen(
           initialTab: _homeScreenTabFromRoute(state.uri.queryParameters['tab']),
+          navigationId: state.uri.queryParameters[homeNavigationQueryKey],
         ),
       ),
       GoRoute(

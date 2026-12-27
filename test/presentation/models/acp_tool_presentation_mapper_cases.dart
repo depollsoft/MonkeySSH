@@ -8,6 +8,8 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
+import 'package:monkeyssh/presentation/models/acp_tool_presentation_mapper.dart'
+    show countAcpDiffChanges;
 
 AcpSessionState _stateForTool(AcpToolCallEntry entry) {
   final now = DateTime.utc(2026, 3, 1, 12);
@@ -261,6 +263,171 @@ void registerAcpToolPresentationMapperTests() {
         expect(writePres.removedLines, 0);
       },
     );
+
+    test('drops the time stamps of plain diff output from its paths', () {
+      String path(String oldFile, String newFile) => _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'plain-diff',
+          order: 0,
+          toolKind: AcpToolKind.edit,
+          status: AcpToolStatus.completed,
+          content: [
+            AcpToolContentBlock(
+              content: AcpTextContent(
+                '--- $oldFile\t2026-01-01 12:00:00.000000000 +0000\n'
+                '+++ $newFile\t2026-01-02 12:00:00.000000000 +0000\n'
+                '@@ -1 +1 @@\n'
+                '-one\n'
+                '+two',
+              ),
+            ),
+          ],
+        ),
+      ).diffs.single.path;
+
+      expect(path('old.txt', 'new file.txt'), 'new file.txt');
+      expect(path('old.txt', '/dev/null'), 'old.txt');
+    });
+
+    for (final (name, before, rawOutput, streamed, stdout) in [
+      ('exit code', 'On branch main', {'exitCode': 1}, null, 'On branch main'),
+      (
+        'distinct stdout',
+        'On branch main',
+        {'exitCode': 1, 'stdout': 'Done'},
+        null,
+        'On branch main\nDone',
+      ),
+      (
+        'stdout already contains the text',
+        'On branch main',
+        {'exitCode': 1, 'stdout': 'On branch main\nDone'},
+        null,
+        'On branch main\nDone',
+      ),
+      (
+        'stream already contains the text',
+        'On branch main',
+        {'exitCode': 1, 'stdout': 'Done'},
+        'On branch main\n--- a',
+        'Done',
+      ),
+      (
+        'stderr already contains the text',
+        'denied',
+        {'exitCode': 1, 'stdout': 'Done', 'stderr': 'denied'},
+        null,
+        'Done',
+      ),
+      (
+        'colored stream with Windows line endings',
+        'On branch main\nClean',
+        {'exitCode': 1, 'stdout': 'Done'},
+        '\x1B[32mOn branch main\x1B[0m\r\nClean\r\n--- a',
+        'Done',
+      ),
+      (
+        'colored stdout keeps its formatting',
+        'On branch main',
+        {'exitCode': 1, 'stdout': 'On \x1B[32mbranch\x1B[0m main\r\nDone'},
+        null,
+        'On \x1B[32mbranch\x1B[0m main\r\nDone',
+      ),
+      (
+        'colored preamble already in stderr',
+        'On \x1B[32mbranch\x1B[0m main',
+        {'exitCode': 1, 'stdout': 'Done', 'stderr': 'On branch main'},
+        null,
+        'Done',
+      ),
+      ('same error', 'denied', {'exitCode': 1, 'stderr': 'denied'}, null, null),
+      ('same stream', 'On main', {'exitCode': 1}, 'On main\n--- a', null),
+      (
+        'text that looks like a batch',
+        '{"calls":[{"tool":"lint","status":"completed"}]}',
+        {'exitCode': 1},
+        null,
+        '{"calls":[{"tool":"lint","status":"completed"}]}',
+      ),
+    ]) {
+      test('a command with several diffs keeps its result: $name', () {
+        final call = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'failed',
+            order: 0,
+            toolKind: AcpToolKind.execute,
+            status: AcpToolStatus.failed,
+            rawOutput: rawOutput,
+            streamedTerminalOutput: streamed,
+            content: [
+              AcpToolContentBlock(
+                content: AcpTextContent(
+                  '$before\n'
+                  '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n'
+                  '--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-one\n+two\n',
+                ),
+              ),
+            ],
+          ),
+        );
+        final shell = call.presentation! as p.AcpCommandToolPresentation;
+        expect(shell.exitCode, 1);
+        expect(shell.stdout, stdout);
+      });
+    }
+
+    for (final (tool, kind) in [
+      ('edit', AcpToolKind.edit),
+      ('command', AcpToolKind.execute),
+    ]) {
+      String diff(String file) =>
+          '--- a/$file\n+++ b/$file\n@@ -1 +1 @@\n-one\n+two\n';
+      String patch(String file) => '*** Update File: $file\n@@\n-one\n+two\n';
+      for (final (name, output) in [
+        (
+          'git diffs',
+          'diff --git a/a.txt b/a.txt\n${diff('a.txt')}'
+              'diff --git a/b.txt b/b.txt\n${diff('b.txt')}',
+        ),
+        ('plain diffs', '${diff('a.txt')}${diff('b.txt')}'),
+        (
+          'plain diffs with CRLF',
+          '${diff('a.txt')}${diff('b.txt')}'.replaceAll('\n', '\r\n'),
+        ),
+        (
+          'Codex patches',
+          '*** Begin Patch\n${patch('a.txt')}${patch('b.txt')}*** End Patch',
+        ),
+        ('bare Codex patches', '${patch('a.txt')}${patch('b.txt')}'),
+      ]) {
+        test('keeps the text before several $name of a $tool call', () {
+          // Neither line may count as an added line or name a file.
+          const before = '+ git status\n+++ On branch main';
+          final call = _mapOne(
+            AcpToolCallEntry(
+              toolCallId: 'status-and-diff',
+              order: 0,
+              toolKind: kind,
+              status: AcpToolStatus.completed,
+              content: [
+                AcpToolContentBlock(
+                  content: AcpTextContent('$before\n$output'),
+                ),
+              ],
+            ),
+          );
+
+          expect(call.diffs.map((d) => d.path), ['a.txt', 'b.txt']);
+          expect(countAcpDiffChanges(call.diffs), (added: 2, removed: 2));
+          expect(call.rawOutput, isNull);
+          expect(switch (call.presentation) {
+            final p.AcpCommandToolPresentation shell => shell.primaryOutput,
+            final p.AcpEditToolPresentation edit => edit.textBeforeDiffs,
+            _ => null,
+          }, before);
+        });
+      }
+    }
 
     test(
       'parses multi-file diff --git output and Codex apply_patch format',
@@ -816,6 +983,12 @@ void registerAcpToolPresentationMapperTests() {
         stdout: 'All tests passed!',
       );
       expect(ansiDuplicate.primaryOutput, '\x1B[32mAll tests passed!\x1B[0m\n');
+
+      const charsetDuplicate = p.AcpCommandToolPresentation(
+        streamedOutput: '\x1B[1mdone\x1B(B\x1B[m now\n',
+        stdout: 'done now',
+      );
+      expect(charsetDuplicate.primaryOutput, '\x1B[1mdone\x1B(B\x1B[m now\n');
 
       const supersetPlain = p.AcpCommandToolPresentation(
         streamedOutput: 'step 1\n',

@@ -68,14 +68,6 @@ func TestPiRestoreCommandIsSafeForCmd(t *testing.T) {
 	if got := piResumeCommand("session-id", "", ""); got != piLaunchCommand("")+" --session session-id" {
 		t.Fatalf("ordinary resume command = %q", got)
 	}
-	if got := resumeCommandWithFreshFallback("pi --session session-id", "pi"); got != "pi --session session-id || pi" {
-		t.Fatalf("cmd fallback command = %q", got)
-	}
-	t.Setenv("MONKEYMUX_SHELL", "powershell.exe")
-	if got := resumeCommandWithFreshFallback("pi --session session-id", "pi"); got != "pi --session session-id; if (-not $?) { pi }" {
-		t.Fatalf("PowerShell fallback command = %q", got)
-	}
-	t.Setenv("MONKEYMUX_SHELL", "cmd.exe")
 	if got := piResumeCommand("session&id", "", ""); got != "" {
 		t.Fatalf("metacharacter resume command = %q, want refusal", got)
 	}

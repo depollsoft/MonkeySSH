@@ -261,6 +261,52 @@ void registerPresentationModelsAcpForkPointsTests() {
       expect(acpRewindCursors(builder.snapshot()), isEmpty);
     });
 
+    test('offers none for the last message of a part', () {
+      _apply(builder, _chunk('user_message_chunk', 'u3', '/clear-cache'));
+      _apply(
+        builder,
+        _cursor('v1', 'agent_message', 'a1', 'after', rewind: true),
+      );
+      _apply(
+        builder,
+        _cursor('v2', 'agent_message', 'a2', 'after', rewind: true),
+      );
+      expect(acpRewindCursors(builder.snapshot()), {
+        prompt('u2'): 'v1',
+        prompt('u3'): 'v2',
+      });
+      // Another message can follow it in the rest of the conversation.
+      expect(acpRewindCursors(builder.snapshot(), goesOn: true), {
+        prompt('u2'): 'v1',
+      });
+      // One anchored to the message itself settles it.
+      _apply(
+        builder,
+        _cursor('own', 'user_message', 'u3', 'before', rewind: true),
+      );
+      expect(acpRewindCursors(builder.snapshot(), goesOn: true), {
+        prompt('u2'): 'v1',
+        prompt('u3'): 'own',
+      });
+    });
+
+    test('offers none for a message that the host left a part out of', () {
+      // The note that remote/monkeymux/acp_transcript_pages.go puts there.
+      _apply(
+        builder,
+        _chunk(
+          'user_message_chunk',
+          'u3',
+          'Start\n\n[Part of this is too large to show here.]\n\nend',
+        ),
+      );
+      _apply(
+        builder,
+        _cursor('own', 'user_message', 'u3', 'before', rewind: true),
+      );
+      expect(acpRewindCursors(builder.snapshot()), isEmpty);
+    });
+
     test('leaves out cursors that only fork or end the chat', () {
       _apply(builder, _cursor('fork', 'user_message', 'u2', 'before'));
       _apply(

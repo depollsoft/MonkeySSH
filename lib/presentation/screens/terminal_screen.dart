@@ -151,6 +151,7 @@ import '../widgets/cursor_block.dart';
 import '../widgets/device_debug_sheet.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/incoming_share.dart';
+import '../widgets/key_install_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/keyboard_toolbar.dart';
 import '../widgets/monkey_terminal_view.dart';
@@ -483,11 +484,13 @@ class _ExtraKeysToggleKeycap extends StatelessWidget {
 
 const _terminalSftpPathPrefix = 'monkeyssh-sftp-path:';
 
-typedef _TerminalPathTapSnapshot = ({
-  String text,
-  int startRow,
-  List<int> rowStarts,
-  List<List<int>> columnOffsets,
+/// Line snapshots and row ranges shared by the rows of one underline refresh,
+/// and the rows around the screen that are read for them.
+typedef _TerminalPathScan = ({
+  ({int first, int last}) rows,
+  ({String text, List<int> columnOffsets}) Function(int lineIndex)
+  lineSnapshotAt,
+  TerminalPathRowRangeScan rowRanges,
 });
 typedef _TerminalPathSnapshotAnalysis = ({
   List<TerminalPathMatch> detectedPaths,
@@ -656,8 +659,6 @@ bool shouldApplyRemoteClipboardTextToLocal({
   required String? remoteText,
   required String? lastObservedRemoteText,
   required String? lastObservedLocalText,
-  required String? lastAppliedRemoteText,
-  required String? recentLocalClipboardText,
   required DateTime? recentLocalClipboardAt,
   required DateTime now,
   Duration recentLocalClipboardProtection = _recentLocalClipboardProtection,
@@ -666,18 +667,39 @@ bool shouldApplyRemoteClipboardTextToLocal({
     return false;
   }
   if (remoteText == lastObservedRemoteText ||
-      remoteText == lastObservedLocalText ||
-      remoteText == lastAppliedRemoteText) {
+      remoteText == lastObservedLocalText) {
     return false;
   }
-  if (recentLocalClipboardText != null && recentLocalClipboardAt != null) {
-    final isProtectedRecentLocalWrite =
-        now.difference(recentLocalClipboardAt) < recentLocalClipboardProtection;
-    if (remoteText == recentLocalClipboardText || isProtectedRecentLocalWrite) {
-      return false;
-    }
-  }
-  return true;
+  return recentLocalClipboardAt == null ||
+      now.difference(recentLocalClipboardAt) >= recentLocalClipboardProtection;
+}
+
+/// What to tell the user when [action] failed with [error].
+@visibleForTesting
+String tmuxActionFailureMessage(Object error, TmuxNavigatorAction action) {
+  final isAcpAction = switch (action) {
+    TmuxNewAcpSessionAction() ||
+    TmuxOpenAcpSessionAction() ||
+    TmuxOpenAcpWindowAction() ||
+    TmuxCloseAcpSessionAction() ||
+    TmuxResumeAcpSessionAction() ||
+    TmuxPromoteWindowToAcpAction() ||
+    TmuxDemoteAcpWindowToTerminalAction() => true,
+    TmuxSwitchWindowAction() ||
+    TmuxNewWindowAction() ||
+    TmuxResumeSessionAction() ||
+    TmuxUpgradeAction() ||
+    TmuxCloseWindowAction() => false,
+  };
+  return switch (error) {
+    TimeoutException() when isAcpAction =>
+      'Timed out waiting for the native agent. Reconnect and try again.',
+    TimeoutException() =>
+      'Timed out waiting for tmux. Reconnect if actions keep failing.',
+    _ when isAcpAction =>
+      'Native agent action failed. Check the session and try again.',
+    _ => 'tmux action failed. Check the session and try again.',
+  };
 }
 
 String? _describeMouseMode(
@@ -1273,28 +1295,48 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   int _lastObservedTerminalBufferRevision = -1;
   int _terminalUserInputGeneration = 0;
 
-  /// Cache of [_TerminalPathTapSnapshot] objects keyed by the canonical start
-  /// row of each wrapped-line group and validated against per-row revisions.
-  final Map<
-    int,
+  static const _maxTerminalPathCacheEntries = 256;
+
+  /// Characters that each path cache may cover. The analysis of one takes
+  /// about 35 bytes, and output that streams into a long line adds a new
+  /// version of its whole text several times a second.
+  static const _maxTerminalPathCacheCharacters = 256 * 1024;
+
+  /// Cache of [TerminalPathTapSnapshot] objects keyed by the canonical start
+  /// row of each wrapped-line group, and validated against per-row revisions.
+  /// The key of one that was cut is a record of that row and the rows read
+  /// around the screen.
+  final TerminalScanCache<
+    Object,
     ({
       int startRow,
       int endRow,
       int signatureStartRow,
       int signatureEndRow,
       int rowSignature,
-      _TerminalPathTapSnapshot? snapshot,
+      TerminalPathTapSnapshot? snapshot,
     })
   >
-  _terminalPathSnapshotCache = {};
+  _terminalPathSnapshotCache = TerminalScanCache(
+    maxEntries: _maxTerminalPathCacheEntries,
+    maxSize: _maxTerminalPathCacheCharacters,
+  );
 
   (Buffer, int, int, int)? _terminalPathSnapshotCacheGeometry;
 
-  /// Cache of [_TerminalPathSnapshotAnalysis] keyed by snapshot text. The
-  /// regex-heavy analysis is deterministic on the snapshot text, so it can be
-  /// shared across rows and across updates that touch other rows.
-  final Map<String, _TerminalPathSnapshotAnalysis> _terminalPathAnalysisCache =
-      {};
+  /// Cache of [_TerminalPathSnapshotAnalysis] keyed by snapshot text, or by a
+  /// record of that and whether its start and end were cut. The regex-heavy
+  /// analysis is deterministic on those, so it can be shared across rows and
+  /// across updates that touch other rows.
+  final TerminalScanCache<Object, _TerminalPathSnapshotAnalysis>
+  _terminalPathAnalysisCache = TerminalScanCache(
+    maxEntries: _maxTerminalPathCacheEntries,
+    maxSize: _maxTerminalPathCacheCharacters,
+  );
+
+  /// Where the text before the cursor was last read from, when its line was
+  /// long.
+  CellAnchor? _terminalCommandStartAnchor;
 
   late final ProviderSubscription<bool> _sharedClipboardSubscription;
   late final ProviderSubscription<bool> _sharedClipboardLocalReadSubscription;
@@ -1336,9 +1378,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         : RemoteClipboardSyncService.computeTextHash(text);
   }
 
-  String? _lastAppliedLocalClipboardText;
-  String? _lastAppliedRemoteClipboardText;
-  String? _recentLocalClipboardText;
   DateTime? _recentLocalClipboardAt;
   bool _isTerminalSizeRefreshQueued = false;
   bool _pendingTerminalSizeRefreshForcesDisplayRefresh = false;
@@ -1664,9 +1703,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   bool get _isTerminalOutputFollowPaused =>
-      _terminalOutputPauseTouchPointers.isNotEmpty ||
-      (_isNativeSelectionMode && _readSystemSelectionPlainText() != null) ||
-      _hasActiveSystemSelection;
+      _terminalOutputPauseTouchPointers.isNotEmpty || _hasActiveSystemSelection;
 
   bool get _terminalLiveOutputAutoScrollEnabled =>
       _shouldFollowLiveOutput && !_isTerminalOutputFollowPaused;
@@ -2313,7 +2350,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _shouldReviewTerminalCommandInsertion && !_isAgentToolActive;
 
   String _terminalCommandAfterInsertion(String insertedText) {
-    final snapshot = _buildWrappedTerminalCommandSnapshot();
+    final snapshot = _buildWrappedTerminalCommandSnapshot(wholeLine: true);
     if (snapshot == null) {
       return insertedText;
     }
@@ -2328,7 +2365,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ({int deletedCount, String appendedText}) delta,
     String fallbackText,
   ) {
-    final snapshot = _buildWrappedTerminalCommandSnapshot();
+    final snapshot = _buildWrappedTerminalCommandSnapshot(wholeLine: true);
     if (snapshot == null) {
       return fallbackText;
     }
@@ -2821,12 +2858,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         .whereType<int>()
         .where((pid) => pid > 0)
         .toSet();
+    // The roots only tell automatic forwarding which listeners are the
+    // user's, and window titles and activity change far more often than panes.
+    final queryAllPanes =
+        queryTmuxPanePids &&
+        sessionName != null &&
+        (_host?.autoForwardPorts ?? false);
     unawaited(
-      session.updateAutomaticPortForwardProcessRoots(
-        processRoots ?? const <int>{},
-      ),
+      session.updateAutomaticPortForwardProcessRoots({
+        // A tmux window names only its active pane, so a root missing here may
+        // belong to another pane. Only the query below can tell, and dropping
+        // the root now would restart the port watcher on every window update.
+        if (queryAllPanes) ...session.automaticPortForwardProcessRoots,
+        ...?processRoots,
+      }),
     );
-    if (queryTmuxPanePids && sessionName != null) {
+    if (queryAllPanes) {
       unawaited(
         _syncAllAutomaticPortForwardProcessRoots(
           session,
@@ -2844,9 +2891,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required int generation,
     String? extraFlags,
   }) async {
-    // The roots only tell automatic forwarding which listeners are the
-    // user's, and window titles and activity change far more often than panes.
-    if (!(_host?.autoForwardPorts ?? false)) return;
     try {
       final panePids = await _tmuxService.listPanePids(
         session,
@@ -4012,6 +4056,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
 
+      // Output can push a selection out of the scrollback without a word from
+      // the controller, which would leave the view paused.
+      _syncTerminalLiveOutputAutoScroll();
       final position = _terminalScrollController.position;
       if (shouldFollowTerminalOutput(
         hasScrollClients: true,
@@ -4025,6 +4072,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     });
   }
 
+  bool _hadActiveSelection = false;
+
   void _onSelectionChanged() {
     if (!mounted) {
       return;
@@ -4032,7 +4081,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     final hasActiveSelection = _hasActiveSystemSelection;
     _syncTerminalLiveOutputAutoScroll();
-    setState(() {});
+    // Dragging a selection gets here for every cell it crosses. Outside the
+    // terminal view, which follows the controller itself, nothing on this
+    // screen shows how far a selection reaches.
+    if (!hasActiveSelection || !_hadActiveSelection) {
+      setState(() {});
+    }
+    _hadActiveSelection = hasActiveSelection;
     if (!hasActiveSelection &&
         _shouldFollowLiveOutput &&
         !_isTerminalOutputFollowPaused) {
@@ -13304,10 +13359,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   ) {
     // Refresh insertion order so the bounded map retains recently visited
     // native windows without coupling UI scroll state to transcript/domain data.
+    // A state is small, and the bound is above how many chats anyone opens.
     _nativeAcpScrollStates
       ..remove(sessionKey.value)
       ..[sessionKey.value] = state;
-    while (_nativeAcpScrollStates.length > 32) {
+    while (_nativeAcpScrollStates.length > 512) {
       _nativeAcpScrollStates.remove(_nativeAcpScrollStates.keys.first);
     }
   }
@@ -13740,23 +13796,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   void _showTmuxActionFailure(Object error, TmuxNavigatorAction action) {
     if (!mounted) return;
-    final isAcpAction =
-        action is TmuxNewAcpSessionAction ||
-        action is TmuxOpenAcpSessionAction ||
-        action is TmuxCloseAcpSessionAction ||
-        action is TmuxPromoteWindowToAcpAction ||
-        action is TmuxDemoteAcpWindowToTerminalAction;
-    final message = switch (error) {
-      TimeoutException() when isAcpAction =>
-        'Timed out waiting for the native agent. Reconnect and try again.',
-      TimeoutException() =>
-        'Timed out waiting for tmux. Reconnect if actions keep failing.',
-      _ when isAcpAction =>
-        'Native agent action failed. Check the session and try again.',
-      _ => 'tmux action failed. Check the session and try again.',
-    };
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(tmuxActionFailureMessage(error, action))),
+    );
   }
 
   Future<void> _handleMuxSessionEnded(
@@ -15105,6 +15147,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _tmuxSidebarDragOffset.dispose();
     _pinchPreviewNotifier.dispose();
     _inlineUnderlinesNotifier.dispose();
+    _terminalCommandStartAnchor?.dispose();
     _liveOutputAutoScrollNotifier.dispose();
     // Provider notifications must wait until the widget tree finishes unmounting.
     // The owner check preserves any replacement terminal's override.
@@ -15691,13 +15734,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Snippets',
           action: 'snippets',
         ),
-        if (_currentTerminalSelectionText() != null)
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.bookmark_add_outlined,
-            label: 'Create snippet',
-            action: 'create_snippet',
-          ),
+        // Built while the menu is open, so that a selection being dragged is
+        // not searched for text on every change.
+        ListenableBuilder(
+          listenable: _terminalController,
+          builder: (context, _) => _selectionHasText
+              ? _terminalOverflowMenuItem(
+                  context: context,
+                  icon: Icons.bookmark_add_outlined,
+                  label: 'Create snippet',
+                  action: 'create_snippet',
+                )
+              : const SizedBox.shrink(),
+        ),
         _terminalOverflowSubmenuButton(
           context: context,
           isMobile: isMobile,
@@ -15781,6 +15830,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           icon: Icons.open_in_browser_outlined,
           label: 'Open forwarded browser',
           action: 'open_port_forward_browser',
+        ),
+      if (_host == null || !isAppReviewDemoHost(_host!))
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.key_outlined,
+          label: 'Install authorized key',
+          action: 'install_authorized_key',
+          enabled:
+              _connectionId != null &&
+              connectionState == SshConnectionState.connected,
         ),
       if (showsDeviceDebugAction)
         _terminalOverflowSwitchMenuItem(
@@ -17755,9 +17814,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       liveOutputAutoScrollListenable: _liveOutputAutoScrollNotifier,
       useSystemSelection: isMobile || _isNativeSelectionMode,
       systemSelectionContextMenuBuilder: _buildTerminalSelectionContextMenu,
-      onSystemSelectionChanged: _isNativeSelectionMode
-          ? (_) => _onSelectionChanged()
-          : null,
       focusNode: _terminalFocusNode,
       cursorFocusNode: isMobile ? _terminalFocusNode : null,
       theme: terminalTheme.toXtermTheme(),
@@ -19320,6 +19376,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         break;
       case 'port_forwards':
         await _openPortForwardsFromTerminal();
+        break;
+      case 'install_authorized_key':
+        await _openInstallAuthorizedKey();
         break;
       case 'working_tree_changes':
         await _openWorkingTreeChanges();

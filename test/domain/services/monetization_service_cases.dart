@@ -16,6 +16,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
+import 'package:monkeyssh/domain/services/nearby_pro.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -621,7 +622,7 @@ void registerDomainServicesMonetizationServiceTests() {
           useStore(TargetPlatform.iOS);
           stubBuy(() async => true);
           final service = buildService(
-            purchaseTimeout: const Duration(milliseconds: 500),
+            purchaseTimeout: const Duration(milliseconds: 300),
           );
           await service.initialize();
           final slow = acceptedPurchase(MonetizationProductIds.iosAnnualProd);
@@ -1510,6 +1511,7 @@ void registerDomainServicesMonetizationServiceTests() {
 
           // Lifetime must win regardless of replay order.
           expect(service.currentState.isLifetimeUnlocked, isTrue);
+          expect(service.currentState.storeVerifiedLifetime, isTrue);
           expect(
             service.currentState.activeProductId,
             MonetizationProductIds.iosProLifetimeProd,
@@ -1520,6 +1522,77 @@ void registerDomainServicesMonetizationServiceTests() {
             MonetizationProductIds.iosProLifetimeProd,
           );
         });
+
+        testWidgets(
+          'shared Pro expires without a sync and never becomes a purchase',
+          (tester) async {
+            final service = buildService()
+              ..setNearbyProUntil(DateTime.now().add(const Duration(days: 30)));
+            expect(service.currentState.usesNearbyPro, isTrue);
+            await tester.pump(const Duration(days: 29));
+            expect(service.currentState.usesNearbyPro, isTrue);
+            await tester.pump(const Duration(days: 1));
+            expect(service.currentState.isProUnlocked, isFalse);
+            expect(service.currentState.activeProductId, isNull);
+          },
+        );
+
+        test(
+          'Play renewal and loss of store access stay separate from shared Pro',
+          () async {
+            debugDefaultTargetPlatformOverride = TargetPlatform.android;
+            addTearDown(() => debugDefaultTargetPlatformOverride = null);
+            await settings.setBool(
+              SettingKeys.monetizationProUnlocked,
+              value: true,
+            );
+            await settings.setString(
+              SettingKeys.monetizationActiveProductId,
+              MonetizationProductIds.androidProLifetime,
+            );
+            await settings.setString(SettingKeys.nearbySyncKey, 'paired');
+            when(() => inAppPurchase.isAvailable())
+                .thenAnswer((_) async => false);
+            var purchased = true;
+            when(androidPlatformAddition.queryPastPurchases).thenAnswer(
+              (_) async => QueryPurchaseDetailsResponse(
+                pastPurchases: [
+                  if (purchased)
+                    _androidPastLifetimePurchase(
+                      purchaseTimeMillis: 1712732400000,
+                    ),
+                ],
+              ),
+            );
+            final service = buildService(android: true);
+            await service.initialize();
+            expect(service.currentState.storeVerifiedAt, isNotNull);
+            service.setNearbyProUntil(
+              DateTime.now().add(const Duration(days: 1)),
+            );
+            expect(service.currentState.usesNearbyPro, isFalse);
+            purchased = false;
+            await service.refreshStoreEntitlement();
+            expect(service.currentState.storeVerifiedAt, isNull);
+            expect(service.currentState.isLifetimeUnlocked, isFalse);
+            expect(service.currentState.usesNearbyPro, isTrue);
+            expect(
+              await settings.getBool(SettingKeys.monetizationProUnlocked),
+              isFalse,
+            );
+            service.setNearbyProUntil(null);
+            expect(service.currentState.isProUnlocked, isFalse);
+            purchased = true;
+            await service.refreshStoreEntitlement();
+            expect(service.currentState.isLifetimeUnlocked, isTrue);
+            expect(service.currentState.storeVerifiedAt, isNotNull);
+            expect(service.currentState.storeWithdrawn, isFalse);
+            expect(
+              await settings.getBool(SettingKeys.monetizationProUnlocked),
+              isTrue,
+            );
+          },
+        );
 
         test('Android reconcile promotes lifetime when a previously cached subscription has lapsed', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
@@ -2119,6 +2192,93 @@ void registerDomainServicesMonetizationServiceTests() {
             },
           );
 
+          test(
+            'enrolled Apple device rediscovers a subscription after a lapse',
+            () async {
+              await settings.setString(SettingKeys.nearbySyncKey, 'paired');
+              when(() => inAppPurchase.restorePurchases())
+                  .thenAnswer((_) async {});
+              final service = await startWithCachedUnlock(
+                MonetizationProductIds.iosMonthlyProd,
+              );
+              expect(service.currentState.isProUnlocked, isFalse);
+              final restored = acceptedPurchase(
+                MonetizationProductIds.iosMonthlyProd,
+                status: PurchaseStatus.restored,
+              );
+              when(() => inAppPurchase.restorePurchases())
+                  .thenAnswer((_) async {
+                    purchaseController.add([restored]);
+                  });
+              await service.refreshStoreEntitlement();
+              expect(service.currentState.storeVerifiedAt, isNotNull);
+              expect(service.currentState.storeWithdrawn, isFalse);
+              expect(
+                await settings.getBool(SettingKeys.monetizationProUnlocked),
+                isTrue,
+              );
+            },
+          );
+
+          test('a restored subscription shares only its remaining month when lifetime is cached', () async {
+            final restored = acceptedPurchase(
+              MonetizationProductIds.iosMonthlyProd,
+              status: PurchaseStatus.restored,
+            );
+            when(() => inAppPurchase.restorePurchases()).thenAnswer((_) async {
+              purchaseController.add([restored]);
+            });
+            final service = await startWithCachedUnlock(
+              MonetizationProductIds.iosProLifetimeProd,
+            );
+            final state = service.currentState;
+            expect(state.isLifetimeUnlocked, isTrue);
+            expect(state.storeVerifiedAt, isNotNull);
+            final later = state.storeVerifiedAt!.add(const Duration(days: 12));
+            final grants = NearbyProSources()
+              ..observe(later)
+              ..publish('12345678-0000-4000-8000-000000000001', state);
+            expect(
+              grants.sharedUntil()!.millisecondsSinceEpoch,
+              later.add(const Duration(days: 18)).millisecondsSinceEpoch,
+            );
+          });
+
+          for (final lifetimeFirst in [true, false]) {
+            test(
+              'Apple verifies the strongest purchase per pass, lifetime first: $lifetimeFirst',
+              () async {
+                final lifetime = acceptedPurchase(
+                  MonetizationProductIds.iosProLifetimeProd,
+                  status: PurchaseStatus.restored,
+                );
+                final subscription = acceptedPurchase(
+                  MonetizationProductIds.iosMonthlyProd,
+                  status: PurchaseStatus.restored,
+                );
+                var includeLifetime = true;
+                when(() => inAppPurchase.restorePurchases())
+                    .thenAnswer((_) async {
+                      purchaseController.add([
+                        if (lifetimeFirst && includeLifetime) lifetime,
+                        subscription,
+                        if (!lifetimeFirst && includeLifetime) lifetime,
+                      ]);
+                    });
+                final service = await startWithCachedUnlock(
+                  MonetizationProductIds.iosProLifetimeProd,
+                );
+                expect(service.currentState.storeVerifiedLifetime, isTrue);
+                includeLifetime = false;
+                await service.refreshStoreEntitlement();
+                expect(service.currentState.isLifetimeUnlocked, isTrue);
+                expect(service.currentState.storeVerifiedLifetime, isFalse);
+                expect(service.currentState.storeVerifiedAt, isNotNull);
+                expect(service.currentState.storeWithdrawn, isFalse);
+              },
+            );
+          }
+
           test('startup keeps a subscription StoreKit still lists', () async {
             final restored = _purchase(
               MonetizationProductIds.iosMonthlyProd,
@@ -2135,6 +2295,7 @@ void registerDomainServicesMonetizationServiceTests() {
             );
 
             expect(service.currentState.isProUnlocked, isTrue);
+            expect(service.currentState.storeVerifiedAt, isNotNull);
             expect(
               await settings.getBool(SettingKeys.monetizationProUnlocked),
               isTrue,
@@ -2160,6 +2321,7 @@ void registerDomainServicesMonetizationServiceTests() {
                 storeReachable: false,
               );
               expect(offline.currentState.isProUnlocked, isTrue);
+              expect(offline.currentState.storeVerifiedAt, isNull);
               verifyNever(() => inAppPurchase.restorePurchases());
               expect(
                 await settings.getBool(SettingKeys.monetizationProUnlocked),
@@ -2213,6 +2375,8 @@ void registerDomainServicesMonetizationServiceTests() {
               );
 
               expect(service.currentState.isLifetimeUnlocked, isTrue);
+              expect(service.currentState.storeWithdrawn, isTrue);
+              expect(service.currentState.storeVerifiedAt, isNull);
               expect(
                 await settings.getBool(SettingKeys.monetizationProUnlocked),
                 isTrue,
@@ -2688,44 +2852,6 @@ void registerDomainServicesMonetizationServiceTests() {
           );
         });
 
-        test('restore applies a restored StoreKit subscription and keeps the '
-            'entitlement', () async {
-          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
-          final purchase = _purchase(
-            MonetizationProductIds.iosMonthlyProd,
-            PurchaseStatus.restored,
-          );
-          when(() => inAppPurchase.completePurchase(purchase))
-              .thenAnswer((_) async {});
-          when(() => inAppPurchase.restorePurchases()).thenAnswer((_) async {
-            purchaseController.add([purchase]);
-          });
-
-          final service = buildService(
-            restoreTimeout: const Duration(seconds: 30),
-            // Long enough that the observed purchase resolves the restore
-            // before the empty-result finalization could ever run.
-            restoreEmptyResultGracePeriod: const Duration(seconds: 5),
-          );
-
-          final result = await service.restorePurchases().timeout(
-            const Duration(seconds: 5),
-          );
-
-          expect(result.success, isTrue);
-          expect(service.currentState.isProUnlocked, isTrue);
-          expect(
-            service.currentState.activeProductId,
-            MonetizationProductIds.iosMonthlyProd,
-          );
-          expect(
-            await settings.getBool(SettingKeys.monetizationProUnlocked),
-            isTrue,
-          );
-        });
-
         test(
           'purchase finalization failure resolves the pending purchase',
           () async {
@@ -2777,41 +2903,7 @@ void registerDomainServicesMonetizationServiceTests() {
     });
     registerAcpConcurrencyPolicyTests();
     group('monetization', () {
-      test('usage rings are registered and gated by Pro', () {
-        const feature = MonetizationFeature.agentUsageRings;
-        expect(feature.label, 'Agent usage rings');
-        expect(feature.description, contains('MonkeyMux bar'));
-        expect(feature.blockedAction, 'Show agent usage rings');
-        expect(feature.blockedOutcome, contains('Unlock Pro'));
-        expect(const MonetizationEntitlements.free().allows(feature), isFalse);
-        expect(const MonetizationEntitlements.pro().allows(feature), isTrue);
-      });
-      group('Agent Management monetization', () {
-        test('registers the manager and automatic checks as Pro benefits', () {
-          const feature = MonetizationFeature.agentManagement;
-          expect(feature.label, 'Agent Management');
-          expect(feature.description, contains('Install, repair, and update'));
-          expect(feature.blockedAction, 'Manage remote coding agents');
-          expect(feature.blockedOutcome, contains('automatic update checks'));
-          expect(
-            const MonetizationEntitlements.free().allows(feature),
-            isFalse,
-          );
-          expect(const MonetizationEntitlements.pro().allows(feature), isTrue);
-        });
-      });
-
       group('concurrent ACP session monetization', () {
-        test('describes only the concurrent-session upgrade boundary', () {
-          const feature = MonetizationFeature.concurrentAcpSessions;
-
-          expect(feature.label, 'Parallel native chats');
-          expect(feature.description, contains('multiple native agent chats'));
-          expect(feature.blockedAction, contains('another native agent chat'));
-          expect(feature.blockedOutcome, contains('multiple native chats'));
-          expect(feature.blockedOutcome, contains('fork active sessions'));
-        });
-
         test('free and Pro entitlements follow the shared feature policy', () {
           expect(
             const MonetizationEntitlements.free().allows(

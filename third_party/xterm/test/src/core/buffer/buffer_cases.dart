@@ -629,6 +629,26 @@ void registerBufferTests() {
         BufferRangeLine(CellOffset(5, 0), CellOffset(7, 0)),
       );
     });
+
+    test('a wide character counts as one character', () {
+      final terminal = Terminal(
+        wordSeparators: {0, '.'.codeUnitAt(0), '。'.codeUnitAt(0)},
+      );
+      final buffer = terminal.buffer;
+
+      terminal.write('文件名.txt。');
+
+      for (var x = 0; x < 6; x++) {
+        final word = buffer.getWordBoundary(CellOffset(x, 0))!;
+        expect(buffer.getText(word), '文件名', reason: 'column $x');
+      }
+      expect(
+        buffer.getText(buffer.getWordBoundary(CellOffset(8, 0))),
+        'txt',
+      );
+      // Both halves of a wide separator separate.
+      expect(buffer.getWordBoundary(CellOffset(11, 0)), isNull);
+    });
   });
 
   test('does not delete lines beyond the scroll region', () {

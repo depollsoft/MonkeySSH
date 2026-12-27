@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/agent_catalog.dart';
+import '../models/agent_changelog.dart';
 import '../models/agent_runtime_info.dart';
 import '../models/agent_usage.dart';
 import '../models/agent_version.dart';
@@ -139,6 +140,59 @@ const _openCodeLegacyInstallation = (
   message: 'OpenCode 2 uses a new package. Install it from https://opencode.ai/v2/docs, then re-check.',
 );
 
+const _claudeChangelog = AgentChangelogSource.gitHubFile(
+  'anthropics/claude-code',
+);
+const _copilotChangelog = AgentChangelogSource.gitHubFile(
+  'github/copilot-cli',
+  path: 'changelog.md',
+);
+// The repository's changelog file only links to its GitHub releases, which are
+// mostly alphas and take megabytes to list.
+const _codexChangelog = AgentChangelogSource(
+  url: 'https://developers.openai.com/codex/changelog/rss.xml',
+  page: 'https://developers.openai.com/codex/changelog',
+  format: AgentChangelogFormat.rss,
+  titlePattern: r'^Codex CLI Release: v?(\d\S*)$',
+);
+const _openCodeChangelog = AgentChangelogSource.gitHubFile(
+  'anomalyco/opencode',
+);
+const _antigravityChangelog = AgentChangelogSource.gitHubFile(
+  'google-antigravity/antigravity-cli',
+);
+const _piChangelog = AgentChangelogSource.gitHubFile(
+  'earendil-works/pi',
+  path: 'packages/coding-agent/CHANGELOG.md',
+);
+const _hermesChangelog = AgentChangelogSource.gitHubReleases(
+  'NousResearch/hermes-agent',
+);
+const _openClawChangelog = AgentChangelogSource.gitHubFile(
+  'openclaw/openclaw',
+  format: AgentChangelogFormat.markdownIndex,
+);
+const _grokChangelog = AgentChangelogSource(
+  url: 'https://grok.com/product/build/changelog/rss.xml',
+  page: 'https://grok.com/product/build/changelog',
+  format: AgentChangelogFormat.rss,
+  titlePattern: r'^Grok Build v?(\d\S*)$',
+);
+const _museChangelog = AgentChangelogSource(
+  url: 'https://dev.meta.ai/docs/muse-code/changelog.md',
+  page: 'https://dev.meta.ai/docs/muse-code/changelog',
+);
+const _claudeAcpChangelog = AgentChangelogSource.gitHubFile(
+  'agentclientprotocol/claude-agent-acp',
+);
+const _codexAcpChangelog = AgentChangelogSource.gitHubFile(
+  'agentclientprotocol/codex-acp',
+);
+const _piAcpChangelog = AgentChangelogSource.gitHubReleases('svkozak/pi-acp');
+const _museAcpChangelog = AgentChangelogSource.gitHubFile(
+  'bex-co/muse-code-acp',
+);
+
 ({String url, String pattern})? _fallbackVersionLookup(
   AgentRuntimeDefinition definition, {
   required bool windows,
@@ -255,7 +309,9 @@ AgentRuntimeDefinition _cliRuntime(
   List<String> packageExtras = const [],
   String? homebrewFormula,
   String? posixInstallerUrl,
+  AgentInstallerShell posixInstallerShell = AgentInstallerShell.bash,
   String? windowsInstallerUrl,
+  String? wingetId,
   Map<String, String> installerEnvironment = const {},
   bool installerPicksBinFromPath = false,
   List<String> selfUpdateArguments = const [],
@@ -276,6 +332,7 @@ AgentRuntimeDefinition _cliRuntime(
   String? deprecationMessage,
   List<String> rejectedResolvedPathSubstrings = const <String>[],
   RegExp? rejectedVersionOutputPattern,
+  AgentChangelogSource? changelog,
 }) {
   final identity = agentDescriptorFor(tool).identity;
   return AgentRuntimeDefinition(
@@ -289,7 +346,9 @@ AgentRuntimeDefinition _cliRuntime(
     packageExtras: packageExtras,
     homebrewFormula: homebrewFormula,
     posixInstallerUrl: posixInstallerUrl,
+    posixInstallerShell: posixInstallerShell,
     windowsInstallerUrl: windowsInstallerUrl,
+    wingetId: wingetId,
     installerEnvironment: installerEnvironment,
     installerPicksBinFromPath: installerPicksBinFromPath,
     selfUpdateArguments: selfUpdateArguments,
@@ -311,6 +370,7 @@ AgentRuntimeDefinition _cliRuntime(
     deprecationMessage: deprecationMessage ?? identity.deprecationNotice,
     rejectedResolvedPathSubstrings: rejectedResolvedPathSubstrings,
     rejectedVersionOutputPattern: rejectedVersionOutputPattern,
+    changelog: changelog,
   );
 }
 
@@ -328,7 +388,9 @@ AgentRuntimeDefinition _sharedAcpRuntime(AgentLaunchTool tool) {
     packageExtras: cli.packageExtras,
     homebrewFormula: cli.homebrewFormula,
     posixInstallerUrl: cli.posixInstallerUrl,
+    posixInstallerShell: cli.posixInstallerShell,
     windowsInstallerUrl: cli.windowsInstallerUrl,
+    wingetId: cli.wingetId,
     installerEnvironment: cli.installerEnvironment,
     sharesCliInstallation: true,
     deprecated: cli.deprecated,
@@ -342,6 +404,7 @@ AgentRuntimeDefinition _standaloneAcpRuntime(
   AgentLaunchTool tool, {
   required AgentPackageRegistry registry,
   required String packageName,
+  required AgentChangelogSource changelog,
 }) {
   final identity = agentDescriptorFor(tool).identity;
   return AgentRuntimeDefinition(
@@ -352,6 +415,7 @@ AgentRuntimeDefinition _standaloneAcpRuntime(
     executableNames: identity.acpCandidateExecutableNames,
     registry: registry,
     packageName: packageName,
+    changelog: changelog,
   );
 }
 
@@ -362,28 +426,42 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         AgentLaunchTool.claudeCode,
         registry: AgentPackageRegistry.npm,
         packageName: '@anthropic-ai/claude-code',
+        posixInstallerUrl: 'https://claude.ai/install.sh',
+        windowsInstallerUrl: 'https://claude.ai/install.ps1',
         selfUpdateArguments: const ['update'],
+        changelog: _claudeChangelog,
       ),
       _cliRuntime(
         AgentLaunchTool.copilotCli,
         registry: AgentPackageRegistry.npm,
         packageName: '@github/copilot',
+        posixInstallerUrl: 'https://gh.io/copilot-install',
+        wingetId: 'GitHub.Copilot',
         selfUpdateArguments: const ['update'],
+        changelog: _copilotChangelog,
       ),
       _cliRuntime(
         AgentLaunchTool.codex,
         registry: AgentPackageRegistry.npm,
         packageName: '@openai/codex',
+        posixInstallerUrl: 'https://chatgpt.com/codex/install.sh',
+        posixInstallerShell: AgentInstallerShell.sh,
+        windowsInstallerUrl: 'https://chatgpt.com/codex/install.ps1',
         selfUpdateArguments: const ['update'],
+        changelog: _codexChangelog,
       ),
       _cliRuntime(
         AgentLaunchTool.openCode,
         registry: AgentPackageRegistry.npm,
         packageName: '@opencode/cli',
+        // V2 publishes a Bash installer. On native Windows its npm package
+        // selects the right binary for the host CPU.
+        posixInstallerUrl: 'https://opencode.ai/v2/install',
         homebrewFormula: 'opencode-v2',
         selfUpdateArguments: const ['upgrade'],
         repairScript: _openCodeRepairScript,
         legacyInstallation: _openCodeLegacyInstallation,
+        changelog: _openCodeChangelog,
       ),
       _cliRuntime(
         AgentLaunchTool.antigravity,
@@ -395,6 +473,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
           pattern: _jsonVersionPattern,
         ),
         latestVersionUrlPlatformSuffix: true,
+        changelog: _antigravityChangelog,
       ),
       _cliRuntime(
         AgentLaunchTool.cursorAgent,
@@ -432,6 +511,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
           marker: 'install/managed-install.json',
           source: 'Pi installer',
         ),
+        changelog: _piChangelog,
       ),
       _cliRuntime(
         AgentLaunchTool.hermes,
@@ -454,6 +534,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         retiredRegistry: (lastVersion: '0.19.0', installMethod: 'pip'),
         // A git checkout updates itself, whatever formula Homebrew also lists.
         selfManagedInstallMethods: const {'git'},
+        changelog: _hermesChangelog,
       ),
       _cliRuntime(
         AgentLaunchTool.openclaw,
@@ -473,6 +554,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         // Since 2026.9.5, an update handed to a managed Gateway's background
         // helper exits 75: accepted and still running.
         backgroundUpdateExitCode: 75,
+        changelog: _openClawChangelog,
       ),
       _cliRuntime(
         AgentLaunchTool.grokBuild,
@@ -486,6 +568,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         // installs to 2.x and writes `[cli.channels.unified]` in config.toml so
         // later updates run `grok update` natively.
         installerUpgradeBelowVersion: '2.0.0',
+        changelog: _grokChangelog,
       ),
       _cliRuntime(
         AgentLaunchTool.museCode,
@@ -504,6 +587,7 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
           'MUSE_SYNC_UPDATE': '1',
           'MUSE_NO_AUTO_UPDATE': '0',
         },
+        changelog: _museChangelog,
       ),
     ]);
 
@@ -521,11 +605,13 @@ final List<AgentRuntimeDefinition> agentAcpRuntimeDefinitions =
         AgentLaunchTool.claudeCode,
         registry: AgentPackageRegistry.npm,
         packageName: '@agentclientprotocol/claude-agent-acp',
+        changelog: _claudeAcpChangelog,
       ),
       _standaloneAcpRuntime(
         AgentLaunchTool.codex,
         registry: AgentPackageRegistry.npm,
         packageName: '@agentclientprotocol/codex-acp',
+        changelog: _codexAcpChangelog,
       ),
       _sharedAcpRuntime(AgentLaunchTool.openCode),
       _sharedAcpRuntime(AgentLaunchTool.cursorAgent),
@@ -534,6 +620,7 @@ final List<AgentRuntimeDefinition> agentAcpRuntimeDefinitions =
         AgentLaunchTool.pi,
         registry: AgentPackageRegistry.npm,
         packageName: 'pi-acp',
+        changelog: _piAcpChangelog,
       ),
       _sharedAcpRuntime(AgentLaunchTool.hermes),
       _sharedAcpRuntime(AgentLaunchTool.openclaw),
@@ -542,6 +629,7 @@ final List<AgentRuntimeDefinition> agentAcpRuntimeDefinitions =
         AgentLaunchTool.museCode,
         registry: AgentPackageRegistry.npm,
         packageName: '@bex-co/muse-code-acp',
+        changelog: _museAcpChangelog,
       ),
     ]);
 
@@ -674,11 +762,9 @@ String? buildAgentInstallCommand(
           0;
   if (upgradeThroughInstaller) {
     return _buildOfficialAgentInstallerCommand(
+      definition,
       installerUrl,
       windows: windows,
-      environment: definition.installerEnvironment,
-      userPath: definition.installerPicksBinFromPath,
-      binaryName: definition.executableNames.first,
     );
   }
   if (update &&
@@ -728,15 +814,28 @@ String? buildAgentInstallCommand(
         ? null
         : '$_profilePrefix brew upgrade ${shellEscapePosix(formula)}';
   }
-  // A repair finishes the package that is there; it never switches an
-  // installation to the official installer.
-  if (installerUrl != null && !(repair && definition.registry != null)) {
+  // Repairs and updates without a resolved launcher must not replace a
+  // known package-manager installation with a second copy.
+  final useRegistry =
+      definition.registry != null &&
+      (repair ||
+          (update && detectionSource == _registrySource(definition.registry)));
+  if (installerUrl != null && !useRegistry) {
     return _buildOfficialAgentInstallerCommand(
+      definition,
       installerUrl,
       windows: windows,
-      environment: definition.installerEnvironment,
-      userPath: definition.installerPicksBinFromPath,
-      binaryName: definition.executableNames.first,
+    );
+  }
+  final wingetId = definition.wingetId;
+  if (windows && wingetId != null && !update && !repair) {
+    return buildCompactWindowsPowerShellCommand(
+      '$powerShellProfilePathPreamble'
+      r"$ErrorActionPreference='Stop';"
+      '& winget install --id ${powerShellSingleQuote(wingetId)} --exact '
+      '--source winget --silent --disable-interactivity; '
+      r'exit $LASTEXITCODE',
+      plainTextOutput: true,
     );
   }
   final package = definition.packageName;
@@ -2594,7 +2693,10 @@ class AgentManagementService {
 
   static String? _cachedUsageProbeSource;
   static String? _cachedUsageProbeSha256;
-  static final Map<int, String> _remoteCachedUsageProbeSha = <int, String>{};
+
+  // What each connection has learned about the probe copy in the host's cache.
+  // Unset means that an earlier connection may have left one, so it is tried.
+  final _usageProbeCopies = Expando<_UsageProbeCopy>();
 
   Future<({String source, String sha256Hex})> _loadUsageProbeBundle() async {
     final cachedSource = _cachedUsageProbeSource;
@@ -2747,12 +2849,12 @@ class AgentManagementService {
       final pendingVersions = <String, String>{
         for (final id in pending.keys) id: ?selectedVersions[id],
       };
-      final cachedOnRemote =
+      final tryHostCopy =
           !session.remoteIsWindows &&
-          _remoteCachedUsageProbeSha[session.connectionId] == sha256Hex;
+          _usageProbeCopies[session] != _UsageProbeCopy.unusable;
       final command = session.remoteIsWindows
           ? buildWindowsAgentUsageCommand(pending, versions: pendingVersions)
-          : cachedOnRemote
+          : tryHostCopy
           ? _buildCachedPosixUsageCommand(
               sha256Hex: sha256Hex,
               agents: pending,
@@ -2843,9 +2945,12 @@ class AgentManagementService {
         stdoutOnlyOutput: true,
         onStdoutChunk: handleStdoutChunk,
       );
-      if (cachedOnRemote &&
+      if (tryHostCopy &&
           response.output.contains(posixAgentUsageCacheMissMarker)) {
-        _remoteCachedUsageProbeSha.remove(session.connectionId);
+        // Missing straight after an upload: this host cannot keep a copy, for
+        // example because its home is read-only. Stop asking for one.
+        final unusable = _usageProbeCopies[session] == _UsageProbeCopy.uploaded;
+        if (unusable) _usageProbeCopies[session] = _UsageProbeCopy.unusable;
         if (!shouldContinue()) throw const _UsageReadCancelled();
         lineBuffer.clear();
         discardingOversizedLine = false;
@@ -2864,13 +2969,13 @@ class AgentManagementService {
           stdoutOnlyOutput: true,
           onStdoutChunk: handleStdoutChunk,
         );
-      }
-      if (!session.remoteIsWindows &&
-          response.output.contains('__monkeyssh_usage__=')) {
-        if (_remoteCachedUsageProbeSha.length >= 64) {
-          _remoteCachedUsageProbeSha.clear();
+        if (!unusable && response.output.contains('__monkeyssh_usage__=')) {
+          _usageProbeCopies[session] = _UsageProbeCopy.uploaded;
         }
-        _remoteCachedUsageProbeSha[session.connectionId] = sha256Hex;
+      } else if (tryHostCopy &&
+          response.output.contains('__monkeyssh_usage__=')) {
+        // The copy works. If it disappears later, upload it again.
+        _usageProbeCopies[session] = null;
       }
       final rawValues = parseAgentUsageOutput(
         response.output,
@@ -3646,6 +3751,14 @@ String _probeFailureMessage(Object error) => error is TimeoutException
 
 class _UsageReadCancelled implements Exception {
   const _UsageReadCancelled();
+}
+
+enum _UsageProbeCopy {
+  /// Uploaded on this connection and not read back yet.
+  uploaded,
+
+  /// Missing after an upload, so every read on this connection uploads.
+  unusable,
 }
 
 /// Parsed executable and version output for one runtime probe.
@@ -4859,12 +4972,11 @@ String _powerShellEnvironment(Map<String, String> environment) => environment
 // Download completely before execution: a failed download must never run a
 // partial installer or look successful because the receiving shell exited zero.
 String _buildOfficialAgentInstallerCommand(
+  AgentRuntimeDefinition definition,
   String url, {
   required bool windows,
-  Map<String, String> environment = const {},
-  bool userPath = false,
-  String? binaryName,
 }) {
+  final environment = definition.installerEnvironment;
   if (windows) {
     return buildCompactWindowsPowerShellCommand(
       '$powerShellProfilePathPreamble'
@@ -4885,12 +4997,15 @@ String _buildOfficialAgentInstallerCommand(
   final script =
       r'__fl_file=$(mktemp "${TMPDIR:-/tmp}/monkeyssh-install.XXXXXX") || exit 1; '
       'if curl -fLsS --connect-timeout 15 --max-time 60 ${shellEscapePosix(url)} -o "\$__fl_file"; then '
-      r'bash "$__fl_file"; __fl_code=$?; else __fl_code=$?; fi; '
+      '${definition.posixInstallerShell.name} '
+      r'"$__fl_file"; __fl_code=$?; else __fl_code=$?; fi; '
       r'rm -f "$__fl_file"; exit "$__fl_code"';
   final run =
       '${_posixEnvironment(environment)}sh -c ${shellEscapePosix(script)}';
-  if (!userPath) return '$_profilePrefix$run';
-  final targetBinary = binaryName ?? 'agent';
+  // Probes add ~/.local/bin and ~/.opencode/bin. Installers that see these
+  // temporary additions can skip configuring the user's actual shell.
+  if (!definition.installerPicksBinFromPath) return '$_userPathPrefix$run';
+  final targetBinary = definition.executableNames.first;
   // Debian and Ubuntu profiles add ~/.local/bin only once it exists, so it
   // exists while they are read and is removed again if nothing went in.
   return r'__fl_new_bin=; [ -d "$HOME/.local/bin" ] || '

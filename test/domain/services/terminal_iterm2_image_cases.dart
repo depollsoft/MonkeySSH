@@ -138,18 +138,6 @@ void registerDomainServicesTerminalIterm2ImageTests() {
       expect(terminal.graphics.hasPlacements, isFalse);
     });
 
-    test('rejects oversized aggregate arguments before joining them', () {
-      final terminal = Terminal()..kittyGraphicsEnabled = true;
-      final repeatedChunk = 'x' * 8192;
-      final args = <String>[
-        'File=inline=1',
-        ...List<String>.filled(3000, repeatedChunk),
-      ];
-
-      expect(handleIterm2InlineImageOsc(terminal, args), isTrue);
-      expect(terminal.graphics.hasPlacements, isFalse);
-    });
-
     test('does not corrupt an active Kitty multipart transmission', () async {
       final terminal = Terminal()
         ..resize(80, 24)

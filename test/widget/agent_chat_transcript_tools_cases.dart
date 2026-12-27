@@ -577,13 +577,16 @@ void registerAgentChatTranscriptToolsTests() {
           .position;
       await tester.fling(thread, const Offset(0, 300), 8000);
       var flung = Duration.zero;
-      const step = Duration(milliseconds: 50);
       while (position.isScrollingNotifier.value) {
         expect(
           promptRailShows(tester),
           isTrue,
           reason: '$flung into the fling',
         );
+        // Long strides up to near the rail's three seconds, then short ones.
+        // The first short one only starts the fling's clock.
+        final ms = flung.inMilliseconds;
+        final step = Duration(milliseconds: ms > 0 && ms < 2600 ? 200 : 50);
         await tester.pump(step);
         flung += step;
       }

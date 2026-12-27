@@ -4,6 +4,7 @@ import { decodeBase64Url } from "./base64url";
 import {
   budgetFor,
   buildFcmMessage,
+  buildLiveActivityUpdate,
   isPushKind,
   type PushKind,
   type TargetedMessage,
@@ -196,6 +197,7 @@ export async function handlePushNotify(
       { "Retry-After": String(decision.retryAfterSeconds) },
     );
   }
+  const now = deps.nowSeconds();
   const message = buildFcmMessage({
     target: contents.target,
     kind,
@@ -203,7 +205,7 @@ export async function handlePushNotify(
     payload,
     platform: contents.platform,
     appNotifications: contents.appNotifications === true,
-    nowSeconds: deps.nowSeconds(),
+    nowSeconds: now,
   });
   try {
     await deps.send(message);
@@ -256,6 +258,33 @@ export async function handlePushNotify(
       { error: "unavailable" },
       { outcome: "fcm_unavailable", kind, platform, fcmCode },
     );
+  }
+  // Only mirror accepted events. An expired activity must never revoke
+  // the device registration or cause MonkeyMux to retry a delivered alert.
+  // Activities last at most eight hours, much less than the ticket lifetime.
+  if (
+    contents.liveActivityToken &&
+    deps.nowSeconds() - now < 7 &&
+    now - contents.issuedAt < 8 * 60 * 60 &&
+    kind !== "test" &&
+    kind !== "clear"
+  ) {
+    // Leave time for the response inside MonkeyMux's ten-second deadline.
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        deps.send(
+          buildLiveActivityUpdate(contents.target, contents.liveActivityToken, payload, now),
+        ),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(reject, 1500);
+        }),
+      ]);
+    } catch {
+      deps.log({ outcome: "activity_update_failed", kind, platform });
+    } finally {
+      clearTimeout(timer);
+    }
   }
   return respond(
     deps,

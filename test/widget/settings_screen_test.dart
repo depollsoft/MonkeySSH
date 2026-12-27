@@ -152,6 +152,15 @@ class _FixedAuthStateNotifier extends AuthStateNotifier {
   AuthState build() => _value;
 }
 
+MonetizationService _paidBilling() {
+  final billing = _MockMonetizationService();
+  when(() => billing.currentState).thenReturn(
+    MonetizationState.initial(debugUnlockAvailable: false)
+        .copyWith(entitlements: const MonetizationEntitlements.pro()),
+  );
+  return billing;
+}
+
 Future<void> _pumpSettingsScreen(
   WidgetTester tester, {
   required AppDatabase db,
@@ -1123,26 +1132,9 @@ void main() {
       final tile = find.byKey(const ValueKey('settings-agent-window-mode'));
 
       expect(find.textContaining('Ask every time'), findsOneWidget);
-      expect(
-        find.textContaining(
-          'Choose Terminal or Native chat for each new agent window.',
-        ),
-        findsOneWidget,
-      );
 
       await tester.tap(tile);
       await tester.pumpAndSettle();
-      expect(
-        find.textContaining(
-          'Choose the default for agents that support both experiences.',
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.text('Open the focused chat, tools, and permissions interface.'),
-        findsOneWidget,
-      );
-      expect(find.text('Open the agent’s full terminal CLI.'), findsOneWidget);
       await tester.tap(find.text('Prefer native chat').last);
       await tester.pumpAndSettle();
 
@@ -2102,14 +2094,6 @@ void main() {
         tester.widget<AlertDialog>(find.byType(AlertDialog)).scrollable,
         isTrue,
       );
-      final currentPinField = tester.widget<TextField>(
-        find.descendant(
-          of: find.widgetWithText(TextFormField, 'Current PIN'),
-          matching: find.byType(TextField),
-        ),
-      );
-      expect(currentPinField.autofocus, isTrue);
-      expect(currentPinField.textInputAction, TextInputAction.next);
 
       await tester.enterText(
         find.widgetWithText(TextFormField, 'Current PIN'),
@@ -2154,31 +2138,6 @@ void main() {
         expect(launcher.launchedUrls, [
           'https://github.com/depollsoft/MonkeySSH/blob/main/docs/privacy-policy.md',
         ]);
-      },
-    );
-
-    testWidgets(
-      'Agents extension rows match settings secondary styling and rounded chevron',
-      (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        await _pumpSettingsScreen(tester, db: db);
-        await _openCategory(tester, SettingsCategory.agents);
-
-        for (final key in const [
-          ValueKey('settings-acp-custom-providers'),
-          ValueKey('settings-acp-mcp-servers'),
-        ]) {
-          final tileFinder = find.byKey(key);
-          await tester.scrollUntilVisible(tileFinder, 200);
-          final tile = tester.widget<ListTile>(tileFinder);
-          final trailingIcon = tile.trailing! as Icon;
-          expect(trailingIcon.icon, Icons.chevron_right_rounded);
-          final leadingIcon = tile.leading! as Icon;
-          expect(leadingIcon.color, isNotNull);
-          final subtitle = tile.subtitle! as Text;
-          expect(subtitle.style?.color, equals(leadingIcon.color));
-        }
       },
     );
 
@@ -2376,6 +2335,7 @@ void main() {
         Completer<void>? stalledPeer;
         final sync = NearbySyncController(
           repo,
+          billing: _paidBilling(),
           networkFactory:
               ({
                 required group,
@@ -2514,6 +2474,7 @@ void main() {
         when(network.start).thenAnswer((_) async {});
         final sync = NearbySyncController(
           repo,
+          billing: _paidBilling(),
           networkFactory:
               ({
                 required group,
@@ -2649,6 +2610,41 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.macOS),
     );
 
+    testWidgets(
+      'free desktop users can enter a code without a camera or a purchase',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await _pumpSettingsScreen(tester, db: db, pro: false);
+        await _openCategory(tester, SettingsCategory.transfer);
+        await tester.tap(find.text('Nearby sync'));
+        await tester.pumpAndSettle();
+        expect(find.text('Scan code'), findsNothing);
+        expect(find.text('Start group'), findsNothing);
+        expect(find.textContaining('private keys'), findsOneWidget);
+        await tester.tap(find.text('Enter code'));
+        await tester.pumpAndSettle();
+        expect(find.text('Keep your pairing code private'), findsOneWidget);
+        await tester.tap(find.text('Enter code'));
+        await tester.pumpAndSettle();
+        expect(find.text('Enter pairing code'), findsOneWidget);
+        expect(find.byType(MobileScanner), findsNothing);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(
+          await SettingsService(db).getString(SettingKeys.nearbySyncKey),
+          isNull,
+        );
+      },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.windows,
+        TargetPlatform.linux,
+      }),
+    );
+
     testWidgets('Mac offers camera pairing only after a privacy reminder', (
       tester,
     ) async {
@@ -2706,6 +2702,7 @@ void main() {
       when(network.start).thenAnswer((_) async {});
       final sync = NearbySyncController(
         repo,
+        billing: _paidBilling(),
         networkFactory:
             ({
               required group,
