@@ -4420,21 +4420,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _connectionId = reusedSession.connectionId;
       // Routes from Connections carry only an ID. Preserve its workspace on
       // reopen and reconnect even when it differs from the host default.
-      final attached =
-          reusedSession.remoteMuxSessionName ?? reusedSession.project?.name;
-      if (reusedSession.project != null &&
-          (_host?.projectBackend ==
-              (reusedSession.remoteMuxBackend ??
-                  reusedSession.projectBackend)) &&
-          attached != null &&
-          !widget.openedFromShare &&
+      if (!widget.openedFromShare &&
           !widget.openedFromLink &&
           !widget.openedFromNotification &&
           _continuationTarget == null) {
-        _selectedProject = attached == reusedSession.project?.name
-            ? reusedSession.project
-            : _host?.projects.where((p) => p.name == attached).firstOrNull ??
-                  reusedSession.project;
+        _selectedProject = _resumedProject(reusedSession);
       }
       if (widget.openedFromNotification && !_retriedNotificationReconnect) {
         _unconfirmedNotificationReuseConnectionId = reusedSession.connectionId;
@@ -4453,7 +4443,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         // Notification targets control the initial attachment. Once confirmed,
         // a later reconnect should keep the project that owns that session.
         if (widget.openedFromNotification) {
-          _selectedProject ??= reusedSession.project;
+          _selectedProject = _resumedProject(reusedSession);
         }
         return true;
       }
@@ -7183,6 +7173,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   HostProject? _selectedProject;
+
+  // Plain shells belong to the directory they were opened in. A running mux
+  // workspace keeps its windows when the saved starting directory changes.
+  // Use its current settings without sending a directory change to the shell.
+  HostProject? _resumedProject(SshSession session) {
+    final assigned = session.project;
+    final host = _host;
+    if (assigned == null || host == null) return assigned;
+    final backend = session.remoteMuxBackend ?? session.projectBackend;
+    if (backend == null || backend != host.projectBackend) return assigned;
+    final workspace = session.remoteMuxSessionName ?? assigned.name;
+    return host.projects.where((p) => p.name == workspace).firstOrNull ??
+        assigned;
+  }
 
   String? get _initialTmuxSessionName {
     final sessionName = widget.initialTmuxSessionName?.trim();

@@ -493,7 +493,7 @@ extension _TerminalContinuation on _TerminalScreenState {
       }
       opened = true;
       // Keep the verified assignment after the live session disappears.
-      _selectedProject = session.project;
+      _selectedProject = _resumedProject(session);
       _updateState(() => _continuationTarget = null);
       // _openShell initialized these preferences. Honor changes made during
       // verification instead of restoring the previous screen's permissions.

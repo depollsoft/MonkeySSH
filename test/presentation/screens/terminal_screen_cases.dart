@@ -3967,7 +3967,13 @@ void registerTerminalScreenTests({
         );
       }
 
-      for (final source in ['id', 'notification', 'reconnect']) {
+      for (final source in [
+        'id',
+        'notification',
+        'reconnect',
+        'tmux',
+        'tmux notification',
+      ]) {
         testWidgets(
           'save theme from a resumed project changes only that project ($source)',
           (tester) async {
@@ -3975,8 +3981,17 @@ void registerTerminalScreenTests({
               name: 'website',
               directory: '/src/website',
             );
+            const moved = HostProject(
+              name: 'website',
+              directory: '/new/website',
+            );
+            final mux = source.startsWith('tmux');
             host = host.copyWith(
-              projectDirectories: Value(encodeHostProjects([project])),
+              tmuxSessionName: Value(mux ? 'main' : null),
+              remoteMuxBackend: Value(mux ? 'tmux' : null),
+              projectDirectories: Value(
+                encodeHostProjects([if (mux) moved else project]),
+              ),
             );
             session = SshSession(
               connectionId: session.connectionId,
@@ -3984,18 +3999,27 @@ void registerTerminalScreenTests({
               client: sshClient,
               config: session.config,
               project: project,
+              projectBackend: host.projectBackend,
             )..getOrCreateTerminal();
+            final tmux = mux ? _MockTmuxService() : null;
+            if (tmux != null) {
+              session
+                ..remoteMuxSessionName = project.name
+                ..remoteMuxBackend = RemoteMuxBackend.tmux;
+              when(() => tmux.foregroundSessionNameOrThrow(session))
+                  .thenAnswer((_) async => project.name);
+              stubTmuxWindows(tmux, project.name, const [
+                TmuxWindow(id: '@1', index: 0, name: 'shell', isActive: true),
+              ]);
+              when(() => tmux.clearCache(any())).thenAnswer((_) async {});
+            }
             when(
               () => sshClient.execute(
                 any(),
                 pty: any(named: 'pty', that: isNotNull),
               ),
             ).thenAnswer((_) async => shellChannel);
-            const moved = HostProject(
-              name: 'website',
-              directory: '/new/website',
-            );
-            final expected = source == 'reconnect' ? moved : project;
+            final expected = mux || source == 'reconnect' ? moved : project;
             final sessions = _TestActiveSessionsNotifier(session);
             const chosen = monkey_themes.TerminalThemes.dracula;
             when(
@@ -4009,7 +4033,11 @@ void registerTerminalScreenTests({
             await pumpScreen(
               tester,
               activeSessions: sessions,
-              openedFromNotification: source == 'notification',
+              tmuxService: tmux,
+              initialTmuxSessionName: source == 'tmux notification'
+                  ? project.name
+                  : null,
+              openedFromNotification: source.endsWith('notification'),
             );
             await _settle(tester);
             if (source == 'reconnect') {
