@@ -1596,16 +1596,26 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
           ? activeSession
           : null;
       final nativeKey = _activeNativeAcpSessionKey;
-      var directory = nativeKey == null
+      final nativeSessionCwd = nativeKey == null
           ? null
           : ref
                 .read(acpSessionManagerProvider)
                 .state
                 .byKeyValue(nativeKey.value)
                 ?.cwd;
-      if (directory == null && session != null && _isTmuxActive) {
+      final activeMuxWindow = nativeKey != null
+          ? _activeNativeAcpMuxWindow
+          : _activeTerminalMuxWindow;
+      final shouldQueryActiveContext =
+          session != null &&
+          _isTmuxActive &&
+          (nativeKey == null ||
+              (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+                  activeMuxWindow?.isActive == true));
+      TmuxPaneContext? paneContext;
+      if (shouldQueryActiveContext) {
         try {
-          directory = await _resolveCurrentTmuxPaneDirectory();
+          paneContext = await _resolveCurrentTmuxPaneContext();
         } on Object catch (error) {
           // The window's last known directory still works.
           DiagnosticsLogService.instance.warning(
@@ -1616,7 +1626,14 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         }
         if (!mounted) return;
       }
-      directory ??= _workingDirectoryPath;
+      final directory = resolveWorkingTreeChangesDirectory(
+        paneContext: paneContext,
+        cachedWorktreePath: activeMuxWindow?.worktreePath,
+        nativeSessionCwd: nativeSessionCwd,
+        fallbackDirectory: nativeKey != null
+            ? activeMuxWindow?.currentPath
+            : _workingDirectoryPath,
+      );
       final target = _workingTreePromptTarget();
       final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
       String? prompt;

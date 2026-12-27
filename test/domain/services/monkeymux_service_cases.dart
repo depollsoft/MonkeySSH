@@ -5305,6 +5305,119 @@ exit 17
         expect(states.last.liveWindowIds, {'@1'});
         expect(states.last.bridgeOwners, isEmpty);
       });
+
+      test('parses worktreePath from window updates and active context', () async {
+        final client = MockSshClient();
+        when(() => client.isClosed).thenReturn(false);
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 88102);
+        final service = MonkeyMuxService(installer: installer);
+        final stdoutController = StreamController<Uint8List>();
+        final control = _buildSilentControlSession(stdoutController);
+
+        when(
+          () => installer.ensureInstalled(
+            session,
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer((_) async => _fakeInstallation);
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => control);
+        when(() => control.write(any())).thenAnswer((invocation) {
+          final data = invocation.positionalArguments.single as List<int>;
+          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+          if (request['type'] == 'query_active_context') {
+            scheduleMicrotask(() {
+              stdoutController.add(
+                Uint8List.fromList(
+                  utf8.encode(
+                    '${jsonEncode({'id': request['id'], 'type': 'active_context', 'status': 'ok', 'session': 'work', 'currentPath': '/home/dev/repo', 'worktreePath': '/home/dev/repo.worktrees/feat-x', 'currentCommand': 'claude'})}\n',
+                  ),
+                ),
+              );
+            });
+          }
+        });
+
+        final events = <TmuxWindowChangeEvent>[];
+        final sub = service
+            .watchWindowChanges(session, 'work')
+            .listen(events.add);
+        addTearDown(() async {
+          await sub.cancel();
+          await stdoutController.close();
+          await service.clearCache(session.connectionId);
+        });
+        await pumpEventQueue();
+
+        void send(Map<String, Object?> frame) {
+          stdoutController.add(
+            Uint8List.fromList(utf8.encode('${jsonEncode(frame)}\n')),
+          );
+        }
+
+        send({
+          'type': 'hello',
+          'status': 'ok',
+          'serverId': 'srv-wt',
+          'version': '0.1.362',
+          'capabilities': ['orchestrator-mcp-v1'],
+        });
+        send({
+          'type': 'window_list',
+          'status': 'ok',
+          'serverId': 'srv-wt',
+          'orderRevision': 1,
+          'stateRevision': 1,
+          'windows': [
+            {
+              ..._fakeWindowJson,
+              'id': '@1',
+              'index': 0,
+              'currentPath': '/home/dev/repo',
+              'worktreePath': '/home/dev/repo.worktrees/feat-x',
+            },
+          ],
+        });
+        await pumpEventQueue();
+
+        final listEvent = events.whereType<TmuxWindowListEvent>().last;
+        final initialWindow = listEvent.windows.single;
+        expect(initialWindow.currentPath, '/home/dev/repo');
+        expect(initialWindow.worktreePath, '/home/dev/repo.worktrees/feat-x');
+        expect(
+          initialWindow.copyWith(isActive: false).worktreePath,
+          '/home/dev/repo.worktrees/feat-x',
+        );
+
+        final paneContext = await service.currentPaneContext(session, 'work');
+        expect(paneContext?.currentPath, '/home/dev/repo');
+        expect(paneContext?.worktreePath, '/home/dev/repo.worktrees/feat-x');
+        expect(paneContext?.currentCommand, 'claude');
+
+        send({
+          'type': 'window_updated',
+          'status': 'ok',
+          'serverId': 'srv-wt',
+          'orderRevision': 1,
+          'stateRevision': 2,
+          'window': {
+            ..._fakeWindowJson,
+            'id': '@1',
+            'index': 0,
+            'currentPath': '/home/dev/repo',
+          },
+        });
+        await pumpEventQueue();
+
+        final updatedWindow = switch (events.last) {
+          final TmuxWindowSnapshotEvent event => event.window,
+          final TmuxWindowListEvent event => event.windows.single,
+          final other => fail('Unexpected window event: $other'),
+        };
+        expect(updatedWindow.worktreePath, isNull);
+        expect(updatedWindow, isNot(equals(initialWindow)));
+      });
     });
   });
 }

@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
+import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_diff.dart';
 import 'package:monkeyssh/presentation/widgets/working_tree_changes_sheet.dart';
@@ -741,5 +742,82 @@ void main() {
       expect(askSize.width, greaterThanOrEqualTo(44));
       await tester.pumpWidget(const SizedBox.shrink());
     }
+  });
+
+  group('resolveWorkingTreeChangesDirectory', () {
+    test('prefers live paneContext.worktreePath over cwd and cached path', () {
+      expect(
+        resolveWorkingTreeChangesDirectory(
+          paneContext: const TmuxPaneContext(
+            currentPath: '/repo',
+            worktreePath: '/repo.worktrees/feat-a',
+          ),
+          cachedWorktreePath: '/repo.worktrees/stale',
+          nativeSessionCwd: '/repo',
+          fallbackDirectory: '/repo',
+        ),
+        '/repo.worktrees/feat-a',
+      );
+    });
+
+    test('uses cachedWorktreePath when live paneContext was not queried', () {
+      expect(
+        resolveWorkingTreeChangesDirectory(
+          paneContext: null,
+          cachedWorktreePath: '/repo.worktrees/feat-a',
+          nativeSessionCwd: '/repo',
+          fallbackDirectory: '/repo',
+        ),
+        '/repo.worktrees/feat-a',
+      );
+    });
+
+    test('does not fall back to stale cachedWorktreePath after live clear', () {
+      expect(
+        resolveWorkingTreeChangesDirectory(
+          paneContext: const TmuxPaneContext(currentPath: '/repo'),
+          cachedWorktreePath: '/repo.worktrees/cleared',
+          nativeSessionCwd: '/repo',
+          fallbackDirectory: '/repo',
+        ),
+        '/repo',
+      );
+      expect(
+        resolveWorkingTreeChangesDirectory(
+          paneContext: const TmuxPaneContext(currentPath: '/repo/sub'),
+          cachedWorktreePath: '/repo.worktrees/cleared',
+          fallbackDirectory: '/repo',
+        ),
+        '/repo/sub',
+      );
+    });
+
+    test(
+      'falls back to nativeSessionCwd, currentPath, then fallbackDirectory',
+      () {
+        expect(
+          resolveWorkingTreeChangesDirectory(
+            paneContext: const TmuxPaneContext(currentPath: '/pane-dir'),
+            nativeSessionCwd: '/acp-cwd',
+            fallbackDirectory: '/fallback',
+          ),
+          '/acp-cwd',
+        );
+        expect(
+          resolveWorkingTreeChangesDirectory(
+            paneContext: const TmuxPaneContext(currentPath: '/pane-dir'),
+            fallbackDirectory: '/fallback',
+          ),
+          '/pane-dir',
+        );
+        expect(
+          resolveWorkingTreeChangesDirectory(
+            paneContext: null,
+            fallbackDirectory: '/fallback',
+          ),
+          '/fallback',
+        );
+      },
+    );
   });
 }

@@ -30,13 +30,21 @@ enum AgentSessionConfidence {
 @immutable
 class TmuxPaneContext {
   /// Creates a tmux pane context snapshot.
-  const TmuxPaneContext({this.currentPath, this.currentCommand});
+  const TmuxPaneContext({
+    this.currentPath,
+    this.currentCommand,
+    this.worktreePath,
+  });
 
   /// The working directory of the active pane, if available.
   final String? currentPath;
 
   /// The foreground command in the active pane, if available.
   final String? currentCommand;
+
+  /// The active git worktree path reported for this window via MonkeyMux MCP,
+  /// if any.
+  final String? worktreePath;
 }
 
 /// Desktop notification escape a multiplexer captured from a background
@@ -157,6 +165,7 @@ class TmuxWindow {
     this.panePid,
     this.currentCommand,
     this.currentPath,
+    this.worktreePath,
     this.flags,
     this.bellSequence,
     this.paneTitle,
@@ -265,6 +274,10 @@ class TmuxWindow {
 
   /// The working directory of the active pane, if available.
   final String? currentPath;
+
+  /// The active git worktree path reported for this window via MonkeyMux MCP,
+  /// if any.
+  final String? worktreePath;
 
   /// tmux window flags (`*` active, `-` last, `#` alert/bell, etc.).
   final String? flags;
@@ -463,6 +476,7 @@ class TmuxWindow {
     isPinned: isPinned ?? this.isPinned,
     currentCommand: currentCommand ?? this.currentCommand,
     currentPath: currentPath,
+    worktreePath: worktreePath,
     flags: flags,
     bellSequence: bellSequence,
     paneTitle: paneTitle ?? this.paneTitle,
@@ -832,6 +846,7 @@ class TmuxWindow {
           isPinned == other.isPinned &&
           currentCommand == other.currentCommand &&
           currentPath == other.currentPath &&
+          worktreePath == other.worktreePath &&
           flags == other.flags &&
           bellSequence == other.bellSequence &&
           paneTitle == other.paneTitle &&
@@ -874,6 +889,7 @@ class TmuxWindow {
     isPinned,
     currentCommand,
     currentPath,
+    worktreePath,
     flags,
     bellSequence,
     paneTitle,

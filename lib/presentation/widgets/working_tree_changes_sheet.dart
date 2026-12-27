@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/git_working_tree.dart';
+import '../../domain/models/tmux_state.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/git_working_tree_service.dart';
 import '../../domain/services/ssh_service.dart';
@@ -59,6 +60,40 @@ String? workingTreeChangesUnavailableReason(SshSession? session) {
         'hosts are not supported yet.';
   }
   return null;
+}
+
+/// Resolves which host directory "Working tree changes" should inspect.
+///
+/// A worktree path reported for the window via MonkeyMux MCP takes precedence
+/// over the window's starting working directory so diffs reflect the active
+/// worktree even when the agent process stays in the main repository. When
+/// [paneContext] comes from a fresh server query it is authoritative
+/// (including after a worktree is cleared); otherwise [cachedWorktreePath]
+/// applies.
+String? resolveWorkingTreeChangesDirectory({
+  required TmuxPaneContext? paneContext,
+  String? cachedWorktreePath,
+  String? nativeSessionCwd,
+  String? fallbackDirectory,
+}) {
+  String? nonEmpty(String? value) {
+    if (value == null) return null;
+    return value.trim().isEmpty ? null : value;
+  }
+
+  final liveWorktree = nonEmpty(paneContext?.worktreePath);
+  if (liveWorktree != null) {
+    return liveWorktree;
+  }
+  if (paneContext == null) {
+    final cachedWorktree = nonEmpty(cachedWorktreePath);
+    if (cachedWorktree != null) {
+      return cachedWorktree;
+    }
+  }
+  return nonEmpty(nativeSessionCwd) ??
+      nonEmpty(paneContext?.currentPath) ??
+      nonEmpty(fallbackDirectory);
 }
 
 /// Formats [time] as a clock time with seconds, such as `14:03:12` or
