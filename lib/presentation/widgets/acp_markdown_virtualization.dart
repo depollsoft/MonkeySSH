@@ -179,7 +179,11 @@ typedef AcpMarkdownFencePart = ({
 // A tag such as <span> can open a raw block but cannot interrupt a
 // paragraph. Remember where the surrounding block can have started even
 // when the tag is the first line after an incremental checkpoint.
-typedef _HtmlContext = ({AcpHtmlBlock? active, int blockStart});
+typedef _HtmlContext = ({
+  AcpHtmlBlock? active,
+  int blockStart,
+  int? indentStart,
+});
 
 /// Cached segmentation result that supports O(tail) incremental updates when
 /// text is appended to a streaming Markdown message.
@@ -369,7 +373,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
         safeFenceMarker: null,
         safeFenceOpening: null,
         safeTableHeader: null,
-        safeHtmlBlock: (active: null, blockStart: 0),
+        safeHtmlBlock: (active: null, blockStart: 0, indentStart: null),
         sourceVersion: sourceVersion,
         continuations: const {},
       );
@@ -385,7 +389,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       initialFenceMarker: null,
       initialFenceOpening: null,
       initialTableHeader: null,
-      initialHtmlBlock: (active: null, blockStart: 0),
+      initialHtmlBlock: (active: null, blockStart: 0, indentStart: null),
       sourceVersion: sourceVersion,
       continuations: {},
     );
@@ -465,27 +469,33 @@ bool _startsHtml(
   int offset,
   String line, {
   required bool inTable,
-  required int blockStart,
+  required _HtmlContext context,
 }) {
   if (!const md.HtmlBlockSyntax().pattern.hasMatch(line.trimRight())) {
     return false;
   }
   if (_interruptsBlock(line)) return true;
   if (inTable) return false;
-  if (offset == blockStart) return true;
+  // Collapse the trailing run of indented lines to a single representative
+  // line. It is the block *before* the indentation that decides whether the
+  // run is code or part of a paragraph. It can be many chunks behind us.
+  final end = context.indentStart ?? offset;
+  final blockStart = context.blockStart;
+  if (end == blockStart) return true;
 
   // The last line alone cannot distinguish indented code from a lazy
   // paragraph continuation, or a setext underline from ordinary text.
   // Let the renderer classify the block, without parsing inline content.
   // Bound the lookback to one render budget in long unbroken paragraphs.
   // Treat a truncated first line as prose so it cannot invent a new block.
-  final cut = offset - kAcpMarkdownVirtualChunkChars;
+  final cut = end - kAcpMarkdownVirtualChunkChars;
   final before = cut > blockStart
-      ? 'x${source.substring(cut, offset)}'
-      : source.substring(blockStart, offset);
+      ? 'x${source.substring(cut, end)}'
+      : source.substring(blockStart, end);
   final blocks = md.BlockParser(
     [
       ...const LineSplitter().convert(before).map(md.Line.new),
+      if (context.indentStart != null) md.Line('    code'),
       md.Line(line.trimRight()),
     ],
     md.Document(
@@ -609,7 +619,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
           consumed,
           originalLine,
           inTable: tableHeader != null,
-          blockStart: html.blockStart,
+          context: html,
         )) {
       htmlBlock = acpHtmlBlockStart(originalLine);
     }
@@ -618,17 +628,18 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       tableHeader = null;
       if (acpEndsHtmlBlock(originalLine, htmlBlock)) htmlBlock = null;
     }
-    // At a block boundary consecutive indented lines are code. They
-    // cannot keep the following unindented tag inside a paragraph, even
-    // if the code is much longer than the lookback window.
     final blockEnded =
-        (inHtml && htmlBlock == null) ||
-        originalLine.trim().isEmpty ||
-        (html.blockStart == consumed &&
-            const md.CodeBlockSyntax().pattern.hasMatch(
-              originalLine.trimRight(),
-            ));
-    html = (active: htmlBlock, blockStart: blockEnded ? pos : html.blockStart);
+        (inHtml && htmlBlock == null) || originalLine.trim().isEmpty;
+    final indented =
+        !blockEnded &&
+        !inHtml &&
+        fenceMarker == null &&
+        const md.CodeBlockSyntax().pattern.hasMatch(originalLine.trimRight());
+    html = (
+      active: htmlBlock,
+      blockStart: blockEnded ? pos : html.blockStart,
+      indentStart: indented ? html.indentStart ?? consumed : null,
+    );
     final nextFence = inHtml
         ? null
         : acpMarkdownFenceAfterLine(originalLine, fenceMarker);
@@ -647,7 +658,9 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         fenceStart = consumed;
         hasPayload = false;
       }
-      if (nextFence == null) html = (active: null, blockStart: pos);
+      if (nextFence == null) {
+        html = (active: null, blockStart: pos, indentStart: null);
+      }
       fenceMarker = nextFence;
       fenceOpening = nextFence == null ? null : originalLine.trimRight();
       // Fence delimiters stay atomic even when the requested budget is tiny.
@@ -668,7 +681,11 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         tableHeader = null;
         if (wasTable) flush();
         final pairLength = originalLine.length + divider.length;
-        if (pairLength <= targetChars && originalLine.trim().isNotEmpty) {
+        // Treat the two lines as an atomic prefix. Bound each line, so
+        // even the widest prefix plus one complete row fits three budgets.
+        if (originalLine.length <= targetChars &&
+            divider.length <= targetChars &&
+            originalLine.trim().isNotEmpty) {
           final heading = _tableHeading(originalLine, divider);
           if (heading != null) {
             if (current.length + pairLength > targetChars) flush();
@@ -689,7 +706,10 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
           // rows. An unusually wide heading must not be copied for every
           // tiny row. Like a fence opener it can add to the display budget.
           final sourceLength = consumed - (currentStart ?? consumed);
-          if (current.length + originalLine.length > targetChars &&
+          // Keep the first complete row with its heading, even if the
+          // heading and divider already fill the display budget.
+          if (current.length > active.length &&
+              current.length + originalLine.length > targetChars &&
               (current.length == sourceLength ||
                   sourceLength + originalLine.length > targetChars ~/ 2)) {
             flush();

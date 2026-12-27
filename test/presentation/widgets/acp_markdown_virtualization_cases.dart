@@ -345,6 +345,74 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       expect(splitAcpMarkdownForVirtualization(source).join(), source);
     });
 
+    test(
+      'an independent block before long indented code survives a checkpoint',
+      () {
+        final code = '    code\n' * 1200;
+        for (final before in [
+          '# Title\n',
+          'Title\n===\n',
+          '---\n',
+          '~~~\nx\n~~~\n',
+          '<pre>text</pre>\n',
+        ]) {
+          final start = '$before$code';
+          final previous = splitAcpMarkdownForVirtualizationIncremental(
+            start,
+            targetChars: 128,
+          );
+          expect(previous.safeResumeOffset, greaterThan(8192));
+          final source = '$start<span>\nA | B\n--- | ---\n${'x | y\n' * 60}';
+          final split = splitAcpMarkdownForVirtualizationIncremental(
+            source,
+            previous: previous,
+            targetChars: 128,
+          );
+          expect(split.chunks.join() == source, isTrue, reason: before);
+          expect(
+            split.chunks,
+            splitAcpMarkdownForVirtualization(source, targetChars: 128),
+          );
+        }
+      },
+    );
+
+    test('indented lines in a paragraph keep the next tag inline', () {
+      final text =
+          'intro\n${'    code\n' * 1200}<span>\n~~~text\n${'x\n' * 80}~~~';
+      final split = splitAcpMarkdownForVirtualizationIncremental(
+        text,
+        targetChars: 128,
+      );
+      expect(split.chunks.last, startsWith('~~~text\n'));
+    });
+
+    test('a wide heading and divider stay together with real rows', () {
+      for (final size in [64, kAcpMarkdownVirtualChunkChars]) {
+        final heading = '| ${'x' * (size - 9)} |\n';
+        const divider = '|---|\n';
+        final pair = '$heading$divider';
+        expect(pair.length, greaterThan(size));
+        final rows = '| x |\n' * size;
+        final source = '$pair$rows';
+        final split = splitAcpMarkdownForVirtualizationIncremental(
+          source,
+          targetChars: size,
+        );
+        expect(split.chunks, hasLength(lessThan(18)));
+        for (final (i, chunk) in split.chunks.indexed) {
+          expect(chunk.startsWith(pair), isTrue);
+          expect(chunk, contains('| x |\n'));
+          expect(chunk.length, lessThanOrEqualTo(3 * size));
+          final start = i == 0 ? pair.length : split.sourceStarts[i];
+          final end = i + 1 < split.chunks.length
+              ? split.sourceStarts[i + 1]
+              : source.length;
+          expect(chunk.substring(pair.length), source.substring(start, end));
+        }
+      }
+    });
+
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(
         1200,
