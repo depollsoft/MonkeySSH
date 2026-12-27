@@ -1,7 +1,7 @@
 # Upstream source
 
-Vendored from the `dartssh2` 4.3.0 archive on pub.dev
-(sha256 `46ed08b006a0d941d96f120a2448b7cea0015db3e04544f3822bcf3720104174`,
+Vendored from the `dartssh2` 4.5.1 archive on pub.dev
+(sha256 `c9adc044f62646bda97e288d0f8f28d12284615aa7f0aa33788e8e9f00302a50`,
 https://github.com/vicajilau/dartssh2). See `README.md` for local changes to
 agent forwarding, channel cleanup and error handling. Preserve these patches
 until equivalent fixes ship upstream.

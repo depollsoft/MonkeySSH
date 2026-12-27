@@ -869,6 +869,35 @@ void registerWidgetAcpMarkdownBodyTests() {
       );
       expect(_links(tester), hasLength(1));
     });
+
+    testWidgets('resets block tag cleanup after a GitHub alert container div', (
+      tester,
+    ) async {
+      const headingPadding = EdgeInsets.only(top: 24);
+      await tester.pumpWidget(
+        _app(
+          MarkdownBody(
+            data: '> [!NOTE]\n> Alert text.\n\n# After alert',
+            extensionSet: md.ExtensionSet.gitHubWeb,
+            styleSheet: MarkdownStyleSheet(
+              h1Align: WrapAlignment.center,
+              h1Padding: headingPadding,
+            ),
+          ),
+        ),
+      );
+
+      final headingText = find.text('After alert');
+      expect(headingText, findsOneWidget);
+      final headingWrap = tester.widget<Wrap>(
+        find.ancestor(of: headingText, matching: find.byType(Wrap)).first,
+      );
+      expect(headingWrap.alignment, WrapAlignment.center);
+      final headingPad = tester.widget<Padding>(
+        find.ancestor(of: headingText, matching: find.byType(Padding)).first,
+      );
+      expect(headingPad.padding, headingPadding);
+    });
   });
 }
 
