@@ -25,9 +25,11 @@ import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_offer_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_identity_cache.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/ssh_key_fixtures.dart';
 import '../../helpers/test_fixtures.dart';
 
 const _publicKeyA =
@@ -65,6 +67,19 @@ const _fastArgon2idProfile = TransferArgon2idProfile(
   memoryKiB: 8192,
 );
 
+/// A host in the version 1 format, whose key comes from PBKDF2 with 120,000
+/// iterations. The passphrase is 'example passphrase'.
+const _version1Payload =
+    'MSSH1:eyJ2IjoxLCJhbGciOiJBRVMtR0NNLTI1NiIsImtkZiI6IlBCS0RGMi1ITUFDLVNIQT'
+    'I1NiIsIml0ZXIiOjEyMDAwMCwic2FsdCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHc9PSIsIm'
+    '5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTCIsImNpcGhlcnRleHQiOiJTVDlNNVlxcjlJbjlLVm'
+    'Z6cmFGRzNUa2VCNmtYaFFEbEd1ZmwxTVBZb3FISW41cTJNNmp2TUt3RUI1cHdoTnZXenZPZn'
+    'VLRkNEUktJMWJGeVgxc0wzUXBleDRCLXRjd1JfZFQwNWh1WXVDM3h3OXIwN0xMQ0c5Vk94aH'
+    'BJTDIybnhsWm54aHZMVWVoSVB2c0ZmQlMzSEk3bVI5dnZlYnJvdjNiclJBUEpKUGM2d0tuXz'
+    'ZkY0FRZXBpUXo0VTUxckEyZWN4aTJESFBrbG9tNGJmIiwibWFjIjoiUXJZcDBJcGNTSVdTNz'
+    'BlUGh6dHUtdz09IiwiY2hlY2tzdW0iOiItekxrRVRRb3VEVDRFR1NUY0lLc0FzRHhlM2VJUU'
+    'JwQ19VTDJPcVMyMy00PSJ9';
+
 void main() {
   test('keeps production Argon2id work factors', () {
     const profile = TransferArgon2idProfile();
@@ -91,6 +106,7 @@ void main() {
   late AppDatabase db;
   late HostRepository hostRepository;
   late KeyRepository keyRepository;
+  late SshIdentityCache identityCache;
   late SecretEncryptionService encryptionService;
   late SecureTransferService transferService;
   late int hostsChangedCount;
@@ -99,7 +115,12 @@ void main() {
     db = AppDatabase.forTesting(NativeDatabase.memory());
     encryptionService = SecretEncryptionService.forTesting();
     hostRepository = HostRepository(db, encryptionService);
-    keyRepository = KeyRepository(db, encryptionService);
+    identityCache = SshIdentityCache();
+    keyRepository = KeyRepository(
+      db,
+      encryptionService,
+      identityCache: identityCache,
+    );
     hostsChangedCount = 0;
     transferService = SecureTransferService(
       db,
@@ -262,6 +283,34 @@ void main() {
       }
     }
   });
+
+  test(
+    'replacing all data forgets the keys that were kept in memory',
+    () async {
+      final id = await keyRepository.insert(
+        SshKeysCompanion.insert(
+          name: 'Old',
+          keyType: 'ed25519',
+          publicKey: '',
+          privateKey: 'made-up key',
+          passphrase: const Value('made-up passphrase'),
+        ),
+      );
+      await keyRepository.getById(id);
+      expect(keyRepository.debugDecryptionCacheSize, 2);
+      await identityCache.load([
+        (sshEd25519EncryptedPrivateKey, sshKeyFixturePassphrase),
+      ]);
+      expect(identityCache.debugLength, 1);
+      await transferService.importMigrationData(
+        data: {},
+        mode: MigrationImportMode.replace,
+      );
+      expect(await keyRepository.getAll(), isEmpty);
+      expect(keyRepository.debugDecryptionCacheSize, 0);
+      expect(identityCache.debugLength, 0);
+    },
+  );
 
   for (final table in ['groups', 'snippetFolders']) {
     for (final cycle in [false, true]) {
@@ -1882,6 +1931,27 @@ void main() {
         expect(await commands(), ['{key:esc}{key:esc}']);
         expect(await flag(), 'true');
       });
+    });
+
+    test('opens a version 1 payload', () async {
+      final payload = await transferService.decryptPayload(
+        encodedPayload: _version1Payload,
+        transferPassphrase: 'example passphrase',
+      );
+
+      expect(payload.type, TransferPayloadType.host);
+      expect(payload.data['host'], {
+        'label': 'Old file',
+        'hostname': 'old.example.com',
+        'username': 'user',
+      });
+      await expectLater(
+        transferService.decryptPayload(
+          encodedPayload: _version1Payload,
+          transferPassphrase: 'example passphrasf',
+        ),
+        throwsFormatException,
+      );
     });
 
     test('rejects invalid passphrase', () async {

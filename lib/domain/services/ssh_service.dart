@@ -49,7 +49,6 @@ import 'kitty_clipboard_protocol.dart';
 import 'kitty_clipboard_service.dart';
 import 'local_notification_service.dart';
 import 'monkeymux_service.dart';
-import 'openssh_key_generator.dart';
 import 'port_forward_browser_service.dart';
 import 'serial_task_queue.dart';
 import 'settings_service.dart';
@@ -58,6 +57,7 @@ import 'socks5_protocol.dart';
 import 'ssh_agent_forwarding.dart';
 import 'ssh_error_policy.dart';
 import 'ssh_exec_queue.dart';
+import 'ssh_identity_cache.dart';
 import 'ssh_wire.dart';
 import 'telemetry_service.dart';
 import 'terminal_command_mark_tracker.dart';
@@ -1841,7 +1841,10 @@ class SshService {
     SshClientFactory? clientFactory,
     SshAgentForwardingResolver? agentForwardingResolver,
     SshAgentForwardingClientFactory? agentForwardingClientFactory,
-  }) : wifiNetworkService = wifiNetworkService ?? WifiNetworkService(),
+    SshIdentityCache? identityCache,
+  }) : _identityCache =
+           identityCache ?? (SshIdentityCache()..setLocked(locked: true)),
+       wifiNetworkService = wifiNetworkService ?? WifiNetworkService(),
        _socketConnector = socketConnector ?? _connectWithKeepAlive,
        _clientFactory = clientFactory ?? _defaultClientFactory,
        _agentForwardingResolver = agentForwardingResolver,
@@ -1897,6 +1900,7 @@ class SshService {
   /// such as the permissions channel never having been registered.
   final void Function(Object error, StackTrace stackTrace)? onNonFatalError;
 
+  final SshIdentityCache _identityCache;
   final SshSocketConnector _socketConnector;
   final SshClientFactory _clientFactory;
   final SshAgentForwardingResolver? _agentForwardingResolver;
@@ -3672,7 +3676,7 @@ class SshService {
 
   Future<List<SSHKeyPair>?> _parseIdentities(SshConnectionConfig config) async {
     final identities = [
-      for (final parsed in await parseOpenSshPrivateKeys([
+      for (final parsed in await _identityCache.load([
         for (final key in config.identityKeys ?? const <SshKey>[])
           (key.privateKey, key.passphrase),
       ]))
@@ -3680,17 +3684,10 @@ class SshService {
     ];
     if (identities.isNotEmpty) return identities;
     if (config.privateKey == null) return null;
-    try {
-      final parsed = await parseOpenSshPrivateKey(
-        config.privateKey!,
-        config.passphrase,
-      );
-      if (parsed.isNotEmpty) return parsed;
-    } on FormatException {
-      // Report an unusable explicitly selected key below.
-    } on SSHError {
-      // Includes missing or incorrect passphrases.
-    }
+    final [parsed] = await _identityCache.load([
+      (config.privateKey!, config.passphrase),
+    ]);
+    if (parsed.isNotEmpty) return parsed;
     throw const FormatException(
       'The selected SSH key is invalid or its passphrase is incorrect.',
     );
@@ -8619,6 +8616,7 @@ final sshServiceProvider = Provider<SshService>(
     wifiNetworkService: ref.watch(wifiNetworkServiceProvider),
     onNonFatalError: _nonFatalReporter(ref.read(telemetryServiceProvider)),
     agentForwardingResolver: ref.watch(sshAgentForwardingResolverProvider),
+    identityCache: ref.watch(sshIdentityCacheProvider),
   ),
 );
 

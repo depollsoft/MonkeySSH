@@ -53,6 +53,18 @@ IOS_TEST_INPUTS = {
     'docs/push-notification-vectors.json',
     'scripts/test_ios_push_notification_content.sh',
 }
+# The Linux shards cannot exercise the CommonCrypto implementation.
+MACOS_PIN_INPUTS = {
+    'lib/data/security/pbkdf2_sha256.dart',
+    'test/data/security/pbkdf2_sha256_cases.dart',
+}
+
+# The installer verifies release helpers with the host's actual codesign.
+MACOS_INSTALLER_INPUTS = {
+    'lib/domain/services/monkeymux_installer_service.dart',
+    'test/domain/services/monkeymux_installer_service_test.dart',
+}
+
 # Cross-language contract verified by Dart, Go, and Node test suites.
 AGENT_CONTRACT_INPUTS = {
     'docs/agent-contract.json',
@@ -215,6 +227,8 @@ def classify(paths):
             platform_source = (
                 path.startswith(f'{platform}/') and '/fastlane/' not in path
             ) or (platform == 'ios' and path in IOS_TEST_INPUTS) or (
+                platform == 'macos' and path in (MACOS_PIN_INPUTS | MACOS_INSTALLER_INPUTS)
+            ) or (
                 platform == 'windows' and path == 'scripts/fetch_windows_firebase_sdk.py'
             )
             result[f'{platform}_native'] |= platform_source
