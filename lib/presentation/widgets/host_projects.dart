@@ -1,13 +1,13 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
-import '../../domain/models/monkeymux_project.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/remote_multiplexer.dart';
 
-/// One workspace in the host list or the host editor.
-class MonkeyMuxProjectTile extends StatelessWidget {
+/// One project in the host list or the host editor.
+class HostProjectTile extends StatelessWidget {
   /// Creates a row for [project].
-  const MonkeyMuxProjectTile({
+  const HostProjectTile({
     required this.project,
     required this.onTap,
     this.editing = false,
@@ -16,7 +16,7 @@ class MonkeyMuxProjectTile extends StatelessWidget {
   });
 
   /// Project to display.
-  final MonkeyMuxProject project;
+  final HostProject project;
 
   /// Opens the workspace or its editor.
   final VoidCallback onTap;
@@ -87,21 +87,29 @@ class MonkeyMuxProjectTile extends StatelessWidget {
 }
 
 /// Edits the extra projects in the current host draft.
-class MonkeyMuxProjectEditor extends StatefulWidget {
+class HostProjectEditor extends StatefulWidget {
   /// Creates a project editor. A null [project] adds a new workspace.
-  const MonkeyMuxProjectEditor({required this.taken, this.project, super.key});
+  const HostProjectEditor({
+    required this.taken,
+    required this.backend,
+    this.project,
+    super.key,
+  });
 
   /// Other workspace names already used on this host.
   final Iterable<String> taken;
 
+  /// The selected multiplexer, or null for a fresh login shell.
+  final RemoteMuxBackend? backend;
+
   /// Project to change, when editing.
-  final MonkeyMuxProject? project;
+  final HostProject? project;
 
   @override
-  State<MonkeyMuxProjectEditor> createState() => _MonkeyMuxProjectEditorState();
+  State<HostProjectEditor> createState() => _HostProjectEditorState();
 }
 
-class _MonkeyMuxProjectEditorState extends State<MonkeyMuxProjectEditor> {
+class _HostProjectEditorState extends State<HostProjectEditor> {
   final _formKey = GlobalKey<FormState>();
   late final _name = TextEditingController(text: widget.project?.name);
   late final _directory = TextEditingController(
@@ -181,13 +189,29 @@ class _MonkeyMuxProjectEditorState extends State<MonkeyMuxProjectEditor> {
                 autocorrect: false,
                 onChanged: (_) => _suggest = false,
                 onFieldSubmitted: (_) => _save(),
-                validator: (value) =>
-                    validateProjectName(value!.trim(), widget.taken),
-                decoration: const InputDecoration(
-                  labelText: 'MonkeyMux workspace name',
-                  prefixIcon: Icon(Icons.view_carousel_outlined),
-                  helperText:
+                validator: (value) => validateProjectName(
+                  value!.trim(),
+                  widget.taken,
+                  backend: widget.backend,
+                ),
+                decoration: InputDecoration(
+                  labelText: switch (widget.backend) {
+                    RemoteMuxBackend.monkeyMux => 'MonkeyMux workspace name',
+                    RemoteMuxBackend.tmux => 'tmux session name',
+                    _ => 'Project name',
+                  },
+                  prefixIcon: Icon(
+                    widget.backend == null
+                        ? Icons.terminal
+                        : Icons.view_carousel_outlined,
+                  ),
+                  helperText: switch (widget.backend) {
+                    RemoteMuxBackend.monkeyMux =>
                       'An existing workspace resumes where you left off.',
+                    RemoteMuxBackend.tmux =>
+                      'An existing tmux session resumes where you left off.',
+                    _ => 'Reconnecting starts a new shell in this directory.',
+                  },
                   helperMaxLines: 3,
                 ),
               ),

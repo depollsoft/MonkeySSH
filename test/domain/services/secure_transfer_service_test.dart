@@ -129,7 +129,7 @@ void main() {
             username: 'demo',
             tmuxSessionName: const Value('workspace'),
             tmuxWorkingDirectory: const Value('/repo'),
-            monkeyMuxProjects: const Value(
+            projectDirectories: const Value(
               '[{"name":"api","directory":"/api"}]',
             ),
             remoteMuxBackend: const Value('monkeyMux'),
@@ -174,7 +174,7 @@ void main() {
         expect(imported.tmuxSessionName, 'workspace');
         expect(imported.tmuxWorkingDirectory, '/repo');
         expect(
-          imported.monkeyMuxProjects,
+          imported.projectDirectories,
           '[{"name":"api","directory":"/api"}]',
         );
         expect(imported.remoteMuxBackend, 'monkeyMux');

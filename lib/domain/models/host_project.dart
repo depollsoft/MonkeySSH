@@ -3,18 +3,25 @@ import 'dart:convert';
 import '../../data/database/database.dart';
 import 'remote_multiplexer.dart';
 
-/// A named remote workspace and the directory to use when creating it.
-typedef MonkeyMuxProject = ({String name, String directory});
+/// A named shell or workspace and its initial directory.
+typedef HostProject = ({String name, String directory});
 
 final _controlCharacter = RegExp(r'[\x00-\x1f\x7f]');
 
 /// Matches the workspace name limits enforced by the remote helper.
-String? validateProjectName(String name, Iterable<String> taken) {
-  if (name.isEmpty) return 'Enter a workspace name';
+String? validateProjectName(
+  String name,
+  Iterable<String> taken, {
+  RemoteMuxBackend? backend,
+}) {
+  if (name.isEmpty) return 'Enter a project name';
   if (_controlCharacter.hasMatch(name) || utf8.encode(name).length > 128) {
     return 'Use up to 128 bytes without control characters';
   }
-  if (taken.contains(name)) return 'This workspace is already on this host';
+  if (backend == RemoteMuxBackend.tmux && name.contains(RegExp('[.:;]'))) {
+    return 'Use a tmux name without dots, colons or semicolons';
+  }
+  if (taken.contains(name)) return 'This project is already on this host';
   return null;
 }
 
@@ -24,9 +31,8 @@ String? validateProjectDirectory(String directory) =>
     ? 'Enter a project directory'
     : null;
 
-/// Stores only additional projects. The original fields remain the default.
-String? encodeMonkeyMuxProjects(List<MonkeyMuxProject> projects) =>
-    projects.isEmpty
+/// Mux hosts keep the primary session in the original startup fields.
+String? encodeHostProjects(List<HostProject> projects) => projects.isEmpty
     ? null
     : jsonEncode([
         for (final project in projects)
@@ -34,9 +40,9 @@ String? encodeMonkeyMuxProjects(List<MonkeyMuxProject> projects) =>
       ]);
 
 /// Reads saved projects, ignoring malformed or duplicate entries.
-List<MonkeyMuxProject> decodeMonkeyMuxProjects(String? data) {
+List<HostProject> decodeHostProjects(String? data) {
   if (data == null) return const [];
-  final projects = <MonkeyMuxProject>[];
+  final projects = <HostProject>[];
   final names = <String>{};
   try {
     final decoded = jsonDecode(data);
@@ -61,19 +67,34 @@ List<MonkeyMuxProject> decodeMonkeyMuxProjects(String? data) {
 }
 
 /// Resolves project settings without overwriting the host's default workspace.
-extension MonkeyMuxProjects on Host {
-  /// Includes the default only when the host has multiple projects enabled.
-  List<MonkeyMuxProject> get projects {
-    final primary = tmuxSessionName?.trim();
-    if (monkeyMuxProjects == null ||
-        primary == null ||
-        primary.isEmpty ||
-        RemoteMuxBackendPresentation.fromStorageValue(remoteMuxBackend) !=
-            RemoteMuxBackend.monkeyMux) {
+extension HostProjects on Host {
+  /// Null for a plain SSH shell.
+  RemoteMuxBackend? get projectBackend =>
+      RemoteMuxBackendPresentation.fromStorageValue(remoteMuxBackend);
+
+  /// Plain SSH opens the first saved project by default. Multiplexers retain
+  /// their original primary workspace, even when its directory is unset.
+  List<HostProject> get projects {
+    if (projectDirectories == null ||
+        autoConnectSnippetId != null ||
+        (autoConnectCommand?.trim().isNotEmpty ?? false)) {
       return const [];
     }
-    final additional = decodeMonkeyMuxProjects(monkeyMuxProjects)
-        .where((entry) => entry.name != primary);
+    final primary = tmuxSessionName?.trim();
+    final backend = projectBackend;
+    final entries = decodeHostProjects(projectDirectories);
+    if (primary == null || primary.isEmpty) {
+      return remoteMuxBackend == null ? entries : const [];
+    }
+    if (backend != RemoteMuxBackend.monkeyMux &&
+        backend != RemoteMuxBackend.tmux) {
+      return const [];
+    }
+    final additional = entries.where(
+      (entry) =>
+          entry.name != primary &&
+          validateProjectName(entry.name, const [], backend: backend) == null,
+    );
     if (additional.isEmpty) return const [];
     return [
       (name: primary, directory: tmuxWorkingDirectory?.trim() ?? ''),

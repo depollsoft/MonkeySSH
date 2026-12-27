@@ -1375,7 +1375,7 @@ class NearbySyncRepository {
             'autoForwardPorts': false,
             'skipJumpHostOnSsids': null,
             'tmuxExtraFlags': null,
-            'monkeyMuxProjects': null,
+            'projectDirectories': null,
           },
         });
         if (old == null) {

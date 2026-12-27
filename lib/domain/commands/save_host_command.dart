@@ -39,7 +39,7 @@ class SaveHostInput {
     this.autoConnectSnippetId,
     this.tmuxSessionName,
     this.tmuxWorkingDirectory,
-    this.monkeyMuxProjects,
+    this.projectDirectories,
     this.tmuxExtraFlags,
     this.remoteMuxBackend,
     this.portProxyName,
@@ -102,7 +102,7 @@ class SaveHostInput {
   final String? tmuxWorkingDirectory;
 
   /// Additional project workspace settings for this host.
-  final String? monkeyMuxProjects;
+  final String? projectDirectories;
 
   /// Extra flags for the `tmux new-session` invocation.
   final String? tmuxExtraFlags;
@@ -233,7 +233,7 @@ class SaveHostCommand {
               input.autoConnectRequiresConfirmation,
           tmuxSessionName: drift.Value(input.tmuxSessionName),
           tmuxWorkingDirectory: drift.Value(input.tmuxWorkingDirectory),
-          monkeyMuxProjects: drift.Value(input.monkeyMuxProjects),
+          projectDirectories: drift.Value(input.projectDirectories),
           tmuxExtraFlags: drift.Value(input.tmuxExtraFlags),
           remoteMuxBackend: drift.Value(input.remoteMuxBackend?.storageValue),
           autoForwardPorts: input.autoForwardPorts,
@@ -275,7 +275,7 @@ class SaveHostCommand {
           ),
           tmuxSessionName: drift.Value(input.tmuxSessionName),
           tmuxWorkingDirectory: drift.Value(input.tmuxWorkingDirectory),
-          monkeyMuxProjects: drift.Value(input.monkeyMuxProjects),
+          projectDirectories: drift.Value(input.projectDirectories),
           tmuxExtraFlags: drift.Value(input.tmuxExtraFlags),
           remoteMuxBackend: drift.Value(input.remoteMuxBackend?.storageValue),
           autoForwardPorts: drift.Value(input.autoForwardPorts),

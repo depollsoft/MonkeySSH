@@ -45,9 +45,9 @@ import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/command_names.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
-import '../../domain/models/monkeymux_project.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/snippet_variables.dart';
@@ -826,6 +826,7 @@ class TerminalScreen extends ConsumerStatefulWidget {
     this.connectionId,
     this.connectionProcessGeneration,
     this.continueTarget,
+    this.initialProjectName,
     this.initialTmuxSessionName,
     this.initialNativeAcpSessionKey,
     this.initialRequest,
@@ -872,6 +873,9 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
   /// SHA-256 reference of the originating ACP session from a push tap.
   final String? initialNativeAcpSessionRef;
+
+  /// Named project selected on the host card.
+  final String? initialProjectName;
 
   /// Optional tmux session to focus after opening the terminal.
   final String? initialTmuxSessionName;
@@ -4188,7 +4192,39 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted) return;
     }
     var forceNew = false;
-    if (connectionId == null) {
+    if (connectionId == null &&
+        widget.connectionId == null &&
+        host != null &&
+        !widget.openedFromShare &&
+        !widget.openedFromLink &&
+        !widget.openedFromNotification &&
+        nativeTarget == null &&
+        _pendingInitialNativeAcpBridgeId == null &&
+        _autoConnectAgentPreset == null &&
+        !_hasUnsupportedAutoConnectAgentPreset) {
+      final requested =
+          widget.initialProjectName ?? widget.initialTmuxSessionName;
+      final projects = host.projects;
+      _selectedProject = requested == null
+          ? projects.firstOrNull
+          : projects.where((p) => p.name == requested).firstOrNull;
+    }
+    if (_selectedProject case final project?) {
+      // Only an exact match can resume a project. Even an unopened connection
+      // may already belong to a different project on the same host.
+      connectionId = liveActiveSessions()
+          .where(
+            (session) =>
+                session.hostId == widget.hostId &&
+                (session.remoteMuxBackend ?? session.projectBackend) ==
+                    host?.projectBackend &&
+                (session.remoteMuxSessionName ?? session.project?.name) ==
+                    project.name,
+          )
+          .firstOrNull
+          ?.connectionId;
+      forceNew = connectionId == null;
+    } else if (connectionId == null) {
       final choice = resolveMuxSessionConnection(
         hostId: widget.hostId,
         sessionName: _initialTmuxSessionName,
@@ -4384,10 +4420,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _connectionId = reusedSession.connectionId;
       // Routes from Connections carry only an ID. Preserve its workspace on
       // reopen and reconnect even when it differs from the host default.
-      final attached = reusedSession.remoteMuxSessionName;
-      if (reusedSession.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
-          (_host?.projects.any((p) => p.name == attached) ?? false)) {
-        _resumedProject = attached;
+      final attached =
+          reusedSession.remoteMuxSessionName ?? reusedSession.project?.name;
+      if ((_host?.projectBackend ==
+              (reusedSession.remoteMuxBackend ??
+                  reusedSession.projectBackend)) &&
+          attached != null &&
+          !widget.openedFromShare &&
+          !widget.openedFromLink &&
+          !widget.openedFromNotification &&
+          _continuationTarget == null) {
+        _selectedProject = _host?.projects
+            .where((p) => p.name == attached)
+            .firstOrNull;
       }
       if (widget.openedFromNotification && !_retriedNotificationReconnect) {
         _unconfirmedNotificationReuseConnectionId = reusedSession.connectionId;
@@ -4446,7 +4491,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return false;
     }
 
-    var shouldForceNew = forceNew;
+    var shouldForceNew = forceNew || _selectedProject != null;
     if (preferredConnectionId != null) {
       final existingSession = _sessionsNotifier!.getSessionForHost(
         preferredConnectionId,
@@ -4477,14 +4522,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ? SshConnectionCancellationToken.forLink()
           : SshConnectionCancellationToken(
               deferAutomaticForwarding: widget.openedFromShare,
-              projectWorkspace:
-                  !widget.openedFromShare &&
-                      !widget.openedFromLink &&
-                      !widget.openedFromNotification &&
-                      _continuationTarget == null &&
-                      (_host?.projects.isNotEmpty ?? false)
-                  ? _initialTmuxSessionName
-                  : null,
+              projectName: _selectedProject?.name,
             );
       final SshConnectionResult result;
       try {
@@ -6668,7 +6706,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<({_PreparedRemoteMuxCommand? command, bool handled})>
   _prepareNewShellInitialAutoConnect(SshSession session) async {
     var host = await _startupHost(session);
-    if (host == null) {
+    if (host == null || session.loginDirectory != null) {
       return (command: null, handled: true);
     }
     if (isAppReviewDemoHost(host)) {
@@ -7133,17 +7171,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  String? _resumedProject;
+  HostProject? _selectedProject;
 
   String? get _initialTmuxSessionName {
     final sessionName = widget.initialTmuxSessionName?.trim();
-    return sessionName == null || sessionName.isEmpty
-        ? _resumedProject
-        : sessionName;
+    if (sessionName != null && sessionName.isNotEmpty) return sessionName;
+    return _host?.projectBackend == null ? null : _selectedProject?.name;
   }
 
   String? get _projectDirectory =>
-      _host?.directoryForWorkspace(_tmuxSessionName ?? _initialTmuxSessionName);
+      _host?.projectBackend == null && _selectedProject != null
+      ? _selectedProject!.directory
+      : _host?.directoryForWorkspace(
+          _tmuxSessionName ?? _initialTmuxSessionName,
+        );
 
   Future<_PreparedRemoteMuxCommand?> _prepareRemoteMuxAttachCommand(
     SshSession session,
@@ -7475,7 +7516,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return (
       command: buildTmuxCommand(
         sessionName: sessionName,
-        workingDirectory: host.tmuxWorkingDirectory,
+        workingDirectory: host.directoryForWorkspace(sessionName),
         extraFlags: host.tmuxExtraFlags,
       ),
       backend: RemoteMuxBackend.tmux,

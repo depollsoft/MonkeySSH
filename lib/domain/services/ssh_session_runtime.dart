@@ -162,10 +162,18 @@ class _SshSessionRuntime {
     ..._terminalCapabilityEnvironmentBase,
     'MONKEYSSH_SHELL_TOKEN': _session.shellLineageToken,
   };
-  String get _trueColorLoginShellCommand =>
-      'exec env COLORTERM=truecolor TERM_PROGRAM=kitty KITTY_WINDOW_ID=1 '
-      'FORCE_HYPERLINK=1 MONKEYSSH_SHELL_TOKEN=${_session.shellLineageToken} '
-      r"""/bin/sh -lc 'if [ -n "$SHELL" ]; then exec "$SHELL" -l; else exec /bin/sh; fi'""";
+  String get _trueColorLoginShellCommand {
+    const login =
+        r'if [ -n "$SHELL" ]; then exec "$SHELL" -l; else exec /bin/sh; fi';
+    final directory = _session.loginDirectory;
+    final script = directory == null
+        ? login
+        : 'unset CDPATH; cd ${shellEscapePosixPath(directory, guardLeadingDash: true)} || exit 1; $login';
+    return 'exec env COLORTERM=truecolor TERM_PROGRAM=kitty KITTY_WINDOW_ID=1 '
+        'FORCE_HYPERLINK=1 MONKEYSSH_SHELL_TOKEN=${_session.shellLineageToken} '
+        '/bin/sh -lc ${shellEscapePosixArg(script)}';
+  }
+
   static const _windowsShellDetectionTimeout = Duration(seconds: 2);
   static const _windowsShellDetectionCommand = r'''
 $ErrorActionPreference='SilentlyContinue'
@@ -481,6 +489,8 @@ if(!$__flResolved){$__flResolved='cmd'}
         pty: ptyConfig,
       );
     } on SSHChannelRequestError {
+      // Falling back to a default shell would silently lose the project path.
+      if (_session.loginDirectory != null) rethrow;
       DiagnosticsLogService.instance.warning(
         'ssh.shell',
         'truecolor_bootstrap_rejected',
@@ -494,6 +504,30 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   Future<SSHSession> _openWindowsCapabilityShell(SSHPtyConfig ptyConfig) async {
+    if (_session.loginDirectory case final directory?) {
+      final kind = await _detectWindowsShellKind();
+      final shell = switch (kind) {
+        _WindowsShellKind.cmd => 'cmd.exe /d',
+        _WindowsShellKind.powershell => 'powershell.exe -NoLogo',
+        _WindowsShellKind.pwsh => 'pwsh.exe -NoLogo',
+      };
+      final path =
+          directory == '~' ||
+              directory.startsWith('~/') ||
+              directory.startsWith(r'~\')
+          ? '(\$HOME + ${powerShellSingleQuote(directory.substring(1))})'
+          : powerShellSingleQuote(directory);
+      final script = [
+        _windowsCapabilityEnvironmentScript,
+        'Set-Location -LiteralPath $path -ErrorAction Stop',
+        r'[Environment]::CurrentDirectory = $PWD.ProviderPath',
+        '& $shell',
+      ].join(';');
+      return _session.client.execute(
+        buildWindowsPowerShellCommand(script),
+        pty: ptyConfig,
+      );
+    }
     try {
       // Keep this probe unpipelined so OpenSSH refusing `AcceptEnv` still
       // throws SSHChannelRequestError and falls back to the shell-prefixed path.
@@ -639,14 +673,16 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
   }
 
+  String get _windowsCapabilityEnvironmentScript =>
+      _terminalCapabilityEnvironment.entries
+          .map(
+            (entry) =>
+                '\$env:${entry.key}=${powerShellSingleQuote(entry.value)}',
+          )
+          .join(';');
+
   String _windowsPowerShellCapabilityShellCommand(String executable) {
-    final script = _terminalCapabilityEnvironment.entries
-        .map(
-          (entry) =>
-              r'$env:'
-              '${entry.key}=${powerShellSingleQuote(entry.value)}',
-        )
-        .join(';');
+    final script = _windowsCapabilityEnvironmentScript;
     return '$executable -NoLogo -NoExit '
         '-EncodedCommand ${encodePowerShellCommand(script)}';
   }

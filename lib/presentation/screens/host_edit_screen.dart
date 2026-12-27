@@ -13,8 +13,8 @@ import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/monetization.dart';
-import '../../domain/models/monkeymux_project.dart';
 import '../../domain/models/port_proxy_name.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
@@ -41,7 +41,7 @@ import '../widgets/host_agent_features_section.dart';
 import '../widgets/host_agent_forwarding_section.dart';
 import '../widgets/host_notifications_section.dart';
 import '../widgets/host_port_forward_editor_sheet.dart';
-import '../widgets/monkeymux_projects.dart';
+import '../widgets/host_projects.dart';
 import '../widgets/port_forward_fields.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';
@@ -101,7 +101,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   late TextEditingController _autoConnectCommandController;
   late TextEditingController _tmuxSessionController;
   late TextEditingController _tmuxWorkingDirectoryController;
-  final _projects = <MonkeyMuxProject>[];
+  final _projects = <HostProject>[];
   late TextEditingController _tmuxExtraFlagsController;
   late TextEditingController _agentWorkingDirectoryController;
   late TextEditingController _agentTmuxSessionController;
@@ -287,7 +287,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       _tmuxWorkingDirectoryController.text = host.tmuxWorkingDirectory ?? '';
       _projects
         ..clear()
-        ..addAll(decodeMonkeyMuxProjects(host.monkeyMuxProjects));
+        ..addAll(decodeHostProjects(host.projectDirectories));
       _tmuxExtraFlagsController.text = stripTmuxDisableStatusBarCommand(
         tmuxExtraFlags,
       );
@@ -389,7 +389,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     autoConnectCommand: _autoConnectCommandController.text,
     tmuxSession: _tmuxSessionController.text,
     tmuxWorkingDirectory: _tmuxWorkingDirectoryController.text,
-    monkeyMuxProjects: encodeMonkeyMuxProjects(_projects),
+    projectDirectories: encodeHostProjects(_projects),
     tmuxExtraFlags: _tmuxExtraFlagsController.text,
     agentWorkingDirectory: _agentWorkingDirectoryController.text,
     agentTmuxSession: _agentTmuxSessionController.text,
@@ -1057,7 +1057,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
           ),
         ],
         switch (_selectedStartupMode) {
-          HostStartupMode.none => const SizedBox.shrink(),
+          HostStartupMode.none => _buildProjects(context),
           HostStartupMode.muxAuto ||
           HostStartupMode.monkeyMux ||
           HostStartupMode.tmux => _buildMuxStartupFields(context),
@@ -1100,15 +1100,54 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     );
   }
 
+  Widget _buildProjects(BuildContext context) {
+    final plain = _selectedStartupMode == HostStartupMode.none;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (_projects.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            plain ? 'Projects' : 'Additional projects',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 4),
+        ],
+        for (final (index, project) in _projects.indexed)
+          HostProjectTile(
+            project: project,
+            editing: true,
+            onTap: () => _editProject(index),
+          ),
+        TextButton.icon(
+          onPressed: _editProject,
+          icon: const Icon(Icons.create_new_folder_outlined),
+          label: const Text('Add project'),
+        ),
+        Text(
+          plain
+              ? 'Projects share one SSH connection. Each opens a fresh shell on reconnect. The first project is the default.'
+              : _selectedStartupMode == HostStartupMode.tmux
+              ? 'Projects share one SSH connection. Each has its own tmux session and windows.'
+              : 'Projects share one SSH connection. Each has its own workspace and windows.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 12),
+      ],
+    );
+  }
+
   Future<void> _editProject([int? index]) async {
-    final result = await showModalBottomSheet<({MonkeyMuxProject? project})>(
+    final result = await showModalBottomSheet<({HostProject? project})>(
       context: context,
       useSafeArea: true,
       isScrollControlled: true,
-      builder: (context) => MonkeyMuxProjectEditor(
+      builder: (context) => HostProjectEditor(
+        backend: _selectedStartupMode.remoteMuxBackend,
         project: index == null ? null : _projects[index],
         taken: [
-          _tmuxSessionController.text.trim(),
+          if (_selectedStartupMode.usesRemoteMultiplexer)
+            _tmuxSessionController.text.trim(),
           for (final (i, entry) in _projects.indexed)
             if (i != index) entry.name,
         ],
@@ -1177,10 +1216,13 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                     ? 'Enter a tmux session name'
                     : 'Enter a MonkeyMux workspace name';
               }
-              if (_selectedStartupMode == HostStartupMode.monkeyMux) {
+              if (_selectedStartupMode == HostStartupMode.monkeyMux ||
+                  (_selectedStartupMode == HostStartupMode.tmux &&
+                      _projects.isNotEmpty)) {
                 return validateProjectName(
                   value.trim(),
                   _projects.map((p) => p.name),
+                  backend: _selectedStartupMode.remoteMuxBackend,
                 );
               }
               return null;
@@ -1200,32 +1242,8 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
           onChanged: (_) => setState(() {}),
         ),
         const SizedBox(height: 12),
-        if (_selectedStartupMode == HostStartupMode.monkeyMux) ...[
-          if (_projects.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              'Additional projects',
-              style: Theme.of(context).textTheme.titleSmall,
-            ),
-            const SizedBox(height: 4),
-          ],
-          for (final (index, project) in _projects.indexed)
-            MonkeyMuxProjectTile(
-              project: project,
-              editing: true,
-              onTap: () => _editProject(index),
-            ),
-          TextButton.icon(
-            onPressed: _editProject,
-            icon: const Icon(Icons.create_new_folder_outlined),
-            label: const Text('Add project'),
-          ),
-          Text(
-            'Projects share one SSH connection. Each has its own workspace and windows.',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-          const SizedBox(height: 12),
-        ],
+        if (_selectedStartupMode != HostStartupMode.muxAuto)
+          _buildProjects(context),
         if (isTmuxMode) ...[
           TextFormField(
             key: const Key('host-tmux-extra-flags-field'),
@@ -1572,7 +1590,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                   return null;
                 }
                 if (value == null || value.trim().isEmpty) {
-                  return 'Enter a command or choose "Do nothing"';
+                  return 'Enter a command or choose "Plain SSH"';
                 }
                 return null;
               },
@@ -1655,7 +1673,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                       return null;
                     }
                     if (value == null) {
-                      return 'Choose a snippet or select "Do nothing"';
+                      return 'Choose a snippet or select "Plain SSH"';
                     }
                     return null;
                   },

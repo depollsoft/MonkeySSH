@@ -55,7 +55,7 @@ HostEditDraft _draft({
   autoConnectCommand: autoConnectCommand,
   tmuxSession: tmuxSession,
   tmuxWorkingDirectory: '',
-  monkeyMuxProjects: null,
+  projectDirectories: null,
   tmuxExtraFlags: '',
   agentWorkingDirectory: agentWorkingDirectory,
   agentTmuxSession: agentTmuxSession,

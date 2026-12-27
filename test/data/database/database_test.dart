@@ -747,7 +747,7 @@ void main() {
         final host = await migrated.select(migrated.hosts).getSingle();
         expect(host.tmuxSessionName, 'original');
         expect(host.tmuxWorkingDirectory, '~/src');
-        expect(host.monkeyMuxProjects, isNull);
+        expect(host.projectDirectories, isNull);
       },
     );
 

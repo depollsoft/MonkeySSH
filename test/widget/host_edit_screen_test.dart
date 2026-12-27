@@ -15,8 +15,8 @@ import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
-import 'package:monkeyssh/domain/models/monkeymux_project.dart';
 import 'package:monkeyssh/domain/models/port_proxy_name.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
@@ -825,9 +825,10 @@ void main() {
       );
     });
 
-    testWidgets(
-      'MonkeyMux projects suggest a name, reject duplicates and save',
-      (tester) async {
+    for (final mode in ['MonkeyMux', 'tmux', 'Plain SSH']) {
+      testWidgets('$mode projects suggest a name, reject duplicates and save', (
+        tester,
+      ) async {
         Future<void> advance() async {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
@@ -836,7 +837,7 @@ void main() {
 
         final harness = await _pumpHostCreateScreen(tester);
         await _fillRequiredHostFields(tester);
-        await _selectStartupMode(tester, 'MonkeyMux');
+        if (mode != 'Plain SSH') await _selectStartupMode(tester, mode);
         await tester.ensureVisible(find.text('Add project'));
         await tester.tap(find.text('Add project'));
         await advance();
@@ -844,13 +845,15 @@ void main() {
         const path = Key('project-directory');
         await tester.enterText(find.byKey(path), '~/src/web client/');
         expect(_fieldText(tester, name), 'web-client');
-        await tester.enterText(find.byKey(name), 'new-host');
-        await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
-        await advance();
-        expect(
-          find.text('This workspace is already on this host'),
-          findsOneWidget,
-        );
+        if (mode != 'Plain SSH') {
+          await tester.enterText(find.byKey(name), 'new-host');
+          await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+          await advance();
+          expect(
+            find.text('This project is already on this host'),
+            findsOneWidget,
+          );
+        }
         await tester.enterText(find.byKey(name), 'web');
         await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
         await advance();
@@ -862,12 +865,15 @@ void main() {
         await advance();
         await _tapBottomSave(tester);
         final saved = harness.hostRepository.insertedHost!;
-        expect(saved.tmuxSessionName.value, 'new-host');
-        expect(decodeMonkeyMuxProjects(saved.monkeyMuxProjects.value), [
+        expect(
+          saved.tmuxSessionName.value,
+          mode == 'Plain SSH' ? null : 'new-host',
+        );
+        expect(decodeHostProjects(saved.projectDirectories.value), [
           (name: 'web', directory: '~/src/frontend'),
         ]);
-      },
-    );
+      });
+    }
 
     testWidgets('choosing MonkeyMux names the workspace after the label', (
       tester,
@@ -1264,7 +1270,7 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.text('Enter a command or choose "Do nothing"'),
+          find.text('Enter a command or choose "Plain SSH"'),
           findsOneWidget,
         );
         expect(
@@ -1333,7 +1339,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.text('Choose a snippet or select "Do nothing"'),
+        find.text('Choose a snippet or select "Plain SSH"'),
         findsOneWidget,
       );
       expect(harness.hostRepository.insertedHost, isNull);
@@ -2226,7 +2232,7 @@ void main() {
         await _selectStartupMode(tester, 'tmux');
 
         // Navigating back must trigger the discard dialog because startup mode
-        // changed from the initial "Do nothing" value.
+        // changed from the initial "Plain SSH" value.
         await tester.pageBack();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));

@@ -3513,6 +3513,36 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       await session.closeShell(waitForStreams: false);
     });
 
+    test('plain project login quotes the directory and rejects a fallback in home', () async {
+      final client = MockSshClient();
+      final session = SshSession(
+        connectionId: 1,
+        hostId: 1,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'example.com',
+          port: 22,
+          username: 'demo',
+        ),
+        project: (name: 'client', directory: r'~/web app/$(echo hi)'),
+      );
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenThrow(SSHChannelRequestError('exec request rejected'));
+      await expectLater(
+        session.getShell(),
+        throwsA(isA<SSHChannelRequestError>()),
+      );
+      final command =
+          verify(() => client.execute(captureAny(), pty: any(named: 'pty')))
+                  .captured
+                  .single
+              as String;
+      const script =
+          r'''unset CDPATH; cd "$HOME"'/web app/$(echo hi)' || exit 1; if [ -n "$SHELL" ]; then exec "$SHELL" -l; else exec /bin/sh; fi''';
+      expect(command, endsWith(_quoteTestPosixShellArgument(script)));
+      verifyNever(() => client.shell(pty: any(named: 'pty')));
+    });
+
     test('opens commands without an outer PTY when requested', () async {
       final client = MockSshClient();
       final shell = MockSessionWithChannel();
@@ -4132,6 +4162,46 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           () => client.execute(_expectedLoginShellCommand(session), pty: pty),
         ).called(1);
         verify(() => client.shell(pty: pty)).called(1);
+        await session.closeShell(waitForStreams: false);
+      },
+    );
+
+    test(
+      'plain Windows projects open the detected shell at a literal path',
+      () async {
+        final client = MockSshClient();
+        final detection = MockSessionWithChannel();
+        final shell = MockSessionWithChannel();
+        final session = SshSession(
+          connectionId: 1,
+          hostId: 1,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.com',
+            port: 22,
+            username: 'demo',
+          ),
+          project: (name: 'client', directory: "~/dev/O'Brien [1]"),
+        );
+        when(() => client.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
+          (call) async => call.namedArguments[#pty] == null ? detection : shell,
+        );
+        _stubSessionStreams(detection, stdout: 'pwsh');
+        _stubSessionStreams(shell);
+        expect(await session.getShell(), same(shell));
+        final commands = verify(
+          () => client.execute(captureAny(), pty: any(named: 'pty')),
+        ).captured.cast<String>();
+        final script = decodeEncodedPowerShell(commands.last);
+        expect(
+          script,
+          contains(
+            r"Set-Location -LiteralPath ($HOME + '/dev/O''Brien [1]') -ErrorAction Stop",
+          ),
+        );
+        expect(script, endsWith('& pwsh.exe -NoLogo'));
         await session.closeShell(waitForStreams: false);
       },
     );
@@ -8563,11 +8633,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         final service = SshService(hostRepository: repository);
         final first = service.connectToHost(
           42,
-          cancellationToken: SshConnectionCancellationToken(
-            projectWorkspace: 'app',
-          ),
+          cancellationToken: SshConnectionCancellationToken(projectName: 'app'),
         );
-        final token = SshConnectionCancellationToken(projectWorkspace: 'api');
+        final token = SshConnectionCancellationToken(projectName: 'api');
         final second = service.connectToHost(42, cancellationToken: token);
         token.cancel();
         expect((await second).cancelled, isTrue);
@@ -8579,66 +8647,73 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       },
     );
 
-    test(
-      'concurrent project opens share one handshake until the last close',
-      () async {
-        final host = _automaticForwardHost(enabled: false).copyWith(
-          remoteMuxBackend: const Value('monkey_mux'),
-          tmuxSessionName: const Value('app'),
-          monkeyMuxProjects: const Value(
-            '[{"name":"api","directory":"~/src/api"}]',
-          ),
-        );
-        final repository = MockHostRepository();
-        when(() => repository.getById(host.id)).thenAnswer((_) async => host);
-        when(() => repository.updateLastConnected(host.id))
-            .thenAnswer((_) async => true);
-        // The fixture supplies just one socket. A second handshake fails.
-        final fixture = await _AuthenticationFixture.create(
-          hostname: host.hostname,
-          keyBytes: [1, 3, 5],
-          hostRepository: repository,
-        );
-        when(() => fixture.client.isClosed).thenReturn(false);
-        final service = fixture.service;
-        addTearDown(service.disconnectAll);
-        final results = await Future.wait([
-          for (final workspace in ['app', 'api'])
-            service.connectToHost(
-              host.id,
-              cancellationToken: SshConnectionCancellationToken(
-                projectWorkspace: workspace,
-              ),
+    for (final mode in ['monkey_mux', 'tmux', null]) {
+      test(
+        '$mode concurrent project opens share one handshake until the last close',
+        () async {
+          final host = _automaticForwardHost(enabled: false).copyWith(
+            remoteMuxBackend: Value(mode),
+            tmuxSessionName: Value(mode == null ? null : 'app'),
+            projectDirectories: const Value(
+              '[{"name":"app","directory":"~/src/app"},{"name":"api","directory":"~/src/api"}]',
             ),
-        ]);
-        final sessions = service.getSessionsForHost(host.id);
-        expect(sessions, hasLength(2));
-        expect(sessions.first.client, same(sessions.last.client));
-        expect(
-          sessions.first.monkeyMuxClientId,
-          isNot(sessions.last.monkeyMuxClientId),
-        );
-        expect(
-          sessions.first.getOrCreateTerminal(),
-          isNot(same(sessions.last.getOrCreateTerminal())),
-        );
-        await results.first.closeAll();
-        verifyNever(fixture.client.close);
-        expect(
-          service.getSession(results.last.connectionId!),
-          same(sessions.last),
-        );
-        await service.disconnectAll();
-        verify(fixture.client.close).called(1);
-      },
-    );
+          );
+          final repository = MockHostRepository();
+          when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+          when(() => repository.updateLastConnected(host.id))
+              .thenAnswer((_) async => true);
+          // The fixture supplies just one socket. A second handshake fails.
+          final fixture = await _AuthenticationFixture.create(
+            hostname: host.hostname,
+            keyBytes: [1, 3, 5],
+            hostRepository: repository,
+          );
+          when(() => fixture.client.isClosed).thenReturn(false);
+          final service = fixture.service;
+          addTearDown(service.disconnectAll);
+          final results = await Future.wait([
+            for (final workspace in ['app', 'api'])
+              service.connectToHost(
+                host.id,
+                cancellationToken: SshConnectionCancellationToken(
+                  projectName: workspace,
+                ),
+              ),
+          ]);
+          final sessions = service.getSessionsForHost(host.id);
+          expect(sessions, hasLength(2));
+          expect(sessions.map((s) => s.project?.name), ['app', 'api']);
+          expect(
+            sessions.last.loginDirectory,
+            mode == null ? '~/src/api' : null,
+          );
+          expect(sessions.first.client, same(sessions.last.client));
+          expect(
+            sessions.first.monkeyMuxClientId,
+            isNot(sessions.last.monkeyMuxClientId),
+          );
+          expect(
+            sessions.first.getOrCreateTerminal(),
+            isNot(same(sessions.last.getOrCreateTerminal())),
+          );
+          await results.first.closeAll();
+          verifyNever(fixture.client.close);
+          expect(
+            service.getSession(results.last.connectionId!),
+            same(sessions.last),
+          );
+          await service.disconnectAll();
+          verify(fixture.client.close).called(1);
+        },
+      );
+    }
 
     test('projects do not reuse changed credentials, closed clients or ordinary connections', () async {
       var host = _automaticForwardHost(enabled: false).copyWith(
         password: const Value('old'),
         remoteMuxBackend: const Value('monkey_mux'),
         tmuxSessionName: const Value('app'),
-        monkeyMuxProjects: const Value(
+        projectDirectories: const Value(
           '[{"name":"api","directory":"~/src/api"}]',
         ),
       );
@@ -8659,7 +8734,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         final result = await service.connectToHost(
           host.id,
           cancellationToken: SshConnectionCancellationToken(
-            projectWorkspace: workspace,
+            projectName: workspace,
           ),
         );
         expect(result.client, same(client));

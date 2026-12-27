@@ -1224,6 +1224,7 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   final bool reuseExistingOnConnect;
   final disconnectedConnectionIds = <int>[];
   final connectForceNewValues = <bool>[];
+  final projectNames = <String?>[];
   final automaticForwardHolds = <int>[];
   final automaticForwardReleases = <int>[];
   int? shareHeldId;
@@ -1331,6 +1332,7 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
     bool useHostThemeOverrides = true,
   }) async {
     connectForceNewValues.add(forceNew);
+    projectNames.add(cancellationToken?.projectName);
     if (cancellationToken?.deferAutomaticForwarding == true) {
       automaticForwardHolds.add(hostId);
     }
@@ -7757,6 +7759,68 @@ void registerTerminalScreenTests({
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      for (final target in [null, 'api']) {
+        testWidgets(
+          'tmux project opens ${target ?? 'the default from a host shortcut'} in its configured directory',
+          (tester) async {
+            host =
+                _buildHost(
+                  id: host.id,
+                  tmuxSessionName: 'app',
+                  tmuxWorkingDirectory: '/app',
+                  remoteMuxBackend: RemoteMuxBackend.tmux,
+                ).copyWith(
+                  projectDirectories: const Value(
+                    '[{"name":"api","directory":"/project/api"}]',
+                  ),
+                );
+            final existing = session;
+            session = SshSession(
+              connectionId: 8,
+              hostId: host.id,
+              client: sshClient,
+              config: existing.config,
+            );
+            final sessions = _TestActiveSessionsNotifier(
+              existing,
+              reconnectSession: session,
+              reuseExistingOnConnect: true,
+            );
+            final tmux = _MockTmuxService();
+            final expected = target ?? 'app';
+            stubTmuxWindows(tmux, expected, const []);
+            await tester.pumpWidget(
+              buildScreen(
+                activeSessions: sessions,
+                overrides: [tmuxServiceProvider.overrideWithValue(tmux)],
+                child: MaterialApp(
+                  home: TerminalScreen(
+                    hostId: host.id,
+                    initialProjectName: target,
+                  ),
+                ),
+              ),
+            );
+            for (var i = 0; i < 4; i++) {
+              await tester.pump(const Duration(milliseconds: 500));
+            }
+            expect(sessions.connectForceNewValues, [true]);
+            expect(sessions.projectNames, [expected]);
+            final written = utf8.decode(
+              shellWrites.expand((chunk) => chunk).toList(),
+            );
+            expect(
+              written,
+              contains(
+                "tmux new-session -A -s '$expected' -c '${target == null ? '/app' : '/project/api'}'",
+              ),
+            );
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump(const Duration(seconds: 2));
+          },
+        );
+      }
+
       testWidgets('MonkeyMux attach opens as the shell startup command', (
         tester,
       ) async {
@@ -7784,7 +7848,7 @@ void registerTerminalScreenTests({
               tmuxWorkingDirectory: '/primary',
               remoteMuxBackend: RemoteMuxBackend.monkeyMux,
             ).copyWith(
-              monkeyMuxProjects: const Value(
+              projectDirectories: const Value(
                 '[{"name":"work","directory":"/project/work"}]',
               ),
             );

@@ -21,8 +21,8 @@ import '../../domain/commands/duplicate_host_command.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/connection_attention.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/monetization.dart';
-import '../../domain/models/monkeymux_project.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/tmux_state.dart';
@@ -73,11 +73,11 @@ import '../widgets/continue_session_tile.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/file_picker_helpers.dart';
+import '../widgets/host_projects.dart';
 import '../widgets/host_setup_checklist.dart';
 import '../widgets/key_details_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/library_panel.dart';
-import '../widgets/monkeymux_projects.dart';
 import '../widgets/mono_header_title.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/mux_window_status_badge.dart' show statusPillIconSize;
@@ -1486,8 +1486,17 @@ Future<void> _disconnectHostConnections(
   WidgetRef ref,
   Iterable<int> connectionIds,
 ) async {
-  for (final connectionId in connectionIds.toList(growable: false)) {
-    await disconnectConnectionAndClearMuxCaches(ref, connectionId);
+  // Read providers up front. Closing a project can remove the group widget.
+  final sessions = ref.read(activeSessionsProvider.notifier);
+  final tmux = ref.read(tmuxServiceProvider);
+  final monkeyMux = ref.read(monkeyMuxServiceProvider);
+  for (final id in connectionIds.toList(growable: false)) {
+    await disconnectAndClearMuxCaches(
+      id,
+      sessions: sessions,
+      tmuxService: tmux,
+      monkeyMuxService: monkeyMux,
+    );
   }
 }
 
@@ -1878,6 +1887,7 @@ class _HostRow extends ConsumerWidget {
           if (projects.isNotEmpty && reorderHandle == null)
             _HostProjects(
               hostId: host.id,
+              backend: host.projectBackend,
               projects: projects,
               connectionIds: rowData.connectionIds,
             )
@@ -2242,15 +2252,14 @@ class _HostRow extends ConsumerWidget {
   }
 }
 
-// Use the terminal's existing workspace resolver. It resumes the matching
-// live terminal or opens a separate logical connection for this project.
+// Pass only the saved name. The terminal resolves its directory from the host.
 void _openProject(BuildContext context, int hostId, String name) {
   context.findAncestorStateOfType<_HomeScreenState>()?.switchToConnectionsTab();
   _openTerminalRoute(
     context,
     Uri(
       path: '/terminal/$hostId',
-      queryParameters: {'tmuxSession': name},
+      queryParameters: {'project': name},
     ).toString(),
   );
 }
@@ -2258,12 +2267,14 @@ void _openProject(BuildContext context, int hostId, String name) {
 class _HostProjects extends ConsumerWidget {
   const _HostProjects({
     required this.hostId,
+    required this.backend,
     required this.projects,
     required this.connectionIds,
   });
 
   final int hostId;
-  final List<MonkeyMuxProject> projects;
+  final RemoteMuxBackend? backend;
+  final List<HostProject> projects;
   final List<int> connectionIds;
 
   @override
@@ -2273,19 +2284,19 @@ class _HostProjects extends ConsumerWidget {
     final clients = Set<Object>.identity();
     final open = <String>{};
     for (final id in connectionIds) {
+      final session = sessions.getSession(id);
       final workspace = ref.watch(
         activeConnectionProvider(id).select(
           (connection) =>
               connection?.state == SshConnectionState.connected &&
-                  connection?.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-              ? connection?.remoteMuxSessionName
+                  (connection?.remoteMuxBackend ?? session?.projectBackend) ==
+                      backend
+              ? connection?.remoteMuxSessionName ?? session?.project?.name
               : null,
         ),
       );
       if (workspace != null) open.add(workspace);
-      if (sessions.getSession(id) case final session? when !session.isClosing) {
-        clients.add(session.client);
-      }
+      if (session != null && !session.isClosing) clients.add(session.client);
     }
     final count = clients.length;
     return Padding(
@@ -2315,7 +2326,7 @@ class _HostProjects extends ConsumerWidget {
           ),
           const SizedBox(height: 4),
           for (final project in projects)
-            MonkeyMuxProjectTile(
+            HostProjectTile(
               project: project,
               active: open.contains(project.name),
               onTap: () => _openProject(context, hostId, project.name),
@@ -2336,6 +2347,41 @@ class _ConnectionsPanel extends ConsumerWidget {
     final hostLookup = {for (final host in hosts) host.id: host};
     final secondary = ref.watch(secondaryMuxAttachmentsProvider);
     final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
+
+    // One saved host may also have independent logins. Keep the original
+    // connection order and only group projects on the very same SSH client.
+    final groups = Map<Object, List<int>>.identity();
+    final counts = <(int, String), int>{};
+    final projects = <int, (int, String)>{};
+    for (final id in connectionIds) {
+      final session = sessionsNotifier.getSession(id);
+      if (session == null || session.project == null) {
+        groups[id] = [id];
+        continue;
+      }
+      final key = (session.hostId, session.project!.name);
+      projects[id] = key;
+      counts[key] = (counts[key] ?? 0) + 1;
+      (groups[session.client] ??= []).add(id);
+    }
+    final primaryCount = connectionIds.length - secondary.length;
+    final showWindows =
+        primaryCount == 1 ||
+        (primaryCount == 2 && MediaQuery.sizeOf(context).width >= 900);
+    Widget row(int id) {
+      final project = projects[id];
+      return _ConnectionRow(
+        key: ValueKey(id),
+        connectionId: id,
+        showNumber: project == null
+            ? connectionIds.length > 1
+            : counts[project]! > 1,
+        grouped: project != null,
+        secondaryAttachments: secondary,
+        showWindows: showWindows,
+        host: hostLookup[sessionsNotifier.getActiveConnection(id)?.hostId],
+      );
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2366,25 +2412,111 @@ class _ConnectionsPanel extends ConsumerWidget {
                     const SliverToBoxAdapter(
                       child: ConnectionsWaitingSection(),
                     ),
-                    for (final connectionId in connectionIds)
-                      _ConnectionRow(
-                        key: ValueKey(connectionId),
-                        connectionId: connectionId,
-                        singleConnection: connectionIds.length == 1,
-                        secondaryAttachments: secondary,
-                        showWindows:
-                            connectionIds.length - secondary.length == 1 ||
-                            (connectionIds.length - secondary.length == 2 &&
-                                MediaQuery.sizeOf(context).width >= 900),
-                        host:
-                            hostLookup[sessionsNotifier
-                                .getActiveConnection(connectionId)
-                                ?.hostId],
-                      ),
+                    for (final group in groups.entries)
+                      if (group.key is int)
+                        row(group.value.single)
+                      else
+                        SliverMainAxisGroup(
+                          key: ObjectKey(group.key),
+                          slivers: [
+                            PinnedHeaderSliver(
+                              child: _ProjectConnectionHeader(
+                                ids: group.value,
+                                host:
+                                    hostLookup[sessionsNotifier
+                                        .getActiveConnection(group.value.first)
+                                        ?.hostId],
+                              ),
+                            ),
+                            for (final id in group.value) row(id),
+                          ],
+                        ),
                   ],
                 ),
         ),
       ],
+    );
+  }
+}
+
+class _ProjectConnectionHeader extends ConsumerWidget {
+  const _ProjectConnectionHeader({required this.ids, required this.host});
+
+  final List<int> ids;
+  final Host? host;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
+    final connection = ref
+        .read(activeSessionsProvider.notifier)
+        .getActiveConnection(ids.first);
+    if (connection == null) return const SizedBox.shrink();
+    final endpoint = displayHostEndpoint(
+      username: connection.config.username,
+      hostname: connection.config.hostname,
+      port: connection.config.port,
+    );
+    final name =
+        host?.label ??
+        connection.config.hostLabel ??
+        'Host ${connection.hostId}';
+    return Material(
+      color: theme.colorScheme.surfaceContainer,
+      child: ListTile(
+        contentPadding: const EdgeInsetsDirectional.only(
+          start: _connectionTileHorizontalPadding,
+          end: 8,
+        ),
+        horizontalTitleGap: _connectionTileHorizontalTitleGap,
+        minLeadingWidth: _connectionTileMinLeadingWidth,
+        leading: Icon(
+          Icons.link_rounded,
+          color: theme.colorScheme.onPrimaryContainer,
+          semanticLabel: '1 SSH connection',
+        ),
+        title: Row(
+          children: [
+            Flexible(
+              child: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FluttyTheme.itemTitle(
+                  theme,
+                  fontSize: 16,
+                  selected: true,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              ids.length == 1 ? '1 project' : '${ids.length} projects',
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: theme.colorScheme.onPrimaryContainer,
+              ),
+            ),
+          ],
+        ),
+        subtitle: _HomeEndpoint(
+          user: endpoint.username,
+          address: '${endpoint.hostname}:${endpoint.port}',
+          compact: true,
+        ),
+        trailing: PopupMenuButton<String>(
+          tooltip: 'Connection actions',
+          icon: const Icon(Icons.more_horiz),
+          itemBuilder: (_) => [
+            PopupMenuItem(
+              value: 'disconnect',
+              child: Text(
+                ids.length == 1 ? 'Disconnect' : 'Disconnect all projects',
+              ),
+            ),
+          ],
+          onSelected: (_) => unawaited(_disconnectHostConnections(ref, ids)),
+        ),
+      ),
     );
   }
 }
@@ -2394,13 +2526,15 @@ class _ConnectionRow extends ConsumerWidget {
     required this.connectionId,
     required this.showWindows,
     required this.secondaryAttachments,
-    required this.singleConnection,
+    required this.showNumber,
+    required this.grouped,
     this.host,
     super.key,
   });
   final bool showWindows;
   final Set<int> secondaryAttachments;
-  final bool singleConnection;
+  final bool showNumber;
+  final bool grouped;
 
   final int connectionId;
   final Host? host;
@@ -2449,16 +2583,26 @@ class _ConnectionRow extends ConsumerWidget {
         host?.label ??
         connection.config.hostLabel ??
         'Host ${connection.hostId}';
-    final project = host?.projects
-        .where((p) => p.name == connection.remoteMuxSessionName)
-        .firstOrNull;
+    final project =
+        ref
+            .read(activeSessionsProvider.notifier)
+            .getSession(connectionId)
+            ?.project ??
+        host?.projects
+            .where((p) => p.name == connection.remoteMuxSessionName)
+            .firstOrNull;
+    final directory = project == null || project.directory.isEmpty
+        ? '~'
+        : project.directory;
     final header = Material(
       key: ValueKey('connection-header-$connectionId'),
       color: theme.scaffoldBackgroundColor,
-      shape: Border(bottom: BorderSide(color: colorScheme.outline)),
+      shape: grouped
+          ? null
+          : Border(bottom: BorderSide(color: colorScheme.outline)),
       child: ListTile(
-        minTileHeight: 68,
-        minVerticalPadding: 10,
+        minTileHeight: grouped ? 58 : 68,
+        minVerticalPadding: grouped ? 6 : 10,
         contentPadding: const EdgeInsetsDirectional.only(
           start: _connectionTileHorizontalPadding,
           end: 8,
@@ -2469,7 +2613,9 @@ class _ConnectionRow extends ConsumerWidget {
           message: state.name,
           child: Icon(
             state == SshConnectionState.connected
-                ? Icons.link_rounded
+                ? grouped
+                      ? Icons.folder_outlined
+                      : Icons.link_rounded
                 : Icons.link_off_rounded,
             color: state == SshConnectionState.connected
                 ? colorScheme.onPrimaryContainer
@@ -2493,7 +2639,7 @@ class _ConnectionRow extends ConsumerWidget {
                 ),
               ),
             ),
-            if (!singleConnection && project == null) ...[
+            if (showNumber) ...[
               const SizedBox(width: 8),
               Text(
                 '#$connectionId',
@@ -2509,34 +2655,41 @@ class _ConnectionRow extends ConsumerWidget {
         subtitle: project == null
             ? _HomeEndpoint(user: user, address: address, compact: true)
             : Text(
-                '$name · ${project.directory.isEmpty ? '~' : project.directory}',
+                grouped ? directory : '$name · $directory',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.bodySmall,
               ),
         trailing: IconButton(
           key: ValueKey('connection-disconnect-$connectionId'),
-          tooltip: 'Disconnect',
+          tooltip: grouped ? 'Close project' : 'Disconnect',
           visualDensity: VisualDensity.standard,
           constraints: const BoxConstraints.tightFor(width: 48, height: 48),
           color: colorScheme.onSurfaceVariant,
           // Distinguish the connection action from the smaller, plain
           // close buttons for individual windows in the same column.
           iconSize: 30,
-          icon: DecoratedBox(
-            decoration: BoxDecoration(
-              color: colorScheme.surfaceContainerHighest,
-              shape: BoxShape.circle,
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(5),
-              child: Icon(
-                Icons.close,
-                size: 20,
-                semanticLabel: 'Disconnect $name, connection $connectionId',
-              ),
-            ),
-          ),
+          icon: grouped
+              ? Icon(
+                  Icons.close,
+                  size: 22,
+                  semanticLabel: 'Close ${project?.name}',
+                )
+              : DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: colorScheme.surfaceContainerHighest,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(5),
+                    child: Icon(
+                      Icons.close,
+                      size: 20,
+                      semanticLabel:
+                          'Disconnect $name, connection $connectionId',
+                    ),
+                  ),
+                ),
           onPressed: () => unawaited(
             disconnectConnectionAndClearMuxCaches(ref, connectionId),
           ),
@@ -2581,6 +2734,10 @@ class _ConnectionRow extends ConsumerWidget {
                             child: previewEntry.hasPreview
                                 ? ConnectionPreviewStack(
                                     entries: [previewEntry],
+                                    showTitle:
+                                        !grouped ||
+                                        previewEntry.title !=
+                                            'Connection #$connectionId',
                                     onTap: openConnection,
                                   )
                                 : previewEntry.title ==
@@ -2600,7 +2757,10 @@ class _ConnectionRow extends ConsumerWidget {
                     ),
                   ),
                 ),
-                if (!secondaryAttachments.contains(connectionId) &&
+                if ((!grouped ||
+                        connection.remoteMuxBackend != null ||
+                        host?.projectBackend != null) &&
+                    !secondaryAttachments.contains(connectionId) &&
                     state == SshConnectionState.connected)
                   _RestsWhileCovered(
                     key: ValueKey('tmux-badge-$connectionId'),

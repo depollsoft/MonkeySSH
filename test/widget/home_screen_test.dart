@@ -522,7 +522,7 @@ void main() {
             remoteMuxBackend: RemoteMuxBackend.monkeyMux,
           ).copyWith(
             tmuxWorkingDirectory: const Value('~/src/app'),
-            monkeyMuxProjects: const Value(
+            projectDirectories: const Value(
               '[{"name":"api & docs","directory":"~/src/api"}]',
             ),
           );
@@ -581,8 +581,81 @@ void main() {
       await tester.tap(find.text('~/src/api'));
       await tester.pumpAndSettle();
       expect(Uri.parse(routes.single).queryParameters, {
-        'tmuxSession': 'api & docs',
+        'project': 'api & docs',
       });
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'Connections groups only projects on the same SSH client and scopes close actions',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(400, 1000);
+      addTearDown(tester.view.reset);
+      final shared = MockSshClient();
+      final standalone = MockSshClient();
+      final connections = [
+        for (final id in [1, 2, 3])
+          _buildActiveConnection(
+            connectionId: id,
+            hostId: 1,
+            preview: 'output $id',
+          ),
+      ];
+      final sessions = _MutableActiveSessionsNotifier(
+        initialConnections: connections,
+        initialSessions: [
+          for (final c in connections)
+            SshSession(
+              connectionId: c.connectionId,
+              hostId: 1,
+              client: c.connectionId == 2 ? standalone : shared,
+              config: c.config,
+              project: c.connectionId == 3
+                  ? (name: 'api', directory: '~/api')
+                  : (name: 'app', directory: '~/app'),
+            ),
+        ],
+      );
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          initialTab: HomeScreenTab.connections,
+          overrides: [
+            activeSessionsProvider.overrideWith(() => sessions),
+            allHostsProvider.overrideWith(
+              (ref) => Stream.value([
+                _buildHost(id: 1, label: 'Studio', sortOrder: 0),
+              ]),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Studio'), findsNWidgets(2));
+      expect(find.text('2 projects'), findsOneWidget);
+      expect(find.text('1 project'), findsOneWidget);
+      expect(find.text('#1'), findsOneWidget);
+      expect(find.text('#2'), findsOneWidget);
+      expect(find.text('#3'), findsNothing);
+      expect(find.text('Connection #1'), findsNothing);
+      expect(
+        tester.getTopLeft(find.text('~/api')).dy,
+        lessThan(tester.getTopLeft(find.text('1 project')).dy),
+      );
+      await tester.tap(find.byKey(const ValueKey('connection-disconnect-3')));
+      await tester.pumpAndSettle();
+      expect(sessions.disconnectedConnectionIds, [3]);
+      sessions.disconnectedConnectionIds.clear();
+      await tester.tap(findTooltip('Connection actions').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Disconnect all projects'));
+      await tester.pumpAndSettle();
+      expect(sessions.disconnectedConnectionIds, [1, 3]);
       await tester.pumpWidget(const SizedBox());
     },
   );

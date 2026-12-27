@@ -25,7 +25,7 @@ import '../../data/repositories/port_forward_repository.dart';
 import '../models/acp_native_preview.dart';
 import '../models/acp_session_keys.dart';
 import '../models/host_notifications.dart';
-import '../models/monkeymux_project.dart';
+import '../models/host_project.dart';
 import '../models/port_forward_type.dart';
 import '../models/port_proxy_name.dart';
 import '../models/remote_multiplexer.dart';
@@ -1504,7 +1504,7 @@ class SshConnectionCancellationToken {
   SshConnectionCancellationToken({
     bool deferAutomaticForwarding = false,
     this.allowInteractivePrompts = true,
-    this.projectWorkspace,
+    this.projectName,
     this.expectedHostIdentity,
     this.isAutoRestore = false,
   }) : pacer = null,
@@ -1514,7 +1514,7 @@ class SshConnectionCancellationToken {
   SshConnectionCancellationToken.forLink()
     : _hold = _ForwardingHold.link,
       allowInteractivePrompts = true,
-      projectWorkspace = null,
+      projectName = null,
       expectedHostIdentity = null,
       pacer = null,
       isAutoRestore = false;
@@ -1525,14 +1525,14 @@ class SshConnectionCancellationToken {
     this.pacer,
   }) : _hold = null,
        allowInteractivePrompts = false,
-       projectWorkspace = null,
+       projectName = null,
        isAutoRestore = true;
 
   final _ForwardingHold? _hold;
 
-  /// Explicit selection of a saved MonkeyMux project. Only project opens
+  /// Selection of a saved host project. Only project opens
   /// participate in pooling, leaving other connection attempts independent.
-  final String? projectWorkspace;
+  final String? projectName;
 
   /// Whether this attempt may open interactive UI prompts (host key trust or
   /// interactive authentication). Background startup restore disables this so
@@ -1945,7 +1945,7 @@ class SshService {
       cancellationToken: cancellationToken,
     );
     if (cancellationToken == null ||
-        cancellationToken.projectWorkspace == null ||
+        cancellationToken.projectName == null ||
         cancellationToken.deferAutomaticForwarding) {
       return open();
     }
@@ -2097,11 +2097,12 @@ class SshService {
 
       preflightPhase = 'connect';
       cancellationToken?.throwIfCancelled();
-      final project = cancellationToken?.projectWorkspace;
-      final pool =
-          project != null &&
-          !cancellationToken!.deferAutomaticForwarding &&
-          host.projects.any((entry) => entry.name == project);
+      final name = cancellationToken?.projectName;
+      final project =
+          name == null || cancellationToken!.deferAutomaticForwarding
+          ? null
+          : host.projects.where((entry) => entry.name == name).firstOrNull;
+      final pool = project != null;
       final shared = pool
           ? _findProjectTransport(hostId, connectedHostIdentity, config)
           : null;
@@ -2142,6 +2143,8 @@ class SshService {
               ? host.terminalThemeDarkId
               : null,
           connectedHostIdentity: connectedHostIdentity,
+          project: project,
+          projectBackend: project == null ? null : host.projectBackend,
           isAutoRestored: cancellationToken?.isAutoRestore ?? false,
         ).._projectTransport = transport;
 
@@ -4557,6 +4560,8 @@ class SshSession {
     this.terminalThemeDarkId,
     this.terminalFontSize,
     this.connectedHostIdentity,
+    this.project,
+    this.projectBackend,
     this.isAutoRestored = false,
     bool clipboardSharingEnabled = false,
     bool localClipboardReadEnabled = false,
@@ -4611,6 +4616,16 @@ class SshSession {
 
   /// The host ID this session is connected to.
   final int hostId;
+
+  /// The project this logical session was opened for, independent of later host edits.
+  final HostProject? project;
+
+  /// Null for a plain login shell.
+  final RemoteMuxBackend? projectBackend;
+
+  /// Only plain shells set their directory at login. Muxes set it on creation.
+  String? get loginDirectory =>
+      projectBackend == null ? project?.directory : null;
 
   _ProjectTransport? _projectTransport;
 
