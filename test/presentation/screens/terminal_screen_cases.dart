@@ -8009,10 +8009,27 @@ void registerTerminalScreenTests({
         await tester.pumpWidget(const SizedBox.shrink());
       });
 
-      for (final target in [null, 'api']) {
+      for (final (target, unsupported) in [
+        (null, false),
+        ('api', false),
+        ('api', true),
+      ]) {
         testWidgets(
-          'tmux project opens ${target ?? 'the default from a host shortcut'} in its configured directory',
+          'tmux project opens ${target ?? 'the default from a host shortcut'} in its configured directory'
+          "${unsupported ? ' with an unsupported agent preset' : ''}",
           (tester) async {
+            final settings = SettingsService(db);
+            if (unsupported) {
+              await settings.setJson(SettingKeys.agentLaunchPresets, {
+                '${host.id}': {'tool': 'unknown', 'workingDirectory': '/old'},
+              });
+              expect(
+                (await AgentLaunchPresetService(settings)
+                        .getPresetStateForHost(host.id))
+                    .isUnsupported,
+                isTrue,
+              );
+            }
             host =
                 _buildHost(
                   id: host.id,
@@ -8060,7 +8077,11 @@ void registerTerminalScreenTests({
             await tester.pumpWidget(
               buildScreen(
                 activeSessions: sessions,
-                overrides: [tmuxServiceProvider.overrideWithValue(tmux)],
+                overrides: [
+                  if (unsupported)
+                    settingsServiceProvider.overrideWithValue(settings),
+                  tmuxServiceProvider.overrideWithValue(tmux),
+                ],
                 child: MaterialApp(
                   home: TerminalScreen(
                     hostId: host.id,

@@ -4205,8 +4205,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         !widget.openedFromNotification &&
         nativeTarget == null &&
         _pendingInitialNativeAcpBridgeId == null &&
-        _autoConnectAgentPreset == null &&
-        !_hasUnsupportedAutoConnectAgentPreset) {
+        _autoConnectAgentPreset == null) {
+      // An unreadable local preset suppresses its cached command, but cannot
+      // override a project. Host.projects already excludes commands and snippets.
       final requested =
           widget.initialProjectName ?? widget.initialTmuxSessionName;
       final projects = host.projects;
