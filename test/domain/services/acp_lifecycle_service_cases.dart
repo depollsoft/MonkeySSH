@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/acp_test_fakes.dart';
 import '../../support/fake_acp_session_manager.dart';
@@ -361,39 +362,87 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       expect(connector.stoppedBridges, isEmpty);
     });
 
+    for (final disconnect in [false, true]) {
+      test(
+        'recheck a missed close when a stale peer ${disconnect ? 'disconnects' : 'catches up'}',
+        () async {
+          final key = await startSession(hostId: 1);
+          await manager.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+          void report(int connection, String bridge) {
+            windows.add(
+              MonkeyMuxSessionWindowState(
+                hostId: 1,
+                sessionName: 'work',
+                connectionId: connection,
+                liveWindowIds: const {'@1'},
+                retainedBridgeIds: {bridge},
+              ),
+            );
+          }
+
+          cachedBridge = key.bridgeId;
+          report(1, key.bridgeId);
+          report(2, key.bridgeId);
+          // The new window reuses @1. Connection 2 still shows the old chat.
+          report(1, 'replacement');
+          await _pump();
+          expect(manager.state.byKeyValue(key.value), isNotNull);
+
+          cachedBridge = 'replacement';
+          if (disconnect) {
+            tracker.handleSessionEvent(
+              const ActiveSessionDisconnectedEvent(
+                hostId: 1,
+                connectionId: 2,
+                explicit: false,
+              ),
+            );
+          } else {
+            report(2, 'replacement');
+          }
+          await _pump();
+          expect(manager.state.byKeyValue(key.value), isNull);
+          expect(connector.stoppedBridges, isEmpty);
+        },
+      );
+    }
+
     test(
-      'a missed close is reconsidered when the second connection catches up',
+      'losing the source of a newer list leaves the remaining chat alone',
       () async {
         final key = await startSession(hostId: 1);
-        await manager.detachSession(
-          key,
-          reason: AcpDetachReason.connectionLost,
-        );
-        void report(int connection, String bridge) {
+        cachedBridge = key.bridgeId;
+        for (final connection in [1, 2]) {
           windows.add(
             MonkeyMuxSessionWindowState(
               hostId: 1,
               sessionName: 'work',
               connectionId: connection,
-              liveWindowIds: const {'@1'},
-              retainedBridgeIds: {bridge},
+              retainedBridgeIds: {if (connection == 1) key.bridgeId},
             ),
           );
         }
-
-        cachedBridge = key.bridgeId;
-        report(1, key.bridgeId);
-        report(2, key.bridgeId);
-        // The new window reuses @1. Connection 2 still shows the old chat.
-        report(1, 'replacement');
         await _pump();
-        expect(manager.state.byKeyValue(key.value), isNotNull);
-
-        cachedBridge = 'replacement';
-        report(2, 'replacement');
+        tracker.handleSessionEvent(
+          const ActiveSessionDisconnectedEvent(
+            hostId: 1,
+            connectionId: 2,
+            explicit: false,
+          ),
+        );
+        cachedBridge = null;
+        tracker.handleSessionEvent(
+          const ActiveSessionDisconnectedEvent(
+            hostId: 1,
+            connectionId: 1,
+            explicit: false,
+          ),
+        );
         await _pump();
-        expect(manager.state.byKeyValue(key.value), isNull);
-        expect(connector.stoppedBridges, isEmpty);
+        expect(manager.state.byKeyValue(key.value)?.isLive, isTrue);
       },
     );
 

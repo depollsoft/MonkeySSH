@@ -174,7 +174,10 @@ final monkeyMuxSessionWindowStatesProvider =
             ) !=
             null,
       );
-      ref.onDispose(tracker.dispose);
+      final sessions = ref.watch(activeSessionsProvider.notifier);
+      ref
+        ..onDispose(sessions.addLifecycleListener(tracker.handleSessionEvent))
+        ..onDispose(tracker.dispose);
       return tracker.states;
     });
 
@@ -199,12 +202,13 @@ class MonkeyMuxWindowTracker {
   // The connection cache goes away on disconnect. Keep only bridge
   // identities across that gap, by host and workspace.
   final _windowBridges = <(int, String), Set<String>>{};
+  final _deferred = <(int, String), MonkeyMuxSessionWindowState>{};
 
   /// Includes explicit closes and those inferred from complete window lists.
   Stream<MonkeyMuxSessionWindowState> get states => _updates.stream;
 
-  void _onState(MonkeyMuxSessionWindowState state) {
-    final closed = {...state.closedBridgeIds};
+  void _onState(MonkeyMuxSessionWindowState state, {bool recheck = false}) {
+    final closed = <String>{if (!recheck) ...state.closedBridgeIds};
     final retained = state.retainedBridgeIds;
     if (retained != null) {
       final workspace = (state.hostId, state.sessionName);
@@ -224,8 +228,14 @@ class MonkeyMuxWindowTracker {
         }
       }
       if (tracked.isNotEmpty) _windowBridges[workspace] = tracked;
+      if (tracked.length > retained.length) {
+        _deferred[workspace] = state;
+      } else {
+        _deferred.remove(workspace);
+      }
     }
-    if (closed.length == state.closedBridgeIds.length) {
+    if (recheck && closed.isEmpty) return;
+    if (!recheck && closed.length == state.closedBridgeIds.length) {
       _updates.add(state);
       return;
     }
@@ -235,13 +245,32 @@ class MonkeyMuxWindowTracker {
         sessionName: state.sessionName,
         connectionId: state.connectionId,
         serverId: state.serverId,
-        liveWindowIds: state.liveWindowIds,
-        retainedBridgeIds: retained,
-        closedWindowIds: state.closedWindowIds,
+        liveWindowIds: recheck ? null : state.liveWindowIds,
+        retainedBridgeIds: recheck ? null : retained,
+        closedWindowIds: recheck ? const {} : state.closedWindowIds,
         closedBridgeIds: closed,
         maxTimestamp: state.maxTimestamp,
       ),
     );
+  }
+
+  /// Rechecks deferred closes after a connection leaves.
+  void handleSessionEvent(ActiveSessionLifecycleEvent event) {
+    if (event is ActiveSessionsClearedEvent) {
+      _deferred.clear();
+    } else if (event is ActiveSessionDisconnectedEvent) {
+      for (final state in _deferred.values.toList()) {
+        if (state.hostId != event.hostId) continue;
+        if (state.connectionId == event.connectionId) {
+          // The connection that reported the omission went away. Wait for
+          // a fresh list instead of treating a disconnect as a close.
+          _deferred.remove((state.hostId, state.sessionName));
+        } else {
+          // The stale peer may have disconnected without ever refreshing.
+          _onState(state, recheck: true);
+        }
+      }
+    }
   }
 
   /// Stops watching the host's window lists.
