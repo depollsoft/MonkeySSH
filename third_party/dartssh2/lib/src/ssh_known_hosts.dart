@@ -548,7 +548,14 @@ Uint8List? _canonicalPublicKey(Uint8List blob, {bool allowTrailing = false}) {
         if (type != 'ecdsa-sha2-$curveId') return null;
         final q = reader.readString();
         if (!allowTrailing && !reader.isDone) return null;
-        return SSHEcdsaPublicKey(type: type, curveId: curveId, q: q).encode();
+        final ecdsa = SSHEcdsaPublicKey(type: type, curveId: curveId, q: q);
+        final point = ecdsa.curve.curve.decodePoint(q);
+        if (point == null || point.isInfinity) return null;
+        return SSHEcdsaPublicKey(
+          type: type,
+          curveId: curveId,
+          q: point.getEncoded(false),
+        ).encode();
       default:
         return blob;
     }

@@ -80,16 +80,20 @@ patch; that would need backpressure on the transport's socket writes.
 - `joinSocket` observes `socket.done` with `.ignore()` so a peer reset during a
   write does not leave an uncaught asynchronous error outside `addStream`.
 
-`lib/src/ssh_known_hosts.dart` and `lib/src/hostkey/hostkey_*.dart`:
+`lib/src/ssh_known_hosts.dart`, `lib/src/ssh_certificate.dart`, and `lib/src/hostkey/hostkey_*.dart`:
 
 - `SSHEd25519PublicKey.decode`, `SSHRsaPublicKey.decode`, and
   `SSHEcdsaPublicKey.decode` reject trailing bytes after the key fields, and
-  `SSHKnownHosts` compares canonical public-key encodings (matching trailing-byte
+  `SSHKnownHosts` compares canonical public-key encodings (normalizing ECDSA
+  points between compressed and uncompressed forms and matching trailing-byte
   blobs against `@revoked` entries so revoked keys cannot fall through as
   `unknown`).
 - `_isValidHostCertificate` checks `signatureIsValid` before reading
   `signatureAlgorithm` so malformed/empty certificate signatures return `false`
   instead of throwing.
+- `SSHCertificateIdentity._check` parses the complete certificate layout with
+  `OpenSSHCertificate.parse` so certificates truncated after the certificate
+  type fail at construction with `SSHKeyDecodeError`.
 
 `lib/src/sftp/sftp_listing.dart` (new; `sftp_client.dart` and `ssh_client.dart`
 call it):

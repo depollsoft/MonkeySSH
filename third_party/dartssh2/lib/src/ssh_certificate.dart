@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:dartssh2/src/hostkey/hostkey_certificate.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/ssh_hostkey.dart';
 import 'package:dartssh2/src/ssh_identity.dart';
@@ -97,28 +98,23 @@ class SSHCertificateIdentity implements SSHIdentity {
     }
   }
 
-  /// Checks that [certificate] is a user certificate for [publicKey]: of the
-  /// matching certificate type, and holding [publicKey]'s own key fields.
+  /// Checks that [certificate] is a well-formed user certificate for
+  /// [publicKey]: of the matching certificate type and certifying [publicKey].
   static void _check(Uint8List publicKey, Uint8List certificate) {
     try {
       final keyReader = SSHMessageReader(publicKey);
       final keyType = keyReader.readUtf8();
-      final keyFields = keyReader.readToEnd();
-
-      final reader = SSHMessageReader(certificate);
-      final certType = reader.readUtf8();
-      if (certType != '$keyType$_certSuffix') {
+      final parsed = OpenSSHCertificate.parse(certificate);
+      if (parsed.type != '$keyType$_certSuffix') {
         throw SSHKeyDecodeError(
-          'Certificate is a $certType, not a certificate for a $keyType key',
+          'Certificate is a ${parsed.type}, '
+          'not a certificate for a $keyType key',
         );
       }
-      reader.readString(); // nonce
-      final certifiedFields = reader.readBytes(keyFields.length);
-      if (!_equal(certifiedFields, keyFields)) {
+      if (!_equal(parsed.publicKey, publicKey)) {
         throw SSHKeyDecodeError('Certificate certifies a different key');
       }
-      reader.readBytes(8); // serial
-      if (reader.readUint32() != _userCertificate) {
+      if (parsed.certificateType != _userCertificate) {
         throw SSHKeyDecodeError('Certificate is not a user certificate');
       }
     } on SSHKeyDecodeError {
@@ -127,7 +123,7 @@ class SSHCertificateIdentity implements SSHIdentity {
       // The reader reports running past the end as SSHPacketError.
       throw SSHKeyDecodeError('Malformed certificate', e);
     } on FormatException catch (e) {
-      // A type string that is not valid UTF-8.
+      // Malformed certificate layout or invalid UTF-8.
       throw SSHKeyDecodeError('Malformed certificate', e);
     }
   }

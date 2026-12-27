@@ -1692,6 +1692,78 @@ void registerDomainServicesSshTransportPerfTests() {
           );
         }
       });
+
+      test('SSHKnownHosts.verify matches compressed and uncompressed ECDSA @revoked entries', () {
+        final uncompressedKey = p256.toPublicKey() as SSHEcdsaPublicKey;
+        final uncompressedBytes = uncompressedKey.encode();
+        final point = uncompressedKey.curve.curve.decodePoint(
+          uncompressedKey.q,
+        )!;
+        final compressedBytes = SSHEcdsaPublicKey(
+          type: uncompressedKey.type,
+          curveId: uncompressedKey.curveId,
+          q: point.getEncoded(),
+        ).encode();
+        expect(compressedBytes, isNot(equals(uncompressedBytes)));
+
+        // Uncompressed @revoked must still revoke a compressed presentation.
+        final revokedUncompressed = SSHKnownHosts.parse(
+          '@revoked example.com ecdsa-sha2-nistp256 '
+          '${base64.encode(uncompressedBytes)}',
+        );
+        expect(
+          revokedUncompressed.verify('example.com', compressedBytes),
+          SSHKnownHostStatus.revoked,
+        );
+        expect(
+          revokedUncompressed.verify('example.com', uncompressedBytes),
+          SSHKnownHostStatus.revoked,
+        );
+
+        // Compressed @revoked must also revoke an uncompressed presentation.
+        final revokedCompressed = SSHKnownHosts.parse(
+          '@revoked example.com ecdsa-sha2-nistp256 '
+          '${base64.encode(compressedBytes)}',
+        );
+        expect(
+          revokedCompressed.verify('example.com', uncompressedBytes),
+          SSHKnownHostStatus.revoked,
+        );
+      });
+
+      test(
+        'SSHCertificateIdentity validates the complete certificate layout',
+        () {
+          final validUserCert = base64.decode(_testValidUserCert);
+          final identity = SSHCertificateIdentity(ed25519, validUserCert);
+          expect(identity.type, 'ssh-ed25519-cert-v01@openssh.com');
+
+          // Truncated immediately after SSH2_CERT_TYPE_USER (type + nonce +
+          // ed25519 pubkey + 8-byte serial + 4-byte cert_type = 123 bytes).
+          final keyReader = SSHMessageReader(ed25519.toPublicKey().encode())
+            ..readUtf8();
+          final keyFields = keyReader.readToEnd();
+          final truncatedAfterType =
+              (SSHMessageWriter()
+                    ..writeUtf8('ssh-ed25519-cert-v01@openssh.com')
+                    ..writeString(Uint8List(32))
+                    ..writeBytes(keyFields)
+                    ..writeBytes(Uint8List(8))
+                    ..writeUint32(OpenSSHCertificate.user))
+                  .takeBytes();
+          expect(
+            () => SSHCertificateIdentity(ed25519, truncatedAfterType),
+            throwsA(isA<SSHKeyDecodeError>()),
+          );
+
+          // Trailing data after a valid user certificate is also rejected.
+          final withTrailing = Uint8List.fromList([...validUserCert, 0]);
+          expect(
+            () => SSHCertificateIdentity(ed25519, withTrailing),
+            throwsA(isA<SSHKeyDecodeError>()),
+          );
+        },
+      );
     });
   });
 }
@@ -1706,3 +1778,5 @@ const _testCriticalHostCert =
     'AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIIu2c1zGEBVop6kEb2GQPolHUEpBoSJQdQjTTB+9dxzzAAAAIOu8OjHDELVYf3dqfZfMDkezxAgkRXaTkfXUoJfnsdskAAAAAAAAAAAAAAACAAAACGNyaXRpY2FsAAAADwAAAAtleGFtcGxlLmNvbQAAAAAAAAAA//////////8AAAAXAAAAD3ZlcmlmeS1yZXF1aXJlZAAAAAAAAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAgYsL2CNUvTMAicCdOEUTltCR59lJadSxRbxI0wgh1rUcAAABTAAAAC3NzaC1lZDI1NTE5AAAAQLwilu3DHe4nBl+dE4sGq/u2lmsAq9Fc2oq8xdIaG1/9ugRTxPZ3LYsyc039i/TG2tuAh8ypN7Y+e5wZ/Je/wgQ=';
 const _testHostRsaCert =
     'AAAAHHNzaC1yc2EtY2VydC12MDFAb3BlbnNzaC5jb20AAAAglrWMNdbLjsXSleVxI3nf7tiUVssdRKjkHPL2w9t8rl0AAAADAQABAAABAQC5TFNZUSbthwSLvIH9G5y3GLe1YtDcekJK2TBwiccnCiIOIMh8BDLMxVXrTq8K9noCJ+8h4sWihGkjx2iGwO0YWC/y0Lkr/dLvpaRyyPnTJ0E2c81QQaWiV4ZAT9F2jxCf80V1+eMkYXdXxLal0mxSuVjFOpdr/3c2ZHw/kdQfbukFX/rFr/OWOsUkSh7qYQBJFvIJb+dxnwoZdhpGyK1hgiAKxz/InvvO/oEzkpAXacN3TlZ5G78QhDEpF6xtp1DH2sso6+vLTm47rjzRS/B7ZXoOepWqLe5of/g/c++iPJNaxYu8KPyJMBGb6Yc/w64ufjlnW/DBizk39WC8n4BPAAAAAAAAAAAAAAACAAAAA3JzYQAAAA8AAAALZXhhbXBsZS5jb20AAAAAAAAAAP//////////AAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACBiwvYI1S9MwCJwJ04RROW0JHn2Ulp1LFFvEjTCCHWtRwAAAFMAAAALc3NoLWVkMjU1MTkAAABA36hjINdfhUvtsts+lBvBN2w9KaRYsak39q+FHfBK/PnsZHCpkto7axc8jmWEuzRl0wVn7qZkZhE7RYeiyXlCAA==';
+const _testValidUserCert =
+    'AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIPDH8PXsQQQeMhCIKMgYcSLFq6ru9RZQQp6NHg8CEBiyAAAAIOu8OjHDELVYf3dqfZfMDkezxAgkRXaTkfXUoJfnsdskAAAAAAAAAAAAAAABAAAABHVzZXIAAAAPAAAAC2V4YW1wbGUuY29tAAAAAAAAAAD//////////wAAAAAAAACCAAAAFXBlcm1pdC1YMTEtZm9yd2FyZGluZwAAAAAAAAAXcGVybWl0LWFnZW50LWZvcndhcmRpbmcAAAAAAAAAFnBlcm1pdC1wb3J0LWZvcndhcmRpbmcAAAAAAAAACnBlcm1pdC1wdHkAAAAAAAAADnBlcm1pdC11c2VyLXJjAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIGLC9gjVL0zAInAnThFE5bQkefZSWnUsUW8SNMIIda1HAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECz2PgiMDNOjfRqskY/MCUlfHtiKqjlDSxoS8d1YFs51nH8pBQTwvra2OxUmjVkjisqWkf5XjAXe82u4lbtjpsL';
