@@ -10516,6 +10516,40 @@ void registerDomainServicesAcpSessionManagerTests() {
           },
         );
 
+        test(
+          'a close cancels a reconnect waiting for a free session slot',
+          () async {
+            final key = await start(manager);
+            await manager.dispose();
+            final fresh = buildManagerWith(connector);
+            final gate = heldGate();
+            connector.startGate = gate.future;
+            final competing = fresh.startNewSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              cwd: '/repo',
+            );
+            await _pump();
+            expect(connector.startedBridges, hasLength(2));
+
+            final opening = reconnect(fresh, key);
+            await _pump();
+            connector.availableBridges.remove(key.bridgeId);
+            await fresh.releaseSessionsForClosingMuxWindow(
+              hostId: key.hostId,
+              bridgeId: key.bridgeId,
+            );
+
+            // The competing launch frees its slot without opening a chat.
+            connector.startGate = null;
+            gate.completeError(StateError('launch failed'));
+            expect(await competing, isA<AcpSessionLaunchFailed>());
+            expect(await opening, isDeferred());
+            expect(connector.startedBridges, hasLength(2));
+            expect(fresh.state.sessions, isEmpty);
+          },
+        );
+
         test('a close while reconnect waits for bridge adoption cancels the resume', () async {
           isPro = true;
           final old = await start(manager);

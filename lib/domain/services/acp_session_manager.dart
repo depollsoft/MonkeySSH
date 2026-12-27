@@ -1686,28 +1686,36 @@ class AcpSessionManager {
         if (selectOnSuccess) _select(key.value);
         return _Done(AcpSessionLaunchStarted(key));
       }
-      Future<AcpSessionLaunchResult> again() => _reconnectSession(
-        restoredWindow: recoveredWindow,
-        hostId: hostId,
-        providerId: providerId,
-        bridgeId: bridgeId,
-        acpSessionId: acpSessionId,
-        cwd: cwd,
-        confirmInstall: confirmInstall,
-        chooseAuthentication: chooseAuthentication,
-        launchCommandOverride: launchCommandOverride,
-        providerLabelOverride: providerLabelOverride,
-        permissionPolicy: permissionPolicy,
-        preserveHostYoloPermissions: preserveHostYoloPermissions,
-        selectOnSuccess: selectOnSuccess,
-        knownRemoteBridge: null,
-        replace: const <AcpSessionKey>[],
-        workspace: workspace,
-        takeOver: takeOver,
-        onSessionPublished: onSessionPublished,
-        background: background,
-        stillWanted: stillWanted,
-      );
+      Future<AcpSessionLaunchResult> again() async {
+        // A retry after a slot wait or stale history is still the original
+        // request. A close during that wait must not count as a new open.
+        if (cancelled()) {
+          return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
+        }
+        return _reconnectSession(
+          restoredWindow: recoveredWindow,
+          hostId: hostId,
+          providerId: providerId,
+          bridgeId: bridgeId,
+          acpSessionId: acpSessionId,
+          cwd: cwd,
+          confirmInstall: confirmInstall,
+          chooseAuthentication: chooseAuthentication,
+          launchCommandOverride: launchCommandOverride,
+          providerLabelOverride: providerLabelOverride,
+          permissionPolicy: permissionPolicy,
+          preserveHostYoloPermissions: preserveHostYoloPermissions,
+          selectOnSuccess: selectOnSuccess,
+          knownRemoteBridge: null,
+          replace: const <AcpSessionKey>[],
+          workspace: workspace,
+          takeOver: takeOver,
+          onSessionPublished: onSessionPublished,
+          background: background,
+          stillWanted: stillWanted,
+        );
+      }
+
       // What was looked up about the bridge may be stale now.
       if (_bridgeEpoch(key.bridge) != epoch) return _Continue(again());
 
