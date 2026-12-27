@@ -616,6 +616,7 @@ class WorkflowContractsTest(unittest.TestCase):
         steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
         verify = next(step for step in steps if 'MONKEYMUX_SIGNED_TEST_CACHE' in step.get('env', {}))
         self.assertIn('monkeymux_installer_service_test.dart', verify['run'])
+        self.assertIn('monkeymux_cache_test.py SignedMacHelpersTest', verify['run'])
         self.assertIn("github.event_name != 'push'", verify['if'])
         restore = next(step for step in steps if step.get('id') == 'signed-helper-fixture')
         self.assertIn('actions/cache/restore@', restore['uses'])
