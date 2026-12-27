@@ -3392,7 +3392,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       );
       _showUploadFailure(
         report,
-        uploadedFileCount == 0
+        error is RemoteFileRefusedException
+            ? error.message
+            : uploadedFileCount == 0
             ? 'Upload failed. Check the connection and try again.'
             : 'Uploaded $uploadedFileCount of ${selectedFiles.length} files. '
                   'Upload failed. Check the connection and try again.',

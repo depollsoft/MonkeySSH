@@ -816,7 +816,8 @@ class RemoteFileService {
   /// closes successfully. A single-use stream cannot fall back to truncation.
   ///
   /// [createOnly] requires exclusive creation with private permissions
-  /// before the first byte. [replacing] binds a batch replacement to its
+  /// before the first byte. [staging] is only for private temporary names
+  /// under a verified parent. [replacing] binds a batch replacement to its
   /// observed target. A missing or changed target fails without a retry.
   ///
   /// [expectNew] saves the check for an existing file by trying to create
@@ -828,7 +829,7 @@ class RemoteFileService {
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
     bool createOnly = false,
-    int? stagingOwner,
+    ({int? owner})? staging,
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
@@ -839,7 +840,7 @@ class RemoteFileService {
     stream: stream,
     applyPrivateMode: applyPrivateMode,
     createOnly: createOnly,
-    stagingOwner: stagingOwner,
+    staging: staging,
     replacing: replacing,
     expectNew: expectNew,
     beforeWrite: beforeWrite,
@@ -1207,7 +1208,7 @@ class RemoteFileService {
     Future<void> Function()? beforeReplace,
     bool applyPrivateMode = false,
     bool createOnly = false,
-    int? stagingOwner,
+    ({int? owner})? staging,
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
@@ -1237,7 +1238,7 @@ class RemoteFileService {
           // content to a file that another user could already have open.
           final attrs = await file.stat();
           final mode = attrs.mode;
-          if ((stagingOwner != null && attrs.userID != stagingOwner) ||
+          if ((staging?.owner != null && attrs.userID != staging?.owner) ||
               mode == null ||
               mode.type != SftpFileType.regularFile ||
               (mode.value & 0xFFF) != remoteUploadFileMode.value) {
@@ -1256,6 +1257,14 @@ class RemoteFileService {
           beforeWrite: beforeWrite,
         );
       } on Object {
+        // SFTP cannot conditionally unlink by handle. Only our private
+        // staging name can be discarded. A direct destination could now
+        // belong to another writer, even if the original handle is open.
+        if (staging == null) {
+          throw const RemoteFileRefusedException(
+            'Upload interrupted. Check the destination before retrying.',
+          );
+        }
         await _batchCleanup(() => sftp.remove(remotePath));
         rethrow;
       }
@@ -1458,9 +1467,15 @@ class RemoteFileService {
       // Send this only after the staged copy is ready. A server can process
       // a concurrent stat early even when it delivers the reply last.
       await beforeReplace?.call();
-      if (replacing != null &&
-          !matches(original!, await _statOrNull(sftp, target))) {
-        throw changed;
+      if (replacing != null) {
+        // A link can be retargeted to a same-length path in the same
+        // second. Matching lstat data alone does not identify its target.
+        if (replacing.isSymbolicLink &&
+            (!matches(replacing, await _statOrNull(sftp, remotePath)) ||
+                await sftp.absolute(remotePath) != target)) {
+          throw changed;
+        }
+        if (!matches(original!, await _statOrNull(sftp, target))) throw changed;
       }
       try {
         await sftp.rename(temporaryPath, target);

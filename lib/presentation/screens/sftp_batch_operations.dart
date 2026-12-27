@@ -327,7 +327,9 @@ Future<SftpBatchReport> runSftpBatch<T>({
       record(SftpBatchOutcome.skipped, detail: skip.detail);
     } on Object catch (error) {
       if (isSftpBatchCancellation(error) ||
-          (progress.cancelRequested && error is! SftpBatchItemFailure)) {
+          (progress.cancelRequested &&
+              error is! SftpBatchItemFailure &&
+              error is! RemoteFileRefusedException)) {
         cancelled = true;
         record(
           SftpBatchOutcome.skipped,
@@ -403,6 +405,7 @@ bool isSftpBatchCancellation(Object error) =>
 /// Short, path-free reason for a failed batch item.
 String describeSftpBatchError(Object error) => switch (error) {
   SftpBatchItemFailure(:final detail) => detail,
+  RemoteFileRefusedException(:final message) => message,
   SftpStatusError(code: SftpStatusCode.noSuchFile) => 'No longer exists',
   SftpStatusError(code: SftpStatusCode.permissionDenied) => 'Permission denied',
   SftpStatusError() => 'The server refused it',
@@ -701,7 +704,7 @@ Future<SftpBatchReport> uploadSftpFiles({
         remotePath: stagedPath ?? remotePath,
         stream: file.readAsByteStream(),
         createOnly: found == null,
-        stagingOwner: stagedPath == null ? null : stagingOwner,
+        staging: stagedPath == null ? null : (owner: stagingOwner),
         replacing: found,
         beforeWrite: found == null ? progress.throwIfCancelled : null,
         onProgress: (uploadedBytes) {
@@ -740,8 +743,8 @@ Future<SftpBatchReport> uploadSftpFiles({
           }
         }
       }
-    } on RemoteFileRefusedException catch (error) {
-      throw SftpBatchItemFailure(error.message);
+    } on RemoteFileRefusedException {
+      rethrow;
     } on Object catch (error) {
       if (!progress.cancelRequested || (found == null && !publishing)) rethrow;
       throw SftpBatchItemFailure(describeSftpBatchError(error));

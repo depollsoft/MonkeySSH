@@ -182,7 +182,7 @@ class _TransferService extends RemoteFileService {
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
     bool createOnly = false,
-    int? stagingOwner,
+    ({int? owner})? staging,
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,

@@ -965,6 +965,33 @@ void registerPresentationScreensSftpBatchPoolTests() {
       },
     );
 
+    test(
+      'cancelling a direct upload never deletes a concurrent replacement',
+      () async {
+        final host = emptyHost();
+        final sftp = DistantSftpClient(host)..shared = true;
+        final progress = SftpBatchProgress(verb: 'Uploading', total: 2);
+        var swapped = false;
+        sftp.onRequest = (_) {
+          if (sftp.openFiles > 0 && !swapped) {
+            swapped = true;
+            host
+              ..deleteFile('/to/a')
+              ..writeFile('/to/a', 'theirs'.codeUnits);
+            progress.cancel();
+          }
+        };
+        final report = await upload(sftp, [
+          local('a', 'ours'),
+          local('b', 'b'),
+        ], progress: progress);
+        expect(swapped, isTrue);
+        expect(contentOf(host), {'/to/a': 'theirs'});
+        expect(report.results.first.detail, contains('Check the destination'));
+        expect(report.doneCount, 0);
+      },
+    );
+
     test('an unknown negative picker size takes the entire budget', () async {
       final host = emptyHost();
       final sftp = DistantSftpClient(host);
@@ -1032,6 +1059,38 @@ void registerPresentationScreensSftpBatchPoolTests() {
       });
       expect(took, lessThanOrEqualTo(const Duration(seconds: 2)));
     });
+
+    for (final change in ['removed', 'retargeted', 'unchanged']) {
+      test(
+        'a $change symlink is checked before publishing a replacement',
+        () async {
+          final host = emptyHost()
+            ..writeFile('/to/old', 'first'.codeUnits)
+            ..writeFile('/to/new', 'second'.codeUnits);
+          host.links['/to/link'] = '/to/old';
+          var wrote = false;
+          host.afterWrite = (_) {
+            wrote = true;
+            if (change == 'removed') host.links.remove('/to/link');
+            if (change == 'retargeted') host.links['/to/link'] = '/to/new';
+          };
+          final report = await upload(DistantSftpClient(host), [
+            local('link', 'mine'),
+          ]);
+          expect(wrote, isTrue);
+          expect(report.allDone, change == 'unchanged');
+          expect(contentOf(host), {
+            '/to/new': 'second',
+            '/to/old': change == 'unchanged' ? 'mine' : 'first',
+          });
+          expect(host.links['/to/link'], switch (change) {
+            'removed' => null,
+            'retargeted' => '/to/new',
+            _ => '/to/old',
+          });
+        },
+      );
+    }
 
     test('the last of several files with one name stays', () async {
       final host = emptyHost()..writeFile('/to/old.txt', 'old'.codeUnits);

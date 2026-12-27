@@ -144,6 +144,17 @@ class DistantSftpClient extends Fake implements SftpClient {
   Future<SftpFileAttrs> stat(String path, {bool followLink = true}) =>
       _request(path, () async {
         final attr = await host.stat(_found(path), followLink: followLink);
+        // Two link targets of the same length can have identical lstat
+        // metadata. Only resolving the link distinguishes them.
+        if (attr.isSymbolicLink) {
+          return SftpFileAttrs(
+            mode: attr.mode,
+            size: host.links[path]?.length,
+            modifyTime: 1,
+            userID: 1000,
+            groupID: 1000,
+          );
+        }
         if (!attr.isDirectory) return attr;
         return SftpFileAttrs(
           mode: shared && path == '/to'

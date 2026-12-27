@@ -2947,7 +2947,7 @@ void main() {
               remotePath: any(named: 'remotePath'),
               stream: any(named: 'stream'),
               createOnly: true,
-              stagingOwner: 1000,
+              staging: (owner: 1000),
               beforeWrite: any(named: 'beforeWrite'),
               onProgress: any(named: 'onProgress'),
             ),
