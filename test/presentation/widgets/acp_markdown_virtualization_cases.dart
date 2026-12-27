@@ -188,6 +188,42 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       expect(split.chunks.last, startsWith('~~~text'));
     });
 
+    test('a horizontal rule is not a one-column table heading', () {
+      final text = '---\n|---|\n${'| row |\n' * 24}';
+      expect(
+        splitAcpMarkdownForVirtualization(text, targetChars: 60).join(),
+        text,
+      );
+    });
+
+    for (final (start, end) in [('<!--', '-->'), ('<pre>', '</pre>')]) {
+      test('suppresses false table headers across a $start checkpoint', () {
+        const header = 'A | B\n--- | ---\n';
+        final prefix = '$start\n${'raw text\n' * 24}';
+        final body = '$prefix$header$end\n${'more prose\n' * 14}';
+        final before = splitAcpMarkdownForVirtualizationIncremental(
+          prefix,
+          targetChars: 60,
+        );
+        expect(before.safeChunkCount, greaterThan(0));
+        final split = splitAcpMarkdownForVirtualizationIncremental(
+          body,
+          previous: before,
+          targetChars: 60,
+        );
+        expect(split.chunks.join(), body);
+        expect(
+          split.chunks,
+          splitAcpMarkdownForVirtualization(body, targetChars: 60),
+        );
+        final valid = '$body\n$header${'x | y\n' * 36}';
+        expect(
+          splitAcpMarkdownForVirtualization(valid, targetChars: 60).last,
+          startsWith(header),
+        );
+      });
+    }
+
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(
         1200,

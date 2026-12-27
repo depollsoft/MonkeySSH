@@ -188,12 +188,14 @@ final class AcpMarkdownVirtualSplitState {
     required String? safeFenceMarker,
     required String? safeFenceOpening,
     required String? safeTableHeader,
+    required AcpHtmlBlock? safeHtmlBlock,
     required Map<int, int> continuations,
     required Object sourceVersion,
   }) : _sourceVersion = sourceVersion,
        _safeFenceMarker = safeFenceMarker,
        _safeFenceOpening = safeFenceOpening,
        _safeTableHeader = safeTableHeader,
+       _safeHtmlBlock = safeHtmlBlock,
        _continuations = continuations;
 
   /// Original unnormalized Markdown source used to produce [chunks].
@@ -223,6 +225,7 @@ final class AcpMarkdownVirtualSplitState {
   final String? _safeFenceMarker;
   final String? _safeFenceOpening;
   final String? _safeTableHeader;
+  final AcpHtmlBlock? _safeHtmlBlock;
 
   // Index of each synthetic reopening -> index of its real opening fence.
   final Map<int, int> _continuations;
@@ -359,6 +362,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
         safeFenceMarker: null,
         safeFenceOpening: null,
         safeTableHeader: null,
+        safeHtmlBlock: null,
         sourceVersion: sourceVersion,
         continuations: const {},
       );
@@ -374,6 +378,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       initialFenceMarker: null,
       initialFenceOpening: null,
       initialTableHeader: null,
+      initialHtmlBlock: null,
       sourceVersion: sourceVersion,
       continuations: {},
     );
@@ -395,6 +400,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
     initialFenceMarker: previous._safeFenceMarker,
     initialFenceOpening: previous._safeFenceOpening,
     initialTableHeader: previous._safeTableHeader,
+    initialHtmlBlock: previous._safeHtmlBlock,
     sourceVersion: sourceVersion,
     continuations: {
       for (final entry in previous._continuations.entries)
@@ -428,8 +434,10 @@ final _tableDivider = RegExp(r'^[ |:\t\r\n-]+$');
 String? _tableHeading(String line, String divider) {
   final start = line.lastIndexOf('\n', line.length - 2) + 1;
   final heading = line.substring(start);
-  final nodes = md.Document(extensionSet: md.ExtensionSet.gitHubFlavored)
-      .parseLines([heading.trimRight(), divider.trimRight()]);
+  final nodes = md.Document(
+    blockSyntaxes: const [md.HorizontalRuleSyntax()],
+    extensionSet: md.ExtensionSet.gitHubFlavored,
+  ).parseLines([heading.trimRight(), divider.trimRight()]);
   return nodes.length == 1 &&
           nodes.single is md.Element &&
           (nodes.single as md.Element).tag == 'table'
@@ -457,6 +465,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   required String? initialFenceMarker,
   required String? initialFenceOpening,
   required String? initialTableHeader,
+  required AcpHtmlBlock? initialHtmlBlock,
   required Map<int, int> continuations,
 }) {
   final chunks = <String>[...prefixChunks];
@@ -480,6 +489,10 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   var fenceStart = startOffset;
   var tableHeader = initialTableHeader;
   var safeTableHeader = initialTableHeader;
+  var htmlBlock = initialHtmlBlock;
+  var safeHtmlBlock = initialHtmlBlock;
+  var htmlBeforeLine = initialHtmlBlock;
+  var pos = startOffset;
 
   void writeSource(String text) {
     currentStart ??= consumed;
@@ -519,12 +532,13 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       safeFenceMarker = fenceMarker;
       safeFenceOpening = fenceOpening;
       safeTableHeader = tableHeader;
+      // An overflow can flush the previous chunk before this line is written.
+      safeHtmlBlock = consumed == pos ? htmlBlock : htmlBeforeLine;
     }
   }
 
-  var pos = startOffset;
   while (pos < normalizedSource.length) {
-    final newline = fenceMarker == null
+    final newline = fenceMarker == null && htmlBlock == null
         ? _lineBreakOutsideLinks(normalizedSource, pos, targetChars)
         : normalizedSource.indexOf('\n', pos);
     final String originalLine;
@@ -536,7 +550,20 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       pos = newline + 1;
     }
 
-    final nextFence = acpMarkdownFenceAfterLine(originalLine, fenceMarker);
+    htmlBeforeLine = htmlBlock;
+    if (fenceMarker == null &&
+        htmlBlock == null &&
+        const md.HtmlBlockSyntax().pattern.hasMatch(originalLine.trimRight())) {
+      htmlBlock = acpHtmlBlockStart(originalLine);
+    }
+    final inHtml = htmlBlock != null;
+    if (htmlBlock != null) {
+      tableHeader = null;
+      if (acpEndsHtmlBlock(originalLine, htmlBlock)) htmlBlock = null;
+    }
+    final nextFence = inHtml
+        ? null
+        : acpMarkdownFenceAfterLine(originalLine, fenceMarker);
     if (nextFence != fenceMarker) {
       tableHeader = null;
       // Relocating a fence later uses the raw source, which omits an
@@ -565,7 +592,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       continue;
     }
     var oversizedTableRow = false;
-    if (fenceMarker == null) {
+    if (fenceMarker == null && !inHtml) {
       final divider = _tableDividerAfter(normalizedSource, pos);
       if (divider != null) {
         final wasTable = tableHeader != null;
@@ -686,6 +713,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     safeFenceMarker: safeFenceMarker,
     safeFenceOpening: safeFenceOpening,
     safeTableHeader: safeTableHeader,
+    safeHtmlBlock: safeHtmlBlock,
     continuations: continuations,
   );
 }
