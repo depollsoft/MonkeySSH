@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
@@ -505,6 +506,85 @@ void main() {
       data: mediaQueryData.copyWith(size: size),
       child: child ?? MaterialApp(home: HomeScreen(initialTab: initialTab)),
     ),
+  );
+
+  testWidgets(
+    'host projects show one shared SSH connection and route by workspace',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final host =
+          _buildHost(
+            id: 1,
+            label: 'Alpha',
+            sortOrder: 0,
+            tmuxSessionName: 'app',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          ).copyWith(
+            tmuxWorkingDirectory: const Value('~/src/app'),
+            monkeyMuxProjects: const Value(
+              '[{"name":"api & docs","directory":"~/src/api"}]',
+            ),
+          );
+      final client = MockSshClient();
+      final connections = [
+        for (final (index, project) in ['app', 'api & docs'].indexed)
+          _buildActiveConnection(
+            connectionId: index + 1,
+            hostId: 1,
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            remoteMuxSessionName: project,
+          ),
+      ];
+      final sessions = _MutableActiveSessionsNotifier(
+        initialConnections: connections,
+        initialSessions: [
+          for (final connection in connections)
+            SshSession(
+              connectionId: connection.connectionId,
+              hostId: 1,
+              client: client,
+              config: connection.config,
+            ),
+        ],
+      );
+      final routes = <String>[];
+      final router = GoRouter(
+        routes: [
+          GoRoute(
+            path: '/',
+            builder: (_, _) => const Scaffold(body: HostsPanel()),
+          ),
+          GoRoute(
+            path: '/terminal/:hostId',
+            builder: (_, state) => _RecordingTerminalPage(
+              route: state.uri.toString(),
+              openedRoutes: routes,
+            ),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          overrides: [
+            activeSessionsProvider.overrideWith(() => sessions),
+            allHostsProvider.overrideWith((ref) => Stream.value([host])),
+          ],
+          child: MaterialApp.router(routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('1 SSH connection'), findsOneWidget);
+      expect(find.text('Resume'), findsNWidgets(2));
+      await tester.tap(find.text('~/src/api'));
+      await tester.pumpAndSettle();
+      expect(Uri.parse(routes.single).queryParameters, {
+        'tmuxSession': 'api & docs',
+      });
+      await tester.pumpWidget(const SizedBox());
+    },
   );
 
   for (final tab in [HomeScreenTab.hosts, HomeScreenTab.keys]) {

@@ -47,6 +47,7 @@ import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/host_notifications.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
+import '../../domain/models/monkeymux_project.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/snippet_variables.dart';
@@ -4381,6 +4382,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     Future<bool> openReusedSession(SshSession reusedSession) async {
       _connectionId = reusedSession.connectionId;
+      // Routes from Connections carry only an ID. Preserve its workspace on
+      // reopen and reconnect even when it differs from the host default.
+      final attached = reusedSession.remoteMuxSessionName;
+      if (reusedSession.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
+          (_host?.projects.any((p) => p.name == attached) ?? false)) {
+        _resumedProject = attached;
+      }
       if (widget.openedFromNotification && !_retriedNotificationReconnect) {
         _unconfirmedNotificationReuseConnectionId = reusedSession.connectionId;
       }
@@ -4469,6 +4477,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ? SshConnectionCancellationToken.forLink()
           : SshConnectionCancellationToken(
               deferAutomaticForwarding: widget.openedFromShare,
+              projectWorkspace:
+                  !widget.openedFromShare &&
+                      !widget.openedFromLink &&
+                      !widget.openedFromNotification &&
+                      _continuationTarget == null &&
+                      (_host?.projects.isNotEmpty ?? false)
+                  ? _initialTmuxSessionName
+                  : null,
             );
       final SshConnectionResult result;
       try {
@@ -7117,10 +7133,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
+  String? _resumedProject;
+
   String? get _initialTmuxSessionName {
     final sessionName = widget.initialTmuxSessionName?.trim();
-    return sessionName == null || sessionName.isEmpty ? null : sessionName;
+    return sessionName == null || sessionName.isEmpty
+        ? _resumedProject
+        : sessionName;
   }
+
+  String? get _projectDirectory =>
+      _host?.directoryForWorkspace(_tmuxSessionName ?? _initialTmuxSessionName);
 
   Future<_PreparedRemoteMuxCommand?> _prepareRemoteMuxAttachCommand(
     SshSession session,
@@ -7435,7 +7458,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           recovery: prepared.recovery,
           terminalColumns: viewportCellSize.columns,
           terminalRows: viewportCellSize.rows,
-          workingDirectory: host.tmuxWorkingDirectory,
+          workingDirectory: host.directoryForWorkspace(sessionName),
           terminalThemeReports: terminalThemeReports,
           terminalCapabilityReports: buildTerminalCapabilityHintReports(),
           serverUpdatePolicy: prepared.updatePolicy,
@@ -8536,7 +8559,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     agentPreset: _autoConnectAgentPreset,
     backend: backend,
     sessionName: sessionName,
-    hostWorkingDirectory: _host?.tmuxWorkingDirectory,
+    hostWorkingDirectory: _host?.directoryForWorkspace(sessionName),
   );
 
   PushPageFocusNotifier? _pushFocus;
@@ -10809,7 +10832,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       connectionId: session.connectionId,
       windows: windows,
       fallbackWorkingDirectory:
-          _workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~',
+          _workingDirectoryPath ?? _projectDirectory ?? '~',
     );
   }
 
@@ -11190,7 +11213,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             workingDirectory: resolveNativeAcpNewWindowWorkingDirectory(
               connectionWorkingDirectory: _connectionOpenedWorkingDirectory,
               launchWorkingDirectory: _tmuxLaunchWorkingDirectory,
-              hostWorkingDirectory: _host?.tmuxWorkingDirectory,
+              hostWorkingDirectory: _projectDirectory,
             ),
           );
         case TmuxOpenAcpSessionAction(:final key):
@@ -11817,7 +11840,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final manager = ref.read(acpSessionManagerProvider);
     final cwd = workingDirectory?.trim().isNotEmpty ?? false
         ? workingDirectory!.trim()
-        : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+        : (_workingDirectoryPath ?? _projectDirectory ?? '~');
 
     // The chat replaces the starting view as soon as the bridge, and with it
     // the MonkeyMux window, exists. The agent then initializes behind a
@@ -12662,7 +12685,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ? recentCwd!
         : (workingDirectory?.trim().isNotEmpty ?? false)
         ? workingDirectory!.trim()
-        : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+        : (_workingDirectoryPath ?? _projectDirectory ?? '~');
     final provisionalKey = AcpSessionKey.of(
       hostId: sshSession.hostId,
       providerId: providerId,
@@ -13491,7 +13514,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final tool = eligibility.tool!;
     final cwd = window.currentPath?.trim().isNotEmpty ?? false
         ? window.currentPath!.trim()
-        : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+        : (_workingDirectoryPath ?? _projectDirectory ?? '~');
 
     final requestedGeneration = _nativeAcpNavigationGeneration;
     bool stillHere() => _isOnNativeAcpLaunch(null, requestedGeneration);
@@ -18268,7 +18291,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (muxPath != null && muxPath.isNotEmpty) return muxPath;
     final shellPath = _workingDirectoryPath?.trim();
     if (shellPath != null && shellPath.isNotEmpty) return shellPath;
-    final hostPath = _host?.tmuxWorkingDirectory?.trim();
+    final hostPath = _projectDirectory?.trim();
     if (hostPath != null && hostPath.isNotEmpty) return hostPath;
     return null;
   }

@@ -129,6 +129,9 @@ void main() {
             username: 'demo',
             tmuxSessionName: const Value('workspace'),
             tmuxWorkingDirectory: const Value('/repo'),
+            monkeyMuxProjects: const Value(
+              '[{"name":"api","directory":"/api"}]',
+            ),
             remoteMuxBackend: const Value('monkeyMux'),
             tmuxExtraFlags: const Value('-f /untrusted/config'),
             autoConnectCommand: const Value('echo review'),
@@ -170,6 +173,10 @@ void main() {
         expect(imported.sortOrder, migration ? 8 : 9);
         expect(imported.tmuxSessionName, 'workspace');
         expect(imported.tmuxWorkingDirectory, '/repo');
+        expect(
+          imported.monkeyMuxProjects,
+          '[{"name":"api","directory":"/api"}]',
+        );
         expect(imported.remoteMuxBackend, 'monkeyMux');
         expect(imported.tmuxExtraFlags, isNull);
         expect(imported.autoConnectRequiresConfirmation, isTrue);

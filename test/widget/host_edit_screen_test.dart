@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
+import 'package:monkeyssh/domain/models/monkeymux_project.dart';
 import 'package:monkeyssh/domain/models/port_proxy_name.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
@@ -823,6 +824,50 @@ void main() {
         'agent-session',
       );
     });
+
+    testWidgets(
+      'MonkeyMux projects suggest a name, reject duplicates and save',
+      (tester) async {
+        Future<void> advance() async {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pump();
+        }
+
+        final harness = await _pumpHostCreateScreen(tester);
+        await _fillRequiredHostFields(tester);
+        await _selectStartupMode(tester, 'MonkeyMux');
+        await tester.ensureVisible(find.text('Add project'));
+        await tester.tap(find.text('Add project'));
+        await advance();
+        const name = Key('project-workspace');
+        const path = Key('project-directory');
+        await tester.enterText(find.byKey(path), '~/src/web client/');
+        expect(_fieldText(tester, name), 'web-client');
+        await tester.enterText(find.byKey(name), 'new-host');
+        await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+        await advance();
+        expect(
+          find.text('This workspace is already on this host'),
+          findsOneWidget,
+        );
+        await tester.enterText(find.byKey(name), 'web');
+        await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+        await advance();
+        await tester.ensureVisible(find.text('web'));
+        await tester.tap(find.text('web'));
+        await advance();
+        await tester.enterText(find.byKey(path), '~/src/frontend');
+        await tester.tap(find.widgetWithText(FilledButton, 'Done'));
+        await advance();
+        await _tapBottomSave(tester);
+        final saved = harness.hostRepository.insertedHost!;
+        expect(saved.tmuxSessionName.value, 'new-host');
+        expect(decodeMonkeyMuxProjects(saved.monkeyMuxProjects.value), [
+          (name: 'web', directory: '~/src/frontend'),
+        ]);
+      },
+    );
 
     testWidgets('choosing MonkeyMux names the workspace after the label', (
       tester,

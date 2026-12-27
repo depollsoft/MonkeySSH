@@ -720,6 +720,38 @@ void main() {
     );
 
     test(
+      'v14 keeps the default workspace and starts with no extra projects',
+      () async {
+        final file = await createTestDbFile('host-projects-v13');
+        final old = AppDatabase.forTesting(NativeDatabase(file));
+        await old
+            .into(old.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'one',
+                hostname: 'one.example',
+                username: 'ops',
+                remoteMuxBackend: const Value('monkey_mux'),
+                tmuxSessionName: const Value('original'),
+                tmuxWorkingDirectory: const Value('~/src'),
+              ),
+            );
+        await old.customStatement(
+          'ALTER TABLE hosts DROP COLUMN monkey_mux_projects',
+        );
+        await old.customStatement('PRAGMA user_version = 13');
+        await old.close();
+
+        final migrated = AppDatabase.forTesting(NativeDatabase(file));
+        addTearDown(migrated.close);
+        final host = await migrated.select(migrated.hosts).getSingle();
+        expect(host.tmuxSessionName, 'original');
+        expect(host.tmuxWorkingDirectory, '~/src');
+        expect(host.monkeyMuxProjects, isNull);
+      },
+    );
+
+    test(
       'v13 preserves existing switches and mute survives reopening',
       () async {
         final file = await createTestDbFile('host-mute-v12');

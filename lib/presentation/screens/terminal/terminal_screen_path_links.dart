@@ -1719,7 +1719,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
           nonEmptyDir(tmuxPaneDirectory) ??
           nonEmptyDir(_workingDirectoryPath) ??
           nonEmptyDir(_connectionOpenedWorkingDirectory) ??
-          nonEmptyDir(_host?.tmuxWorkingDirectory);
+          nonEmptyDir(_projectDirectory);
 
       final scope = await showMonkeyMuxCustomInstructionsScopeDialog(
         context: context,

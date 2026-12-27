@@ -7777,11 +7777,17 @@ void registerTerminalScreenTests({
           }
         });
 
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        host =
+            _buildHost(
+              id: host.id,
+              tmuxSessionName: 'default',
+              tmuxWorkingDirectory: '/primary',
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            ).copyWith(
+              monkeyMuxProjects: const Value(
+                '[{"name":"work","directory":"/project/work"}]',
+              ),
+            );
         session = SshSession(
           connectionId: 7,
           hostId: host.id,
@@ -7879,6 +7885,7 @@ void registerTerminalScreenTests({
         await tester.pumpWidget(
           buildScreen(
             activeSessions: activeSessions,
+            initialTmuxSessionName: sessionName,
             overrides: [
               tmuxServiceProvider.overrideWithValue(tmuxService),
               monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
@@ -7903,6 +7910,8 @@ void registerTerminalScreenTests({
         expect(attachCommand, contains('/tmp/monkeymux'));
         expect(attachCommand, contains('--update-policy never'));
         expect(attachCommand, contains(sessionName));
+        expect(attachCommand, contains('/project/work'));
+        expect(attachCommand, isNot(contains('/primary')));
         final viewportSize = tester
             .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
             .viewportCellSize!;
