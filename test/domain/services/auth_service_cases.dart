@@ -210,6 +210,136 @@ void registerUnitAuthServiceTests() {
         });
       });
 
+      group('PIN retry limits', () {
+        const attempts = 'flutty_pin_attempts';
+        late Map<String, String> saved;
+        var micros = 0;
+        AuthService service() => AuthService(
+          storage: mockStorage,
+          localAuth: mockLocalAuth,
+          pinKdfIterations: 10,
+          monotonicMicros: () => micros,
+        );
+        Future<void> wrong([int count = 1]) async {
+          for (var i = 0; i < count; i++) {
+            expect(await authService.verifyPin('000000'), isFalse);
+          }
+        }
+
+        setUp(() async {
+          micros = 1000000000;
+          saved = {};
+          when(() => mockStorage.read(key: any(named: 'key')))
+              .thenAnswer((i) async => saved[i.namedArguments[#key]]);
+          when(
+            () => mockStorage.write(
+              key: any(named: 'key'),
+              value: any(named: 'value'),
+            ),
+          ).thenAnswer((i) async {
+            saved[i.namedArguments[#key] as String] =
+                i.namedArguments[#value] as String;
+          });
+          authService = service();
+          await authService.setupPin('123456');
+        });
+        test('five wrong PINs delay the next unlock and PIN change', () async {
+          await wrong(5);
+          expect(await authService.verifyPin('123456'), isFalse);
+          expect(await authService.changePin('123456', '654321'), isFalse);
+          expect(authService.pinRetry.secondsLeft, 30);
+          micros += 30000000;
+          expect(await authService.changePin('123456', '654321'), isTrue);
+          expect(await authService.verifyPin('654321'), isTrue);
+        });
+        test(
+          'step deadlines survive restart and a correct PIN resets the count',
+          () async {
+            await wrong(4);
+            for (final seconds in [30, 60, 300, 900, 3600, 3600]) {
+              expect(authService.pinRetry.secondsLeft, 0);
+              await wrong();
+              final record = saved[attempts];
+              authService = service();
+              expect(await authService.getAuthMethod(), AuthMethod.pin);
+              expect(authService.pinRetry.secondsLeft, seconds);
+              micros += seconds * 1000000 - 1;
+              expect(await authService.verifyPin('123456'), isFalse);
+              expect(authService.pinRetry.secondsLeft, 1);
+              expect(saved[attempts], record);
+              micros++;
+            }
+            expect(await authService.verifyPin('123456'), isTrue);
+            await wrong(4);
+            expect(await authService.verifyPin('123456'), isTrue);
+          },
+        );
+        test('a reset monotonic clock reanchors the delay once', () async {
+          await wrong(5);
+          micros = 100;
+          authService = service();
+          expect(await authService.verifyPin('123456'), isFalse);
+          micros += 15000000;
+          expect(await service().verifyPin('123456'), isFalse);
+          micros += 15000000;
+          expect(await service().verifyPin('123456'), isTrue);
+        });
+        test('two callers share the last attempt', () async {
+          await wrong(4);
+          expect(
+            await Future.wait([
+              authService.verifyPin('000000'),
+              service().verifyPin('123456'),
+            ]),
+            [false, false],
+          );
+          expect(authService.pinRetry.secondsLeft, 30);
+        });
+        test('abandoning a check after its reservation cannot give back an attempt', () async {
+          await wrong(4);
+          final original = saved[attempts];
+          when(
+            () => mockStorage.write(
+              key: attempts,
+              value: any(named: 'value'),
+            ),
+          ).thenAnswer((i) async {
+            saved[attempts] = i.namedArguments[#value] as String;
+            throw StateError('interrupted after write');
+          });
+          await expectLater(authService.verifyPin('123456'), throwsStateError);
+          expect(saved[attempts], isNot(original));
+          expect(authService.pinRetry.secondsLeft, 30);
+          expect(await service().verifyPin('123456'), isFalse);
+        });
+        test(
+          'a broken counter does not silently grant more attempts',
+          () async {
+            saved[attempts] = 'invalid';
+            expect(await service().verifyPin('123456'), isFalse);
+          },
+        );
+        test('biometric success leaves PIN delays untouched', () async {
+          await wrong(5);
+          when(() => mockLocalAuth.canCheckBiometrics)
+              .thenAnswer((_) async => true);
+          when(mockLocalAuth.getAvailableBiometrics)
+              .thenAnswer((_) async => [BiometricType.fingerprint]);
+          when(
+            () => mockLocalAuth.authenticate(
+              localizedReason: 'Unlock',
+              biometricOnly: true,
+              persistAcrossBackgrounding: true,
+            ),
+          ).thenAnswer((_) async => true);
+          expect(
+            await authService.authenticateWithBiometrics(reason: 'Unlock'),
+            isTrue,
+          );
+          expect(await authService.verifyPin('123456'), isFalse);
+        });
+      });
+
       group('verifyPin', () {
         for (final (description, pin, expected) in [
           ('returns true for correct PIN', '1234', true),

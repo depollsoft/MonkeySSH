@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' show Timeline;
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
@@ -76,6 +77,33 @@ class BiometricAvailability {
       isBiometricHardwareSupported && enrolledBiometrics.isEmpty;
 }
 
+/// The remaining PIN wait for the lock screen, transfers and settings.
+/// Only the service can change the deadline. Widgets own their timers.
+class PinRetryStatus extends ChangeNotifier {
+  /// [monotonicMicros] uses the Dart VM's monotonic clock by default.
+  PinRetryStatus({int Function()? monotonicMicros})
+    : _now = monotonicMicros ?? _ticks;
+
+  static int _ticks() => Timeline.now;
+  final int Function() _now;
+  int _until = 0;
+
+  /// Seconds until the next permitted PIN submission, rounded up.
+  int get secondsLeft {
+    final left = _until - _now();
+    return left <= 0
+        ? 0
+        : (left + Duration.microsecondsPerSecond - 1) ~/
+              Duration.microsecondsPerSecond;
+  }
+
+  void _showUntil(int until) {
+    if (_until == until) return;
+    _until = until;
+    notifyListeners();
+  }
+}
+
 /// Service for handling app authentication (PIN/biometric).
 class AuthService {
   /// Creates a new [AuthService].
@@ -83,7 +111,9 @@ class AuthService {
     FlutterSecureStorage? storage,
     LocalAuthentication? localAuth,
     int pinKdfIterations = 120000,
-  }) : _pinKdfIterations = _checkPinKdfIterations(pinKdfIterations),
+    int Function()? monotonicMicros,
+  }) : pinRetry = PinRetryStatus(monotonicMicros: monotonicMicros),
+       _pinKdfIterations = _checkPinKdfIterations(pinKdfIterations),
        _store = HardenedKeychainStore(storage),
        _localAuth = localAuth ?? LocalAuthentication();
 
@@ -114,7 +144,57 @@ class AuthService {
 
   static const _pinHashLength = 32;
   static const _pinSaltLength = 16;
-  final _pinWriteQueue = SerialTaskQueue();
+  // Setup, verification and change share one queue even if a provider
+  // rebuilds while a secure-storage operation is still pending.
+  static final _pinWriteQueue = SerialTaskQueue();
+  static const _attemptsKey = 'flutty_pin_attempts';
+  static const _waitSeconds = [0, 0, 0, 0, 0, 30, 60, 300, 900, 3600];
+  static int get _maxAttempts => _waitSeconds.length - 1;
+
+  /// The live deadline for PIN entry. Biometrics remain independent.
+  final PinRetryStatus pinRetry;
+
+  Future<void> _saveAttempts(int count, int at) =>
+      _store.write(_attemptsKey, jsonEncode({'count': count, 'at': at}));
+
+  Future<void> _clearAttempts() async {
+    await _saveAttempts(0, 0);
+    pinRetry._showUntil(0);
+  }
+
+  Future<int> _loadAttempts() async {
+    final raw = await _store.read(_attemptsKey);
+    if (raw == null) {
+      pinRetry._showUntil(0);
+      return 0;
+    }
+    final now = pinRetry._now();
+    // Repair a damaged record with the longest wait rather than trusting
+    // malformed data or making the PIN permanently unusable.
+    var count = _maxAttempts;
+    var at = now;
+    var repair = true;
+    try {
+      if (jsonDecode(raw) case {'count': final int n, 'at': final int stamp}
+          when n >= 0 && n <= _maxAttempts && stamp >= 0) {
+        count = n;
+        // A reboot can reset the monotonic origin. Re-anchor once and
+        // never grant credit for a change to the calendar clock.
+        if (stamp <= now) {
+          at = stamp;
+          repair = false;
+        }
+      }
+    } on FormatException {
+      // Repaired below.
+    }
+    if (repair) await _saveAttempts(count, at);
+    final wait = _waitSeconds[count];
+    pinRetry._showUntil(
+      wait == 0 ? 0 : at + wait * Duration.microsecondsPerSecond,
+    );
+    return count;
+  }
 
   /// Check if authentication is enabled.
   Future<bool> isAuthEnabled() async {
@@ -196,6 +276,16 @@ class AuthService {
     final biometricEnabled = await isBiometricEnabled();
     final biometricAvailable = biometricEnabled && await isBiometricAvailable();
 
+    if (hasUsablePin) {
+      try {
+        await _pinWriteQueue.run(_loadAttempts);
+      } on Object {
+        // A retry-record error must not disable an enrolled biometric.
+        if (!biometricAvailable) rethrow;
+        return AuthMethod.biometric;
+      }
+    }
+
     if (biometricEnabled && biometricAvailable) {
       return hasUsablePin ? AuthMethod.both : AuthMethod.biometric;
     }
@@ -210,24 +300,25 @@ class AuthService {
   }
 
   /// Set up PIN authentication.
-  Future<void> setupPin(String pin) async {
-    await _pinWriteQueue.run(() async {
-      final salt = await _getOrCreateSalt();
-      final hash = await _derivePinHash(
-        pin: pin,
-        salt: salt,
-        iterations: _pinKdfIterations,
-      );
-      await _store.write(
-        _pinKey,
-        jsonEncode({
-          'version': _pinKdfVersion,
-          'iterations': _pinKdfIterations,
-          'hash': hash,
-        }),
-      );
-      await _store.write(_authEnabledKey, 'true');
-    });
+  Future<void> setupPin(String pin) => _pinWriteQueue.run(() => _setupPin(pin));
+
+  Future<void> _setupPin(String pin) async {
+    final salt = await _getOrCreateSalt();
+    final hash = await _derivePinHash(
+      pin: pin,
+      salt: salt,
+      iterations: _pinKdfIterations,
+    );
+    await _store.write(
+      _pinKey,
+      jsonEncode({
+        'version': _pinKdfVersion,
+        'iterations': _pinKdfIterations,
+        'hash': hash,
+      }),
+    );
+    await _store.write(_authEnabledKey, 'true');
+    await _clearAttempts();
   }
 
   /// Enable or disable biometric authentication.
@@ -237,7 +328,12 @@ class AuthService {
   }
 
   /// Verify PIN.
-  Future<bool> verifyPin(String pin) async {
+  Future<bool> verifyPin(String pin) =>
+      _pinWriteQueue.run(() => _verifyPin(pin));
+
+  Future<bool> _verifyPin(String pin) async {
+    final count = await _loadAttempts();
+    if (pinRetry.secondsLeft > 0) return false;
     final storedPinData = await _store.read(_pinKey);
     if (storedPinData == null) return false;
 
@@ -248,12 +344,23 @@ class AuthService {
     final salt = await _readSalt();
     if (salt == null) return false;
 
+    // Reserve before dispatching the worker. A process exit or failed
+    // verification leaves this attempt charged, even across restarts.
+    final next = count < _maxAttempts ? count + 1 : _maxAttempts;
+    final at = pinRetry._now();
+    final wait = _waitSeconds[next];
+    pinRetry._showUntil(
+      wait == 0 ? 0 : at + wait * Duration.microsecondsPerSecond,
+    );
+    await _saveAttempts(next, at);
     final inputHash = await _derivePinHash(
       pin: pin,
       salt: salt,
       iterations: pinRecord.iterations,
     );
-    return _constantTimeEquals(pinRecord.hash, inputHash);
+    if (!_constantTimeEquals(pinRecord.hash, inputHash)) return false;
+    await _clearAttempts();
+    return true;
   }
 
   /// Authenticate with biometrics.
@@ -277,13 +384,14 @@ class AuthService {
   }
 
   /// Change PIN.
-  Future<bool> changePin(String currentPin, String newPin) async {
-    final isValid = await verifyPin(currentPin);
-    if (!isValid) return false;
+  Future<bool> changePin(String currentPin, String newPin) =>
+      _pinWriteQueue.run(() async {
+        final isValid = await _verifyPin(currentPin);
+        if (!isValid) return false;
 
-    await setupPin(newPin);
-    return true;
-  }
+        await _setupPin(newPin);
+        return true;
+      });
 
   Future<List<int>> _getOrCreateSalt() async {
     final existingSalt = await _readSalt();
