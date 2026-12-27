@@ -726,7 +726,8 @@ func runFakeOrchestratorAcpProvider() {
 			_ = json.Unmarshal(msg.Params, &params)
 			text := ""
 			if len(params.Prompt) > 0 {
-				text = params.Prompt[0].Text
+				// The first prompt can carry a separate instruction block.
+				text = params.Prompt[len(params.Prompt)-1].Text
 			}
 			if text == "WAIT_CANCEL" {
 				pendingPromptID = append(json.RawMessage(nil), msg.ID...)

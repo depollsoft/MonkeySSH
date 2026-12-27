@@ -792,6 +792,17 @@ Tools exposed by `monkeymux mcp`:
   notification to registered MonkeySSH devices, respecting per-device
   preferences, attendance suppression, and rate budgets).
 
+When workspace controls are on, MonkeyMux asks agents in new native chats
+and wrapped terminal windows to report task changes automatically. No
+`.agents/monkeymux.md` file is needed. The instruction follows the same
+delivery paths as custom instructions and respects
+`MONKEYMUX_CUSTOM_INSTRUCTIONS=0`. Existing instructions and tool
+permissions still apply. Agents decide whether to call the tool.
+
+Copilot CLI can ask before reporting. To allow just this call for a
+trusted launch, pass `--allow-tool=monkeymux(report_task_status)` as one
+agent argument (quote it in a shell). MonkeyMux never adds this permission.
+
 The regular window list shows every open window in workspace order.
 Task reports change the badges without moving the rows. Use the inbox
 icon to turn on **Inbox view** for this device. It folds background work

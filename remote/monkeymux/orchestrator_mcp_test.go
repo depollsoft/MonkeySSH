@@ -275,7 +275,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("claude prepareAgentLaunch: %v", err)
 	}
-	if len(claudeLaunch.args) < 4 || claudeLaunch.args[0] != "--mcp-config" || claudeLaunch.args[2] != "--settings" {
+	if len(claudeLaunch.args) < 6 || claudeLaunch.args[0] != "--mcp-config" || claudeLaunch.args[2] != "--append-system-prompt" || claudeLaunch.args[4] != "--settings" {
 		t.Fatalf("unexpected claude args ordering: %q", claudeLaunch.args)
 	}
 	if claudeLaunch.args[len(claudeLaunch.args)-1] != "fix the tests" {
@@ -400,7 +400,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		if !changed {
 			t.Fatalf("prepareWindowsOrchestratorMcpLaunch(%q) did not inject", tool)
 		}
-		if tool == "claude" && (len(winArgs) != 4 || winArgs[0] != "--mcp-config" || winArgs[2] != "--" || winArgs[3] != "prompt") {
+		if tool == "claude" && (len(winArgs) != 5 || winArgs[0] != "--mcp-config" || winArgs[2] != "--append-system-prompt" || winArgs[4] != "prompt") {
 			t.Fatalf("windows claude args = %q", winArgs)
 		}
 		if tool == "opencode" {
@@ -411,7 +411,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 	}
 	// Windows Claude with leading flag omits unnecessary "--".
 	winClaudeFlagArgs, _, changed := prepareWindowsOrchestratorMcpLaunch("claude", []string{"--resume", "abc"}, env, exe)
-	if !changed || len(winClaudeFlagArgs) != 4 || winClaudeFlagArgs[0] != "--mcp-config" || winClaudeFlagArgs[2] != "--resume" {
+	if !changed || len(winClaudeFlagArgs) != 6 || winClaudeFlagArgs[0] != "--mcp-config" || winClaudeFlagArgs[2] != "--append-system-prompt" || winClaudeFlagArgs[4] != "--resume" {
 		t.Fatalf("windows claude flag args = %q", winClaudeFlagArgs)
 	}
 }

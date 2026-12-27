@@ -4469,16 +4469,11 @@ func (b *acpBridge) forwardInputFromClient(
 		return nil
 	}
 	if isAcpSessionSetupMethod(envelope.method) {
-		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
-			b.injectOrchestratorMcpServerForRequest(
-				b.rewriteHandoffMcpServers(data, requestID),
-				envelope.method,
-				requestID,
-			),
-			envelope.method,
-			requestID,
+		setup, addedOrchestrator := b.injectOrchestratorMcpServerForRequest(
+			b.rewriteHandoffMcpServers(data, requestID), envelope.method, requestID,
 		)
-		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID)
+		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(setup, envelope.method, requestID)
+		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID, addedOrchestrator)
 		if b.claudeLaunch.chromeEnabled() {
 			providerData = withClaudeChrome(providerData)
 		}
