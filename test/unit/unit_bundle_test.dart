@@ -7,6 +7,7 @@ import '../data/security/pbkdf2_sha256_cases.dart';
 import '../domain/commands/save_host_command_cases.dart';
 import '../domain/services/auth_service_cases.dart';
 import '../domain/services/port_forward_browser_service_cases.dart';
+import '../domain/services/ssh_identity_cache_cases.dart';
 import '../main_bundled_licenses_cases.dart';
 import 'native_project_configuration_cases.dart';
 import 'secret_encryption_service_cases.dart';
@@ -23,6 +24,7 @@ void main() {
   registerMainBundledLicensesTests();
   registerUnitAuthServiceTests();
   registerPbkdf2Sha256Tests();
+  registerSshIdentityCacheTests();
   registerUnitDomainServicesPortForwardBrowserServiceTests();
   registerUnitNativeProjectConfigurationTests();
   registerUnitSecretEncryptionServiceTests();
