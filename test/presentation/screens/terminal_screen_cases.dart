@@ -48,6 +48,7 @@ import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -1233,6 +1234,7 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   final bool reuseExistingOnConnect;
   final disconnectedConnectionIds = <int>[];
   final connectForceNewValues = <bool>[];
+  final projectNames = <String?>[];
   final automaticForwardHolds = <int>[];
   final automaticForwardReleases = <int>[];
   int? shareHeldId;
@@ -1340,6 +1342,7 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
     bool useHostThemeOverrides = true,
   }) async {
     connectForceNewValues.add(forceNew);
+    projectNames.add(cancellationToken?.projectName);
     if (cancellationToken?.deferAutomaticForwarding == true) {
       automaticForwardHolds.add(hostId);
     }
@@ -3968,6 +3971,118 @@ void registerTerminalScreenTests({
         );
       }
 
+      for (final source in [
+        'id',
+        'notification',
+        'reconnect',
+        'tmux',
+        'tmux notification',
+      ]) {
+        testWidgets(
+          'save theme from a resumed project changes only that project ($source)',
+          (tester) async {
+            const project = HostProject(
+              name: 'website',
+              directory: '/src/website',
+            );
+            const moved = HostProject(
+              name: 'website',
+              directory: '/new/website',
+            );
+            final mux = source.startsWith('tmux');
+            host = host.copyWith(
+              tmuxSessionName: Value(mux ? 'main' : null),
+              remoteMuxBackend: Value(mux ? 'tmux' : null),
+              projectDirectories: Value(
+                encodeHostProjects([if (mux) moved else project]),
+              ),
+            );
+            session = SshSession(
+              connectionId: session.connectionId,
+              hostId: host.id,
+              client: sshClient,
+              config: session.config,
+              project: project,
+              projectBackend: host.projectBackend,
+            )..getOrCreateTerminal();
+            final tmux = mux ? _MockTmuxService() : null;
+            if (tmux != null) {
+              session
+                ..remoteMuxSessionName = project.name
+                ..remoteMuxBackend = RemoteMuxBackend.tmux;
+              when(() => tmux.foregroundSessionNameOrThrow(session))
+                  .thenAnswer((_) async => project.name);
+              stubTmuxWindows(tmux, project.name, const [
+                TmuxWindow(id: '@1', index: 0, name: 'shell', isActive: true),
+              ]);
+              when(() => tmux.clearCache(any())).thenAnswer((_) async {});
+            }
+            when(
+              () => sshClient.execute(
+                any(),
+                pty: any(named: 'pty', that: isNotNull),
+              ),
+            ).thenAnswer((_) async => shellChannel);
+            final expected = mux || source == 'reconnect' ? moved : project;
+            final sessions = _TestActiveSessionsNotifier(session);
+            const chosen = monkey_themes.TerminalThemes.dracula;
+            when(
+              () => hostRepository.saveProjectTheme(
+                host,
+                expected,
+                chosen.id,
+                isDark: false,
+              ),
+            ).thenAnswer((_) async => true);
+            await pumpScreen(
+              tester,
+              activeSessions: sessions,
+              tmuxService: tmux,
+              initialTmuxSessionName: source == 'tmux notification'
+                  ? project.name
+                  : null,
+              openedFromNotification: source.endsWith('notification'),
+            );
+            await _settle(tester);
+            if (source == 'reconnect') {
+              // The host editor moved the project after the original open.
+              // The new SSH session has the latest directory from the database.
+              await sessions.disconnect(session.connectionId);
+              await _settle(tester);
+              sessions.reconnectSession = SshSession(
+                connectionId: 8,
+                hostId: host.id,
+                client: sshClient,
+                config: session.config,
+                project: moved,
+              );
+              await tester.tap(find.text('Reconnect'));
+              await _settle(tester);
+              expect(sessions.projectNames, ['website']);
+            }
+            await openTerminalOverflowSubmenu(tester, 'Options');
+            await tester.tap(terminalMenuItemButton('Change theme'));
+            await _settle(tester);
+            tester
+                .widget<TerminalThemePicker>(find.byType(TerminalThemePicker))
+                .onThemeSelected(chosen);
+            await _settle(tester);
+            await tester.tap(find.text('Save to Project'));
+            await _settle(tester);
+            verify(
+              () => hostRepository.saveProjectTheme(
+                host,
+                expected,
+                chosen.id,
+                isDark: false,
+              ),
+            ).called(1);
+            verifyNever(() => hostRepository.updateFields(any(), any()));
+            expect(find.text('Theme saved to website'), findsOneWidget);
+            await tester.pumpWidget(const SizedBox.shrink());
+          },
+        );
+      }
       testWidgets('theme picker previews drive the app theme until cancelled', (
         tester,
       ) async {
@@ -7840,6 +7955,179 @@ void registerTerminalScreenTests({
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      testWidgets('a removed project route never falls back to a plain shell', (
+        tester,
+      ) async {
+        final sessions = _TestActiveSessionsNotifier(session);
+        await tester.pumpWidget(
+          buildScreen(
+            activeSessions: sessions,
+            child: MaterialApp(
+              home: TerminalScreen(
+                hostId: host.id,
+                initialProjectName: 'removed',
+              ),
+            ),
+          ),
+        );
+        await _settle(tester);
+        expect(sessions.connectForceNewValues, isEmpty);
+        verifyNever(() => sshClient.execute(any(), pty: any(named: 'pty')));
+        expect(
+          find.textContaining('project is no longer available'),
+          findsOneWidget,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets('an independent mux login stays independent on reconnect', (
+        tester,
+      ) async {
+        host =
+            _buildHost(
+              id: host.id,
+              tmuxSessionName: 'app',
+              remoteMuxBackend: RemoteMuxBackend.tmux,
+            ).copyWith(
+              projectDirectories: const Value(
+                '[{"name":"api","directory":"/api"}]',
+              ),
+            );
+        session
+          ..remoteMuxBackend = RemoteMuxBackend.tmux
+          ..remoteMuxSessionName = 'app';
+        final tmux = _MockTmuxService();
+        stubTmuxWindows(tmux, 'app', const []);
+        when(() => tmux.clearCache(any())).thenAnswer((_) async {});
+        final sessions = _TestActiveSessionsNotifier(
+          session,
+          connectCompleter: Completer<void>(),
+        );
+        await pumpScreen(tester, activeSessions: sessions, tmuxService: tmux);
+        await sessions.disconnect(session.connectionId);
+        await _settle(tester);
+        await tester.tap(find.text('Reconnect'));
+        await tester.pump();
+        expect(sessions.connectForceNewValues, [true]);
+        expect(sessions.projectNames, [null]);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      for (final (target, preset) in [
+        (null, null),
+        (null, 'local'),
+        ('api', null),
+        ('api', 'unsupported'),
+        ('api', 'local'),
+      ]) {
+        testWidgets(
+          'tmux project opens ${target ?? 'the default from a host shortcut'} in its configured directory'
+          "${preset == null ? '' : ' with agent preset $preset'}",
+          (tester) async {
+            final settings = SettingsService(db);
+            if (preset == 'local') {
+              await AgentLaunchPresetService(settings).setPresetForHost(
+                host.id,
+                AgentLaunchPreset(
+                  tool: AgentLaunchTool.codex,
+                  workingDirectory: '/old',
+                  tmuxSessionName: target ?? 'app',
+                  remoteMuxBackend: RemoteMuxBackend.tmux,
+                ),
+              );
+            } else if (preset == 'unsupported') {
+              await settings.setJson(SettingKeys.agentLaunchPresets, {
+                '${host.id}': {'tool': 'unknown', 'workingDirectory': '/old'},
+              });
+              expect(
+                (await AgentLaunchPresetService(settings)
+                        .getPresetStateForHost(host.id))
+                    .isUnsupported,
+                isTrue,
+              );
+            }
+            host =
+                _buildHost(
+                  id: host.id,
+                  tmuxSessionName: 'app',
+                  tmuxWorkingDirectory: '/app',
+                  remoteMuxBackend: RemoteMuxBackend.tmux,
+                ).copyWith(
+                  projectDirectories: const Value(
+                    '[{"name":"api","directory":"/project/api"}]',
+                  ),
+                );
+            // Neither an old endpoint nor obsolete credentials may win
+            // a name match before the SSH service checks the current route.
+            final existing = SshSession(
+              connectionId: session.connectionId,
+              hostId: host.id,
+              client: sshClient,
+              config: SshConnectionConfig.fromHost(
+                host.copyWith(password: const Value('old-password')),
+              ),
+              connectedHostIdentity: computeOpenHostRestoreIdentity(
+                target == null
+                    ? host.copyWith(hostname: 'old.example.com')
+                    : host,
+              ),
+              project: target == null
+                  ? host.projects.first
+                  : host.projects.last,
+              projectBackend: host.projectBackend,
+            );
+            session = SshSession(
+              connectionId: 8,
+              hostId: host.id,
+              client: sshClient,
+              config: existing.config,
+            );
+            final sessions = _TestActiveSessionsNotifier(
+              existing,
+              reconnectSession: session,
+              reuseExistingOnConnect: true,
+            );
+            final tmux = _MockTmuxService();
+            final expected = target ?? 'app';
+            stubTmuxWindows(tmux, expected, const []);
+            await tester.pumpWidget(
+              buildScreen(
+                activeSessions: sessions,
+                overrides: [
+                  if (preset != null)
+                    settingsServiceProvider.overrideWithValue(settings),
+                  tmuxServiceProvider.overrideWithValue(tmux),
+                ],
+                child: MaterialApp(
+                  home: TerminalScreen(
+                    hostId: host.id,
+                    initialProjectName: target,
+                  ),
+                ),
+              ),
+            );
+            for (var i = 0; i < 4; i++) {
+              await tester.pump(const Duration(milliseconds: 500));
+            }
+            expect(sessions.connectForceNewValues, [true]);
+            expect(sessions.projectNames, [expected]);
+            final written = utf8.decode(
+              shellWrites.expand((chunk) => chunk).toList(),
+            );
+            expect(written, isNot(contains('codex')));
+            expect(written, isNot(contains('/old')));
+            expect(
+              written,
+              contains(
+                "tmux new-session -A -s '$expected' -c '${target == null ? '/app' : '/project/api'}'",
+              ),
+            );
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump(const Duration(seconds: 2));
+          },
+        );
+      }
+
       testWidgets('MonkeyMux attach opens as the shell startup command', (
         tester,
       ) async {
@@ -7860,11 +8148,17 @@ void registerTerminalScreenTests({
           }
         });
 
-        host = _buildHost(
-          id: host.id,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-        );
+        host =
+            _buildHost(
+              id: host.id,
+              tmuxSessionName: 'default',
+              tmuxWorkingDirectory: '/primary',
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            ).copyWith(
+              projectDirectories: const Value(
+                '[{"name":"work","directory":"/project/work"}]',
+              ),
+            );
         session = SshSession(
           connectionId: 7,
           hostId: host.id,
@@ -7962,6 +8256,7 @@ void registerTerminalScreenTests({
         await tester.pumpWidget(
           buildScreen(
             activeSessions: activeSessions,
+            initialTmuxSessionName: sessionName,
             overrides: [
               tmuxServiceProvider.overrideWithValue(tmuxService),
               monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
@@ -7986,6 +8281,8 @@ void registerTerminalScreenTests({
         expect(attachCommand, contains('/tmp/monkeymux'));
         expect(attachCommand, contains('--update-policy never'));
         expect(attachCommand, contains(sessionName));
+        expect(attachCommand, contains('/project/work'));
+        expect(attachCommand, isNot(contains('/primary')));
         final viewportSize = tester
             .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
             .viewportCellSize!;

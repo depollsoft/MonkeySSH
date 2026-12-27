@@ -447,6 +447,7 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       isCurrentNotificationProcessGeneration(connectionProcessGeneration)
       ? rawConnectionId
       : null;
+  final initialProjectName = state.uri.queryParameters['project'];
   final initialTmuxSessionName = state.uri.queryParameters['tmuxSession'];
   final initialTmuxWindowIndex = int.tryParse(
     state.uri.queryParameters['tmuxWindow'] ?? '',
@@ -516,6 +517,7 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           hostId,
           connectionId,
           connectionProcessGeneration,
+          initialProjectName,
           initialTmuxSessionName,
           initialTmuxWindowIndex,
           initialTmuxWindowId,
@@ -541,6 +543,7 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       initialRequest: initialRequest,
       initialNativeAcpBridgeId: initialNativeAcpBridgeId,
       initialNativeAcpSessionRef: initialNativeAcpSessionRef,
+      initialProjectName: initialProjectName,
       initialTmuxSessionName: initialTmuxSessionName,
       initialTmuxWindowIndex: initialTmuxWindowIndex,
       initialTmuxWindowId: initialTmuxWindowId,

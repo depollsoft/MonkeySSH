@@ -31,6 +31,9 @@ class NearbyGroup {
   /// Preview readers browse existing members without advertising themselves.
   final bool previewOnly;
 
+  /// Version 2 includes the ordered host project list in startup settings.
+  static const currentSchemaVersion = 2;
+
   static const _prefix = 'monkeyssh-nearby-v1:';
   final Uint8List _key;
 
@@ -139,7 +142,7 @@ class NearbyGroup {
     void Function()? onPreview,
     void Function()? onPaused,
     void Function(Object)? onPreviewFailure,
-    int schemaVersion = 1,
+    int schemaVersion = currentSchemaVersion,
     Duration proofTimeout = const Duration(seconds: 4),
   }) async {
     final input = ChunkedStreamReader<int>(socket);

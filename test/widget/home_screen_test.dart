@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
@@ -21,6 +22,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_preview.dart';
@@ -505,6 +507,271 @@ void main() {
       data: mediaQueryData.copyWith(size: size),
       child: child ?? MaterialApp(home: HomeScreen(initialTab: initialTab)),
     ),
+  );
+
+  testWidgets(
+    'host projects show one shared SSH connection and route by workspace',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final host =
+          _buildHost(
+            id: 1,
+            label: 'Alpha',
+            sortOrder: 0,
+            tmuxSessionName: 'app',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          ).copyWith(
+            tmuxWorkingDirectory: const Value('~/src/app'),
+            projectDirectories: const Value(
+              '[{"name":"api & docs","directory":"~/src/api"}]',
+            ),
+          );
+      final client = MockSshClient();
+      final connections = [
+        for (final (index, project) in ['app', 'api & docs'].indexed)
+          _buildActiveConnection(
+            connectionId: index + 1,
+            hostId: 1,
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            remoteMuxSessionName: project,
+          ),
+      ];
+      final sessions = _MutableActiveSessionsNotifier(
+        initialConnections: connections,
+        initialSessions: [
+          for (final connection in connections)
+            SshSession(
+              connectionId: connection.connectionId,
+              hostId: 1,
+              client: client,
+              config: connection.config,
+            ),
+        ],
+      );
+      final routes = <String>[];
+      final router = GoRouter(
+        routes: [
+          GoRoute(
+            path: '/',
+            builder: (_, _) => const Scaffold(body: HostsPanel()),
+          ),
+          GoRoute(
+            path: '/terminal/:hostId',
+            builder: (_, state) => _RecordingTerminalPage(
+              route: state.uri.toString(),
+              openedRoutes: routes,
+            ),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          overrides: [
+            activeSessionsProvider.overrideWith(() => sessions),
+            allHostsProvider.overrideWith((ref) => Stream.value([host])),
+          ],
+          child: MaterialApp.router(routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('1 SSH connection'), findsOneWidget);
+      // Matching workspace names on independent logins don't resume projects.
+      expect(find.text('Resume'), findsNothing);
+      sessions.setSessions([
+        for (final (i, connection) in connections.indexed)
+          SshSession(
+            connectionId: connection.connectionId,
+            hostId: 1,
+            client: client,
+            config: connection.config,
+            project: host.projects[i],
+            projectBackend: host.projectBackend,
+          ),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text('Resume'), findsNWidgets(2));
+      await tester.tap(find.text('~/src/api'));
+      await tester.pumpAndSettle();
+      expect(Uri.parse(routes.single).queryParameters, {
+        'project': 'api & docs',
+      });
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('a plain project stays resumable after starting tmux manually', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final host = _buildHost(id: 1, label: 'Studio', sortOrder: 0).copyWith(
+      projectDirectories: const Value(
+        '[{"name":"api","directory":"/src/api"}]',
+      ),
+    );
+    final connection = _buildActiveConnection(
+      connectionId: 1,
+      hostId: host.id,
+      remoteMuxBackend: RemoteMuxBackend.tmux,
+      remoteMuxSessionName: 'manual',
+    );
+    final sessions = _MutableActiveSessionsNotifier(
+      initialConnections: [connection],
+      initialSessions: [
+        SshSession(
+            connectionId: 1,
+            hostId: host.id,
+            client: MockSshClient(),
+            config: connection.config,
+            project: host.projects.single,
+          )
+          ..remoteMuxBackend = RemoteMuxBackend.tmux
+          ..remoteMuxSessionName = 'manual',
+      ],
+    );
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        overrides: [
+          activeSessionsProvider.overrideWith(() => sessions),
+          allHostsProvider.overrideWith((ref) => Stream.value([host])),
+        ],
+        child: const MaterialApp(home: Scaffold(body: HostsPanel())),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Resume'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'Connections groups a restored login as soon as a project claims its ID',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final client = MockSshClient();
+      final connection = _buildActiveConnection(connectionId: 1, hostId: 1);
+      SshSession restored({HostProject? project}) => SshSession(
+        connectionId: connection.connectionId,
+        hostId: connection.hostId,
+        client: client,
+        config: connection.config,
+        isAutoRestored: true,
+        project: project,
+      );
+      final before = restored();
+      final claimed = restored(
+        project: const HostProject(name: 'api', directory: '~/api'),
+      );
+      final tmux = MockTmuxService();
+      for (final login in [before, claimed]) {
+        when(() => tmux.currentSessionName(login))
+            .thenAnswer((_) async => null);
+      }
+      final sessions = _MutableActiveSessionsNotifier(
+        initialConnections: [connection],
+        initialSessions: [before],
+      );
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          initialTab: HomeScreenTab.connections,
+          overrides: [
+            tmuxServiceProvider.overrideWithValue(tmux),
+            activeSessionsProvider.overrideWith(() => sessions),
+            allHostsProvider.overrideWith(
+              (ref) => Stream.value([
+                _buildHost(id: 1, label: 'Studio', sortOrder: 0),
+              ]),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('1 project'), findsNothing);
+      sessions.setSessions([claimed]);
+      await tester.pumpAndSettle();
+      expect(find.text('1 project'), findsOneWidget);
+      expect(find.text('~/api'), findsOneWidget);
+      expect(findTooltip('Close project'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Connections groups only projects on the same SSH client and scopes close actions',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(400, 1000);
+      addTearDown(tester.view.reset);
+      final shared = MockSshClient();
+      final standalone = MockSshClient();
+      final connections = [
+        for (final id in [1, 2, 3])
+          _buildActiveConnection(
+            connectionId: id,
+            hostId: 1,
+            preview: 'output $id',
+          ),
+      ];
+      final sessions = _MutableActiveSessionsNotifier(
+        initialConnections: connections,
+        initialSessions: [
+          for (final c in connections)
+            SshSession(
+              connectionId: c.connectionId,
+              hostId: 1,
+              client: c.connectionId == 2 ? standalone : shared,
+              config: c.config,
+              project: c.connectionId == 3
+                  ? const HostProject(name: 'api', directory: '~/api')
+                  : const HostProject(name: 'app', directory: '~/app'),
+            ),
+        ],
+      );
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          initialTab: HomeScreenTab.connections,
+          overrides: [
+            activeSessionsProvider.overrideWith(() => sessions),
+            allHostsProvider.overrideWith(
+              (ref) => Stream.value([
+                _buildHost(id: 1, label: 'Studio', sortOrder: 0),
+              ]),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Studio'), findsNWidgets(2));
+      expect(find.text('2 projects'), findsOneWidget);
+      expect(find.text('1 project'), findsOneWidget);
+      expect(find.text('#1'), findsOneWidget);
+      expect(find.text('#2'), findsOneWidget);
+      expect(find.text('#3'), findsNothing);
+      expect(find.text('Connection #1'), findsNothing);
+      expect(
+        tester.getTopLeft(find.text('~/api')).dy,
+        lessThan(tester.getTopLeft(find.text('1 project')).dy),
+      );
+      await tester.tap(find.byKey(const ValueKey('connection-disconnect-3')));
+      await tester.pumpAndSettle();
+      expect(sessions.disconnectedConnectionIds, [3]);
+      sessions.disconnectedConnectionIds.clear();
+      await tester.tap(findTooltip('Connection actions').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Disconnect all projects'));
+      await tester.pumpAndSettle();
+      expect(sessions.disconnectedConnectionIds, [1, 3]);
+      await tester.pumpWidget(const SizedBox());
+    },
   );
 
   for (final tab in [HomeScreenTab.hosts, HomeScreenTab.keys]) {

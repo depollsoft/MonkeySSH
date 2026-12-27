@@ -21,6 +21,7 @@ import 'package:video_player/video_player.dart';
 
 import '../../app/theme.dart';
 import '../../data/repositories/host_repository.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/android_saf_export_service.dart';
@@ -45,6 +46,7 @@ import '../widgets/connection_preview_snippet.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/full_screen_video.dart';
+import '../widgets/host_projects.dart';
 import '../widgets/image_viewer_screen.dart';
 import '../widgets/incoming_share.dart';
 import '../widgets/markdown_document_view.dart';
@@ -2354,6 +2356,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     SftpName file, {
     void Function(VoidCallback action)? onChoose,
   }) {
+    final folder = file.attr.isDirectory
+        ? joinRemotePath(_currentPath, file.filename)
+        : null;
     // A document can present the same menu and defer the chosen operation
     // until its unsaved-changes guard has allowed the route to close.
     void choose(BuildContext sheet, VoidCallback action) {
@@ -2387,6 +2392,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                 title: const Text('Info'),
                 onTap: () => choose(context, () => _showFileInfo(file)),
               ),
+              if (folder != null && _movingFiles == null && !_batchRunning)
+                ListTile(
+                  leading: const Icon(Icons.create_new_folder_outlined),
+                  title: const Text('Add as project'),
+                  onTap: () => choose(
+                    context,
+                    () => unawaited(_addFolderProject(folder)),
+                  ),
+                ),
               if (!file.attr.isDirectory &&
                   _movingFiles == null &&
                   !_batchRunning)
@@ -2482,6 +2496,65 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _addFolderProject(String path) async {
+    final id = _connectionId;
+    if (id == null) return;
+    final session = ref.read(activeSessionsProvider.notifier).getSession(id);
+    final hosts = ref.read(hostRepositoryProvider);
+    try {
+      final host = await hosts.getById(widget.hostId);
+      if (!mounted) return;
+      if (host == null ||
+          session == null ||
+          session.hostId != host.id ||
+          (session.connectedHostIdentity != null &&
+              session.connectedHostIdentity !=
+                  computeOpenHostRestoreIdentity(host))) {
+        _showMessage('Reconnect to the saved host to add a project.');
+        return;
+      }
+      if (!host.supportsProjects) {
+        _showMessage(
+          'Choose Plain SSH, tmux or MonkeyMux in Edit Host to add projects.',
+        );
+        return;
+      }
+      final folder = remoteShellPathForSftpPath(
+        path,
+        windows: session.remoteIsWindows,
+      );
+      if (folder.trim() != folder || validateProjectDirectory(folder) != null) {
+        _showMessage('This folder name cannot be used as a project directory.');
+        return;
+      }
+      final projects = decodeHostProjects(host.projectDirectories);
+      if (host.tmuxWorkingDirectory?.trim() == folder ||
+          projects.any((project) => project.directory == folder)) {
+        _showMessage('This folder is already a project on this host.');
+        return;
+      }
+      final result = await showHostProjectEditor(
+        context,
+        backend: host.projectBackend,
+        folder: folder,
+        taken: [
+          if (host.tmuxSessionName case final name?) name.trim(),
+          for (final project in projects) project.name,
+        ],
+      );
+      if (!mounted || result?.project == null) return;
+      final project = result!.project!;
+      final added = await hosts.addProject(host, project);
+      _showMessage(
+        added
+            ? 'Added ${project.name} to ${host.label}'
+            : 'The host or its projects changed. Try adding the folder again.',
+      );
+    } on Exception {
+      _showMessage('Could not save the project. Try again.');
+    }
   }
 
   void _showFileInfo(SftpName file) {
@@ -4582,7 +4655,13 @@ class _FileListTile extends StatelessWidget {
     );
 
     if (semanticsLabel == null && semanticsHint == null) {
-      return tile;
+      return onShowOptions == null
+          ? tile
+          : GestureDetector(
+              excludeFromSemantics: true,
+              onSecondaryTap: onShowOptions,
+              child: tile,
+            );
     }
 
     return Semantics(

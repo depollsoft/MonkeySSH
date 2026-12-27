@@ -25,6 +25,7 @@ import '../../data/repositories/port_forward_repository.dart';
 import '../models/acp_native_preview.dart';
 import '../models/acp_session_keys.dart';
 import '../models/host_notifications.dart';
+import '../models/host_project.dart';
 import '../models/port_forward_type.dart';
 import '../models/port_proxy_name.dart';
 import '../models/remote_multiplexer.dart';
@@ -1250,6 +1251,37 @@ class SshConnectionConfig {
     agentForwarding: agentForwarding,
   );
 
+  // Also compare resolved credentials and each actual jump. A saved host can
+  // change route (for example on Wi-Fi) while an earlier project stays open.
+  bool _sameTransport(SshConnectionConfig other) =>
+      hostname == other.hostname &&
+      port == other.port &&
+      username == other.username &&
+      password == other.password &&
+      privateKey == other.privateKey &&
+      passphrase == other.passphrase &&
+      _sameIdentities(other) &&
+      (agentForwarding == null) == (other.agentForwarding == null) &&
+      (jumpHost == null
+          ? other.jumpHost == null
+          : other.jumpHost != null &&
+                jumpHost!._sameTransport(other.jumpHost!));
+
+  // Match the ordered authentication inputs used by _parseIdentities.
+  // Key labels and other database metadata do not affect authentication.
+  bool _sameIdentities(SshConnectionConfig other) {
+    final keys = identityKeys ?? const <SshKey>[];
+    final candidates = other.identityKeys ?? const <SshKey>[];
+    if (keys.length != candidates.length) return false;
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].privateKey != candidates[i].privateKey ||
+          keys[i].passphrase != candidates[i].passphrase) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// Hostname or IP address.
   final String hostname;
 
@@ -1299,19 +1331,25 @@ class SshConnectionResult {
     this.error,
     this.client,
     this.connectionId,
+    this.restoredSiblings = const [],
     this.reusedConnection = false,
+    Future<void> Function()? releaseSession,
     this.cancelled = false,
     this.dependentClients = const <SSHClient>[],
-  });
+  }) : _releaseSession = releaseSession;
 
   /// A result describing a connection attempt the user cancelled.
   const SshConnectionResult.userCancelled({this.error = 'Connection cancelled'})
     : success = false,
       client = null,
       connectionId = null,
+      restoredSiblings = const [],
       reusedConnection = false,
+      _releaseSession = null,
       cancelled = true,
       dependentClients = const <SSHClient>[];
+
+  final Future<void> Function()? _releaseSession;
 
   /// Whether connection was successful.
   final bool success;
@@ -1328,14 +1366,35 @@ class SshConnectionResult {
   /// The active connection ID when a session is available.
   final int? connectionId;
 
+  /// Other logical project sessions created by the same silent startup login.
+  final List<int> restoredSiblings;
+
   /// Whether an existing connection was reused.
   final bool reusedConnection;
 
   /// Additional SSH clients that must be closed with [client].
   final List<SSHClient> dependentClients;
 
-  /// Closes [client] and any dependent jump-host clients.
-  Future<void> closeAll() => _closeSshClients(client, dependentClients);
+  /// Releases this session, closing its transport when the last user leaves.
+  Future<void> closeAll() =>
+      _releaseSession?.call() ?? _closeSshClients(client, dependentClients);
+}
+
+/// Owns one authenticated SSH connection, including all jump clients.
+/// Shells, SFTP channels and MonkeyMux client IDs stay on each SshSession.
+class _ProjectTransport {
+  _ProjectTransport(this.result, this.config, this.execQueueId);
+
+  // Reserve the first logical ID for the lifetime of this transport. IDs are
+  // allocated monotonically, so the queue survives closing the first project.
+  final int execQueueId;
+  final SshConnectionConfig config;
+  final SshConnectionResult result;
+  int owners = 0;
+
+  Future<void> release() async {
+    if (--owners == 0) await result.closeAll();
+  }
 }
 
 /// Maximum time to wait for graceful `SSHClient.close()` before forcing socket
@@ -1461,6 +1520,21 @@ String computeOpenHostRestoreIdentity(Host host) => sha256
     )
     .toString();
 
+/// Match only a currently configured project. Recovery settings never contain
+/// a project name or directory, and theme edits leave this identity intact.
+String projectRestoreIdentity(HostProject project, RemoteMuxBackend? backend) =>
+    sha256
+        .convert(
+          utf8.encode(
+            jsonEncode([
+              backend?.storageValue,
+              project.name,
+              project.directory,
+            ]),
+          ),
+        )
+        .toString();
+
 /// A token is single-use: once [cancel] is called it stays cancelled. Long
 /// waits inside [SshService.connect] race against [cancelled] so a stalled
 /// attempt can be abandoned immediately instead of waiting for its timeout.
@@ -1469,15 +1543,19 @@ class SshConnectionCancellationToken {
   SshConnectionCancellationToken({
     bool deferAutomaticForwarding = false,
     this.allowInteractivePrompts = true,
+    this.projectName,
     this.expectedHostIdentity,
     this.isAutoRestore = false,
   }) : pacer = null,
+       restoreProjects = const {},
        _hold = deferAutomaticForwarding ? _ForwardingHold.share : null;
 
   /// A link grants permission to connect without starting saved forwards.
   SshConnectionCancellationToken.forLink()
     : _hold = _ForwardingHold.link,
       allowInteractivePrompts = true,
+      projectName = null,
+      restoreProjects = const {},
       expectedHostIdentity = null,
       pacer = null,
       isAutoRestore = false;
@@ -1485,12 +1563,21 @@ class SshConnectionCancellationToken {
   /// Creates a token for silent startup unexpected-close host restoration.
   SshConnectionCancellationToken.forAutoRestore({
     required String this.expectedHostIdentity,
+    this.restoreProjects = const {},
     this.pacer,
   }) : _hold = null,
        allowInteractivePrompts = false,
+       projectName = null,
        isAutoRestore = true;
 
   final _ForwardingHold? _hold;
+
+  /// Opaque project identities from an unexpected-close snapshot.
+  final Set<String> restoreProjects;
+
+  /// Selection of a saved host project. Only project opens
+  /// participate in pooling, leaving other connection attempts independent.
+  final String? projectName;
 
   /// Whether this attempt may open interactive UI prompts (host key trust or
   /// interactive authentication). Background startup restore disables this so
@@ -1866,6 +1953,48 @@ class SshService {
 
   final Map<int, SshSession> _sessions = {};
   int _nextConnectionId = 1;
+  final _projectOpens = KeyedTaskGate<int>();
+
+  // A project opened by name must pass the same checks as a new channel.
+  // Prefer its live terminal over borrowing the first sibling's transport.
+  ({SshSession session, bool resume})? _findProjectSession(
+    Host host,
+    HostProject project,
+    String identity,
+    SshConnectionConfig config,
+  ) {
+    SshSession? sibling;
+    for (final session in _sessions.values) {
+      if (session._projectTransport == null ||
+          session.hostId != host.id ||
+          session.connectedHostIdentity != identity ||
+          session.isClosing ||
+          session._transportLost ||
+          session._isClientClosed ||
+          session.clipboardAccessSuspended ||
+          !session.config._sameTransport(config)) {
+        continue;
+      }
+      final assigned = session.project;
+      if (assigned == null) {
+        if (session.isUnclaimedRestore) sibling = session;
+        continue;
+      }
+      final name = assigned.resumeName(
+        hostBackend: host.projectBackend,
+        projectBackend: session.projectBackend,
+        attachedBackend: session.remoteMuxBackend,
+        workspace: session.remoteMuxSessionName,
+      );
+      if (name == project.name &&
+          (host.projectBackend != null ||
+              assigned.directory == project.directory)) {
+        return (session: session, resume: true);
+      }
+      sibling ??= session;
+    }
+    return sibling == null ? null : (session: sibling, resume: false);
+  }
 
   /// Get all active sessions.
   Map<int, SshSession> get sessions => Map.unmodifiable(_sessions);
@@ -1879,6 +2008,43 @@ class SshService {
     ConnectionProgressCallback? onProgress,
     bool useHostThemeOverrides = true,
     SshConnectionCancellationToken? cancellationToken,
+  }) async {
+    Future<SshConnectionResult> open() => _openHost(
+      hostId,
+      onProgress: onProgress,
+      useHostThemeOverrides: useHostThemeOverrides,
+      cancellationToken: cancellationToken,
+    );
+    if (cancellationToken == null ||
+        (cancellationToken.projectName == null &&
+            !cancellationToken.isAutoRestore) ||
+        cancellationToken.deferAutomaticForwarding) {
+      return open();
+    }
+    // Concurrent opens must see the first registered session. A cancelled
+    // waiter returns immediately and never starts a handshake when dequeued.
+    try {
+      return await cancellationToken.guard(
+        _projectOpens.run(hostId, open),
+        onAbandonedValue: (result) {
+          if (result.connectionId case final id?
+              when !result.reusedConnection) {
+            for (final owned in [id, ...result.restoredSiblings]) {
+              unawaited(disconnect(owned));
+            }
+          }
+        },
+      );
+    } on SshConnectionCancelledException {
+      return const SshConnectionResult.userCancelled();
+    }
+  }
+
+  Future<SshConnectionResult> _openHost(
+    int hostId, {
+    required ConnectionProgressCallback? onProgress,
+    required bool useHostThemeOverrides,
+    required SshConnectionCancellationToken? cancellationToken,
   }) async {
     var preflightPhase = 'start';
     DiagnosticsLogService.instance.info(
@@ -1923,6 +2089,27 @@ class SshService {
           'hasJumpHost': host.jumpHostId != null,
         },
       );
+
+      final name = cancellationToken?.projectName;
+      final requested = cancellationToken?.restoreProjects ?? const <String>{};
+      final restored = [
+        if (requested.isNotEmpty)
+          for (final entry in host.projects)
+            if (requested.contains(
+              projectRestoreIdentity(entry, host.projectBackend),
+            ))
+              entry,
+      ];
+      final project =
+          name != null && !cancellationToken!.deferAutomaticForwarding
+          ? host.projects.where((entry) => entry.name == name).firstOrNull
+          : restored.firstOrNull;
+      if ((name != null || requested.isNotEmpty) && project == null) {
+        return const SshConnectionResult(
+          success: false,
+          error: missingProjectMessage,
+        );
+      }
 
       if (isAppReviewDemoHost(host)) {
         if (cancellationToken?.expectedHostIdentity != null) {
@@ -2008,17 +2195,58 @@ class SshService {
 
       preflightPhase = 'connect';
       cancellationToken?.throwIfCancelled();
-      final result = await connect(
-        config,
-        onProgress: onProgress,
-        cancellationToken: cancellationToken,
-      );
+      // A legacy host-only recovery can leave a login unassigned.
+      // Only project opens may claim it, under the per-host gate and
+      // after checking the same identity and credentials as a shared login.
+      final match = project == null || requested.isNotEmpty
+          ? null
+          : _findProjectSession(host, project, connectedHostIdentity, config);
+      final existing = match?.session;
+      if (match != null && match.resume) {
+        // The caller borrows the existing session and owns no client to close.
+        return SshConnectionResult(
+          success: true,
+          connectionId: match.session.connectionId,
+          reusedConnection: true,
+        );
+      }
+      String? lightTheme(HostProject? entry) => useHostThemeOverrides
+          ? entry?.themes.light ?? host.terminalThemeLightId
+          : null;
+      String? darkTheme(HostProject? entry) => useHostThemeOverrides
+          ? entry?.themes.dark ?? host.terminalThemeDarkId
+          : null;
+      if (existing != null && existing.isUnclaimedRestore && project != null) {
+        existing._assignRestoredProject(
+          host,
+          project,
+          useHostThemeOverrides: useHostThemeOverrides,
+        );
+        return SshConnectionResult(
+          success: true,
+          connectionId: existing.connectionId,
+          client: existing.client,
+          dependentClients: existing.dependentClients,
+          reusedConnection: true,
+          releaseSession: () => disconnect(existing.connectionId),
+        );
+      }
+      // A project can be added after an unassigned recovery login opens.
+      final pool = project != null || cancellationToken?.isAutoRestore == true;
+      final shared = existing?._projectTransport;
+      final result =
+          shared?.result ??
+          await connect(
+            config,
+            onProgress: onProgress,
+            cancellationToken: cancellationToken,
+          );
 
       if (result.success && result.client != null) {
         if (cancellationToken?.isCancelled ?? false) {
           // The user cancelled while the handshake was completing; drop the
           // freshly established clients instead of registering a session.
-          await result.closeAll();
+          if (shared == null) await result.closeAll();
           DiagnosticsLogService.instance.info(
             'ssh.connect',
             'connect_to_host_cancelled',
@@ -2026,22 +2254,34 @@ class SshService {
           );
           return const SshConnectionResult.userCancelled();
         }
-        final connectionId = _nextConnectionId++;
-        _sessions[connectionId] = SshSession(
-          connectionId: connectionId,
-          hostId: hostId,
-          client: result.client!,
-          config: config,
-          dependentClients: result.dependentClients,
-          terminalThemeLightId: useHostThemeOverrides
-              ? host.terminalThemeLightId
-              : null,
-          terminalThemeDarkId: useHostThemeOverrides
-              ? host.terminalThemeDarkId
-              : null,
-          connectedHostIdentity: connectedHostIdentity,
-          isAutoRestored: cancellationToken?.isAutoRestore ?? false,
-        );
+        final transport =
+            shared ??
+            (pool
+                ? _ProjectTransport(result, config, _nextConnectionId)
+                : null);
+        int register(HostProject? entry) {
+          final id = _nextConnectionId++;
+          if (transport != null) transport.owners++;
+          _sessions[id] = SshSession(
+            connectionId: id,
+            hostId: hostId,
+            client: result.client!,
+            config: transport?.config ?? config,
+            dependentClients: result.dependentClients,
+            terminalThemeLightId: lightTheme(entry),
+            terminalThemeDarkId: darkTheme(entry),
+            connectedHostIdentity: connectedHostIdentity,
+            project: entry,
+            projectBackend: entry == null ? null : host.projectBackend,
+            isAutoRestored: cancellationToken?.isAutoRestore ?? false,
+          ).._projectTransport = transport;
+          return id;
+        }
+
+        // Recovery provisions the logical sessions together on one login.
+        // No remote shell or workspace starts until the user opens a project.
+        final connectionId = register(project);
+        final siblings = restored.skip(1).map(register).toList(growable: false);
 
         unawaited(_updateLastConnected(hostId));
         DiagnosticsLogService.instance.info(
@@ -2060,6 +2300,14 @@ class SshService {
           success: true,
           client: result.client,
           connectionId: connectionId,
+          restoredSiblings: siblings,
+          releaseSession: pool
+              ? () async {
+                  for (final id in [connectionId, ...siblings]) {
+                    await disconnect(id);
+                  }
+                }
+              : null,
           dependentClients: result.dependentClients,
         );
       }
@@ -4447,11 +4695,15 @@ class SshSession {
     this.terminalThemeDarkId,
     this.terminalFontSize,
     this.connectedHostIdentity,
+    HostProject? project,
+    RemoteMuxBackend? projectBackend,
     this.isAutoRestored = false,
     bool clipboardSharingEnabled = false,
     bool localClipboardReadEnabled = false,
     String? monkeyMuxClientId,
-  }) : _clipboardSharingEnabled = clipboardSharingEnabled,
+  }) : _project = project,
+       _projectBackend = projectBackend,
+       _clipboardSharingEnabled = clipboardSharingEnabled,
        _localClipboardReadEnabled = localClipboardReadEnabled,
        monkeyMuxClientId =
            monkeyMuxClientId ?? _createMonkeyMuxClientId(connectionId),
@@ -4501,6 +4753,48 @@ class SshSession {
 
   /// The host ID this session is connected to.
   final int hostId;
+
+  /// The project this logical session was opened for, independent of later host edits.
+  HostProject? get project => _project;
+  HostProject? _project;
+
+  /// Null for a plain login shell.
+  RemoteMuxBackend? get projectBackend => _projectBackend;
+  RemoteMuxBackend? _projectBackend;
+
+  void _assignRestoredProject(
+    Host host,
+    HostProject entry, {
+    required bool useHostThemeOverrides,
+  }) {
+    assert(isUnclaimedRestore);
+    _project = entry;
+    _projectBackend = host.projectBackend;
+    terminalThemeLightId = useHostThemeOverrides
+        ? entry.themes.light ?? host.terminalThemeLightId
+        : null;
+    terminalThemeDarkId = useHostThemeOverrides
+        ? entry.themes.dark ?? host.terminalThemeDarkId
+        : null;
+    _notifyMetadataChanged();
+  }
+
+  /// A recovery login can be claimed only before anything has attached.
+  bool get isUnclaimedRestore => project == null && isUnopenedRestore;
+
+  /// Recovery has not yet attached any shell, workspace or native chat.
+  bool get isUnopenedRestore =>
+      isAutoRestored &&
+      terminal == null &&
+      resumableShell == null &&
+      remoteMuxSessionName == null &&
+      activeNativeAcpSessionKey == null;
+
+  /// Only plain shells set their directory at login. Muxes set it on creation.
+  String? get loginDirectory =>
+      projectBackend == null ? project?.directory : null;
+
+  _ProjectTransport? _projectTransport;
 
   /// The SSH client.
   final SSHClient client;
@@ -6090,6 +6384,23 @@ class SshSession {
     }
   }
 
+  int get _execQueueId => _projectTransport?.execQueueId ?? connectionId;
+
+  // A job may have waited behind a sibling while its own terminal closed.
+  // Its SSH client can still be live, so check the logical owner at dispatch.
+  Future<T> _whileOpen<T>(Future<T> Function() operation) => _isClosing
+      ? Future<T>.error(SSHStateError('SSH session is closing'))
+      : operation();
+
+  /// Reserves a native chat slot on the underlying SSH connection.
+  Future<SSHSession> openNativeChatChannel(
+    Future<SSHSession> Function() open,
+  ) => openNativeChatSshChannel(_execQueueId, () => _whileOpen(open));
+
+  /// Reserves the separate side chat slot on the same SSH connection.
+  Future<SSHSession> openSideChatChannel(Future<SSHSession> Function() open) =>
+      openSideChatSshChannel(_execQueueId, () => _whileOpen(open));
+
   /// Runs short-lived exec work through this connection's bounded exec queue.
   ///
   /// The callback should open, consume, and close any SSH exec channel it uses.
@@ -6099,7 +6410,12 @@ class SshSession {
   Future<T> runQueuedExec<T>(
     Future<T> Function() operation, {
     SshExecPriority priority = SshExecPriority.normal,
-  }) => runQueuedSshExec(connectionId, operation, priority: priority);
+  }) => runQueuedSshExec(
+    _execQueueId,
+    () => _whileOpen(operation),
+    priority: priority,
+    isProjectCommand: project != null,
+  );
 
   /// Enables or disables automatic forwarding for this SSH session.
   Future<void> configureAutomaticPortForwarding({
@@ -7964,7 +8280,11 @@ class SshSession {
   }
 
   /// Close the session.
-  Future<void> close() async {
+  Future<void> close() => _closing ??= _close();
+
+  Future<void>? _closing;
+
+  Future<void> _close() async {
     _isClosing = true;
     if (!_closeStarted.isCompleted) {
       _closeStarted.complete();
@@ -7977,20 +8297,24 @@ class SshSession {
     _automaticPortForwardShellTokens = const {};
     _automaticPortForwardProcessRoots = const {};
     _automaticPortForwardIncludeHostLevelListeners = true;
-    await _stopAutomaticPortForwardWatcher();
-    final pendingSnapshot = _automaticPortForwardSnapshotQueue.pending;
-    if (pendingSnapshot != null) {
-      await pendingSnapshot;
+    try {
+      await _stopAutomaticPortForwardWatcher();
+      final pendingSnapshot = _automaticPortForwardSnapshotQueue.pending;
+      if (pendingSnapshot != null) {
+        await pendingSnapshot;
+      }
+      await stopAllForwards();
+      await closeShell();
+      kittyClipboard.dispose();
+      _sftpClientFuture = null;
+      discardSftpClient(_sftpClient);
+      await _portForwardChanges.close();
+      await _connectionHealthFailures.close();
+      await _terminalNotifications.close();
+    } finally {
+      await (_projectTransport?.release() ??
+          _closeSshClients(client, dependentClients));
     }
-    await stopAllForwards();
-    await closeShell();
-    kittyClipboard.dispose();
-    _sftpClientFuture = null;
-    discardSftpClient(_sftpClient);
-    await _portForwardChanges.close();
-    await _connectionHealthFailures.close();
-    await _terminalNotifications.close();
-    await _closeSshClients(client, dependentClients);
   }
 
   void _reportConnectionHealthFailureIfClosed(
@@ -8595,6 +8919,7 @@ final class ActiveSessionConnectedEvent extends ActiveSessionLifecycleEvent {
     required this.connectionId,
     required this.isDemo,
     this.hostIdentity,
+    this.projectIdentity,
     this.forwardingHeld = false,
   });
 
@@ -8609,6 +8934,9 @@ final class ActiveSessionConnectedEvent extends ActiveSessionLifecycleEvent {
 
   /// Identity digest of the host row used to establish this connection.
   final String? hostIdentity;
+
+  /// Opaque identity of the project assigned to this connection, if any.
+  final String? projectIdentity;
 
   /// Whether automatic port forwarding is currently held awaiting approval on
   /// this connection (link or share handoff).
@@ -8917,7 +9245,9 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     // Honor the user's intent instead of handing back a live connection.
     final connectionId = result.connectionId;
     if (result.success && connectionId != null && !result.reusedConnection) {
-      await disconnect(connectionId);
+      for (final id in [connectionId, ...result.restoredSiblings]) {
+        await disconnect(id);
+      }
     }
     _updateConnectionAttempt(
       hostId,
@@ -8934,6 +9264,53 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       fields: {'hostId': hostId, 'phase': 'post_attempt'},
     );
     return const SshConnectionResult.userCancelled();
+  }
+
+  /// Assign a host-only restore after Continue verifies the bookmarked
+  /// workspace. Publish the assignment to Connections and the next snapshot.
+  bool claimRestoredProject(
+    SshSession session,
+    Host host,
+    HostProject project, {
+    required bool useHostThemeOverrides,
+  }) {
+    final id = session.connectionId;
+    if (!identical(getSession(id), session) ||
+        state[id] != SshConnectionState.connected ||
+        session.hostId != host.id ||
+        session.isClosing ||
+        !session.isUnclaimedRestore ||
+        !host.projects.contains(project) ||
+        (session.connectedHostIdentity != null &&
+            session.connectedHostIdentity !=
+                computeOpenHostRestoreIdentity(host))) {
+      return false;
+    }
+    session._assignRestoredProject(
+      host,
+      project,
+      useHostThemeOverrides: useHostThemeOverrides,
+    );
+    state = {...state};
+    _publishConnected(host.id, id);
+    return true;
+  }
+
+  void _publishConnected(int hostId, int id) {
+    final session = getSession(id);
+    final project = session?.project;
+    _emitLifecycleEvent(
+      ActiveSessionConnectedEvent(
+        hostId: hostId,
+        connectionId: id,
+        isDemo: session != null && isAppReviewDemoSession(session),
+        hostIdentity: session?.connectedHostIdentity,
+        projectIdentity: project == null
+            ? null
+            : projectRestoreIdentity(project, session!.projectBackend),
+        forwardingHeld: isForwardingHeldForConnection(hostId, id),
+      ),
+    );
   }
 
   Future<SshConnectionResult> _runConnectAttempt(
@@ -8971,30 +9348,32 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       );
       return const SshConnectionResult.userCancelled();
     }
-    if (!forceNew) {
+    void markReused(int existingConnectionId) {
+      // A reused session has no new handshake to settle the preparing state.
+      if (identical(_progressOwners[hostId], cancellationToken._progressKey)) {
+        _connectionAttempts.remove(hostId);
+      }
+      // Publish an adopted project even when a sibling owns progress now.
+      state = {...state};
+      DiagnosticsLogService.instance.info(
+        'ssh.active',
+        'reuse_connection',
+        fields: {'hostId': hostId, 'connectionId': existingConnectionId},
+      );
+      unawaited(_queueBackgroundStatusSync());
+      unawaited(
+        telemetry.logTerminalSessionStarted(
+          reusedConnection: true,
+          usedBackgroundService: false,
+        ),
+      );
+      unawaited(reconfigureAutomaticPortForwardingForHost(hostId));
+    }
+
+    if (!forceNew && cancellationToken.projectName == null) {
       final existingConnectionId = getPreferredConnectionForHost(hostId);
       if (existingConnectionId != null) {
-        // A reused session has no new handshake to settle the preparing state.
-        if (identical(
-          _progressOwners[hostId],
-          cancellationToken._progressKey,
-        )) {
-          _connectionAttempts.remove(hostId);
-          state = {...state};
-        }
-        DiagnosticsLogService.instance.info(
-          'ssh.active',
-          'reuse_connection',
-          fields: {'hostId': hostId, 'connectionId': existingConnectionId},
-        );
-        unawaited(_queueBackgroundStatusSync());
-        unawaited(
-          telemetry.logTerminalSessionStarted(
-            reusedConnection: true,
-            usedBackgroundService: false,
-          ),
-        );
-        unawaited(reconfigureAutomaticPortForwardingForHost(hostId));
+        markReused(existingConnectionId);
         return SshConnectionResult(
           success: true,
           connectionId: existingConnectionId,
@@ -9047,28 +9426,32 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
 
     if (result.success && result.connectionId != null) {
       final connectionId = result.connectionId!;
-      _connectionHostIds[connectionId] = hostId;
-      // Publish the hold with this new connection, never while the host
-      // lookup or SSH handshake is pending. A late cancellation disconnects
-      // this socket and drops its hold without touching a sibling.
-      if (cancellationToken._hold case final hold?
-          when !result.reusedConnection) {
-        _forwardingHolds[connectionId] = hold;
+      if (result.reusedConnection) {
+        // A previously unassigned recovery login now belongs to a project.
+        if (result.client != null && cancellationToken.projectName != null) {
+          _publishConnected(hostId, connectionId);
+        }
+        markReused(connectionId);
+        return result;
+      }
+      final ids = [connectionId, ...result.restoredSiblings];
+      for (final id in ids) {
+        _connectionHostIds[id] = hostId;
+        // Publish a link/share hold only once its connection exists.
+        if (cancellationToken._hold case final hold?) {
+          _forwardingHolds[id] = hold;
+        }
+        final session = _sshService.getSession(id);
+        if (session != null) _attachSessionListeners(session);
+      }
+      state = {
+        ...state,
+        for (final id in ids) id: SshConnectionState.connected,
+      };
+      for (final id in ids) {
+        _publishConnected(hostId, id);
       }
       final session = _sshService.getSession(connectionId);
-      if (session != null) {
-        _attachSessionListeners(session);
-      }
-      state = {...state, connectionId: SshConnectionState.connected};
-      _emitLifecycleEvent(
-        ActiveSessionConnectedEvent(
-          hostId: hostId,
-          connectionId: connectionId,
-          isDemo: session != null && isAppReviewDemoSession(session),
-          hostIdentity: session?.connectedHostIdentity,
-          forwardingHeld: isForwardingHeldForConnection(hostId, connectionId),
-        ),
-      );
       if (session != null) {
         unawaited(reconfigureAutomaticPortForwardingForHost(hostId));
       }

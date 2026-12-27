@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models/agent_launch_preset.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/terminal_themes.dart';
@@ -142,6 +143,31 @@ final activeConnectionProvider = Provider.autoDispose
       return ref
           .read(activeSessionsProvider.notifier)
           .getActiveConnection(connectionId);
+    });
+
+/// A restored login can gain a project without changing its ID or SSH state.
+/// Publish an immutable assignment so title and preview changes leave the
+/// project list and connection groups alone.
+final connectionProjectProvider = Provider.autoDispose
+    .family<
+      ({
+        int hostId,
+        Object client,
+        HostProject project,
+        RemoteMuxBackend? backend,
+      })?,
+      int
+    >((ref, id) {
+      ref.watch(activeSessionsProvider);
+      final session = ref.read(activeSessionsProvider.notifier).getSession(id);
+      final project = session?.project;
+      if (session == null || project == null) return null;
+      return (
+        hostId: session.hostId,
+        client: session.client,
+        project: project,
+        backend: session.projectBackend,
+      );
     });
 
 /// Attachments whose workspace is already visible on a newer connection.

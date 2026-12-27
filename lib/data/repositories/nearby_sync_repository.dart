@@ -6,6 +6,7 @@ import 'package:drift/drift.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../domain/models/auto_connect_command.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/initial_sync.dart';
 import '../../domain/models/port_forward_type.dart';
 import '../../domain/services/key_service.dart';
@@ -99,6 +100,7 @@ enum _Kind {
       'autoConnectCommand',
       'tmuxSessionName',
       'tmuxWorkingDirectory',
+      'projectDirectories',
       'remoteMuxBackend',
       'sortOrder',
     ],
@@ -401,7 +403,11 @@ class NearbySyncRepository {
         'folder:${row.id}': row.toJson(),
       for (final row in await db.select(db.snippets).get())
         'snippet:${row.id}': row.toJson(),
-      for (final row in savedHosts) 'host:${row.id}': row.toJson(),
+      for (final row in savedHosts)
+        'host:${row.id}': {
+          ...row.toJson(),
+          'projectDirectories': canonicalHostProjects(row.projectDirectories),
+        },
       for (final row in await db.select(db.portForwards).get())
         'forward:${row.id}': row.toJson(),
     };
@@ -508,7 +514,7 @@ class NearbySyncRepository {
         // Two devices seeded by the same migration can recognize identical
         // originals. Subsequent edits keep the assigned identity, and duplicate
         // rows or re-creations never reuse a deleted identity.
-        final hash = _digest(value);
+        final hash = syncRowHash(value);
         final matched = matches[ref];
         var id = known[ref] ?? matched ?? '${kind.name}:$hash';
         if (known[ref] == null &&
@@ -647,7 +653,7 @@ class NearbySyncRepository {
               'hashes': syncFieldHashes(entry.key, row),
             'hash': entry.value.value == null
                 ? null
-                : _digest(entry.value.value!),
+                : syncRowHash(entry.value.value!),
           },
       };
       if (joining != null || !_equal.equals(next, baseline)) {
@@ -986,6 +992,14 @@ class NearbySyncRepository {
         requiredText('hostname');
         requiredText('username');
         if (!port('port')) throw const FormatException('Invalid port');
+        // Import can recover partial data. A peer must send a complete list:
+        // silently dropping invalid entries would propagate their deletion.
+        final projects = row['projectDirectories'];
+        if (projects != null &&
+            (projects is! String ||
+                projects != canonicalHostProjects(projects))) {
+          throw const FormatException('Invalid host projects');
+        }
       } else if (kind == _Kind.forward) {
         final type = row['forwardType'];
         requiredText('hostId');

@@ -1551,9 +1551,11 @@ String buildTmuxCommand({
 }) {
   final parts = <String>[
     'tmux new-session -A',
-    '-s ${shellEscapePosixArg(sessionName)}',
+    // tmux expands formats in both arguments after the login shell unquotes
+    // them. Treat project settings as literal names at both layers.
+    '-s ${shellEscapePosixArg(sessionName.replaceAll('#', '##'))}',
     if (workingDirectory != null && workingDirectory.trim().isNotEmpty)
-      '-c ${shellEscapePosixArg(workingDirectory.trim())}',
+      '-c ${shellEscapePosixPath(workingDirectory.trim().replaceAll('#', '##'))}',
     // Extra flags are intentionally raw user input; never populate from imports.
     if (extraFlags != null && extraFlags.trim().isNotEmpty) extraFlags.trim(),
     tmuxEnableFocusEventsCommand,

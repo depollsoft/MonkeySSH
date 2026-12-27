@@ -16,6 +16,7 @@ import '../../data/repositories/snippet_repository.dart';
 import '../models/acp_provider.dart';
 import '../models/auto_connect_command.dart';
 import '../models/host_cli_launch_preferences.dart';
+import '../models/host_project.dart';
 import '../models/port_forward_type.dart';
 import '../models/snippet_key_tokens.dart';
 import 'diagnostics_log_service.dart';
@@ -932,6 +933,13 @@ class SecureTransferService {
     terminalFontFamily: Value(_optionalString(item['terminalFontFamily'])),
     tmuxSessionName: Value(_optionalString(item['tmuxSessionName'])),
     tmuxWorkingDirectory: Value(_optionalString(item['tmuxWorkingDirectory'])),
+    projectDirectories: Value(
+      canonicalHostProjects(
+        _optionalString(
+          item['projectDirectories'] ?? item['monkeyMuxProjects'],
+        ),
+      ),
+    ),
     remoteMuxBackend: Value(_optionalString(item['remoteMuxBackend'])),
     autoConnectCommand: Value(autoConnectCommand),
     autoConnectSnippetId: Value(snippetId),

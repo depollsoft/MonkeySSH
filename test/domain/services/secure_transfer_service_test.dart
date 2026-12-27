@@ -16,6 +16,7 @@ import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/services/acp_inline_transcript_store.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -150,6 +151,9 @@ void main() {
             username: 'demo',
             tmuxSessionName: const Value('workspace'),
             tmuxWorkingDirectory: const Value('/repo'),
+            projectDirectories: const Value(
+              '[{"name":"api","directory":"/api"}]',
+            ),
             remoteMuxBackend: const Value('monkeyMux'),
             tmuxExtraFlags: const Value('-f /untrusted/config'),
             autoConnectCommand: const Value('echo review'),
@@ -191,12 +195,94 @@ void main() {
         expect(imported.sortOrder, migration ? 8 : 9);
         expect(imported.tmuxSessionName, 'workspace');
         expect(imported.tmuxWorkingDirectory, '/repo');
+        expect(
+          imported.projectDirectories,
+          '[{"name":"api","directory":"/api"}]',
+        );
         expect(imported.remoteMuxBackend, 'monkeyMux');
         expect(imported.tmuxExtraFlags, isNull);
         expect(imported.autoConnectRequiresConfirmation, isTrue);
       },
     );
   }
+
+  test('host transfers and full backups preserve ordered, usable projects for each backend', () async {
+    const projects = [
+      HostProject(name: 'web', directory: '~/Web client'),
+      HostProject(
+        name: 'api',
+        directory: '/src/api',
+        themes: (light: 'iterm2-github-light', dark: 'iterm2-dracula'),
+      ),
+    ];
+    final expected = <String, List<HostProject>>{};
+    for (final backend in ['tmux', 'monkey_mux', null]) {
+      final label = backend ?? 'shell';
+      final id = await hostRepository.insert(
+        HostsCompanion.insert(
+          label: label,
+          hostname: 'example.com',
+          username: 'user',
+          remoteMuxBackend: Value(backend),
+          tmuxSessionName: Value(backend == null ? null : 'main'),
+          tmuxWorkingDirectory: Value(backend == null ? null : '~/main'),
+          projectDirectories: Value(
+            encodeHostProjects(
+              projects,
+              primary: backend == null
+                  ? inheritHostThemes
+                  : (light: null, dark: 'iterm2-nord'),
+            ),
+          ),
+        ),
+      );
+      final host = (await hostRepository.getById(id))!;
+      expected[label] = [
+        if (backend != null)
+          const HostProject(
+            name: 'main',
+            directory: '~/main',
+            themes: (light: null, dark: 'iterm2-nord'),
+          ),
+        ...projects,
+      ];
+      final payload = await transferService.decryptPayload(
+        encodedPayload: await transferService.createHostPayload(
+          host: host,
+          transferPassphrase: 'test',
+        ),
+        transferPassphrase: 'test',
+      );
+      final copy = await transferService.importHostPayload(payload);
+      expect(copy.projects, expected[label]);
+      expect(copy.remoteMuxBackend, backend);
+      await hostRepository.delete(copy.id);
+    }
+    final archive = await transferService.decryptPayload(
+      encodedPayload: await transferService.createFullMigrationPayload(
+        transferPassphrase: 'test',
+      ),
+      transferPassphrase: 'test',
+    );
+    for (final mode in [
+      MigrationImportMode.replace,
+      MigrationImportMode.merge,
+    ]) {
+      await transferService.importFullMigrationPayload(
+        payload: archive,
+        mode: mode,
+      );
+      final restored = await hostRepository.getAll();
+      expect(restored, hasLength(mode == MigrationImportMode.replace ? 3 : 6));
+      for (final host in restored) {
+        expect(host.projects, expected[host.label]);
+        expect(
+          host.remoteMuxBackend,
+          host.label == 'shell' ? null : host.label,
+        );
+      }
+    }
+  });
 
   test(
     'replacing all data forgets the keys that were kept in memory',

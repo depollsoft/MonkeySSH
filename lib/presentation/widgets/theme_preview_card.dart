@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/terminal_theme.dart';
+import '../../domain/models/terminal_themes.dart';
 
 /// A visual preview card showing a terminal theme.
 ///
@@ -202,4 +203,95 @@ class ThemeColorDot extends StatelessWidget {
     margin: margin,
     decoration: BoxDecoration(color: color, shape: BoxShape.circle),
   );
+}
+
+/// Shows a terminal theme swatch, its name and an optional reset action.
+class ThemeSelectionTile extends StatelessWidget {
+  /// Creates a theme selector for one appearance.
+  const ThemeSelectionTile({
+    required this.label,
+    required this.themeId,
+    required this.themes,
+    required this.defaultLabel,
+    required this.onTap,
+    this.onClear,
+    super.key,
+  });
+
+  /// Appearance being configured.
+  final String label;
+
+  /// Saved override, if any.
+  final String? themeId;
+
+  /// Themes available on this device.
+  final Iterable<TerminalThemeData> themes;
+
+  /// Description of the inherited theme.
+  final String defaultLabel;
+
+  /// Opens the picker.
+  final VoidCallback onTap;
+
+  /// Restores inheritance.
+  final VoidCallback? onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = themeId != null ? _findTheme(themes, themeId!) : null;
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: Container(
+        width: 40,
+        height: 40,
+        decoration: BoxDecoration(
+          color: theme?.background ?? colorScheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: colorScheme.outline),
+        ),
+        child: theme != null
+            ? Center(
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    ThemeColorDot(color: theme.red),
+                    ThemeColorDot(color: theme.green),
+                    ThemeColorDot(color: theme.blue),
+                  ],
+                ),
+              )
+            : Icon(
+                Icons.palette_outlined,
+                size: 20,
+                color: colorScheme.onSurfaceVariant,
+              ),
+      ),
+      title: Text(label),
+      subtitle: Text(theme?.name ?? defaultLabel),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (themeId != null)
+            IconButton(
+              icon: const Icon(Icons.clear, size: 18),
+              onPressed: onClear,
+              tooltip: 'Reset to default',
+            ),
+          const Icon(Icons.chevron_right),
+        ],
+      ),
+      onTap: onTap,
+    );
+  }
+
+  TerminalThemeData? _findTheme(Iterable<TerminalThemeData> themes, String id) {
+    for (final theme in themes) {
+      if (theme.id == id) {
+        return theme;
+      }
+    }
+    return TerminalThemes.getById(id);
+  }
 }
