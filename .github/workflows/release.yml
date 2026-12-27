@@ -68,7 +68,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ruby/setup-ruby@v1.345.0
+      - uses: ruby/setup-ruby@v1.353.0
         if: github.event_name == 'release' || (inputs.channel == 'production' && (inputs.ios || inputs.macos))
         with:
           ruby-version: '3.3'
@@ -278,7 +278,7 @@ jobs:
           artifact-name: monkeymux-assets-main
       - uses: $/.github/actions/flutter-setup
         with:
-          flutter-version: '3.50.2'
+          flutter-version: '3.50.4'
           sqlite-targets: macos-arm64 macos-x64
           apple-only-sdk: 'true'
       - uses: actions/setup-go@v7.1.0
@@ -314,7 +314,7 @@ jobs:
         with:
           name: macos-direct-unsigned
           path: build/direct
-      - uses: ruby/setup-ruby@v1.345.0
+      - uses: ruby/setup-ruby@v1.353.0
         with:
           ruby-version: '3.3'
           bundler-cache: true
@@ -428,7 +428,7 @@ jobs:
 
       - uses: $/.github/actions/flutter-setup
         with:
-          flutter-version: '3.50.2'
+          flutter-version: '3.50.4'
           sqlite-targets: ${{ matrix.platform }}-x64
 
       - name: Prepare Windows Firebase libraries
@@ -665,7 +665,7 @@ jobs:
           shasum -a 256 android/*.aab ios/*.ipa macos/*.pkg desktop/* | sed 's|  [^/]*/|  |' > SHA256SUMS.txt
 
       - name: Upload to release
-        uses: softprops/action-gh-release@v3.0.4
+        uses: softprops/action-gh-release@v3.1.1
         with:
           files: |
             artifacts/android/*.aab
