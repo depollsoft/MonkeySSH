@@ -393,6 +393,24 @@ void registerAcpConnectionSupportTests() {
           'npm install -g @agentclientprotocol/claude-agent-acp@latest',
         ),
         (
+          acpCopilotCliProvider,
+          'cli:copilot',
+          'copilot',
+          'Install Copilot CLI?',
+          windows
+              ? 'winget install GitHub.Copilot'
+              : 'https://gh.io/copilot-install',
+        ),
+        (
+          acpOpenCodeProvider,
+          'cli:opencode',
+          'opencode',
+          'Install OpenCode?',
+          windows
+              ? 'npm install -g @opencode/cli@latest'
+              : 'https://opencode.ai/v2/install',
+        ),
+        (
           acpGrokBuildProvider,
           'cli:grok',
           'grok',
@@ -420,8 +438,11 @@ void registerAcpConnectionSupportTests() {
           when(() => client.execute(any(), pty: any(named: 'pty')))
               .thenAnswer((invocation) async {
                 final command = invocation.positionalArguments.single as String;
-                var stdout =
-                    'npm\u001f$prefix/npm\n$acpExecutableProbeCompleteMarker\n';
+                var stdout = [
+                  if (summary.startsWith('npm ')) 'npm\u001f$prefix/npm',
+                  acpExecutableProbeCompleteMarker,
+                  '',
+                ].join('\n');
                 if (command == expected) {
                   installs++;
                   stdout = '';
