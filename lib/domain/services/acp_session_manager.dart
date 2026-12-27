@@ -1463,6 +1463,9 @@ class AcpSessionManager {
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
     );
+    // Only a new request made after a close can reopen it from Recents.
+    // Adoption may itself be interrupted by a close, leaving no controller.
+    final closedAtStart = isClosingMuxWindow(key.bridge);
     if (_bridgeAdoptions[key.value] case final adoption?) {
       await adoption;
       if (_disposed) throw const AcpConnectionClosedException();
@@ -1473,9 +1476,7 @@ class AcpSessionManager {
     var recoveredWindow =
         restoredWindow ||
         (snapshot != null && snapshot.attachment.bridgeKey != key.bridge);
-    // A close during the lookup must win over recreating an expired
-    // bridge. A later explicit open from Recents can still start it anew.
-    final reopening = snapshot == null && isClosingMuxWindow(key.bridge);
+    final reopening = snapshot == null && closedAtStart;
     bool cancelled() =>
         (selectOnSuccess && !reopening && isClosingMuxWindow(key.bridge)) ||
         (recoveredWindow && _appLocked) ||

@@ -149,13 +149,21 @@ class AcpLifecycleService {
     if (retained != null) {
       final workspace = (state.hostId, state.sessionName);
       final previous = _windowBridges.remove(workspace);
+      final tracked = {...retained};
       if (previous != null) {
-        for (final id in previous.difference(retained)) {
-          // Another connection to the same host may still own the window.
-          if (_resolveMuxWindow?.call(state.hostId, id) == null) closed.add(id);
+        for (final id in previous) {
+          if (retained.contains(id) || closed.contains(id)) continue;
+          // A second connection may still show the old window. Recheck
+          // that bridge when its next snapshot arrives, even if the window
+          // number was reused and neither connection reports a close.
+          if (_resolveMuxWindow?.call(state.hostId, id) != null) {
+            tracked.add(id);
+          } else {
+            closed.add(id);
+          }
         }
       }
-      if (retained.isNotEmpty) _windowBridges[workspace] = retained;
+      if (tracked.isNotEmpty) _windowBridges[workspace] = tracked;
     }
     _cancelPending(
       (pending) =>

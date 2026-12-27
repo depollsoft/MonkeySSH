@@ -91,6 +91,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     late AcpLifecycleService lifecycle;
     late StreamController<MonkeyMuxSessionWindowState> windows;
     AcpBridgeKey? focusedBridge;
+    String? cachedBridge;
 
     Future<AcpSessionKey> startSession({required int hostId}) async {
       final result = await manager.startNewSession(
@@ -116,8 +117,11 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       notificationService = LocalNotificationService();
       windows = StreamController<MonkeyMuxSessionWindowState>.broadcast();
       focusedBridge = null;
+      cachedBridge = null;
       lifecycle = AcpLifecycleService(
         windowStates: windows.stream,
+        resolveMuxWindow: (_, id) =>
+            id == cachedBridge ? (sessionName: 'work', windowId: '@1') : null,
         clearWindowFocus: (bridge) {
           if (focusedBridge == bridge) focusedBridge = null;
         },
@@ -344,6 +348,42 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       );
       expect(connector.stoppedBridges, isEmpty);
     });
+
+    test(
+      'a missed close is reconsidered when the second connection catches up',
+      () async {
+        final key = await startSession(hostId: 1);
+        await manager.detachSession(
+          key,
+          reason: AcpDetachReason.connectionLost,
+        );
+        void report(int connection, String bridge) {
+          windows.add(
+            MonkeyMuxSessionWindowState(
+              hostId: 1,
+              sessionName: 'work',
+              connectionId: connection,
+              liveWindowIds: const {'@1'},
+              retainedBridgeIds: {bridge},
+            ),
+          );
+        }
+
+        cachedBridge = key.bridgeId;
+        report(1, key.bridgeId);
+        report(2, key.bridgeId);
+        // The new window reuses @1. Connection 2 still shows the old chat.
+        report(1, 'replacement');
+        await _pump();
+        expect(manager.state.byKeyValue(key.value), isNotNull);
+
+        cachedBridge = 'replacement';
+        report(2, 'replacement');
+        await _pump();
+        expect(manager.state.byKeyValue(key.value), isNull);
+        expect(connector.stoppedBridges, isEmpty);
+      },
+    );
 
     test('a close during reconnect cannot start the agent again', () async {
       final key = await startSession(hostId: 1);

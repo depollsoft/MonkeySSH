@@ -10516,6 +10516,33 @@ void registerDomainServicesAcpSessionManagerTests() {
           },
         );
 
+        test('a close while reconnect waits for bridge adoption cancels the resume', () async {
+          isPro = true;
+          final old = await start(manager);
+          final next = AcpSessionKey(
+            host: old.host,
+            provider: old.provider,
+            bridgeId: 'restored',
+            acpSessionId: old.acpSessionId,
+          );
+          final detaching = manager.detachSession(
+            old,
+            reason: AcpDetachReason.connectionLost,
+          );
+          manager.adoptRestoredBridge(next, previousBridgeIds: [old.bridgeId]);
+          expect(manager.pendingBridgeAdoption(next), isNotNull);
+          final opening = reconnect(manager, next);
+          final closing = manager.releaseSessionsForClosingMuxWindow(
+            hostId: next.hostId,
+            bridgeId: next.bridgeId,
+          );
+          await detaching;
+          await closing;
+          expect(await opening, isDeferred());
+          expect(connector.startedBridges, [old.bridgeId]);
+          expect(manager.state.byKeyValue(next.value), isNull);
+        });
+
         test(
           'a retry on a cold restored bridge still checks the lock',
           () async {
