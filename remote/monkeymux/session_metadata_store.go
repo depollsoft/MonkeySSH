@@ -459,12 +459,45 @@ func saveSessionWorktree(key sessionMetadataKey, worktreePath string) error {
 	return saveSessionWorktrees(key, normalizeWorktreePaths(nil, worktreePath))
 }
 
+type pendingWorktreeOp struct {
+	action string // "add", "replace", "remove", "clear"
+	path   string
+}
+
+const maxPendingWorktreeOps = 64
+
+func appendPendingWorktreeOp(ops []pendingWorktreeOp, action, path string) []pendingWorktreeOp {
+	if action == "clear" || action == "replace" {
+		return []pendingWorktreeOp{{action: action, path: path}}
+	}
+	ops = append(ops, pendingWorktreeOp{action: action, path: path})
+	if len(ops) > maxPendingWorktreeOps {
+		ops = append([]pendingWorktreeOp(nil), ops[len(ops)-maxPendingWorktreeOps:]...)
+	}
+	return ops
+}
+
+func pendingWorktreeOpsNeedHydration(ops []pendingWorktreeOp) bool {
+	if len(ops) == 0 {
+		return true
+	}
+	return ops[0].action != "clear" && ops[0].action != "replace"
+}
+
+func replayPendingWorktreeOps(base []string, ops []pendingWorktreeOp) []string {
+	paths := slices.Clone(base)
+	for _, op := range ops {
+		paths = applyWindowWorktreeChange(paths, op.action, op.path)
+	}
+	return paths
+}
+
 func (s *muxServer) scheduleWindowSessionWorktreeSyncLocked(w *muxWindow) {
 	if s == nil || s.closed || w == nil || w.closed {
 		return
 	}
 	key, ok := w.sessionMetadataKeyLocked()
-	if !ok || (!w.worktreeSessionPending && w.worktreeSessionKey == key) {
+	if !ok || (len(w.pendingWorktreeOps) == 0 && w.worktreeSessionKey == key) {
 		return
 	}
 	windowID := w.id
@@ -489,53 +522,60 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 		return
 	}
 	key, ok := w.sessionMetadataKeyLocked()
-	if !ok {
+	if !ok || (len(w.pendingWorktreeOps) == 0 && w.worktreeSessionKey == key) {
 		s.mu.Unlock()
 		return
 	}
-	if w.worktreeSessionPending {
-		pendingPaths := slices.Clone(w.worktreePaths)
-		w.worktreeSessionPending = false
-		w.worktreeSessionKey = key
-		seq := nextSessionMetadataWriteSeq()
-		s.mu.Unlock()
-		_ = saveSessionWorktreesOrdered(key, pendingPaths, seq)
-		return
-	}
-	if w.worktreeSessionKey == key {
-		s.mu.Unlock()
-		return
-	}
+	needsHydration := w.worktreeSessionKey != key && pendingWorktreeOpsNeedHydration(w.pendingWorktreeOps)
 	s.mu.Unlock()
 
-	hydrated := hydrateSessionWorktrees(key)
+	var hydrated []string
+	if needsHydration {
+		hydrated = hydrateSessionWorktrees(key)
+	}
 
 	var persistPaths []string
 	var persistSeq uint64
+	shouldPersist := false
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return
 	}
 	w = s.windowByIDLocked(windowID)
-	if w == nil || w.closed || w.worktreeSessionPending {
+	if w == nil || w.closed {
 		s.mu.Unlock()
 		return
 	}
 	curKey, ok := w.sessionMetadataKeyLocked()
-	if !ok || curKey != key || w.worktreeSessionKey == key {
+	if !ok || curKey != key {
 		s.mu.Unlock()
 		return
 	}
-	prevKey := w.worktreeSessionKey
-	w.worktreeSessionKey = key
-	nextPaths := hydrated
-	if len(nextPaths) == 0 && prevKey == (sessionMetadataKey{}) && len(w.worktreePaths) > 0 {
-		// Preserve worktrees carried over from a window restore or promote/demote
-		// when no entry was stored yet, and persist them under the newly bound session.
-		nextPaths = slices.Clone(w.worktreePaths)
+	if len(w.pendingWorktreeOps) == 0 && w.worktreeSessionKey == key {
+		s.mu.Unlock()
+		return
+	}
+	var nextPaths []string
+	if len(w.pendingWorktreeOps) > 0 {
+		nextPaths = replayPendingWorktreeOps(hydrated, w.pendingWorktreeOps)
+		w.pendingWorktreeOps = nil
+		w.worktreeSessionKey = key
 		persistPaths = slices.Clone(nextPaths)
 		persistSeq = nextSessionMetadataWriteSeq()
+		shouldPersist = true
+	} else {
+		prevKey := w.worktreeSessionKey
+		w.worktreeSessionKey = key
+		nextPaths = hydrated
+		if len(nextPaths) == 0 && prevKey == (sessionMetadataKey{}) && len(w.worktreePaths) > 0 {
+			// Preserve worktrees carried over from a window restore or promote/demote
+			// when no entry was stored yet, and persist them under the newly bound session.
+			nextPaths = slices.Clone(w.worktreePaths)
+			persistPaths = slices.Clone(nextPaths)
+			persistSeq = nextSessionMetadataWriteSeq()
+			shouldPersist = true
+		}
 	}
 	if !slices.Equal(w.worktreePaths, nextPaths) {
 		w.worktreePaths = nextPaths
@@ -555,7 +595,7 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 	}
 	s.mu.Unlock()
 
-	if len(persistPaths) > 0 {
+	if shouldPersist {
 		_ = saveSessionWorktreesOrdered(key, persistPaths, persistSeq)
 	}
 }

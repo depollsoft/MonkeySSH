@@ -1153,7 +1153,7 @@ type muxWindow struct {
 	cwd                       string
 	worktreePaths             []string
 	worktreeSessionKey        sessionMetadataKey
-	worktreeSessionPending    bool
+	pendingWorktreeOps        []pendingWorktreeOp
 	command                   string
 	launchCommand             string
 	restoreCommand            string
@@ -10935,13 +10935,13 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 		return
 	}
 	providerID := window.nativeAcpProviderID
-	pending := window.worktreeSessionPending
+	needsHydration := pendingWorktreeOpsNeedHydration(window.pendingWorktreeOps)
 	prevKey := window.worktreeSessionKey
 	s.mu.Unlock()
 
 	key, hasKey := makeSessionMetadataKey(providerID, sessionID)
 	var hydrated []string
-	if hasKey && !pending && prevKey != key {
+	if hasKey && prevKey != key && needsHydration {
 		hydrated = hydrateSessionWorktrees(key)
 	}
 
@@ -10966,10 +10966,12 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 	}
 	window.nativeAcpSessionID = sessionID
 	if hasKey {
-		if window.worktreeSessionPending {
-			window.worktreeSessionPending = false
+		if len(window.pendingWorktreeOps) > 0 {
+			nextPaths := replayPendingWorktreeOps(hydrated, window.pendingWorktreeOps)
+			window.worktreePaths = nextPaths
+			window.pendingWorktreeOps = nil
 			window.worktreeSessionKey = key
-			persistPaths = slices.Clone(window.worktreePaths)
+			persistPaths = slices.Clone(nextPaths)
 			persistSeq = nextSessionMetadataWriteSeq()
 			shouldPersist = true
 		} else if window.worktreeSessionKey != key {

@@ -3728,4 +3728,108 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	if persisted := lookupSessionWorktrees(gammaKey); len(persisted) != 0 {
 		t.Fatalf("pending clear did not erase persisted worktree: %v", persisted)
 	}
+
+	// 7. Early incremental remove/add before session ID binds replays against
+	// the saved session worktrees rather than discarding sibling entries.
+	wtRoot := filepath.Dir(wtA)
+	wtC := filepath.Join(wtRoot, "wt-gamma-c")
+	wtD := filepath.Join(wtRoot, "wt-gamma-d")
+	for _, dir := range []string{wtC, wtD} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	deltaKey, _ := makeSessionMetadataKey("claude", "sess-delta")
+	if err := saveSessionWorktrees(deltaKey, []string{wtA, wtB}); err != nil {
+		t.Fatalf("seed sess-delta: %v", err)
+	}
+	deltaWin, err := server.createWindow(createWindowOptions{
+		name:                   "claude-delta",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create deltaWin: %v", err)
+	}
+	deltaClient := newOrchestratorClient(sock, "orch-wt-resume", deltaWin.id, deltaWin.envToken)
+	callOrchestratorToolJSON(t, deltaClient, "set_worktree", map[string]any{"action": "remove", "path": wtA})
+	callOrchestratorToolJSON(t, deltaClient, "set_worktree", map[string]any{"action": "add", "path": wtC})
+
+	server.mu.Lock()
+	deltaWin.agentSessionID = "sess-delta"
+	deltaWin.agentSessionIdentityExact = true
+	server.mu.Unlock()
+	server.syncWindowSessionWorktree(deltaWin.id)
+
+	wantDelta := []string{wtC, wtB}
+	server.mu.Lock()
+	gotDelta := slices.Clone(deltaWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotDelta, wantDelta) {
+		t.Fatalf("replayed terminal worktreePaths = %v, want %v", gotDelta, wantDelta)
+	}
+	if persisted := lookupSessionWorktrees(deltaKey); !slices.Equal(persisted, wantDelta) {
+		t.Fatalf("persisted delta worktreePaths = %v, want %v", persisted, wantDelta)
+	}
+
+	// 8. Same pending incremental replay during setNativeAcpSessionID binding.
+	acpReplayKey, _ := makeSessionMetadataKey("builtin:claude-agent-acp", "sess-acp-replay")
+	if err := saveSessionWorktrees(acpReplayKey, []string{wtA, wtB}); err != nil {
+		t.Fatalf("seed sess-acp-replay: %v", err)
+	}
+	acpReplayWin, err := server.createWindow(createWindowOptions{
+		name:                   "acp-replay",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		nativeAcpBridgeID:      "bridge-replay",
+		nativeAcpProviderID:    "builtin:claude-agent-acp",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create acpReplayWin: %v", err)
+	}
+	acpReplayClient := newOrchestratorClient(sock, "orch-wt-resume", acpReplayWin.id, acpReplayWin.envToken)
+	callOrchestratorToolJSON(t, acpReplayClient, "set_worktree", map[string]any{"action": "remove", "path": wtA})
+	server.setNativeAcpSessionID(acpReplayWin.id, "bridge-replay", "sess-acp-replay", false)
+
+	wantAcp := []string{wtB}
+	server.mu.Lock()
+	gotAcp := slices.Clone(acpReplayWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotAcp, wantAcp) {
+		t.Fatalf("replayed ACP worktreePaths = %v, want %v", gotAcp, wantAcp)
+	}
+	if persisted := lookupSessionWorktrees(acpReplayKey); !slices.Equal(persisted, wantAcp) {
+		t.Fatalf("persisted ACP worktreePaths = %v, want %v", persisted, wantAcp)
+	}
+
+	// 9. Incremental set_worktree immediately after an OSC session switch
+	// (before async syncWindowSessionWorktree runs) hydrates the new session
+	// instead of mutating the previous session's paths.
+	epsKey, _ := makeSessionMetadataKey("claude", "sess-epsilon")
+	if err := saveSessionWorktrees(epsKey, []string{wtB, wtC}); err != nil {
+		t.Fatalf("seed sess-epsilon: %v", err)
+	}
+	// deltaWin currently holds worktreeSessionKey=sess-delta ([wtC, wtB]);
+	// switch agentSessionID directly to sess-epsilon without running sync yet.
+	server.mu.Lock()
+	deltaWin.worktreePaths = []string{wtA}
+	deltaWin.agentSessionID = "sess-epsilon"
+	deltaWin.agentSessionIdentityExact = true
+	server.mu.Unlock()
+
+	callOrchestratorToolJSON(t, deltaClient, "set_worktree", map[string]any{"action": "add", "path": wtD})
+	wantEps := []string{wtD, wtB, wtC}
+	server.mu.Lock()
+	gotEps := slices.Clone(deltaWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotEps, wantEps) {
+		t.Fatalf("post-switch incremental add = %v, want %v (must not leak wtA or drop wtB/wtC)", gotEps, wantEps)
+	}
+	if persisted := lookupSessionWorktrees(epsKey); !slices.Equal(persisted, wantEps) {
+		t.Fatalf("persisted post-switch worktrees = %v, want %v", persisted, wantEps)
+	}
 }
