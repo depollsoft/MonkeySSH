@@ -477,7 +477,16 @@ bool _startsHtml(
     source.lastIndexOf('\n', offset - 2) + 1,
     offset - 1,
   );
-  return previous.trim().isEmpty || _interruptsBlock(previous);
+  if (previous.trim().isEmpty) return true;
+  if (!_interruptsBlock(previous)) return false;
+  // A list marker starts a block, but the tag can still be inline content
+  // of that list item. The renderer emits raw HTML blocks as text nodes.
+  if (acpMarkdownFenceAfterLine(previous, null) != null) return true;
+  final blocks = md.Document(
+    blockSyntaxes: const [md.HorizontalRuleSyntax()],
+    extensionSet: md.ExtensionSet.gitHubFlavored,
+  ).parseLines([previous.trimRight(), line.trimRight()]);
+  return blocks.lastOrNull is md.Text;
 }
 
 AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
@@ -509,6 +518,12 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   var consumed = startOffset;
   int? currentStart;
 
+  // Even a divider wider than the render budget can end the table on
+  // the line above. Do not commit that line until the divider is complete.
+  final lastBreak = normalizedSource.lastIndexOf('\n');
+  final lastCompletePair = lastBreak < 1
+      ? 0
+      : normalizedSource.lastIndexOf('\n', lastBreak - 1) + 1;
   var safeChunkCount = prefixChunks.length;
   var safeResumeOffset = startOffset;
   var safeFenceMarker = initialFenceMarker;
@@ -552,6 +567,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     if (recordCheckpoint &&
         !hasDataImage &&
         consumed > 0 &&
+        consumed <= lastCompletePair &&
         consumed + targetChars <= normalizedSource.length &&
         normalizedSource.codeUnitAt(consumed - 1) == 0x0A) {
       safeChunkCount = chunks.length;

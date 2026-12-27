@@ -275,6 +275,43 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       }
     });
 
+    test('a growing divider can still change the preceding row', () {
+      final prefix =
+          'A | B\n--- | ---\n${'abc | xyz\n' * 12}next | heading\n|${'-' * 63}';
+      final first = splitAcpMarkdownForVirtualizationIncremental(
+        prefix,
+        targetChars: 32,
+      );
+      final next = '$prefix|';
+      final grown = splitAcpMarkdownForVirtualizationIncremental(
+        next,
+        targetChars: 32,
+        previous: first,
+      );
+      final fresh = splitAcpMarkdownForVirtualizationIncremental(
+        next,
+        targetChars: 32,
+      );
+      expect(grown.chunks, fresh.chunks);
+      expect(grown.sourceStarts, fresh.sourceStarts);
+    });
+
+    for (final intro in ['- item\n  <br>', '1. step\n   <span>']) {
+      test(
+        'inline HTML in a list does not hide the next fence (${intro[0]})',
+        () {
+          final code = 'code here\n' * 24;
+          final source = '$intro\n~~~dart\n$code~~~';
+          final split = splitAcpMarkdownForVirtualizationIncremental(
+            source,
+            targetChars: 64,
+          );
+          expect(split.chunks.last, startsWith('~~~dart\n'));
+          expect(split.fencePartAt(1)!.fullCode!(), code.trimRight());
+        },
+      );
+    }
+
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(
         1200,
