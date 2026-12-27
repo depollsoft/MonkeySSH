@@ -55,6 +55,7 @@ class _GatedBatch {
       nameOf: (item) => item,
       progress: progress,
       width: width,
+      retryRefused: true,
       sizeOf: sizeOf,
       stopOnFailure: stopOnFailure,
       run: (item, index) async {
@@ -212,7 +213,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(report.firstError, isA<SftpAbortError>());
       expect(_results(report), [
         'a: done',
-        'b: failed Failed',
+        'b: failed Connection lost',
         'c: skipped Not attempted',
         'd: skipped Not attempted',
       ]);
@@ -249,6 +250,54 @@ void registerPresentationScreensSftpBatchPoolTests() {
       ]);
     });
 
+    test(
+      'files that never overlap cannot benefit from a serial retry',
+      () async {
+        final batch = _GatedBatch(['a', 'b'], sizeOf: (_, _) => 3 * _mib);
+        await pumpEventQueue();
+        await batch.finish('a', _refusal);
+        expect(batch.started, ['a', 'b']);
+        await batch.finish('b', _refusal);
+        expect((await batch.report).doneCount, 0);
+        expect(batch.started, ['a', 'b']);
+      },
+    );
+
+    test('a delete is never retried, even after a generic refusal', () async {
+      final progress = SftpBatchProgress(verb: 'Deleting', total: 2);
+      final attempts = <String>[];
+      final report = await runSftpBatch<String>(
+        items: ['a', 'b'],
+        nameOf: (name) => name,
+        progress: progress,
+        width: 16,
+        run: (name, _) async {
+          attempts.add(name);
+          if (name == 'a') return Future<void>.error(_refusal);
+        },
+      );
+      expect(attempts, ['a', 'b']);
+      expect(_results(report), ['a: failed The server refused it', 'b: done']);
+    });
+
+    test('cancelling in a start listener prevents the operation', () async {
+      final progress = SftpBatchProgress(verb: 'Deleting', total: 2);
+      progress.addListener(progress.cancel);
+      final attempts = <String>[];
+      final report = await runSftpBatch<String>(
+        items: ['a', 'b'],
+        nameOf: (name) => name,
+        progress: progress,
+        width: 16,
+        run: (name, _) async {
+          attempts.add(name);
+        },
+      );
+      expect(attempts, isEmpty);
+      expect(report.cancelled, isTrue);
+      expect(progress.runningCount, 0);
+    });
+
     test('a file refused by itself is not tried again', () async {
       final batch = _GatedBatch(['a']);
       await pumpEventQueue();
@@ -267,6 +316,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         'b: skipped Cancelled',
       ]);
 
+      expect(cancelled.progress.runningCount, 0);
       final stopped = _GatedBatch(['a', 'b'], width: 2, stopOnFailure: true);
       await pumpEventQueue();
       await stopped.finish('b', _refusal);

@@ -1287,7 +1287,7 @@ void main() {
       SftpStatusCode.permissionDenied,
       'denied',
     );
-    // Whatever goes wrong with a running file after Cancel, it was cancelled.
+    // A delete already sent may have succeeded even if the reply was lost.
     final gate = Completer<void>();
     sftp.removeGates['$_home/b.txt'] = gate;
     sftp.failures['$_home/b.txt'] = SftpAbortError('SFTP channel closed');
@@ -1308,7 +1308,8 @@ void main() {
 
     expect(find.text('Delete results'), findsOneWidget);
     expect(find.text('Failed: Permission denied'), findsOneWidget);
-    expect(find.text('Skipped: Cancelled'), findsOneWidget);
+    expect(find.text('Failed: Connection lost'), findsOneWidget);
+    expect(find.text('Skipped: Cancelled'), findsNothing);
     expect(sftp.removed, ['$_home/c.txt']);
     expect(find.text('c.txt'), findsOneWidget);
     expect(find.text('Done'), findsWidgets);
