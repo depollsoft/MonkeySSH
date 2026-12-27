@@ -42,6 +42,8 @@ type windowTask struct {
 	processGroup int
 	// Bounded by wheelReportPrefixLen. Kept only until the next input.
 	inputPrefix string
+	// The wheel timer for this prefix, even if the mouse mode changes.
+	inputFlushGen int
 }
 
 func (c *orchestratorClient) toolReportTaskStatus(ctx context.Context, raw json.RawMessage) orchestratorToolOutcome {
@@ -155,6 +157,7 @@ func (t *windowTask) inputResumes(data []byte) bool {
 	if t.inputPrefix != "" {
 		data = append([]byte(t.inputPrefix), data...)
 		t.inputPrefix = ""
+		t.inputFlushGen = 0
 	}
 	for len(data) > 0 {
 		if len(data) >= 3 && data[0] == '\x1b' && data[1] == '[' && (data[2] == 'I' || data[2] == 'O') {

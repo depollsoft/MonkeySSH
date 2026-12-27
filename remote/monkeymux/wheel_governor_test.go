@@ -673,6 +673,49 @@ func TestWheelGovernorCarryExpiresAsOrdinaryInput(t *testing.T) {
 	}
 }
 
+func TestTaskInputPrefixExpiry(t *testing.T) {
+	for _, mouse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accelerated=%t", mouse), func(t *testing.T) {
+			clock := installWheelTestClock(t)
+			server, window, pty := newWheelTestWindow("agy", mouse)
+			window.task = windowTask{Status: "settled"}
+			write := func(data string) {
+				t.Helper()
+				if err := server.writeWindowInput(window.id, []byte(data), false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			escape := func() wheelTestTimer {
+				t.Helper()
+				count := len(clock.timers)
+				write("\x1b")
+				if len(clock.timers) != count+1 || clock.timers[count].due != clock.now.Add(wheelCarryExpiry) {
+					t.Fatal("expected one timer for ambiguous Escape")
+				}
+				return clock.timers[count]
+			}
+			for _, tail := range []string{"[I", "[O", "[<64;12;34M"} {
+				stale := escape()
+				write(tail)
+				stale.action()
+				if window.task.Status != "settled" {
+					t.Fatalf("split report resumed the task: %q", tail)
+				}
+			}
+			pty.Reset()
+			timer := escape()
+			if window.task.Status != "settled" {
+				t.Fatal("cleared task before the prefix expired")
+			}
+			clock.now = timer.due
+			timer.action()
+			if window.task.Status != "" || pty.String() != "\x1b" {
+				t.Fatalf("expired Escape: task=%q, pty=%q", window.task.Status, pty.String())
+			}
+		})
+	}
+}
+
 func TestWheelGovernorsArePerWindow(t *testing.T) {
 	clock := installWheelTestClock(t)
 	server, first, firstPty := newWheelTestWindow("agy", true)

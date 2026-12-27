@@ -605,13 +605,17 @@ func (w *muxWindow) resetWheelGovernorIfInactiveLocked() {
 func (s *muxServer) prepareWheelFlushLocked(window *muxWindow) func() {
 	g := &window.wheelGovernor
 	g.flushGen++
-	if g.profile == nil || (g.owed == 0 && len(g.carry) == 0) {
-		return nil
-	}
+	// A task also waits for ambiguous Escape prefixes when wheel
+	// acceleration is off and the bytes went straight to the terminal.
 	generation := g.flushGen
-	delay := g.profile.window + 50*time.Millisecond
-	if len(g.carry) > 0 {
-		delay = wheelCarryExpiry
+	delay := wheelCarryExpiry
+	if window.task.inputPrefix != "" {
+		window.task.inputFlushGen = generation
+	} else if len(g.carry) == 0 {
+		if g.profile == nil || g.owed == 0 {
+			return nil
+		}
+		delay = g.profile.window + 50*time.Millisecond
 	}
 	return func() {
 		scheduleWheelFlush(delay, func() {
@@ -633,6 +637,11 @@ func (s *muxServer) flushWheelGovernor(window *muxWindow, generation int) {
 	if s.windowByIDLocked(window.id) != window || window.closed {
 		s.mu.Unlock()
 		return
+	}
+	// A completed report cleared the prefix. More input or a new task
+	// superseded this timer. A profile reset alone did neither.
+	if window.task.inputPrefix != "" && window.task.inputFlushGen == generation {
+		s.resumeTaskLocked(window)
 	}
 	g := &window.wheelGovernor
 	if g.flushGen != generation {

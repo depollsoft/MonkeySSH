@@ -8,6 +8,7 @@ import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/connection_attention.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/terminal_program_status.dart';
+import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/settings_service.dart';
 import 'acp_session_presentation.dart';
@@ -19,8 +20,14 @@ bool _needsAttention(
   AcpSessionState? session,
   AttentionReason? reason,
 ) {
-  // A retained bell can mask a later program error in reportedStatus.
-  if (window?.programStatus?.state == TerminalProgramState.error) return true;
+  // A retained bell or notification can outrank a later progress warning
+  // in the badge. Keep that window visible even after a completion report.
+  final progress = window?.activityProgress?.state;
+  if (window?.programStatus?.state == TerminalProgramState.error ||
+      progress == TerminalProgressState.error ||
+      progress == TerminalProgressState.pausedOrWarning) {
+    return true;
+  }
   final attention =
       reason ?? (window == null ? null : terminalWindowAttentionReason(window));
   // A final terminal bell or completion notification often follows the

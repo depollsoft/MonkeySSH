@@ -414,6 +414,30 @@ void main() {
       expect(inbox.foldedCount, 0);
     });
 
+    test('a completion alert cannot hide a progress error or warning', () {
+      for (final state in [
+        TerminalProgressState.error,
+        TerminalProgressState.pausedOrWarning,
+      ]) {
+        for (final bell in [true, false]) {
+          final window = TmuxWindow(
+            index: 3,
+            name: 'Tests',
+            isActive: false,
+            flags: bell ? '!' : null,
+            pendingNotifications: [
+              if (!bell) const MuxWindowNotification(seq: 1, payload: 'done'),
+            ],
+            taskStatus: MuxTaskStatus.settled,
+            terminalProgress: TerminalProgress(state: state),
+          );
+          final inbox = MuxInbox<TmuxWindow>(enabled: true);
+          expect(inbox.keep(window, window: window, selected: false), isTrue);
+          expect(inbox.foldedCount, 0);
+        }
+      }
+    });
+
     test('native turns leave Working on a decision, failure or completion', () {
       final session = AcpSessionState(
         key: AcpSessionKey.of(
