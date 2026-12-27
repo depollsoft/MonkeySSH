@@ -5022,7 +5022,7 @@ exit 17
         expect(states.single.serverId, 'source-daemon');
         expect(states.single.sessionName, 'work');
         expect(states.single.liveWindowIds, {'@1', '@2'});
-        expect(states.single.retainedBridgeIds, {bridge});
+        expect(states.single.bridgeOwners, {bridge: bridge});
         expect(states.single.closedWindowIds, isEmpty);
 
         // Adding a new window emits the updated live set so retained closes
@@ -5134,7 +5134,18 @@ exit 17
         await pumpEventQueue();
         expect(states.last.closedWindowIds, {'@4'});
         expect(states.last.closedBridgeIds, isEmpty);
-        expect(states.last.retainedBridgeIds, {bridge, replacement});
+        expect(states.last.bridgeOwners, {
+          bridge: replacement,
+          replacement: replacement,
+        });
+        expect(
+          MonkeyMuxService.cachedWindowForAcpBridge(
+            [session.connectionId],
+            bridge,
+            includePrevious: true,
+          ),
+          (sessionName: 'work', windowId: '@5'),
+        );
 
         final stdoutController2 = StreamController<Uint8List>();
         final control2 = _buildSilentControlSession(stdoutController2);
@@ -5159,7 +5170,7 @@ exit 17
         await pumpEventQueue();
         expect(states.length, countBeforeReset + 1);
         expect(states.last.liveWindowIds, {'@1'});
-        expect(states.last.retainedBridgeIds, isEmpty);
+        expect(states.last.bridgeOwners, isEmpty);
       });
     });
   });

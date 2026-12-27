@@ -322,7 +322,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
             connectionId: connectionId,
             sessionName: workspace,
             liveWindowIds: const {'@1', '@2'},
-            retainedBridgeIds: bridges,
+            bridgeOwners: {for (final id in bridges) id: id},
           ),
         );
       }
@@ -380,7 +380,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
               sessionName: 'work',
               connectionId: connection,
               liveWindowIds: const {'@1'},
-              retainedBridgeIds: {bridge},
+              bridgeOwners: {bridge: bridge},
             ),
           );
         }
@@ -422,6 +422,51 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       });
     }
 
+    for (final newerClose in [false, true]) {
+      test(
+        'restoration supersedes only older omissions, newer close $newerClose',
+        () async {
+          final key = await startSession(hostId: 1);
+          final old = key.bridgeId;
+          cachedBridge = old;
+          void report(int connection, Map<String, String> bridges) {
+            windows.add(
+              MonkeyMuxSessionWindowState(
+                hostId: 1,
+                sessionName: 'work',
+                connectionId: connection,
+                bridgeOwners: bridges,
+              ),
+            );
+          }
+
+          report(2, {old: old});
+          report(1, {});
+          report(2, {old: 'restored', 'restored': 'restored'});
+          await _pump();
+          if (newerClose) {
+            report(1, {});
+            // The same restoration reported again is not a new one.
+            report(2, {old: 'restored', 'restored': 'restored'});
+            await _pump();
+          }
+          cachedBridge = null;
+          tracker.handleSessionEvent(
+            const ActiveSessionDisconnectedEvent(
+              hostId: 1,
+              connectionId: 2,
+              explicit: false,
+            ),
+          );
+          await _pump();
+          expect(
+            manager.state.byKeyValue(key.value),
+            newerClose ? isNull : isNotNull,
+          );
+        },
+      );
+    }
+
     test(
       'losing the source of a newer list leaves the remaining chat alone',
       () async {
@@ -433,7 +478,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
               hostId: 1,
               sessionName: 'work',
               connectionId: connection,
-              retainedBridgeIds: {if (connection == 1) key.bridgeId},
+              bridgeOwners: {if (connection == 1) key.bridgeId: key.bridgeId},
             ),
           );
         }
