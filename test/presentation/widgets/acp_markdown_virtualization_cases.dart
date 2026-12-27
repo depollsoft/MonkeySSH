@@ -225,6 +225,17 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
     }
 
     for (final html in ['<span>', '<br>']) {
+      test('inline $html in a paragraph leaves the next fence intact', () {
+        final code = 'code here\n' * 70;
+        final text = 'intro\n$html\n~~~text\n$code~~~';
+        final split = splitAcpMarkdownForVirtualizationIncremental(
+          text,
+          targetChars: 64,
+        );
+        expect(split.chunks.last, startsWith('~~~text\n'));
+        expect(split.fencePartAt(1)!.fullCode!(), code.trimRight());
+      });
+
       test('inline $html in a body row leaves the table active', () {
         const header = '| A | B |\n|---|---|\n';
         final source =

@@ -445,12 +445,34 @@ String? _tableHeading(String line, String divider) {
       : null;
 }
 
-bool _endsTable(String line) {
+bool _interruptsBlock(String line) {
   if (line.startsWith('|')) return false;
   final parser = md.BlockParser([
     md.Line(line.trimRight()),
   ], md.Document(extensionSet: md.ExtensionSet.gitHubFlavored));
   return md.BlockSyntax.isAtBlockEnd(parser);
+}
+
+// HTML such as <span> can open a block after a blank line but cannot
+// interrupt a table or paragraph. Look at the original line before the
+// potential opener, including when the splitter resumes at a checkpoint.
+bool _startsHtml(
+  String source,
+  int offset,
+  String line, {
+  required bool inTable,
+}) {
+  if (!const md.HtmlBlockSyntax().pattern.hasMatch(line.trimRight())) {
+    return false;
+  }
+  if (_interruptsBlock(line)) return true;
+  if (inTable) return false;
+  if (offset < 2) return true;
+  final previous = source.substring(
+    source.lastIndexOf('\n', offset - 2) + 1,
+    offset - 1,
+  );
+  return previous.trim().isEmpty || _interruptsBlock(previous);
 }
 
 AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
@@ -553,8 +575,12 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     htmlBeforeLine = htmlBlock;
     if (fenceMarker == null &&
         htmlBlock == null &&
-        const md.HtmlBlockSyntax().pattern.hasMatch(originalLine.trimRight()) &&
-        (tableHeader == null || _endsTable(originalLine))) {
+        _startsHtml(
+          normalizedSource,
+          consumed,
+          originalLine,
+          inTable: tableHeader != null,
+        )) {
       htmlBlock = acpHtmlBlockStart(originalLine);
     }
     final inHtml = htmlBlock != null;
@@ -614,7 +640,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       }
       final active = tableHeader;
       if (active != null) {
-        if (_endsTable(originalLine)) {
+        if (_interruptsBlock(originalLine)) {
           tableHeader = null;
         } else if (originalLine.length <= targetChars) {
           // On a continuation reserve at least half a budget for actual
