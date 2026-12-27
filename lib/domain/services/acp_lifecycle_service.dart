@@ -90,9 +90,6 @@ class AcpLifecycleService {
   final Stream<MonkeyMuxSessionWindowState>? _windowStates;
   final void Function(AcpBridgeKey bridge)? _clearWindowFocus;
 
-  // The connection's window cache goes away on disconnect, but its chats
-  // stay detached. Keep only bridge identities across that gap, by workspace.
-  final _windowBridges = <(int, String), Set<String>>{};
   final LocalNotificationService _notificationService;
 
   final DiagnosticsLogger _diagnostics;
@@ -144,36 +141,15 @@ class AcpLifecycleService {
 
   void _onWindowStateChanged(MonkeyMuxSessionWindowState state) {
     if (_disposed) return;
-    final closed = {...state.closedBridgeIds};
-    final retained = state.retainedBridgeIds;
-    if (retained != null) {
-      final workspace = (state.hostId, state.sessionName);
-      final previous = _windowBridges.remove(workspace);
-      final tracked = {...retained};
-      if (previous != null) {
-        for (final id in previous) {
-          if (retained.contains(id) || closed.contains(id)) continue;
-          // A second connection may still show the old window. Recheck
-          // that bridge when its next snapshot arrives, even if the window
-          // number was reused and neither connection reports a close.
-          if (_resolveMuxWindow?.call(state.hostId, id) != null) {
-            tracked.add(id);
-          } else {
-            closed.add(id);
-          }
-        }
-      }
-      if (tracked.isNotEmpty) _windowBridges[workspace] = tracked;
-    }
     _cancelPending(
       (pending) =>
           pending.key.hostId == state.hostId &&
-          (closed.contains(pending.key.bridgeId) ||
+          (state.closedBridgeIds.contains(pending.key.bridgeId) ||
               (pending.sessionName == state.sessionName &&
                   pending.windowId != null &&
                   state.isWindowClosed(pending.windowId!))),
     );
-    for (final id in closed) {
+    for (final id in state.closedBridgeIds) {
       final bridge = AcpBridgeKey(host: AcpHostKey(state.hostId), bridgeId: id);
       // A restart or a failed launch owns its own recovery.
       if (_sessionManager.state.sessions.any(

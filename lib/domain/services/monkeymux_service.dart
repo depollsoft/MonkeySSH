@@ -161,9 +161,95 @@ final monkeyMuxServiceProvider = Provider<MonkeyMuxService>((ref) {
 
 /// Emits window lifecycle updates for native chats and notifications.
 final monkeyMuxSessionWindowStatesProvider =
-    Provider<Stream<MonkeyMuxSessionWindowState>>(
-      (_) => MonkeyMuxService.sessionWindowStates,
+    Provider<Stream<MonkeyMuxSessionWindowState>>((ref) {
+      final ssh = ref.watch(sshServiceProvider);
+      final tracker = MonkeyMuxWindowTracker(
+        MonkeyMuxService.sessionWindowStates,
+        isListed: (hostId, bridgeId) =>
+            MonkeyMuxService.cachedWindowForAcpBridge(
+              ssh
+                  .getSessionsForHost(hostId)
+                  .map((session) => session.connectionId),
+              bridgeId,
+            ) !=
+            null,
+      );
+      ref.onDispose(tracker.dispose);
+      return tracker.states;
+    });
+
+/// Reconciles missed closes once for all listeners. The terminal needs to
+/// dismiss the same chat the lifecycle service releases, even if the close
+/// happened while this device was disconnected.
+class MonkeyMuxWindowTracker {
+  /// [isListed] checks the host's other connections before inferring a close.
+  MonkeyMuxWindowTracker(
+    Stream<MonkeyMuxSessionWindowState> source, {
+    required bool Function(int hostId, String bridgeId) isListed,
+  }) : _isListed = isListed {
+    _subscription = source.listen(_onState);
+  }
+
+  final bool Function(int hostId, String bridgeId) _isListed;
+  late final StreamSubscription<MonkeyMuxSessionWindowState> _subscription;
+  final _updates = StreamController<MonkeyMuxSessionWindowState>.broadcast(
+    sync: true,
+  );
+
+  // The connection cache goes away on disconnect. Keep only bridge
+  // identities across that gap, by host and workspace.
+  final _windowBridges = <(int, String), Set<String>>{};
+
+  /// Includes explicit closes and those inferred from complete window lists.
+  Stream<MonkeyMuxSessionWindowState> get states => _updates.stream;
+
+  void _onState(MonkeyMuxSessionWindowState state) {
+    final closed = {...state.closedBridgeIds};
+    final retained = state.retainedBridgeIds;
+    if (retained != null) {
+      final workspace = (state.hostId, state.sessionName);
+      final previous = _windowBridges.remove(workspace);
+      final tracked = {...retained};
+      if (previous != null) {
+        for (final id in previous) {
+          if (retained.contains(id) || closed.contains(id)) continue;
+          // A second connection may still show the old window. Recheck
+          // that bridge when its next snapshot arrives, even if the window
+          // number was reused and neither connection reports a close.
+          if (_isListed(state.hostId, id)) {
+            tracked.add(id);
+          } else {
+            closed.add(id);
+          }
+        }
+      }
+      if (tracked.isNotEmpty) _windowBridges[workspace] = tracked;
+    }
+    if (closed.length == state.closedBridgeIds.length) {
+      _updates.add(state);
+      return;
+    }
+    _updates.add(
+      MonkeyMuxSessionWindowState(
+        hostId: state.hostId,
+        sessionName: state.sessionName,
+        connectionId: state.connectionId,
+        serverId: state.serverId,
+        liveWindowIds: state.liveWindowIds,
+        retainedBridgeIds: retained,
+        closedWindowIds: state.closedWindowIds,
+        closedBridgeIds: closed,
+        maxTimestamp: state.maxTimestamp,
+      ),
     );
+  }
+
+  /// Stops watching the host's window lists.
+  void dispose() {
+    unawaited(_subscription.cancel());
+    unawaited(_updates.close());
+  }
+}
 
 /// Confirmed windows and closes observed on a MonkeyMux session.
 @immutable

@@ -90,6 +90,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     late Set<int> connectedHostIds;
     late AcpLifecycleService lifecycle;
     late StreamController<MonkeyMuxSessionWindowState> windows;
+    late MonkeyMuxWindowTracker tracker;
     AcpBridgeKey? focusedBridge;
     String? cachedBridge;
 
@@ -118,10 +119,12 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       windows = StreamController<MonkeyMuxSessionWindowState>.broadcast();
       focusedBridge = null;
       cachedBridge = null;
+      tracker = MonkeyMuxWindowTracker(
+        windows.stream,
+        isListed: (_, id) => id == cachedBridge,
+      );
       lifecycle = AcpLifecycleService(
-        windowStates: windows.stream,
-        resolveMuxWindow: (_, id) =>
-            id == cachedBridge ? (sessionName: 'work', windowId: '@1') : null,
+        windowStates: tracker.states,
         clearWindowFocus: (bridge) {
           if (focusedBridge == bridge) focusedBridge = null;
         },
@@ -134,6 +137,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
 
     tearDown(() async {
       await lifecycle.dispose();
+      tracker.dispose();
       await windows.close();
       await manager.dispose();
       notificationService.dispose();
@@ -322,6 +326,11 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         );
       }
 
+      // A terminal listening alongside lifecycle cleanup must also see the
+      // inferred close, or it can keep showing a Reconnect button.
+      final observed = <MonkeyMuxSessionWindowState>[];
+      final terminal = tracker.states.listen(observed.add);
+      addTearDown(terminal.cancel);
       report(1, 'work', {closed.bridgeId, restored.bridgeId});
       await _pump();
       connectedHostIds.remove(1);
@@ -337,6 +346,9 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       // The new connection never saw the close, and the window id is reused.
       report(3, 'work', {'replacement', restored.bridgeId});
       await _pump();
+      expect(observed.last.closedBridgeIds, {closed.bridgeId});
+      expect(observed.last.connectionId, 3);
+      expect(observed.last.sessionName, 'work');
       expect(manager.state.byKeyValue(closed.value), isNull);
       expect(
         manager.state.byKeyValue(restored.value)?.status,

@@ -10540,6 +10540,14 @@ void registerDomainServicesAcpSessionManagerTests() {
               bridgeId: key.bridgeId,
             );
 
+            // Long waits can outlive the bounded history of recent closes.
+            for (var i = 0; i < 20; i++) {
+              await fresh.releaseSessionsForClosingMuxWindow(
+                hostId: key.hostId,
+                bridgeId: 'other-$i',
+              );
+            }
+
             // The competing launch frees its slot without opening a chat.
             connector.startGate = null;
             gate.completeError(StateError('launch failed'));
