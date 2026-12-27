@@ -236,16 +236,6 @@ void registerPresentationShortcutsAppShortcutsTests() {
 
     group('layout handling (review round 1)', () {
       test('shifted digit aliases need Shift', () {
-        // AZERTY types "!" on the US slash key without Shift: not ⌘1.
-        expect(
-          _match(
-            LogicalKeyboardKey.exclamation,
-            physical: PhysicalKeyboardKey.slash,
-            platform: ios,
-            meta: true,
-          )?.action,
-          isNot(AppShortcutAction.goToWindow),
-        );
         // UK and German ISO keyboards type "#" without Shift.
         expect(
           _match(

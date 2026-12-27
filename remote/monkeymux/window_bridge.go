@@ -91,6 +91,9 @@ func (s *muxServer) promoteWindowToAcp(
 	oldOrchestratorMcpDisable := window.orchestratorMcpDisabled
 	muxSession := s.session
 	muxSocket := s.socketPath
+	cliState := s.restoreWindowStateLocked(window)
+	cliState.AgentTool = tool
+	cliState.AgentToolConfirmed = true
 	s.mu.Unlock()
 
 	reservationReleased := false
@@ -115,6 +118,11 @@ func (s *muxServer) promoteWindowToAcp(
 		if exited {
 			s.markWindowClosedForWindow(window, oldWindowID)
 		}
+	}
+
+	if err := preflightAcpReplacement(ctx, request.ProviderID); err != nil {
+		rollbackTerminalWindow()
+		return nil, "", "", "", err
 	}
 
 	// Claim the target ACP session before retiring the live terminal window so
@@ -176,6 +184,11 @@ func (s *muxServer) promoteWindowToAcp(
 	if serverClosed {
 		return nil, "", "", "", errServerClosed
 	}
+	// The CLI has stopped, so a chat that cannot start leaves the slot empty.
+	// Resume the conversation in the terminal again.
+	resumeCli := func() {
+		_, _ = s.resumeCliInSlot(cliState, oldOrder, wasActive, request.StartInYoloMode)
+	}
 
 	disableChildOrchestrator := oldOrchestratorMcpDisable ||
 		(request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp)
@@ -201,7 +214,7 @@ func (s *muxServer) promoteWindowToAcp(
 		},
 	)
 	if err != nil {
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		resumeCli()
 		return nil, "", "", "", err
 	}
 	bridgeID := bridge.id
@@ -209,7 +222,7 @@ func (s *muxServer) promoteWindowToAcp(
 	windowArgs, err := nativeAcpWindowArguments(bridgeID)
 	if err != nil {
 		_ = stopNativeAcpBridgeForWindow(bridgeID)
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		resumeCli()
 		return nil, "", "", "", errors.New("unable to create native agent window")
 	}
 	options := createWindowOptions{
@@ -232,7 +245,7 @@ func (s *muxServer) promoteWindowToAcp(
 	newWindow, err := s.createWindow(options)
 	if err != nil {
 		_ = stopNativeAcpBridgeForWindow(bridgeID)
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		resumeCli()
 		return nil, "", "", "", errors.New("unable to create native agent window")
 	}
 	bridge.setOrchestratorContext(muxSession, muxSocket, newWindow.id)
@@ -474,18 +487,28 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 		AgentSessionIdentityExact:  true,
 		OrchestratorMcpDisabled:    oldOrchestratorMcpDisable,
 	}
-	options := createWindowOptionsForRestore(state, request.StartInYoloMode)
-	options.windowID = oldWindowID
-	options.replaceOrder = oldOrder
-	options.pinned = oldPinned
+	return s.resumeCliInSlot(state, oldOrder, wasActive, request.StartInYoloMode)
+}
+
+// resumeCliInSlot starts the CLI described by state in the slot of the window
+// it replaces, or gives the slot up when no terminal can start.
+func (s *muxServer) resumeCliInSlot(
+	state restoreWindowState,
+	order uint64,
+	wasActive bool,
+	startInYoloMode bool,
+) (*muxWindow, error) {
+	options := createWindowOptionsForRestore(state, startInYoloMode)
+	options.windowID = state.ID
+	options.replaceOrder = order
 	options.activateOnlyIfNoActive = true
 
 	newWindow, err := s.createWindow(options)
 	if err != nil {
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		s.activateFallbackAfterFailedReplace(state.ID, wasActive)
 		return nil, err
 	}
-	if lifecycle := agentRegistry[tool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
+	if lifecycle := agentRegistry[options.agentTool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
 		lifecycle.postRestoreWatch(s, newWindow, options)
 	}
 	s.mu.Lock()

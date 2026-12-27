@@ -3,6 +3,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_active_model.dart';
@@ -102,6 +103,12 @@ AcpSavedChat _chat(AcpSessionKey key) => AcpSavedChat(
 AcpTimelineBuilder _conversation(String text) =>
     AcpTimelineBuilder(clock: () => DateTime(2026, 12, 24))
       ..appendLocalUserPrompt([AcpTextContent(text)]);
+
+String _textOf(AcpReopenedChat reopened) {
+  final message =
+      reopened.timeline.snapshot().entries.single as AcpMessageEntry;
+  return (message.content.single as AcpTextContent).text;
+}
 
 /// Registers tests of the chats saved on this device.
 void registerDomainServicesAcpSavedChatStoreTests() {
@@ -294,6 +301,56 @@ void registerDomainServicesAcpSavedChatStoreTests() {
       expect(files(), hasLength(1));
       expect(await later.readHost(1).toList(), isEmpty);
       expect(files(), isEmpty);
+    });
+
+    test('compresses a chat, but limits its size before that', () async {
+      final key = _key(1, 'session');
+      final text = 'word ' * 20000;
+      expect(await save(store(maxChatBytes: 50000), key, text), isFalse);
+      expect(files(), isEmpty);
+
+      expect(await save(store(), key, text), isTrue);
+      expect(files().single.lengthSync(), lessThan(20000));
+      expect(_textOf((await store().read(key))!), text);
+    });
+
+    test('opens a copy that was saved without compression', () async {
+      final key = _key(1, 'session');
+      final text = 'word ' * 20000;
+      await save(store(), key, text);
+      final file = files().single;
+
+      // The same chat, packed the way earlier builds did.
+      final bytes = await file.readAsBytes();
+      final headerEnd = bytes.indexOf(0x0a);
+      final header = ascii.decode(bytes.sublist(0, headerEnd));
+      final chatKey = SecretKeyData(
+        base64Decode((await secrets.decryptNullable(header))!),
+      );
+      final cipher = AesGcm.with256bits();
+      final json = gzip.decode(
+        await cipher.decrypt(
+          SecretBox(
+            bytes.sublist(headerEnd + 29),
+            nonce: bytes.sublist(headerEnd + 1, headerEnd + 13),
+            mac: Mac(bytes.sublist(headerEnd + 13, headerEnd + 29)),
+          ),
+          secretKey: chatKey,
+        ),
+      );
+      final box = await cipher.encrypt(
+        GZipCodec(level: 0).encode(json),
+        secretKey: chatKey,
+      );
+      await file.writeAsBytes([
+        ...bytes.take(headerEnd + 1),
+        ...box.nonce,
+        ...box.mac.bytes,
+        ...box.cipherText,
+      ]);
+      expect(file.lengthSync(), greaterThan(json.length));
+
+      expect(_textOf((await store().read(key))!), text);
     });
 
     test('deletes all that a closed window ran', () async {

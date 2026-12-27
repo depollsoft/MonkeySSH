@@ -73,8 +73,9 @@ final class AcpCursorPlacement {
 
   /// Whether another message of the user follows the one at [index] with
   /// nothing between them that a cursor can be anchored to. A cursor before
-  /// either is then anchored after the same entry.
-  bool sharesAnchor(int index) {
+  /// either is then anchored after the same entry. When the entries are only a
+  /// part of the conversation and [goesOn] after the last, one can follow there.
+  bool sharesAnchor(int index, {bool goesOn = false}) {
     for (var i = nextRootIndex(index); i != null; i = nextRootIndex(i)) {
       final entry = _entries[i];
       if (entry is AcpMessageEntry && entry.role == AcpMessageRole.user) {
@@ -82,7 +83,7 @@ final class AcpCursorPlacement {
       }
       if (_anchors.contains(i)) return false;
     }
-    return false;
+    return goesOn;
   }
 
   /// Index of the root-session entry right after [index], skipping a

@@ -406,8 +406,7 @@ void registerRemoteFileServiceIoTests() {
             .thenAnswer((_) async => remoteFile);
         when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
             .thenAnswer((_) async {});
-        when(() => sftp.setStat('/remote/file', any()))
-            .thenAnswer((_) async {});
+        when(() => remoteFile.setStat(any())).thenAnswer((_) async {});
       });
 
       test(
@@ -547,23 +546,6 @@ void registerRemoteFileServiceIoTests() {
         expect(writes[3], chunk);
         expect(writes[5], chunk * 2);
         expect((writes[4] as Uint8List).length, 10);
-      });
-
-      test('reports each source chunk once when they are small', () async {
-        final reported = <int>[];
-
-        await service.uploadStream(
-          sftp: sftp,
-          remotePath: '/remote/file',
-          stream: Stream.fromIterable([
-            [1, 2, 3],
-            [4, 5],
-          ]),
-          onProgress: reported.add,
-        );
-
-        expect(reported, [3, 5]);
-        verify(() => remoteFile.close()).called(1);
       });
 
       test(

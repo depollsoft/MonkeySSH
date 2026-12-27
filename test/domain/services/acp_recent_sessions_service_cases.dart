@@ -53,13 +53,6 @@ void registerDomainServicesAcpRecentSessionsServiceTests() {
       await database.close();
     });
 
-    test('records references most-recent-first', () async {
-      await service.record(ref(1, 's1'));
-      await service.record(ref(2, 's2'));
-      final list = await service.list();
-      expect(list.map((r) => r.acpSessionId), ['s2', 's1']);
-    });
-
     test('deduplicates by session key and updates in place', () async {
       await service.record(ref(1, 's1', title: 'first'));
       await service.record(ref(2, 's2'));

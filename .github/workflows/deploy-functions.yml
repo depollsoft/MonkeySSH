@@ -46,7 +46,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -59,7 +59,7 @@ jobs:
           npm test
 
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v3.0.0
+        uses: google-github-actions/auth@v3.1.0
         with:
           workload_identity_provider: projects/529923319565/locations/global/workloadIdentityPools/github/providers/monkeyssh-functions
           service_account: functions-deployer@monkeyssh.iam.gserviceaccount.com

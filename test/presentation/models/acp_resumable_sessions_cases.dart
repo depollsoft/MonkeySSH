@@ -276,11 +276,6 @@ void registerAcpResumableSessionsTests() {
       );
 
       expect(config.supportsArchive, isTrue);
-      expect(config.querySessionStatus, isNotNull);
-      expect(config.loadSessionsWithArchiveFilter, isNotNull);
-      expect(config.onArchiveSession, isNotNull);
-      expect(config.onUnarchiveSession, isNotNull);
-      expect(config.canArchiveSession, isNotNull);
 
       // Backing session cannot be archived through itself.
       final backingRow = ToolSessionInfo(

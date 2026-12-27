@@ -10,6 +10,7 @@ import '../models/acp_provider.dart';
 import '../models/agent_catalog.dart';
 import '../models/agent_launch_preset.dart';
 import '../models/tmux_state.dart';
+import '../models/utf16_prefix.dart';
 import 'acp_ssh_exec_transport.dart';
 import 'agent_session_discovery/agent_discovery_constants.dart';
 import 'command_output_marker_reader.dart';

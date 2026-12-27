@@ -37,13 +37,19 @@ EMPTY_TREE=$(git hash-object -t tree /dev/null)
 # Dart file that still exists at each pushed tip. Uses a net diff against the
 # push's base rather than a per-commit union, so a file added or edited in an
 # earlier commit and then deleted later in the same push is not analyzed: it no
-# longer exists at the tip and the analyzer rejects a nonexistent path.
+# longer exists at the tip and the analyzer rejects a nonexistent path. The
+# analyzer reads the working tree, so a ref that is not checked out is skipped.
 collect_pushed_dart_files() {
-    local local_ref local_sha _remote_ref remote_sha base oldest
+    local local_ref local_sha _remote_ref remote_sha base oldest head
+    head=$(git rev-parse HEAD)
     while read -r local_ref local_sha _remote_ref remote_sha; do
         [ -z "${local_ref:-}" ] && continue
         if is_zero_sha "$local_sha"; then
             continue # Branch deletion: nothing to analyze.
+        fi
+        if [ "$(git rev-parse --verify --quiet "${local_sha}^{commit}")" != "$head" ]; then
+            echo "Skipping analysis of $local_ref: it is not checked out here." >&2
+            continue
         fi
         if is_zero_sha "$remote_sha"; then
             # New branch on the remote: base the diff on the parent of the
@@ -58,7 +64,7 @@ collect_pushed_dart_files() {
         fi
         # analysis_options.yaml excludes third_party/**, where vendored upstream
         # code keeps its own lint rules; honour that here too.
-        git diff --name-only --diff-filter=ACM "$base" "$local_sha" -- '*.dart' ':(exclude)third_party/'
+        git diff --name-only --diff-filter=ACMR "$base" "$local_sha" -- '*.dart' ':(exclude)third_party/'
     done
 }
 

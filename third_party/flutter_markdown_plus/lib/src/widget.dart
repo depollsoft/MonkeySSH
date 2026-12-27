@@ -21,8 +21,8 @@ import '_functions_io.dart' if (dart.library.js_interop) '_functions_web.dart';
 /// [text] for the caller to process.
 ///
 /// Used by [MarkdownWidget.onSelectionChanged]
-typedef MarkdownOnSelectionChangedCallback = void Function(
-    String? text, TextSelection selection, SelectionChangedCause? cause);
+typedef MarkdownOnSelectionChangedCallback =
+    void Function(String? text, TextSelection selection, SelectionChangedCause? cause);
 
 /// Signature for callbacks used by [MarkdownWidget] when the user taps a link.
 /// The callback will return the link text, destination, and title from the
@@ -44,20 +44,14 @@ typedef MarkdownCheckboxBuilder = Widget Function(bool value);
 /// Signature for custom bullet widget.
 ///
 /// Used by [MarkdownWidget.bulletBuilder]
-typedef MarkdownBulletBuilder = Widget Function(
-  MarkdownBulletParameters parameters,
-);
+typedef MarkdownBulletBuilder = Widget Function(MarkdownBulletParameters parameters);
 
 /// An parameters of [MarkdownBulletBuilder].
 ///
 /// Used by [MarkdownWidget.bulletBuilder]
 class MarkdownBulletParameters {
   /// Creates a new instance of [MarkdownBulletParameters].
-  const MarkdownBulletParameters({
-    required this.index,
-    required this.style,
-    required this.nestLevel,
-  });
+  const MarkdownBulletParameters({required this.index, required this.style, required this.nestLevel});
 
   /// The index of the bullet on that nesting level.
   final int index;
@@ -213,6 +207,7 @@ abstract class MarkdownWidget extends StatefulWidget {
     this.onSelectionChanged,
     this.onTapLink,
     this.onTapText,
+    this.forceStrutHeight = true,
     this.contextMenuBuilder = _defaultContextMenuBuilder,
     this.imageDirectory,
     this.blockSyntaxes,
@@ -260,19 +255,26 @@ abstract class MarkdownWidget extends StatefulWidget {
   /// Default tap handler used when [selectable] is set to true
   final VoidCallback? onTapText;
 
+  /// Whether the strut height is forced onto every line of a text block.
+  ///
+  /// Defaults to true, which keeps a consistent line height within each block
+  /// so mixed font weights no longer shift it. Set to false to let lines grow
+  /// to their natural height; the [StrutStyle] is still applied as a minimum.
+  ///
+  /// The strut is never forced for a block containing a [WidgetSpan], which
+  /// may be taller than the strut and must be able to expand its line.
+  ///
+  /// Changing this re-parses the Markdown.
+  final bool forceStrutHeight;
+
   /// Builds the text selection toolbar when [selectable] is set to true.
   ///
   /// Defaults to the platform-adaptive Flutter text selection toolbar. Set this
   /// to null to suppress the text selection context menu.
   final EditableTextContextMenuBuilder? contextMenuBuilder;
 
-  static Widget _defaultContextMenuBuilder(
-    BuildContext context,
-    EditableTextState editableTextState,
-  ) {
-    return AdaptiveTextSelectionToolbar.editableText(
-      editableTextState: editableTextState,
-    );
+  static Widget _defaultContextMenuBuilder(BuildContext context, EditableTextState editableTextState) {
+    return AdaptiveTextSelectionToolbar.editableText(editableTextState: editableTextState);
   }
 
   /// The base directory holding images referenced by Img tags with local or network file paths.
@@ -363,7 +365,9 @@ class _MarkdownWidgetState extends State<MarkdownWidget> implements MarkdownBuil
   @override
   void didUpdateWidget(MarkdownWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.data != oldWidget.data || widget.styleSheet != oldWidget.styleSheet) {
+    if (widget.data != oldWidget.data ||
+        widget.styleSheet != oldWidget.styleSheet ||
+        widget.forceStrutHeight != oldWidget.forceStrutHeight) {
       _parseMarkdown();
     }
   }
@@ -407,6 +411,7 @@ class _MarkdownWidgetState extends State<MarkdownWidget> implements MarkdownBuil
       listItemCrossAxisAlignment: widget.listItemCrossAxisAlignment,
       onSelectionChanged: widget.onSelectionChanged,
       onTapText: widget.onTapText,
+      forceStrutHeight: widget.forceStrutHeight,
       contextMenuBuilder: widget.contextMenuBuilder,
       softLineBreak: widget.softLineBreak,
     );
@@ -471,6 +476,7 @@ class MarkdownBody extends MarkdownWidget {
     super.onSelectionChanged,
     super.onTapLink,
     super.onTapText,
+    super.forceStrutHeight,
     super.contextMenuBuilder,
     super.imageDirectory,
     super.blockSyntaxes,
@@ -526,6 +532,7 @@ class Markdown extends MarkdownWidget {
     super.onSelectionChanged,
     super.onTapLink,
     super.onTapText,
+    super.forceStrutHeight,
     super.contextMenuBuilder,
     super.imageDirectory,
     super.blockSyntaxes,

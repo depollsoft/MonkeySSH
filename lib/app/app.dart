@@ -15,6 +15,7 @@ import '../domain/services/acp_lifecycle_service.dart';
 import '../domain/services/app_privacy_cover_service.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/background_ssh_service.dart';
+import '../domain/services/desktop_update_service.dart';
 import '../domain/services/home_screen_shortcut_service.dart';
 import '../domain/services/host_agent_features_service.dart';
 import '../domain/services/local_notification_service.dart';
@@ -24,6 +25,7 @@ import '../domain/services/settings_service.dart';
 import '../domain/services/ssh_service.dart';
 import '../domain/services/telemetry_service.dart';
 import '../domain/services/terminal_theme_service.dart';
+import '../presentation/providers/connection_attention_provider.dart';
 import '../presentation/shortcuts/app_shortcut_scope.dart';
 import '../presentation/widgets/display_fold.dart';
 import '../presentation/widgets/system_bottom_inset.dart';
@@ -213,6 +215,11 @@ class _BackgroundLifecycleBridgeState
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (supportsDesktopUpdates) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) ref.read(desktopUpdateServiceProvider);
+      });
+    }
     if (supportsNearbySync) {
       _nearbySyncSubscription = ref.listenManual(
         nearbySyncStartupProvider,
@@ -294,6 +301,15 @@ class _BackgroundLifecycleBridgeState
       },
       fireImmediately: true,
     );
+    if (BackgroundSshService.isSupported) {
+      ref.listenManual(backgroundWorkCountsProvider, (_, counts) {
+        unawaited(
+          ref
+              .read(activeSessionsProvider.notifier)
+              .updateBackgroundWork(counts),
+        );
+      }, fireImmediately: true);
+    }
     _removeExplicitAppCloseListener =
         BackgroundSshService.addExplicitAppCloseListener(() {
           if (!mounted) return;

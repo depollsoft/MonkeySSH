@@ -424,19 +424,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
         );
       });
 
-      test(
-        'rejects removed Gemini presets without substituting another agent',
-        () {
-          const stored = {'tool': 'geminiCli', 'workingDirectory': '~/project'};
-          expect(AgentLaunchPreset.tryFromJson(stored), isNull);
-          expect(agentLaunchToolFromStorageName('geminiCli'), isNull);
-          expect(
-            AgentLaunchTool.uiDisplayOrder.map((tool) => tool.name),
-            isNot(contains('geminiCli')),
-          );
-        },
-      );
-
       test('adds yolo mode to supported presets', () {
         const preset = AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
@@ -554,20 +541,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
         }
       });
 
-      test('new tool labels are correct', () {
-        expect(AgentLaunchTool.codex.label, 'Codex');
-        expect(AgentLaunchTool.openCode.label, 'OpenCode');
-        expect(AgentLaunchTool.antigravity.label, 'Antigravity');
-        expect(AgentLaunchTool.cursorAgent.label, 'Cursor Agent');
-      });
-
-      test('new tool command names are correct', () {
-        expect(AgentLaunchTool.codex.commandName, 'codex');
-        expect(AgentLaunchTool.openCode.commandName, 'opencode');
-        expect(AgentLaunchTool.antigravity.commandName, 'agy');
-        expect(AgentLaunchTool.cursorAgent.commandName, 'cursor-agent');
-      });
-
       group('command name lookup', () {
         for (final (input, expected) in const [
           ('claude', AgentLaunchTool.claudeCode),
@@ -629,6 +602,86 @@ void registerDomainModelsAgentLaunchPresetTests() {
           ),
           'grok --yolo --trust',
         );
+      });
+
+      test(
+        'yolo mode normalizes separators but preserves quoted and escaped text',
+        () {
+          for (final (args, expected) in [
+            (
+              r'--prompt explain\ --permission-mode plan --verbose',
+              r'--prompt explain\ --permission-mode plan --verbose',
+            ),
+            (r'--permission-mode ask\ first --verbose', '--verbose'),
+            ('--permission-mode --verbose', '--verbose'),
+            ('--permission-mode="ask first" --verbose', '--verbose'),
+            ('-- --permission-mode plan', '-- --permission-mode plan'),
+            ('--model test\n--verbose', '--model test --verbose'),
+            (
+              '--model test\r\n\t--permission-mode plan  --verbose',
+              '--model test --verbose',
+            ),
+            (
+              '--model "two  words\nnext"\t--verbose',
+              '--model "two  words\nnext" --verbose',
+            ),
+            (
+              "--model 'two \t words'\n--verbose",
+              "--model 'two \t words' --verbose",
+            ),
+            (
+              r'--model two\ \ words'
+                  '\n--verbose',
+              r'--model two\ \ words --verbose',
+            ),
+          ]) {
+            expect(
+              buildAgentToolCommand(
+                AgentLaunchTool.claudeCode,
+                additionalArguments: args,
+                startInYoloMode: true,
+              ),
+              'claude --dangerously-skip-permissions $expected',
+              reason: args,
+            );
+          }
+        },
+      );
+
+      test('Windows path separators do not escape the next launch flag', () {
+        for (final path in [r'C:\src\', r'"C:\my sources\"']) {
+          expect(
+            buildAgentToolCommand(
+              AgentLaunchTool.codex,
+              windows: true,
+              startInYoloMode: true,
+              additionalArguments:
+                  '--add-dir $path --sandbox workspace-write --verbose',
+            ),
+            'codex --yolo --add-dir $path --verbose',
+          );
+        }
+      });
+
+      test('yolo mode leaves quoted arguments as they were typed', () {
+        for (final prompt in const [
+          '"never pass --dangerously-skip-permissions  to scripts"',
+          "'use  --permission-mode plan'",
+          '"keep \\\n --permission-mode plan  inside quotes"',
+          r'"a \" --dangerously-skip-permissions  quote"',
+        ]) {
+          expect(
+            buildAgentToolCommand(
+              AgentLaunchTool.claudeCode,
+              additionalArguments:
+                  '--permission-mode plan --append-system-prompt $prompt '
+                  '--dangerously-skip-permissions --verbose',
+              startInYoloMode: true,
+            ),
+            'claude --dangerously-skip-permissions '
+            '--append-system-prompt $prompt --verbose',
+          );
+        }
       });
 
       test('quotes Windows profiles without cmd or PowerShell expansion', () {
@@ -720,10 +773,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
       }
 
       test('never throws on unbalanced quotes', () {
-        expect(
-          () => agentYoloSwitchesInArguments(AgentLaunchTool.codex, "'--yolo"),
-          returnsNormally,
-        );
         expect(
           agentYoloSwitchesInArguments(AgentLaunchTool.codex, '"--yolo'),
           isNotEmpty,

@@ -1,12 +1,12 @@
 import Foundation
 import Security
 
-/// The keychain item the app writes and the notification service extension
-/// reads: the push device key and the host labels, as JSON
-/// (`PushNotificationContext`). Compiled into both targets.
+/// The app writes the device key, host labels and preferences here. The
+/// notification service and Live Activity extensions read the same JSON
+/// (`PushNotificationContext`).
 ///
 /// It lives in the shared access group `<AppIdentifierPrefix><app bundle id>.push`,
-/// which both targets list in `keychain-access-groups`. Each target names it in
+/// which all three targets list in `keychain-access-groups`. Each target names it in
 /// Info.plist (`MonkeySSHPushKeychainGroup`) because the extension's own bundle
 /// id differs from the app's.
 enum PushNotificationContextKeychain {

@@ -391,6 +391,34 @@ func (c *controlClient) restartWindowAsync(s *muxServer, request controlMessage)
 
 var startAcpBridgeForReplace = startAcpBridgeInProcess
 
+// replacementAcpWindowName preserves custom window names across in-place
+// replacements while updating default provider labels on a cross-provider
+// handoff (for example, "Claude Code" -> "Codex").
+func replacementAcpWindowName(
+	oldName string,
+	oldProviderID string,
+	oldBridgeProvider string,
+	nextProvider string,
+	crossProvider bool,
+) string {
+	trimmed := strings.TrimSpace(oldName)
+	if trimmed == "" {
+		return nextProvider
+	}
+	if !crossProvider {
+		return oldName
+	}
+	if strings.TrimSpace(oldBridgeProvider) != "" &&
+		strings.EqualFold(trimmed, strings.TrimSpace(oldBridgeProvider)) {
+		return nextProvider
+	}
+	if tool := nativeAgentToolForProvider(oldProviderID); tool != "" &&
+		agentPushTitleSuppressed(tool, strings.ToLower(trimmed)) {
+		return nextProvider
+	}
+	return oldName
+}
+
 // replaceAcpBridgeWindow stops replaceBridgeID and starts a fresh ACP bridge
 // in the same window slot without allowing zero-window idle shutdown.
 func (c *controlClient) replaceAcpBridgeWindow(
@@ -409,16 +437,36 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		return true, err
 	}
 
+	var (
+		oldBridgeInfo    acpBridgeInfo
+		hasOldBridgeInfo bool
+	)
+	if info, err := acpBridgeStatus(replaceBridgeID); err == nil {
+		oldBridgeInfo = info
+		hasOldBridgeInfo = true
+	}
+
+	s.mu.Lock()
+	var oldWindowProviderID string
+	for _, candidate := range s.windows {
+		if !candidate.closed && candidate.nativeAcpBridgeID == replaceBridgeID {
+			oldWindowProviderID = candidate.nativeAcpProviderID
+			break
+		}
+	}
+	s.mu.Unlock()
+
 	// The session is held from before the old agent stops until the new one
 	// answers. A client that sees its agent stop and starts another for the
 	// session waits for this restart, and is given the bridge it started.
+	// Never carry a session id across providers on a handoff.
 	sessionID := strings.TrimSpace(request.ResumeSessionID)
-	if sessionID == "" {
+	crossProvider := (oldWindowProviderID != "" && oldWindowProviderID != request.ProviderID) ||
+		(hasOldBridgeInfo && oldBridgeInfo.ProviderID != "" && oldBridgeInfo.ProviderID != request.ProviderID)
+	if sessionID == "" && hasOldBridgeInfo && !crossProvider {
 		// A client that predates naming the session restarts the one the
 		// old bridge has.
-		if info, err := acpBridgeStatus(replaceBridgeID); err == nil {
-			sessionID = info.SessionID
-		}
+		sessionID = oldBridgeInfo.SessionID
 	}
 	existing, started, err := claimAcpSessionStart(ctx, request.ProviderID, sessionID, replaceBridgeID)
 	if err != nil {
@@ -429,6 +477,9 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		// Another restart of this chat finished first, and its bridge is
 		// the one to use.
 		return true, c.sendAcpBridgeStarted(s, request, existing.ID, s.nativeAcpWindowID(existing.ID), true)
+	}
+	if err := preflightAcpReplacement(ctx, request.ProviderID); err != nil {
+		return true, err
 	}
 
 	s.mu.Lock()
@@ -458,16 +509,34 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	s.replacingBridges[replaceBridgeID] = struct{}{}
 	var oldWindowID string
 	var oldWindowName string
+	var oldOrchestratorMcpDisable bool
 	// A notification sent for the bridge being replaced has to keep opening
 	// this chat, which gets a new bridge and a new window id.
 	retiredBridgeIDs := []string{replaceBridgeID}
 	reservedPendingStart := false
+	muxSession := s.session
+	muxSocket := s.socketPath
 	if oldWindow != nil {
-		retiredBridgeIDs = previousNativeAcpBridgeIDs(oldWindow.nativeAcpPreviousBridgeIDs, replaceBridgeID, "")
+		if oldWindow.nativeAcpProviderID != "" {
+			oldWindowProviderID = oldWindow.nativeAcpProviderID
+			crossProvider = oldWindowProviderID != request.ProviderID
+		}
+		if !crossProvider {
+			retiredBridgeIDs = previousNativeAcpBridgeIDs(oldWindow.nativeAcpPreviousBridgeIDs, replaceBridgeID, "")
+		} else {
+			retiredBridgeIDs = nil
+		}
 		oldWindow.closing = true
 		oldWindow.restarting = true
 		oldWindowID = oldWindow.id
-		oldWindowName = firstNonEmptyString(oldWindow.name, request.Provider)
+		oldOrchestratorMcpDisable = oldWindow.orchestratorMcpDisabled
+		oldWindowName = replacementAcpWindowName(
+			oldWindow.name,
+			oldWindowProviderID,
+			oldBridgeInfo.Provider,
+			request.Provider,
+			crossProvider,
+		)
 		s.pendingWindowStarts.Add(1)
 		s.pendingWindowStartCount++
 		reservedPendingStart = true
@@ -483,42 +552,100 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		defer s.releasePendingStartReservation()
 	}
 
-	// Confirm the old bridge has stopped before retiring its window or starting
-	// a replacement, so two provider processes never contend for session files
-	// or locks and a failed stop leaves the existing window retryable.
-	if err := stopNativeAcpBridgeForWindow(replaceBridgeID); err != nil {
-		if oldWindow != nil {
-			exited := false
-			s.mu.Lock()
-			if current := s.windowByIDLocked(oldWindowID); current == oldWindow && !current.closed {
-				current.restarting = false
-				current.closing = false
-				exited = current.exitedDuringRestart
-				current.exitedDuringRestart = false
-			}
-			s.mu.Unlock()
-			if exited {
-				s.markWindowClosed(oldWindowID)
-			}
+	rollbackOldWindow := func() {
+		if oldWindow == nil {
+			return
 		}
-		return true, fmt.Errorf("stop native ACP bridge: %w", err)
+		exited := false
+		s.mu.Lock()
+		if current := s.windowByIDLocked(oldWindowID); current == oldWindow && !current.closed {
+			current.restarting = false
+			current.closing = false
+			exited = current.exitedDuringRestart
+			current.exitedDuringRestart = false
+		}
+		s.mu.Unlock()
+		if exited {
+			s.markWindowClosed(oldWindowID)
+		}
 	}
 
+	disableChildOrchestrator := oldOrchestratorMcpDisable ||
+		(request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp)
+
+	// On a cross-provider handoff starting a fresh session, start the target
+	// provider before stopping or retiring the outgoing window so a launch
+	// failure leaves the existing chat intact. Two different providers do not
+	// contend on session files or locks. Confirm outgoing bridge shutdown
+	// before retiring the outgoing window so a failed stop also leaves the
+	// existing window retryable and never orphans a running provider.
+	startBeforeStop := crossProvider && sessionID == "" && oldWindow != nil
+
 	var (
-		hasOldWindow              bool
-		oldOrder                  uint64
-		oldPinned                 bool
-		oldOrchestratorMcpDisable bool
-		wasActive                 bool
-		oldProc                   muxProcess
-		oldPty                    muxPty
+		bridge       *acpBridge
+		bridgeID     string
+		windowArgs   []string
+		hasOldWindow bool
+		oldOrder     uint64
+		oldPinned    bool
+		wasActive    bool
+		oldProc      muxProcess
+		oldPty       muxPty
 	)
+
+	if startBeforeStop {
+		startCtx, startCancel := context.WithTimeout(ctx, acpBridgeStartTimeout)
+		defer startCancel()
+		bridge, err = startAcpBridgeForReplace(
+			startCtx,
+			request.ProviderID,
+			request.Provider,
+			request.Command,
+			request.Cwd,
+			func(bridge *acpBridge) {
+				acpBridgeForChat(sessionID)(bridge)
+				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				if disableChildOrchestrator {
+					bridge.setDisableChildOrchestratorMcp(true)
+				}
+			},
+		)
+		if err != nil {
+			rollbackOldWindow()
+			return true, err
+		}
+		bridgeID = bridge.id
+		s.trackInProcessAcpBridge(bridge)
+		windowArgs, err = nativeAcpWindowArguments(bridgeID)
+		if err != nil {
+			_ = stopNativeAcpBridgeForWindow(bridgeID)
+			rollbackOldWindow()
+			return true, errors.New("unable to create native agent window")
+		}
+		if err := stopNativeAcpBridgeForWindow(replaceBridgeID); err != nil {
+			_ = stopNativeAcpBridgeForWindow(bridgeID)
+			rollbackOldWindow()
+			return true, fmt.Errorf("stop native ACP bridge: %w", err)
+		}
+	} else {
+		// Confirm the old bridge has stopped before retiring its window or starting
+		// a replacement, so two provider processes never contend for session files
+		// or locks and a failed stop leaves the existing window retryable.
+		if err := stopNativeAcpBridgeForWindow(replaceBridgeID); err != nil {
+			rollbackOldWindow()
+			return true, fmt.Errorf("stop native ACP bridge: %w", err)
+		}
+	}
+
 	if oldWindow != nil {
 		s.attachMu.Lock()
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			s.attachMu.Unlock()
+			if bridgeID != "" {
+				_ = stopNativeAcpBridgeForWindow(bridgeID)
+			}
 			return true, errServerClosed
 		}
 		if current := s.windowByIDLocked(oldWindowID); current == oldWindow && !current.closed {
@@ -527,7 +654,13 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			oldPinned = current.pinned
 			oldOrchestratorMcpDisable = current.orchestratorMcpDisabled
 			wasActive = s.activeID == current.id
-			oldWindowName = firstNonEmptyString(current.name, request.Provider)
+			oldWindowName = replacementAcpWindowName(
+				current.name,
+				oldWindowProviderID,
+				oldBridgeInfo.Provider,
+				request.Provider,
+				crossProvider,
+			)
 			oldProc = current.proc
 			oldPty = current.pty
 			s.retireWindowLocked(current)
@@ -549,44 +682,46 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		}
 	}
 
-	s.mu.Lock()
-	muxSession := s.session
-	muxSocket := s.socketPath
-	s.mu.Unlock()
-	disableChildOrchestrator := oldOrchestratorMcpDisable ||
+	disableChildOrchestrator = oldOrchestratorMcpDisable ||
 		(request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp)
 
-	startCtx, startCancel := context.WithTimeout(ctx, acpBridgeStartTimeout)
-	defer startCancel()
-	bridge, err := startAcpBridgeForReplace(
-		startCtx,
-		request.ProviderID,
-		request.Provider,
-		request.Command,
-		request.Cwd,
-		func(bridge *acpBridge) {
-			acpBridgeForChat(sessionID)(bridge)
-			bridge.setOrchestratorContext(muxSession, muxSocket, "")
-			if disableChildOrchestrator {
-				bridge.setDisableChildOrchestratorMcp(true)
+	if bridge == nil {
+		// Once the old agent has stopped, finish the restart even if the requesting
+		// client disconnects. Otherwise the chat would lose its window.
+		startCtx, startCancel := context.WithTimeout(context.Background(), acpBridgeStartTimeout)
+		defer startCancel()
+		bridge, err = startAcpBridgeForReplace(
+			startCtx,
+			request.ProviderID,
+			request.Provider,
+			request.Command,
+			request.Cwd,
+			func(bridge *acpBridge) {
+				acpBridgeForChat(sessionID)(bridge)
+				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				if disableChildOrchestrator {
+					bridge.setDisableChildOrchestratorMcp(true)
+				}
+			},
+		)
+		if err != nil {
+			if hasOldWindow {
+				s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
 			}
-		},
-	)
-	if err != nil {
-		if hasOldWindow {
-			s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+			return true, err
 		}
-		return true, err
-	}
-	bridgeID := bridge.id
-	s.trackInProcessAcpBridge(bridge)
-	windowArgs, err := nativeAcpWindowArguments(bridgeID)
-	if err != nil {
-		_ = stopNativeAcpBridgeForWindow(bridgeID)
-		if hasOldWindow {
-			s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		bridgeID = bridge.id
+		s.trackInProcessAcpBridge(bridge)
+		windowArgs, err = nativeAcpWindowArguments(bridgeID)
+		if err != nil {
+			_ = stopNativeAcpBridgeForWindow(bridgeID)
+			if hasOldWindow {
+				s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+			}
+			return true, errors.New("unable to create native agent window")
 		}
-		return true, errors.New("unable to create native agent window")
+	} else if disableChildOrchestrator {
+		bridge.setDisableChildOrchestratorMcp(true)
 	}
 	options := createWindowOptions{
 		name:                  firstNonEmptyString(oldWindowName, request.Provider),
@@ -620,6 +755,10 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		s.updateNativeAcpSessionID(window.id, bridgeID, sessionID)
 	}); initialSessionID != "" {
 		s.seedNativeAcpSessionID(window.id, bridgeID, initialSessionID)
+	} else if validAcpSessionID(sessionID) {
+		// The client that asked loads the session. When it has gone, others
+		// find here which conversation the window holds.
+		s.seedNativeAcpSessionID(window.id, bridgeID, sessionID)
 	}
 	return true, c.sendAcpBridgeStarted(s, request, bridgeID, window.id, false)
 }

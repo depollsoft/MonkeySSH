@@ -678,29 +678,32 @@ func formatHandoffOptionList(models []handoffModelOption, currentID string, limi
 
 func findHandoffConfigOptionCurrent(options []json.RawMessage, optionID string) (strVal string, boolVal bool, isBool bool, found bool) {
 	for _, raw := range options {
-		var opt struct {
-			ID           string          `json:"id"`
-			ConfigID     string          `json:"configId"`
-			CurrentValue json.RawMessage `json:"currentValue"`
+		if id, strVal, boolVal, isBool, ok := handoffConfigOptionCurrent(raw); ok && id == optionID {
+			return strVal, boolVal, isBool, true
 		}
-		if json.Unmarshal(raw, &opt) != nil {
-			continue
-		}
-		id := cmp.Or(strings.TrimSpace(opt.ConfigID), strings.TrimSpace(opt.ID))
-		if id != optionID {
-			continue
-		}
-		var b bool
-		if json.Unmarshal(opt.CurrentValue, &b) == nil {
-			return "", b, true, true
-		}
-		var s string
-		if json.Unmarshal(opt.CurrentValue, &s) == nil {
-			return s, false, false, true
-		}
-		return "", false, false, true
 	}
 	return "", false, false, false
+}
+
+// handoffConfigOptionCurrent returns the id and the current value of one
+// option an agent reported.
+func handoffConfigOptionCurrent(raw json.RawMessage) (id string, strVal string, boolVal bool, isBool bool, ok bool) {
+	var opt struct {
+		ID           string          `json:"id"`
+		ConfigID     string          `json:"configId"`
+		CurrentValue json.RawMessage `json:"currentValue"`
+	}
+	if json.Unmarshal(raw, &opt) != nil {
+		return "", "", false, false, false
+	}
+	id = cmp.Or(strings.TrimSpace(opt.ConfigID), strings.TrimSpace(opt.ID))
+	if json.Unmarshal(opt.CurrentValue, &boolVal) == nil {
+		return id, "", boolVal, true, true
+	}
+	if json.Unmarshal(opt.CurrentValue, &strVal) != nil {
+		strVal = ""
+	}
+	return id, strVal, false, false, true
 }
 
 // currentModelLabelLocked returns the human-readable name (or id) of the
@@ -791,6 +794,9 @@ func (s *handoffBridgeState) observeHandoffSessionUpdate(task *handoffTask, para
 		task.observedModeSeq++
 		if task.sessionOpts.hasLegacyModes {
 			task.sessionOpts.legacyMode = reported
+		}
+		if spec := task.sessionOpts.modeSpec(); spec.optionID != "" {
+			task.sessionOpts.setSelectCurrent(spec.optionID, reported)
 		}
 		wakeLocked()
 		s.mu.Unlock()
@@ -1191,7 +1197,6 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 	}
 	s.mu.Lock()
 	task.sessionOpts.setSelectCurrent(spec.optionID, cmp.Or(reported, targetID))
-	s.recordKnownOptionsLocked(task.agent.ID, task.sessionOpts)
 	s.mu.Unlock()
 	return ""
 }
@@ -1253,7 +1258,6 @@ func (s *handoffBridgeState) applyHandoffBoolConfigOption(
 	}
 	s.mu.Lock()
 	task.sessionOpts.setBoolCurrent(opt.id, targetBool)
-	s.recordKnownOptionsLocked(task.agent.ID, task.sessionOpts)
 	s.mu.Unlock()
 	return ""
 }

@@ -522,6 +522,8 @@ class MacosFastfileDeliveryTest < Minitest::Test
     assert_includes build_call[:xcargs], 'PRODUCT_BUNDLE_IDENTIFIER=xyz.depollsoft.monkeyssh.private'
     assert_includes build_call[:xcargs], 'APP_DISPLAY_NAME=MonkeySSH'
     refute_includes build_call[:xcargs], 'PRODUCT_NAME='
+    # Where `flutter build macos` puts them and CI caches them.
+    assert_equal '../build/macos/SourcePackages', build_call[:cloned_source_packages_path]
   end
 
   def test_beta_writes_followup_metadata_and_uploads_to_osx_testflight

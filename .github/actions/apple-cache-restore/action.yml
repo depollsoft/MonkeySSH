@@ -22,6 +22,9 @@ inputs:
   restore-build:
     description: Restore resolved Swift packages and compilation cache
     default: 'true'
+  restore-compilation:
+    description: Restore the compilation cache along with the resolved packages
+    default: 'true'
 outputs:
   swiftpm-hit:
     description: Whether the SwiftPM download key matched exactly
@@ -80,7 +83,7 @@ runs:
 
     - name: Restore Apple compilation cache
       id: compilation
-      if: inputs.phase == 'build' && inputs.restore-build == 'true'
+      if: inputs.phase == 'build' && inputs.restore-build == 'true' && inputs.restore-compilation == 'true'
       uses: actions/cache/restore@v6.1.0
       with:
         path: ~/Library/Caches/monkeyssh-xcode

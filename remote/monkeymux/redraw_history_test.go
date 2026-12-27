@@ -833,7 +833,7 @@ func TestRedrawPauseResumingMidKittyChunkDoesNotInjectSyncEndMarker(t *testing.T
 		// split by ESC[?9002l.
 		ellipsis := "\u2026"
 		head := []byte("\x1b[2J\x1b[HßGit" + ellipsis[:2])
-		wrapped := wrapSynchronizedTerminalOutputBeforeIncompleteApc(nil, head, 0)
+		wrapped := wrapSynchronizedTerminalOutputBeforeIncompleteSequence(nil, head, 0)
 		combined := append(wrapped, ellipsis[2:]...)
 		want := string(terminalSynchronizedOutputBegin) +
 			"\x1b[2J\x1b[HßGit" +
@@ -841,6 +841,90 @@ func TestRedrawPauseResumingMidKittyChunkDoesNotInjectSyncEndMarker(t *testing.T
 			ellipsis
 		if string(combined) != want {
 			t.Fatalf("UTF-8 stream corrupted by sync end marker: got %q, want %q", combined, want)
+		}
+	})
+}
+
+func TestRedrawPauseEndMarkerStaysOutOfCutEscapeSequence(t *testing.T) {
+	t.Parallel()
+	const painted = "\x1b[2J\x1b[Hcafé"
+	for _, tc := range []struct {
+		name string
+		// complete is what must stay whole; cut is where the pause ends in it.
+		complete string
+		cut      int
+	}{
+		{"lone ESC", "\x1b[1m", 1},
+		{"CSI introducer", "\x1b[1m", 2},
+		{"CSI parameters", "\x1b[38;5;125m", 6},
+		{"C1 CSI", "\x9b38;5;125m", 4},
+		{"character set", "\x1b(0", 2},
+		{"DCS", "\x1bP1$r0m\x1b\\", 5},
+		{"OSC title", "\x1b]2;build\x07", 6},
+		{"OSC inside a character", "\x1b]2;café\x07", 8},
+		{"OSC inside its terminator", "\x1b]2;build\x1b\\", 10},
+		{"after an aborted APC", "\x1b_Gm=1;AAAA\x1b[38;5;125m", 18},
+		{"after a DCS that a bell ended", "\x1bPq\x07\x1b[38;5;125m", 9},
+		{"PM through a bell", "\x1b^hidden\x07more\x1b\\", 10},
+		{"C1 SOS through a bell", "\x98hidden\x07more\x9c", 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			head, tail := tc.complete[:tc.cut], tc.complete[tc.cut:]
+			got := string(wrapSynchronizedTerminalOutputBeforeIncompleteSequence(
+				nil,
+				[]byte(painted+head),
+				0,
+			)) + tail
+			complete, before := tc.complete, painted
+			if start := strings.LastIndex(head, "\x1b["); start > 0 {
+				// The aborted sequence was over before the cut one began.
+				before += complete[:start]
+				complete = complete[start:]
+			}
+			want := string(terminalSynchronizedOutputBegin) + before +
+				string(terminalSynchronizedOutputEnd) + complete
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		})
+	}
+
+	t.Run("aborted escapes before a privacy string", func(t *testing.T) {
+		for _, aborted := range []string{"\x1b[38;", "\x1b", "\x1b("} {
+			for _, start := range []string{"\x1b^", "\x1bX"} {
+				hidden := start + "hidden\a" + "more"
+				head := painted + aborted
+				got := wrapSynchronizedTerminalOutputBeforeIncompleteSequence(nil, []byte(head+hidden), 0)
+				want := string(terminalSynchronizedOutputBegin) + head + string(terminalSynchronizedOutputEnd) + hidden
+				if string(got) != want {
+					t.Errorf("after %q, got %q, want %q", aborted, got, want)
+				}
+			}
+		}
+	})
+
+	t.Run("resuming a paused window", func(t *testing.T) {
+		server := newMuxServerWithSize("test", 120, 40)
+		window := &muxWindow{id: "@2", index: 1, agentTool: "copilot"}
+		window.appendHistoryLocked([]byte("\x1b[?1049h\x1b[2J\x1b[Hcopilot"))
+		server.windows = []*muxWindow{{id: "@1"}, window}
+		server.activeID = "@1"
+		primary := &recordingConn{}
+		registerTestAttachClient(t, server, primary, "phone", 120, 40)
+		selectWindowHoldingRedraw(t, server, window)
+
+		server.handleWindowOutput(window.id, []byte("\x1b[2J\x1b[Hplain \x1b[38;5"))
+		server.mu.Lock()
+		generation := window.redrawForwardingGeneration
+		server.mu.Unlock()
+		server.resumePausedAttachForwarding(window.id, generation)
+		waitForTestAttachWrites(t, server)
+		server.handleWindowOutput(window.id, []byte(";125mcolored"))
+		waitForTestAttachWrites(t, server)
+
+		got := primary.String()
+		if !strings.Contains(got, "\x1b[38;5;125mcolored") {
+			t.Fatalf("the end marker cut the color sequence; got tail %q", got[max(0, len(got)-160):])
 		}
 	})
 }

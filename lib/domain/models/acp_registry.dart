@@ -1,6 +1,7 @@
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
+import '../services/windows_remote_powershell.dart';
 import 'acp_provider.dart';
 import 'agent_catalog.dart';
 
@@ -1178,11 +1179,11 @@ String _buildWindowsPowerShellBinaryInstallCommand({
       'Unsupported Windows archive format. Only .zip archives are supported.',
     );
   }
-  final quotedId = _powershellSingleQuote(safeId);
-  final quotedVersion = _powershellSingleQuote(safeVersion);
-  final quotedArchive = _powershellSingleQuote(archiveUrl);
+  final quotedId = powerShellSingleQuote(safeId);
+  final quotedVersion = powerShellSingleQuote(safeVersion);
+  final quotedArchive = powerShellSingleQuote(archiveUrl);
   final windowsCmd = safeCmd.replaceAll('/', r'\');
-  final quotedCmd = _powershellSingleQuote(windowsCmd);
+  final quotedCmd = powerShellSingleQuote(windowsCmd);
 
   final buffer = StringBuffer()
     ..writeln('& {')
@@ -1219,7 +1220,7 @@ String _buildWindowsPowerShellBinaryInstallCommand({
     ..writeln('  }');
 
   if (expectedSha256 != null) {
-    final quotedSha256 = _powershellSingleQuote(expectedSha256);
+    final quotedSha256 = powerShellSingleQuote(expectedSha256);
     buffer
       ..writeln('  \$expected = $quotedSha256')
       ..writeln(
@@ -1308,9 +1309,6 @@ String _buildWindowsPowerShellBinaryInstallCommand({
 }
 
 String _posixSingleQuote(String value) => "'${value.replaceAll("'", r"'\''")}'";
-
-String _powershellSingleQuote(String value) =>
-    "'${value.replaceAll("'", "''")}'";
 
 Map<String, Object?> _expectJsonObject(Object? json, String label) {
   if (json is! Map || json.keys.any((key) => key is! String)) {
