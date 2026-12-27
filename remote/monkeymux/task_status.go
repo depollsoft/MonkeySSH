@@ -40,7 +40,7 @@ type windowTask struct {
 	Input     uint64 `json:"input,omitempty"`
 	// A terminal can return to its shell or start a different agent.
 	processGroup int
-	// Bounded by wheelReportPrefixLen. Kept only until the next input.
+	// Bounded by mouseReportPrefixLen. Kept only until the next input.
 	inputPrefix string
 	// The wheel timer for this prefix, even if the mouse mode changes.
 	inputFlushGen int
@@ -164,12 +164,14 @@ func (t *windowTask) inputResumes(data []byte) bool {
 			data = data[3:]
 			continue
 		}
-		if wheelReportPrefixLen(data) > 0 {
+		if mouseReportPrefixLen(data, true) > 0 {
 			t.inputPrefix = string(data)
 			return false
 		}
-		n, _, button := wheelReport(data)
-		if n == 0 || button < 0 {
+		// Scrolling in any direction is passive, with or without modifiers.
+		n, _, button := mouseReport(data, true)
+		base := button &^ (4 | 8 | 16)
+		if n == 0 || base < 64 || base > 67 {
 			return true
 		}
 		data = data[n:]

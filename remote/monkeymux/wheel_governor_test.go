@@ -216,6 +216,7 @@ func TestWheelGovernorUnrecognizedReports(t *testing.T) {
 		"\x1b[M" + string([]byte{32, 40, 50}),
 		"\x1b[M" + string([]byte{32 + 32, 40, 50}),
 		"\x1b[<999999999999999999999999;1;2M", "\x1b[<64;;2M",
+		"\x1b[<66;1;1M", "\x1b[<67;1;1M", "\x1b[96;1;1M",
 		"\x1b[A", "\x1bOP",
 	} {
 		g := wheelGovernor{profile: agentRegistry["antigravity"].wheelProfile}
@@ -694,7 +695,7 @@ func TestTaskInputPrefixExpiry(t *testing.T) {
 				}
 				return clock.timers[count]
 			}
-			for _, tail := range []string{"[I", "[O", "[<64;12;34M"} {
+			for _, tail := range []string{"[I", "[O", "[<64;12;34M", "[<66;1;1M", "[96;1;1M"} {
 				stale := escape()
 				write(tail)
 				stale.action()

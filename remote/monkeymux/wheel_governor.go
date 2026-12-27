@@ -287,6 +287,12 @@ func (g *wheelGovernor) takeOpaque(data []byte) []byte {
 // still-incomplete prefix of an SGR or X10 wheel report, and 0 otherwise. The
 // length bound keeps a malformed run from buffering without end.
 func wheelReportPrefixLen(data []byte) int {
+	return mouseReportPrefixLen(data, false)
+}
+
+// Only task input also recognizes URXVT. The governor must never buffer
+// ordinary numeric CSI input in anticipation of an ungoverned report.
+func mouseReportPrefixLen(data []byte, includeURXVT bool) int {
 	const maxWheelReport = 32
 	if len(data) == 0 || len(data) > maxWheelReport || data[0] != 0x1b {
 		return 0
@@ -306,7 +312,11 @@ func wheelReportPrefixLen(data []byte) int {
 			return len(data)
 		}
 		return 0
-	case '<': // SGR: ESC [ < digits and semicolons, closed by M or m.
+	default:
+		// SGR starts with '<'. URXVT starts directly with the button.
+		if data[2] != '<' && !(includeURXVT && data[2] >= '0' && data[2] <= '9') {
+			return 0
+		}
 		for i := 3; i < len(data); i++ {
 			if c := data[i]; c == 'M' || c == 'm' {
 				return 0 // A closed, hence complete, report.
@@ -315,8 +325,6 @@ func wheelReportPrefixLen(data []byte) int {
 			}
 		}
 		return len(data)
-	default:
-		return 0
 	}
 }
 
@@ -326,6 +334,16 @@ func wheelReportPrefixLen(data []byte) int {
 // An incomplete trailing report is reported by wheelReportPrefixLen and held by
 // process; wheelReport itself just consumes the remaining bytes.
 func wheelReport(data []byte) (length, buttonOffset, button int) {
+	length, buttonOffset, button = mouseReport(data, false)
+	if base := button &^ (4 | 8 | 16); base != 64 && base != 65 {
+		button = -1
+	}
+	return
+}
+
+// mouseReport decodes a press without limiting it to the vertical wheel
+// buttons the governor can accelerate. Releases return button -1.
+func mouseReport(data []byte, includeURXVT bool) (length, buttonOffset, button int) {
 	button = -1
 	if len(data) < 3 || data[0] != 0x1b || data[1] != '[' {
 		return
@@ -337,8 +355,15 @@ func wheelReport(data []byte) (length, buttonOffset, button int) {
 		}
 		length, buttonOffset = 6, 3
 		button = int(data[3]) - 32
-	case '<':
+	default:
 		cursor := 3
+		urxvt := data[2] != '<'
+		if urxvt {
+			if !includeURXVT || data[2] < '0' || data[2] > '9' {
+				return
+			}
+			cursor = 2
+		}
 		for field := 0; field < 3; field++ {
 			start := cursor
 			for cursor < len(data) && data[cursor] >= '0' && data[cursor] <= '9' {
@@ -354,6 +379,9 @@ func wheelReport(data []byte) (length, buttonOffset, button int) {
 				parsed, err := strconv.Atoi(string(data[start:cursor]))
 				if err != nil {
 					return 0, 0, -1
+				}
+				if urxvt {
+					parsed -= 32
 				}
 				button, buttonOffset = parsed, cursor-1
 			}
@@ -372,11 +400,6 @@ func wheelReport(data []byte) (length, buttonOffset, button int) {
 				length = cursor + 1
 			}
 		}
-	default:
-		return
-	}
-	if base := button &^ (4 | 8 | 16); base != 64 && base != 65 {
-		button = -1
 	}
 	return
 }
