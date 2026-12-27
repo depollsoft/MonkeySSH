@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:markdown/markdown.dart' as md;
 
 import 'acp_markdown_data_images.dart';
@@ -174,9 +176,10 @@ typedef AcpMarkdownFencePart = ({
   String Function()? fullCode,
 });
 
-// An otherwise inline tag may start a raw block immediately after a
-// completed HTML block. The last line alone cannot tell us that.
-typedef _HtmlContext = ({AcpHtmlBlock? active, bool justEnded});
+// A tag such as <span> can open a raw block but cannot interrupt a
+// paragraph. Remember where the surrounding block can have started even
+// when the tag is the first line after an incremental checkpoint.
+typedef _HtmlContext = ({AcpHtmlBlock? active, int blockStart});
 
 /// Cached segmentation result that supports O(tail) incremental updates when
 /// text is appended to a streaming Markdown message.
@@ -366,7 +369,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
         safeFenceMarker: null,
         safeFenceOpening: null,
         safeTableHeader: null,
-        safeHtmlBlock: (active: null, justEnded: false),
+        safeHtmlBlock: (active: null, blockStart: 0),
         sourceVersion: sourceVersion,
         continuations: const {},
       );
@@ -382,7 +385,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       initialFenceMarker: null,
       initialFenceOpening: null,
       initialTableHeader: null,
-      initialHtmlBlock: (active: null, justEnded: false),
+      initialHtmlBlock: (active: null, blockStart: 0),
       sourceVersion: sourceVersion,
       continuations: {},
     );
@@ -457,35 +460,39 @@ bool _interruptsBlock(String line) {
   return md.BlockSyntax.isAtBlockEnd(parser);
 }
 
-// HTML such as <span> can open a block after a blank line but cannot
-// interrupt a table or paragraph. Look at the original line before the
-// potential opener, including when the splitter resumes at a checkpoint.
 bool _startsHtml(
   String source,
   int offset,
   String line, {
   required bool inTable,
-  required bool afterHtml,
+  required int blockStart,
 }) {
   if (!const md.HtmlBlockSyntax().pattern.hasMatch(line.trimRight())) {
     return false;
   }
-  if (afterHtml || _interruptsBlock(line)) return true;
+  if (_interruptsBlock(line)) return true;
   if (inTable) return false;
-  if (offset < 2) return true;
-  final previous = source.substring(
-    source.lastIndexOf('\n', offset - 2) + 1,
-    offset - 1,
-  );
-  if (previous.trim().isEmpty) return true;
-  if (!_interruptsBlock(previous)) return false;
-  // A list marker starts a block, but the tag can still be inline content
-  // of that list item. The renderer emits raw HTML blocks as text nodes.
-  if (acpMarkdownFenceAfterLine(previous, null) != null) return true;
-  final blocks = md.Document(
-    blockSyntaxes: const [md.HorizontalRuleSyntax()],
-    extensionSet: md.ExtensionSet.gitHubFlavored,
-  ).parseLines([previous.trimRight(), line.trimRight()]);
+  if (offset == blockStart) return true;
+
+  // The last line alone cannot distinguish indented code from a lazy
+  // paragraph continuation, or a setext underline from ordinary text.
+  // Let the renderer classify the block, without parsing inline content.
+  // Bound the lookback to one render budget in long unbroken paragraphs.
+  // Treat a truncated first line as prose so it cannot invent a new block.
+  final cut = offset - kAcpMarkdownVirtualChunkChars;
+  final before = cut > blockStart
+      ? 'x${source.substring(cut, offset)}'
+      : source.substring(blockStart, offset);
+  final blocks = md.BlockParser(
+    [
+      ...const LineSplitter().convert(before).map(md.Line.new),
+      md.Line(line.trimRight()),
+    ],
+    md.Document(
+      blockSyntaxes: const [md.HorizontalRuleSyntax()],
+      extensionSet: md.ExtensionSet.gitHubFlavored,
+    ),
+  ).parseLines();
   return blocks.lastOrNull is md.Text;
 }
 
@@ -602,7 +609,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
           consumed,
           originalLine,
           inTable: tableHeader != null,
-          afterHtml: html.justEnded,
+          blockStart: html.blockStart,
         )) {
       htmlBlock = acpHtmlBlockStart(originalLine);
     }
@@ -611,7 +618,17 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       tableHeader = null;
       if (acpEndsHtmlBlock(originalLine, htmlBlock)) htmlBlock = null;
     }
-    html = (active: htmlBlock, justEnded: inHtml && htmlBlock == null);
+    // At a block boundary consecutive indented lines are code. They
+    // cannot keep the following unindented tag inside a paragraph, even
+    // if the code is much longer than the lookback window.
+    final blockEnded =
+        (inHtml && htmlBlock == null) ||
+        originalLine.trim().isEmpty ||
+        (html.blockStart == consumed &&
+            const md.CodeBlockSyntax().pattern.hasMatch(
+              originalLine.trimRight(),
+            ));
+    html = (active: htmlBlock, blockStart: blockEnded ? pos : html.blockStart);
     final nextFence = inHtml
         ? null
         : acpMarkdownFenceAfterLine(originalLine, fenceMarker);
@@ -630,6 +647,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         fenceStart = consumed;
         hasPayload = false;
       }
+      if (nextFence == null) html = (active: null, blockStart: pos);
       fenceMarker = nextFence;
       fenceOpening = nextFence == null ? null : originalLine.trimRight();
       // Fence delimiters stay atomic even when the requested budget is tiny.

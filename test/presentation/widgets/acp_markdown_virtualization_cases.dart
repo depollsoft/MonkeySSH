@@ -312,6 +312,39 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       );
     }
 
+    for (final kind in ['indented code', 'setext heading']) {
+      test('an HTML block after $kind survives a split', () {
+        const budget = 48;
+        final start = kind == 'indented code'
+            ? '    ${'x' * 43}\n'
+            : '${'x' * 43}\n===\n';
+        expect(start.length, budget);
+        final prefix = '$start<span>\nA | B\n--- | ---\n${'x | y\n' * 6}';
+        final previous = splitAcpMarkdownForVirtualizationIncremental(
+          prefix,
+          targetChars: budget,
+        );
+        expect(previous.safeResumeOffset, budget);
+        final source = '$prefix${'x | y\n' * 30}';
+        final resumed = splitAcpMarkdownForVirtualizationIncremental(
+          source,
+          previous: previous,
+          targetChars: budget,
+        );
+        expect(resumed.chunks.join(), source);
+        expect(
+          resumed.chunks,
+          splitAcpMarkdownForVirtualization(source, targetChars: budget),
+        );
+      });
+    }
+
+    test('HTML after more than one budget of indented code stays raw', () {
+      final source =
+          '${'    code\n' * 1200}<span>\nA | B\n--- | ---\n${'x | y\n' * 1600}';
+      expect(splitAcpMarkdownForVirtualization(source).join(), source);
+    });
+
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(
         1200,
