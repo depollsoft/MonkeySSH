@@ -362,52 +362,64 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       expect(connector.stoppedBridges, isEmpty);
     });
 
-    for (final disconnect in [false, true]) {
-      test(
-        'recheck a missed close when a stale peer ${disconnect ? 'disconnects' : 'catches up'}',
-        () async {
-          final key = await startSession(hostId: 1);
-          await manager.detachSession(
-            key,
-            reason: AcpDetachReason.connectionLost,
+    for (final scenario in [
+      'catches up',
+      'disconnects',
+      'outlives one reporter',
+    ]) {
+      test('recheck a missed close when a stale peer $scenario', () async {
+        final key = await startSession(hostId: 1);
+        await manager.detachSession(
+          key,
+          reason: AcpDetachReason.connectionLost,
+        );
+        void report(int connection, String bridge) {
+          windows.add(
+            MonkeyMuxSessionWindowState(
+              hostId: 1,
+              sessionName: 'work',
+              connectionId: connection,
+              liveWindowIds: const {'@1'},
+              retainedBridgeIds: {bridge},
+            ),
           );
-          void report(int connection, String bridge) {
-            windows.add(
-              MonkeyMuxSessionWindowState(
-                hostId: 1,
-                sessionName: 'work',
-                connectionId: connection,
-                liveWindowIds: const {'@1'},
-                retainedBridgeIds: {bridge},
-              ),
-            );
-          }
+        }
 
-          cachedBridge = key.bridgeId;
-          report(1, key.bridgeId);
-          report(2, key.bridgeId);
-          // The new window reuses @1. Connection 2 still shows the old chat.
-          report(1, 'replacement');
+        cachedBridge = key.bridgeId;
+        report(1, key.bridgeId);
+        report(2, key.bridgeId);
+        // The new window reuses @1. Connection 2 still shows the old chat.
+        report(1, 'replacement');
+        if (scenario == 'outlives one reporter') report(3, 'replacement');
+        await _pump();
+        if (scenario == 'outlives one reporter') {
+          tracker.handleSessionEvent(
+            const ActiveSessionDisconnectedEvent(
+              hostId: 1,
+              connectionId: 3,
+              explicit: false,
+            ),
+          );
           await _pump();
-          expect(manager.state.byKeyValue(key.value), isNotNull);
+        }
+        expect(manager.state.byKeyValue(key.value), isNotNull);
 
-          cachedBridge = 'replacement';
-          if (disconnect) {
-            tracker.handleSessionEvent(
-              const ActiveSessionDisconnectedEvent(
-                hostId: 1,
-                connectionId: 2,
-                explicit: false,
-              ),
-            );
-          } else {
-            report(2, 'replacement');
-          }
-          await _pump();
-          expect(manager.state.byKeyValue(key.value), isNull);
-          expect(connector.stoppedBridges, isEmpty);
-        },
-      );
+        cachedBridge = 'replacement';
+        if (scenario != 'catches up') {
+          tracker.handleSessionEvent(
+            const ActiveSessionDisconnectedEvent(
+              hostId: 1,
+              connectionId: 2,
+              explicit: false,
+            ),
+          );
+        } else {
+          report(2, 'replacement');
+        }
+        await _pump();
+        expect(manager.state.byKeyValue(key.value), isNull);
+        expect(connector.stoppedBridges, isEmpty);
+      });
     }
 
     test(
