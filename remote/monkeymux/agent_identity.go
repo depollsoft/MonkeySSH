@@ -106,6 +106,7 @@ func (w *muxWindow) applyAgentIdentityPayloadLocked(value string) {
 	}
 	if w.task.SessionID != "" && w.task.SessionID != identity.ID {
 		w.task = windowTask{}
+		w.taskInput = 0
 	}
 	if w.agentSessionID != identity.ID || w.agentToolLocked() != identity.Tool {
 		w.agentSessionPath, w.agentSessionDir = "", ""

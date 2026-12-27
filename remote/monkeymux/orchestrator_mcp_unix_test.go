@@ -522,6 +522,12 @@ func TestOrchestratorEndToEndNativeAcpWindow(t *testing.T) {
 	if settled.TaskStatus != "settled" || settled.SettledAt <= 0 || server.snapshot(primary).TaskStatus != "" {
 		t.Fatalf("unexpected settlement: %+v", settled)
 	}
+	server.mu.Lock()
+	saved := server.restoreWindowStateLocked(acpWindow)
+	server.mu.Unlock()
+	if task := saved.restoredNativeTask(ctx); task.Status != "settled" {
+		t.Fatal("upgrade lost an unchanged report")
+	}
 	server.expireSettledTasks(time.Unix(settled.SettledAt, 0).Add(settledRetention - time.Second))
 
 	// 2. send_prompt sends a real ACP prompt and returns the assistant's reply.
@@ -539,6 +545,11 @@ func TestOrchestratorEndToEndNativeAcpWindow(t *testing.T) {
 			t.Fatal("new prompt did not wake settled window")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	// The old server acknowledged the prompt after the snapshot, before
+	// the replacement took ownership of the socket.
+	if task := saved.restoredNativeTask(ctx); task.Status != "" || task.Input <= saved.NativeTask.Input {
+		t.Fatal("upgrade ignored input after the snapshot")
 	}
 	if _, _, err := stopSettledChat(bridge.id, windowTask{SessionID: newParsed.SessionID}); err == nil {
 		t.Fatal("stale expiry stopped a resumed bridge")

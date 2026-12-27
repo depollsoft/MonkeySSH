@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.364"
+	monkeyMuxVersion                  = "0.1.365"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -796,6 +796,8 @@ type controlMessage struct {
 }
 
 type controlResponse struct {
+	TaskInput uint64 `json:"taskInput,omitempty"`
+
 	ID                 string                 `json:"id,omitempty"`
 	Type               string                 `json:"type"`
 	Status             string                 `json:"status,omitempty"`
@@ -980,6 +982,8 @@ type restoreWindowState struct {
 }
 
 type muxServer struct {
+	nextTerminalTaskInput uint64 // guarded by mu
+
 	recovery        *recoveryWriter
 	discardRecovery bool
 	// unrestored holds the saved windows Restore could not bring back.
@@ -5599,6 +5603,7 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 				state.NativeAcpBridgeID = chat.id
 			}
 		}
+		state.NativeTask = state.restoredNativeTask(recoveryCtx)
 		options := createWindowOptionsForRestore(state, restore.StartInYoloMode)
 		options.windowID = reservedIDs[i]
 		if recovered != nil && len(options.args) == 0 {
@@ -9970,11 +9975,16 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			Session: s.session,
 		})
 	case "orchestrator_status":
+		var input uint64
+		if request.Orchestrator && request.WindowToken != "" {
+			input = s.terminalTaskInput(request.WindowToken)
+		}
 		client.send(controlResponse{
-			ID:      request.ID,
-			Type:    "orchestrator_status",
-			Status:  "ok",
-			Session: s.session,
+			TaskInput: input,
+			ID:        request.ID,
+			Type:      "orchestrator_status",
+			Status:    "ok",
+			Session:   s.session,
 		})
 	case "list_windows":
 		cached := request.Cached && client != nil && client.conn != nil
@@ -13474,6 +13484,7 @@ func (w *muxWindow) noteForegroundCommandLocked(pgrp int, command string) {
 		(isShellCommandName(cleanProcessCommandName(command)) && w.liveAgentToolForRestartLocked() != "")) {
 		// The agent has handed the terminal back to another process.
 		w.task = windowTask{}
+		w.taskInput = 0
 	}
 	w.foregroundCommand = command
 	w.foregroundCommandPid = pgrp
@@ -14992,7 +15003,8 @@ func (s *muxServer) writeWindowDataLocked(
 	}
 	window.wheelGovernor.paneRows = window.screenHeight
 	if !response {
-		if window.nativeAcpBridgeID == "" && window.task.Status != "" && (bracketedPaste || window.task.inputResumes(data)) {
+		if window.nativeAcpBridgeID == "" && (window.task.Status != "" || window.taskInput != 0) &&
+			(bracketedPaste || window.task.inputResumes(data)) {
 			s.resumeTaskLocked(window)
 		}
 		if bracketedPaste {

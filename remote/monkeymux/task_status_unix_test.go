@@ -49,12 +49,24 @@ func TestTaskStatusTerminal(t *testing.T) {
 	if len(server.snapshots()) != 1 {
 		t.Fatal("expired a shell")
 	}
+	preflight, err := client.controlRoundTrip(t.Context(), "", controlMessage{Type: "orchestrator_status", WindowToken: window.envToken})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := server.writeWindowInput(window.id, []byte("hello"), false); err != nil {
 		t.Fatal(err)
 	}
 	if got := server.snapshot(window); got.TaskStatus != "" || got.SettledAt != 0 {
 		t.Fatalf("typed input did not clear status: %+v", got)
 	}
+	_, err = client.controlRoundTrip(t.Context(), "", controlMessage{
+		Type: "report_task_status", WindowToken: window.envToken, TaskInput: preflight.TaskInput,
+		TaskReport: &taskReport{Status: "settled", Complete: true, Merged: true, NoFollowUp: true},
+	})
+	if err == nil || server.snapshot(window).TaskStatus != "" {
+		t.Fatal("late report reinstated settlement after input")
+	}
+	callOrchestratorToolJSON(t, client, "report_task_status", map[string]any{"status": "in_progress"})
 }
 
 func TestTaskWakeDuringExpiryAndAfterNewReport(t *testing.T) {

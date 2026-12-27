@@ -46,7 +46,7 @@ type windowTask struct {
 	inputFlushGen int
 }
 
-func (c *orchestratorClient) toolReportTaskStatus(ctx context.Context, raw json.RawMessage) orchestratorToolOutcome {
+func (c *orchestratorClient) toolReportTaskStatus(ctx context.Context, raw json.RawMessage, taskInput uint64) orchestratorToolOutcome {
 	var report taskReport
 	if json.Unmarshal(raw, &report) != nil {
 		return orchestratorErrorOutcome("invalid task status")
@@ -68,7 +68,7 @@ func (c *orchestratorClient) toolReportTaskStatus(ctx context.Context, raw json.
 		}
 		req.BridgeID, req.AgentSessionID, req.TaskInput = c.bridgeID, current.SessionID, current.Input
 	} else if c.windowToken != "" {
-		req.WindowToken = c.windowToken
+		req.WindowToken, req.TaskInput = c.windowToken, taskInput
 	} else {
 		return orchestratorErrorOutcome("report_task_status requires a MonkeyMux agent window")
 	}
@@ -80,6 +80,24 @@ func (c *orchestratorClient) toolReportTaskStatus(ctx context.Context, raw json.
 		return orchestratorErrorOutcome("task status was not applied")
 	}
 	return orchestratorJSONOutcome(map[string]any{"window": resp.Window.ID, "taskStatus": report.Status})
+}
+
+// A window token identifies the terminal. This generation identifies the
+// work before the next keystroke, even while the first report is in flight.
+func (s *muxServer) terminalTaskInput(token string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, w := range s.windows {
+		if w.closed || w.closing || w.nativeAcpBridgeID != "" || w.envToken != token {
+			continue
+		}
+		if w.taskInput == 0 {
+			s.nextTerminalTaskInput++
+			w.taskInput = s.nextTerminalTaskInput
+		}
+		return w.taskInput
+	}
+	return 0
 }
 
 func (s *muxServer) handleTaskStatus(client *controlClient, request controlMessage) {
@@ -124,8 +142,14 @@ func (s *muxServer) handleTaskStatus(client *controlClient, request controlMessa
 			w.taskInput = request.TaskInput
 			task.SessionID, task.Input = request.AgentSessionID, request.TaskInput
 		} else {
+			if request.TaskInput == 0 || request.TaskInput != w.taskInput {
+				client.sendError(request, errors.New("terminal input superseded the report"))
+				return
+			}
 			task.SessionID = w.agentSessionID
 			task.processGroup = w.foregroundProcessGroupLocked()
+			// A report must not swallow a still ambiguous Escape.
+			task.inputPrefix, task.inputFlushGen = w.task.inputPrefix, w.task.inputFlushGen
 		}
 		if task.Status == "settled" {
 			task.SettledAt = time.Now().Unix()
@@ -144,8 +168,12 @@ func (s *muxServer) handleTaskStatus(client *controlClient, request controlMessa
 }
 
 func (s *muxServer) resumeTaskLocked(w *muxWindow) {
-	if w.task.Status != "" {
-		w.task = windowTask{}
+	if w.nativeAcpBridgeID == "" {
+		w.taskInput = 0
+	}
+	reported := w.task.Status != ""
+	w.task = windowTask{}
+	if reported {
 		s.broadcastLocked(s.windowUpdatedLocked(w))
 	}
 }
@@ -278,6 +306,26 @@ func notifyTaskResumed(socket, session string, req controlMessage) error {
 	}
 	_, err = sendControlRequest(enc, dec, req, "resume task")
 	return err
+}
+
+// The new server owns the socket before restoring windows. A prompt
+// between snapshot and takeover could have woken only the outgoing server.
+// Check the surviving bridge within the shared restoration budget, and
+// prefer a visible conversation if the bridge cannot confirm the snapshot.
+func (state restoreWindowState) restoredNativeTask(ctx context.Context) windowTask {
+	task := state.NativeTask
+	if task.Status == "" || !isNativeAcpRestoreWindow(state) {
+		return windowTask{}
+	}
+	info, err := acpBridgeStatusContext(ctx, state.NativeAcpBridgeID)
+	if err != nil || info.ID != state.NativeAcpBridgeID || info.State != "running" {
+		return windowTask{}
+	}
+	if info.SessionID != task.SessionID || !info.TaskTracked || info.TaskInput != task.Input {
+		// Reject an old report still in flight when the new server starts.
+		return windowTask{Input: info.TaskInput}
+	}
+	return task
 }
 
 type taskExpiry struct {

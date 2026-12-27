@@ -191,6 +191,9 @@ type acpWireMessage struct {
 // acpBridgeInfo contains only bounded bridge/session metadata. It excludes the
 // launch command, stderr, prompts, responses, and all other ACP payloads.
 type acpBridgeInfo struct {
+	TaskTracked bool   `json:"taskTracked,omitempty"`
+	TaskInput   uint64 `json:"taskInput,omitempty"`
+
 	// DrainingExit keeps a new watcher or an expiring hold from retiring the
 	// window early without hiding the provider's actual state from clients.
 	DrainingExit bool   `json:"drainingExit,omitempty"`
@@ -4994,6 +4997,8 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	b.settleHeldTurnsLocked(now)
 	b.releaseStaleRewindsLocked()
 	info := acpBridgeInfo{
+		TaskTracked:     b.taskTracked,
+		TaskInput:       b.taskInput,
 		ID:              b.id,
 		ProviderID:      b.providerID,
 		SessionID:       b.sessionID,
