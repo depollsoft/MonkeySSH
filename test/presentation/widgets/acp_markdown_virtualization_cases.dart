@@ -476,6 +476,32 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       },
     );
 
+    test('inline tags across checkpoints leave later blocks intact', () {
+      final prefix = 'intro\n${'line\n<br>\n' * 150}<span>\n';
+      final before = splitAcpMarkdownForVirtualizationIncremental(
+        prefix,
+        targetChars: 64,
+      );
+      expect(before.safeResumeOffset, greaterThan(1000));
+      const header = '| A | B |\n|---|---|\n';
+      final source =
+          '$prefix<br>\n~~~md\n$header${'| x | y |\n' * 24}~~~\n\n<span>\n$header${'| a | b |\n' * 24}';
+      final split = splitAcpMarkdownForVirtualizationIncremental(
+        source,
+        previous: before,
+        targetChars: 64,
+      );
+      expect(
+        split.chunks,
+        splitAcpMarkdownForVirtualization(source, targetChars: 64),
+      );
+      expect(
+        split.chunks.where((c) => c.startsWith('~~~md')),
+        hasLength(greaterThan(1)),
+      );
+      expect(split.chunks.where((c) => c.contains(header)), hasLength(2));
+    });
+
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(
         1200,

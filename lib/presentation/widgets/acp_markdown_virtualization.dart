@@ -183,7 +183,11 @@ typedef _HtmlContext = ({
   AcpHtmlBlock? active,
   int blockStart,
   int? indentStart,
+  bool afterInline,
 });
+
+_HtmlContext _htmlBoundary(int offset) =>
+    (active: null, blockStart: offset, indentStart: null, afterInline: false);
 
 /// Cached segmentation result that supports O(tail) incremental updates when
 /// text is appended to a streaming Markdown message.
@@ -373,7 +377,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
         safeFenceMarker: null,
         safeFenceOpening: null,
         safeTableHeader: null,
-        safeHtmlBlock: (active: null, blockStart: 0, indentStart: null),
+        safeHtmlBlock: _htmlBoundary(0),
         sourceVersion: sourceVersion,
         continuations: const {},
       );
@@ -389,7 +393,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       initialFenceMarker: null,
       initialFenceOpening: null,
       initialTableHeader: null,
-      initialHtmlBlock: (active: null, blockStart: 0, indentStart: null),
+      initialHtmlBlock: _htmlBoundary(0),
       sourceVersion: sourceVersion,
       continuations: {},
     );
@@ -471,9 +475,6 @@ bool _startsHtml(
   required bool inTable,
   required _HtmlContext context,
 }) {
-  if (!const md.HtmlBlockSyntax().pattern.hasMatch(line.trimRight())) {
-    return false;
-  }
   if (_interruptsBlock(line)) return true;
   if (inTable) return false;
   // Collapse the trailing run of indented lines to a single representative
@@ -481,7 +482,7 @@ bool _startsHtml(
   // run is code or part of a paragraph. It can be many chunks behind us.
   final end = context.indentStart ?? offset;
   final blockStart = context.blockStart;
-  if (end == blockStart) return true;
+  if (end == blockStart) return !context.afterInline;
 
   // The last line alone cannot distinguish indented code from a lazy
   // paragraph continuation, or a setext underline from ordinary text.
@@ -494,6 +495,9 @@ bool _startsHtml(
       : source.substring(blockStart, end);
   final blocks = md.BlockParser(
     [
+      // After an inline tag we already know a paragraph is open. Keep
+      // that context without reparsing every earlier tag on each update.
+      if (context.afterInline && cut <= blockStart) md.Line('text'),
       ...const LineSplitter().convert(before).map(md.Line.new),
       if (context.indentStart != null) md.Line('    code'),
       md.Line(line.trimRight()),
@@ -616,8 +620,12 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
 
     htmlBeforeLine = html;
     var htmlBlock = html.active;
-    if (fenceMarker == null &&
+    final content = originalLine.trimRight();
+    final possibleTag =
+        fenceMarker == null &&
         htmlBlock == null &&
+        const md.HtmlBlockSyntax().pattern.hasMatch(content);
+    if (possibleTag &&
         _startsHtml(
           normalizedSource,
           consumed,
@@ -634,7 +642,6 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     }
     // Record standalone blocks as we read them. A long heading can
     // otherwise put its own opening marker outside the lookback window.
-    final content = originalLine.trimRight();
     final markdown = !inHtml && fenceMarker == null;
     final blockEnded =
         (inHtml && htmlBlock == null) ||
@@ -646,9 +653,11 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         markdown &&
         !blockEnded &&
         const md.CodeBlockSyntax().pattern.hasMatch(content);
+    final inline = possibleTag && !inHtml && tableHeader == null;
     html = (
       active: htmlBlock,
-      blockStart: blockEnded ? pos : html.blockStart,
+      blockStart: blockEnded || inline ? pos : html.blockStart,
+      afterInline: !blockEnded && (inline || html.afterInline),
       indentStart: indented ? html.indentStart ?? consumed : null,
     );
     final nextFence = inHtml
@@ -670,7 +679,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         hasPayload = false;
       }
       if (nextFence == null) {
-        html = (active: null, blockStart: pos, indentStart: null);
+        html = _htmlBoundary(pos);
       }
       fenceMarker = nextFence;
       fenceOpening = nextFence == null ? null : originalLine.trimRight();
