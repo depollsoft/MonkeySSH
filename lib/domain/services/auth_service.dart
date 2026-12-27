@@ -11,6 +11,7 @@ import 'package:local_auth/local_auth.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../data/security/hardened_keychain_store.dart';
+import '../../data/security/pbkdf2_sha256.dart';
 import 'serial_task_queue.dart';
 
 const _defaultAuthAppName = 'MonkeySSH';
@@ -129,7 +130,6 @@ class AuthService {
   /// Upper bound accepted by [_parsePinRecord]; a service configured beyond
   /// it would persist PIN records it can never verify.
   static const _maxPinKdfIterations = 1000000;
-  static const _pinKdfBits = 256;
 
   static int _checkPinKdfIterations(int iterations) {
     if (iterations <= 0 || iterations > _maxPinKdfIterations) {
@@ -142,7 +142,7 @@ class AuthService {
     return iterations;
   }
 
-  static const _pinHashLength = _pinKdfBits ~/ 8;
+  static const _pinHashLength = 32;
   static const _pinSaltLength = 16;
   // Setup, verification and change share one queue even if a provider
   // rebuilds while a secure-storage operation is still pending.
@@ -425,7 +425,6 @@ class AuthService {
     pin: pin,
     salt: Uint8List.fromList(salt),
     iterations: iterations,
-    bits: _pinKdfBits,
   ));
 
   ({int iterations, String hash})? _parsePinRecord(String value) {
@@ -476,21 +475,15 @@ class AuthService {
   }
 }
 
-Future<String> _derivePinHashIsolate(
-  ({String pin, Uint8List salt, int iterations, int bits}) args,
-) async {
-  final pbkdf2 = Pbkdf2(
-    macAlgorithm: Hmac.sha256(),
+String _derivePinHashIsolate(
+  ({String pin, Uint8List salt, int iterations}) args,
+) => base64Encode(
+  derivePbkdf2Sha256(
+    password: utf8.encode(args.pin),
+    salt: args.salt,
     iterations: args.iterations,
-    bits: args.bits,
-  );
-  final secretKey = await pbkdf2.deriveKey(
-    secretKey: SecretKey(utf8.encode(args.pin)),
-    nonce: args.salt,
-  );
-  final hashBytes = await secretKey.extractBytes();
-  return base64Encode(hashBytes);
-}
+  ),
+);
 
 Future<String> _defaultLocalizedReason() async {
   final packageInfo = await PackageInfo.fromPlatform();

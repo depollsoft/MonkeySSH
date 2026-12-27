@@ -17,6 +17,10 @@ const _validPinHash = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=';
 const _shortPinHash = 'AAECAwQFBgcICQoLDA0ODw==';
 const _validPinSalt = 'AAECAwQFBgcICQoLDA0ODw==';
 
+const _storedPinRecord =
+    '{"version":1,"iterations":120000,'
+    '"hash":"jolpzq3YokNtH5OvKaaTwkTrbGWTkJMPxIMvhsqrMw4="}';
+
 class MockLocalAuthentication extends Mock implements LocalAuthentication {}
 
 /// Registers tests from auth_service_test.dart.
@@ -373,6 +377,58 @@ void registerUnitAuthServiceTests() {
             expect(result, expected);
           });
         }
+
+        // Written by the version of the app that derived with
+        // package:cryptography, for the PIN 123456 and _validPinSalt.
+        for (final (pin, expected) in [
+          ('123456', true),
+          ('123457', false),
+          ('', false),
+        ]) {
+          test('checks "$pin" against a PIN record from before', () async {
+            when(() => mockStorage.read(key: 'flutty_pin_hash'))
+                .thenAnswer((_) async => _storedPinRecord);
+            when(() => mockStorage.read(key: 'flutty_pin_salt'))
+                .thenAnswer((_) async => _validPinSalt);
+
+            expect(await authService.verifyPin(pin), expected);
+          });
+        }
+
+        test('writes the record it wrote before', () async {
+          when(() => mockStorage.read(key: 'flutty_pin_salt'))
+              .thenAnswer((_) async => _validPinSalt);
+          final service = AuthService(
+            storage: mockStorage,
+            localAuth: mockLocalAuth,
+          );
+
+          await service.setupPin('123456');
+
+          verify(
+            () => mockStorage.write(
+              key: 'flutty_pin_hash',
+              value: _storedPinRecord,
+            ),
+          ).called(1);
+        });
+
+        test('accepts a PIN record written by an earlier version', () async {
+          // PBKDF2-HMAC-SHA256 of PIN 482913 with 120,000 iterations, computed
+          // outside the app.
+          when(() => mockStorage.read(key: 'flutty_pin_hash')).thenAnswer(
+            (_) async => jsonEncode({
+              'version': 1,
+              'iterations': 120000,
+              'hash': 'fz5Omg/IY5NjOrexuLYgci8AW5Q7zXSmOcXCn13T4WY=',
+            }),
+          );
+          when(() => mockStorage.read(key: 'flutty_pin_salt'))
+              .thenAnswer((_) async => _validPinSalt);
+
+          expect(await authService.verifyPin('482913'), true);
+          expect(await authService.verifyPin('482914'), false);
+        });
 
         for (final (description, stored) in [
           ('legacy PIN hash format', 'legacy-hash-value'),

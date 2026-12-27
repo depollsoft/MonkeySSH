@@ -3,6 +3,7 @@
 import '../../integration_test/helpers/live_ssh_terminal_helpers_cases.dart';
 import '../data/repositories/decrypt_cost_characterization_cases.dart';
 import '../data/repositories/repositories_cases.dart';
+import '../data/security/pbkdf2_sha256_cases.dart';
 import '../domain/commands/save_host_command_cases.dart';
 import '../domain/services/auth_service_cases.dart';
 import '../domain/services/port_forward_browser_service_cases.dart';
@@ -21,6 +22,7 @@ void main() {
   registerHelpersLiveSshTerminalHelpersTests();
   registerMainBundledLicensesTests();
   registerUnitAuthServiceTests();
+  registerPbkdf2Sha256Tests();
   registerUnitDomainServicesPortForwardBrowserServiceTests();
   registerUnitNativeProjectConfigurationTests();
   registerUnitSecretEncryptionServiceTests();
