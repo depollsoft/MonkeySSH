@@ -30,7 +30,7 @@ bool get supportsNearbySync =>
         defaultTargetPlatform == TargetPlatform.macOS ||
         supportsNearbyTextPairing);
 
-/// Desktop clients without a camera plugin or a local store.
+/// Desktop clients without a camera plugin.
 bool get supportsNearbyTextPairing =>
     !kIsWeb &&
     (defaultTargetPlatform == TargetPlatform.windows ||

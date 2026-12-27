@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
+import '../../../domain/models/app_distribution.dart';
 import '../../../domain/models/monetization.dart';
 import '../../../domain/services/auth_service.dart';
 import '../../../domain/services/nearby_group.dart';
@@ -232,7 +233,7 @@ class NearbySyncSettings extends ConsumerWidget {
                     onPressed: () => Navigator.pop(context),
                     child: const Text('Cancel'),
                   ),
-                  if (hasAccess || !supportsNearbyTextPairing)
+                  if (hasAccess || !usesNearbyBilling)
                     FilledButton(
                       onPressed: () => Navigator.pop(context, _Action.create),
                       child: const Text('Start group'),

@@ -130,3 +130,19 @@ func TestChangedDownloadCannotBeInstalled(t *testing.T) {
 		t.Fatal("changed package accepted")
 	}
 }
+
+func TestMacDownloadHasIndependentProof(t *testing.T) {
+	r := sample(t)
+	const target = "macos-universal.dmg"
+	r.Assets[1].Name = "MonkeySSH-1.10.2-macos-universal.dmg"
+	if ok, _ := r.available("1.0.0", target); ok {
+		t.Fatal("accepted Windows/Linux proof for Mac")
+	}
+	r.Assets[0].Name = "macos.sigstore.jsonl"
+	if ok, err := r.available("1.0.0", target); !ok || err != nil {
+		t.Fatalf("missing direct Mac update: %v", err)
+	}
+	if ok, _ := r.available("1.0.0", "linux-x64.AppImage"); ok {
+		t.Fatal("accepted Mac-only release for Linux")
+	}
+}

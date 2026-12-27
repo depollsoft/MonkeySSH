@@ -14,7 +14,8 @@ Saved credentials and private keys are stored locally using platform security fe
 
 ## Desktop updates
 
-Windows and Linux builds from GitHub Releases check GitHub for a stable release
+MonkeySSH Direct for Mac and the Windows and Linux builds from GitHub Releases
+check GitHub for a stable release
 by default. GitHub and its download providers see the network address and the
 requested release files. When verifying a download, the updater also requests
 public signing metadata from Sigstore. No saved hosts, SSH credentials, session

@@ -7,9 +7,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/app_distribution.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/monetization_service.dart';
-import '../../domain/services/nearby_sync_controller.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../widgets/premium_badge.dart';
 import '../widgets/system_vertical_bar.dart';
@@ -330,7 +330,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
             const SizedBox(height: 20),
             _SubscriptionLegalCard(
               shared: state.usesNearbyPro,
-              onNearby: supportsNearbyTextPairing
+              onNearby: usesNearbyBilling
                   ? () => Navigator.of(context).push<void>(
                       MaterialPageRoute(
                         builder: (_) => Scaffold(
@@ -344,7 +344,8 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
                   _openLegalUrl(_privacyPolicyUri, 'the privacy policy'),
               onOpenTermsOfUse:
                   defaultTargetPlatform == TargetPlatform.iOS ||
-                      defaultTargetPlatform == TargetPlatform.macOS
+                      (defaultTargetPlatform == TargetPlatform.macOS &&
+                          !isDirectMac)
                   ? () => _openLegalUrl(_termsOfUseUri, 'the Terms of Use')
                   : null,
             ),
@@ -455,7 +456,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
                     .toList(growable: false),
               ),
             ],
-            if (!supportsNearbyTextPairing) ...[
+            if (!usesNearbyBilling) ...[
               const SizedBox(height: 24),
               Card(
                 child: Padding(
@@ -596,9 +597,11 @@ class _SubscriptionLegalCard extends StatelessWidget {
             Text(
               onNearby == null
                   ? 'subscription details'
-                  : defaultTargetPlatform == TargetPlatform.linux
-                  ? 'Pro on Linux'
-                  : 'Pro on Windows',
+                  : switch (defaultTargetPlatform) {
+                      TargetPlatform.macOS => 'Pro on Mac',
+                      TargetPlatform.linux => 'Pro on Linux',
+                      _ => 'Pro on Windows',
+                    },
               style: FluttyTheme.displayMono(
                 fontSize: 15,
                 color: theme.colorScheme.onSurface,
@@ -610,8 +613,10 @@ class _SubscriptionLegalCard extends StatelessWidget {
                 'Pro is shared through Nearby sync. Sync with a device that has a current purchase at least once every 30 days.',
               ),
             if (onNearby != null && !shared)
-              const Text(
-                'Start a Nearby sync group on your phone, tablet or Mac with MonkeySSH Pro. Join it on this computer to share Pro and your saved SSH library.',
+              Text(
+                isDirectMac
+                    ? 'Start a Nearby sync group on another device with MonkeySSH Pro. Join it on this Mac to share Pro and your saved SSH library.'
+                    : 'Start a Nearby sync group on your phone, tablet or Mac with MonkeySSH Pro. Join it on this computer to share Pro and your saved SSH library.',
               ),
             if (onNearby == null)
               Text(

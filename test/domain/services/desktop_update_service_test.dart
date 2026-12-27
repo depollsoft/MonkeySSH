@@ -81,6 +81,19 @@ void main() {
     expect(service.message, contains('all windows close'));
   });
 
+  test(
+    'a staged direct Mac update waits for quit without a second download',
+    () async {
+      run = () async =>
+          (status: DesktopUpdateStatus.macos, version: '1.2.0', install: null);
+      final service = create();
+      await service.check();
+      await service.check(manual: true);
+      expect(checks, 1);
+      expect(service.message, contains('quit the app'));
+    },
+  );
+
   testWidgets('automatic download waits for an explicit Debian install', (
     tester,
   ) async {

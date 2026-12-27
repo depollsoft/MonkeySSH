@@ -11,6 +11,7 @@ import 'package:in_app_purchase_storekit/store_kit_2_wrappers.dart';
 import 'package:in_app_purchase_storekit/store_kit_wrappers.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import '../models/app_distribution.dart';
 import '../models/monetization.dart';
 import 'diagnostics_log_service.dart';
 import 'settings_service.dart';
@@ -88,7 +89,7 @@ class MonetizationService {
     Duration catalogTimeout = const Duration(seconds: 30),
     Future<String> Function()? packageNameLoader,
     DiagnosticsLogger? diagnostics,
-  }) : _inAppPurchase = inAppPurchase ?? InAppPurchase.instance,
+  }) : _purchaseOverride = inAppPurchase,
        _androidPlatformAddition = androidPlatformAddition,
        _allowDebugUnlock = allowDebugUnlock ?? kDebugMode,
        _purchaseTimeout = purchaseTimeout,
@@ -99,7 +100,10 @@ class MonetizationService {
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
 
   final SettingsService _settings;
-  final InAppPurchase _inAppPurchase;
+  final InAppPurchase? _purchaseOverride;
+  // Do not initialize a store adapter on a direct download.
+  late final InAppPurchase _inAppPurchase =
+      _purchaseOverride ?? InAppPurchase.instance;
   final InAppPurchaseAndroidPlatformAddition? _androidPlatformAddition;
   final bool _allowDebugUnlock;
   final Duration _purchaseTimeout;
@@ -313,7 +317,7 @@ class MonetizationService {
 
   bool get _isApplePlatform =>
       defaultTargetPlatform == TargetPlatform.iOS ||
-      defaultTargetPlatform == TargetPlatform.macOS;
+      (defaultTargetPlatform == TargetPlatform.macOS && !isDirectMac);
 
   /// Starts a reconciliation pass, first querying the catalog when
   /// [queryStore] is set; startup passes reuse the query initialization just
@@ -790,9 +794,7 @@ class MonetizationService {
   }
 
   bool get _supportsStoreBilling =>
-      defaultTargetPlatform == TargetPlatform.android ||
-      defaultTargetPlatform == TargetPlatform.iOS ||
-      defaultTargetPlatform == TargetPlatform.macOS;
+      defaultTargetPlatform == TargetPlatform.android || _isApplePlatform;
 
   void _handlePurchaseUpdates(List<PurchaseDetails> purchases) {
     if (purchases.isEmpty) {

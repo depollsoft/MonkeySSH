@@ -50,6 +50,15 @@ type release struct {
 	}
 }
 
+// A Mac-only release must be able to update its attestation without
+// invalidating the Windows and Linux downloads for the same tag.
+func proofName(suffix string) string {
+	if suffix == "macos-universal.dmg" {
+		return "macos.sigstore.jsonl"
+	}
+	return signature
+}
+
 func (r release) filename(suffix string) string {
 	return "MonkeySSH-" + strings.TrimPrefix(r.Tag, "v") + "-" + suffix
 }
@@ -66,7 +75,7 @@ func (r release) available(installed, suffix string) (bool, error) {
 		if a.Name == r.filename(suffix) && a.Size > 0 && a.Size <= maxPackage {
 			pkg = true
 		}
-		if a.Name == signature && a.Size > 0 && a.Size <= maxMetadata {
+		if a.Name == proofName(suffix) && a.Size > 0 && a.Size <= maxMetadata {
 			proof = true
 		}
 	}
@@ -183,7 +192,7 @@ func (u *update) unchanged() bool {
 func stage(ctx context.Context, dir string, r release, suffix string) (*update, error) {
 	base := downloads + r.Tag + "/"
 	var proof strings.Builder
-	if err := fetch(ctx, base+signature, maxMetadata, &proof); err != nil {
+	if err := fetch(ctx, base+proofName(suffix), maxMetadata, &proof); err != nil {
 		return nil, err
 	}
 	name := r.filename(suffix)

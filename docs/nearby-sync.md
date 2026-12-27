@@ -27,8 +27,11 @@ even if those two devices are never open together.
 
 ### Share Pro across your own devices
 
-Buy or restore Pro on an iPhone, iPad, Mac or Android device. Your other
-devices can join without buying again. Update both apps before pairing.
+Buy or restore Pro on an iPhone, iPad, Android device or the Mac App Store
+version. Your other devices, including MonkeySSH Direct on Mac, can join
+without buying again. The direct Mac build supports both camera and text
+pairing. It keeps a separate library from the Mac App Store version.
+Update both apps before pairing.
 **Joining also shares your SSH credentials.** Only pair devices you control.
 
 Each device with a store purchase shares access for up to 30 days after a

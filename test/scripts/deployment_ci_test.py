@@ -351,6 +351,55 @@ class DeploymentContractsTest(unittest.TestCase):
             'ubicloud-standard-8',
         )
 
+    def test_direct_mac_dispatch_requires_a_release_tag_and_ignores_store_inputs(self):
+        jobs = self.workflows['release.yml']['jobs']
+        self.assertIn("channel != 'mac-direct'", jobs['deploy']['if'])
+        self.assertNotIn('deploy', jobs['build-direct-mac']['needs'])
+        resolve = next(s for s in jobs['compute-version']['steps'] if s.get('id') == 'release')
+        self.assertIn("inputs.channel == 'production'", resolve['env']['PREPARE_APP_STORE'])
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / 'pubspec.yaml').write_text('version: 1.0.0+1\n')
+            (folder / 'gh').write_text('#!/bin/bash\necho "$DRAFT"\n')
+            (folder / 'gh').chmod(0o755)
+            output = folder / 'out'
+            for ref, draft, ok in [('heads/main', 'false', False), ('tags/v1.2.3', 'true', False),
+                                   ('tags/store-assets', 'false', False), ('tags/v1.2.3', 'false', True)]:
+                with self.subTest(ref=ref, draft=draft):
+                    output.write_text('')
+                    result = subprocess.run(['bash', '-ec', resolve['run']], cwd=temp, capture_output=True, env={
+                        **os.environ, 'PATH': temp + os.pathsep + os.environ['PATH'], 'DRAFT': draft,
+                        'EVENT_NAME': 'workflow_dispatch', 'INPUT_CHANNEL': 'mac-direct',
+                        'INPUT_IOS': 'true', 'INPUT_MACOS': 'true', 'INPUT_ANDROID': 'true',
+                        'INPUT_VERSION': '9.9.9', 'PREPARE_APP_STORE': 'false', 'GITHUB_REF': 'refs/' + ref,
+                        'GITHUB_REF_NAME': ref.split('/')[-1], 'GITHUB_OUTPUT': str(output)})
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
+                    if ok:
+                        self.assertEqual(dict(line.split('=', 1) for line in output.read_text().splitlines()),
+                                         {'build-name': '1.2.3', 'channel': 'mac-direct', 'release-ios': 'false',
+                                          'release-macos': 'false', 'release-android': 'false'})
+
+    def test_direct_mac_publication_requires_signed_notarized_artifacts(self):
+        jobs = self.workflows['release.yml']['jobs']
+        build = jobs['build-direct-mac']
+        self.assertNotIn('secrets.', json.dumps(build))
+        self.assertIn("github.event_name == 'release'", build['if'])
+        self.assertIn("inputs.channel == 'mac-direct'", build['if'])
+        self.assertIn('monkeymux-assets', build['needs'])
+        self.assertIn('macos-arm64 macos-x64', json.dumps(build))
+        signing = jobs['sign-direct-mac']
+        self.assertIn('build-direct-mac', signing['needs'])
+        self.assertIn('setup_monkeymux_signing', json.dumps(signing))
+        self.assertIn('package_direct_macos.py', json.dumps(signing))
+        publish = jobs['publish-direct-mac']
+        self.assertIn('sign-direct-mac', publish['needs'])
+        self.assertNotIn('actions/checkout', json.dumps(publish))
+        self.assertEqual(publish['steps'][0]['with']['name'], signing['steps'][-1]['with']['name'])
+        upload = publish['steps'][-1]['run']
+        self.assertLess(upload.index('gh attestation verify'), upload.index('gh release upload'))
+        self.assertIn('macos.sigstore.jsonl', upload)
+        self.assertNotIn('desktop.sigstore.jsonl', upload)
+
     def test_desktop_releases_sign_both_windows_stages_and_attest_all_downloads(self):
         jobs = self.workflows['release.yml']['jobs']
         build = jobs['build-desktop']

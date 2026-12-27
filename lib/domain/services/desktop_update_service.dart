@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
+import '../models/app_distribution.dart';
 import 'settings_service.dart';
 import 'user_engagement.dart';
 
@@ -13,7 +14,8 @@ import 'user_engagement.dart';
 bool get supportsDesktopUpdates =>
     const bool.fromEnvironment('MONKEYSSH_DESKTOP_UPDATES') &&
     !kIsWeb &&
-    (defaultTargetPlatform == TargetPlatform.windows ||
+    (isDirectMac ||
+        defaultTargetPlatform == TargetPlatform.windows ||
         defaultTargetPlatform == TargetPlatform.linux);
 
 /// The native helper never sends a path, command or arbitrary message.
@@ -29,6 +31,9 @@ enum DesktopUpdateStatus {
 
   /// Inno Setup will run once all windows close.
   windows,
+
+  /// The notarized direct Mac build waits for this app to quit.
+  macos,
 
   /// A verified Debian package is waiting for local authorization.
   debian,
@@ -51,15 +56,19 @@ typedef DesktopUpdateResult = ({
 });
 
 Future<DesktopUpdateResult> _checkRelease() async {
-  final executable = p.join(
-    p.dirname(Platform.resolvedExecutable),
-    Platform.isWindows ? 'monkeyssh-update.exe' : 'monkeyssh-update',
-  );
+  final directory = p.dirname(Platform.resolvedExecutable);
+  final executable = Platform.isMacOS
+      ? p.join(p.dirname(directory), 'Helpers', 'monkeyssh-update')
+      : p.join(
+          directory,
+          Platform.isWindows ? 'monkeyssh-update.exe' : 'monkeyssh-update',
+        );
   final process = await Process.start(
     executable,
     const [],
-    // On Windows the helper waits for this process to exit before installing.
-    mode: Platform.isWindows
+    // Detached processes on macOS may be reparented to launchd.
+    environment: Platform.isMacOS ? {'MONKEYSSH_APP_PID': '$pid'} : null,
+    mode: Platform.isWindows || Platform.isMacOS
         ? ProcessStartMode.detachedWithStdio
         : ProcessStartMode.normal,
   );
@@ -78,7 +87,7 @@ Future<DesktopUpdateResult> _checkRelease() async {
   try {
     final line = await nextLine();
     final match = RegExp(
-      r'^(current|windows|debian|updated) ([0-9]+\.[0-9]+\.[0-9]+)$',
+      r'^(current|windows|macos|debian|updated) ([0-9]+\.[0-9]+\.[0-9]+)$',
     ).firstMatch(line);
     if (match == null) throw const FormatException('Update failed');
     final status = DesktopUpdateStatus.values.byName(match[1]!);
@@ -145,6 +154,8 @@ class DesktopUpdateService extends ChangeNotifier {
     DesktopUpdateStatus.current => 'MonkeySSH is up to date.',
     DesktopUpdateStatus.windows =>
       'MonkeySSH $version will install when all windows close.',
+    DesktopUpdateStatus.macos =>
+      'MonkeySSH Direct $version will install when you quit the app.',
     DesktopUpdateStatus.debian =>
       'MonkeySSH $version is ready. Linux will ask for authorization.',
     DesktopUpdateStatus.installing => 'Installing MonkeySSH $version…',
@@ -168,6 +179,7 @@ class DesktopUpdateService extends ChangeNotifier {
     if (_disposed ||
         _busy ||
         status == DesktopUpdateStatus.windows ||
+        status == DesktopUpdateStatus.macos ||
         status == DesktopUpdateStatus.updated ||
         _install != null) {
       return;

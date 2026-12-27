@@ -113,11 +113,13 @@ to add its identity to match and enable signing.
 Publishing an app release on GitHub starts the desktop builds in `release.yml`.
 They use the same commit, version, build number and signed MonkeyMux payload
 as the store builds. Manual store deployments and the rolling `store-assets`
-release skip desktop packaging. The four x64 downloads are attached to the
-release together with `SHA256SUMS.txt` and `desktop.sigstore.jsonl`.
+release skip desktop packaging. The Windows and Linux downloads include
+`SHA256SUMS.txt` and `desktop.sigstore.jsonl`. The direct Mac build has
+a separate checksum and attestation so the Mac can ship independently.
 
 | Download | Installation |
 | --- | --- |
+| Mac `-macos-universal.dmg` | Drag MonkeySSH Direct to Applications and open it from there. |
 | Windows `-setup.exe` | Run the per-user installer. The Start menu entry launches MonkeySSH. |
 | Windows `.zip` | Extract the whole folder to a fresh directory and launch `monkeyssh.exe`. |
 | Linux `.deb` | Install with `sudo apt install ./MonkeySSH-1.2.3-linux-amd64.deb`, using your downloaded filename. |
@@ -128,7 +130,52 @@ plugins and uses the system GTK 3, libsecret and graphics libraries. An
 unlocked Secret Service provider such as GNOME Keyring is needed for credentials.
 Install and start Avahi for Nearby sync.
 
-#### Signing and verification
+#### Direct Mac distribution
+
+`MonkeySSH Direct.app` runs on Apple silicon and Intel. It has its own
+bundle ID (`xyz.depollsoft.monkeyssh.direct`), Application Support directory
+and login Keychain service. It uses the hardened runtime and the camera,
+microphone and location permissions in `macos/Runner/Direct.entitlements`.
+It runs outside the App Sandbox so its signed updater can replace the
+application. Keep the installation in a writable folder, such as
+`~/Applications`. The Mac App Store app keeps its existing sandbox, billing
+and update path. Shared Pro on the direct build requires Nearby sync.
+
+The direct release uses the [existing Developer ID Application certificate](monkeymux-assets.md#enable-developer-id-signing)
+and the App Store Connect team API key for Apple's notary service.
+The build job has no signing secrets. A separate Mac job signs nested code
+first, checks the app's identity and architectures, then submits the app and
+disk image for notarization and staples both tickets. Only a verified DMG
+can reach GitHub Releases. The Mac App Store `.pkg` is a separate artifact.
+
+For a Mac-only run, select **Release → Run workflow**, choose a published
+`vX.Y.Z` tag that contains this workflow, and select **mac-direct**. The tag
+provides the version. This channel ignores the platform checkboxes and the
+version override. It skips store version resolution, submission and metadata
+sync. Use it when the direct assets are absent. It does not overwrite existing
+release attachments.
+
+```bash
+gh workflow run release.yml --ref v1.2.3 -f channel=mac-direct
+```
+
+To verify a Mac download, save `macos.sigstore.jsonl` alongside the DMG
+and substitute its actual version and tag.
+
+```bash
+gh attestation verify MonkeySSH-1.2.3-macos-universal.dmg \
+  --bundle macos.sigstore.jsonl --repo depollsoft/MonkeySSH \
+  --signer-workflow depollsoft/MonkeySSH/.github/workflows/release.yml \
+  --source-ref refs/tags/v1.2.3
+shasum -a 256 -c MonkeySSH-1.2.3-macos-universal.dmg.sha256
+```
+
+For a local unsigned build on a Mac with the repo's Flutter SDK, Go, Xcode
+and MonkeyMux assets, run `bash scripts/build_direct_macos.sh 1.2.3 123`.
+The output under `build/direct` is for testing the build layout. Only use
+the notarized download for installation and update testing.
+
+#### Windows and Linux signing and verification
 
 The [Windows helper setup](monkeymux-assets.md#enable-windows-signing)
 must be enabled. The desktop signing jobs reuse the helper workflow’s
@@ -156,8 +203,8 @@ The store deployment jobs remain independent.
 
 #### Automatic updates
 
-The GitHub desktop packages ship with `monkeyssh-update` beside the main
-executable. It checks the public latest release and accepts only a higher
+The GitHub desktop packages ship with `monkeyssh-update` in the Mac app's
+`Contents/Helpers` folder or beside the Windows and Linux executable. It checks the public latest release and accepts only a higher
 stable `x.y.z` version, with an optional `v` tag prefix. Keep tag and package
 versions aligned. The updater verifies Sigstore provenance for the exact
 `depollsoft/MonkeySSH` release workflow and tag, the filename and SHA-256.
@@ -170,6 +217,11 @@ retry on the next launch or hourly while open. The switch in **Settings →
 About** controls future checks on that device. A manual check also downloads
 and applies a newer release, even with the switch off.
 
+- **MonkeySSH Direct** checks the DMG attestation and stages the app on the
+  same volume. It verifies Gatekeeper acceptance, the Developer ID team,
+  the direct bundle ID and version before waiting for quit. It checks both
+  signatures again and swaps the two app directories atomically. If the app
+  is on a read-only disk image, install it in a writable folder first.
 - **Windows** waits for all windows to close and runs Setup in the current
   directory without restarting applications. An extracted ZIP receives the
   same signed installer in portable mode, without creating shortcuts or an

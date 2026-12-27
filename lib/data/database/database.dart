@@ -9,6 +9,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../domain/models/app_distribution.dart';
+
 part 'database.g.dart';
 
 /// Hosts table - stores SSH connection configurations.
@@ -694,6 +696,12 @@ Future<File> resolveDatabaseFile({
   final supportDirectory = await supportDirectoryProvider();
   await supportDirectory.create(recursive: true);
   final supportFile = File(p.join(supportDirectory.path, _databaseFileName));
+  // The direct app has always used a bundle-specific support directory.
+  // Its unsandboxed Documents folder could contain a different app's database.
+  if (isDirectMac) {
+    await filePolicyApplier(supportDirectory, supportFile);
+    return supportFile;
+  }
   final migrationMarker = File(
     p.join(supportDirectory.path, '$_databaseFileName$_migrationMarkerSuffix'),
   );

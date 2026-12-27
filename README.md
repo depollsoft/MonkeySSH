@@ -123,6 +123,14 @@ Firebase Analytics and Crashlytics are compiled only into telemetry-enabled buil
 Store releases target iPhone, iPhone Duo, iPad, Android, and macOS (Mac App Store and TestFlight).
 
 Download desktop builds from [GitHub Releases](https://github.com/depollsoft/MonkeySSH/releases/latest).
+
+**Mac without the App Store** — Open the universal `.dmg` on Apple silicon or
+Intel and drag **MonkeySSH Direct** to Applications. Launch the installed copy.
+It keeps its own library and Keychain entries, so the Mac App Store version
+can stay installed. To share Pro and your library, join your existing group
+under **Settings → Import & Export → Nearby sync**. The direct build has no
+store checkout or restore flow.
+
 Choose the **Windows x64 installer** for a Start menu entry, or extract the entire
 portable ZIP and run `monkeyssh.exe`. On **Linux x64**, install the `.deb`
 with `sudo apt install ./MonkeySSH-1.2.3-linux-amd64.deb` (substitute the
@@ -133,7 +141,8 @@ Secret Service keyring and Avahi for Nearby sync.
 See [desktop verification and setup](docs/deployment.md#desktop-downloads)
 to check a package before installing it. GitHub desktop builds check for stable
 updates daily. Under **Settings → About → Automatic updates**, you can turn off
-future checks or check manually. Windows installs when you close all windows.
+future checks or check manually. MonkeySSH Direct installs updates when you
+quit. Windows installs when you close all windows.
 An AppImage updates in place for the next launch. Debian users choose **Install
 update** and approve the system prompt. No update forces an SSH session to close.
 

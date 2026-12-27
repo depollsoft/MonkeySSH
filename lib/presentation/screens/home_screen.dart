@@ -206,6 +206,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     }
     if (updates.status != DesktopUpdateStatus.debian &&
         updates.status != DesktopUpdateStatus.windows &&
+        updates.status != DesktopUpdateStatus.macos &&
         updates.status != DesktopUpdateStatus.updated) {
       return;
     }
