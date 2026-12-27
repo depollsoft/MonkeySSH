@@ -13433,6 +13433,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       acpSessionId: key.acpSessionId,
       workingTreeDirectory: _nativeAcpMuxWindowForBridge(key.bridgeId)
           ?.worktreePath,
+      workingTreeDirectories:
+          _nativeAcpMuxWindowForBridge(key.bridgeId)?.effectiveWorktreePaths ??
+          const <String>[],
       initialRequest: key == widget.initialNativeAcpSessionKey
           ? widget.initialRequest
           : null,
@@ -14031,7 +14034,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                     ? window.id != closed.id
                     : window.index != closed.index) ...[
                   window.currentPath,
-                  if (window.worktreePath != null) window.worktreePath,
+                  ...window.effectiveWorktreePaths,
                 ],
             ],
       liveWindowDirectories: sessionEnding || sessionName == null
@@ -14041,10 +14044,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 session,
                 sessionName,
                 extraFlags: extraFlags,
-              )) ...[
-                window.currentPath,
-                if (window.worktreePath != null) window.worktreePath,
-              ],
+              )) ...[window.currentPath, ...window.effectiveWorktreePaths],
             ],
     );
   }
@@ -18285,6 +18285,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       currentPath: paneDirectory ?? paneContext.currentPath,
       currentCommand: paneCommand,
       worktreePath: paneContext.worktreePath,
+      worktreePaths: paneContext.worktreePaths,
     );
   }
 

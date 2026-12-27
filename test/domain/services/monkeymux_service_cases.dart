@@ -5331,7 +5331,16 @@ exit 17
               stdoutController.add(
                 Uint8List.fromList(
                   utf8.encode(
-                    '${jsonEncode({'id': request['id'], 'type': 'active_context', 'status': 'ok', 'session': 'work', 'currentPath': '/home/dev/repo', 'worktreePath': '/home/dev/repo.worktrees/feat-x', 'currentCommand': 'claude'})}\n',
+                    '${jsonEncode({
+                      'id': request['id'],
+                      'type': 'active_context',
+                      'status': 'ok',
+                      'session': 'work',
+                      'currentPath': '/home/dev/repo',
+                      'worktreePath': '/home/dev/repo.worktrees/feat-x',
+                      'worktreePaths': ['/home/dev/repo.worktrees/feat-x', '/home/dev/repo.worktrees/feat-y'],
+                      'currentCommand': 'claude',
+                    })}\n',
                   ),
                 ),
               );
@@ -5376,6 +5385,10 @@ exit 17
               'index': 0,
               'currentPath': '/home/dev/repo',
               'worktreePath': '/home/dev/repo.worktrees/feat-x',
+              'worktreePaths': [
+                '/home/dev/repo.worktrees/feat-x',
+                '/home/dev/repo.worktrees/feat-y',
+              ],
             },
           ],
         });
@@ -5385,14 +5398,22 @@ exit 17
         final initialWindow = listEvent.windows.single;
         expect(initialWindow.currentPath, '/home/dev/repo');
         expect(initialWindow.worktreePath, '/home/dev/repo.worktrees/feat-x');
-        expect(
-          initialWindow.copyWith(isActive: false).worktreePath,
+        expect(initialWindow.effectiveWorktreePaths, [
           '/home/dev/repo.worktrees/feat-x',
-        );
+          '/home/dev/repo.worktrees/feat-y',
+        ]);
+        expect(initialWindow.copyWith(isActive: false).effectiveWorktreePaths, [
+          '/home/dev/repo.worktrees/feat-x',
+          '/home/dev/repo.worktrees/feat-y',
+        ]);
 
         final paneContext = await service.currentPaneContext(session, 'work');
         expect(paneContext?.currentPath, '/home/dev/repo');
         expect(paneContext?.worktreePath, '/home/dev/repo.worktrees/feat-x');
+        expect(paneContext?.effectiveWorktreePaths, [
+          '/home/dev/repo.worktrees/feat-x',
+          '/home/dev/repo.worktrees/feat-y',
+        ]);
         expect(paneContext?.currentCommand, 'claude');
 
         send({

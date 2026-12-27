@@ -26,6 +26,7 @@ Future<String?> showWorkingTreeChangesSheet({
   required BuildContext context,
   required GitWorkingTreeService? service,
   required String? directory,
+  List<String> directories = const <String>[],
   String? unavailableMessage,
   bool canAskAgent = false,
 }) => showModalBottomSheet<String>(
@@ -42,6 +43,7 @@ Future<String?> showWorkingTreeChangesSheet({
     builder: (context, scrollController) => WorkingTreeChangesSheet(
       service: service,
       directory: directory,
+      directories: directories,
       unavailableMessage: unavailableMessage,
       canAskAgent: canAskAgent,
       scrollController: scrollController,
@@ -62,16 +64,16 @@ String? workingTreeChangesUnavailableReason(SshSession? session) {
   return null;
 }
 
-/// Resolves which host directory "Working tree changes" should inspect.
+/// Resolves all candidate host directories "Working tree changes" can inspect,
+/// ordered with the active MonkeyMux worktrees first (most recent first) and
+/// the window's base directory last.
 ///
-/// A worktree path reported for the window via MonkeyMux MCP takes precedence
-/// over the window's starting working directory so diffs reflect the active
-/// worktree even when the agent process stays in the main repository. When
-/// [paneContext] comes from a fresh server query it is authoritative
-/// (including after a worktree is cleared); otherwise [cachedWorktreePath]
-/// applies.
-String? resolveWorkingTreeChangesDirectory({
+/// When [paneContext] comes from a fresh server query it is authoritative
+/// (including after worktrees are cleared); otherwise [cachedWorktreePaths]
+/// and [cachedWorktreePath] apply.
+List<String> resolveWorkingTreeChangesDirectories({
   required TmuxPaneContext? paneContext,
+  List<String> cachedWorktreePaths = const <String>[],
   String? cachedWorktreePath,
   String? nativeSessionCwd,
   String? fallbackDirectory,
@@ -81,19 +83,93 @@ String? resolveWorkingTreeChangesDirectory({
     return value.trim().isEmpty ? null : value;
   }
 
-  final liveWorktree = nonEmpty(paneContext?.worktreePath);
-  if (liveWorktree != null) {
-    return liveWorktree;
+  String dedupeKey(String path) {
+    var normalized = path.trim();
+    while (normalized.length > 1 && normalized.endsWith('/')) {
+      normalized = normalized.substring(0, normalized.length - 1);
+    }
+    return normalized;
   }
-  if (paneContext == null) {
-    final cachedWorktree = nonEmpty(cachedWorktreePath);
-    if (cachedWorktree != null) {
-      return cachedWorktree;
+
+  final out = <String>[];
+  final seen = <String>{};
+  void add(String? candidate) {
+    final value = nonEmpty(candidate);
+    if (value == null) return;
+    if (seen.add(dedupeKey(value))) {
+      out.add(value);
     }
   }
-  return nonEmpty(nativeSessionCwd) ??
-      nonEmpty(paneContext?.currentPath) ??
-      nonEmpty(fallbackDirectory);
+
+  if (paneContext != null) {
+    for (final path in paneContext.effectiveWorktreePaths) {
+      add(path);
+    }
+  } else {
+    for (final path in cachedWorktreePaths) {
+      add(path);
+    }
+    add(cachedWorktreePath);
+  }
+  add(
+    nonEmpty(nativeSessionCwd) ??
+        nonEmpty(paneContext?.currentPath) ??
+        nonEmpty(fallbackDirectory),
+  );
+  return out;
+}
+
+/// Resolves the primary host directory "Working tree changes" should inspect.
+String? resolveWorkingTreeChangesDirectory({
+  required TmuxPaneContext? paneContext,
+  List<String> cachedWorktreePaths = const <String>[],
+  String? cachedWorktreePath,
+  String? nativeSessionCwd,
+  String? fallbackDirectory,
+}) => resolveWorkingTreeChangesDirectories(
+  paneContext: paneContext,
+  cachedWorktreePaths: cachedWorktreePaths,
+  cachedWorktreePath: cachedWorktreePath,
+  nativeSessionCwd: nativeSessionCwd,
+  fallbackDirectory: fallbackDirectory,
+).firstOrNull;
+
+/// Computes compact, unique display labels for [directories] in the switcher.
+List<String> workingTreeDirectoryLabels(List<String> directories) {
+  List<String> segmentsOf(String path) {
+    final trimmed = path.trim();
+    final parts = trimmed.split('/').where((part) => part.isNotEmpty).toList();
+    return parts.isEmpty ? [trimmed] : parts;
+  }
+
+  final segmented = [for (final dir in directories) segmentsOf(dir)];
+  final depths = List<int>.filled(directories.length, 1);
+
+  String labelAt(int index) {
+    final parts = segmented[index];
+    final take = depths[index].clamp(1, parts.length);
+    return parts.sublist(parts.length - take).join('/');
+  }
+
+  var changed = true;
+  while (changed) {
+    changed = false;
+    final groups = <String, List<int>>{};
+    for (var i = 0; i < directories.length; i++) {
+      groups.putIfAbsent(labelAt(i), () => <int>[]).add(i);
+    }
+    for (final indices in groups.values) {
+      if (indices.length <= 1) continue;
+      for (final index in indices) {
+        if (depths[index] < segmented[index].length) {
+          depths[index]++;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  return [for (var i = 0; i < directories.length; i++) labelAt(i)];
 }
 
 /// Formats [time] as a clock time with seconds, such as `14:03:12` or
@@ -125,6 +201,7 @@ class WorkingTreeChangesSheet extends StatefulWidget {
     required this.directory,
     required this.scrollController,
     super.key,
+    this.directories = const <String>[],
     this.unavailableMessage,
     this.canAskAgent = false,
   });
@@ -132,8 +209,12 @@ class WorkingTreeChangesSheet extends StatefulWidget {
   /// Reads git on the host, or null when no connection can.
   final GitWorkingTreeService? service;
 
-  /// The window's working directory on the host, when known.
+  /// The window's primary working directory on the host, when known.
   final String? directory;
+
+  /// Ordered candidate directories (for example active worktrees plus the base
+  /// repository) shown in a switcher when more than one is available.
+  final List<String> directories;
 
   /// Why changes cannot be read here, shown instead of loading.
   final String? unavailableMessage;
@@ -150,6 +231,8 @@ class WorkingTreeChangesSheet extends StatefulWidget {
 }
 
 class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
+  late List<String> _directories;
+  String? _activeDirectory;
   GitWorkingTreeSnapshot? _snapshot;
   bool _loading = false;
   String? _loadError;
@@ -162,22 +245,77 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
   String? _diffError;
   int _diffGeneration = 0;
 
+  List<String> _computeDirectories() {
+    final result = <String>[];
+    final seen = <String>{};
+    void add(String? candidate) {
+      if (candidate == null || candidate.trim().isEmpty) return;
+      var key = candidate.trim();
+      while (key.length > 1 && key.endsWith('/')) {
+        key = key.substring(0, key.length - 1);
+      }
+      if (seen.add(key)) {
+        result.add(candidate);
+      }
+    }
+
+    for (final dir in widget.directories) {
+      add(dir);
+    }
+    if (result.isEmpty) {
+      add(widget.directory);
+    }
+    return result;
+  }
+
   @override
   void initState() {
     super.initState();
+    _directories = _computeDirectories();
+    _activeDirectory = _directories.firstOrNull;
+    unawaited(_refresh());
+  }
+
+  @override
+  void didUpdateWidget(covariant WorkingTreeChangesSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final next = _computeDirectories();
+    if (!const ListEquality<String>().equals(_directories, next)) {
+      _directories = next;
+      if (_activeDirectory == null ||
+          !_directories.contains(_activeDirectory)) {
+        _selectDirectory(_directories.firstOrNull);
+      }
+    }
+  }
+
+  void _selectDirectory(String? directory) {
+    if (directory == _activeDirectory) return;
+    _diffGeneration++;
+    setState(() {
+      _activeDirectory = directory;
+      _snapshot = null;
+      _loadError = null;
+      _untrackedCounts = const {};
+      _selected = null;
+      _diff = null;
+      _diffError = null;
+      _diffLoading = false;
+    });
     unawaited(_refresh());
   }
 
   bool get _canLoad =>
       widget.unavailableMessage == null &&
       widget.service != null &&
-      (widget.directory?.trim().isNotEmpty ?? false);
+      (_activeDirectory?.trim().isNotEmpty ?? false);
 
   Future<void> _refresh() async {
     if (!_canLoad) {
       return;
     }
     final service = widget.service!;
+    final directory = _activeDirectory!;
     final generation = ++_generation;
     setState(() {
       _loading = true;
@@ -186,7 +324,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     try {
       // Trim only to test for emptiness: a real directory name may begin or
       // end with a space.
-      final snapshot = await service.loadStatus(widget.directory!);
+      final snapshot = await service.loadStatus(directory);
       if (!mounted || generation != _generation) {
         return;
       }
@@ -349,6 +487,11 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
       child: Column(
         children: [
           _buildHeader(context, selected),
+          if (selected == null &&
+              _directories.length > 1 &&
+              widget.unavailableMessage == null &&
+              widget.service != null)
+            _buildDirectorySwitcher(context),
           const Divider(height: 1),
           Expanded(
             child: selected == null
@@ -356,6 +499,45 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
                 : _buildDiffBody(context, selected),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildDirectorySwitcher(BuildContext context) {
+    final labels = workingTreeDirectoryLabels(_directories);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        FluttyTheme.spacingMd,
+        0,
+        FluttyTheme.spacingMd,
+        FluttyTheme.spacingSm,
+      ),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              for (var i = 0; i < _directories.length; i++) ...[
+                if (i > 0) const SizedBox(width: FluttyTheme.spacingXs),
+                ChoiceChip(
+                  label: Text(
+                    labels[i],
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: FluttyTheme.monoStyle.copyWith(fontSize: 12),
+                  ),
+                  selected: _directories[i] == _activeDirectory,
+                  onSelected: (selected) {
+                    if (selected) {
+                      _selectDirectory(_directories[i]);
+                    }
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }

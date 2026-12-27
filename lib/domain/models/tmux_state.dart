@@ -34,6 +34,7 @@ class TmuxPaneContext {
     this.currentPath,
     this.currentCommand,
     this.worktreePath,
+    this.worktreePaths = const [],
   });
 
   /// The working directory of the active pane, if available.
@@ -42,9 +43,38 @@ class TmuxPaneContext {
   /// The foreground command in the active pane, if available.
   final String? currentCommand;
 
-  /// The active git worktree path reported for this window via MonkeyMux MCP,
-  /// if any.
+  /// The primary active git worktree path reported for this window via
+  /// MonkeyMux MCP, if any.
   final String? worktreePath;
+
+  /// All active git worktree paths reported for this window via MonkeyMux MCP,
+  /// ordered most recent first.
+  final List<String> worktreePaths;
+
+  /// Effective ordered worktree paths, falling back to [worktreePath] when
+  /// [worktreePaths] is empty.
+  List<String> get effectiveWorktreePaths => _effectiveWorktreePaths(
+    worktreePaths: worktreePaths,
+    worktreePath: worktreePath,
+  );
+}
+
+List<String> _effectiveWorktreePaths({
+  required List<String> worktreePaths,
+  required String? worktreePath,
+}) {
+  final out = <String>[];
+  for (final path in worktreePaths) {
+    final trimmed = path.trim();
+    if (trimmed.isNotEmpty && !out.contains(trimmed)) {
+      out.add(trimmed);
+    }
+  }
+  final primary = worktreePath?.trim();
+  if (out.isEmpty && primary != null && primary.isNotEmpty) {
+    out.add(primary);
+  }
+  return out;
 }
 
 /// Desktop notification escape a multiplexer captured from a background
@@ -166,6 +196,7 @@ class TmuxWindow {
     this.currentCommand,
     this.currentPath,
     this.worktreePath,
+    this.worktreePaths = const [],
     this.flags,
     this.bellSequence,
     this.paneTitle,
@@ -275,9 +306,20 @@ class TmuxWindow {
   /// The working directory of the active pane, if available.
   final String? currentPath;
 
-  /// The active git worktree path reported for this window via MonkeyMux MCP,
-  /// if any.
+  /// The primary active git worktree path reported for this window via
+  /// MonkeyMux MCP, if any.
   final String? worktreePath;
+
+  /// All active git worktree paths reported for this window via MonkeyMux MCP,
+  /// ordered most recent first.
+  final List<String> worktreePaths;
+
+  /// Effective ordered worktree paths, falling back to [worktreePath] when
+  /// [worktreePaths] is empty.
+  List<String> get effectiveWorktreePaths => _effectiveWorktreePaths(
+    worktreePaths: worktreePaths,
+    worktreePath: worktreePath,
+  );
 
   /// tmux window flags (`*` active, `-` last, `#` alert/bell, etc.).
   final String? flags;
@@ -477,6 +519,7 @@ class TmuxWindow {
     currentCommand: currentCommand ?? this.currentCommand,
     currentPath: currentPath,
     worktreePath: worktreePath,
+    worktreePaths: worktreePaths,
     flags: flags,
     bellSequence: bellSequence,
     paneTitle: paneTitle ?? this.paneTitle,
@@ -847,6 +890,7 @@ class TmuxWindow {
           currentCommand == other.currentCommand &&
           currentPath == other.currentPath &&
           worktreePath == other.worktreePath &&
+          listEquals(worktreePaths, other.worktreePaths) &&
           flags == other.flags &&
           bellSequence == other.bellSequence &&
           paneTitle == other.paneTitle &&
@@ -890,6 +934,7 @@ class TmuxWindow {
     currentCommand,
     currentPath,
     worktreePath,
+    Object.hashAll(worktreePaths),
     flags,
     bellSequence,
     paneTitle,

@@ -100,12 +100,14 @@ class _Host extends StatefulWidget {
   const _Host({
     required this.service,
     required this.directory,
+    this.directories = const <String>[],
     this.unavailableMessage,
     this.canAskAgent = true,
   });
 
   final GitWorkingTreeService? service;
   final String? directory;
+  final List<String> directories;
   final String? unavailableMessage;
   final bool canAskAgent;
 
@@ -129,6 +131,7 @@ class _HostState extends State<_Host> {
                 context: context,
                 service: widget.service,
                 directory: widget.directory,
+                directories: widget.directories,
                 unavailableMessage: widget.unavailableMessage,
                 canAskAgent: widget.canAskAgent,
               );
@@ -150,6 +153,7 @@ Future<_HostState> _pumpSheet(
   WidgetTester tester, {
   required GitWorkingTreeService? service,
   String? directory = '/home/dev/monkeyssh/lib',
+  List<String> directories = const <String>[],
   String? unavailableMessage,
   bool canAskAgent = true,
   Size size = const Size(390, 844),
@@ -164,6 +168,7 @@ Future<_HostState> _pumpSheet(
         child: _Host(
           service: service,
           directory: directory,
+          directories: directories,
           unavailableMessage: unavailableMessage,
           canAskAgent: canAskAgent,
         ),
@@ -819,5 +824,99 @@ void main() {
         );
       },
     );
+
+    test('orders multiple worktrees first, appends base cwd, deduplicates', () {
+      expect(
+        resolveWorkingTreeChangesDirectories(
+          paneContext: const TmuxPaneContext(
+            currentPath: '/repo/',
+            worktreePath: '/repo.worktrees/feat-b',
+            worktreePaths: [
+              '/repo.worktrees/feat-b',
+              '/repo.worktrees/feat-a',
+              '/repo',
+            ],
+          ),
+          fallbackDirectory: '/repo',
+        ),
+        ['/repo.worktrees/feat-b', '/repo.worktrees/feat-a', '/repo'],
+      );
+      expect(
+        resolveWorkingTreeChangesDirectories(
+          paneContext: null,
+          cachedWorktreePaths: const [
+            '/repo.worktrees/feat-b',
+            '/repo.worktrees/feat-a',
+          ],
+          nativeSessionCwd: '/repo',
+        ),
+        ['/repo.worktrees/feat-b', '/repo.worktrees/feat-a', '/repo'],
+      );
+    });
+
+    test('disambiguates colliding directory basenames', () {
+      expect(
+        workingTreeDirectoryLabels(const [
+          '/work/alpha/fix',
+          '/work/beta/fix',
+          '/work/repo',
+        ]),
+        ['alpha/fix', 'beta/fix', 'repo'],
+      );
+    });
+  });
+
+  testWidgets('switches between multiple active worktrees and hides on diff', (
+    tester,
+  ) async {
+    final service = FakeGitWorkingTreeService(
+      snapshots: [
+        GitWorkingTreeSnapshot(
+          state: GitWorkingTreeState.ready,
+          refreshedAt: refreshedAt,
+          files: const [modifiedFile],
+          repositoryRoot: '/repo.worktrees/feat-b',
+          branch: 'feat/b',
+        ),
+        GitWorkingTreeSnapshot(
+          state: GitWorkingTreeState.ready,
+          refreshedAt: refreshedAt,
+          files: const [stagedRename],
+          repositoryRoot: '/repo.worktrees/feat-a',
+          branch: 'feat/a',
+        ),
+      ],
+      diffs: {'docs/guide.md': twoHunkDiff()},
+    );
+
+    await _pumpSheet(
+      tester,
+      service: service,
+      directory: '/repo.worktrees/feat-b',
+      directories: const [
+        '/repo.worktrees/feat-b',
+        '/repo.worktrees/feat-a',
+        '/repo',
+      ],
+    );
+
+    expect(service.statusDirectories, ['/repo.worktrees/feat-b']);
+    expect(find.widgetWithText(ChoiceChip, 'feat-b'), findsOneWidget);
+    expect(find.widgetWithText(ChoiceChip, 'feat-a'), findsOneWidget);
+    expect(find.widgetWithText(ChoiceChip, 'repo'), findsOneWidget);
+    expect(find.text('main.dart'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(ChoiceChip, 'feat-a'));
+    await tester.pumpAndSettle();
+    expect(service.statusDirectories, [
+      '/repo.worktrees/feat-b',
+      '/repo.worktrees/feat-a',
+    ]);
+    expect(find.text('guide.md'), findsOneWidget);
+
+    // Opening a file diff hides the switcher so the diff uses full height.
+    await tester.tap(find.text('guide.md'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ChoiceChip), findsNothing);
   });
 }

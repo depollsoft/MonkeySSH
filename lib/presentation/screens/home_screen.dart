@@ -4348,7 +4348,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                   ? other.id != window.id
                   : other.index != window.index) ...[
                 other.currentPath,
-                if (other.worktreePath != null) other.worktreePath,
+                ...other.effectiveWorktreePaths,
               ],
           ],
           liveWindowDirectories: closesLastMonkeyMuxWindow
@@ -4360,10 +4360,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                     extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
                         ? widget.tmuxExtraFlags
                         : null,
-                  )) ...[
-                    other.currentPath,
-                    if (other.worktreePath != null) other.worktreePath,
-                  ],
+                  )) ...[other.currentPath, ...other.effectiveWorktreePaths],
                 ],
         );
       }

@@ -1626,8 +1626,10 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         }
         if (!mounted) return;
       }
-      final directory = resolveWorkingTreeChangesDirectory(
+      final directories = resolveWorkingTreeChangesDirectories(
         paneContext: paneContext,
+        cachedWorktreePaths:
+            activeMuxWindow?.effectiveWorktreePaths ?? const <String>[],
         cachedWorktreePath: activeMuxWindow?.worktreePath,
         nativeSessionCwd: nativeSessionCwd,
         fallbackDirectory: nativeKey != null
@@ -1643,7 +1645,8 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
           service: session == null
               ? null
               : ref.read(gitWorkingTreeServiceFactoryProvider)(session),
-          directory: directory,
+          directory: directories.firstOrNull,
+          directories: directories,
           unavailableMessage: workingTreeChangesUnavailableReason(session),
           canAskAgent: true,
         );
