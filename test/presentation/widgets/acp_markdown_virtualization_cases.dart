@@ -249,6 +249,32 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       });
     }
 
+    test('an adjacent HTML block stays raw across a checkpoint', () {
+      const size = 48;
+      for (final (opening, closing) in [('<pre>', '</pre>'), ('<!--', '-->')]) {
+        final before =
+            '$opening\n${'x' * (size - opening.length - closing.length - 2)}$closing\n';
+        expect(before.length, size);
+        final prefix = '$before<span>\nA | B\n--- | ---\n${'x | y\n' * 6}';
+        final previous = splitAcpMarkdownForVirtualizationIncremental(
+          prefix,
+          targetChars: size,
+        );
+        expect(previous.safeResumeOffset, size);
+        final text = '$prefix${'x | y\n' * 30}';
+        final updated = splitAcpMarkdownForVirtualizationIncremental(
+          text,
+          previous: previous,
+          targetChars: size,
+        );
+        expect(updated.chunks.join(), text);
+        expect(
+          updated.chunks,
+          splitAcpMarkdownForVirtualization(text, targetChars: size),
+        );
+      }
+    });
+
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(
         1200,

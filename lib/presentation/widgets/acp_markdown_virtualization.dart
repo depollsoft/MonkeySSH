@@ -174,6 +174,10 @@ typedef AcpMarkdownFencePart = ({
   String Function()? fullCode,
 });
 
+// An otherwise inline tag may start a raw block immediately after a
+// completed HTML block. The last line alone cannot tell us that.
+typedef _HtmlContext = ({AcpHtmlBlock? active, bool justEnded});
+
 /// Cached segmentation result that supports O(tail) incremental updates when
 /// text is appended to a streaming Markdown message.
 final class AcpMarkdownVirtualSplitState {
@@ -188,7 +192,7 @@ final class AcpMarkdownVirtualSplitState {
     required String? safeFenceMarker,
     required String? safeFenceOpening,
     required String? safeTableHeader,
-    required AcpHtmlBlock? safeHtmlBlock,
+    required _HtmlContext safeHtmlBlock,
     required Map<int, int> continuations,
     required Object sourceVersion,
   }) : _sourceVersion = sourceVersion,
@@ -225,7 +229,7 @@ final class AcpMarkdownVirtualSplitState {
   final String? _safeFenceMarker;
   final String? _safeFenceOpening;
   final String? _safeTableHeader;
-  final AcpHtmlBlock? _safeHtmlBlock;
+  final _HtmlContext _safeHtmlBlock;
 
   // Index of each synthetic reopening -> index of its real opening fence.
   final Map<int, int> _continuations;
@@ -362,7 +366,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
         safeFenceMarker: null,
         safeFenceOpening: null,
         safeTableHeader: null,
-        safeHtmlBlock: null,
+        safeHtmlBlock: (active: null, justEnded: false),
         sourceVersion: sourceVersion,
         continuations: const {},
       );
@@ -378,7 +382,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       initialFenceMarker: null,
       initialFenceOpening: null,
       initialTableHeader: null,
-      initialHtmlBlock: null,
+      initialHtmlBlock: (active: null, justEnded: false),
       sourceVersion: sourceVersion,
       continuations: {},
     );
@@ -461,11 +465,12 @@ bool _startsHtml(
   int offset,
   String line, {
   required bool inTable,
+  required bool afterHtml,
 }) {
   if (!const md.HtmlBlockSyntax().pattern.hasMatch(line.trimRight())) {
     return false;
   }
-  if (_interruptsBlock(line)) return true;
+  if (afterHtml || _interruptsBlock(line)) return true;
   if (inTable) return false;
   if (offset < 2) return true;
   final previous = source.substring(
@@ -487,7 +492,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   required String? initialFenceMarker,
   required String? initialFenceOpening,
   required String? initialTableHeader,
-  required AcpHtmlBlock? initialHtmlBlock,
+  required _HtmlContext initialHtmlBlock,
   required Map<int, int> continuations,
 }) {
   final chunks = <String>[...prefixChunks];
@@ -511,7 +516,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   var fenceStart = startOffset;
   var tableHeader = initialTableHeader;
   var safeTableHeader = initialTableHeader;
-  var htmlBlock = initialHtmlBlock;
+  var html = initialHtmlBlock;
   var safeHtmlBlock = initialHtmlBlock;
   var htmlBeforeLine = initialHtmlBlock;
   var pos = startOffset;
@@ -555,12 +560,12 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       safeFenceOpening = fenceOpening;
       safeTableHeader = tableHeader;
       // An overflow can flush the previous chunk before this line is written.
-      safeHtmlBlock = consumed == pos ? htmlBlock : htmlBeforeLine;
+      safeHtmlBlock = consumed == pos ? html : htmlBeforeLine;
     }
   }
 
   while (pos < normalizedSource.length) {
-    final newline = fenceMarker == null && htmlBlock == null
+    final newline = fenceMarker == null && html.active == null
         ? _lineBreakOutsideLinks(normalizedSource, pos, targetChars)
         : normalizedSource.indexOf('\n', pos);
     final String originalLine;
@@ -572,7 +577,8 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       pos = newline + 1;
     }
 
-    htmlBeforeLine = htmlBlock;
+    htmlBeforeLine = html;
+    var htmlBlock = html.active;
     if (fenceMarker == null &&
         htmlBlock == null &&
         _startsHtml(
@@ -580,6 +586,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
           consumed,
           originalLine,
           inTable: tableHeader != null,
+          afterHtml: html.justEnded,
         )) {
       htmlBlock = acpHtmlBlockStart(originalLine);
     }
@@ -588,6 +595,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       tableHeader = null;
       if (acpEndsHtmlBlock(originalLine, htmlBlock)) htmlBlock = null;
     }
+    html = (active: htmlBlock, justEnded: inHtml && htmlBlock == null);
     final nextFence = inHtml
         ? null
         : acpMarkdownFenceAfterLine(originalLine, fenceMarker);
