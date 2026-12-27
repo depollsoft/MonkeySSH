@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show gzip;
+import 'dart:math';
 
+import 'package:archive/archive.dart' show XzChunkedDecoder;
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
@@ -12,6 +13,7 @@ import 'command_output_marker_reader.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_windows_cleanup.dart';
 import 'remote_file_service.dart';
+import 'serial_task_queue.dart';
 import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
@@ -112,6 +114,8 @@ class MonkeyMuxManifestEntry {
     required this.sha256,
     required this.size,
     this.encoding,
+    this.offset = 0,
+    this.archiveSha256,
     this.macosSigningIdentifier,
   });
 
@@ -121,6 +125,8 @@ class MonkeyMuxManifestEntry {
         platform: json['platform'] as String? ?? '',
         asset: json['asset'] as String? ?? '',
         encoding: json['encoding'] as String?,
+        offset: json['offset'] as int? ?? 0,
+        archiveSha256: json['archiveSha256'] as String?,
         macosSigningIdentifier: json['macosSigningIdentifier'] as String?,
         sha256: json['sha256'] as String? ?? '',
         size: json['size'] as int? ?? 0,
@@ -132,8 +138,15 @@ class MonkeyMuxManifestEntry {
   /// Flutter asset path for the binary data.
   final String asset;
 
-  /// Optional asset encoding used to keep bundled executables as data files.
+  /// How [asset] holds the binary: `xz` for an archive of several binaries, or
+  /// null for the plain bytes.
   final String? encoding;
+
+  /// Where the binary starts in the unpacked archive.
+  final int offset;
+
+  /// Digest of the entire compressed archive, including the index and footer.
+  final String? archiveSha256;
 
   /// Set by the release packager after Developer ID verification. The normal
   /// bundled and remote SHA-256 checks cover the complete signed executable.
@@ -623,7 +636,7 @@ class MonkeyMuxInstallerService {
         );
 
         checkApproval();
-        final assetBytes = await _loadAssetBytes(entry);
+        final assetBytes = await loadAssetBytes(entry);
         checkApproval();
         DiagnosticsLogService.instance.info(
           'monkeymux.install',
@@ -1377,18 +1390,37 @@ class MonkeyMuxInstallerService {
     return null;
   }
 
-  Future<Uint8List> _loadAssetBytes(MonkeyMuxManifestEntry entry) async {
+  // Multiple restored hosts can need a helper together. Share in-flight
+  // work for the same entry and avoid concurrent decompression dictionaries.
+  // No decoded helper is retained after its request completes.
+  static final _unpackQueue = SerialTaskQueue();
+  static final _unpacking =
+      <(AssetBundle, MonkeyMuxManifestEntry), Future<Uint8List>>{};
+
+  /// Unpacks the helper for [entry] on a worker and checks it.
+  @visibleForTesting
+  Future<Uint8List> loadAssetBytes(MonkeyMuxManifestEntry entry) {
     final bundle = _assetBundle ?? rootBundle;
-    final bytes = await bundle.load(entry.asset);
-    final assetBytes = bytes.buffer.asUint8List(
-      bytes.offsetInBytes,
-      bytes.lengthInBytes,
+    final key = (bundle, entry);
+    return _unpacking.putIfAbsent(
+      key,
+      () => _unpackQueue
+          .run(() async {
+            final bytes = await bundle.load(entry.asset);
+            final verified = await compute(_verifyAssetBytes, (
+              Uint8List.sublistView(bytes),
+              entry.encoding,
+              entry.offset,
+              entry.size,
+              entry.sha256,
+              entry.archiveSha256,
+            ));
+            return verified.asUnmodifiableView();
+          })
+          .whenComplete(() {
+            _unpacking.remove(key);
+          }),
     );
-    return compute(_verifyAssetBytes, (
-      assetBytes,
-      entry.encoding,
-      entry.sha256,
-    ));
   }
 
   /// Whether [readSha] finds [expectedSha]. A failed check is a mismatch.
@@ -1464,21 +1496,104 @@ class MonkeyMuxInstallerService {
   }
 }
 
-Uint8List _verifyAssetBytes((Uint8List, String?, String) input) {
-  final (assetBytes, encoding, expectedSha) = input;
+Uint8List _verifyAssetBytes(
+  (Uint8List, String?, int, int, String, String?) input,
+) {
+  final (assetBytes, encoding, offset, size, expectedSha, archiveSha) = input;
+  if (encoding == 'xz') {
+    // Check the complete stream before early termination, including data
+    // after the selected member. Bound allocations before trusting a size.
+    const maxMemberBytes = 32 << 20;
+    if (size <= 0 ||
+        size > maxMemberBytes ||
+        offset < 0 ||
+        offset > 2 * maxMemberBytes ||
+        archiveSha == null ||
+        sha256.convert(assetBytes).toString() != archiveSha) {
+      throw const MonkeyMuxInstallException(
+        'The bundled MonkeyMux archive is damaged.',
+      );
+    }
+  }
   final bytes = switch (encoding) {
     null || '' || 'none' => assetBytes,
-    'gzip' => Uint8List.fromList(gzip.decode(assetBytes)),
+    'xz' => _unpackXzMember(assetBytes, offset, size),
     _ => throw MonkeyMuxInstallException(
       'Unsupported MonkeyMux asset encoding: $encoding',
     ),
   };
-  if (sha256.convert(bytes).toString() != expectedSha) {
+  if (bytes.length != size || sha256.convert(bytes).toString() != expectedSha) {
     throw const MonkeyMuxInstallException(
       'Bundled MonkeyMux checksum does not match the manifest.',
     );
   }
   return bytes;
+}
+
+/// Returns [size] bytes at [offset] of the unpacked [archive].
+///
+/// Stops as soon as it has them, so the helpers that follow cost nothing and
+/// memory stays at the archive, its dictionary and this one helper.
+Uint8List _unpackXzMember(Uint8List archive, int offset, int size) {
+  try {
+    // Neither holds a resource, and closing the decoder early would report the
+    // rest of the archive as missing.
+    // ignore: close_sinks
+    final member = _ArchiveMemberSink(offset, size);
+    // The archive and the extracted member have independent SHA-256 checks.
+    // ignore: close_sinks
+    final decoder = XzChunkedDecoder(
+      member,
+      verify: false,
+      maxDictionarySize: 16 << 20,
+    );
+    const pieceLength = 64 * 1024;
+    for (
+      var start = 0;
+      start < archive.length && !member.isComplete;
+      start += pieceLength
+    ) {
+      decoder.add(
+        Uint8List.sublistView(
+          archive,
+          start,
+          min(start + pieceLength, archive.length),
+        ),
+      );
+    }
+    if (member.isComplete) {
+      return member.bytes;
+    }
+  } on Object {
+    // Reported below: a damaged archive can fail in many ways.
+  }
+  throw const MonkeyMuxInstallException(
+    'The bundled MonkeyMux archive is damaged.',
+  );
+}
+
+/// Keeps one range of the bytes written to it and drops the rest.
+class _ArchiveMemberSink implements Sink<List<int>> {
+  _ArchiveMemberSink(this._offset, int size) : bytes = Uint8List(size);
+
+  final int _offset;
+  final Uint8List bytes;
+  var _position = 0;
+
+  bool get isComplete => _position >= _offset + bytes.length;
+
+  @override
+  void add(List<int> data) {
+    final from = max(_position, _offset);
+    final to = min(_position + data.length, _offset + bytes.length);
+    if (from < to) {
+      bytes.setRange(from - _offset, to - _offset, data, from - _position);
+    }
+    _position += data.length;
+  }
+
+  @override
+  void close() {}
 }
 
 class _MonkeyMuxInstallInFlight {

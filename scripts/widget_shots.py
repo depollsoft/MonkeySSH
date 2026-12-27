@@ -56,9 +56,15 @@ void main() => takeWidgetShots(
 def prepare_baseline(tree: Path) -> None:
     # Let Flutter resolve local packages in this tree. A copied package_config
     # can refer to the modified checkout even when the lockfiles match.
-    # Pictures don't need the helper programs, but Flutter wants every asset folder to exist.
-    for folder in re.findall(r'- (assets/monkeymux/bin/\S+)', (tree / 'pubspec.yaml').read_text(encoding='utf-8')):
-        (tree / folder).mkdir(parents=True, exist_ok=True)
+    # Older baselines list directories, newer ones list individual files.
+    for asset in re.findall(r'- (assets/monkeymux/bin/[\w.-]+/?)(?:\s|$)',
+                            (tree / 'pubspec.yaml').read_text(encoding='utf-8')):
+        target = tree / asset
+        if asset.endswith('/'):
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch(exist_ok=True)
     manifest = tree / 'assets' / 'monkeymux' / 'manifest.json'
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text('{}')

@@ -34,7 +34,6 @@ DEPENDENCY_LOCKS = {
 }
 PAYLOAD_SCRIPTS = {
     'scripts/build_monkeymux_assets.sh',
-    'scripts/deterministic_gzip.go',
     'scripts/verify_monkeymux_assets.py',
 }
 
@@ -59,8 +58,11 @@ MACOS_PIN_INPUTS = {
     'test/data/security/pbkdf2_sha256_cases.dart',
 }
 
-# The installer verifies release helpers with the host's actual codesign.
+# Installing and repacking release helpers both use the host's actual codesign.
 MACOS_INSTALLER_INPUTS = {
+    'scripts/sign_monkeymux_assets.py',
+    'scripts/verify_monkeymux_assets.py',
+    'test/scripts/monkeymux_cache_test.py',
     'lib/domain/services/monkeymux_installer_service.dart',
     'test/domain/services/monkeymux_installer_service_test.dart',
 }

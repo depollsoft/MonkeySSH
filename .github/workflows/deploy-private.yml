@@ -22,7 +22,6 @@ on:
       - 'macos/**'
       - '!macos/fastlane/metadata-*/**'
       - 'scripts/build_monkeymux_assets.sh'
-      - 'scripts/deterministic_gzip.go'
       - 'scripts/verify_monkeymux_assets.py'
       - 'scripts/android_signing.sh'
       - 'scripts/sign_monkeymux_assets.py'

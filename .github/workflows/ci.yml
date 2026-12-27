@@ -1276,7 +1276,9 @@ jobs:
         if: github.event_name != 'push' && needs.changes.outputs.macos_native == 'true' && steps.signed-helper-fixture.outputs.cache-matched-key != ''
         env:
           MONKEYMUX_SIGNED_TEST_CACHE: ${{ runner.temp }}/signed-monkeymux
-        run: flutter test --no-pub --reporter expanded test/domain/services/monkeymux_installer_service_test.dart --plain-name 'Developer ID helper'
+        run: |
+          python3 test/scripts/monkeymux_cache_test.py SignedMacHelpersTest -v
+          flutter test --no-pub --reporter expanded test/domain/services/monkeymux_installer_service_test.dart --plain-name 'Developer ID helper'
 
       - name: Build macOS
         id: apple-build

@@ -6,15 +6,11 @@ Signing itself happens in .github/workflows/sign-windows-monkeymux.yml.
 """
 
 import argparse
-import gzip
-import hashlib
-import json
 from pathlib import Path
 import struct
 import subprocess
-import tempfile
 
-from verify_monkeymux_assets import verify
+from verify_monkeymux_assets import verify, write_helpers
 
 NAME = 'monkeymux.exe'
 
@@ -58,16 +54,12 @@ def _windows_entries(manifest):
     return [e for e in manifest['entries'] if e['platform'].startswith('windows-')]
 
 
-def _payload(assets, entry):
-    return assets / 'bin' / entry['platform'] / 'monkeymux.gz'
-
-
 def unpack(assets, version, unsigned):
-    verify(assets, version)
-    for entry in _windows_entries(json.loads((assets / 'manifest.json').read_text())):
+    manifest, helpers = verify(assets, version)
+    for entry in _windows_entries(manifest):
         helper = unsigned / entry['sha256'] / NAME
         helper.parent.mkdir(parents=True)
-        helper.write_bytes(gzip.decompress(_payload(assets, entry).read_bytes()))
+        helper.write_bytes(helpers[entry['platform']])
 
 
 def check(unsigned, signed):
@@ -81,25 +73,16 @@ def check(unsigned, signed):
 
 
 def package(assets, version, signed):
-    """Replace both Windows payloads, or neither, and update the manifest."""
-    verify(assets, version)
-    manifest_path = assets / 'manifest.json'
-    manifest = json.loads(manifest_path.read_text())
-    with tempfile.TemporaryDirectory(dir=assets.parent) as staging:
-        pending = []
-        for entry in _windows_entries(manifest):
-            payload = _payload(assets, entry)
-            helper = (signed / entry['sha256'] / NAME).read_bytes()
-            check_contents(gzip.decompress(payload.read_bytes()), helper)
-            entry.update(size=len(helper), sha256=hashlib.sha256(helper).hexdigest())
-            packed = Path(staging) / entry['platform']
-            packed.write_bytes(gzip.compress(helper, mtime=0))
-            pending.append((packed, payload))
-        # Never let the regular builder reuse signed output as an unsigned build.
-        (assets / '.build-inputs.sha256').unlink(missing_ok=True)
-        for packed, payload in pending:
-            packed.replace(payload)
-        manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+    """Replace both Windows helpers, or neither, and update the manifest."""
+    manifest, helpers = verify(assets, version)
+    for entry in _windows_entries(manifest):
+        platform = entry['platform']
+        helper = (signed / entry['sha256'] / NAME).read_bytes()
+        check_contents(helpers[platform], helper)
+        helpers[platform] = helper
+    # Never let the regular builder reuse signed output as an unsigned build.
+    (assets / '.build-inputs.sha256').unlink(missing_ok=True)
+    write_helpers(assets, version, helpers, manifest['entries'])
     verify(assets, version)
 
 
