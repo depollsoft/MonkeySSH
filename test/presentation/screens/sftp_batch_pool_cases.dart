@@ -149,7 +149,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(report.firstError, isA<TimeoutException>());
     });
 
-    test('keeps to 4 MiB at once, and large files to themselves', () async {
+    test('keeps to 2 MiB at once, and large files to themselves', () async {
       final sizes = <String, int?>{
         for (var i = 0; i < 10; i++) 'mib$i': _mib,
         'huge': 500 * _mib,
@@ -161,7 +161,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         sizeOf: (item, _) => sizes[item],
       );
       await pumpEventQueue();
-      expect(batch.running, [for (var i = 0; i < 4; i++) 'mib$i']);
+      expect(batch.running, ['mib0', 'mib1']);
 
       while (batch.running.isNotEmpty && batch.running.first != 'huge') {
         expect(batch.running, isNot(contains('huge')));
@@ -253,7 +253,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
     test(
       'files that never overlap cannot benefit from a serial retry',
       () async {
-        final batch = _GatedBatch(['a', 'b'], sizeOf: (_, _) => 3 * _mib);
+        final batch = _GatedBatch(['a', 'b'], sizeOf: (_, _) => 3 * _mib ~/ 2);
         await pumpEventQueue();
         await batch.finish('a', _refusal);
         expect(batch.started, ['a', 'b']);
