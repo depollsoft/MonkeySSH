@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_identity_cache.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/ssh_key_fixtures.dart';
 
 void registerAuthLifecycleControllerTests() {
   group('auth_lifecycle_controller', () {
@@ -53,6 +54,50 @@ void registerAuthLifecycleControllerTests() {
     });
 
     group('AuthLifecycleController', () {
+      const protected = (
+        sshEd25519EncryptedPrivateKey,
+        sshKeyFixturePassphrase,
+      );
+      test('no key retention without app lock', () async {
+        when(() => authService.isAuthEnabled()).thenAnswer((_) async => false);
+        final cache = container.read(sshIdentityCacheProvider);
+        await pumpEventQueue();
+        expect(container.read(authStateProvider), AuthState.notConfigured);
+        expect((await cache.load([protected])).single, isNotEmpty);
+        expect(cache.debugLength, 0);
+      });
+      test(
+        'background, memory pressure and disposal evict identities',
+        () async {
+          final binding = WidgetsBinding.instance
+            ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          final cache = container.read(sshIdentityCacheProvider);
+          await pumpEventQueue();
+          await container
+              .read(authStateProvider.notifier)
+              .unlockWithPin('1234');
+          await cache.load([protected]);
+          expect(cache.debugLength, 1);
+          binding
+            ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
+            ..handleAppLifecycleStateChanged(AppLifecycleState.hidden)
+            ..handleAppLifecycleStateChanged(AppLifecycleState.paused);
+          await cache.load([protected]);
+          expect(cache.debugLength, 0);
+          binding
+            ..handleAppLifecycleStateChanged(AppLifecycleState.hidden)
+            ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
+            ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await cache.load([protected]);
+          expect(cache.debugLength, 1);
+          binding.handleMemoryPressure();
+          expect(cache.debugLength, 0);
+          await cache.load([protected]);
+          expect(cache.debugLength, 1);
+          container.invalidate(sshIdentityCacheProvider);
+          expect(cache.debugLength, 0);
+        },
+      );
       test('locks on resume after the auto-lock timeout elapses', () async {
         container.read(authStateProvider);
         await pumpEventQueue();
@@ -149,8 +194,11 @@ void registerAuthLifecycleControllerTests() {
 
         await hostRepository.getById(hostId);
         await keyRepository.getById(keyId);
+        WidgetsBinding.instance.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
         final identityCache = container.read(sshIdentityCacheProvider);
-        await identityCache.load([('key-secret', 'passphrase-secret')]);
+        await identityCache.load([protected]);
         expect(identityCache.debugLength, 1);
         expect(hostRepository.debugDecryptionCacheSize, 1);
         expect(keyRepository.debugDecryptionCacheSize, 2);
@@ -167,11 +215,11 @@ void registerAuthLifecycleControllerTests() {
 
         // A connection that was still resolving a jump host goes on while the
         // app is locked, and must not leave its key behind.
-        await identityCache.load([('key-secret', 'passphrase-secret')]);
+        await identityCache.load([protected]);
         expect(identityCache.debugLength, 0);
 
         await container.read(authStateProvider.notifier).unlockWithPin('1234');
-        await identityCache.load([('key-secret', 'passphrase-secret')]);
+        await identityCache.load([protected]);
         expect(identityCache.debugLength, 1);
       });
     });

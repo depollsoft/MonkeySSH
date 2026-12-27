@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:monkeyssh/data/database/database.dart';
@@ -70,11 +71,29 @@ void registerSshIdentityCacheTests() {
 
         expect(identical(first[0].single, second[0].single), isTrue);
         expect(parsedKeys.where((key) => key == protected), hasLength(1));
-        expect(parsedKeys.where((key) => key == wrong), hasLength(1));
+        expect(parsedKeys.where((key) => key == wrong), hasLength(2));
         expect(parsedKeys.where((key) => key == plain), hasLength(2));
-        expect(cache.debugLength, 2);
+        expect(cache.debugLength, 1);
       },
     );
+
+    test('never retains a failed identity', () async {
+      expect((await cache.load([wrong])).single, isEmpty);
+      expect(cache.debugLength, 0);
+    });
+
+    test('a reconnect does not extend the five-minute lifetime', () {
+      fakeAsync((clock) {
+        final valid = SSHKeyPair.fromPem(sshEd25519PrivateKey);
+        final timed = SshIdentityCache(parse: (keys) async => [valid]);
+        unawaited(timed.load([protected]));
+        clock.elapse(const Duration(minutes: 4));
+        expect(timed.debugLength, 1);
+        unawaited(timed.load([protected]));
+        clock.elapse(const Duration(minutes: 1));
+        expect(timed.debugLength, 0);
+      });
+    });
 
     test('shares a running parse between connections', () async {
       final results = await Future.wait([
@@ -119,10 +138,11 @@ void registerSshIdentityCacheTests() {
 
     test('keeps a bounded number of recently used keys', () async {
       final batches = <List<(String, String?)>>[];
+      final valid = SSHKeyPair.fromPem(sshEd25519PrivateKey);
       final bounded = SshIdentityCache(
         parse: (keys) async {
           batches.add(keys);
-          return [for (final _ in keys) const <SSHKeyPair>[]];
+          return [for (final _ in keys) valid];
         },
       );
       for (var i = 0; i < SshIdentityCache.maxEntries; i++) {

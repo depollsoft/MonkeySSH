@@ -1,21 +1,16 @@
 import 'dart:async';
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'auth_service.dart';
 import 'openssh_key_generator.dart';
 
-/// Parses SSH keys for connections and keeps the ones that have a passphrase.
+/// Short-lived connection identities for an authenticated foreground app.
 ///
-/// Deriving the encryption key from a passphrase is slow by design, so
-/// repeating it would delay every connection, reconnection and jump host. A
-/// parsed key gives no more access than what `KeyRepository` already keeps in
-/// memory, which is the encrypted key together with its passphrase, and it is
-/// forgotten at the same moments: when the app locks and when a saved key
-/// changes or is deleted. Keys without a passphrase parse quickly and are not
-/// kept.
+/// Clearing removes the cache's references, including its key text and
+/// passphrase. Live connections own their signing keys separately.
 class SshIdentityCache {
   /// Creates an empty [SshIdentityCache].
   ///
@@ -35,7 +30,12 @@ class SshIdentityCache {
   // Holds the futures, so connections that start together share one parse.
   final _entries = <(String, String?), Future<List<SSHKeyPair>>>{};
 
+  /// Upper bound on one foreground cache lifetime. Hits never extend it.
+  static const lifetime = Duration(minutes: 5);
+
   bool _locked = false;
+  final _age = Stopwatch();
+  Timer? _expiry;
 
   /// Follows the app lock. Locking forgets every key, and connections
   /// that start or continue while the app is locked parse without keeping.
@@ -50,13 +50,21 @@ class SshIdentityCache {
 
   /// Forgets every key. A parse that is still running completes for the
   /// connection that asked for it and is not kept.
-  void clear() => _entries.clear();
+  void clear() {
+    _entries.clear();
+    _expiry?.cancel();
+    _expiry = null;
+    _age
+      ..stop()
+      ..reset();
+  }
 
   /// Parses [keys], given as private key and passphrase, in order.
   ///
   /// A key that is malformed, or whose passphrase is missing or wrong, yields
   /// an empty list at its position.
   Future<List<List<SSHKeyPair>>> load(List<(String, String?)> keys) {
+    if (_age.elapsed >= lifetime) clear();
     final loaded = <(String, String?), Future<List<SSHKeyPair>>>{};
     final uncached = <(String, String?)>[];
     for (final key in keys.toSet()) {
@@ -75,28 +83,71 @@ class SshIdentityCache {
         loaded[key] = identities;
         if (_locked || (key.$2?.isEmpty ?? true)) continue;
         _entries[key] = identities;
-        identities.then<void>(
-          (_) {},
-          onError: (Object _, StackTrace _) {
-            if (identical(_entries[key], identities)) _entries.remove(key);
-          },
+        void discard() {
+          if (!identical(_entries[key], identities)) return;
+          _entries.remove(key);
+          if (_entries.isEmpty) clear();
+        }
+
+        // Never retain an invalid passphrase, or evict a newer parse
+        // because an earlier one completed after clear().
+        unawaited(
+          identities.then<void>((result) {
+            if (result.isEmpty) discard();
+          }, onError: (Object _, StackTrace _) => discard()),
         );
       }
     }
     while (_entries.length > maxEntries) {
       _entries.remove(_entries.keys.first);
     }
+    if (_entries.isNotEmpty && _expiry == null) {
+      _age.start();
+      _expiry = Timer(lifetime, clear);
+    }
     return Future.wait([for (final key in keys) loaded[key]!]);
   }
 }
 
-/// Provider for the app's [SshIdentityCache].
+class _CacheLifecycle with WidgetsBindingObserver {
+  _CacheLifecycle(this.cache, this.lifecycle);
+
+  final SshIdentityCache cache;
+  AppLifecycleState? lifecycle;
+  AuthState auth = AuthState.unknown;
+
+  void sync() {
+    cache.setLocked(
+      locked:
+          auth != AuthState.unlocked || lifecycle != AppLifecycleState.resumed,
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    lifecycle = state;
+    sync();
+  }
+
+  @override
+  void didHaveMemoryPressure() => cache.clear();
+}
+
+/// Retain signing identities only after authentication and only while active.
 final sshIdentityCacheProvider = Provider<SshIdentityCache>((ref) {
   final cache = SshIdentityCache();
-  ref.listen<AuthState>(
-    authStateProvider,
-    (_, next) => cache.setLocked(locked: next == AuthState.locked),
-    fireImmediately: true,
-  );
+  final binding = WidgetsBinding.instance;
+  final observer = _CacheLifecycle(cache, binding.lifecycleState);
+  binding.addObserver(observer);
+  ref
+    ..onDispose(() {
+      binding.removeObserver(observer);
+      cache.setLocked(locked: true);
+    })
+    ..listen<AuthState>(authStateProvider, (_, next) {
+      observer
+        ..auth = next
+        ..sync();
+    }, fireImmediately: true);
   return cache;
 });

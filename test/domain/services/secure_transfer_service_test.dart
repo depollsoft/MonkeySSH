@@ -24,9 +24,11 @@ import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_offer_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_identity_cache.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/ssh_key_fixtures.dart';
 import '../../helpers/test_fixtures.dart';
 
 const _publicKeyA =
@@ -90,6 +92,7 @@ void main() {
   late AppDatabase db;
   late HostRepository hostRepository;
   late KeyRepository keyRepository;
+  late SshIdentityCache identityCache;
   late SecretEncryptionService encryptionService;
   late SecureTransferService transferService;
   late int hostsChangedCount;
@@ -98,7 +101,12 @@ void main() {
     db = AppDatabase.forTesting(NativeDatabase.memory());
     encryptionService = SecretEncryptionService.forTesting();
     hostRepository = HostRepository(db, encryptionService);
-    keyRepository = KeyRepository(db, encryptionService);
+    identityCache = SshIdentityCache();
+    keyRepository = KeyRepository(
+      db,
+      encryptionService,
+      identityCache: identityCache,
+    );
     hostsChangedCount = 0;
     transferService = SecureTransferService(
       db,
@@ -191,12 +199,17 @@ void main() {
       );
       await keyRepository.getById(id);
       expect(keyRepository.debugDecryptionCacheSize, 2);
+      await identityCache.load([
+        (sshEd25519EncryptedPrivateKey, sshKeyFixturePassphrase),
+      ]);
+      expect(identityCache.debugLength, 1);
       await transferService.importMigrationData(
         data: {},
         mode: MigrationImportMode.replace,
       );
       expect(await keyRepository.getAll(), isEmpty);
       expect(keyRepository.debugDecryptionCacheSize, 0);
+      expect(identityCache.debugLength, 0);
     },
   );
 

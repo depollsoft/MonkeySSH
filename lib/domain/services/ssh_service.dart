@@ -1800,7 +1800,8 @@ class SshService {
     SshAgentForwardingResolver? agentForwardingResolver,
     SshAgentForwardingClientFactory? agentForwardingClientFactory,
     SshIdentityCache? identityCache,
-  }) : _identityCache = identityCache ?? SshIdentityCache(),
+  }) : _identityCache =
+           identityCache ?? (SshIdentityCache()..setLocked(locked: true)),
        wifiNetworkService = wifiNetworkService ?? WifiNetworkService(),
        _socketConnector = socketConnector ?? _connectWithKeepAlive,
        _clientFactory = clientFactory ?? _defaultClientFactory,
