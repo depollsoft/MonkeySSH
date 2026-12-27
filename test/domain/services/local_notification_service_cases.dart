@@ -99,6 +99,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
             ),
           );
           expect(plugin.shown?.linux?.suppressSound, isTrue);
+          expect(plugin.shown?.windows?.audio?.isSilent, isTrue);
         },
       );
 
@@ -1118,6 +1119,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
         expect(quiet.android?.priority, Priority.low);
         expect(quiet.android?.playSound, isFalse);
         expect(quiet.linux?.suppressSound, isTrue);
+        expect(quiet.windows?.audio?.isSilent, isTrue);
         expect(quiet.android?.silent, isTrue);
         expect(quiet.android?.timeoutAfter, 1250);
         expect(quiet.iOS?.presentSound, isFalse);
@@ -1135,6 +1137,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
         expect(critical.android?.priority, Priority.max);
         expect(critical.android?.playSound, isTrue);
         expect(critical.linux?.suppressSound, isFalse);
+        expect(critical.windows?.audio, isNull);
         expect(critical.iOS?.presentSound, isTrue);
         expect(critical.iOS?.interruptionLevel, InterruptionLevel.active);
 

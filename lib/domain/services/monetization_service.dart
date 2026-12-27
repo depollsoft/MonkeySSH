@@ -37,6 +37,13 @@ const _restoreFailedMessage = 'Could not restore purchases. Try again.';
 const _playCheckFailedMessage = 'Could not check Google Play purchases.';
 const _catalogFailedMessage = 'Could not load purchase options. Try again.';
 
+// StoreKit may deliver the same reconciliation in multiple batches. Capture
+// this object when each update arrives so queued work belongs to that pass.
+class _AppleEntitlementCheck {
+  bool observedTransaction = false;
+  bool verifiedLifetime = false;
+}
+
 /// One purchase or Apple restore that the user is waiting for.
 ///
 /// Work that outlives its attempt holds the instance, so it can tell that
@@ -161,7 +168,7 @@ class MonetizationService {
   // from a query made for that pass.
   bool _storeReachable = false;
   Future<void>? _appleReconciliation;
-  bool _appleReconciliationObservedEntitlement = false;
+  _AppleEntitlementCheck? _appleCheck;
   Future<void>? _initializationFuture;
   // Serializes entitlement clears and per-purchase handlers so a batch of restore
   // updates (e.g. an old subscription transaction + a redeemed lifetime
@@ -356,20 +363,22 @@ class MonetizationService {
     if (!_storeReachable || _storeActionInProgress) {
       return;
     }
-    _appleReconciliationObservedEntitlement = false;
+    final check = _appleCheck = _AppleEntitlementCheck();
     try {
-      await _withinLimit(_inAppPurchase.restorePurchases, _restoreTimeout);
-    } on Exception {
-      _diagnostics.warning('billing', 'entitlement_check_failed');
-      return;
-    }
-    await Future<void>.delayed(_restoreEmptyResultGracePeriod);
-    await _enqueuePurchaseHandler(() async {
-      if (_appleReconciliationObservedEntitlement || _storeActionInProgress) {
+      try {
+        await _withinLimit(_inAppPurchase.restorePurchases, _restoreTimeout);
+      } on Exception {
+        _diagnostics.warning('billing', 'entitlement_check_failed');
         return;
       }
-      await _clearCachedStoreEntitlement(preserveLifetime: true);
-    });
+      await Future<void>.delayed(_restoreEmptyResultGracePeriod);
+      await _enqueuePurchaseHandler(() async {
+        if (check.observedTransaction || _storeActionInProgress) return;
+        await _clearCachedStoreEntitlement(preserveLifetime: true);
+      });
+    } finally {
+      _appleCheck = null;
+    }
   }
 
   /// Refreshes store product metadata.
@@ -829,9 +838,8 @@ class MonetizationService {
         case PurchaseStatus.purchased:
         case PurchaseStatus.restored:
           attempt?.observedTransaction = true;
-          if (_appleReconciliation != null) {
-            _appleReconciliationObservedEntitlement = true;
-          }
+          final check = _appleCheck;
+          check?.observedTransaction = true;
           final timedOutAttempt = !_isActiveTransaction(purchase)
               ? _timedOutAttemptsByProductId.remove(purchase.productID)
               : null;
@@ -841,6 +849,7 @@ class MonetizationService {
                 purchase,
                 attempt,
                 timedOutAttempt: attempt == null ? timedOutAttempt : null,
+                appleCheck: check,
               ),
             ),
           );
@@ -885,6 +894,7 @@ class MonetizationService {
     PurchaseDetails purchase,
     _StoreAttempt? attempt, {
     _StoreAttempt? timedOutAttempt,
+    _AppleEntitlementCheck? appleCheck,
   }) async {
     final isLifetime = MonetizationProductIds.isLifetime(purchase.productID);
     final successMessage = isLifetime
@@ -897,6 +907,7 @@ class MonetizationService {
       successMessage: successMessage,
       attempt: attempt,
       timedOutAttempt: timedOutAttempt,
+      appleCheck: appleCheck,
     );
     _resolveAttempt(attempt, result);
   }
@@ -909,6 +920,7 @@ class MonetizationService {
     required String successMessage,
     _StoreAttempt? attempt,
     _StoreAttempt? timedOutAttempt,
+    _AppleEntitlementCheck? appleCheck,
   }) async {
     bool isStillLoading() =>
         _pendingAttempt != null && !identical(_pendingAttempt, attempt);
@@ -930,6 +942,11 @@ class MonetizationService {
         _state.activeProductId,
       );
       if (currentIsLifetime && !isLifetime) {
+        // An individual replay cannot displace a verified lifetime purchase.
+        // A fresh reconciliation can, unless it also confirmed lifetime.
+        if (appleCheck?.verifiedLifetime ?? _state.storeVerifiedLifetime) {
+          return MonetizationActionResult.success(successMessage);
+        }
         // Keep the local lifetime purchase, but share only the subscription
         // StoreKit actually returned, with its original verification deadline.
         _emit(
@@ -973,6 +990,7 @@ class MonetizationService {
         timestamp.toUtc().toIso8601String(),
       );
       _activePurchaseId = _normalizedPurchaseId(purchase.purchaseID);
+      if (isLifetime) appleCheck?.verifiedLifetime = true;
       _emit(
         _state.copyWith(
           isLoading: isStillLoading(),

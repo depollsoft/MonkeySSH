@@ -1511,6 +1511,7 @@ void registerDomainServicesMonetizationServiceTests() {
 
           // Lifetime must win regardless of replay order.
           expect(service.currentState.isLifetimeUnlocked, isTrue);
+          expect(service.currentState.storeVerifiedLifetime, isTrue);
           expect(
             service.currentState.activeProductId,
             MonetizationProductIds.iosProLifetimeProd,
@@ -2242,6 +2243,41 @@ void registerDomainServicesMonetizationServiceTests() {
               later.add(const Duration(days: 18)).millisecondsSinceEpoch,
             );
           });
+
+          for (final lifetimeFirst in [true, false]) {
+            test(
+              'Apple verifies the strongest purchase per pass, lifetime first: $lifetimeFirst',
+              () async {
+                final lifetime = acceptedPurchase(
+                  MonetizationProductIds.iosProLifetimeProd,
+                  status: PurchaseStatus.restored,
+                );
+                final subscription = acceptedPurchase(
+                  MonetizationProductIds.iosMonthlyProd,
+                  status: PurchaseStatus.restored,
+                );
+                var includeLifetime = true;
+                when(() => inAppPurchase.restorePurchases())
+                    .thenAnswer((_) async {
+                      purchaseController.add([
+                        if (lifetimeFirst && includeLifetime) lifetime,
+                        subscription,
+                        if (!lifetimeFirst && includeLifetime) lifetime,
+                      ]);
+                    });
+                final service = await startWithCachedUnlock(
+                  MonetizationProductIds.iosProLifetimeProd,
+                );
+                expect(service.currentState.storeVerifiedLifetime, isTrue);
+                includeLifetime = false;
+                await service.refreshStoreEntitlement();
+                expect(service.currentState.isLifetimeUnlocked, isTrue);
+                expect(service.currentState.storeVerifiedLifetime, isFalse);
+                expect(service.currentState.storeVerifiedAt, isNotNull);
+                expect(service.currentState.storeWithdrawn, isFalse);
+              },
+            );
+          }
 
           test('startup keeps a subscription StoreKit still lists', () async {
             final restored = _purchase(

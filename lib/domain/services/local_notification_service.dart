@@ -113,6 +113,9 @@ NotificationDetails buildTerminalNotificationDetails({
   return NotificationDetails(
     android: androidDetails,
     linux: LinuxNotificationDetails(suppressSound: !playsSound),
+    windows: WindowsNotificationDetails(
+      audio: playsSound ? null : WindowsNotificationAudio.silent(),
+    ),
     iOS: darwinDetails,
     macOS: darwinDetails,
   );
@@ -1536,6 +1539,9 @@ class LocalNotificationService {
         subText: subtitle,
       ),
       linux: const LinuxNotificationDetails(suppressSound: true),
+      windows: WindowsNotificationDetails(
+        audio: WindowsNotificationAudio.silent(),
+      ),
       iOS: darwinDetails,
       macOS: darwinDetails,
     );
