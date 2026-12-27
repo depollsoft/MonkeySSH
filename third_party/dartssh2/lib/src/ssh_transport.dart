@@ -3,8 +3,7 @@ import 'dart:convert';
 import 'dart:math' show max;
 import 'dart:typed_data';
 
-import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
-import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
+import 'package:dartssh2/src/hostkey/hostkey_certificate.dart';
 import 'package:dartssh2/src/kex/kex_dh.dart';
 import 'package:dartssh2/src/kex/kex_mlkem768x25519.dart';
 import 'package:dartssh2/src/kex/kex_nist.dart';
@@ -24,7 +23,6 @@ import 'package:dartssh2/src/ssh_kex_utils.dart';
 import 'package:dartssh2/src/ssh_packet.dart';
 import 'package:dartssh2/src/utils/fast_aes_gcm.dart';
 import 'package:dartssh2/src/utils/int.dart';
-import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
 import 'package:dartssh2/src/utils/list.dart';
 import 'package:dartssh2/src/utils/openssh_chacha20_poly1305.dart';
 import 'package:dartssh2/src/utils/ssh_compression.dart';
@@ -42,12 +40,32 @@ import '../dartssh2.dart';
 typedef SSHPrintHandler = void Function(String?);
 
 /// Function called when host key is received.
-/// [type] is the type of the host key, For example 'ssh-rsa',
+/// [type] is the host key algorithm that was negotiated, for example
+/// `ssh-ed25519` or `rsa-sha2-512`. For an RSA key it names the signature
+/// algorithm, not the key type `ssh-rsa`; read that from the key itself with
+/// [SSHHostKey.getType].
 /// [fingerprint] OpenSSH-style SHA256 fingerprint of the host key,
-/// UTF-8 encoded as `SHA256:<base64>`.
+/// UTF-8 encoded as `SHA256:<base64>`. For a host certificate (an algorithm
+/// such as `ssh-ed25519-cert-v01@openssh.com`, only negotiated when asked
+/// for), it is the fingerprint of the key it certifies, as in OpenSSH; the
+/// certificate authority's signature has been checked, but whether to trust
+/// the authority is for this callback to decide.
 typedef SSHHostkeyVerifyHandler = FutureOr<bool> Function(
   String type,
   Uint8List fingerprint,
+);
+
+/// Like [SSHHostkeyVerifyHandler], and also given [hostKey], the host key
+/// blob in SSH wire format (as in `known_hosts`, base64-decoded), so a client
+/// can store the key itself on first contact rather than only its fingerprint.
+/// [type] is the negotiated algorithm, as for [SSHHostkeyVerifyHandler]; the
+/// key type a `known_hosts` entry records is `SSHHostKey.getType(hostKey)`.
+/// For a host certificate, [hostKey] is the certificate, which
+/// `SSHKnownHosts.verify` checks against `@cert-authority` lines.
+typedef SSHHostkeyBlobVerifyHandler = FutureOr<bool> Function(
+  String type,
+  Uint8List fingerprint,
+  Uint8List hostKey,
 );
 
 typedef SSHTransportReadyHandler = void Function();
@@ -99,6 +117,10 @@ class SSHTransport {
   /// hostkey is valid, false to reject key and disconnect.
   final SSHHostkeyVerifyHandler? onVerifyHostKey;
 
+  /// Like [onVerifyHostKey], and also given the host key blob. At most one of
+  /// the two may be set.
+  final SSHHostkeyBlobVerifyHandler? onVerifyHostKeyBlob;
+
   /// Function called when the transport is ready to send data.
   final SSHTransportReadyHandler? onReady;
 
@@ -147,11 +169,17 @@ class SSHTransport {
     this.printTrace,
     this.algorithms = const SSHAlgorithms(),
     this.onVerifyHostKey,
+    this.onVerifyHostKeyBlob,
     this.onReady,
     this.onPacket,
     this.onMessage,
     this.disableHostkeyVerification = false,
   }) : assert(onPacket == null || onMessage == null) {
+    if (onVerifyHostKey != null && onVerifyHostKeyBlob != null) {
+      throw ArgumentError(
+        'Set onVerifyHostKey or onVerifyHostKeyBlob, not both',
+      );
+    }
     _initSocket();
     _startHandshake();
   }
@@ -262,12 +290,16 @@ class SSHTransport {
   /// when the transport is acting as a server.
   var _hostkeyVerified = false;
 
-  /// Fingerprint of the host key verified during the first key exchange.
+  /// Fingerprint of the host key verified during the first key exchange: of
+  /// the whole blob, so for a certificate a rekey must present the same
+  /// certificate, not only one for the same key. OpenSSH checks every
+  /// exchange's host key against known_hosts, certificate authority and all;
+  /// the host key callbacks here are asked once, so a rekey can't bring a
+  /// certificate nobody has checked.
   ///
   /// Kept so that a later rekey can detect the host key silently changing to
-  /// a different one, which OpenSSH treats as an error: [_hostkeyVerified]
-  /// only latches whether verification ever succeeded, not which key it
-  /// succeeded for.
+  /// a different one: [_hostkeyVerified] only latches whether verification
+  /// ever succeeded, not which key it succeeded for.
   Uint8List? _verifiedHostkeyFingerprint;
 
   /// Host key type verified during the first key exchange, checked alongside
@@ -629,6 +661,8 @@ class SSHTransport {
   }
 
   /// Closes the SSH transport, cancels the socket subscription, and terminates the connection.
+  ///
+  /// Doesn't fail if the socket does while closing.
   Future<void> close() async {
     printDebug?.call('SSHTransport.close');
     if (isClosed) return;
@@ -639,7 +673,15 @@ class SSHTransport {
       SSHStateError('Transport closed before the key exchange completed'),
       StackTrace.current,
     );
-    await socket.close();
+    try {
+      await socket.close();
+    } catch (error) {
+      // A write that failed because the peer had already closed, say, comes
+      // out here too. The connection is over either way, and whoever called
+      // close() without awaiting it, as _onSocketDone does, couldn't catch it.
+      printDebug?.call('SSHTransport.close: socket.close failed: $error');
+      socket.destroy();
+    }
   }
 
   /// Closes the SSH transport and completes the [done] future with an [error].
@@ -1490,34 +1532,64 @@ class SSHTransport {
     return writer.takeBytes();
   }
 
+  /// [hostkey], or the key it certifies if it is a certificate.
+  Uint8List _plainHostKey(Uint8List hostkey) {
+    if (!certificateHostKeyAlgorithms.containsKey(_hostkeyType)) {
+      return hostkey;
+    }
+    try {
+      return OpenSSHCertificate.parse(hostkey).publicKey;
+    } on FormatException {
+      // Only reached with disableHostkeyVerification.
+      return hostkey;
+    }
+  }
+
   /// Verifies the server's public host key signature against the computed exchange hash.
   bool _verifyHostkey({
     required Uint8List keyBytes,
     required Uint8List signatureBytes,
     required Uint8List exchangeHash,
   }) {
-    switch (_hostkeyType) {
-      case SSHHostkeyType.ed25519:
-        final publicKey = SSHEd25519PublicKey.decode(keyBytes);
-        final signature = SSHEd25519Signature.decode(signatureBytes);
-        return publicKey.verify(exchangeHash, signature);
-      case SSHHostkeyType.rsaSha1:
-      case SSHHostkeyType.rsaSha256:
-      case SSHHostkeyType.rsaSha512:
-        final publicKey = SSHRsaPublicKey.decode(keyBytes);
-        final signature = SSHRsaSignature.decode(signatureBytes);
-        return publicKey.verify(exchangeHash, signature);
-      case SSHHostkeyType.ecdsa256:
-      case SSHHostkeyType.ecdsa384:
-      case SSHHostkeyType.ecdsa521:
-        final publicKey = SSHEcdsaPublicKey.decode(keyBytes);
-        final signature = SSHEcdsaSignature.decode(signatureBytes);
-        return publicKey.verify(exchangeHash, signature);
-      case null:
-        throw StateError('No hostkey type negotiated');
-      default:
-        throw UnimplementedError('Unsupported hostkey type: $_hostkeyType');
+    final certificate = certificateHostKeyAlgorithms[_hostkeyType];
+    if (certificate != null) {
+      // A certificate whose authority's signature holds, of the type the
+      // algorithm takes, and the server's signature by the key it certifies.
+      // Whether to trust the authority is for onVerifyHostKey to decide.
+      final OpenSSHCertificate cert;
+      try {
+        cert = OpenSSHCertificate.parse(keyBytes);
+      } on FormatException {
+        return false;
+      }
+      return cert.type == certificate.type &&
+          cert.signatureIsValid &&
+          verifySSHSignature(
+            cert.publicKey,
+            signatureBytes,
+            exchangeHash,
+            signatureType: certificate.signature,
+          );
     }
+    final hostkeyType = _hostkeyType;
+    if (hostkeyType == null) throw StateError('No hostkey type negotiated');
+    final algorithm = _plainHostKeyAlgorithms[hostkeyType];
+    if (algorithm == null) {
+      throw UnimplementedError('Unsupported hostkey type: $hostkeyType');
+    }
+    // A key of the type the algorithm takes, on the curve its type names, and
+    // a signature made with the algorithm, as OpenSSH's kex_verify_host_key,
+    // ssh_ecdsa_deserialize_public and ssh_rsa_verify require: otherwise a
+    // server could, say, sign with SHA-1 (ssh-rsa) after negotiating
+    // rsa-sha2-512. Anything else, a key that cannot be read among it, fails
+    // like a bad signature.
+    return verifySSHSignature(
+      keyBytes,
+      signatureBytes,
+      exchangeHash,
+      keyType: algorithm.type,
+      signatureType: algorithm.signature,
+    );
   }
 
   /// Sends the KEXINIT message to negotiate algorithms with the remote peer.
@@ -2048,23 +2120,27 @@ class SSHTransport {
     _sessionId ??= exchangeHash;
     _sharedSecret = sharedSecret;
 
-    final fingerprint = hostkeyFingerprint(hostkey);
+    // As OpenSSH does, a certificate's fingerprint is its key's.
+    final fingerprint = hostkeyFingerprint(_plainHostKey(hostkey));
+    final blobFingerprint = hostkeyFingerprint(hostkey);
 
     if (_hostkeyVerified) {
       // The signature above is re-checked on every rekey, but that only
       // proves the *current* host key is self-consistent, not that it is
       // the same key the user (or [onVerifyHostKey]) already approved.
-      // OpenSSH rejects a host key change during rekey; do the same.
+      // OpenSSH checks every exchange's host key against known_hosts; the
+      // callbacks here are asked once, so a rekey must keep the key they
+      // approved.
       final verifiedFingerprint = _verifiedHostkeyFingerprint;
       if (verifiedFingerprint == null ||
           _verifiedHostkeyType != _hostkeyType ||
-          !constantTimeEquals(verifiedFingerprint, fingerprint)) {
+          !constantTimeEquals(verifiedFingerprint, blobFingerprint)) {
         closeWithError(
           SSHHostkeyError(
             'Host key changed during rekey: was $_verifiedHostkeyType '
             '${utf8.decode(verifiedFingerprint ?? Uint8List(0), allowMalformed: true)}, '
             'now $_hostkeyType '
-            '${utf8.decode(fingerprint, allowMalformed: true)}',
+            '${utf8.decode(blobFingerprint, allowMalformed: true)}',
           ),
         );
         return;
@@ -2078,9 +2154,19 @@ class SSHTransport {
     // callback here has already been mistaken for a hung key exchange, so
     // bracket it in the debug log rather than leaving a silent gap.
     printDebug?.call('SSHTransport.onVerifyHostKey');
-    final userVerified = onVerifyHostKey != null
-        ? await Future.value(onVerifyHostKey!(_hostkeyType!.name, fingerprint))
-        : true;
+    final userVerified = onVerifyHostKeyBlob != null
+        ? await Future.value(
+            onVerifyHostKeyBlob!(
+              _hostkeyType!.name,
+              fingerprint,
+              Uint8List.fromList(hostkey),
+            ),
+          )
+        : onVerifyHostKey != null
+            ? await Future.value(
+                onVerifyHostKey!(_hostkeyType!.name, fingerprint),
+              )
+            : true;
     printDebug?.call('SSHTransport.onVerifyHostKey = $userVerified');
 
     if (!userVerified) {
@@ -2089,7 +2175,7 @@ class SSHTransport {
     }
 
     _hostkeyVerified = true;
-    _verifiedHostkeyFingerprint = fingerprint;
+    _verifiedHostkeyFingerprint = blobFingerprint;
     _verifiedHostkeyType = _hostkeyType;
     _sendNewKeys();
     _applyLocalKeys();
@@ -2265,6 +2351,20 @@ class SSHTransportTestHooks {
 
   set hostkeyType(SSHHostkeyType? value) => _transport._hostkeyType = value;
 
+  bool verifyHostkey({
+    required Uint8List keyBytes,
+    required Uint8List signatureBytes,
+    required Uint8List exchangeHash,
+  }) =>
+      _transport._verifyHostkey(
+        keyBytes: keyBytes,
+        signatureBytes: signatureBytes,
+        exchangeHash: exchangeHash,
+      );
+
+  Uint8List plainHostKey(Uint8List hostkey) =>
+      _transport._plainHostKey(hostkey);
+
   set clientCipherType(SSHCipherType? value) =>
       _transport._clientCipherType = value;
 
@@ -2377,3 +2477,24 @@ class SSHTransportTestHooks {
   void verifyPacketLength(int packetLength) =>
       _transport._verifyPacketLength(packetLength);
 }
+
+/// The key type each plain host key algorithm takes, and the signature
+/// algorithm the key signs with.
+const _plainHostKeyAlgorithms = {
+  SSHHostkeyType.ed25519: (type: 'ssh-ed25519', signature: 'ssh-ed25519'),
+  SSHHostkeyType.rsaSha1: (type: 'ssh-rsa', signature: 'ssh-rsa'),
+  SSHHostkeyType.rsaSha256: (type: 'ssh-rsa', signature: 'rsa-sha2-256'),
+  SSHHostkeyType.rsaSha512: (type: 'ssh-rsa', signature: 'rsa-sha2-512'),
+  SSHHostkeyType.ecdsa256: (
+    type: 'ecdsa-sha2-nistp256',
+    signature: 'ecdsa-sha2-nistp256',
+  ),
+  SSHHostkeyType.ecdsa384: (
+    type: 'ecdsa-sha2-nistp384',
+    signature: 'ecdsa-sha2-nistp384',
+  ),
+  SSHHostkeyType.ecdsa521: (
+    type: 'ecdsa-sha2-nistp521',
+    signature: 'ecdsa-sha2-nistp521',
+  ),
+};

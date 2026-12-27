@@ -1,6 +1,6 @@
 # Upstream source
 
-This package is vendored from `flutter_markdown_plus` **1.0.12** on pub.dev
+This package is vendored from `flutter_markdown_plus` **1.1.0** on pub.dev
 (foresightmobile/flutter_markdown_plus, BSD licensed; see `LICENSE`). Only
 `lib/`, `pubspec.yaml`, `LICENSE`, `AUTHORS`, `README.md` and `CHANGELOG.md`
 are kept; the upstream tests, example app and screenshots live in the upstream
@@ -15,7 +15,7 @@ Flutter 3.50 deprecates `package:flutter/material.dart` and
 `package:flutter/cupertino.dart` in favour of the `material_ui` and
 `cupertino_ui` packages, which MonkeySSH uses. Those packages are separate
 implementations: their `Theme`, `ThemeData` and `SelectableText` are different
-classes from the SDK's. Upstream 1.0.12 still imports the SDK libraries, so
+classes from the SDK's. Upstream 1.1.0 still imports the SDK libraries, so
 inside the app it could not take the app's `ThemeData`, and its selectable
 text looked up an SDK `Theme` that is not there.
 
