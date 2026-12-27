@@ -743,7 +743,12 @@ final class _DigestCounter {
           failedTools++;
         case AcpToolStatus.completed:
           for (final diff in toolCall.diffs) {
-            changedPaths.add(diff.path);
+            // The path of a diff for several files says only how many.
+            if (diff.changes.length > 1) {
+              changedPaths.addAll(diff.changes.map((change) => change.path));
+            } else {
+              changedPaths.add(diff.path);
+            }
           }
         case AcpToolStatus.pending ||
             AcpToolStatus.running ||

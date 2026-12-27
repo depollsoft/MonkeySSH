@@ -489,6 +489,30 @@ void registerWidgetAcpSessionMetaTests() {
     });
 
     group('settings before the session starts', () {
+      testWidgets('name the model when the agent lists another first', (
+        tester,
+      ) async {
+        final manager = FakeAcpSessionManager()
+          ..newSessionOptionsResult = AcpSessionOptions(
+            configOptions: [
+              for (final (id, value) in [('mode', 'Plan'), ('model', 'Opus')])
+                AcpSessionConfigOption.fromJson({
+                  'id': id,
+                  'name': id,
+                  'type': 'select',
+                  'currentValue': value,
+                  'options': [
+                    {'value': value, 'name': value},
+                  ],
+                }),
+            ],
+          );
+        addTearDown(manager.dispose);
+        await _openNewSessionSheet(tester, manager);
+
+        expect(find.text(' · Opus'), findsOneWidget);
+      });
+
       testWidgets('are picked here and sent with the new session', (
         tester,
       ) async {

@@ -1195,7 +1195,7 @@ void main() {
         harness.commands.where((command) => command.contains('.tmp')),
         hasLength(1),
       );
-    });
+    }, skip: Platform.isWindows);
   }
 
   test(

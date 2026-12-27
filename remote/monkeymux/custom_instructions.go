@@ -382,8 +382,8 @@ func effectiveAgentLaunchCwd(tool string, args []string, fallbackCwd string) str
 			i++
 		case strings.HasPrefix(arg, "--cd="):
 			dir = strings.TrimPrefix(arg, "--cd=")
-		case strings.HasPrefix(arg, "-C="):
-			dir = strings.TrimPrefix(arg, "-C=")
+		case strings.HasPrefix(arg, "-C"):
+			dir = strings.TrimPrefix(strings.TrimPrefix(arg, "-C"), "=")
 		}
 		if dir = strings.TrimSpace(dir); dir != "" {
 			if filepath.IsAbs(dir) {

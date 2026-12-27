@@ -43,6 +43,7 @@ import '../models/acp_writer_lease.dart';
 import '../models/agent_outdated_restart.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import '../models/utf16_prefix.dart';
 import 'acp_agent_config_store.dart';
 import 'acp_auth_browser_service.dart';
 import 'acp_auth_status_tracker.dart';
@@ -401,6 +402,10 @@ class AcpSessionManager {
   // Bridges whose MonkeyMux window the user closed, or is closing. A setup
   // on one that fails ended on purpose. Bounded: bridge ids are not reused.
   final LinkedHashSet<String> _closedWindowBridges = LinkedHashSet<String>();
+
+  // A reconnect can wait longer than the history above. Keep its close
+  // until the entire request (including retries) finishes.
+  final _reconnectingWindows = <Future<AcpSessionLaunchResult>, String>{};
 
   // Prompts that were held for a failed setup and could not run after all,
   // by session key, until that session's chat takes them back.
@@ -1199,8 +1204,13 @@ class AcpSessionManager {
       background: background,
       stillWanted: stillWanted,
     );
-    if (background == null) return result;
-    return _finishBackgroundAttach(result, background, onResumeReady);
+    return _trackWindowReconnect(
+      hostId,
+      bridgeId,
+      background == null
+          ? result
+          : _finishBackgroundAttach(result, background, onResumeReady),
+    );
   }
 
   Future<AcpSessionLaunchResult> _finishBackgroundAttach(
@@ -1462,6 +1472,9 @@ class AcpSessionManager {
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
     );
+    // Only a new request made after a close can reopen it from Recents.
+    // Adoption may itself be interrupted by a close, leaving no controller.
+    final closedAtStart = isClosingMuxWindow(key.bridge);
     if (_bridgeAdoptions[key.value] case final adoption?) {
       await adoption;
       if (_disposed) throw const AcpConnectionClosedException();
@@ -1472,7 +1485,9 @@ class AcpSessionManager {
     var recoveredWindow =
         restoredWindow ||
         (snapshot != null && snapshot.attachment.bridgeKey != key.bridge);
+    final reopening = snapshot == null && closedAtStart;
     bool cancelled() =>
+        (selectOnSuccess && !reopening && isClosingMuxWindow(key.bridge)) ||
         (recoveredWindow && _appLocked) ||
         ((background?.userInitiated == true ||
                 (selectOnSuccess && stillWanted != null)) &&
@@ -1680,28 +1695,36 @@ class AcpSessionManager {
         if (selectOnSuccess) _select(key.value);
         return _Done(AcpSessionLaunchStarted(key));
       }
-      Future<AcpSessionLaunchResult> again() => _reconnectSession(
-        restoredWindow: recoveredWindow,
-        hostId: hostId,
-        providerId: providerId,
-        bridgeId: bridgeId,
-        acpSessionId: acpSessionId,
-        cwd: cwd,
-        confirmInstall: confirmInstall,
-        chooseAuthentication: chooseAuthentication,
-        launchCommandOverride: launchCommandOverride,
-        providerLabelOverride: providerLabelOverride,
-        permissionPolicy: permissionPolicy,
-        preserveHostYoloPermissions: preserveHostYoloPermissions,
-        selectOnSuccess: selectOnSuccess,
-        knownRemoteBridge: null,
-        replace: const <AcpSessionKey>[],
-        workspace: workspace,
-        takeOver: takeOver,
-        onSessionPublished: onSessionPublished,
-        background: background,
-        stillWanted: stillWanted,
-      );
+      Future<AcpSessionLaunchResult> again() async {
+        // A retry after a slot wait or stale history is still the original
+        // request. A close during that wait must not count as a new open.
+        if (cancelled()) {
+          return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
+        }
+        return _reconnectSession(
+          restoredWindow: recoveredWindow,
+          hostId: hostId,
+          providerId: providerId,
+          bridgeId: bridgeId,
+          acpSessionId: acpSessionId,
+          cwd: cwd,
+          confirmInstall: confirmInstall,
+          chooseAuthentication: chooseAuthentication,
+          launchCommandOverride: launchCommandOverride,
+          providerLabelOverride: providerLabelOverride,
+          permissionPolicy: permissionPolicy,
+          preserveHostYoloPermissions: preserveHostYoloPermissions,
+          selectOnSuccess: selectOnSuccess,
+          knownRemoteBridge: null,
+          replace: const <AcpSessionKey>[],
+          workspace: workspace,
+          takeOver: takeOver,
+          onSessionPublished: onSessionPublished,
+          background: background,
+          stillWanted: stillWanted,
+        );
+      }
+
       // What was looked up about the bridge may be stale now.
       if (_bridgeEpoch(key.bridge) != epoch) return _Continue(again());
 
@@ -1764,9 +1787,10 @@ class AcpSessionManager {
             reservation.release();
             return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
           }
+          // The old window can close while the helper starts its replacement.
           final restarted = await _startBridgeAndSession(
             hostId: hostId,
-            cancelled: foregroundCancelled,
+            cancelled: cancelled,
             launch: resolvedLaunch,
             cwd: resolvedCwd,
             confirmInstall: confirmInstall,
@@ -3846,6 +3870,35 @@ class AcpSessionManager {
         controller._replacementSessionId == controller.state.key.acpSessionId;
   }
 
+  Future<AcpSessionLaunchResult> _trackWindowReconnect(
+    int hostId,
+    String bridgeId,
+    Future<AcpSessionLaunchResult> result,
+  ) {
+    _reconnectingWindows[result] = AcpBridgeKey(
+      host: AcpHostKey(hostId),
+      bridgeId: bridgeId,
+    ).value;
+    return result.whenComplete(() {
+      _reconnectingWindows.remove(result);
+      _trimClosedWindows();
+    });
+  }
+
+  void _trimClosedWindows() {
+    final excess = _closedWindowBridges.length - _maxSetupFailures;
+    if (excess <= 0) return;
+    final expired = _closedWindowBridges
+        .take(excess)
+        .where((id) => !_reconnectingWindows.containsValue(id))
+        .toList();
+    _closedWindowBridges.removeAll(expired);
+  }
+
+  /// Whether a local close or an earlier window event owns this teardown.
+  bool isClosingMuxWindow(AcpBridgeKey bridge) =>
+      _closedWindowBridges.contains(bridge.value);
+
   /// Notes that the user is closing [bridgeId]'s MonkeyMux window, before
   /// the close is sent. Nothing queued in its sessions is sent from now on,
   /// even if a setup finishes first, and a setup on it that fails ended on
@@ -3862,9 +3915,7 @@ class AcpSessionManager {
     _closedWindowBridges
       ..remove(value)
       ..add(value);
-    while (_closedWindowBridges.length > _maxSetupFailures) {
-      _closedWindowBridges.remove(_closedWindowBridges.first);
-    }
+    _trimClosedWindows();
     // Held until its sessions are released with the window.
     final held = [
       for (final controller in _controllers.values.toSet())
@@ -5423,7 +5474,7 @@ class AcpSessionManager {
       'session_joined_running_bridge',
       fields: {'hostId': hostId, 'bridgeId': bridgeId},
     );
-    return _reconnectSession(
+    final result = _reconnectSession(
       restoredWindow: false,
       hostId: hostId,
       providerId: launch.providerId,
@@ -5444,6 +5495,7 @@ class AcpSessionManager {
       background: null,
       stillWanted: cancelled == null ? null : () => !cancelled(),
     );
+    return _trackWindowReconnect(hostId, bridgeId, result);
   }
 
   Future<AcpSessionLaunchResult> _attachAndOpen({
@@ -7274,7 +7326,23 @@ class _BridgeAttachment {
   bool reconnectNow({bool resetAttempts = false}) =>
       _session.reconnectNow(resetAttempts: resetAttempts);
   Future<void> waitForReplay() => _session.waitForReplay();
-  Future<MonkeyMuxAcpBridgeMetadata> readStatus() => _session.readStatus();
+  Completer<void>? _readingStatus;
+
+  Future<MonkeyMuxAcpBridgeMetadata> readStatus({bool fresh = false}) async {
+    // The wire coalesces status requests. A snapshot requested before a
+    // new turn began may already say idle. Let that read settle before
+    // asking whether a newly observed prompt has finished.
+    final previous = _readingStatus;
+    if (fresh && previous != null) await previous.future;
+    final reading = _readingStatus = Completer<void>();
+    try {
+      return await _session.readStatus();
+    } finally {
+      if (identical(_readingStatus, reading)) _readingStatus = null;
+      reading.complete();
+    }
+  }
+
   AcpInputDelivery promptDelivery(String sessionId, {Object? requestId}) =>
       _session.promptDelivery(sessionId, requestId: requestId);
 
@@ -9479,6 +9547,20 @@ class _SessionController {
   var _detachedTurnRefreshesSetup = true;
   Completer<void>? _detachedTurnIdleCompleter;
   EngagementTimer? _detachedTurnStatusTimer;
+  // Something said that a turn may have ended, and the bridge has not been
+  // asked since: see [_onTurnEndHint].
+  var _turnEndHinted = false;
+  // Checks made for a hint since the monitor's timer last ran out, or the chat
+  // last became busy.
+  var _hintedTurnChecks = 0;
+  static const _maxHintedTurnChecks = 3;
+  // The requests that carried the prompts of the turn the monitor waits for,
+  // or null when it joined the turn and cannot know.
+  Set<Object>? _detachedTurnRequests;
+  static const _maxDetachedTurnRequests = 32;
+  // Requests answered that no monitor waited for. A setup shows the prompts it
+  // held back only afterwards, and one of these may have carried the last.
+  final _answeredRequests = <Object>{};
   Timer? _recentPersistTimer;
   var _detachedTurnMonitorGeneration = 0;
   var _lastAcknowledgedBridgeSequence = 0;
@@ -9494,6 +9576,7 @@ class _SessionController {
   StreamSubscription<AcpSharedQueue>? _sharedQueuesSub;
   StreamSubscription<AcpQueueReply>? _queueRepliesSub;
   StreamSubscription<AcpQueueDone>? _queueDoneSub;
+  StreamSubscription<AcpJsonMap>? _unclaimedResponsesSub;
   // The changes to the bridge's queue it has yet to answer, by reference.
   final _queueOps = <String, _PendingQueueOp>{};
   var _nextQueueOpRef = 0;
@@ -10375,7 +10458,11 @@ class _SessionController {
   void _onQueueDone(AcpQueueDone done) {
     if (_disposed || done.sessionId != _key.acpSessionId) return;
     final turn = _bridgeTurns.remove(done.requestId);
-    if (turn == null) return;
+    if (turn == null) {
+      // The bridge sent it before this chat attached.
+      if (!done.busy) _onAnswerTo(done.requestId);
+      return;
+    }
     AcpPromptResult? result;
     AcpRemoteException? failure;
     if (done.error case final error?) {
@@ -10752,9 +10839,10 @@ class _SessionController {
       content.whereType<AcpTextContent>().map((block) => block.text).join();
 
   /// Shows a prompt this client did not send, and treats the agent as
-  /// working until the bridge reports no turn in flight: no response for the
-  /// request arrives here. [peer] is set for a prompt from another device,
-  /// and left out for one the bridge sent. A withdrawal names [requestId].
+  /// working until the bridge reports no turn in flight. The response to
+  /// [requestId] only brings that check forward. [peer] is set for a prompt
+  /// from another device, and left out for one the bridge sent. A withdrawal
+  /// names [requestId].
   /// [appendedId] is the message it already has in the conversation, unless a
   /// load has replaced that since.
   void _showRemotePrompt(
@@ -10841,7 +10929,22 @@ class _SessionController {
       _crossedRemotePromptMessageId ??= messageId;
       return;
     }
+    // Only the answers to these say that what runs now may be over. Another
+    // could come before the bridge counts this prompt, or while its answer
+    // from before the prompt is on the way. A turn joined midway may still
+    // run with this one, and any answer may be its.
+    final requests = _detachedTurnInFlight ? _detachedTurnRequests : <Object>{};
+    final answered = _answeredRequests.remove(requestId);
+    if (requests != null && requestId != null && !answered) {
+      if (requests.length >= _maxDetachedTurnRequests) {
+        requests.remove(requests.first);
+      }
+      requests.add(requestId);
+    }
     _startDetachedTurnMonitor(refreshSetup: false);
+    _detachedTurnRequests = requests;
+    // Whoever shows the prompts held back acts on it after the last of them.
+    _turnEndHinted = answered;
   }
 
   /// After one of this client's own turns ended: keeps the agent shown as
@@ -10869,6 +10972,7 @@ class _SessionController {
     // The monitor asks again when the bridge does not answer.
     var turnInFlight = true;
     _crossedRemotePromptChecks++;
+    _turnEndHinted = false;
     try {
       final status = await watched.readStatus();
       // Another chat on this bridge may be busy; that is not this one's.
@@ -10880,6 +10984,7 @@ class _SessionController {
     }
     if (!usable()) return;
     if (!turnInFlight) {
+      _turnEndHinted = false;
       // The prompt marked the chat busy. This client's turn may have
       // reported its end before that, with nothing left to clear it.
       if (_state.promptStatus == AcpPromptStatus.streaming) {
@@ -10911,7 +11016,9 @@ class _SessionController {
             : null,
       ),
     );
+    final hinted = _turnEndHinted;
     _startDetachedTurnMonitor(refreshSetup: false);
+    if (hinted) _onTurnEndHint();
   }
 
   void _applyWorkspaceNotice(String? notice) {
@@ -11283,8 +11390,7 @@ class _SessionController {
     } finally {
       _setupStatus = null;
     }
-    _showHeldRemotePrompts();
-    if (reattachingActiveTurn) _startDetachedTurnMonitor();
+    _showHeldPromptsAndMonitor(turnRunning: reattachingActiveTurn);
     // SSH recovery may have restored readiness while history was still held,
     // so the readiness transition's earlier drain could not send input.
     scheduleMicrotask(() => unawaited(_drainPromptQueue()));
@@ -12205,6 +12311,7 @@ class _SessionController {
     MonkeyMuxAcpBridgeMetadata? liveBridge,
     bool attaching = false,
     bool mustLoad = false,
+    AcpTimeline? liveBeforeRefresh,
     bool Function()? cancelled,
   }) async {
     _setupSkipped = false;
@@ -12322,6 +12429,7 @@ class _SessionController {
             existingSessionId,
             workspace,
             cancelled,
+            liveBeforeRefresh: liveBeforeRefresh,
           );
         } on AcpRemoteException catch (error) {
           // The conversation is already on screen, only with a gap. An agent
@@ -12405,6 +12513,7 @@ class _SessionController {
           existingSessionId,
           workspace,
           cancelled,
+          liveBeforeRefresh: liveBeforeRefresh,
         );
         _checkSetupAuthorization(cancelled);
         _workspaceUnsent = false;
@@ -12504,8 +12613,9 @@ class _SessionController {
   Future<AcpSessionSetupResult?> _loadExistingSession(
     String sessionId,
     AcpSessionWorkspaceSetup workspace,
-    bool Function()? cancelled,
-  ) async {
+    bool Function()? cancelled, {
+    required AcpTimeline? liveBeforeRefresh,
+  }) async {
     // A load this chat detached from still runs where another chat keeps the
     // connection open. Its replay has to end before the next one starts.
     while (_historyLoadDone != null) {
@@ -12517,7 +12627,12 @@ class _SessionController {
     _loadLostConnection = false;
     _loadMissedOutput = false;
     try {
-      final result = await _runHistoryLoad(sessionId, workspace, cancelled);
+      final result = await _runHistoryLoad(
+        sessionId,
+        workspace,
+        cancelled,
+        liveBeforeRefresh: liveBeforeRefresh,
+      );
       if (!_loadMissedOutput) _lossyHistoryLoads = 0;
       return result;
     } finally {
@@ -12659,11 +12774,69 @@ class _SessionController {
     _diagnostics.info('acp.session', 'abandoned_history_load_cancelled');
   }
 
+  /// The response can extend a replayed chunk with no start time. Use the
+  /// transcript seen at the hint, before another peer can add a new prompt.
+  bool _missingLiveReply(AcpTimeline live, AcpTimelineBuilder replay) {
+    Iterable<AcpMessageEntry> messages(AcpTimeline timeline) =>
+        timeline.entries.reversed.whereType<AcpMessageEntry>().where(
+          (m) => m.parentToolCallId == null && m.role != AcpMessageRole.thought,
+        );
+
+    final previous = messages(live);
+    final last = previous.firstOrNull;
+    if (last == null || last.role != AcpMessageRole.agent) return false;
+    if (!identical(messages(_timelineBuilder.snapshot()).firstOrNull, last)) {
+      return true;
+    }
+
+    final history = messages(replay.snapshot());
+    final candidate = last.messageId == null
+        ? history.firstOrNull
+        : history.firstWhereOrNull(
+                (message) =>
+                    message.role == last.role &&
+                    message.messageId == last.messageId,
+              ) ??
+              history.firstOrNull;
+    if (candidate == null || candidate.role != last.role) return true;
+    final identified = candidate.messageId != null && last.messageId != null;
+    if (identified && candidate.messageId != last.messageId) return true;
+
+    // Without IDs, two different turns can both say "Done.". Check the
+    // prompt as well, if we saw it. Do not splice an ambiguous tail into a
+    // replay, which can duplicate rows or associate a reply with another turn.
+    if (!identified) {
+      AcpMessageEntry? prompt(Iterable<AcpMessageEntry> entries) => entries
+          .firstWhereOrNull((entry) => entry.role == AcpMessageRole.user);
+      final sent = prompt(previous);
+      final echoed = prompt(history);
+      if (sent != null &&
+          (echoed == null || !_sameMessageContent(sent, echoed))) {
+        return true;
+      }
+    }
+    return !_sameMessageContent(last, candidate);
+  }
+
+  bool _sameMessageContent(AcpMessageEntry a, AcpMessageEntry b) {
+    if (a.content.every((part) => part is AcpTextContent) &&
+        b.content.every((part) => part is AcpTextContent)) {
+      String textOf(AcpMessageEntry entry) =>
+          entry.content.cast<AcpTextContent>().map((part) => part.text).join();
+      return textOf(a) == textOf(b);
+    }
+    return const DeepCollectionEquality().equals(
+      a.content.map((block) => block.toJson()).toList(),
+      b.content.map((block) => block.toJson()).toList(),
+    );
+  }
+
   Future<AcpSessionSetupResult?> _runHistoryLoad(
     String sessionId,
     AcpSessionWorkspaceSetup workspace,
-    bool Function()? cancelled,
-  ) async {
+    bool Function()? cancelled, {
+    required AcpTimeline? liveBeforeRefresh,
+  }) async {
     // session/load replays the whole conversation, including messages already
     // retained locally or delivered by the bridge. Pi's chunks have no message
     // IDs, so appending this replay duplicates old turns at the transcript tail.
@@ -12930,13 +13103,25 @@ class _SessionController {
       // handoff. Always release their buffers, but leave the prior transcript
       // intact when the handoff no longer owns this load.
       final revoked = abandoned() || cancelled?.call() == true;
+      // Some agents acknowledge a turn before persisting its final message.
+      // Guard only a refresh brought forward by a completion hint. The
+      // regular poll and an explicit history load can still fill gaps.
+      final behind =
+          !revoked &&
+          loaded &&
+          hasHistory &&
+          liveBeforeRefresh != null &&
+          _missingLiveReply(liveBeforeRefresh, replayed!);
+      if (behind) {
+        _state = _state.copyWith(earlierMessages: AcpEarlierMessages.onHost);
+      }
       if ((!loaded || historyLost || revoked) &&
           (historyLost || hasHistory || (revoked && replayedTail.isNotEmpty))) {
         // Output that arrived during the load goes with it, and counts as
         // delivered.
         _historyGap = true;
       }
-      if (!revoked && (!loaded || historyLost || !hasHistory)) {
+      if (!revoked && (!loaded || historyLost || !hasHistory || behind)) {
         // The load did not bring the conversation: keep what the bridge
         // replayed.
         _applyLoadReplayedTail();
@@ -12944,6 +13129,7 @@ class _SessionController {
       if (!revoked &&
           loaded &&
           !historyLost &&
+          !behind &&
           replayed != null &&
           (hasHistory || _timelineBuilder.isEmpty)) {
         // Output missing from a connection opened before the load asked for
@@ -13045,6 +13231,7 @@ class _SessionController {
           (state) => state.copyWith(timeline: _timelineBuilder.snapshot()),
         );
         _showHeldRemotePrompts();
+        if (_turnEndHinted) _onTurnEndHint();
       }
     }
   }
@@ -13207,6 +13394,13 @@ class _SessionController {
     _queueRepliesSub = _listenToBridge(client.queueReplies, _onQueueReply);
     _queueDoneSub?.cancel();
     _queueDoneSub = _listenToBridge(client.queueDone, _onQueueDone);
+    _turnEndHinted = false;
+    _answeredRequests.clear();
+    _unclaimedResponsesSub?.cancel();
+    _unclaimedResponsesSub = _listenToBridge(
+      client.connection.unclaimedResponses,
+      _onUnclaimedResponse,
+    );
     _adoptSharedQueue();
     _backgroundWorkChangesSub?.cancel();
     _backgroundWorkChangesSub = _listenToBridge(
@@ -13395,7 +13589,7 @@ class _SessionController {
         ? null
         : compactDetail.length <= 240
         ? compactDetail
-        : '${compactDetail.substring(0, 239)}…';
+        : '${utf16Prefix(compactDetail, 239)}…';
     final title = switch (category) {
       'rate_limited' => 'Rate limited — retrying',
       'timed_out' => 'Request timed out — retrying',
@@ -14039,6 +14233,8 @@ class _SessionController {
     if (_detachedTurnInFlight && !matchesPending) {
       _detachedTurnObservedIdle = true;
     }
+    // A turn sent from here, a steer included, ends below.
+    if (!matchesPending && !matchesSteer) _onTurnEndHint();
 
     if (matchesPending || matchesSteer) {
       final outcome =
@@ -14204,7 +14400,7 @@ class _SessionController {
 
   static String? _activityTitle(Object? value) {
     if (value is! String || value.trim().isEmpty) return null;
-    return value.length > 256 ? '${value.substring(0, 255)}…' : value;
+    return value.length > 256 ? '${utf16Prefix(value, 255)}…' : value;
   }
 
   void _recordLiveTool(String sessionId, AcpToolCallUpdate update) {
@@ -14383,8 +14579,7 @@ class _SessionController {
           if (notification.update is AcpToolCallUpdate) {
             turnHadToolUpdate = true;
           }
-          _applySessionUpdate(notification);
-          _sessionUpdatesApplied += 1;
+          _applyPendingSessionUpdate(notification);
           _drainDueBridgeSessionSetups();
           updateCount += 1;
           unpublishedCount += 1;
@@ -14464,6 +14659,17 @@ class _SessionController {
     }
   }
 
+  /// Applies [notification], which was taken from the queue. It counts as
+  /// applied even when that fails: a setup queued behind it would otherwise
+  /// reschedule the pump forever.
+  void _applyPendingSessionUpdate(AcpSessionNotification notification) {
+    try {
+      _applySessionUpdate(notification);
+    } finally {
+      _sessionUpdatesApplied += 1;
+    }
+  }
+
   /// Applies every already-received update now, so a pump that yielded
   /// mid-burst cannot land the previous turn's tail after a turn boundary.
   void _applyReceivedSessionUpdates() {
@@ -14476,8 +14682,7 @@ class _SessionController {
     try {
       _drainDueBridgeSessionSetups();
       while (_pendingSessionUpdates.isNotEmpty) {
-        _applySessionUpdate(_pendingSessionUpdates.removeFirst());
-        _sessionUpdatesApplied += 1;
+        _applyPendingSessionUpdate(_pendingSessionUpdates.removeFirst());
         _drainDueBridgeSessionSetups();
       }
     } finally {
@@ -16934,6 +17139,36 @@ class _SessionController {
   bool get _firstQueuedPromptIsOwn =>
       !_usesSharedQueue || !_promptQueue.first.inBridgeQueue;
 
+  // Codex handles its built-ins locally or starts a special turn for them.
+  // They must stay at the front of the prompt, even before the adapter has
+  // published its command list.
+  static const _codexCommands = {
+    'compact',
+    'goal',
+    'logout',
+    'mcp',
+    'plan',
+    'rename',
+    'review',
+    'review-branch',
+    'review-commit',
+    'skills',
+    'status',
+  };
+
+  bool _acceptsHandoffContext(String? command) {
+    if (command == null) return true;
+    if (_key.providerId != AcpBuiltinProviderIds.codex ||
+        kAcpHandoffFreshSlashCommands.contains(command) ||
+        _codexCommands.contains(command)) {
+      return false;
+    }
+    // codex-acp forwards /$skill and unrecognized names such as /doit as
+    // ordinary prompts. Skills also appear in the advertised command list.
+    return command.startsWith(r'$') ||
+        !_state.availableCommands.any((c) => c.name.toLowerCase() == command);
+  }
+
   Future<void> _drainPromptQueue() async {
     _shareWaitingPrompts();
     // A new session takes prompts only once session/new has named it and any
@@ -16986,7 +17221,8 @@ class _SessionController {
             slashCommand != null &&
             kAcpHandoffFreshSlashCommands.contains(slashCommand);
         final clearsHandoff = pendingHandoff != null && isFreshResetCommand;
-        final appliedHandoff = pendingHandoff != null && slashCommand == null
+        final appliedHandoff =
+            pendingHandoff != null && _acceptsHandoffContext(slashCommand)
             ? pendingHandoff
             : null;
         final dispatchContent = appliedHandoff == null
@@ -17209,14 +17445,31 @@ class _SessionController {
           if (identical(_pendingV2Turn, v2Turn)) {
             _pendingV2Turn = null;
           }
-          final restoreHandoff =
-              appliedHandoff ?? (clearsHandoff ? pendingHandoff : null);
-          if (restoreHandoff != null &&
+          // In v2 a peer can cancel before it inserts the prompt. Drop the
+          // optimistic copy in that case so only the retry carries the note.
+          // A cancelled v1 turn keeps its prompt, even with no output.
+          final peerCancelled =
+              error is AcpRequestCancelledException && !error.cancelledLocally;
+          final cancelledBeforeInsertion =
+              peerCancelled && v2Turn != null && !v2Turn.inserted;
+          final noOutput =
+              (outputAtError ?? _rootOutputRevision) == outputAtDispatch;
+          if (trackingHandoffDelivery &&
               (!sent ||
-                  (outputAtError ?? _rootOutputRevision) == outputAtDispatch) &&
+                  cancelledBeforeInsertion ||
+                  (noOutput && (!peerCancelled || clearsHandoff))) &&
               !_disposed &&
               _state.pendingHandoffContext == null) {
-            _update((s) => s.copyWith(pendingHandoffContext: restoreHandoff));
+            _update(
+              (s) => s.copyWith(
+                pendingHandoffContext: pendingHandoff,
+                timeline: cancelledBeforeInsertion
+                    ? _timelineBuilder.removeLocalUserPrompt(
+                        queued.localMessageId,
+                      )
+                    : null,
+              ),
+            );
           }
           if (trackingHandoffDelivery && _handoffDeliveryInFlight) {
             _handoffDeliveryInFlight = false;
@@ -18434,9 +18687,12 @@ class _SessionController {
       );
       _syncBackgroundWork();
       if (remoteTurnRunning) {
+        final hinted = _turnEndHinted;
         _startDetachedTurnMonitor();
+        if (hinted) _onTurnEndHint();
         return false;
       }
+      _turnEndHinted = false;
       return _state.status == AcpConnectionStatus.ready;
     } on Object catch (error) {
       _diagnostics.warning(
@@ -18686,12 +18942,8 @@ class _SessionController {
         );
       }, fromRemoteBaseline: !detachedTurnRunning);
       if (_backgroundIngest) setBackgroundIngest(background: false);
-      _showHeldRemotePrompts();
-      if (detachedTurnRunning) {
-        _startDetachedTurnMonitor();
-      } else {
-        unawaited(_drainPromptQueue());
-      }
+      _showHeldPromptsAndMonitor(turnRunning: detachedTurnRunning);
+      if (!detachedTurnRunning) unawaited(_drainPromptQueue());
       _manager._telemetry.reconnectOutcome(succeeded: true);
     } on Object catch (error) {
       _backgroundIngest = false;
@@ -18763,6 +19015,8 @@ class _SessionController {
     bool refreshSetup = true,
     bool checkNow = false,
   }) {
+    // Steers and prompts that extend a busy spell do not renew the limit.
+    if (!_detachedTurnInFlight) _hintedTurnChecks = 0;
     _stopDetachedTurnMonitor();
     _detachedTurnInFlight = true;
     _detachedTurnObservedIdle = false;
@@ -18804,6 +19058,81 @@ class _SessionController {
     }
   }
 
+  /// Ends a setup: shows the prompts it held back, and with [turnRunning]
+  /// monitors the turn it joined. What hinted during it that the turn is over
+  /// brings the first check forward.
+  void _showHeldPromptsAndMonitor({required bool turnRunning}) {
+    // Showing a prompt drops the hint, unless that prompt was answered.
+    _showHeldRemotePrompts();
+    var hinted = _turnEndHinted;
+    if (turnRunning) {
+      // A replayed prompt may have started the monitor already. Starting it
+      // again drops the answer to its check, so that is made again.
+      if (_detachedTurnInFlight && _detachedTurnStatusTimer == null) {
+        hinted = true;
+      }
+      _startDetachedTurnMonitor();
+    }
+    _turnEndHinted = false;
+    if (hinted && _detachedTurnInFlight) _onTurnEndHint();
+  }
+
+  /// The agent answered a request this client has none of open. It may be the
+  /// prompt of the turn the monitor waits for.
+  void _onUnclaimedResponse(AcpJsonMap response) {
+    final endsTurn = switch (response) {
+      {'error': Map<Object?, Object?>()} => true,
+      {'result': {'stopReason': Object()}} => true,
+      _ => false,
+    };
+    if (endsTurn) _onAnswerTo(response['id']);
+  }
+
+  /// The prompt that [requestId] carried has ended, and the turn the monitor
+  /// waits for with it, unless that is known to be another.
+  void _onAnswerTo(Object? requestId) {
+    final requests = _detachedTurnRequests;
+    if (requests?.remove(requestId) ?? false) {
+      _onTurnEndHint();
+      return;
+    }
+    if (requestId != null) {
+      if (_answeredRequests.length >= _maxDetachedTurnRequests) {
+        _answeredRequests.remove(_answeredRequests.first);
+      }
+      _answeredRequests.add(requestId);
+    }
+    if (requests == null) _onTurnEndHint();
+  }
+
+  /// Asks the bridge now, not at the next poll, whether the turn the monitor
+  /// waits for has ended. Only the bridge's answer ends it: the hint may be
+  /// about a turn of another chat, or an earlier one.
+  void _onTurnEndHint() {
+    if (_disposed || !_holdsAttachment) return;
+    // Without a monitor, a setup or a question to the bridge may be about to
+    // start one on what was known before this. With one, the answer to a check
+    // under way may be from before the turn ended: another check follows it.
+    _turnEndHinted = true;
+    if (_detachedTurnStatusTimer != null) {
+      _checkHintedTurn(_detachedTurnMonitorGeneration);
+    }
+  }
+
+  /// Checks for a hint that no check has followed yet, and reports whether it
+  /// did. After a few that found the turn still running, hints wait for the
+  /// next poll, so that no agent or device can cause a stream of checks.
+  bool _checkHintedTurn(int generation) {
+    if (!_turnEndHinted || _hintedTurnChecks >= _maxHintedTurnChecks) {
+      return false;
+    }
+    _hintedTurnChecks++;
+    _detachedTurnStatusTimer?.cancel();
+    _detachedTurnStatusTimer = null;
+    unawaited(_pollDetachedTurnStatus(generation, fromHint: true));
+    return true;
+  }
+
   void _scheduleDetachedTurnStatusPoll(int generation) {
     if (_disposed ||
         generation != _detachedTurnMonitorGeneration ||
@@ -18811,6 +19140,7 @@ class _SessionController {
         !_state.attached) {
       return;
     }
+    if (_checkHintedTurn(generation)) return;
     _detachedTurnStatusTimer?.cancel();
     _detachedTurnStatusTimer = EngagementTimer(
       interval: _detachedTurnPollInterval,
@@ -18819,12 +19149,16 @@ class _SessionController {
         // The next poll waits for this one's answer.
         _detachedTurnStatusTimer?.cancel();
         _detachedTurnStatusTimer = null;
+        _hintedTurnChecks = 0;
         unawaited(_pollDetachedTurnStatus(generation));
       },
     );
   }
 
-  Future<void> _pollDetachedTurnStatus(int generation) async {
+  Future<void> _pollDetachedTurnStatus(
+    int generation, {
+    bool fromHint = false,
+  }) async {
     if (_disposed ||
         generation != _detachedTurnMonitorGeneration ||
         !_holdsAttachment ||
@@ -18835,8 +19169,9 @@ class _SessionController {
     // the load. While a turn runs it still takes them, so that they are sent
     // even when this device goes away.
     final hold = _detachedTurnRefreshesSetup ? _holdSharing() : null;
+    _turnEndHinted = false;
     try {
-      final status = await attachment.readStatus();
+      final status = await attachment.readStatus(fresh: true);
       if (_disposed || generation != _detachedTurnMonitorGeneration) return;
       // Another chat on this bridge may be busy; that is not this one's.
       if (status.hasTurnInFlightFor(_key.acpSessionId)) {
@@ -18850,12 +19185,12 @@ class _SessionController {
       if (_detachedTurnRefreshesSetup && hold == null) {
         // The gap was found during this check, and the bridge may have been
         // handed a prompt since. Check again with prompts held here.
-        unawaited(_pollDetachedTurnStatus(generation));
+        unawaited(_pollDetachedTurnStatus(generation, fromHint: fromHint));
         return;
       }
       final init = attachment.initialization;
       if (init != null && _detachedTurnRefreshesSetup) {
-        await _refreshDetachedSetup(init);
+        await _refreshDetachedSetup(init, protectLiveReply: fromHint);
       }
       if (_disposed) return;
       if (generation != _detachedTurnMonitorGeneration) {
@@ -18866,6 +19201,8 @@ class _SessionController {
         return;
       }
       _stopDetachedTurnMonitor();
+      // A setup under way may still take the turn to run.
+      _turnEndHinted = _setupStatus != null;
       // Only now: a prompt that can go to the agent at once is sent from here.
       _releaseSharing(hold);
       _hadCompletedTurn = true;
@@ -18890,6 +19227,9 @@ class _SessionController {
         'detached_turn_status_retry',
         fields: {'errorType': error.runtimeType},
       );
+      if (_disposed || generation != _detachedTurnMonitorGeneration) return;
+      // Asking again at once would most likely fail as well.
+      _turnEndHinted = false;
       _scheduleDetachedTurnStatusPoll(generation);
     } finally {
       _releaseSharing(hold);
@@ -18908,7 +19248,10 @@ class _SessionController {
 
   /// Reads the session's setup again after a turn, with its history where
   /// that is still to load.
-  Future<void> _refreshDetachedSetup(AcpInitializeResult init) async {
+  Future<void> _refreshDetachedSetup(
+    AcpInitializeResult init, {
+    bool protectLiveReply = false,
+  }) async {
     final epoch = _listeningEpoch;
     // What ran as this chat attached has ended. Its last updates can still
     // wait to be shown together with others.
@@ -18918,6 +19261,9 @@ class _SessionController {
       await _establishSession(
         _key.acpSessionId,
         init,
+        liveBeforeRefresh: protectLiveReply
+            ? _timelineBuilder.snapshot()
+            : null,
         cancelled: () => epoch != _listeningEpoch,
       );
     } on Object catch (error) {
@@ -18943,6 +19289,9 @@ class _SessionController {
       _detachedTurnRefreshesSetup = false;
     }
     _detachedTurnMonitorGeneration++;
+    // A hint about this turn says nothing of the next.
+    _turnEndHinted = false;
+    _detachedTurnRequests = null;
     _detachedTurnStatusTimer?.cancel();
     _detachedTurnStatusTimer = null;
     if (_detachedTurnIdleCompleter case final idle? when !idle.isCompleted) {
@@ -19412,6 +19761,8 @@ class _SessionController {
     _queueRepliesSub = null;
     await _queueDoneSub?.cancel();
     _queueDoneSub = null;
+    await _unclaimedResponsesSub?.cancel();
+    _unclaimedResponsesSub = null;
     await _backgroundWorkChangesSub?.cancel();
     _backgroundWorkChangesSub = null;
     await _sessionSetupsSub?.cancel();

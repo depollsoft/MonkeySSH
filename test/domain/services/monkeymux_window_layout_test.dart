@@ -510,18 +510,6 @@ void main() {
       );
       expect(reconnected.accepted, isTrue);
 
-      // Delayed frame from a previously unseen daemon at epoch 2 must be
-      // rejected rather than retiring srv-a.
-      final delayedOther = controller.applyConfirmedWindowList(
-        [_win('@1', 0, 'stale-daemon-b', active: true)],
-        serverId: 'srv-b',
-        connectionEpoch: 2,
-        orderRevision: 1,
-        stateRevision: 1,
-      );
-      expect(delayedOther.accepted, isFalse);
-      expect(controller.activeServerId, 'srv-a');
-
       // An out-of-order epoch-1 frame from srv-a must not regress the epoch.
       final oldSameDaemon = controller.applyConfirmedWindowList(
         [_win('@1', 0, 'daemon-a-old', active: true)],

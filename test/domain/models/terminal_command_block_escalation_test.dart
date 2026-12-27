@@ -79,6 +79,26 @@ void main() {
       },
     );
 
+    test('output with a code block stays inside its fence', () async {
+      const block = TerminalCommandBlock(
+        id: 3,
+        outputRow: 4,
+        command: 'cat README.md',
+        output: 'Usage:\n```sh\nmake\n```\nDone.',
+        exitCode: 0,
+      );
+      final context = buildTerminalCommandEscalationContext(block: block);
+      final blocks = await const AcpAttachmentPreparationService().prepare(
+        draft: AcpPromptDraft([
+          AcpAttachmentDraft(candidate: context.attachments.single),
+        ]),
+        capabilities: const AcpPromptCapabilities(),
+      );
+      final text = (blocks.single as AcpTextContent).text;
+      expect(text, contains('```sh\ncat README.md\n```\n'));
+      expect(text, contains('\n````\n${block.output}\n````'));
+    });
+
     test('uses neutral prompt for succeeded commands', () {
       const block = TerminalCommandBlock(
         id: 2,

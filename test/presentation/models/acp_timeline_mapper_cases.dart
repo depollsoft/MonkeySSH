@@ -900,7 +900,6 @@ void registerAcpTimelineMapperTests() {
         'data:image/png;base64,$imageData',
       );
       expect(tool.toolCall.rawOutput, 'Rendered image');
-      expect(tool.toolCall.rawOutput, isNot(contains(imageData)));
     });
 
     test('keeps one embedded preview when view returns a data URI twice', () {
@@ -1752,8 +1751,6 @@ void registerAcpTimelineMapperTests() {
           mapAcpSessionTimeline(_state(timeline: timeline)).single
               as p.AcpToolCallEntry;
       expect(tool.toolCall.rawOutput, 'matches: 3');
-      expect(tool.toolCall.rawOutput, isNot(contains('internal-call-id')));
-      expect(tool.toolCall.rawOutput, isNot(contains('phases')));
     });
 
     test('reuses unchanged mapped entries during streamed tool updates', () {

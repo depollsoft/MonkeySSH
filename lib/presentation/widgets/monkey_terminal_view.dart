@@ -2027,6 +2027,7 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
             shift: shift,
             meta: meta,
             type: type,
+            character: event.character,
           );
 
     if (handled) {

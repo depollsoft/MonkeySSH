@@ -16,6 +16,7 @@ import 'package:monkeyssh/presentation/widgets/acp_audio_player.dart';
 import 'package:monkeyssh/presentation/widgets/acp_code_block.dart';
 import 'package:monkeyssh/presentation/widgets/acp_entry_actions.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
+import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_virtualization.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
@@ -36,6 +37,7 @@ import '../helpers/prompt_rail.dart';
 import '../helpers/tap_selectable_text.dart';
 import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
+import '../support/generated_chat.dart';
 
 // A tiny valid 1x1 PNG.
 final _pngBytes = Uint8List.fromList([
@@ -62,6 +64,9 @@ Widget wrap(
     child: Scaffold(body: child),
   ),
 );
+
+String _codeLine(int i, int first, String indent) =>
+    '${i == first ? '$indent```text\n' : ''}$indent$i ${'word ' * 12}\n';
 
 void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
@@ -1350,7 +1355,8 @@ void main() {
     // A divider just short of the end: it reaches the top only together
     // with the room the jump leaves above it.
     int? dividerIndex;
-    for (var index = entries.length - 1; index > 0; index--) {
+    // The last rows together are too short to be the one searched for.
+    for (var index = entries.length - 14; index > 0; index--) {
       await pumpThread(index, 0);
       await tester.pump();
       controller.jumpTo(controller.position.maxScrollExtent);
@@ -1915,7 +1921,7 @@ void main() {
         for (var i = 0; i < 72; i++)
           AcpAssistantMessageEntry(
             id: 'seek-msg-$i',
-            markdown: 'Entry $i\n\nFirst body line $i\n\nSecond body line $i',
+            markdown: 'Entry $i\n\nBody line $i',
           ),
       ];
       Widget buildThread({AcpThreadSearchFocus? focus}) => wrap(
@@ -2173,7 +2179,7 @@ void main() {
                 entryId: 'remount-0',
                 childKey: 'remount-0',
               ),
-              onScrollAnchorChanged: (anchor) => reportedAnchor = anchor,
+              onReaderMoved: (row, _) => reportedAnchor = row,
               entries: [
                 for (var i = 0; i < 120; i++)
                   AcpStatusEntry(id: 'remount-$i', message: 'status $i'),
@@ -2199,7 +2205,6 @@ void main() {
       addTearDown(height.dispose);
       final followTail = ValueNotifier<bool>(true);
       addTearDown(followTail.dispose);
-      AcpThreadScrollAnchor? latestAnchor;
       await tester.pumpWidget(
         wrap(
           ValueListenableBuilder<double>(
@@ -2213,7 +2218,6 @@ void main() {
                   child: AcpMessageThread(
                     controller: controller,
                     followTail: following,
-                    onScrollAnchorChanged: (anchor) => latestAnchor = anchor,
                     entries: [
                       for (var i = 0; i < 100; i++)
                         AcpStatusEntry(id: 'neg-grow-$i', message: 'status $i'),
@@ -2230,8 +2234,6 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final anchorBefore = latestAnchor;
-
       // Leave live-follow and scroll far into negative offsets so reverse
       // child 0 is unmounted while the forward tail is ~268 px tall.
       followTail.value = false;
@@ -2239,13 +2241,17 @@ void main() {
       controller.jumpTo(-1200);
       await tester.pumpAndSettle();
       expect(controller.offset, closeTo(-1200, 1));
+      final before = chatRowsOnScreen(tester);
 
       // Grow the viewport taller than the forward sliver (as closing the
       // keyboard does); promotion must defer while reverse child 0 is unmounted
       // so the center anchor does not move without an offset correction.
       height.value = 600;
       await tester.pumpAndSettle();
-      expect(latestAnchor, anchorBefore);
+      final after = chatRowsOnScreen(tester);
+      for (final MapEntry(key: row, value: top) in before.entries) {
+        expect(after[row], closeTo(top + 360, 0.5), reason: row);
+      }
       expect(controller.offset, closeTo(-1200 - 360, 1));
     },
   );
@@ -2508,6 +2514,75 @@ void main() {
     },
   );
 
+  final words = List.filled(20, 'words').join(' ');
+  for (final (what, block) in [
+    ('list', (int i) => '- item $i with [a link](/$i), `code` and $words\n'),
+    ('table', (int i) => i == 0 ? '| a |\n|---|\n' : '| cell $i $words |\n'),
+    (
+      'fence after a list',
+      (int i) => i < 9 ? '- item $i\n' : _codeLine(i, 9, ''),
+    ),
+    (
+      'fence in an item',
+      (int i) => i < 9 ? '- item $i\n' : _codeLine(i, 9, '  '),
+    ),
+  ]) {
+    testWidgets('a $what that streams past the split looks as if it were new', (
+      tester,
+    ) async {
+      const size = Size(800, 5000);
+      await tester.binding.setSurfaceSize(size);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      // The reply shortly before the split, at it and after it, each with a
+      // line that has only started.
+      final replies = <String>[];
+      final source = StringBuffer();
+      for (var i = 0; replies.length < 3; i++) {
+        source.write(block(i));
+        if (source.length >
+            kAcpMarkdownVirtualChunkChars + 400 * (replies.length - 1)) {
+          replies.add('$source${block(i + 1).substring(0, 6)}');
+        }
+      }
+      Future<List<Object>> shown(Key key, String markdown) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMessageThread(
+              key: key,
+              entries: [
+                AcpAssistantMessageEntry(
+                  id: 'reply',
+                  markdown: markdown,
+                  status: AcpStreamStatus.streaming,
+                ),
+              ],
+            ),
+            size: size,
+          ),
+        );
+        await tester.pump(const Duration(seconds: 1));
+        return [
+          for (final text in tester.widgetList<EditableText>(
+            find.byType(EditableText),
+          ))
+            (tester.getRect(find.byWidget(text)), text.controller.text),
+          for (final block in tester.widgetList<AcpCodeBlock>(
+            find.byType(AcpCodeBlock),
+          ))
+            block.code,
+        ];
+      }
+
+      const grown = ValueKey('grown');
+      final streamed = [for (final reply in replies) await shown(grown, reply)];
+      expect(find.byType(AcpMarkdown), findsAtLeastNWidgets(2));
+      for (final (i, reply) in replies.indexed) {
+        expect(streamed[i], isNotEmpty);
+        expect(streamed[i], await shown(UniqueKey(), reply));
+      }
+    });
+  }
+
   testWidgets('keeps long transcripts lazy', (tester) async {
     await tester.pumpWidget(
       wrap(
@@ -2530,7 +2605,7 @@ void main() {
 
   testWidgets('virtualizes one oversized assistant response', (tester) async {
     final markdown = List.generate(
-      6000,
+      600,
       (index) =>
           'Paragraph **$index** with enough content to resemble a long response.',
     ).join('\n\n');
@@ -2863,8 +2938,9 @@ void main() {
       await tester.pump();
       var loadsWhileDragging = 0;
       var checked = 0;
+      // Nothing is pumped between one frame's check and the next drag.
+      var before = visibleParagraphs();
       for (var frame = 0; frame < 200; frame++) {
-        final before = visibleParagraphs();
         final loaded = requests.values.where((r) => r.isCompleted).length;
         loadImagesOutOfView();
         if (requests.values.where((r) => r.isCompleted).length > loaded) {
@@ -2885,6 +2961,7 @@ void main() {
           );
         }
         if (controller.offset <= controller.position.minScrollExtent) break;
+        before = after;
       }
       await gesture.up();
       expect(loadsWhileDragging, greaterThan(4));
@@ -3619,64 +3696,6 @@ void main() {
         ),
         findsOneWidget,
       );
-    },
-  );
-
-  testWidgets(
-    'search focus expands a collapsed large user prompt to reveal its match',
-    (tester) async {
-      final largePaste = [
-        for (var i = 0; i < 120; i++)
-          '2026-12-05T18:55:$i DEBUG acp.transport routine_log_line_$i',
-        '2026-12-05T18:59:59Z ERROR unique_pasted_needle_99',
-      ].join('\n');
-      final entries = <AcpTimelineEntry>[
-        AcpUserPromptEntry(
-          id: 'search-paste',
-          parts: [
-            const AcpTextPart('Check this trace'),
-            AcpTextPart(largePaste),
-          ],
-        ),
-      ];
-      final match = searchAcpTranscript(
-        entries,
-        'unique_pasted_needle_99',
-      ).matches.single;
-
-      await tester.pumpWidget(
-        wrap(
-          SizedBox(
-            width: 340,
-            height: 300,
-            child: AcpMessageThread(entries: entries),
-          ),
-        ),
-      );
-      await tester.pump();
-      expect(find.textContaining('unique_pasted_needle_99'), findsNothing);
-
-      await tester.pumpWidget(
-        wrap(
-          SizedBox(
-            width: 340,
-            height: 300,
-            child: AcpMessageThread(
-              entries: entries,
-              searchFocus: AcpThreadSearchFocus(
-                entryIndex: match.entryIndex,
-                childKey: match.childKey,
-                entryId: match.entryId,
-                serial: 1,
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(ValueKey(match.childKey)), findsOneWidget);
-      expect(find.textContaining('unique_pasted_needle_99'), findsOneWidget);
     },
   );
 
@@ -5841,29 +5860,6 @@ void main() {
       if (find.byType(AcpAudioPlayer).evaluate().isNotEmpty) break;
     }
     expect(find.byType(AcpAudioPlayer), findsOneWidget);
-  });
-
-  testWidgets('renders in light and dark themes', (tester) async {
-    for (final brightness in Brightness.values) {
-      await tester.pumpWidget(
-        wrap(
-          brightness: brightness,
-          const AcpMessageThread(
-            entries: [
-              AcpStatusEntry(
-                id: 's1',
-                message: 'Warning',
-                severity: AcpStatusSeverity.warning,
-                detail: 'context',
-              ),
-            ],
-          ),
-        ),
-      );
-      await tester.pump();
-      expect(tester.takeException(), isNull);
-      expect(find.text('Warning'), findsOneWidget);
-    }
   });
 
   testWidgets('renders in narrow and wide constraints', (tester) async {

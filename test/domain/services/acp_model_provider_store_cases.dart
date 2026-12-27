@@ -125,15 +125,6 @@ void registerDomainServicesAcpModelProviderStoreTests() {
       );
     });
 
-    test('a disabled provider needs only its id', () {
-      expect(
-        AcpModelProviderValidation.override(
-          const AcpModelProviderOverride.disabled('openai'),
-        ),
-        isNull,
-      );
-    });
-
     test('toString never shows the URL or header values', () {
       expect(_route.toString(), isNot(contains('gateway')));
       expect(_route.toString(), isNot(contains('s3cret')));

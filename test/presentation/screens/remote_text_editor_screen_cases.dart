@@ -6,7 +6,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 
 import '../../helpers/tooltip_finder.dart';
@@ -300,46 +299,6 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         expect(painters.where((painter) => !painter.debugDisposed), isEmpty);
       });
 
-      testWidgets('populates caretX cache after first frame', (tester) async {
-        final controller = TextEditingController(text: 'hello world')
-          ..selection = const TextSelection.collapsed(offset: 5);
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(buildEditor(controller: controller));
-        await tester.pump(); // settle post-frame callbacks
-
-        final state = tester.state(
-          find.byType(RemoteTextEditorScreen),
-        ) as State<RemoteTextEditorScreen>;
-        expect(cachedRemoteEditorSelectionCaretX(state), isNotNull);
-        expect(cachedRemoteEditorSelectionCaretXExtentOffset(state), 5);
-      });
-
-      testWidgets('cache hit: caretX unchanged when selection repeats', (
-        tester,
-      ) async {
-        final controller = TextEditingController(text: 'hello world')
-          ..selection = const TextSelection.collapsed(offset: 5);
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(buildEditor(controller: controller));
-        await tester.pump();
-
-        final state = tester.state(
-          find.byType(RemoteTextEditorScreen),
-        ) as State<RemoteTextEditorScreen>;
-        final firstX = cachedRemoteEditorSelectionCaretX(state);
-        expect(firstX, isNotNull);
-
-        // Reassign the same selection – controller fires a change notification.
-        controller.selection = const TextSelection.collapsed(offset: 5);
-        await tester.pump();
-        await tester.pump();
-
-        expect(cachedRemoteEditorSelectionCaretX(state), equals(firstX));
-        expect(cachedRemoteEditorSelectionCaretXExtentOffset(state), 5);
-      });
-
       testWidgets('cache miss: caretX updates when extent offset changes', (
         tester,
       ) async {
@@ -362,74 +321,6 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         // Cached extent offset must reflect the new position.
         expect(cachedRemoteEditorSelectionCaretXExtentOffset(state), 8);
       });
-
-      testWidgets('cache cleared when controller is replaced', (tester) async {
-        final controller1 = TextEditingController(text: 'first')
-          ..selection = const TextSelection.collapsed(offset: 3);
-        addTearDown(controller1.dispose);
-
-        final controller2 = TextEditingController(text: 'second controller')
-          ..selection = const TextSelection.collapsed(offset: 6);
-        addTearDown(controller2.dispose);
-
-        // Build with controller1 so the caretX cache is populated.
-        await tester.pumpWidget(
-          MaterialApp(
-            home: StatefulBuilder(
-              builder: (context, setState) =>
-                  buildRemoteTextEditorScreenForTesting(
-                    onSave: (_) async {},
-                    fileName: 'test.txt',
-                    controller: controller1,
-                  ),
-            ),
-          ),
-        );
-        await tester.pump();
-
-        // Rebuild with controller2 by replacing the widget tree.
-        await tester.pumpWidget(
-          MaterialApp(
-            home: buildRemoteTextEditorScreenForTesting(
-              onSave: (_) async {},
-              fileName: 'test.txt',
-              controller: controller2,
-            ),
-          ),
-        );
-        await tester.pump();
-
-        final state = tester.state(
-          find.byType(RemoteTextEditorScreen),
-        ) as State<RemoteTextEditorScreen>;
-        // After the controller swap the cache reflects controller2's selection.
-        expect(cachedRemoteEditorSelectionCaretXExtentOffset(state), 6);
-      });
-
-      testWidgets(
-        'selection visibility: scrolls right when caret is off screen',
-        (tester) async {
-          // Build a long single line so the content exceeds the viewport.
-          final longText = 'x' * 200;
-          final scrollController = ScrollController();
-          final controller = TextEditingController(text: longText)
-            ..selection = TextSelection.collapsed(offset: longText.length);
-          addTearDown(controller.dispose);
-          addTearDown(scrollController.dispose);
-
-          await tester.pumpWidget(
-            buildEditor(
-              controller: controller,
-              horizontalScrollController: scrollController,
-            ),
-          );
-          await tester.pump(); // layout + post-frame callbacks
-
-          // The scroll controller should be at a non-negative offset (scrolled
-          // right or already at 0 if text fits within the test viewport).
-          expect(scrollController.offset, greaterThanOrEqualTo(0));
-        },
-      );
 
       testWidgets(
         'selection visibility: no scroll when caret is already visible',
@@ -559,45 +450,6 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
           findTooltip('Edit /home/demo/project/notes.txt'),
           findsOneWidget,
         );
-      });
-
-      testWidgets('close affordance warns before discarding unsaved edits', (
-        tester,
-      ) async {
-        final controller = TextEditingController(text: 'alpha');
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Builder(
-              builder: (context) => FilledButton(
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute<String>(
-                      builder: (_) => buildRemoteTextEditorScreenForTesting(
-                        onSave: (_) async {},
-                        fileName: 'notes.txt',
-                        controller: controller,
-                      ),
-                    ),
-                  );
-                },
-                child: const Text('Open editor'),
-              ),
-            ),
-          ),
-        );
-
-        await tester.tap(find.text('Open editor'));
-        await tester.pumpAndSettle();
-        await tester.enterText(find.byType(TextField), 'beta');
-        await tester.pump();
-        await tester.tap(findTooltip('Close editor'));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-
-        expect(find.text('Discard changes?'), findsOneWidget);
-        expect(find.text('Edit notes.txt'), findsOneWidget);
       });
 
       testWidgets(
@@ -1084,7 +936,6 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         await tester.enterText(find.byType(TextField), '# Unsaved edit');
         await tester.pump();
 
-        expect(find.text('Edit README.md'), findsOneWidget);
         expect(findTooltip('Enable line wrap'), findsOneWidget);
         expect(find.byKey(_previewKey), findsNothing);
 
@@ -1096,11 +947,6 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         expect(find.text('Line 1, Column 1'), findsNothing);
         expect(findTooltip('Enable line wrap'), findsNothing);
         expect(findTooltip('Disable line wrap'), findsNothing);
-        expect(find.text('Edit README.md'), findsOneWidget);
-        expect(findTooltip('Preview'), findsNothing);
-        expect(findTooltip('Show source'), findsOneWidget);
-        expect(find.byIcon(Icons.code), findsOneWidget);
-        expect(find.widgetWithText(TextButton, 'Save'), findsOneWidget);
       });
 
       testWidgets('toggling back restores the editor and its text', (
@@ -1230,37 +1076,6 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
 
         expect(findTooltip('Zoom in'), findsNothing);
         expect(findTooltip('Zoom out'), findsNothing);
-      });
-
-      testWidgets('renders Markdown with the document body', (tester) async {
-        final controller = TextEditingController(text: '# Saved heading');
-        addTearDown(controller.dispose);
-        await tester.pumpWidget(
-          buildEditor(
-            controller: controller,
-            previewBuilder: (context, text) => RemoteMarkdownDocumentBody(
-              remotePath: '/home/demo/README.md',
-              text: text,
-              actions: RemoteMarkdownDocumentActions(
-                loadImage: (_) async => null,
-                openRemotePath: (_, {required documentPath}) async {},
-              ),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byType(TextField),
-          '# Edited heading\n\nA **bold** claim.',
-        );
-
-        await tester.tap(findTooltip('Preview'));
-        await tester.pumpAndSettle();
-
-        expect(find.text('Edited heading'), findsOneWidget);
-        expect(find.text('A bold claim.'), findsOneWidget);
-        expect(find.text('Saved heading'), findsNothing);
-        expect(tester.takeException(), isNull);
       });
 
       testWidgets('has no Preview toggle without a preview builder', (

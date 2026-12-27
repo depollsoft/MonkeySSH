@@ -95,6 +95,25 @@ void registerWidgetKeysScreenTests() {
     });
 
     group('private key clipboard gating', () {
+      final clipboardWrites = <String>[];
+
+      setUp(() {
+        clipboardWrites.clear();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              if (call.method == 'Clipboard.setData') {
+                final args = call.arguments as Map<Object?, Object?>;
+                clipboardWrites.add(args['text']! as String);
+              }
+              return null;
+            });
+      });
+
+      tearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+
       testWidgets(
         'private key is hidden by default when the details sheet opens',
         (tester) async {
@@ -141,36 +160,39 @@ void registerWidgetKeysScreenTests() {
         },
       );
 
-      testWidgets('canceling the confirmation dialog does not copy the private key '
-          'to the clipboard', (tester) async {
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-        tester.view.physicalSize = const Size(800, 1200);
-        tester.view.devicePixelRatio = 1.0;
+      testWidgets(
+        'canceling the confirmation dialog does not copy the private key '
+        'to the clipboard',
+        (tester) async {
+          addTearDown(() {
+            tester.view.resetPhysicalSize();
+            tester.view.resetDevicePixelRatio();
+          });
+          tester.view.physicalSize = const Size(800, 1200);
+          tester.view.devicePixelRatio = 1.0;
 
-        await tester.pumpWidget(_buildKeyScreen());
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
+          await tester.pumpWidget(_buildKeyScreen());
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
 
-        await tester.tap(find.text('My Ed25519 Key'));
-        await tester.pumpAndSettle();
+          await tester.tap(find.text('My Ed25519 Key'));
+          await tester.pumpAndSettle();
 
-        await tester.tap(find.text('Reveal Private Key'));
-        await tester.pumpAndSettle();
+          await tester.tap(find.text('Reveal Private Key'));
+          await tester.pumpAndSettle();
 
-        await tester.tap(find.text('Copy Private Key'));
-        await tester.pumpAndSettle();
+          await tester.tap(find.text('Copy Private Key'));
+          await tester.pumpAndSettle();
 
-        expect(find.text('Copy private key?'), findsOneWidget);
+          expect(find.text('Copy private key?'), findsOneWidget);
 
-        await tester.tap(find.text('Cancel'));
-        await tester.pumpAndSettle();
+          await tester.tap(find.text('Cancel'));
+          await tester.pumpAndSettle();
 
-        // No copy happened: the "Copied to clipboard" snackbar must not appear.
-        expect(find.text('Copied to clipboard'), findsNothing);
-      });
+          expect(clipboardWrites, isEmpty);
+          expect(find.text('Copied'), findsNothing);
+        },
+      );
 
       testWidgets(
         'confirming the dialog copies the private key to the clipboard',
@@ -204,8 +226,15 @@ void registerWidgetKeysScreenTests() {
           await tester.tap(find.text('Copy'));
           await tester.pumpAndSettle();
 
-          // Copy happened: the snackbar confirms the action.
-          expect(find.text('Copied to clipboard'), findsOneWidget);
+          expect(clipboardWrites, ['test-private-key-material']);
+          // The sheet itself confirms the copy; a snackbar would sit behind it.
+          expect(
+            find.descendant(
+              of: find.byType(SshKeyDetailsSheet),
+              matching: find.text('Copied'),
+            ),
+            findsOneWidget,
+          );
         },
       );
 
@@ -218,22 +247,6 @@ void registerWidgetKeysScreenTests() {
           });
           tester.view.physicalSize = const Size(800, 1200);
           tester.view.devicePixelRatio = 1.0;
-
-          final clipboardWrites = <String>[];
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-                if (call.method == 'Clipboard.setData') {
-                  final args = call.arguments as Map<Object?, Object?>;
-                  clipboardWrites.add(args['text']! as String);
-                }
-                return null;
-              });
-          addTearDown(
-            () => TestDefaultBinaryMessengerBinding
-                .instance
-                .defaultBinaryMessenger
-                .setMockMethodCallHandler(SystemChannels.platform, null),
-          );
 
           await tester.pumpWidget(
             _buildKeyScreen(

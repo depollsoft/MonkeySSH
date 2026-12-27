@@ -119,6 +119,5 @@ db = AppDatabase.forTesting(NativeDatabase.memory());
 Follow [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`
 
 ### Branching
-- `main` - stable releases
-- `develop` - PR target for new work
+- `main` - PR target for new work
 - `feature/*`, `fix/*` - working branches

@@ -838,6 +838,25 @@ class _MarkdownInlineRenderer {
     );
   }
 
+  /// The items of [list], one per line, each with its marker before its text.
+  Widget centeredList(md.Element list) {
+    final style = styleSheet.p!;
+    final items = (list.children ?? const <md.Node>[]).whereType<md.Element>();
+    return Text.rich(
+      TextSpan(
+        style: style,
+        children: [
+          for (final (index, item) in items.indexed) ...[
+            if (index > 0) const TextSpan(text: '\n'),
+            TextSpan(text: list.tag == 'ol' ? '${index + 1}. ' : '• '),
+            ...spans(item, style),
+          ],
+        ],
+      ),
+      textAlign: TextAlign.center,
+    );
+  }
+
   List<InlineSpan> spans(
     md.Element element,
     TextStyle style, {
@@ -966,8 +985,11 @@ class _MarkdownCenteredBuilder extends MarkdownElementBuilder {
         return;
       }
       if (node.tag == markdownDocumentCenterTag ||
-          node.tag == markdownDocumentHtmlBlockTag) {
+          node.tag == markdownDocumentHtmlBlockTag ||
+          node.tag == 'blockquote') {
         (node.children ?? const <md.Node>[]).forEach(add);
+      } else if (node.tag == 'ul' || node.tag == 'ol') {
+        blocks.add(renderer.centeredList(node));
       } else if (markdownHeadingTags.contains(node.tag)) {
         blocks.add(renderer.heading(node, centered: true));
       } else if (node.tag == 'hr') {

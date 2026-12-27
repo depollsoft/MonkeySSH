@@ -534,6 +534,20 @@ void main() {
       expect(psCommand, isNot(contains('curl')));
       expect(psCommand, isNot(contains('shasum')));
 
+      // PowerShell ends a quoted string at a curly quote as well.
+      final curlyQuote = AcpRegistryBinaryTarget(
+        archive: 'https://example.com/agent-win.zip',
+        cmd: './bin/O\u2019Brien.exe',
+      );
+      expect(
+        buildAcpRegistryBinaryInstallCommand(
+          agent: claude,
+          target: curlyQuote,
+          platformKey: 'windows-x86_64',
+        ),
+        contains('O\u2019\u2019Brien.exe'),
+      );
+
       // Non-zip archive is rejected for Windows targets.
       final windowsTar = AcpRegistryBinaryTarget(
         archive: 'https://example.com/agent-win.tar.gz',

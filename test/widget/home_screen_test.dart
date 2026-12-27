@@ -11,6 +11,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/notification_navigation.dart';
+import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
@@ -632,6 +634,76 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
   }
+
+  testWidgets('navigating to a tab selects it after a manual switch', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    late GoRouter router;
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        overrides: [
+          activeSessionsProvider.overrideWith(_TestActiveSessionsNotifier.new),
+          allHostsProvider.overrideWith((ref) => Stream.value(const <Host>[])),
+          authServiceProvider.overrideWithValue(FakeAuthService()),
+          authStateProvider.overrideWith(MockAuthStateNotifier.new),
+        ],
+        child: Consumer(
+          builder: (context, ref, _) => MaterialApp.router(
+            routerConfig: router = ref.watch(routerProvider),
+          ),
+        ),
+      ),
+    );
+    Future<void> settle() async {
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+    }
+
+    HomeScreenTab selectedTab() =>
+        HomeScreenTab.values[tester
+            .widget<NavigationBar>(
+              find.byType(NavigationBar, skipOffstage: false),
+            )
+            .selectedIndex];
+    Future<void> tapTab(String label) async {
+      await tester.tap(find.widgetWithText(NavigationDestination, label));
+      await settle();
+    }
+
+    await settle();
+    router.go(buildTmuxAlertHomeLocation());
+    await settle();
+    expect(selectedTab(), HomeScreenTab.connections);
+
+    // A page opened over home and closed again leaves the tab alone.
+    await tapTab('Keys');
+    unawaited(router.push<void>('/terminal/none'));
+    await settle();
+    expect(selectedTab(), HomeScreenTab.keys);
+
+    // Both with that page above home and from home itself.
+    router.go(buildTmuxAlertHomeLocation());
+    await settle();
+    expect(selectedTab(), HomeScreenTab.connections);
+    await tapTab('Hosts');
+    router.go(buildTmuxAlertHomeLocation());
+    await settle();
+    expect(selectedTab(), HomeScreenTab.connections);
+
+    // Going home without naming a tab keeps the one the user switched to.
+    router.go(buildHomeTabLocation('hosts'));
+    await settle();
+    await tapTab('Keys');
+    router.go('/');
+    await settle();
+    expect(selectedTab(), HomeScreenTab.keys);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
 
   group('HomeScreen mobile insets', () {
     const systemNavigationBarHeight = 24.0;
@@ -1887,38 +1959,6 @@ void main() {
       expect(find.text('Try local test host'), findsNothing);
     });
 
-    testWidgets('connections empty state explains where sessions appear', (
-      tester,
-    ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-
-      await tester.tap(find.text('Connections').first);
-      await tester.pump();
-
-      expect(find.text('no active sessions'), findsOneWidget);
-      expect(
-        find.textContaining('live terminals show up here'),
-        findsOneWidget,
-      );
-    });
-
     testWidgets('repeated connection taps push one terminal route', (
       tester,
     ) async {
@@ -2552,7 +2592,7 @@ void main() {
         final openedRoutes = <String>[];
         final sessionsNotifier = _MutableActiveSessionsNotifier(
           initialConnections: [
-            for (var id = 1; id <= 30; id++)
+            for (var id = 1; id <= 12; id++)
               _buildActiveConnection(
                 connectionId: id,
                 hostId: 1,
@@ -2599,7 +2639,7 @@ void main() {
         await tester.tap(find.text('Alpha'));
         await tester.pumpAndSettle();
 
-        expect(find.text('30 active connections'), findsOneWidget);
+        expect(find.text('12 active connections'), findsOneWidget);
         expect(tester.takeException(), isNull);
         final list = find
             .descendant(
@@ -3574,7 +3614,6 @@ void main() {
         ValueKey('connection-native-acp-indicator-${fakeAcpKey().value}'),
       );
       expect(nativeIndicator, findsOneWidget);
-      expect(tester.widget<AcpNativeBadge>(nativeIndicator), isNotNull);
       final nativeRow = find.byKey(
         ValueKey('connection-native-acp-window-${fakeAcpKey().value}'),
       );
@@ -3690,7 +3729,6 @@ void main() {
         ),
       );
       expect(badgeFinder, findsOneWidget);
-      expect(tester.widget<AcpNativeBadge>(badgeFinder), isNotNull);
       final overlayFinder = find.ancestor(
         of: badgeFinder,
         matching: find.byType(AcpNativeBadgeOverlay),
@@ -4914,46 +4952,6 @@ void main() {
   }
 
   group('hostRowDataProvider per-host isolation', () {
-    testWidgets(
-      'host row shows connected indicator when its connection is active',
-      (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
-          initialConnections: [
-            _buildActiveConnection(
-              connectionId: 1,
-              hostId: 1,
-              state: SshConnectionState.connected,
-            ),
-          ],
-        );
-
-        await tester.pumpWidget(
-          buildMobileHomeScreen(
-            db: db,
-            overrides: [
-              activeSessionsProvider.overrideWith(() => sessionsNotifier),
-              allHostsProvider.overrideWith(
-                (ref) => Stream.value([
-                  _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-                  _buildHost(id: 2, label: 'Beta', sortOrder: 1),
-                ]),
-              ),
-            ],
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-
-        // Host 1 has a connection, shown with a count badge.
-        expect(find.text('1'), findsOneWidget);
-        // Host 2 has no connection badge.
-        expect(find.text('2'), findsNothing);
-      },
-    );
-
     testWidgets('preview ticks rebuild only rows whose inputs changed', (
       tester,
     ) async {

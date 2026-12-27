@@ -160,19 +160,23 @@ class WaitForArtifactTest(unittest.TestCase):
 
 
 class FetchPrCommitsTest(unittest.TestCase):
-    def test_subjects_are_newest_first_and_capped_at_one_page(self):
+    def test_keeps_the_newest_commits_and_lists_them_newest_first(self):
+        history = [{'sha': f'{index:040x}', 'commit': {'message': f'subject {index}\n\nbody'}}
+                   for index in range(230)]
         requests = []
 
         def urlopen(request):
             requests.append(request.full_url)
-            page = [{'sha': f'{index:x}' * 40, 'commit': {'message': f'subject {index}\n\nbody'}}
-                    for index in range(100)]
-            return io.BytesIO(json.dumps(page).encode())
+            start = (len(requests) - 1) * 100
+            return io.BytesIO(json.dumps(history[start:start + 100]).encode())
 
         commits = fetch_pr_commits.fetch_commits('owner/repo', '7', 'token', urlopen)
-        self.assertEqual(len(commits), 100)
-        self.assertEqual(requests, ['https://api.github.com/repos/owner/repo/pulls/7/commits?per_page=100&page=1'])
-        self.assertEqual(fetch_pr_commits.env_block(commits[:2], 'EOF'),
+        self.assertEqual(commits, history[130:])
+        self.assertEqual(requests, [
+            f'https://api.github.com/repos/owner/repo/pulls/7/commits?per_page=100&page={page}'
+            for page in (1, 2, 3)])
+        commits = [{**commit, 'sha': str(index) * 40} for index, commit in enumerate(history[:2])]
+        self.assertEqual(fetch_pr_commits.env_block(commits, 'EOF'),
                          'FLUTTY_PR_COMMITS<<EOF\n1111111 subject 1\n0000000 subject 0\nEOF\n')
 
     def test_failures_warn_without_failing_the_step(self):

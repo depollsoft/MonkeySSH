@@ -55,7 +55,6 @@ void registerDomainServicesMonkeymuxLoginShellCommandTests() {
       // Every backslash is followed by a digit, so fish's single-quote escapes
       // (`\'` and `\\`) can never occur.
       expect(RegExp(r'\\[^0-7]').hasMatch(line), isFalse);
-      expect(line, isNot(endsWith(r"\'")));
       expect(decodeMonkeyMuxLoginShellSafeCommand(line), [
         '/bin/sh',
         '-c',

@@ -1,0 +1,6 @@
+{
+  "env": {
+    "PYTHONUTF8": "1",
+    "MSYS2_ARG_CONV_EXCL": "origin/;upstream/;feat/;fix/;perf/;refactor/;chore/;docs/;ci/;test/;/repos/;/sdcard/;/data/local/"
+  }
+}

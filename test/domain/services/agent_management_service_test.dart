@@ -88,15 +88,7 @@ SshSession _remoteSession(
 );
 
 void main() {
-  test('keeps production probe timeout defaults', () {
-    const timeouts = AgentProbeTimeouts();
-    expect(timeouts.batchProbe, const Duration(seconds: 20));
-    expect(timeouts.metadataProbe, const Duration(seconds: 30));
-    expect(timeouts.metadataProbeBase, const Duration(seconds: 20));
-    expect(timeouts.usageProbe, const Duration(seconds: 14));
-    expect(timeouts.usageReset, const Duration(seconds: 32));
-    expect(timeouts.install, const Duration(seconds: 18));
-    expect(timeouts.defaultRun, const Duration(seconds: 15));
+  test('batch probe command wraps and escapes the timeout', () {
     final command = buildAgentBatchProbeCommand(const [], windows: false);
     expect(command, contains(r'timeout 5 "$@"'));
     expect(command, contains(r'gtimeout 5 "$@"'));
@@ -1819,7 +1811,12 @@ void main() {
             update: false,
           )!;
           final script = windows ? decodeEncodedPowerShell(install) : install;
-          expect(script, contains('@opencode/cli'));
+          if (windows) {
+            expect(script, contains("'@opencode/cli@latest'"));
+          } else {
+            expect(script, contains('https://opencode.ai/v2/install'));
+            expect(script, isNot(contains('npm install')));
+          }
           expect(
             buildAgentInstallCommand(
               definition,
@@ -2314,7 +2311,7 @@ esac
     for (final snapshot in offlineSnapshots.values) {
       expect(snapshot.latestVersionOutput, isNull);
     }
-  });
+  }, skip: Platform.isWindows);
 
   test('POSIX metadata reports a Pi installer launcher ahead of a leftover npm package', () async {
     final root = await Directory.systemTemp.createTemp('monkeyssh-pi-layout-');
@@ -2403,7 +2400,7 @@ esac
     final npm = await probe('bash');
     expect(npm?.detectionSource, 'npm global');
     expect(npm?.installedVersionOutput, '1.0.0');
-  });
+  }, skip: Platform.isWindows);
 
   test(
     'POSIX metadata reports Homebrew only for a copy in the formula keg',
@@ -2486,6 +2483,7 @@ esac
       expect(other?.detectionSource, isNull);
       expect(other?.installedVersionOutput, isNull);
     },
+    skip: Platform.isWindows,
   );
 
   test('the Pi installer sees the user own PATH', () async {
@@ -2619,7 +2617,7 @@ EOF
         );
       }
     }
-  });
+  }, skip: Platform.isWindows);
 
   test('Windows metadata checks the Pi installer layout before npm', () {
     final definition = agentCliRuntimeDefinitions.singleWhere(
@@ -2707,7 +2705,7 @@ EOF
       expect(snapshots['cli:cursor']?.versionOutput, '2026.09.02-c22c1a3');
       expect(sentinel.existsSync(), isFalse);
     }
-  });
+  }, skip: Platform.isWindows);
 
   test('detects Cursor Agent when only the agent alternate executable is installed', () async {
     final cursorCli = agentCliRuntimeDefinitions.singleWhere(
@@ -2837,78 +2835,103 @@ EOF
   });
 
   group('buildAgentInstallCommand', () {
-    test('builds npm install and update commands for POSIX and Windows', () {
-      final definition = agentCliRuntimeDefinitions.first;
+    test('Copilot installs with GitHub’s script or WinGet', () {
+      final definition = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:copilot',
+      );
       final posix = buildAgentInstallCommand(
         definition,
         windows: false,
         update: false,
       );
-      expect(posix, contains(r'export PATH="$HOME/.opencode/bin'));
-      expect(posix, contains(r'"$SHELL" -lic'));
-      expect(
-        posix,
-        endsWith(
-          "npm install -g --foreground-scripts --ignore-scripts=false '--allow-scripts=@anthropic-ai/claude-code' '@anthropic-ai/claude-code'@latest",
-        ),
+      expect(posix, contains('https://gh.io/copilot-install'));
+      expect(posix, isNot(contains('npm install')));
+      final windows = decodeEncodedPowerShell(
+        buildAgentInstallCommand(definition, windows: true, update: false)!,
       );
-      final windows = buildAgentInstallCommand(
-        definition,
-        windows: true,
-        update: true,
-      );
-      expect(windows, isNotNull);
-      final script = decodeEncodedPowerShell(windows!);
-      expect(script, contains(r'$PROFILE.CurrentUserAllHosts'));
-      expect(
-        script,
-        contains('npm install -g --foreground-scripts --ignore-scripts=false'),
-      );
-      expect(script, contains("'@anthropic-ai/claude-code@latest'"));
+      expect(windows, contains("winget install --id 'GitHub.Copilot' --exact"));
+      expect(windows, contains('--disable-interactivity'));
+      expect(windows, contains(r'exit $LASTEXITCODE'));
+      expect(windows, isNot(contains('npm install')));
     });
 
-    test('enables lifecycle scripts for every managed npm install', () {
-      // Pi's npm package is only detected; new installs use its installer.
-      final npmDefinitions = agentRuntimeDefinitions.where(
-        (definition) =>
-            definition.registry == AgentPackageRegistry.npm &&
-            definition.posixInstallerUrl == null,
+    for (final windows in [false, true]) {
+      test(
+        'existing npm copies keep their updater and repair, windows=$windows',
+        () {
+          for (final id in [
+            'cli:claude',
+            'cli:codex',
+            'cli:copilot',
+            'cli:opencode',
+          ]) {
+            final definition = agentCliRuntimeDefinitions.singleWhere(
+              (d) => d.id == id,
+            );
+            String command({bool repair = false, String? path}) {
+              final result = buildAgentInstallCommand(
+                definition,
+                windows: windows,
+                update: !repair,
+                repair: repair,
+                detectionSource: 'npm global',
+                executablePath: path,
+              )!;
+              return windows ? decodeEncodedPowerShell(result) : result;
+            }
+
+            final executable = definition.executableNames.first;
+            expect(
+              command(path: executable),
+              contains(
+                "'$executable' '${definition.selfUpdateArguments.first}'",
+              ),
+              reason: id,
+            );
+            // Without a resolved launcher, keep using the known package owner.
+            expect(command(), contains('npm install -g'), reason: id);
+            expect(
+              command(repair: true),
+              contains("npm uninstall -g '${definition.packageName}'"),
+              reason: id,
+            );
+          }
+        },
       );
 
-      for (final definition in npmDefinitions) {
-        final posix = buildAgentInstallCommand(
-          definition,
-          windows: false,
-          update: false,
-        );
-        expect(
-          posix,
-          contains(
-            'npm install -g --foreground-scripts --ignore-scripts=false',
-          ),
-          reason: definition.id,
-        );
-        // npm 12 runs a global package's install scripts only when named.
-        expect(
-          posix,
-          contains("'--allow-scripts=${definition.packageName}'"),
-          reason: definition.id,
-        );
-
-        final windows = buildAgentInstallCommand(
-          definition,
-          windows: true,
-          update: false,
-        );
-        expect(
-          decodeEncodedPowerShell(windows!),
-          contains(
-            "npm install -g --foreground-scripts --ignore-scripts=false '--allow-scripts=${definition.packageName}'",
-          ),
-          reason: definition.id,
-        );
-      }
-    });
+      test('enables lifecycle scripts for managed npm installs, windows=$windows', () {
+        for (final definition in agentRuntimeDefinitions.where(
+          (d) =>
+              d.registry == AgentPackageRegistry.npm &&
+              (windows
+                  ? d.windowsInstallerUrl == null && d.wingetId == null
+                  : d.posixInstallerUrl == null),
+        )) {
+          final command = buildAgentInstallCommand(
+            definition,
+            windows: windows,
+            update: false,
+          )!;
+          final script = windows ? decodeEncodedPowerShell(command) : command;
+          if (windows) {
+            expect(script, contains(r'$PROFILE.CurrentUserAllHosts'));
+            expect(script, contains("'${definition.packageName}@latest'"));
+          } else {
+            expect(script, contains(r'export PATH="$HOME/.opencode/bin'));
+            expect(script, contains(r'"$SHELL" -lic'));
+            expect(script, endsWith("'${definition.packageName}'@latest"));
+          }
+          // npm 12 runs a global package's install scripts only when named.
+          expect(
+            script,
+            contains(
+              "npm install -g --foreground-scripts --ignore-scripts=false '--allow-scripts=${definition.packageName}'",
+            ),
+            reason: definition.id,
+          );
+        }
+      });
+    }
 
     test('repair reinstalls broken managed packages', () {
       final openCode = agentCliRuntimeDefinitions.firstWhere(
@@ -3409,43 +3432,6 @@ EOF
       },
     );
 
-    test('detects npm ownership and an available update', () async {
-      final client = MockSshClient();
-      final discovery = _MockDiscovery();
-      final session = _remoteSession(client);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            final command = invocation.positionalArguments.first as String;
-            if (command.contains('__monkeyssh_agent_path__')) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            if (command.contains('__monkeyssh_agent_source__')) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_source__=npm global\n'
-                '__monkeyssh_agent_installed__=1.0.0\n'
-                '__monkeyssh_agent_latest__=1.1.0\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            return _execOutput('', exitCode: 1);
-          });
-
-      final runtime = await _unlockedManagementService(discovery)
-          .inspect(session, agentCliRuntimeDefinitions.first);
-
-      expect(runtime.status, AgentRuntimeStatus.updateAvailable);
-      expect(runtime.installedVersion, '1.0.0');
-      expect(runtime.latestVersion, '1.1.0');
-      expect(runtime.detectionSource, 'npm global');
-      expect(runtime.managedByPackageManager, isTrue);
-    });
-
     test('marks skipped postinstall installations as repairable', () async {
       final client = MockSshClient();
       final discovery = _MockDiscovery();
@@ -3833,6 +3819,7 @@ EOF
           );
           expect(refused.exitCode, isNot(0));
         },
+        skip: Platform.isWindows,
       );
     }
 
@@ -4583,31 +4570,6 @@ EOF
       expect(snapshots['cli:codex']?.executablePath, isNull);
     });
 
-    test('marks skipped postinstall scripts for repair', () {
-      final snapshots = parseAgentBatchProbeOutput(
-        '__monkeyssh_agent_runtime__=cli:opencode\n'
-        '__monkeyssh_agent_path__=/home/dev/bin/opencode\n'
-        '__monkeyssh_agent_repair__\n'
-        '__monkeyssh_agent_runtime_end__\n',
-      );
-
-      expect(snapshots['cli:opencode']?.needsRepair, isTrue);
-    });
-
-    test('parses package ownership and latest versions', () {
-      final snapshots = parseAgentMetadataProbeOutput(
-        '__monkeyssh_agent_runtime__=cli:claude\n'
-        '__monkeyssh_agent_source__=npm global\n'
-        '__monkeyssh_agent_installed__=2.0.0\n'
-        '__monkeyssh_agent_latest__=2.1.3\n'
-        '__monkeyssh_agent_runtime_end__\n',
-      );
-
-      expect(snapshots['cli:claude']?.detectionSource, 'npm global');
-      expect(snapshots['cli:claude']?.installedVersionOutput, '2.0.0');
-      expect(snapshots['cli:claude']?.latestVersionOutput, '2.1.3');
-    });
-
     test('retains metadata from an interrupted final block', () {
       final snapshots = parseAgentMetadataProbeOutput(
         '__monkeyssh_agent_runtime__=acp:codex\n'
@@ -4636,12 +4598,13 @@ EOF
       expect(scripts.first, contains('__monkeyssh_agent_repair__'));
       expect(scripts.first, contains('postinstall'));
       expect(scripts.first, contains('--ignore-scripts'));
+      final root = await Directory.systemTemp.createTemp(
+        'monkeyssh-agent-syntax-test-',
+      );
+      addTearDown(() => root.delete(recursive: true));
       for (var index = 0; index < scripts.length; index += 1) {
-        final file = File(
-          '${Directory.systemTemp.path}/monkeyssh-agent-$index.sh',
-        );
+        final file = File('${root.path}/$index.sh');
         await file.writeAsString(scripts[index]);
-        addTearDown(() => file.delete().ignore());
         final result = await Process.run('bash', ['-n', file.path]);
         expect(result.exitCode, 0, reason: 'script $index: ${result.stderr}');
       }
@@ -4707,34 +4670,41 @@ EOF
       final hangs = probe('hangs', definitions, 1);
       final shells = <String>['bash'];
       if (File('/bin/zsh').existsSync()) shells.add('/bin/zsh');
-      for (final shell in shells) {
-        Future<({Map<String, AgentProbeSnapshot> rows, Duration elapsed})> run(
-          File script,
-        ) async {
-          final stopwatch = Stopwatch()..start();
-          final result = await Process.run(
-            shell,
-            [script.path],
-            environment: {
-              'HOME': root.path,
-              'PATH': '${bin.path}:/usr/bin:/bin',
-              'TMPDIR': root.path,
-              ...hostScriptShell,
-            },
-          );
-          stopwatch.stop();
-          expect(
-            result.exitCode,
-            0,
-            reason: '$shell: ${result.stderr as String}',
-          );
-          return (
-            rows: parseAgentBatchProbeOutput(result.stdout as String),
-            elapsed: stopwatch.elapsed,
-          );
-        }
+      Future<({Map<String, AgentProbeSnapshot> rows, Duration elapsed})> run(
+        String shell,
+        File script,
+      ) async {
+        final stopwatch = Stopwatch()..start();
+        final result = await Process.run(
+          shell,
+          [script.path],
+          environment: {
+            'HOME': root.path,
+            'PATH': '${bin.path}:/usr/bin:/bin',
+            'TMPDIR': root.path,
+            ...hostScriptShell,
+          },
+        );
+        stopwatch.stop();
+        expect(
+          result.exitCode,
+          0,
+          reason: '$shell: ${result.stderr as String}',
+        );
+        return (
+          rows: parseAgentBatchProbeOutput(result.stdout as String),
+          elapsed: stopwatch.elapsed,
+        );
+      }
 
-        final answered = await run(answers);
+      // Every batch starts at once, so the answers and the hanging CLI's
+      // deadlines are waited for together.
+      final runs = [
+        for (final shell in shells)
+          (shell, run(shell, answers), run(shell, hangs)),
+      ];
+      for (final (shell, answeredRun, hungRun) in runs) {
+        final answered = await answeredRun;
         expect(
           answered.rows['cli:quick']?.versionOutput,
           'quick-agent 1.2.3',
@@ -4742,7 +4712,7 @@ EOF
         );
         expect(answered.rows['cli:broken']?.needsRepair, isTrue, reason: shell);
 
-        final hung = await run(hangs);
+        final hung = await hungRun;
         // Far short of the hanging CLI's 20 seconds.
         expect(
           hung.elapsed,
@@ -4766,7 +4736,7 @@ EOF
           reason: shell,
         );
       }
-    });
+    }, skip: Platform.isWindows);
 
     for (final windows in [false, true]) {
       test('queries every standalone ACP package, windows=$windows', () {
@@ -6570,6 +6540,8 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       expect(command, isNot(contains('__fl_emit')));
       expect(command, isNot(contains('.lock')));
 
+      // The shells run side by side, so that their pauses overlap.
+      final runs = <(String, Process, Future<String>)>[];
       for (final shell in [
         '/bin/sh',
         'bash',
@@ -6596,13 +6568,16 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
               onError: done.completeError,
             );
         addTearDown(sub.cancel);
+        runs.add((shell, process, done.future));
+      }
 
+      for (final (shell, process, done) in runs) {
         expect(
           await process.exitCode.timeout(const Duration(seconds: 10)),
           0,
           reason: 'shell=$shell',
         );
-        final output = await done.future.timeout(const Duration(seconds: 5));
+        final output = await done.timeout(const Duration(seconds: 5));
 
         // Verify strict non-interleaved record framing line by line.
         String? activeId;

@@ -65,7 +65,6 @@ void registerTerminalAutoConnectTests() {
           autoConnectAgentPreset: state.preset,
           startClisInYoloMode: preferences.startInYoloMode,
         );
-        expect(resolve, returnsNormally);
         final written = resolve() ?? '';
         if (saved) {
           expect(written, contains('codex --yolo'));

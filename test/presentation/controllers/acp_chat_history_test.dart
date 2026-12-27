@@ -1648,11 +1648,14 @@ void main() {
 
   group('what goes on after the live timeline dropped its start', () {
     // The pages have the start, and the live timeline what comes now.
-    Future<void> startWithPages() async {
+    Future<void> startWithPages({
+      void Function(FakeHistoryHost host)? inSubagent,
+    }) async {
       start(
         turns: 20,
         then: (host) {
           host.addSubagent(title: 'Scout', answer: 'Found 0');
+          inSubagent?.call(host);
           for (var turn = 0; turn < 8; turn++) {
             host.addTurn();
           }
@@ -1694,6 +1697,53 @@ void main() {
         final rows = view().entries.whereType<AcpSubagentTranscriptEntry>();
         expect(foundBy(rows.single), [all]);
         expect(foundBy(follows(session)!), [all]);
+      }
+    });
+
+    test('is all of the output of a command of a subagent', () async {
+      final emoji = utf8.encode('\u{1F600}');
+      await startWithPages(
+        inSubagent: (host) => host
+          ..addSubagentAnswer(title: 'Scout', answer: 'Found 1')
+          ..replaceUpdate(61, {
+            '_child': 'Scout',
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'make',
+            'title': 'Make',
+            'content': [
+              {'type': 'terminal', 'terminalId': 'terminal'},
+            ],
+          })
+          ..replaceUpdate(62, {
+            '_child': 'Scout',
+            'sessionUpdate': 'terminal_output_chunk',
+            'terminalId': 'terminal',
+            'data': base64.encode([...utf8.encode('one '), ...emoji.take(2)]),
+          }),
+      );
+      final follows = history.subagent(
+        view().entries
+            .whereType<AcpSubagentTranscriptEntry>()
+            .single
+            .launchToolCallId,
+      )!;
+      comes([
+        {
+          '_child': 'Scout',
+          'sessionUpdate': 'terminal_output_chunk',
+          'terminalId': 'terminal',
+          'data': base64.encode([...emoji.skip(2), ...utf8.encode(' two')]),
+        },
+      ]);
+      for (final agent in [
+        view().entries.whereType<AcpSubagentTranscriptEntry>().single,
+        follows(session)!,
+      ]) {
+        final tool = agent.entries.whereType<AcpToolCallEntry>().single;
+        expect(
+          tool.toolCall.displayTerminals.single.output,
+          'one \u{1F600} two',
+        );
       }
     });
 
@@ -1796,6 +1846,79 @@ void main() {
       comes([prints('two')]);
       final terminal = view().session.timeline.terminals.values.single;
       expect((terminal.command, terminal.output), ('make', 'one, two'));
+    });
+
+    test(
+      'is all of the output of a terminal that goes on over pages',
+      () async {
+        final emoji = utf8.encode('\u{1F600}');
+        Map<String, Object?> prints(List<int> bytes) => {
+          'sessionUpdate': 'terminal_output_chunk',
+          'terminalId': 'terminal',
+          'data': base64.encode(bytes),
+        };
+        // Two pages and the live messages each have a part, cut inside of a
+        // character.
+        start(
+          then: (host) => host
+            ..replaceUpdate(76, {
+              'sessionUpdate': 'terminal_update',
+              'terminalId': 'terminal',
+              'command': 'make',
+              'output': {
+                'data': base64.encode([
+                  ...utf8.encode('one '),
+                  ...emoji.take(1),
+                ]),
+              },
+            })
+            ..replaceUpdate(94, prints([...emoji.skip(1), ...emoji.take(3)])),
+        );
+        view();
+        await settle();
+        comes([
+          prints([...emoji.skip(3), ...utf8.encode(' two')]),
+        ]);
+        for (var page = 0; page < 2; page++) {
+          reads(rowsOf(view()).first, nearStart: true);
+          await settle();
+        }
+        final terminal = view().session.timeline.terminals.values.single;
+        expect(
+          (terminal.command, terminal.output),
+          ('make', 'one \u{1F600}\u{1F600} two'),
+        );
+      },
+    );
+
+    test('counts output that it put together from pages', () async {
+      Map<String, Object?> prints(String text) => {
+        'sessionUpdate': 'terminal_output_chunk',
+        'terminalId': 'terminal',
+        'data': base64.encode(utf8.encode(text)),
+      };
+      start(
+        then: (host) => host
+          ..replaceUpdate(76, prints('a' * 10000))
+          ..replaceUpdate(94, prints('b' * 10000)),
+      );
+      view();
+      await settle();
+      reads(rowsOf(view()).first, nearStart: true);
+      await settle();
+      history.rest();
+      final onePage = history.restedSize;
+      expect(onePage, inInclusiveRange(10000, 19999));
+      view();
+      reads(rowsOf(view()).first, nearStart: true);
+      await catchUp();
+      history.rest();
+      expect(
+        view().session.timeline.terminals.values.single.output,
+        hasLength(20000),
+      );
+      // Each page has its part, and the two have made another.
+      expect(history.restedSize - onePage, inInclusiveRange(30000, 39999));
     });
 
     test('is one row when the start was dropped only now', () async {

@@ -161,6 +161,7 @@ Future<void> _exchange(
             snapshot: a.snapshot,
             accept: preview == null ? a.accept : (data) async => preview(data),
             active: () => true,
+            proofTimeout: const Duration(seconds: 30),
           ),
       NearbyGroup(b.code).exchange(
         server,
@@ -172,6 +173,7 @@ Future<void> _exchange(
             ? (_) async => throw StateError('Commit failed')
             : b.accept,
         active: () => true,
+        proofTimeout: const Duration(seconds: 30),
       ),
     ]);
   } finally {

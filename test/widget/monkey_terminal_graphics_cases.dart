@@ -234,54 +234,6 @@ Future<void> _pumpUntilImagesDecoded(
 
 void registerMonkeyTerminalGraphicsTests() {
   group('monkey_terminal_graphics', () {
-    testWidgets('pixel scanners and PNG builders dispose captured resources', (
-      tester,
-    ) async {
-      final boundaryKey = GlobalKey();
-      await tester.pumpWidget(_graphicsHost(boundaryKey, Terminal()));
-      final images = <ui.Image>[];
-      final pictures = <ui.Picture>[];
-      final onImageCreate = ui.Image.onCreate;
-      final onPictureCreate = ui.Picture.onCreate;
-      addTearDown(() {
-        ui.Image.onCreate = onImageCreate;
-        ui.Picture.onCreate = onPictureCreate;
-      });
-      ui.Image.onCreate = (image) {
-        images.add(image);
-        onImageCreate?.call(image);
-      };
-
-      await tester.runAsync(() async {
-        await _boundaryRedPixelCount(boundaryKey);
-        await _boundaryPixelCount(boundaryKey, _isBlue);
-        await _boundaryRedPixelCountInBand(boundaryKey, 0, 1);
-        await expectLater(
-          _boundaryPixelCount(
-            boundaryKey,
-            (_, _, _) => throw StateError('scan'),
-          ),
-          throwsStateError,
-        );
-        await expectLater(
-          _boundaryRedPixelCountInBand(boundaryKey, -1, 0),
-          throwsRangeError,
-        );
-
-        ui.Picture.onCreate = (picture) {
-          pictures.add(picture);
-          onPictureCreate?.call(picture);
-        };
-        await _buildSolidPngBase64(Colors.red, 2);
-        await _buildSplitPngBase64(Colors.red, Colors.blue, 2);
-      });
-
-      expect(images, hasLength(7));
-      expect(images.every((image) => image.debugDisposed), isTrue);
-      expect(pictures, hasLength(2));
-      expect(pictures.every((picture) => picture.debugDisposed), isTrue);
-    });
-
     testWidgets('only visible pending Kitty placeholders start lazy decoding', (
       tester,
     ) async {

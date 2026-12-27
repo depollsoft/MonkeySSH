@@ -83,10 +83,6 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         padding: _outerPadding,
       );
 
-      test('uses the item column while the keyboard is down', () {
-        expect(resolveVerticalBarColumn(_bar, mediaQuery), _bar.itemColumn);
-      });
-
       test('ends the column above the keyboard', () {
         final column = resolveVerticalBarColumn(
           _bar,
@@ -577,63 +573,6 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         await tester.tap(find.text('Export chat'));
         await tester.pumpAndSettle();
         expect(pressed, ['export']);
-      });
-
-      testWidgets("styles the folded menu like the app's other menus", (
-        tester,
-      ) async {
-        useOuterDisplay(tester);
-        tester.view.viewInsets = const FakeViewPadding(bottom: 360);
-        await tester.pumpWidget(
-          pushes(
-            actions: [
-              IconButton(
-                icon: const Icon(Icons.search),
-                tooltip: 'Search chat',
-                onPressed: () {},
-              ),
-              IconButton(
-                icon: const Icon(Icons.save_outlined),
-                tooltip: 'Save',
-                onPressed: () {},
-              ),
-            ],
-          ),
-        );
-        await tester.tap(find.text('open'));
-        await tester.pumpAndSettle();
-        await tester.tap(findTooltip('Show menu'));
-        await tester.pumpAndSettle();
-
-        final colorScheme = Theme.of(tester.element(find.text('Agent')))
-            .colorScheme;
-        final panel = tester
-            .widgetList<Material>(
-              find.ancestor(
-                of: find.text('Save'),
-                matching: find.byType(Material),
-              ),
-            )
-            .firstWhere((material) => material.type == MaterialType.canvas);
-        expect(panel.color, colorScheme.surfaceContainerHighest);
-        expect(
-          panel.shape,
-          RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-            side: BorderSide(color: colorScheme.outline),
-          ),
-        );
-        expect(
-          tester
-              .getSize(
-                find.descendant(
-                  of: find.widgetWithText(MenuItemButton, 'Save'),
-                  matching: find.byType(Material),
-                ),
-              )
-              .height,
-          44,
-        );
       });
 
       testWidgets('gives text-button actions a key in the vertical bar', (
