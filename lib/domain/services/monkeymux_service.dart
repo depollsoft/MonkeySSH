@@ -216,9 +216,18 @@ class MonkeyMuxWindowTracker {
       workspace,
       () => <String, String>{},
     );
-    final closed = {...state.closedBridgeIds};
     final retained = state.bridgeOwners;
-    if (retained != null) {
+    final closed = <String>{};
+    if (retained == null) {
+      // A confirmed close command or window_removed is authoritative.
+      closed.addAll(state.closedBridgeIds);
+    } else {
+      // A list only proves that this connection lost the window ID.
+      // Check its bridge against other connections and restored windows,
+      // even if this tracker missed the list that first included it.
+      for (final id in state.closedBridgeIds) {
+        known.putIfAbsent(id, () => id);
+      }
       final presentOwners = <String>{};
       for (final MapEntry(key: id, value: owner) in retained.entries) {
         final key = (state.hostId, state.sessionName, id);
@@ -237,7 +246,6 @@ class MonkeyMuxWindowTracker {
         presentOwners.add(known[id]!);
       }
       for (final MapEntry(key: id, value: owner) in known.entries) {
-        if (closed.contains(id)) continue;
         final key = (state.hostId, state.sessionName, id);
         if (presentOwners.contains(owner)) {
           final reporters = _omissions[key];
@@ -257,7 +265,7 @@ class MonkeyMuxWindowTracker {
       _omissions.remove((state.hostId, state.sessionName, id));
     }
     if (known.isEmpty) _windowBridges.remove(workspace);
-    if (closed.length == state.closedBridgeIds.length) {
+    if (setEquals(closed, state.closedBridgeIds)) {
       if (!state.repeatedList) _updates.add(state);
       return;
     }
