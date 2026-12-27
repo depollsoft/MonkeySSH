@@ -188,6 +188,23 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       expect(split.chunks.last, startsWith('~~~text'));
     });
 
+    test('a tag that the renderer accepts as a heading retains its rows', () {
+      const header = '<span>\n|---|\n';
+      final text = '$header${'| row |\n' * 64}';
+      final document = md.Document(
+        blockSyntaxes: const [md.HorizontalRuleSyntax()],
+        extensionSet: md.ExtensionSet.gitHubFlavored,
+      );
+      expect(
+        (document.parseLines(const LineSplitter().convert(text)).single
+                as md.Element)
+            .tag,
+        'table',
+      );
+      final chunks = splitAcpMarkdownForVirtualization(text, targetChars: 64);
+      expect(chunks, everyElement(startsWith(header)));
+    });
+
     test('a horizontal rule is not a one-column table heading', () {
       final text = '---\n|---|\n${'| row |\n' * 24}';
       expect(

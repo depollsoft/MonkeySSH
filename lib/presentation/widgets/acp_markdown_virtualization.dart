@@ -621,9 +621,24 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     htmlBeforeLine = html;
     var htmlBlock = html.active;
     final content = originalLine.trimRight();
+    // A tag can itself be a one-column table heading. Match the
+    // renderer's precedence, but never probe inside a raw block or fence.
+    final canStartBlock = fenceMarker == null && htmlBlock == null;
+    final divider = canStartBlock
+        ? _tableDividerAfter(normalizedSource, pos)
+        : null;
+    // Bound the heading and divider separately. Together with the first
+    // complete row this allows a display chunk of at most three budgets.
+    final heading =
+        divider != null &&
+            originalLine.length <= targetChars &&
+            divider.length <= targetChars &&
+            content.isNotEmpty
+        ? _tableHeading(originalLine, divider)
+        : null;
     final possibleTag =
-        fenceMarker == null &&
-        htmlBlock == null &&
+        canStartBlock &&
+        heading == null &&
         const md.HtmlBlockSyntax().pattern.hasMatch(content);
     if (possibleTag &&
         _startsHtml(
@@ -695,26 +710,20 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     }
     var oversizedTableRow = false;
     if (fenceMarker == null && !inHtml) {
-      final divider = _tableDividerAfter(normalizedSource, pos);
       if (divider != null) {
         final wasTable = tableHeader != null;
         tableHeader = null;
         if (wasTable) flush();
-        final pairLength = originalLine.length + divider.length;
-        // Treat the two lines as an atomic prefix. Bound each line, so
-        // even the widest prefix plus one complete row fits three budgets.
-        if (originalLine.length <= targetChars &&
-            divider.length <= targetChars &&
-            originalLine.trim().isNotEmpty) {
-          final heading = _tableHeading(originalLine, divider);
-          if (heading != null) {
-            if (current.length + pairLength > targetChars) flush();
-            writeSource(originalLine);
-            writeSource(divider);
-            pos = consumed;
-            tableHeader = '$heading$divider';
-            continue;
+        if (heading != null) {
+          if (current.length + originalLine.length + divider.length >
+              targetChars) {
+            flush();
           }
+          writeSource(originalLine);
+          writeSource(divider);
+          pos = consumed;
+          tableHeader = '$heading$divider';
+          continue;
         }
       }
       final active = tableHeader;
