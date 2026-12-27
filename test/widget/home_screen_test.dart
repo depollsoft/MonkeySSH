@@ -589,6 +589,60 @@ void main() {
   );
 
   testWidgets(
+    'Connections groups a restored login as soon as a project claims its ID',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final client = MockSshClient();
+      final connection = _buildActiveConnection(connectionId: 1, hostId: 1);
+      SshSession restored({HostProject? project}) => SshSession(
+        connectionId: connection.connectionId,
+        hostId: connection.hostId,
+        client: client,
+        config: connection.config,
+        isAutoRestored: true,
+        project: project,
+      );
+      final before = restored();
+      final claimed = restored(
+        project: const HostProject(name: 'api', directory: '~/api'),
+      );
+      final tmux = MockTmuxService();
+      for (final login in [before, claimed]) {
+        when(() => tmux.currentSessionName(login))
+            .thenAnswer((_) async => null);
+      }
+      final sessions = _MutableActiveSessionsNotifier(
+        initialConnections: [connection],
+        initialSessions: [before],
+      );
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          initialTab: HomeScreenTab.connections,
+          overrides: [
+            tmuxServiceProvider.overrideWithValue(tmux),
+            activeSessionsProvider.overrideWith(() => sessions),
+            allHostsProvider.overrideWith(
+              (ref) => Stream.value([
+                _buildHost(id: 1, label: 'Studio', sortOrder: 0),
+              ]),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('1 project'), findsNothing);
+      sessions.setSessions([claimed]);
+      await tester.pumpAndSettle();
+      expect(find.text('1 project'), findsOneWidget);
+      expect(find.text('~/api'), findsOneWidget);
+      expect(findTooltip('Close project'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'Connections groups only projects on the same SSH client and scopes close actions',
     (tester) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());

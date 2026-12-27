@@ -9153,8 +9153,9 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       // A reused session has no new handshake to settle the preparing state.
       if (identical(_progressOwners[hostId], cancellationToken._progressKey)) {
         _connectionAttempts.remove(hostId);
-        state = {...state};
       }
+      // Publish an adopted project even when a sibling owns progress now.
+      state = {...state};
       DiagnosticsLogService.instance.info(
         'ssh.active',
         'reuse_connection',

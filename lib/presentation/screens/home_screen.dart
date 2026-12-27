@@ -2317,13 +2317,14 @@ class _HostProjects extends ConsumerWidget {
     final open = <String>{};
     for (final id in connectionIds) {
       final session = sessions.getSession(id);
+      final assignment = ref.watch(connectionProjectProvider(id));
       final workspace = ref.watch(
         activeConnectionProvider(id).select(
           (connection) =>
               connection?.state == SshConnectionState.connected &&
-                  (connection?.remoteMuxBackend ?? session?.projectBackend) ==
+                  (connection?.remoteMuxBackend ?? assignment?.backend) ==
                       backend
-              ? connection?.remoteMuxSessionName ?? session?.project?.name
+              ? connection?.remoteMuxSessionName ?? assignment?.project.name
               : null,
         ),
       );
@@ -2386,15 +2387,15 @@ class _ConnectionsPanel extends ConsumerWidget {
     final counts = <(int, String), int>{};
     final projects = <int, (int, String)>{};
     for (final id in connectionIds) {
-      final session = sessionsNotifier.getSession(id);
-      if (session == null || session.project == null) {
+      final assignment = ref.watch(connectionProjectProvider(id));
+      if (assignment == null) {
         groups[id] = [id];
         continue;
       }
-      final key = (session.hostId, session.project!.name);
+      final key = (assignment.hostId, assignment.project.name);
       projects[id] = key;
       counts[key] = (counts[key] ?? 0) + 1;
-      (groups[session.client] ??= []).add(id);
+      (groups[assignment.client] ??= []).add(id);
     }
     final primaryCount = connectionIds.length - secondary.length;
     final showWindows =
@@ -2616,10 +2617,7 @@ class _ConnectionRow extends ConsumerWidget {
         connection.config.hostLabel ??
         'Host ${connection.hostId}';
     final project =
-        ref
-            .read(activeSessionsProvider.notifier)
-            .getSession(connectionId)
-            ?.project ??
+        ref.watch(connectionProjectProvider(connectionId))?.project ??
         host?.projects
             .where((p) => p.name == connection.remoteMuxSessionName)
             .firstOrNull;
