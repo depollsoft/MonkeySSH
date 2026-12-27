@@ -1256,6 +1256,11 @@ jobs:
       - name: Wait for caches
         wait: [spm-cache, apple-cache]
 
+      # Linux test shards exercise only the Dart fallback.
+      - name: Verify PIN compatibility with CommonCrypto
+        if: github.event_name != 'push' && needs.changes.outputs.macos_native == 'true'
+        run: flutter test --no-pub test/unit/unit_bundle_test.dart --plain-name PBKDF2-HMAC-SHA256
+
       - name: Build macOS
         id: apple-build
         shell: bash
