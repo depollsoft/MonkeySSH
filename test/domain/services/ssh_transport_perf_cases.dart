@@ -5,6 +5,10 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/hostkey/hostkey_certificate.dart';
+import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
+import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/kex/kex_x25519.dart';
 import 'package:dartssh2/src/kex/ml_kem.dart';
 import 'package:dartssh2/src/message/msg_channel.dart';
@@ -26,6 +30,8 @@ import 'package:dartssh2/src/utils/windows_aes_gcm.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pointycastle/export.dart';
+
+import '../../helpers/ssh_key_fixtures.dart';
 
 class _SilentSshSocket implements SSHSocket {
   _SilentSshSocket() {
@@ -1415,5 +1421,288 @@ void registerDomainServicesSshTransportPerfTests() {
         },
       );
     });
+
+    group('host certificate verification, signature binding, and rekey', () {
+      final exchangeHash = Uint8List.fromList(List.generate(32, (i) => i));
+      final ed25519 = SSHKeyPair.fromPem(sshCertTestHostEd25519PrivateKey)
+          .single;
+      final rsa =
+          SSHKeyPair.fromPem(sshCertTestHostRsaPrivateKey).single
+              as OpenSSHRsaKeyPair;
+      final p256 =
+          SSHKeyPair.fromPem(sshCertTestP256PrivateKey).single
+              as OpenSSHEcdsaKeyPair;
+      final p384 =
+          SSHKeyPair.fromPem(sshCertTestP384PrivateKey).single
+              as OpenSSHEcdsaKeyPair;
+
+      bool verifyHostkey(
+        SSHHostkeyType algorithm,
+        Uint8List keyBytes,
+        Uint8List signatureBytes,
+      ) {
+        final transport = SSHTransport(_SilentSshSocket());
+        final hooks = transportTestHooks(transport)..hostkeyType = algorithm;
+        final ok = hooks.verifyHostkey(
+          keyBytes: keyBytes,
+          signatureBytes: signatureBytes,
+          exchangeHash: exchangeHash,
+        );
+        unawaited(transport.close());
+        return ok;
+      }
+
+      test('accepts valid host certificates and rejects tampered or mismatched ones', () {
+        final validCertBytes = base64.decode(_testValidHostCert);
+        final rsaCertBytes = base64.decode(_testHostRsaCert);
+        final plainEd25519Bytes = base64.decode(_testHostEd25519Pub);
+
+        expect(
+          verifyHostkey(
+            SSHHostkeyType.ed25519Cert,
+            validCertBytes,
+            ed25519.sign(exchangeHash).encode(),
+          ),
+          isTrue,
+        );
+        expect(
+          verifyHostkey(
+            SSHHostkeyType.rsaSha256Cert,
+            rsaCertBytes,
+            rsa.sign(exchangeHash).encode(),
+          ),
+          isTrue,
+        );
+
+        // Negotiated rsa-sha2-512-cert refuses a SHA-256 signature.
+        expect(
+          verifyHostkey(
+            SSHHostkeyType.rsaSha512Cert,
+            rsaCertBytes,
+            rsa.sign(exchangeHash).encode(),
+          ),
+          isFalse,
+        );
+
+        // Tampered certificate breaks the authority's signature.
+        final tamperedCert = Uint8List.fromList(validCertBytes)..[60] ^= 0x01;
+        expect(
+          verifyHostkey(
+            SSHHostkeyType.ed25519Cert,
+            tamperedCert,
+            ed25519.sign(exchangeHash).encode(),
+          ),
+          isFalse,
+        );
+
+        // Wrong certificate type or plain key for a negotiated cert algorithm.
+        expect(
+          verifyHostkey(
+            SSHHostkeyType.ecdsa256Cert,
+            validCertBytes,
+            ed25519.sign(exchangeHash).encode(),
+          ),
+          isFalse,
+        );
+        expect(
+          verifyHostkey(
+            SSHHostkeyType.ed25519Cert,
+            plainEd25519Bytes,
+            ed25519.sign(exchangeHash).encode(),
+          ),
+          isFalse,
+        );
+
+        // plainHostKey unwraps the certified key for certificate algorithms.
+        final transport = SSHTransport(_SilentSshSocket());
+        final hooks = transportTestHooks(transport)
+          ..hostkeyType = SSHHostkeyType.ed25519Cert;
+        expect(hooks.plainHostKey(validCertBytes), equals(plainEd25519Bytes));
+        unawaited(transport.close());
+      });
+
+      test(
+        'refuses negotiated RSA and ECDSA signature-algorithm mismatches',
+        () {
+          final rsaPub = rsa.toPublicKey().encode();
+          final rsaSha256Sig = rsa.sign(exchangeHash).encode();
+          final sha1Signer = RSASigner(SHA1Digest(), '06052b0e03021a')
+            ..init(
+              true,
+              PrivateKeyParameter<RSAPrivateKey>(
+                RSAPrivateKey(rsa.n, rsa.d, rsa.p, rsa.q),
+              ),
+            );
+          final rsaSha1Sig = SSHRsaSignature(
+            'ssh-rsa',
+            sha1Signer.generateSignature(exchangeHash).bytes,
+          ).encode();
+
+          expect(
+            verifyHostkey(SSHHostkeyType.rsaSha256, rsaPub, rsaSha256Sig),
+            isTrue,
+          );
+          expect(
+            verifyHostkey(SSHHostkeyType.rsaSha512, rsaPub, rsaSha256Sig),
+            isFalse,
+          );
+          expect(
+            verifyHostkey(SSHHostkeyType.rsaSha512, rsaPub, rsaSha1Sig),
+            isFalse,
+          );
+          expect(
+            verifyHostkey(SSHHostkeyType.rsaSha256, rsaPub, rsaSha1Sig),
+            isFalse,
+          );
+
+          final p256Pub = p256.toPublicKey().encode();
+          final p384Pub = p384.toPublicKey().encode();
+          final p384Sig = p384.sign(exchangeHash);
+          expect(
+            verifyHostkey(
+              SSHHostkeyType.ecdsa256,
+              p256Pub,
+              p256.sign(exchangeHash).encode(),
+            ),
+            isTrue,
+          );
+          // P-384 key or mismatched signature type refused for ecdsa-sha2-nistp256.
+          expect(
+            verifyHostkey(SSHHostkeyType.ecdsa256, p384Pub, p384Sig.encode()),
+            isFalse,
+          );
+          expect(
+            verifyHostkey(
+              SSHHostkeyType.ecdsa384,
+              p384Pub,
+              SSHEcdsaSignature(
+                'ecdsa-sha2-nistp521',
+                p384Sig.r,
+                p384Sig.s,
+              ).encode(),
+            ),
+            isFalse,
+          );
+        },
+      );
+
+      test('rejects a changed host certificate during rekey', () async {
+        Future<SSHTransport> rekeyWith(String secondCertBase64) async {
+          final transport = SSHTransport(
+            _SilentSshSocket(),
+            disableHostkeyVerification: true,
+          );
+          final hooks = transportTestHooks(transport)
+            ..remoteVersion = 'SSH-2.0-test'
+            ..localKexInit = Uint8List.fromList([20, 1, 2, 3])
+            ..remoteKexInit = Uint8List.fromList([20, 4, 5, 6])
+            ..kexType = SSHKexType.x25519
+            ..hostkeyType = SSHHostkeyType.ed25519Cert
+            ..clientCipherType = SSHCipherType.aes128gcm
+            ..kexInProgress = false;
+
+          Uint8List buildReply(String certBase64) {
+            hooks.kex = SSHKexX25519();
+            return (SSHMessageWriter()
+                  ..writeUint8(SSH_Message_KexECDH_Reply.messageId)
+                  ..writeString(base64.decode(certBase64))
+                  ..writeString(SSHKexX25519().publicKey)
+                  ..writeString(Uint8List(4)))
+                .takeBytes();
+          }
+
+          await hooks.handleMessageKexReply(buildReply(_testValidHostCert));
+          expect(hooks.hostkeyVerified, isTrue);
+          transport.done.ignore();
+          await hooks.handleMessageKexReply(buildReply(secondCertBase64));
+          return transport;
+        }
+
+        final unchanged = await rekeyWith(_testValidHostCert);
+        expect(unchanged.isClosed, isFalse);
+        await unchanged.close();
+
+        // Another certificate for the same host key must fail the rekey.
+        final changed = await rekeyWith(_testCriticalHostCert);
+        expect(changed.isClosed, isTrue);
+        await expectLater(changed.done, throwsA(isA<SSHHostkeyError>()));
+      });
+
+      test('rejects noncanonical trailing-byte host keys and matches @revoked entries', () {
+        final plainEd25519Bytes = base64.decode(_testHostEd25519Pub);
+        final withTrailingByte = Uint8List.fromList([...plainEd25519Bytes, 0]);
+
+        expect(
+          () => SSHEd25519PublicKey.decode(withTrailingByte),
+          throwsFormatException,
+        );
+        expect(
+          verifyHostkey(
+            SSHHostkeyType.ed25519,
+            withTrailingByte,
+            ed25519.sign(exchangeHash).encode(),
+          ),
+          isFalse,
+        );
+
+        final revokedHosts = SSHKnownHosts.parse(
+          '@revoked example.com ssh-ed25519 $_testHostEd25519Pub',
+        );
+        expect(
+          revokedHosts.verify('example.com', withTrailingByte),
+          SSHKnownHostStatus.revoked,
+        );
+
+        final plainHosts = SSHKnownHosts.parse(
+          'example.com ssh-ed25519 $_testHostEd25519Pub',
+        );
+        expect(
+          plainHosts.verify('example.com', withTrailingByte),
+          SSHKnownHostStatus.changed,
+        );
+      });
+
+      test('SSHKnownHosts.verify rejects certificates with malformed signature blobs without throwing', () {
+        final validBytes = base64.decode(_testValidHostCert);
+        final parsed = OpenSSHCertificate.parse(validBytes);
+        final signedPrefix = Uint8List.sublistView(
+          validBytes,
+          0,
+          validBytes.length - 4 - parsed.signature.length,
+        );
+
+        Uint8List certWithSignature(Uint8List signatureBlob) =>
+            (SSHMessageWriter()
+                  ..writeBytes(signedPrefix)
+                  ..writeString(signatureBlob))
+                .takeBytes();
+
+        final caLine =
+            '@cert-authority example.com ssh-ed25519 '
+            '${base64.encode(parsed.signatureKey)}';
+        final knownHosts = SSHKnownHosts.parse(caLine);
+
+        for (final malformedSig in [
+          Uint8List(0),
+          Uint8List.fromList([0, 0, 0, 11, 0x73]),
+        ]) {
+          expect(
+            knownHosts.verify('example.com', certWithSignature(malformedSig)),
+            SSHKnownHostStatus.unknown,
+          );
+        }
+      });
+    });
   });
 }
+
+// Throwaway OpenSSH test keys and certificates from upstream dartssh2's
+// certificate verification test fixtures.
+const _testHostEd25519Pub =
+    'AAAAC3NzaC1lZDI1NTE5AAAAIOu8OjHDELVYf3dqfZfMDkezxAgkRXaTkfXUoJfnsdsk';
+const _testValidHostCert =
+    'AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIIjdv5LvDd8quqsugr2znLIlcCGlOfoKNUrE/05MvQ5yAAAAIOu8OjHDELVYf3dqfZfMDkezxAgkRXaTkfXUoJfnsdskAAAAAAAAAAAAAAACAAAABXZhbGlkAAAAIAAAAAtleGFtcGxlLmNvbQAAAA0qLmV4YW1wbGUub3JnAAAAAAAAAAD//////////wAAAAAAAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAgYsL2CNUvTMAicCdOEUTltCR59lJadSxRbxI0wgh1rUcAAABTAAAAC3NzaC1lZDI1NTE5AAAAQBARQcl3IexQ+o0K6RYhx5F4jpfogsF2z0DI+yUdU1AqV7WkBjHFfJNYUHUveqD1JvyAvMBVj64X4xq/neEvLwM=';
+const _testCriticalHostCert =
+    'AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIIu2c1zGEBVop6kEb2GQPolHUEpBoSJQdQjTTB+9dxzzAAAAIOu8OjHDELVYf3dqfZfMDkezxAgkRXaTkfXUoJfnsdskAAAAAAAAAAAAAAACAAAACGNyaXRpY2FsAAAADwAAAAtleGFtcGxlLmNvbQAAAAAAAAAA//////////8AAAAXAAAAD3ZlcmlmeS1yZXF1aXJlZAAAAAAAAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAgYsL2CNUvTMAicCdOEUTltCR59lJadSxRbxI0wgh1rUcAAABTAAAAC3NzaC1lZDI1NTE5AAAAQLwilu3DHe4nBl+dE4sGq/u2lmsAq9Fc2oq8xdIaG1/9ugRTxPZ3LYsyc039i/TG2tuAh8ypN7Y+e5wZ/Je/wgQ=';
+const _testHostRsaCert =
+    'AAAAHHNzaC1yc2EtY2VydC12MDFAb3BlbnNzaC5jb20AAAAglrWMNdbLjsXSleVxI3nf7tiUVssdRKjkHPL2w9t8rl0AAAADAQABAAABAQC5TFNZUSbthwSLvIH9G5y3GLe1YtDcekJK2TBwiccnCiIOIMh8BDLMxVXrTq8K9noCJ+8h4sWihGkjx2iGwO0YWC/y0Lkr/dLvpaRyyPnTJ0E2c81QQaWiV4ZAT9F2jxCf80V1+eMkYXdXxLal0mxSuVjFOpdr/3c2ZHw/kdQfbukFX/rFr/OWOsUkSh7qYQBJFvIJb+dxnwoZdhpGyK1hgiAKxz/InvvO/oEzkpAXacN3TlZ5G78QhDEpF6xtp1DH2sso6+vLTm47rjzRS/B7ZXoOepWqLe5of/g/c++iPJNaxYu8KPyJMBGb6Yc/w64ufjlnW/DBizk39WC8n4BPAAAAAAAAAAAAAAACAAAAA3JzYQAAAA8AAAALZXhhbXBsZS5jb20AAAAAAAAAAP//////////AAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACBiwvYI1S9MwCJwJ04RROW0JHn2Ulp1LFFvEjTCCHWtRwAAAFMAAAALc3NoLWVkMjU1MTkAAABA36hjINdfhUvtsts+lBvBN2w9KaRYsak39q+FHfBK/PnsZHCpkto7axc8jmWEuzRl0wVn7qZkZhE7RYeiyXlCAA==';

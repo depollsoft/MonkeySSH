@@ -18,5 +18,11 @@
   "devDependencies": {
     "@types/node": "^22.20.8",
     "typescript": "^7.1.2"
+  },
+  "overrides": {
+    "@firebase/database-compat": "2.1.7",
+    "@firebase/database": "1.1.5",
+    "@firebase/component": "0.7.5",
+    "@firebase/util": "1.15.3"
   }
 }

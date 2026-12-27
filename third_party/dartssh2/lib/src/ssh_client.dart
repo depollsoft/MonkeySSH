@@ -957,10 +957,26 @@ class SSHClient {
   }
 
   Future<void> _cancelRemotePort(SSHRemoteForward forward) async {
+    // Stop accepting new forwarded-tcpip channels immediately so the client
+    // answers with SSH_Message_Channel_Open_Failure if the server rejects
+    // cancellation or keeps sending channels while cancel is in flight.
+    forward._closeConnections();
     try {
-      await cancelForwardRemote(forward);
+      final cancelled = await cancelForwardRemote(forward);
+      if (!cancelled &&
+          !isClosed &&
+          !_transportClosed &&
+          _remoteForwards.contains(forward)) {
+        throw SSHForwardError(
+          'The server refused to cancel remote forward '
+          '${forward.host}:${forward.port}',
+        );
+      }
+    } on SSHForwardError {
+      rethrow;
     } catch (_) {
       // The connection ended, and the server's port with it.
+      if (!isClosed && !_transportClosed) rethrow;
     }
   }
 

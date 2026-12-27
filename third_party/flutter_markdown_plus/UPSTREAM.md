@@ -50,6 +50,13 @@ list item of the document it was given.
 `_kBlockTags` in `lib/src/builder.dart` is a set. Upstream's list grows with
 every `build` that has a block builder.
 
+### Alert container tag cleanup
+
+When an unknown container element such as a GitHub alert `div` exits
+`visitElementAfter` early because `_inlines.length < 2`, `lib/src/builder.dart`
+still resets `_currentBlockTag` and updates `_lastVisitedTag` so following
+headings and paragraphs keep their configured alignment and padding.
+
 ## Going back to upstream
 
 Replace this directory with the published package once upstream moves to

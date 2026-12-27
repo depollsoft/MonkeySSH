@@ -31,6 +31,9 @@ class SSHEcdsaPublicKey implements SSHHostKey {
       throw FormatException('Curve $curveId does not match key type $type');
     }
     final q = reader.readString();
+    if (!reader.isDone) {
+      throw const FormatException('Trailing bytes in ECDSA public key');
+    }
     return SSHEcdsaPublicKey(type: type, curveId: curveId, q: q);
   }
 

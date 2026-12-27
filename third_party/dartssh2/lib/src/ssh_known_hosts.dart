@@ -3,9 +3,13 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/src/algorithm/ssh_hostkey_type.dart';
 import 'package:dartssh2/src/hostkey/hostkey_certificate.dart';
+import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
+import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/ssh_algorithm.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/ssh_hostkey.dart';
+import 'package:dartssh2/src/ssh_message.dart';
 import 'package:dartssh2/src/utils/list.dart';
 import 'package:pointycastle/export.dart';
 
@@ -207,7 +211,7 @@ class SSHKnownHosts {
         (entry) =>
             entry.marker == '@revoked' &&
             entry._matches(name) &&
-            _equal(entry.hostKey, key),
+            _samePublicKey(entry.hostKey, key, allowTrailingInCandidate: true),
       );
 
   bool _trustsAuthority(String name, OpenSSHCertificate certificate) =>
@@ -215,7 +219,7 @@ class SSHKnownHosts {
         (entry) =>
             entry.marker == '@cert-authority' &&
             entry._matches(name) &&
-            _equal(entry.hostKey, certificate.signatureKey),
+            _samePublicKey(entry.hostKey, certificate.signatureKey),
       );
 
   SSHKnownHostStatus _verify(String name, Uint8List hostKey) {
@@ -225,12 +229,17 @@ class SSHKnownHosts {
       if (entry.marker == '@cert-authority' || !entry._matches(name)) {
         continue;
       }
-      final sameKey = _equal(entry.hostKey, hostKey);
       if (entry.marker == '@revoked') {
-        if (sameKey) return SSHKnownHostStatus.revoked;
+        if (_samePublicKey(
+          entry.hostKey,
+          hostKey,
+          allowTrailingInCandidate: true,
+        )) {
+          return SSHKnownHostStatus.revoked;
+        }
         continue;
       }
-      if (sameKey) {
+      if (_samePublicKey(entry.hostKey, hostKey)) {
         known = true;
       } else {
         changed = true;
@@ -436,9 +445,9 @@ bool _isValidHostCertificate(OpenSSHCertificate certificate, String host) {
   if (certificate.certificateType != OpenSSHCertificate.host ||
       !certificate.isValidAt(DateTime.now()) ||
       certificate.criticalOptions.isNotEmpty ||
+      !certificate.signatureIsValid ||
       !_certificateSignatureAlgorithms
-          .contains(certificate.signatureAlgorithm) ||
-      !certificate.signatureIsValid) {
+          .contains(certificate.signatureAlgorithm)) {
     return false;
   }
   // The name ssh connects to, lowercased, against each principal as a
@@ -511,4 +520,59 @@ bool _equal(Uint8List a, Uint8List b) {
     if (a[i] != b[i]) return false;
   }
   return true;
+}
+
+/// Returns the canonical wire encoding of a supported SSH public key blob, or
+/// null when the blob cannot be decoded as a valid key (or has trailing bytes
+/// while [allowTrailing] is false). Unknown key types are returned as-is.
+Uint8List? _canonicalPublicKey(Uint8List blob, {bool allowTrailing = false}) {
+  try {
+    final reader = SSHMessageReader(blob);
+    final type = reader.readUtf8();
+    switch (type) {
+      case SSHEd25519PublicKey.type:
+        final key = reader.readString();
+        if (key.length != 32 || (!allowTrailing && !reader.isDone)) {
+          return null;
+        }
+        return SSHEd25519PublicKey(key).encode();
+      case SSHRsaPublicKey.type:
+        final e = reader.readMpint();
+        final n = reader.readMpint();
+        if (!allowTrailing && !reader.isDone) return null;
+        return SSHRsaPublicKey(e, n).encode();
+      case 'ecdsa-sha2-nistp256':
+      case 'ecdsa-sha2-nistp384':
+      case 'ecdsa-sha2-nistp521':
+        final curveId = reader.readUtf8();
+        if (type != 'ecdsa-sha2-$curveId') return null;
+        final q = reader.readString();
+        if (!allowTrailing && !reader.isDone) return null;
+        return SSHEcdsaPublicKey(type: type, curveId: curveId, q: q).encode();
+      default:
+        return blob;
+    }
+  } on Exception {
+    return null;
+  } on SSHError {
+    return null;
+  } on ArgumentError {
+    return null;
+  }
+}
+
+bool _samePublicKey(
+  Uint8List entryKey,
+  Uint8List candidateKey, {
+  bool allowTrailingInCandidate = false,
+}) {
+  final canonicalEntry = _canonicalPublicKey(entryKey);
+  final canonicalCandidate = _canonicalPublicKey(
+    candidateKey,
+    allowTrailing: allowTrailingInCandidate,
+  );
+  if (canonicalEntry != null && canonicalCandidate != null) {
+    return _equal(canonicalEntry, canonicalCandidate);
+  }
+  return _equal(entryKey, candidateKey);
 }

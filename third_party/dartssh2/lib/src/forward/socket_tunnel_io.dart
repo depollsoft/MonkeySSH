@@ -14,6 +14,9 @@ Future<void> joinSocket(
   SSHForwardChannel channel, {
   Stream<List<int>>? input,
 }) async {
+  // A failed write can reject socket.done independently of addStream, so
+  // observe it here to avoid an uncaught async error when a peer resets.
+  socket.done.ignore();
   // A reset ends it as closing does: what came before still has to be sent.
   channel.sink
       .addStream((input ?? socket).handleError((_) {}))
@@ -70,10 +73,24 @@ abstract class PortForwardBase implements SSHPortForward {
 
   @override
   Future<void> close() {
+    final existing = _closing;
+    if (existing != null) return existing;
     _closed = true;
-    return _closing ??= shutDown().whenComplete(_done.complete);
+    final future = _runShutDown();
+    _closing = future;
+    return future;
   }
 
-  /// Stops listening and ends the open connections. Called once.
+  Future<void> _runShutDown() async {
+    try {
+      await shutDown();
+      if (!_done.isCompleted) _done.complete();
+    } catch (_) {
+      _closing = null;
+      rethrow;
+    }
+  }
+
+  /// Stops listening and ends the open connections.
   Future<void> shutDown();
 }

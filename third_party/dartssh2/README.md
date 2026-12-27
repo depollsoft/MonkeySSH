@@ -68,6 +68,28 @@ patch; that would need backpressure on the transport's socket writes.
   is still open, so OpenSSH kept unstarted session channels open until
   disconnect and burned `MaxSessions` slots (for example when Windows OpenSSH
   refused `AcceptEnv`).
+- `_cancelRemotePort` closes `forward._connections` immediately (so incoming
+  `forwarded-tcpip` channels are rejected with `SSH_Message_Channel_Open_Failure`)
+  and throws `SSHForwardError` if the server rejects `cancel-tcpip-forward`
+  while the connection is still open. Together with `PortForwardBase.close`
+  clearing its in-flight future on error (`lib/src/forward/socket_tunnel_io.dart`),
+  callers can retry `close()` until the server accepts or the connection ends.
+
+`lib/src/forward/socket_tunnel_io.dart`:
+
+- `joinSocket` observes `socket.done` with `.ignore()` so a peer reset during a
+  write does not leave an uncaught asynchronous error outside `addStream`.
+
+`lib/src/ssh_known_hosts.dart` and `lib/src/hostkey/hostkey_*.dart`:
+
+- `SSHEd25519PublicKey.decode`, `SSHRsaPublicKey.decode`, and
+  `SSHEcdsaPublicKey.decode` reject trailing bytes after the key fields, and
+  `SSHKnownHosts` compares canonical public-key encodings (matching trailing-byte
+  blobs against `@revoked` entries so revoked keys cannot fall through as
+  `unknown`).
+- `_isValidHostCertificate` checks `signatureIsValid` before reading
+  `signatureAlgorithm` so malformed/empty certificate signatures return `false`
+  instead of throwing.
 
 `lib/src/sftp/sftp_listing.dart` (new; `sftp_client.dart` and `ssh_client.dart`
 call it):

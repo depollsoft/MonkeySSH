@@ -614,6 +614,10 @@ class MarkdownBuilder implements md.NodeVisitor {
       // RangeError and `.last` would too. Nothing to close in that case (#59).
       if (_inlines.length < 2) {
         _inlines.clear();
+        if (_currentBlockTag == tag) {
+          _currentBlockTag = null;
+        }
+        _lastVisitedTag = tag;
         return;
       }
       final _InlineElement current = _inlines.removeLast();
