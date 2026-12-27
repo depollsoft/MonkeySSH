@@ -8855,6 +8855,101 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
     }
 
+    test(
+      'sibling projects share exec capacity until the transport closes',
+      () async {
+        final host = _automaticForwardHost(enabled: false).copyWith(
+          projectDirectories: Value(
+            encodeHostProjects([
+              for (final name in ['app', 'api', 'docs', 'web'])
+                HostProject(name: name, directory: '/$name'),
+            ]),
+          ),
+        );
+        final repository = MockHostRepository();
+        when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+        when(() => repository.updateLastConnected(host.id))
+            .thenAnswer((_) async => true);
+        final service = _CapturingSshService(
+          hostRepository: repository,
+          keyRepository: null,
+        );
+        addTearDown(service.disconnectAll);
+        Future<SshSession> open(String? name) async {
+          final client = MockSshClient();
+          when(client.close).thenAnswer((_) async {});
+          when(() => client.isClosed).thenReturn(false);
+          service.result = SshConnectionResult(success: true, client: client);
+          final result = await service.connectToHost(
+            host.id,
+            cancellationToken: SshConnectionCancellationToken(
+              projectName: name,
+            ),
+          );
+          return service.getSession(result.connectionId!)!;
+        }
+
+        final projects = [
+          for (final project in host.projects) await open(project.name),
+        ];
+        final independent = await open(null);
+        final started = <int>[];
+        final gate = Completer<void>();
+        final jobs = [
+          for (final (i, session) in projects.indexed)
+            session.runQueuedExec(() {
+              started.add(i);
+              return gate.future;
+            }),
+        ];
+        final separate = independent.runQueuedExec(() async => started.add(4));
+        await pumpEventQueue();
+        final before = [...started];
+        gate.complete();
+        await Future.wait([...jobs, separate]);
+        expect(before, [0, 1, 4]);
+        expect(started, [0, 1, 4, 2, 3]);
+
+        // A native chat leaves one command slot across all the projects.
+        final native = MockSessionWithChannel();
+        final nativeDone = Completer<void>();
+        when(() => native.done).thenAnswer((_) => nativeDone.future);
+        await projects[1].openNativeChatChannel(() async => native);
+        final busy = Completer<void>();
+        final active = projects[2].runQueuedExec(() => busy.future);
+        final closed = expectLater(
+          projects.first.runQueuedExec(() async => started.add(5)),
+          throwsA(isA<SSHStateError>()),
+        );
+        final sibling = projects.last.runQueuedExec(() async => started.add(6));
+        await service.disconnect(projects.first.connectionId);
+        await pumpEventQueue();
+        expect(started, [0, 1, 4, 2, 3]);
+        busy.complete();
+        await Future.wait([active, closed, sibling]);
+        expect(started, [0, 1, 4, 2, 3, 6]);
+
+        // Side chats have their own single slot, even after the original owner
+        // of the shared queue ID has disconnected.
+        final side = MockSessionWithChannel();
+        final sideDone = Completer<void>();
+        when(() => side.done).thenAnswer((_) => sideDone.future);
+        await projects[2].openSideChatChannel(() async => side);
+        var opened = false;
+        final next = projects.last.openSideChatChannel(() async {
+          opened = true;
+          return side;
+        });
+        await pumpEventQueue();
+        expect(opened, isFalse);
+        sideDone.complete();
+        await next;
+        expect(opened, isTrue);
+        nativeDone.complete();
+        await pumpEventQueue();
+      },
+    );
+
     test('a project adopts an unused restored connection and shares it with siblings', () async {
       final host = _automaticForwardHost(enabled: false).copyWith(
         projectDirectories: const Value(

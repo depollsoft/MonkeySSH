@@ -1383,7 +1383,11 @@ class SshConnectionResult {
 /// Owns one authenticated SSH connection, including all jump clients.
 /// Shells, SFTP channels and MonkeyMux client IDs stay on each SshSession.
 class _ProjectTransport {
-  _ProjectTransport(this.result, this.config);
+  _ProjectTransport(this.result, this.config, this.execQueueId);
+
+  // Reserve the first logical ID for the lifetime of this transport. IDs are
+  // allocated monotonically, so the queue survives closing the first project.
+  final int execQueueId;
   final SshConnectionConfig config;
   final SshConnectionResult result;
   int owners = 0;
@@ -2250,7 +2254,10 @@ class SshService {
           return const SshConnectionResult.userCancelled();
         }
         final transport =
-            shared ?? (pool ? _ProjectTransport(result, config) : null);
+            shared ??
+            (pool
+                ? _ProjectTransport(result, config, _nextConnectionId)
+                : null);
         int register(HostProject? entry) {
           final id = _nextConnectionId++;
           if (transport != null) transport.owners++;
@@ -6359,6 +6366,23 @@ class SshSession {
     }
   }
 
+  int get _execQueueId => _projectTransport?.execQueueId ?? connectionId;
+
+  // A job may have waited behind a sibling while its own terminal closed.
+  // Its SSH client can still be live, so check the logical owner at dispatch.
+  Future<T> _whileOpen<T>(Future<T> Function() operation) => _isClosing
+      ? Future<T>.error(SSHStateError('SSH session is closing'))
+      : operation();
+
+  /// Reserves a native chat slot on the underlying SSH connection.
+  Future<SSHSession> openNativeChatChannel(
+    Future<SSHSession> Function() open,
+  ) => openNativeChatSshChannel(_execQueueId, () => _whileOpen(open));
+
+  /// Reserves the separate side chat slot on the same SSH connection.
+  Future<SSHSession> openSideChatChannel(Future<SSHSession> Function() open) =>
+      openSideChatSshChannel(_execQueueId, () => _whileOpen(open));
+
   /// Runs short-lived exec work through this connection's bounded exec queue.
   ///
   /// The callback should open, consume, and close any SSH exec channel it uses.
@@ -6368,7 +6392,11 @@ class SshSession {
   Future<T> runQueuedExec<T>(
     Future<T> Function() operation, {
     SshExecPriority priority = SshExecPriority.normal,
-  }) => runQueuedSshExec(connectionId, operation, priority: priority);
+  }) => runQueuedSshExec(
+    _execQueueId,
+    () => _whileOpen(operation),
+    priority: priority,
+  );
 
   /// Enables or disables automatic forwarding for this SSH session.
   Future<void> configureAutomaticPortForwarding({

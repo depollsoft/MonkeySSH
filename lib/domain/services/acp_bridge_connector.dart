@@ -556,8 +556,7 @@ final class MonkeyMuxAcpBridgeConnector
       providerId: providerId,
       workingDirectory: cwd,
     );
-    final exec = await openSideChatSshChannel(
-      session.connectionId,
+    final exec = await session.openSideChatChannel(
       () => openSshExec(
         session.executeWhileAuthorized(
           windows
