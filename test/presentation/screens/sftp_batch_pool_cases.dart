@@ -813,6 +813,30 @@ void registerPresentationScreensSftpBatchPoolTests() {
     }
   });
 
+  test('a silent write cannot hold a cancelled batch or leak its request', () {
+    fakeAsync((clock) {
+      final server = SftpFolderServer([], dropWrites: true);
+      final file = SftpFile(server.sftp, Uint8List.fromList([1]));
+      final progress = SftpBatchProgress(verb: 'Uploading', total: 2);
+      SftpBatchReport? report;
+      unawaited(
+        runSftpBatch<String>(
+          items: ['a', 'b'],
+          progress: progress,
+          nameOf: (s) => s,
+          run: (name, _) => file.writeBytes(Uint8List(8)),
+        ).then((value) => report = value),
+      );
+      clock.elapse(const Duration(seconds: 1));
+      expect(server.requestIds, hasLength(1));
+      progress.cancel();
+      clock.elapse(const Duration(minutes: 3));
+      expect(report?.cancelled, isTrue);
+      expect(server.requestIds, hasLength(1));
+      server.expectNothingLeft(clock);
+    });
+  });
+
   group('uploadSftpFiles', () {
     AppPlatformFile local(String name, String content) =>
         AppPlatformFile(name: name, bytes: utf8.encode(content));

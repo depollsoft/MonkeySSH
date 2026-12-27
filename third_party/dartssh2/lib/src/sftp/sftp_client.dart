@@ -56,6 +56,17 @@ class SftpClient {
   /// (as opposed to a mock/fake test implementation).
   static bool isRealClient(SftpClient client) => _liveStates[client] != null;
 
+  // The same client may serve unrelated requests while a batch runs.
+  static final _requestTimeoutKey = Object();
+
+  /// Bounds individual SFTP requests made by [operation], leaving the
+  /// duration of the operation itself and other callers unrestricted.
+  static Future<T> withRequestTimeout<T>(
+    Duration timeout,
+    Future<T> Function() operation,
+  ) =>
+      runZoned(operation, zoneValues: {_requestTimeoutKey: timeout});
+
   /// Lists [path] and gives up once the server is silent for [pageTimeout], so
   /// large directories over high-RTT links keep making progress while stalled
   /// requests cancel their reply waiters and close any opened directory handle
@@ -427,6 +438,7 @@ class SftpClient {
     SftpRequestPacket request, {
     Duration? timeout,
   }) async {
+    timeout ??= Zone.current[_requestTimeoutKey] as Duration?;
     if (timeout == null) {
       await handshake;
     } else {

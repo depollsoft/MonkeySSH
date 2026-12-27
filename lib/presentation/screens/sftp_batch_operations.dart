@@ -325,7 +325,12 @@ Future<SftpBatchReport> runSftpBatch<T>({
     progress.start(index, name);
     try {
       progress.throwIfCancelled();
-      await run(items[index], index);
+      // A long transfer may make progress for hours. Give even the last
+      // pipelined packet time on a slow link, but never wait indefinitely.
+      await SftpClient.withRequestTimeout(
+        const Duration(minutes: 2),
+        () => run(items[index], index),
+      );
       record(SftpBatchOutcome.done);
     } on SftpBatchItemSkipped catch (skip) {
       record(SftpBatchOutcome.skipped, detail: skip.detail);
