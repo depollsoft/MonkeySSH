@@ -628,13 +628,20 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       tableHeader = null;
       if (acpEndsHtmlBlock(originalLine, htmlBlock)) htmlBlock = null;
     }
+    // Record standalone blocks as we read them. A long heading can
+    // otherwise put its own opening marker outside the lookback window.
+    final content = originalLine.trimRight();
+    final markdown = !inHtml && fenceMarker == null;
     final blockEnded =
-        (inHtml && htmlBlock == null) || originalLine.trim().isEmpty;
+        (inHtml && htmlBlock == null) ||
+        content.isEmpty ||
+        (markdown &&
+            (const md.HeaderSyntax().pattern.hasMatch(content) ||
+                const md.HorizontalRuleSyntax().pattern.hasMatch(content)));
     final indented =
+        markdown &&
         !blockEnded &&
-        !inHtml &&
-        fenceMarker == null &&
-        const md.CodeBlockSyntax().pattern.hasMatch(originalLine.trimRight());
+        const md.CodeBlockSyntax().pattern.hasMatch(content);
     html = (
       active: htmlBlock,
       blockStart: blockEnded ? pos : html.blockStart,

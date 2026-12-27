@@ -413,6 +413,22 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       }
     });
 
+    test(
+      'a heading longer than the HTML lookback keeps its block boundary',
+      () {
+        final title = 'x' * (kAcpMarkdownVirtualChunkChars + 10);
+        for (final heading in ['# $title\n', '$title\n===\n']) {
+          final source =
+              '$heading<span>\nA | B\n--- | ---\n${'x | y\n' * 1600}';
+          expect(
+            splitAcpMarkdownForVirtualization(source).join() == source,
+            isTrue,
+            reason: heading[0],
+          );
+        }
+      },
+    );
+
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(
         1200,
