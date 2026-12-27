@@ -142,7 +142,16 @@ class DistantSftpClient extends Fake implements SftpClient {
 
   @override
   Future<SftpFileAttrs> stat(String path, {bool followLink = true}) =>
-      _request(path, () => host.stat(_found(path), followLink: followLink));
+      _request(path, () async {
+        final attr = await host.stat(_found(path), followLink: followLink);
+        if (!attr.isDirectory) return attr;
+        return SftpFileAttrs(
+          mode: shared && path == '/to'
+              ? const SftpFileMode.value(0x41ff)
+              : attr.mode,
+          userID: path == '/' ? 0 : 1000,
+        );
+      });
 
   @override
   Future<void> setStat(String path, SftpFileAttrs attrs) =>
@@ -153,8 +162,10 @@ class DistantSftpClient extends Fake implements SftpClient {
       _request(path, () => host.mkdir(path, attrs));
 
   @override
-  Future<void> rmdir(String dirname) =>
-      _request(dirname, () => host.rmdir(dirname));
+  Future<void> rmdir(String dirname) => _request(
+    dirname,
+    () => hangRmdir ? Completer<void>().future : host.rmdir(dirname),
+  );
 
   @override
   Future<void> remove(String filename) =>
@@ -185,6 +196,11 @@ class DistantSftpClient extends Fake implements SftpClient {
       });
 
   bool hardLinks = true;
+  bool shared = false;
+  bool hangClose = false;
+  bool hangRmdir = false;
+  Object? hardLinkError;
+  int linksAttempted = 0;
   bool ignoresPrivateMode = false;
 
   @override
@@ -207,6 +223,8 @@ class DistantSftpClient extends Fake implements SftpClient {
   Future<void> hardLink(String source, String target) => _request(
     source,
     () async {
+      linksAttempted++;
+      if (hardLinkError case final error?) return Future<void>.error(error);
       final from = _found(source);
       final to = _found(target);
       if (host.files.containsKey(to) ||
@@ -291,5 +309,6 @@ class _DistantSftpFile extends Fake implements SftpFile {
     _closed = true;
     _client.openFiles--;
     await _file.close();
+    if (_client.hangClose) await Completer<void>().future;
   });
 }

@@ -803,6 +803,11 @@ class RemoteFileService {
   /// settle after an upload fails or is cancelled.
   static const _defaultCancelDrainTimeout = Duration(seconds: 1);
 
+  /// Check the directory chain once before staging a batch. A null owner
+  /// means every directory belongs to root. An unverified path is refused.
+  static Future<int?> batchStagingOwner(SftpClient sftp, String destination) =>
+      _shareParentOwner(sftp, joinRemotePath(destination, '.monkeyssh-upload'));
+
   /// Uploads a stream into a remote file path.
   ///
   /// Keeps up to 2 MiB of SFTP writes continuously pipelined across stream
@@ -823,6 +828,7 @@ class RemoteFileService {
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
     bool createOnly = false,
+    int? stagingOwner,
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
@@ -833,6 +839,7 @@ class RemoteFileService {
     stream: stream,
     applyPrivateMode: applyPrivateMode,
     createOnly: createOnly,
+    stagingOwner: stagingOwner,
     replacing: replacing,
     expectNew: expectNew,
     beforeWrite: beforeWrite,
@@ -1200,6 +1207,7 @@ class RemoteFileService {
     Future<void> Function()? beforeReplace,
     bool applyPrivateMode = false,
     bool createOnly = false,
+    int? stagingOwner,
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
@@ -1227,8 +1235,10 @@ class RemoteFileService {
         try {
           // A server may ignore the requested mode. Do not write any
           // content to a file that another user could already have open.
-          final mode = (await file.stat()).mode;
-          if (mode == null ||
+          final attrs = await file.stat();
+          final mode = attrs.mode;
+          if ((stagingOwner != null && attrs.userID != stagingOwner) ||
+              mode == null ||
               mode.type != SftpFileType.regularFile ||
               (mode.value & 0xFFF) != remoteUploadFileMode.value) {
             throw const RemoteFileRefusedException(
@@ -1236,7 +1246,7 @@ class RemoteFileService {
             );
           }
         } on Object {
-          await _cleanUpQuietly(file.close());
+          await _batchCleanup(file.close);
           rethrow;
         }
         await _writeAndClose(
@@ -1246,7 +1256,7 @@ class RemoteFileService {
           beforeWrite: beforeWrite,
         );
       } on Object {
-        await _cleanUpQuietly(sftp.remove(remotePath));
+        await _batchCleanup(() => sftp.remove(remotePath));
         rethrow;
       }
       return;
@@ -1474,20 +1484,27 @@ class RemoteFileService {
       temporaryExists = false;
       replaced = true;
     } finally {
-      if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
-      // Fails, keeping the original, if restoring it after a failed rename
-      // also failed.
-      final cleanup = _cleanUpQuietly(
-        Future<void>.sync(() => sftp.rmdir(scratch)),
-        published: replaced,
-      );
-      // The save is done, and an empty folder is not worth another round trip.
-      // A client closed in this same turn never sends the removal, so callers
-      // that close theirs at once would leave the folder behind.
-      if (replaced && replacing == null) {
-        unawaited(cleanup);
+      if (replacing != null) {
+        if (temporaryExists) {
+          await _batchCleanup(() => sftp.remove(temporaryPath));
+        }
+        await _batchCleanup(() => sftp.rmdir(scratch));
       } else {
-        await cleanup;
+        if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
+        // Fails, keeping the original, if restoring it after a failed rename
+        // also failed.
+        final cleanup = _cleanUpQuietly(
+          Future<void>.sync(() => sftp.rmdir(scratch)),
+          published: replaced,
+        );
+        // The save is done, and an empty folder is not worth another round trip.
+        // A client closed in this same turn never sends the removal, so callers
+        // that close theirs at once would leave the folder behind.
+        if (replaced) {
+          unawaited(cleanup);
+        } else {
+          await cleanup;
+        }
       }
     }
   }
@@ -1700,6 +1717,13 @@ class RemoteFileService {
       }
     }
   }
+
+  // Closing or removing a failed upload must not replace its original
+  // error. Cleanup after a successful publication cannot undo it either.
+  Future<void> _batchCleanup(Future<void> Function() action) => _cleanUpQuietly(
+    Future<void>.sync(action).timeout(_cancelDrainTimeout),
+    published: true,
+  );
 
   Future<void> _cleanUpQuietly(
     Future<void> removal, {

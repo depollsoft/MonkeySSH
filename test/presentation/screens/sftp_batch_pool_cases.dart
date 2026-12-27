@@ -886,7 +886,10 @@ void registerPresentationScreensSftpBatchPoolTests() {
         }
 
         expect(timeFor(width: 1), const Duration(milliseconds: 100 * 5 * 100));
-        expect(timeFor(width: 16), const Duration(milliseconds: 100 * 7 * 7));
+        expect(
+          timeFor(width: 16),
+          const Duration(milliseconds: 100 * (2 + 7 * 7)),
+        );
       },
     );
 
@@ -945,6 +948,90 @@ void registerPresentationScreensSftpBatchPoolTests() {
         }
       },
     );
+
+    test(
+      'no path-based publication if the parent allows other writers',
+      () async {
+        final host = emptyHost();
+        final sftp = DistantSftpClient(host)..shared = true;
+        final report = await upload(sftp, [
+          local('a', 'one'),
+          local('b', 'two'),
+        ]);
+        expect(report.allDone, isTrue);
+        expect(sftp.linksAttempted, 0);
+        expect(sftp.mostOpenFiles, 1);
+        expect(contentOf(host), {'/to/a': 'one', '/to/b': 'two'});
+      },
+    );
+
+    test('an unknown negative picker size takes the entire budget', () async {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host);
+      final report = await upload(sftp, [
+        AppPlatformFile(name: 'a', size: -1, bytes: Uint8List(9)),
+        AppPlatformFile(name: 'b', size: -1, bytes: Uint8List(11)),
+      ]);
+      expect(report.allDone, isTrue);
+      expect(sftp.mostOpenFiles, 1);
+    });
+
+    test(
+      'a definite link refusal drains staged writes before exclusive creation',
+      () async {
+        final host = emptyHost();
+        final sftp = DistantSftpClient(host)
+          ..hardLinkError = SftpStatusError(
+            SftpStatusCode.opUnsupported,
+            'filesystem',
+          );
+        final report = await upload(sftp, [
+          for (var i = 0; i < 30; i++) local('file$i', 'value$i'),
+        ]);
+        expect(report.allDone, isTrue);
+        expect(sftp.linksAttempted, inInclusiveRange(1, 16));
+        expect(contentOf(host), {
+          for (var i = 0; i < 30; i++) '/to/file$i': 'value$i',
+        });
+      },
+    );
+
+    test('a lost link reply is never retried', () async {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host)
+        ..hardLinkError = SftpAbortError('lost');
+      final report = await upload(sftp, [local('a', 'one'), local('b', 'two')]);
+      expect(report.doneCount, 0);
+      expect(host.files, isEmpty);
+    });
+
+    test('stalled close and remove cannot hide a permission failure', () {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host)
+        ..ignoresPrivateMode = true
+        ..hangClose = true
+        ..onRemove = () => Completer<void>().future;
+      final took = _timeFor(() async {
+        final report = await upload(sftp, [
+          local('a', 'one'),
+          local('b', 'two'),
+        ]);
+        expect(report.results.first.detail, contains('private'));
+        expect(host.modeAtFirstWrite, isEmpty);
+      });
+      expect(took, lessThanOrEqualTo(const Duration(seconds: 3)));
+    });
+
+    test('a replacement remains successful if removing the folder stalls', () {
+      final host = emptyHost()..writeFile('/to/a', [1]);
+      final sftp = DistantSftpClient(host)..hangRmdir = true;
+      final took = _timeFor(() async {
+        final report = await upload(sftp, [local('a', 'one')]);
+        expect(report.allDone, isTrue);
+        expect(contentOf(host)['/to/a'], 'one');
+      });
+      expect(took, lessThanOrEqualTo(const Duration(seconds: 2)));
+    });
 
     test('the last of several files with one name stays', () async {
       final host = emptyHost()..writeFile('/to/old.txt', 'old'.codeUnits);

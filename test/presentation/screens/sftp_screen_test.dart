@@ -2377,6 +2377,14 @@ void main() {
           // Uploads that may run together get their names when complete.
           final isStaged = startsWith('/home/demo/.monkeyssh-upload-');
           when(() => sftp.supportsHardLink).thenAnswer((_) async => true);
+          for (final dir in ['/', '/home', '/home/demo']) {
+            when(() => sftp.stat(dir, followLink: false)).thenAnswer(
+              (_) async => SftpFileAttrs(
+                mode: const SftpFileMode.value(0x41ed),
+                userID: dir == '/' ? 0 : 1000,
+              ),
+            );
+          }
           Future<SftpFile> open() =>
               sftp.createPrivateFile(any(that: isStaged));
           Future<void> publish(String name) =>
@@ -2384,8 +2392,10 @@ void main() {
           final files = [if (hasEarlierSuccess) successfulFile, failedFile];
           for (final file in files) {
             when(file.stat).thenAnswer(
-              (_) async =>
-                  SftpFileAttrs(mode: const SftpFileMode.value(0x8180)),
+              (_) async => SftpFileAttrs(
+                mode: const SftpFileMode.value(0x8180),
+                userID: 1000,
+              ),
             );
           }
           when(open).thenAnswer((_) async => files.removeAt(0));
@@ -2910,6 +2920,14 @@ void main() {
           when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
           final published = <String>[];
           when(() => sftp.supportsHardLink).thenAnswer((_) async => true);
+          for (final dir in ['/', '/home', '/home/demo']) {
+            when(() => sftp.stat(dir, followLink: false)).thenAnswer(
+              (_) async => SftpFileAttrs(
+                mode: const SftpFileMode.value(0x41ed),
+                userID: dir == '/' ? 0 : 1000,
+              ),
+            );
+          }
           when(() => sftp.remove(any())).thenAnswer((_) async {});
           when(() => sftp.hardLink(any(), any()))
               .thenAnswer((invocation) async {
@@ -2929,6 +2947,7 @@ void main() {
               remotePath: any(named: 'remotePath'),
               stream: any(named: 'stream'),
               createOnly: true,
+              stagingOwner: 1000,
               beforeWrite: any(named: 'beforeWrite'),
               onProgress: any(named: 'onProgress'),
             ),

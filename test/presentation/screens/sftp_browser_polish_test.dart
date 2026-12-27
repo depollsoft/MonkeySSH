@@ -48,8 +48,11 @@ class _HostSftp extends Fake implements SftpClient {
   }
 
   SftpFileAttrs _attrs(String path) {
-    if (directories.contains(path)) {
-      return SftpFileAttrs(mode: const SftpFileMode.value(0x41ED));
+    if (path == '/' || path == '/home' || directories.contains(path)) {
+      return SftpFileAttrs(
+        mode: const SftpFileMode.value(0x41ED),
+        userID: path == '/' ? 0 : 1000,
+      );
     }
     if (files[path] case final size?) {
       return SftpFileAttrs(
@@ -179,6 +182,7 @@ class _TransferService extends RemoteFileService {
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
     bool createOnly = false,
+    int? stagingOwner,
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,

@@ -249,6 +249,12 @@ class SftpBatchProgress extends ChangeNotifier {
   }
 }
 
+// The filesystem refused a hard link before publication and a fresh
+// lookup confirmed no destination. Drain the pool before exclusive creation.
+class _NeedsExclusiveCreate implements Exception {
+  const _NeedsExclusiveCreate();
+}
+
 /// Runs [run] for each item and records per-item results in the order given.
 ///
 /// Items start in order, up to [width] at once. With [sizeOf], those running
@@ -328,11 +334,12 @@ Future<SftpBatchReport> runSftpBatch<T>({
           detail: 'Cancelled',
           interrupted: true,
         );
-      } else if (retryRefused &&
-          !retry &&
-          (hadPeer || next > index + 1) &&
-          error is SftpStatusError &&
-          error.code == SftpStatusCode.failure) {
+      } else if (!retry &&
+          (error is _NeedsExclusiveCreate ||
+              (retryRefused &&
+                  (hadPeer || next > index + 1) &&
+                  error is SftpStatusError &&
+                  error.code == SftpStatusCode.failure))) {
         refused.add(index);
         progress.start(index, name);
       } else {
@@ -632,7 +639,8 @@ Future<SftpBatchReport> uploadSftpFiles({
   // Progress falls back to counting files for one of unknown size.
   Future<int?> sizeOf(PlatformFile file) async {
     try {
-      return await file.length();
+      final value = await file.length();
+      return value != null && value >= 0 ? value : null;
     } on Exception {
       return null;
     }
@@ -643,10 +651,21 @@ Future<SftpBatchReport> uploadSftpFiles({
   // server's plain rename refusing existing names. Otherwise create one
   // file at a time, exclusively. Never retry an uncertain publication.
   var stage = false;
+  int? stagingOwner;
+  final createOnly = <int>{};
   Object? setupFailure;
   if (width > 1 && files.length > 1 && !progress.cancelRequested) {
     try {
-      stage = await sftp.supportsHardLink;
+      if (await sftp.supportsHardLink) {
+        stagingOwner = await RemoteFileService.batchStagingOwner(
+          sftp,
+          destination,
+        );
+        stage = true;
+      }
+    } on RemoteFileRefusedException {
+      // Do not publish by path where another account can swap our names.
+      stage = false;
     } on Object catch (error) {
       setupFailure = error;
     }
@@ -662,6 +681,9 @@ Future<SftpBatchReport> uploadSftpFiles({
     final found = await _statOrNull(sftp, remotePath);
     progress.throwIfCancelled();
     if (found != null) {
+      if (createOnly.contains(index)) {
+        throw const SftpBatchItemFailure(_nameTaken);
+      }
       progress.finishCurrentItem(index: index);
     }
     final stagedPath = stageNew && found == null
@@ -679,6 +701,7 @@ Future<SftpBatchReport> uploadSftpFiles({
         remotePath: stagedPath ?? remotePath,
         stream: file.readAsByteStream(),
         createOnly: found == null,
+        stagingOwner: stagedPath == null ? null : stagingOwner,
         replacing: found,
         beforeWrite: found == null ? progress.throwIfCancelled : null,
         onProgress: (uploadedBytes) {
@@ -693,9 +716,18 @@ Future<SftpBatchReport> uploadSftpFiles({
         try {
           publishing = true;
           await sftp.hardLink(stagedPath, remotePath);
-        } on SftpStatusError {
+        } on SftpStatusError catch (error) {
           if (await RemoteFileService.exists(sftp, remotePath)) {
             throw const SftpBatchItemFailure(_nameTaken);
+          }
+          // Only definite rejections are safe to retry. A lost answer
+          // may mean the link already exists, even after a later deletion.
+          if (error.code == SftpStatusCode.opUnsupported ||
+              error.code == SftpStatusCode.permissionDenied ||
+              error.code == SftpStatusCode.failure) {
+            stage = false;
+            createOnly.add(index);
+            throw const _NeedsExclusiveCreate();
           }
           rethrow;
         } finally {
