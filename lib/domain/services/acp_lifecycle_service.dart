@@ -58,6 +58,7 @@ class AcpLifecycleService {
     )?
     resolveMuxWindow,
     Stream<MonkeyMuxSessionWindowState>? windowStates,
+    void Function(AcpBridgeKey bridge)? clearWindowFocus,
     DiagnosticsLogger? diagnostics,
   }) : _sessionManager = sessionManager,
        _hasActiveSshSession = hasActiveSshSession,
@@ -66,6 +67,7 @@ class AcpLifecycleService {
        _resolveNotificationPrefs = resolveNotificationPrefs,
        _resolveMuxWindow = resolveMuxWindow,
        _windowStates = windowStates,
+       _clearWindowFocus = clearWindowFocus,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
 
   final AcpSessionManager _sessionManager;
@@ -86,6 +88,11 @@ class AcpLifecycleService {
   )?
   _resolveMuxWindow;
   final Stream<MonkeyMuxSessionWindowState>? _windowStates;
+  final void Function(AcpBridgeKey bridge)? _clearWindowFocus;
+
+  // The connection's window cache goes away on disconnect, but its chats
+  // stay detached. Keep only bridge identities across that gap, by workspace.
+  final _windowBridges = <(int, String), Set<String>>{};
   final LocalNotificationService _notificationService;
 
   final DiagnosticsLogger _diagnostics;
@@ -136,14 +143,62 @@ class AcpLifecycleService {
   }
 
   void _onWindowStateChanged(MonkeyMuxSessionWindowState state) {
+    if (_disposed) return;
+    final closed = {...state.closedBridgeIds};
+    final retained = state.retainedBridgeIds;
+    if (retained != null) {
+      final workspace = (state.hostId, state.sessionName);
+      final previous = _windowBridges.remove(workspace);
+      if (previous != null) {
+        for (final id in previous.difference(retained)) {
+          // Another connection to the same host may still own the window.
+          if (_resolveMuxWindow?.call(state.hostId, id) == null) closed.add(id);
+        }
+      }
+      if (retained.isNotEmpty) _windowBridges[workspace] = retained;
+    }
     _cancelPending(
       (pending) =>
           pending.key.hostId == state.hostId &&
-          (state.closedBridgeIds.contains(pending.key.bridgeId) ||
+          (closed.contains(pending.key.bridgeId) ||
               (pending.sessionName == state.sessionName &&
                   pending.windowId != null &&
                   state.isWindowClosed(pending.windowId!))),
     );
+    for (final id in closed) {
+      final bridge = AcpBridgeKey(host: AcpHostKey(state.hostId), bridgeId: id);
+      // A restart or a failed launch owns its own recovery.
+      if (_sessionManager.state.sessions.any(
+        (session) =>
+            session.key.bridge == bridge &&
+            (session.key.acpSessionId.isEmpty ||
+                _sessionManager.isReplacingBridge(session.key) ||
+                _sessionManager.setupFailure(session.key) != null),
+      )) {
+        continue;
+      }
+      // Home can release the chat before the close is confirmed. Its
+      // connection still needs to forget which chat it was showing.
+      _clearWindowFocus?.call(bridge);
+      if (!_sessionManager.isClosingMuxWindow(bridge)) {
+        unawaited(_releaseClosedWindow(bridge));
+      }
+    }
+  }
+
+  Future<void> _releaseClosedWindow(AcpBridgeKey bridge) async {
+    try {
+      await _sessionManager.releaseSessionsForClosingMuxWindow(
+        hostId: bridge.hostId,
+        bridgeId: bridge.bridgeId,
+      );
+    } on Object catch (error) {
+      _diagnostics.warning(
+        'acp.lifecycle',
+        'window_release_failed',
+        fields: {'hostId': bridge.hostId, 'errorType': error.runtimeType},
+      );
+    }
   }
 
   /// Call when the app returns to the foreground. Healthy attachments remain
@@ -653,7 +708,17 @@ final acpLifecycleServiceProvider = Provider<AcpLifecycleService>((ref) {
               .map((session) => session.connectionId),
           bridgeId,
         ),
-    windowStates: MonkeyMuxService.sessionWindowStates,
+    windowStates: ref.watch(monkeyMuxSessionWindowStatesProvider),
+    clearWindowFocus: (bridge) {
+      // A connection on Home has no terminal screen to dismiss its chat.
+      for (final session in sshService.getSessionsForHost(bridge.hostId)) {
+        if (session.activeNativeAcpSessionKey?.bridge == bridge) {
+          ref
+              .read(activeSessionsProvider.notifier)
+              .updateSessionNativeAcpFocus(session.connectionId, key: null);
+        }
+      }
+    },
   )..start();
   ref.onDispose(() => unawaited(service.dispose()));
   return service;

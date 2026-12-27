@@ -10374,6 +10374,33 @@ void registerDomainServicesAcpSessionManagerTests() {
           return gate;
         }
 
+        test(
+          'closing a window while its replacement starts cancels the resume',
+          () async {
+            final gate = heldGate();
+            connector.startGate = gate.future;
+            final opening = manager.reconnectSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              bridgeId: 'expired',
+              acpSessionId: 'saved',
+              cwd: '/repo',
+            );
+            await _pump();
+            expect(connector.startedBridges, hasLength(1));
+
+            final closing = manager.releaseSessionsForClosingMuxWindow(
+              hostId: 1,
+              bridgeId: 'expired',
+            );
+            gate.complete();
+            expect(await opening, isA<AcpSessionLaunchFailed>());
+            await closing;
+            expect(connector.stoppedBridges, connector.startedBridges);
+            expect(manager.state.sessions, isEmpty);
+          },
+        );
+
         test('locking while replacing an exited recovery from Recents prevents attach', () async {
           final gate = heldGate();
           connector

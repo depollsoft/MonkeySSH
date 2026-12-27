@@ -1473,7 +1473,11 @@ class AcpSessionManager {
     var recoveredWindow =
         restoredWindow ||
         (snapshot != null && snapshot.attachment.bridgeKey != key.bridge);
+    // A close during the lookup must win over recreating an expired
+    // bridge. A later explicit open from Recents can still start it anew.
+    final reopening = snapshot == null && isClosingMuxWindow(key.bridge);
     bool cancelled() =>
+        (selectOnSuccess && !reopening && isClosingMuxWindow(key.bridge)) ||
         (recoveredWindow && _appLocked) ||
         ((background?.userInitiated == true ||
                 (selectOnSuccess && stillWanted != null)) &&
@@ -1765,9 +1769,10 @@ class AcpSessionManager {
             reservation.release();
             return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
           }
+          // The old window can close while the helper starts its replacement.
           final restarted = await _startBridgeAndSession(
             hostId: hostId,
-            cancelled: foregroundCancelled,
+            cancelled: cancelled,
             launch: resolvedLaunch,
             cwd: resolvedCwd,
             confirmInstall: confirmInstall,
@@ -3846,6 +3851,10 @@ class AcpSessionManager {
     return controller != null &&
         controller._replacementSessionId == controller.state.key.acpSessionId;
   }
+
+  /// Whether a local close or an earlier window event owns this teardown.
+  bool isClosingMuxWindow(AcpBridgeKey bridge) =>
+      _closedWindowBridges.contains(bridge.value);
 
   /// Notes that the user is closing [bridgeId]'s MonkeyMux window, before
   /// the close is sent. Nothing queued in its sessions is sent from now on,

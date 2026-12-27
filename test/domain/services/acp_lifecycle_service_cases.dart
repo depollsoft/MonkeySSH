@@ -89,6 +89,8 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     late LocalNotificationService notificationService;
     late Set<int> connectedHostIds;
     late AcpLifecycleService lifecycle;
+    late StreamController<MonkeyMuxSessionWindowState> windows;
+    AcpBridgeKey? focusedBridge;
 
     Future<AcpSessionKey> startSession({required int hostId}) async {
       final result = await manager.startNewSession(
@@ -112,7 +114,13 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         diagnostics: const NoopDiagnosticsLogger(),
       );
       notificationService = LocalNotificationService();
+      windows = StreamController<MonkeyMuxSessionWindowState>.broadcast();
+      focusedBridge = null;
       lifecycle = AcpLifecycleService(
+        windowStates: windows.stream,
+        clearWindowFocus: (bridge) {
+          if (focusedBridge == bridge) focusedBridge = null;
+        },
         sessionManager: manager,
         hasActiveSshSession: (hostId) => connectedHostIds.contains(hostId),
         notificationService: notificationService,
@@ -122,6 +130,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
 
     tearDown(() async {
       await lifecycle.dispose();
+      await windows.close();
       await manager.dispose();
       notificationService.dispose();
       await database.close();
@@ -244,6 +253,125 @@ void registerDomainServicesAcpLifecycleServiceTests() {
           );
         },
       );
+    });
+
+    test(
+      'a remote close releases the chat even off screen and keeps Recents',
+      () async {
+        final closed = await startSession(hostId: 1);
+        final other = await startSession(hostId: 2);
+        focusedBridge = closed.bridge;
+        await lifecycle.handleBackground();
+
+        final event = MonkeyMuxSessionWindowState(
+          hostId: 1,
+          sessionName: 'work',
+          closedBridgeIds: {closed.bridgeId},
+        );
+        windows
+          ..add(event)
+          ..add(event);
+        await _pump();
+
+        expect(focusedBridge, isNull);
+        expect(manager.state.byKeyValue(closed.value), isNull);
+        expect(manager.state.byKeyValue(other.value)?.isLive, isTrue);
+        expect(connector.stoppedBridges, isEmpty);
+        expect(
+          (await recentSessions.list()).map((entry) => entry.key),
+          contains(closed),
+        );
+      },
+    );
+
+    test('a close from Home clears focus even after local release', () async {
+      final key = await startSession(hostId: 1);
+      focusedBridge = key.bridge;
+      await manager.releaseSessionsForClosingMuxWindow(
+        hostId: key.hostId,
+        bridgeId: key.bridgeId,
+      );
+      windows.add(
+        MonkeyMuxSessionWindowState(
+          hostId: key.hostId,
+          sessionName: 'work',
+          closedBridgeIds: {key.bridgeId},
+        ),
+      );
+      await _pump();
+      expect(focusedBridge, isNull);
+    });
+
+    test('reconnect retires only missing chats from that workspace', () async {
+      final closed = await startSession(hostId: 1);
+      final restored = await startSession(hostId: 1);
+      final standalone = await startSession(hostId: 1);
+      void report(int connectionId, String workspace, Set<String> bridges) {
+        windows.add(
+          MonkeyMuxSessionWindowState(
+            hostId: 1,
+            connectionId: connectionId,
+            sessionName: workspace,
+            liveWindowIds: const {'@1', '@2'},
+            retainedBridgeIds: bridges,
+          ),
+        );
+      }
+
+      report(1, 'work', {closed.bridgeId, restored.bridgeId});
+      await _pump();
+      connectedHostIds.remove(1);
+      await lifecycle.handleSshConnectivityChanged();
+      connectedHostIds.add(1);
+      report(2, 'other', {});
+      await _pump();
+      expect(
+        manager.state.byKeyValue(closed.value)?.status,
+        AcpConnectionStatus.detached,
+      );
+
+      // The new connection never saw the close, and the window id is reused.
+      report(3, 'work', {'replacement', restored.bridgeId});
+      await _pump();
+      expect(manager.state.byKeyValue(closed.value), isNull);
+      expect(
+        manager.state.byKeyValue(restored.value)?.status,
+        AcpConnectionStatus.detached,
+      );
+      expect(
+        manager.state.byKeyValue(standalone.value)?.status,
+        AcpConnectionStatus.detached,
+      );
+      expect(connector.stoppedBridges, isEmpty);
+    });
+
+    test('a close during reconnect cannot start the agent again', () async {
+      final key = await startSession(hostId: 1);
+      await manager.detachSession(key, reason: AcpDetachReason.connectionLost);
+      connector.availableBridges.remove(key.bridgeId);
+      Future<AcpSessionLaunchResult> open() => manager.reconnectSession(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/repo',
+      );
+      final opening = open();
+      windows.add(
+        MonkeyMuxSessionWindowState(
+          hostId: 1,
+          sessionName: 'work',
+          closedBridgeIds: {key.bridgeId},
+        ),
+      );
+      expect(await opening, isA<AcpSessionLaunchFailed>());
+      await _pump();
+      expect(connector.started, hasLength(1));
+      expect(manager.state.sessions, isEmpty);
+
+      // The user can still explicitly resume this conversation from Recents.
+      expect(await open(), isA<AcpSessionLaunchStarted>());
+      expect(connector.started, hasLength(2));
     });
 
     group('SSH disconnect cleanup', () {

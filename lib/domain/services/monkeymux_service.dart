@@ -159,16 +159,13 @@ final monkeyMuxServiceProvider = Provider<MonkeyMuxService>((ref) {
   return service;
 });
 
-/// Emits window lifecycle updates observed on connected MonkeyMux sessions so
-/// delivered notifications and foreground banners for closed windows are
-/// cleared.
+/// Emits window lifecycle updates for native chats and notifications.
 final monkeyMuxSessionWindowStatesProvider =
     Provider<Stream<MonkeyMuxSessionWindowState>>(
       (_) => MonkeyMuxService.sessionWindowStates,
     );
 
-/// Window lifecycle update observed on a MonkeyMux session, used to clear
-/// delivered notifications and foreground banners for closed windows.
+/// Confirmed windows and closes observed on a MonkeyMux session.
 @immutable
 class MonkeyMuxSessionWindowState {
   /// Creates a session window state update.
@@ -178,6 +175,7 @@ class MonkeyMuxSessionWindowState {
     this.connectionId,
     this.serverId,
     this.liveWindowIds,
+    this.retainedBridgeIds,
     this.closedWindowIds = const <String>{},
     this.closedBridgeIds = const <String>{},
     this.maxTimestamp,
@@ -198,6 +196,10 @@ class MonkeyMuxSessionWindowState {
   /// When non-null, the complete authoritative set of open window ids in this
   /// session. Any notification for another window of this session is stale.
   final Set<String>? liveWindowIds;
+
+  /// Native bridges accounted for by a complete window list, including the
+  /// prior identities of restored chats. Null for individual close events.
+  final Set<String>? retainedBridgeIds;
 
   /// Specific window ids observed closing.
   final Set<String> closedWindowIds;
@@ -3805,12 +3807,20 @@ class MonkeyMuxService
     final allHaveIds = confirmedWindows.every(
       (window) => window.id != null && window.id!.trim().isNotEmpty,
     );
-    final liveIds = allHaveIds
-        ? <String>{for (final window in confirmedWindows) window.id!.trim()}
-        : null;
+    if (!allHaveIds) return result;
+    final liveIds = <String>{};
+    final retainedBridges = <String>{};
+    for (final window in confirmedWindows) {
+      liveIds.add(window.id!.trim());
+      if (window.nativeAcpBridgeId case final id?) {
+        retainedBridges
+          ..add(id)
+          ..addAll(window.nativeAcpPreviousBridgeIds);
+      }
+    }
     final closedIds = <String>{};
     final closedBridges = <String>{};
-    if (previousConfirmed != null && liveIds != null) {
+    if (previousConfirmed != null) {
       for (final previous in previousConfirmed) {
         final previousId = previous.id?.trim();
         if (previousId != null &&
@@ -3818,25 +3828,23 @@ class MonkeyMuxService
             !liveIds.contains(previousId)) {
           closedIds.add(previousId);
           final bridgeId = previous.nativeAcpBridgeId?.trim();
-          if (bridgeId != null && bridgeId.isNotEmpty) {
+          if (bridgeId != null &&
+              bridgeId.isNotEmpty &&
+              !retainedBridges.contains(bridgeId)) {
             closedBridges.add(bridgeId);
           }
         }
       }
     }
-    final lastLive = state.lastReportedLiveWindowIds;
     final liveChanged =
-        liveIds != null &&
-        (previousConfirmed == null ||
-            lastLive == null ||
-            lastLive.length != liveIds.length ||
-            !lastLive.containsAll(liveIds));
-    final shouldEmit =
-        liveChanged || closedIds.isNotEmpty || closedBridges.isNotEmpty;
-    if (liveIds != null) {
-      state.lastReportedLiveWindowIds = liveIds;
-    }
-    if (shouldEmit && !_sessionWindowStates.isClosed) {
+        previousConfirmed == null ||
+        !setEquals(state.lastReportedLiveWindowIds, liveIds) ||
+        !setEquals(state.lastReportedBridgeIds, retainedBridges);
+    state
+      ..lastReportedLiveWindowIds = liveIds
+      ..lastReportedBridgeIds = retainedBridges;
+    if ((liveChanged || closedIds.isNotEmpty) &&
+        !_sessionWindowStates.isClosed) {
       _sessionWindowStates.add(
         MonkeyMuxSessionWindowState(
           hostId: hostId,
@@ -3844,6 +3852,7 @@ class MonkeyMuxService
           connectionId: key.connectionId,
           serverId: state.layoutController.activeServerId,
           liveWindowIds: liveIds,
+          retainedBridgeIds: retainedBridges,
           closedWindowIds: closedIds,
           closedBridgeIds: closedBridges,
         ),
@@ -3939,6 +3948,7 @@ class _MonkeyMuxSessionState {
   List<TmuxWindow>? get windows => layoutController.displayedWindows;
 
   Set<String>? lastReportedLiveWindowIds;
+  Set<String>? lastReportedBridgeIds;
   MonkeyMuxServerStatus? _serverStatus;
   MonkeyMuxServerStatus? get serverStatus => _serverStatus;
   set serverStatus(MonkeyMuxServerStatus? value) {
@@ -4012,6 +4022,7 @@ class _MonkeyMuxSessionState {
     agentMetadataLastPanePids = null;
     agentMetadataUnchangedCount = 0;
     lastReportedLiveWindowIds = null;
+    lastReportedBridgeIds = null;
     clearAttachProbeConfirmation();
     serverStatus = null;
     windowListRequest = null;

@@ -5022,6 +5022,7 @@ exit 17
         expect(states.single.serverId, 'source-daemon');
         expect(states.single.sessionName, 'work');
         expect(states.single.liveWindowIds, {'@1', '@2'});
+        expect(states.single.retainedBridgeIds, {bridge});
         expect(states.single.closedWindowIds, isEmpty);
 
         // Adding a new window emits the updated live set so retained closes
@@ -5114,6 +5115,27 @@ exit 17
           (sessionName: 'work', windowId: '@4'),
         );
 
+        // A restored chat can change both ids. It still owns the old bridge's
+        // transcript until the manager has moved it to the new bridge.
+        const replacement = 'fedcba9876543210fedcba9876543210';
+        send({
+          'type': 'window_list',
+          'status': 'ok',
+          'windows': [
+            {
+              ..._fakeWindowJson,
+              'id': '@5',
+              'index': 0,
+              'nativeAcpBridgeId': replacement,
+              'nativeAcpPreviousBridgeIds': [bridge],
+            },
+          ],
+        });
+        await pumpEventQueue();
+        expect(states.last.closedWindowIds, {'@4'});
+        expect(states.last.closedBridgeIds, isEmpty);
+        expect(states.last.retainedBridgeIds, {bridge, replacement});
+
         final stdoutController2 = StreamController<Uint8List>();
         final control2 = _buildSilentControlSession(stdoutController2);
         when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -5137,6 +5159,7 @@ exit 17
         await pumpEventQueue();
         expect(states.length, countBeforeReset + 1);
         expect(states.last.liveWindowIds, {'@1'});
+        expect(states.last.retainedBridgeIds, isEmpty);
       });
     });
   });
