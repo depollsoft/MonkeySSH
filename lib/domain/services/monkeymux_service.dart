@@ -219,6 +219,7 @@ class MonkeyMuxWindowTracker {
     final closed = {...state.closedBridgeIds};
     final retained = state.bridgeOwners;
     if (retained != null) {
+      final presentOwners = <String>{};
       for (final MapEntry(key: id, value: owner) in retained.entries) {
         final key = (state.hostId, state.sessionName, id);
         final previous = known[id];
@@ -231,14 +232,18 @@ class MonkeyMuxWindowTracker {
           known[id] = owner;
           _omissions.remove(key);
         }
-        final reporters = _omissions[key];
-        reporters?.remove(state.connectionId);
-        if (reporters != null && reporters.isEmpty) _omissions.remove(key);
+        // A peer that still sees a previous bridge cannot confirm the
+        // disappearance of the chat that replaced it.
+        presentOwners.add(known[id]!);
       }
-      for (final id in known.keys) {
-        if (retained.containsKey(id) || closed.contains(id)) continue;
+      for (final MapEntry(key: id, value: owner) in known.entries) {
+        if (closed.contains(id)) continue;
         final key = (state.hostId, state.sessionName, id);
-        if (!_isListed(state.hostId, id)) {
+        if (presentOwners.contains(owner)) {
+          final reporters = _omissions[key];
+          reporters?.remove(state.connectionId);
+          if (reporters != null && reporters.isEmpty) _omissions.remove(key);
+        } else if (!_isListed(state.hostId, id)) {
           closed.add(id);
         } else if (state.connectionId case final connection?) {
           // A stale connection still lists this bridge. Keep the omission

@@ -468,6 +468,45 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     }
 
     test(
+      'a stale ancestor cannot report the restored window missing',
+      () async {
+        final key = await startSession(hostId: 1);
+        final restored = key.bridgeId;
+        cachedBridge = restored;
+        void report(int connection, Map<String, String> owners) {
+          windows.add(
+            MonkeyMuxSessionWindowState(
+              hostId: 1,
+              sessionName: 'work',
+              connectionId: connection,
+              bridgeOwners: owners,
+            ),
+          );
+        }
+
+        report(1, {'old': 'old'});
+        report(2, {'old': restored, restored: restored});
+        report(1, {'old': 'old'});
+        await _pump();
+        cachedBridge = null;
+        tracker.handleSessionEvent(
+          const ActiveSessionDisconnectedEvent(
+            hostId: 1,
+            connectionId: 2,
+            explicit: false,
+          ),
+        );
+        await _pump();
+        expect(manager.state.byKeyValue(key.value)?.isLive, isTrue);
+
+        // A later list that has neither identity does confirm the close.
+        report(1, {});
+        await _pump();
+        expect(manager.state.byKeyValue(key.value), isNull);
+      },
+    );
+
+    test(
       'losing the source of a newer list leaves the remaining chat alone',
       () async {
         final key = await startSession(hostId: 1);
