@@ -192,7 +192,7 @@ jobs:
           name: monkeymux-windows-unsigned
           path: windows-signed
 
-      - uses: azure/login@v3.1.0
+      - uses: azure/login@v3.1.1
         with:
           client-id: ${{ vars.WINDOWS_SIGNING_CLIENT_ID }}
           tenant-id: ${{ vars.WINDOWS_SIGNING_TENANT_ID }}
