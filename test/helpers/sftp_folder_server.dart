@@ -27,6 +27,10 @@ enum SftpServerHabit {
   /// Marks the end with a reply that has no names.
   emptyAtEnd,
 
+  /// Gives a request that arrives while another one is open the end of the
+  /// folder, but only every second time.
+  endsWhenBusy,
+
   /// Fails a request that arrives while another one is open.
   refuses,
 
@@ -38,6 +42,9 @@ enum SftpServerHabit {
 
   /// Gives requests that are open together the same part of the folder.
   repeats,
+
+  /// Leaves out the files it can't read, so that the second batch is empty.
+  emptyBatch,
 
   /// As [drops], and answers nothing else after that either.
   hangs,
@@ -89,8 +96,14 @@ class SftpFolderServer {
         }
       },
     );
-    sftp = SftpClient(_channel.channel, server: connection);
+    sftp = SftpClient(
+      _channel.channel,
+      server: connection ?? SftpServerTraits(ping: ping),
+    );
   }
+
+  /// How the SSH server answers while the SFTP server hangs.
+  static Future<void> answerPing() => Future.delayed(roundTrip);
 
   static const roundTrip = Duration(milliseconds: 100);
 
@@ -109,6 +122,12 @@ class SftpFolderServer {
 
   late final SSHChannelController _channel;
   late final SftpClient sftp;
+
+  /// Whether replies get lost on their way.
+  bool linkLost = false;
+
+  Future<void> ping() =>
+      answerPing().then((_) => linkLost ? Completer<void>().future : null);
 
   int opened = 0;
   final closed = <int>[];
@@ -199,6 +218,11 @@ class SftpFolderServer {
         habit == SftpServerHabit.failsHalfway && halfway ||
         habit == SftpServerHabit.closesAtEnd && at > names.length) {
       reply = _status(id, SftpStatusCode.failure);
+    } else if (habit == SftpServerHabit.endsWhenBusy && others.isOdd) {
+      reply = _status(id, SftpStatusCode.eof);
+    } else if (habit == SftpServerHabit.emptyBatch && at == pageSize()) {
+      _positions[handle] = at + pageSize();
+      reply = _page(id, const []);
     } else if (at >= names.length && habit != SftpServerHabit.startsOver) {
       _positions[handle] = names.length + 1;
       reply = habit == SftpServerHabit.emptyAtEnd
@@ -232,6 +256,7 @@ class SftpFolderServer {
       _linkFree = arrival = arrival.add(cost);
     }
     Timer(arrival.difference(now), () {
+      if (linkLost) return;
       arrived?.call();
       final writer = SSHMessageWriter()
         ..writeUint32(payload.length)

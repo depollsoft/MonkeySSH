@@ -18,6 +18,12 @@ const _kReaddirMaxStalePages = 100;
 /// What a connection has found out about its SFTP server, shared by all
 /// [SftpClient]s opened on it.
 class SftpServerTraits {
+  SftpServerTraits({this.ping});
+
+  /// Completes when the SSH server has answered, which it does without its SFTP
+  /// part.
+  final Future<void> Function()? ping;
+
   /// Whether the server answers several READDIR requests for one handle at a
   /// time. Null until a listing has shown it.
   bool? parallelReaddir;
@@ -148,6 +154,7 @@ class _ReadAhead {
   int? _failure;
 
   Timer? _silence;
+  bool _linkWorks = false;
   final _probes = <int>{};
 
   /// Returns the names, or null if this server or this folder has to be read
@@ -227,7 +234,11 @@ class _ReadAhead {
 
   void _settle() {
     serverAtFault = !_ended;
-    _done.complete(_ended);
+    // Names behind the end mean that it wasn't the end. Reading one by one
+    // finds the rest.
+    final end = _end;
+    final more = end != null && _pages.skip(end).any((p) => p.isNotEmpty);
+    _done.complete(_ended && !more);
   }
 
   /// Whether every page before the end of the folder is in. A failure behind
@@ -249,8 +260,9 @@ class _ReadAhead {
     _silence = Timer(probeAfter, () {
       if (_client._server.parallelReaddir == null) _askForSignOfLife();
       _silence = Timer(timeout - probeAfter, () {
-        // A server that has listed folders this way before only lost its link.
-        _client._server.parallelReaddir ??= false;
+        // Silence is only the server's fault if the link works, and not if it
+        // has listed folders this way before.
+        if (_linkWorks) _client._server.parallelReaddir ??= false;
         // Requests behind the end or behind a failure may never be answered.
         if (_end != null || _failure != null) return _settle();
         if (_timeout == null) return;
@@ -266,6 +278,9 @@ class _ReadAhead {
   /// order, so if that comes back first, the folder requests were dropped. Even
   /// if they are only slow, reading one by one gives the same names.
   void _askForSignOfLife() {
+    _client._server.ping
+        ?.call()
+        .then<void>((_) => _linkWorks = true, onError: (Object _) {});
     final answers = _answers;
     final request = SftpRealpathPacket(_client._requestId.next, '.');
     _probes.add(request.requestId);
