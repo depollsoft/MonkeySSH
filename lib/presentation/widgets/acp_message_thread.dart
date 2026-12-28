@@ -421,6 +421,7 @@ class AcpMessageThread extends StatefulWidget {
     this.mcpAppActions,
     this.onTapLink,
     this.onCopyCode,
+    this.onInsertCommand,
     this.onOpenLocation,
     this.followTail = false,
     this.showsPromptRail = true,
@@ -527,6 +528,9 @@ class AcpMessageThread extends StatefulWidget {
 
   /// Called when a code block is copied.
   final ValueChanged<String>? onCopyCode;
+
+  /// Stages a Bash block in the composer for review before running it.
+  final ValueChanged<String>? onInsertCommand;
 
   /// Opens the selected subagent's conversation window.
   final ValueChanged<AcpSubagentTranscriptEntry>? onOpenSubagent;
@@ -3584,6 +3588,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       content = AcpCodeBlockSlice(
         part: part,
         scroll: group,
+        onInsertCommand:
+            entry is AcpAssistantMessageEntry &&
+                entry.status == AcpStreamStatus.complete
+            ? widget.onInsertCommand
+            : null,
         child: NotificationListener<ScrollNotification>(
           onNotification: (event) {
             if (part == null &&

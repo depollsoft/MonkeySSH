@@ -77,6 +77,7 @@ import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
+import 'package:monkeyssh/presentation/widgets/acp_inline_terminal.dart';
 import 'package:monkeyssh/presentation/widgets/acp_live_tool_ticker.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
@@ -2446,6 +2447,71 @@ void registerAgentChatScreenTests({required int slice}) {
       }
       await tester.pumpAndSettle();
     }
+  });
+
+  testWidgets(
+    'Run this stages the whole Bash block without running or sending',
+    (tester) async {
+      const code = 'git status -sb\n  git diff --stat HEAD';
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(timeline: fakeAcpTimeline('```bash\n$code\n```')),
+        ],
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Run this'));
+      await tester.pumpAndSettle();
+
+      final field = tester.widget<TextField>(
+        find.byKey(const ValueKey('acp-composer-field')),
+      );
+      expect(field.focusNode!.hasFocus, isTrue);
+      expect(field.controller!.text, '!$code');
+      expect(
+        field.controller!.selection,
+        const TextSelection.collapsed(offset: code.length + 1),
+      );
+      expect(findTooltip('Run command'), findsOneWidget);
+      expect(find.text('Send output to agent'), findsOneWidget);
+      expect(find.byType(AcpInlineTerminalCard), findsNothing);
+      expect(manager.sentPrompts, isEmpty);
+    },
+  );
+
+  testWidgets('Run this protects drafts and keeps a Bash negation separate', (
+    tester,
+  ) async {
+    const code = '! test -f build.log';
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(timeline: fakeAcpTimeline('```bash\n$code\n```')),
+      ],
+    );
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+    final composer =
+        tester.widget<AcpComposer>(find.byType(AcpComposer)).controller
+          ..setText('Keep this note');
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Run this'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(composer.text, 'Keep this note');
+
+    await tester.tap(find.text('Run this'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Replace text'));
+    await tester.pumpAndSettle();
+    expect(composer.sendsShellOutput, isTrue);
+    expect(composer.shellCommandText, code);
+    expect(find.byType(AcpInlineTerminalCard), findsNothing);
+    expect(manager.sentPrompts, isEmpty);
   });
 
   for (final (markdown, path) in [

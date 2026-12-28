@@ -6,6 +6,7 @@ import 'package:highlight/highlight.dart' show highlight;
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import 'acp_chat_typography.dart';
 import 'acp_markdown_virtualization.dart';
 import 'acp_path_text.dart';
@@ -112,6 +113,7 @@ class AcpCodeBlockSlice extends InheritedWidget {
     required this.part,
     required this.scroll,
     required super.child,
+    this.onInsertCommand,
     super.key,
   });
 
@@ -121,13 +123,18 @@ class AcpCodeBlockSlice extends InheritedWidget {
   /// Shared horizontal offset for this fence only.
   final AcpCodeBlockScrollGroup? scroll;
 
+  /// Available only for completed agent messages in an editable chat.
+  final ValueChanged<String>? onInsertCommand;
+
   /// The current slice, or null for a self-contained code block.
   static AcpCodeBlockSlice? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<AcpCodeBlockSlice>();
 
   @override
   bool updateShouldNotify(AcpCodeBlockSlice oldWidget) =>
-      part != oldWidget.part || scroll != oldWidget.scroll;
+      part != oldWidget.part ||
+      scroll != oldWidget.scroll ||
+      onInsertCommand != oldWidget.onInsertCommand;
 }
 
 typedef _WidthInputs = (TextStyle, TextScaler, Object?);
@@ -487,7 +494,9 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
         .copyWith(color: scheme.onSurface, height: 1.4);
     final language = widget.language;
 
-    final part = AcpCodeBlockSlice.maybeOf(context)?.part;
+    final slice = AcpCodeBlockSlice.maybeOf(context);
+    final part = slice?.part;
+    final insertCommand = slice?.onInsertCommand;
     final first = part?.first ?? true;
     final last = part?.last ?? true;
     final side = BorderSide(color: scheme.outline);
@@ -522,6 +531,12 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
                 language: language,
                 copied: _copied,
                 onCopy: () => _copy(part?.fullCode),
+                onInsertCommand:
+                    insertCommand != null &&
+                        language?.toLowerCase() == 'bash' &&
+                        (part != null || widget.code.trim().isNotEmpty)
+                    ? () => insertCommand(part?.fullCode?.call() ?? widget.code)
+                    : null,
               ),
               Divider(height: 1, color: scheme.outlineVariant),
             ],
@@ -613,15 +628,25 @@ class _CodeBlockHeader extends StatelessWidget {
     required this.language,
     required this.copied,
     required this.onCopy,
+    required this.onInsertCommand,
   });
 
   final String? language;
   final bool copied;
   final Future<void> Function() onCopy;
+  final VoidCallback? onInsertCommand;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final label = Text(
+      language != null && language!.isNotEmpty ? language! : 'text',
+      style: AcpChatTypography.monoStyleOf(context).copyWith(
+        fontSize: 12,
+        fontWeight: FontWeight.w600,
+        color: scheme.onSurfaceVariant,
+      ),
+    );
     return Padding(
       padding: const EdgeInsetsDirectional.only(
         start: FluttyTheme.spacingMd,
@@ -629,16 +654,34 @@ class _CodeBlockHeader extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Expanded(
-            child: Text(
-              language != null && language!.isNotEmpty ? language! : 'text',
-              style: AcpChatTypography.monoStyleOf(context).copyWith(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: scheme.onSurfaceVariant,
+          if (onInsertCommand == null)
+            Expanded(child: label)
+          else ...[
+            label,
+            Expanded(
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: Tooltip(
+                  message: 'Insert as a ! command in the composer',
+                  child: TextButton.icon(
+                    onPressed: onInsertCommand,
+                    style: TextButton.styleFrom(
+                      foregroundColor: legibleColor(
+                        scheme.primary,
+                        background: scheme.surfaceContainerHighest,
+                      ),
+                      minimumSize: const Size(48, 48),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: FluttyTheme.spacingSm,
+                      ),
+                    ),
+                    icon: const Icon(Icons.terminal_rounded, size: 18),
+                    label: const Text('Run this'),
+                  ),
+                ),
               ),
             ),
-          ),
+          ],
           Tooltip(
             message: copied ? 'Copied' : 'Copy code',
             child: InkWell(

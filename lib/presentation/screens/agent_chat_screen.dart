@@ -1326,6 +1326,40 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     unawaited(_refreshAuth(session, quiet: true));
   }
 
+  bool get _canInsertShellCommand =>
+      !_sessionChanging &&
+      _composer.isEditable &&
+      !_composer.isEditingQueuedPrompt;
+
+  Future<void> _insertShellCommand(String code) async {
+    if (!_canInsertShellCommand || code.trim().isEmpty) return;
+    // A leading Bash negation must not turn the single bang into !!.
+    final command = code.startsWith('!') ? '! $code' : '!$code';
+    final draft = _composer.text;
+    if (draft.trim().isNotEmpty && draft != command) {
+      final key = _key;
+      final replace = await showDeleteConfirmationDialog(
+        context,
+        title: 'Replace draft text?',
+        message:
+            'Your current text will be lost. You can review the command '
+            'before running it.',
+        confirmLabel: 'Replace text',
+        requestFocus: terminalOverlayRouteRequestFocus(context),
+      );
+      if (!replace ||
+          !mounted ||
+          _key != key ||
+          !_canInsertShellCommand ||
+          _composer.text != draft) {
+        return;
+      }
+    }
+    _composer.setText(command);
+    (widget.composerFocusController ?? _ownComposerFocusController)
+        .requestFocus();
+  }
+
   bool _runInlineTerminalCommand(
     String command, {
     required bool sendToAgent,
@@ -3797,6 +3831,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 mcpAppActions: _mcpAppActions(context),
                 onTapLink: _openMarkdownLink,
                 onCopyCode: _copyCode,
+                onInsertCommand:
+                    _sessionChanging || session.editingQueuedMessageId != null
+                    ? null
+                    : _insertShellCommand,
                 onOpenLocation: _openLocation,
                 onOpenSubagent: _openSubagentFromThread,
                 onOpenLinkedMessage: _openLinkedMessage,
