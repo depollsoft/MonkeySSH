@@ -3990,11 +3990,12 @@ void main() {
     },
   );
 
-  for (final source in ['restored', 'attached', 'switched']) {
+  for (final source in ['restored', 'attached', 'switched', 'unsaved']) {
     testWidgets(
       'project windows in Connections match the workspace ($source)',
       (tester) async {
         final restored = source == 'restored';
+        final workspace = source == 'unsaved' ? 'scratch' : 'api';
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
         final host =
@@ -4013,7 +4014,7 @@ void main() {
           connectionId: 7,
           hostId: host.id,
           remoteMuxBackend: restored ? null : host.projectBackend,
-          remoteMuxSessionName: restored ? null : 'api',
+          remoteMuxSessionName: restored ? null : workspace,
         );
         final session =
             SshSession(
@@ -4040,7 +4041,7 @@ void main() {
         final mux = _homeMonkeyMuxService();
         when(() => mux.watchWindowChanges(session, any()))
             .thenAnswer((_) => _idleWindowChanges());
-        for (final name in ['app', 'api']) {
+        for (final name in ['app', workspace]) {
           when(() => mux.listWindows(session, name)).thenAnswer(
             (_) async => [
               TmuxWindow(index: 0, name: '$name shell', isActive: true),
@@ -4062,10 +4063,13 @@ void main() {
         await tester.pumpAndSettle();
         verifyNever(() => mux.listWindows(session, 'app'));
         expect(find.text('Sibling task'), findsNothing);
-        expect(find.text('api shell'), findsOneWidget);
-        expect(find.text('api · 1 window'), findsOneWidget);
-        expect(find.text('api'), findsOneWidget);
-        expect(find.text('/api'), findsOneWidget);
+        expect(find.text('$workspace shell'), findsOneWidget);
+        expect(find.text('$workspace · 1 window'), findsOneWidget);
+        expect(find.text(workspace), findsOneWidget);
+        expect(
+          find.text('/api'),
+          source == 'unsaved' ? findsNothing : findsOneWidget,
+        );
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );

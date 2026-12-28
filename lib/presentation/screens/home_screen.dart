@@ -2479,7 +2479,7 @@ class _ConnectionsPanel extends ConsumerWidget {
     // connection order and only group projects on the very same SSH client.
     final groups = Map<Object, List<int>>.identity();
     final counts = <(int, String), int>{};
-    final projects = <int, HostProject>{};
+    final projects = <int, String>{};
     for (final id in connectionIds) {
       final assignment = ref.watch(connectionProjectProvider(id));
       if (assignment == null) {
@@ -2497,14 +2497,9 @@ class _ConnectionsPanel extends ConsumerWidget {
                     : null,
               ),
             );
-      final project = workspace == null || workspace == assignment.project.name
-          ? assignment.project
-          : hostLookup[assignment.hostId]?.projects
-                    .where((p) => p.name == workspace)
-                    .firstOrNull ??
-                assignment.project;
-      final key = (assignment.hostId, project.name);
-      projects[id] = project;
+      final name = workspace ?? assignment.project.name;
+      final key = (assignment.hostId, name);
+      projects[id] = name;
       counts[key] = (counts[key] ?? 0) + 1;
       (groups[assignment.client] ??= []).add(id);
     }
@@ -2520,7 +2515,7 @@ class _ConnectionsPanel extends ConsumerWidget {
         connectionId: id,
         showNumber: project == null
             ? connectionIds.length > 1
-            : (counts[(hostId, project.name)] ?? 0) > 1,
+            : (counts[(hostId, project)] ?? 0) > 1,
         groupedProject: project,
         secondaryAttachments: secondary,
         showWindows: showWindows,
@@ -2679,7 +2674,7 @@ class _ConnectionRow extends ConsumerWidget {
   final bool showWindows;
   final Set<int> secondaryAttachments;
   final bool showNumber;
-  final HostProject? groupedProject;
+  final String? groupedProject;
 
   final int connectionId;
   final Host? host;
@@ -2730,11 +2725,10 @@ class _ConnectionRow extends ConsumerWidget {
         'Host ${connection.hostId}';
     final assignment = ref.watch(connectionProjectProvider(connectionId));
     final grouped = groupedProject != null;
-    final project =
-        groupedProject ??
-        host?.projects
-            .where((p) => p.name == connection.remoteMuxSessionName)
-            .firstOrNull;
+    final workspace = groupedProject ?? connection.remoteMuxSessionName;
+    final project = assignment != null && assignment.project.name == workspace
+        ? assignment.project
+        : host?.projects.where((p) => p.name == workspace).firstOrNull;
     final directory = project == null || project.directory.isEmpty
         ? '~'
         : project.directory;
@@ -2772,7 +2766,7 @@ class _ConnectionRow extends ConsumerWidget {
               child: Semantics(
                 header: true,
                 child: Text(
-                  project?.name ?? name,
+                  groupedProject ?? project?.name ?? name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: FluttyTheme.itemTitle(
@@ -2797,7 +2791,9 @@ class _ConnectionRow extends ConsumerWidget {
           ],
         ),
         subtitle: project == null
-            ? _HomeEndpoint(user: user, address: address, compact: true)
+            ? grouped
+                  ? null
+                  : _HomeEndpoint(user: user, address: address, compact: true)
             : Text(
                 grouped ? directory : '$name · $directory',
                 maxLines: 1,
@@ -2817,7 +2813,7 @@ class _ConnectionRow extends ConsumerWidget {
               ? Icon(
                   Icons.close,
                   size: 22,
-                  semanticLabel: 'Close ${project?.name}',
+                  semanticLabel: 'Close $groupedProject',
                 )
               : DecoratedBox(
                   decoration: BoxDecoration(
