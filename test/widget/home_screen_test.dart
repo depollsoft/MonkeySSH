@@ -425,6 +425,7 @@ ActiveConnection _buildActiveConnection({
   String? sessionTitle,
   String? windowTitle,
   String? iconName,
+  Uri? workingDirectory,
   RemoteMuxBackend? remoteMuxBackend,
   String? remoteMuxSessionName,
 }) => ActiveConnection(
@@ -445,6 +446,7 @@ ActiveConnection _buildActiveConnection({
   sessionTitle: sessionTitle,
   windowTitle: windowTitle,
   iconName: iconName,
+  workingDirectory: workingDirectory,
   remoteMuxBackend: remoteMuxBackend,
   remoteMuxSessionName: remoteMuxSessionName,
 );
@@ -843,10 +845,27 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('2 sessions'), findsOneWidget);
       expect(find.text('Shell'), findsOneWidget);
+      expect(find.text('~'), findsOneWidget);
       expect(find.text('api'), findsOneWidget);
       expect(findTooltip('Close shell'), findsOneWidget);
       expect(findTooltip('Close project'), findsOneWidget);
       expect(find.text('#2'), findsOneWidget);
+      sessions.updatePreviewOnly(
+        _buildActiveConnection(
+          connectionId: 1,
+          hostId: 1,
+          preview: 'output 1',
+          workingDirectory: Uri.parse('file:///srv/app'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('connection-header-1')),
+          matching: find.text('/srv/app'),
+        ),
+        findsOneWidget,
+      );
       await tester.tap(find.byKey(const ValueKey('connection-disconnect-1')));
       await tester.pumpAndSettle();
       expect(sessions.disconnectedConnectionIds, [1]);

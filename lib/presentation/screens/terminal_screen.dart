@@ -1191,6 +1191,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   })?
   _pendingNativeAcpOpenTarget;
   int? _unconfirmedNotificationReuseConnectionId;
+  bool _notificationTargetConfirmed = false;
   bool _retriedNotificationReconnect = false;
   // One entry per reconnect in progress. A chat left while it loads keeps
   // loading, so several can be in progress, even for the same chat.
@@ -4412,6 +4413,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     _sessionsNotifier = ref.read(activeSessionsProvider.notifier);
     _unconfirmedNotificationReuseConnectionId = null;
+    _notificationTargetConfirmed = false;
     if (!widget.openedFromShare) {
       // By the time the host names its windows, their chats are ready to show.
       unawaited(
@@ -4446,6 +4448,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         // Notification targets control the initial attachment. Once confirmed,
         // a later reconnect should keep the project that owns that session.
         if (widget.openedFromNotification) {
+          _notificationTargetConfirmed = true;
           _selectedProject = _resumedProject(reusedSession);
         }
         return true;
@@ -4609,7 +4612,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         session,
         connectGeneration: connectGeneration,
       );
-      if (!opened) {
+      if (opened) {
+        if (widget.openedFromNotification) {
+          _notificationTargetConfirmed = true;
+        }
+      } else {
         await _handleUnsuccessfulFreshShellOpen(
           session: session,
           reusedConnection: result.reusedConnection,
@@ -15200,7 +15207,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         session?.project == null ||
         widget.openedFromShare ||
         widget.openedFromLink ||
-        widget.openedFromNotification ||
+        (widget.openedFromNotification &&
+            (!_notificationTargetConfirmed ||
+                _unconfirmedNotificationReuseConnectionId ==
+                    session!.connectionId)) ||
         _continuationTarget != null) {
       return;
     }

@@ -2743,15 +2743,26 @@ class _ConnectionRow extends ConsumerWidget {
         ),
         subtitle: project == null && !grouped
             ? _HomeEndpoint(user: user, address: address, compact: true)
+            : grouped && project == null
+            ? _RouteVisibleValue<int>(
+                provider: connectionPreviewRevisionForProvider(connectionId),
+                builder: (context, ref, _) {
+                  final live = ref
+                      .read(activeSessionsProvider.notifier)
+                      .getActiveConnection(connectionId);
+                  return Text(
+                    formatTerminalWorkingDirectoryLabel(
+                          live?.workingDirectory,
+                        ) ??
+                        '~',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall,
+                  );
+                },
+              )
             : Text(
-                grouped
-                    ? (project == null
-                          ? (formatTerminalWorkingDirectoryLabel(
-                                  connection.workingDirectory,
-                                ) ??
-                                '~')
-                          : directory)
-                    : '$name · $directory',
+                grouped ? directory : '$name · $directory',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.bodySmall,
