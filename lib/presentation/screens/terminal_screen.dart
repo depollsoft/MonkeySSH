@@ -59,6 +59,7 @@ import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/services/acp_bridge_connector.dart' show acpWindowOrigin;
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_notification_target.dart';
 import '../../domain/services/acp_pending_draft_service.dart';
@@ -11858,19 +11859,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
 
+    // Leaving the starting view can run the launch in the background.
+    // Switching the connection's workspace changes its destination.
+    final origin = acpWindowOrigin(session);
+    bool sameWorkspace() =>
+        !session.isClosing && acpWindowOrigin(session) == origin;
     final navigationGeneration = _nativeAcpNavigationGeneration;
     AcpSessionKey? publishedKey;
-    bool userIsHere() => _isOnNativeAcpLaunch(
-      launchGeneration,
-      navigationGeneration,
-      published: publishedKey,
-    );
+    bool userIsHere() =>
+        sameWorkspace() &&
+        _isOnNativeAcpLaunch(
+          launchGeneration,
+          navigationGeneration,
+          published: publishedKey,
+        );
     final adapterLaunch = await _resolveNativeAdapterLaunch(
       session,
       providerId,
       userIsHere: userIsHere,
     );
-    if (!mounted || adapterLaunch == null) return;
+    if (!mounted || adapterLaunch == null || !sameWorkspace()) return;
     if (launchGeneration != null) {
       _updateNativeAcpLaunchPhase(
         launchGeneration,
@@ -11884,7 +11892,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           session,
           tool,
         );
-        if (!mounted) return;
+        if (!mounted || !sameWorkspace()) return;
         final profile = adapterLaunch.profile;
         final windowName = profile != null && profile.showInTitle
             ? '${tool.label} · ${profile.label}'
@@ -11988,6 +11996,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     Future<void> finishLaunch() async {
+      if (!sameWorkspace()) return;
       final result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
@@ -13589,14 +13598,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ? window.currentPath!.trim()
         : (_workingDirectoryPath ?? _projectDirectory ?? '~');
 
+    final origin = acpWindowOrigin(session);
+    bool sameWorkspace() =>
+        !session.isClosing && acpWindowOrigin(session) == origin;
     final requestedGeneration = _nativeAcpNavigationGeneration;
-    bool stillHere() => _isOnNativeAcpLaunch(null, requestedGeneration);
+    bool stillHere() =>
+        sameWorkspace() && _isOnNativeAcpLaunch(null, requestedGeneration);
     final adapterLaunch = await _resolveNativeAdapterLaunch(
       session,
       providerId,
       userIsHere: stillHere,
     );
-    if (!mounted || adapterLaunch == null || adapterLaunch.terminal) {
+    if (!mounted ||
+        adapterLaunch == null ||
+        adapterLaunch.terminal ||
+        !sameWorkspace()) {
       return;
     }
 
@@ -13622,11 +13638,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
     AcpSessionKey? publishedKey;
-    bool userIsHere() => _isOnNativeAcpLaunch(
-      launchGeneration,
-      navigationGeneration,
-      published: publishedKey,
-    );
+    bool userIsHere() =>
+        sameWorkspace() &&
+        _isOnNativeAcpLaunch(
+          launchGeneration,
+          navigationGeneration,
+          published: publishedKey,
+        );
     final manager = ref.read(acpSessionManagerProvider);
     final stopwatch = Stopwatch()..start();
     DiagnosticsLogService.instance.info(

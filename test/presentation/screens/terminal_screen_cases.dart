@@ -24334,6 +24334,48 @@ void registerTerminalScreenTests({
           expect(shownBridge(tester), saved.bridgeId);
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+        for (final promote in [false, true]) {
+          testWidgets(
+            'switching workspace during adapter lookup cancels the launch (promote=$promote)',
+            (tester) async {
+              await open(tester, agentInLogs: promote);
+              final probe = Completer<TerminalClientCommandResult>();
+              when(
+                () => mux.runClientCommand(
+                  session,
+                  'work',
+                  any(),
+                  priority: any(named: 'priority'),
+                ),
+              ).thenAnswer((_) => probe.future);
+              invalidateAcpRemoteExecutables(session);
+              if (promote) {
+                await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+                await settle(tester);
+                await tester.longPress(row(1));
+                await settle(tester);
+                await tester.tap(find.text('Open in Native Chat'));
+                await settle(tester);
+              } else {
+                await pickNewWindow(tester, nativeChat: true);
+              }
+              session.remoteMuxSessionName = 'other';
+              manager.startGates.add(Completer());
+              probe.complete(
+                const TerminalClientCommandResult(
+                  output: 'copilot\u001f/usr/local/bin/copilot\n',
+                  exitCode: 0,
+                ),
+              );
+              await settle(tester);
+              expect(manager.starts, isEmpty);
+              expect(manager.promotions, isEmpty);
+              expect(starting, findsNothing);
+            },
+            variant: TargetPlatformVariant.only(TargetPlatform.android),
+          );
+        }
+
         for (final (label, installed) in [
           ('an installed agent starts even once left', true),
           ('a missing agent asks nothing once left', false),
