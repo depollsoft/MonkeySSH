@@ -756,6 +756,7 @@ class AcpSessionManager {
     _telemetry.featureOpened();
     final launch = await _resolveLaunch(
       providerId,
+      connectionId: connectionId,
       launchCommandOverride: launchCommandOverride,
     );
     if (launch is _LaunchError) {
@@ -1555,6 +1556,7 @@ class AcpSessionManager {
     // happen outside the queue.
     final launch = await _resolveLaunch(
       providerId,
+      connectionId: snapshot?._connectionId,
       launchCommandOverride: launchCommandOverride,
     );
     // Attaching to a custom agent's running bridge starts no process, so it
@@ -2837,13 +2839,12 @@ class AcpSessionManager {
       return failure;
     }
 
-    _ResolvedLaunch? launch = _ResolvedLaunch(
-      providerId: key.providerId,
-      label: controller._providerLabel,
-      argv: controller._launchArgv,
-    );
+    _ResolvedLaunch? launch = controller._currentLaunch;
     if (!isAcpAppDefinedProviderId(key.providerId)) {
-      final current = await _resolveLaunch(key.providerId);
+      final current = await _resolveLaunch(
+        key.providerId,
+        connectionId: controller._connectionId,
+      );
       switch (current) {
         case _ResolvedLaunch():
           launch = current;
@@ -2880,6 +2881,7 @@ class AcpSessionManager {
     final pending = () async {
       final replaceInPlace = await _supportsInPlaceBridgeReplacement(
         key.hostId,
+        controller._connectionId,
       );
       var restart = initialLaunch;
       var refreshedExecutable = false;
@@ -2887,11 +2889,13 @@ class AcpSessionManager {
         try {
           final refreshedArgv = await _resolveRestartLaunchArgv(
             hostId: key.hostId,
+            connectionId: initialLaunch.connectionId,
             providerId: key.providerId,
             launchArgv: initialLaunch.argv,
           );
           if (refreshedArgv != null) {
             restart = _ResolvedLaunch(
+              connectionId: initialLaunch.connectionId,
               providerId: initialLaunch.providerId,
               label: initialLaunch.label,
               argv: refreshedArgv,
@@ -2950,7 +2954,11 @@ class AcpSessionManager {
         } else {
           try {
             releaseLegacyWorkspaceGuard =
-                await _acquireLegacyRestartWorkspaceGuard(key.hostId, cwd: cwd);
+                await _acquireLegacyRestartWorkspaceGuard(
+                  key.hostId,
+                  connectionId: controller._connectionId,
+                  cwd: cwd,
+                );
           } on Object catch (error) {
             controller._endReplacement();
             reservation.release();
@@ -3066,6 +3074,7 @@ class AcpSessionManager {
                   AcpPermissionPolicy.ask);
     final launch = await _resolveLaunch(
       providerId,
+      connectionId: _controllerFor(key)?._connectionId,
       launchCommandOverride: launchCommandOverride,
     );
     if (launch is _LaunchError) {
@@ -3177,7 +3186,11 @@ class AcpSessionManager {
             !identical(other, controller) && other.bridgeKey == key.bridge,
       );
       final replaceInPlace =
-          !shared && await _supportsInPlaceBridgeReplacement(key.hostId);
+          !shared &&
+          await _supportsInPlaceBridgeReplacement(
+            key.hostId,
+            controller._connectionId,
+          );
       if (checkPreconditions() case final failure?) {
         controller._endReplacement();
         reservation.release();
@@ -3223,6 +3236,7 @@ class AcpSessionManager {
               releaseLegacyWorkspaceGuard =
                   await _acquireLegacyRestartWorkspaceGuard(
                     key.hostId,
+                    connectionId: controller._connectionId,
                     cwd: cwd,
                   );
             } on Object catch (error) {
@@ -3327,15 +3341,21 @@ class AcpSessionManager {
 
   Future<AcpLegacyRestartWorkspaceRelease?> _acquireLegacyRestartWorkspaceGuard(
     int hostId, {
+    required int? connectionId,
     String? cwd,
   }) async {
     final Object connector = _connector;
     if (connector is! AcpInPlaceBridgeReplacementConnector) return null;
-    return connector.acquireLegacyRestartWorkspaceGuard(hostId, cwd: cwd);
+    return connector.acquireLegacyRestartWorkspaceGuard(
+      hostId,
+      connectionId: connectionId,
+      cwd: cwd,
+    );
   }
 
   Future<List<String>?> _resolveRestartLaunchArgv({
     required int hostId,
+    required int? connectionId,
     required String providerId,
     required List<String> launchArgv,
   }) async {
@@ -3343,15 +3363,22 @@ class AcpSessionManager {
     if (connector is! AcpInPlaceBridgeReplacementConnector) return null;
     return connector.resolveRestartLaunchArgv(
       hostId: hostId,
+      connectionId: connectionId,
       providerId: providerId,
       launchArgv: launchArgv,
     );
   }
 
-  Future<bool> _supportsInPlaceBridgeReplacement(int hostId) async {
+  Future<bool> _supportsInPlaceBridgeReplacement(
+    int hostId,
+    int? connectionId,
+  ) async {
     final Object connector = _connector;
     if (connector is! AcpInPlaceBridgeReplacementConnector) return false;
-    return connector.supportsInPlaceBridgeReplacement(hostId);
+    return connector.supportsInPlaceBridgeReplacement(
+      hostId,
+      connectionId: connectionId,
+    );
   }
 
   /// Restarts [key]'s agent after a `terminal` sign-in finished outside the
@@ -3394,18 +3421,17 @@ class AcpSessionManager {
           entry.key,
     ]..sort();
     final shared = sharingKeys.isNotEmpty;
-    _ResolvedLaunch? launch = _ResolvedLaunch(
-      providerId: key.providerId,
-      label: controller._providerLabel,
-      argv: controller._launchArgv,
-    );
+    _ResolvedLaunch? launch = controller._currentLaunch;
     AcpSessionError? launchError;
     if (!isAcpAppDefinedProviderId(key.providerId)) {
       // A custom agent restarts only with the name and command approved
       // now; if its definition changed or went away, a completed sign-in
       // only marks the session signed in while a refresh preserves the
       // authentication failure.
-      final current = await _resolveLaunch(key.providerId);
+      final current = await _resolveLaunch(
+        key.providerId,
+        connectionId: controller._connectionId,
+      );
       if (current is _ResolvedLaunch) {
         launch = current;
       } else {
@@ -3459,6 +3485,7 @@ class AcpSessionManager {
     final pending = () async {
       final replaceInPlace = await _supportsInPlaceBridgeReplacement(
         key.hostId,
+        controller._connectionId,
       );
       if (_disposed || !identical(_controllers[key.value], controller)) {
         controller._endReplacement();
@@ -3501,7 +3528,11 @@ class AcpSessionManager {
         } else {
           try {
             releaseLegacyWorkspaceGuard =
-                await _acquireLegacyRestartWorkspaceGuard(key.hostId, cwd: cwd);
+                await _acquireLegacyRestartWorkspaceGuard(
+                  key.hostId,
+                  connectionId: controller._connectionId,
+                  cwd: cwd,
+                );
           } on Object catch (error) {
             controller._endReplacement();
             reservation.release();
@@ -4815,11 +4846,7 @@ class AcpSessionManager {
 
         result = await _attachAndOpen(
           hostId: key.hostId,
-          launch: _ResolvedLaunch(
-            providerId: key.providerId,
-            label: current._providerLabel,
-            argv: current._launchArgv,
-          ),
+          launch: current._currentLaunch,
           bridgeId: key.bridgeId,
           cwd: workingDirectory.value!,
           existingSessionId: acpSessionId,
@@ -5042,6 +5069,7 @@ class AcpSessionManager {
       try {
         startResult = await connector.replaceBridge(
           hostId: key.hostId,
+          connectionId: controller._connectionId,
           replaceBridgeId: key.bridgeId,
           providerId: launch.providerId,
           providerLabel: launch.label,
@@ -5584,6 +5612,7 @@ class AcpSessionManager {
             !replacing.canFallbackToFreshSessionOnMissing);
     final controller = _SessionController(
       manager: this,
+      connectionId: launch.connectionId ?? replacing?._connectionId,
       attachment: attachment,
       providerLabel: launch.label,
       launchArgv: launch.argv,
@@ -8738,6 +8767,7 @@ class _SessionController {
     required AcpPermissionPolicy permissionPolicy,
     required bool freshBridge,
     required Duration detachedTurnPollInterval,
+    int? connectionId,
     bool preserveHostYoloPermissions = false,
     bool unarchiveBeforeEstablish = false,
     bool fallbackToFreshSessionOnMissing = false,
@@ -8745,6 +8775,7 @@ class _SessionController {
     this.openedByUser = true,
     AcpPendingHandoffContext? initialPendingHandoffContext,
   }) : _manager = manager,
+       _connectionId = connectionId,
        _providerLabel = providerLabel,
        _launchArgv = List<String>.unmodifiable(launchArgv),
        _cwd = cwd,
@@ -9085,9 +9116,20 @@ class _SessionController {
 
   final String _providerLabel;
 
+  // Only meaningful in this process. Never persist a connection ID with a chat.
+  final int? _connectionId;
+
   /// Exact provider argv this session's agent was launched with. Reused, with
   /// a method's arguments appended, to rerun the agent for terminal sign-in.
   List<String> _launchArgv;
+
+  _ResolvedLaunch get _currentLaunch => _ResolvedLaunch(
+    connectionId: _connectionId,
+    providerId: _key.providerId,
+    label: _providerLabel,
+    argv: _launchArgv,
+  );
+
   String _cwd;
   _ResolvedWorkspace _workspace;
   // A child is registered synchronously on receipt, ahead of any capability
@@ -18375,6 +18417,7 @@ class _SessionController {
       }
       final forkController = _SessionController(
         manager: _manager,
+        connectionId: _connectionId,
         attachment: attachment,
         providerLabel: _providerLabel,
         launchArgv: _launchArgv,

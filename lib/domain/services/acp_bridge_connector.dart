@@ -371,7 +371,8 @@ abstract interface class AcpUnattachedBridgeStopConnector {
 
 /// Optional capability implemented by connectors that can atomically replace a
 /// live MonkeyMux workspace ACP bridge window in place without dropping the
-/// workspace window count to zero.
+/// workspace window count to zero. Use the originating connection throughout
+/// a restart so the probe, guard, replacement and cleanup agree on a workspace.
 abstract interface class AcpInPlaceBridgeReplacementConnector {
   /// Clears cached remote executable lookups for [hostId] and re-resolves
   /// approved built-in launch commands so restarts pick up newly installed
@@ -380,11 +381,15 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
     required int hostId,
     required String providerId,
     required List<String> launchArgv,
+    int? connectionId,
   });
 
   /// Whether [hostId]'s active MonkeyMux workspace supports atomic in-place
   /// bridge replacement.
-  Future<bool> supportsInPlaceBridgeReplacement(int hostId);
+  Future<bool> supportsInPlaceBridgeReplacement(
+    int hostId, {
+    int? connectionId,
+  });
 
   /// Keeps [hostId]'s active MonkeyMux workspace alive across a legacy
   /// stop-and-start bridge replacement when the server does not support
@@ -394,6 +399,7 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
   /// or `null` when no MonkeyMux workspace is attached for [hostId].
   Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
     int hostId, {
+    int? connectionId,
     String? cwd,
   });
 
@@ -412,6 +418,7 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
     String? resumeSessionId,
@@ -645,8 +652,9 @@ final class MonkeyMuxAcpBridgeConnector
     required int hostId,
     required String providerId,
     required List<String> launchArgv,
+    int? connectionId,
   }) async {
-    final session = await _sessionResolver(hostId);
+    final session = await _launchSession(hostId, connectionId);
     final builtin = acpBuiltinProviderForId(providerId);
     if (builtin == null) {
       invalidateAcpRemoteExecutables(session);
@@ -661,11 +669,14 @@ final class MonkeyMuxAcpBridgeConnector
   }
 
   @override
-  Future<bool> supportsInPlaceBridgeReplacement(int hostId) async {
+  Future<bool> supportsInPlaceBridgeReplacement(
+    int hostId, {
+    int? connectionId,
+  }) async {
     final monkeyMux = _monkeyMux;
     if (monkeyMux == null) return false;
     try {
-      final session = await _sessionResolver(hostId);
+      final session = await _launchSession(hostId, connectionId);
       final sessionName = MonkeyMuxService.workspaceName(session);
       if (sessionName == null) return false;
       return monkeyMux.supportsWindowRestart(session, sessionName);
@@ -677,11 +688,12 @@ final class MonkeyMuxAcpBridgeConnector
   @override
   Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
     int hostId, {
+    int? connectionId,
     String? cwd,
   }) async {
     final monkeyMux = _monkeyMux;
     if (monkeyMux == null) return null;
-    final session = await _sessionResolver(hostId);
+    final session = await _launchSession(hostId, connectionId);
     final sessionName = MonkeyMuxService.workspaceName(session);
     if (sessionName == null) return null;
     final keepAliveWindow = await monkeyMux.createTemporaryWindow(
@@ -698,7 +710,7 @@ final class MonkeyMuxAcpBridgeConnector
       if (released) return;
       released = true;
       try {
-        final currentSession = await _sessionResolver(hostId);
+        final currentSession = await _launchSession(hostId, connectionId);
         if (MonkeyMuxService.workspaceName(currentSession) != sessionName) {
           return;
         }
@@ -734,11 +746,12 @@ final class MonkeyMuxAcpBridgeConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
     String? resumeSessionId,
   }) async {
-    final session = await _sessionResolver(hostId);
+    final session = await _launchSession(hostId, connectionId);
     if (_monkeyMux == null || MonkeyMuxService.workspaceName(session) == null) {
       throw const MonkeyMuxAcpBridgeException(
         MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
