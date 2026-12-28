@@ -87,7 +87,9 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
   final Set<int> _heldConnections = {};
   final Map<int, Object> _owners = {};
   final Map<int, ConnectionAttemptStatus> _attempts = {};
-  final Set<int> _inFlightHostIds = {};
+
+  /// One entry per attempt, as a manual one can start while a restore ends.
+  final List<int> _inFlightHostIds = [];
   int _nextConnectionId = 1;
 
   @override
@@ -120,6 +122,9 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
   }
 
   @override
+  bool isConnecting(int hostId) => _inFlightHostIds.contains(hostId);
+
+  @override
   bool isHostRouteInUse(int hostId) =>
       _inFlightHostIds.contains(hostId) ||
       (_connectionsByHost[hostId]?.isNotEmpty ?? false);
@@ -139,30 +144,30 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
     _emit(ActiveSessionAttemptSettledEvent(hostId: hostId));
   }
 
-  void setInProgressAttempt(int hostId) {
-    _attempts[hostId] = ConnectionAttemptStatus(
-      hostId: hostId,
-      state: SshConnectionState.connecting,
-      latestMessage: 'Reconnecting…',
-      logLines: const ['Reconnecting…'],
-    );
+  /// An attempt that the user or a terminal makes.
+  void simulateManualAttemptStarted(int hostId) {
+    final owner = Object();
+    _owners[hostId] = owner;
+    _attempts.remove(hostId);
+    _inFlightHostIds.add(hostId);
+    _emit(ActiveSessionAttemptStartedEvent(hostId: hostId, owner: owner));
   }
 
-  void failInProgressAttempt(int hostId) {
+  void simulateManualAttemptSettled(int hostId, {bool cancelled = false}) {
+    _inFlightHostIds.remove(hostId);
     _attempts[hostId] = ConnectionAttemptStatus(
       hostId: hostId,
       state: SshConnectionState.error,
-      latestMessage: 'Connection failed',
-      logLines: const ['Connection failed'],
+      latestMessage: 'Settled',
+      logLines: const ['Settled'],
+      cancelled: cancelled,
     );
     _emit(ActiveSessionAttemptSettledEvent(hostId: hostId));
   }
 
-  void simulateManualAttemptStarted(int hostId) {
-    final owner = Object();
-    _owners[hostId] = owner;
-    _emit(ActiveSessionAttemptStartedEvent(hostId: hostId, owner: owner));
-  }
+  @override
+  void dismissLostConnection(int connectionId) =>
+      _emit(ActiveSessionLossDismissedEvent(connectionId: connectionId));
 
   int simulateConnect(
     int hostId, {
@@ -261,6 +266,7 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
       return result;
     } finally {
       _inFlightHostIds.remove(hostId);
+      _emit(ActiveSessionAttemptSettledEvent(hostId: hostId));
     }
   }
 }
@@ -478,6 +484,13 @@ void registerOpenHostsRestoreControllerTests() {
       return (await hostRepo.getById(id))!;
     }
 
+    Future<List<Object?>> storedHostIds() async => [
+      for (final entry
+          in (await settings.getJson(SettingKeys.openHostsRestore))!['hosts']
+              as List)
+        (entry as Map)['id'],
+    ];
+
     ({
       ProviderContainer container,
       _FakeActiveSessionsNotifier sessions,
@@ -694,7 +707,7 @@ void registerOpenHostsRestoreControllerTests() {
       ]);
     });
 
-    test('unexpected disconnect while backgrounded preserves host until resume settles', () async {
+    test('unexpected disconnect while backgrounded keeps the host stored until it is back', () async {
       final hostA = await insertHost(label: 'A', hostname: 'a.local');
       final hostB = await insertHost(label: 'B', hostname: 'b.local');
 
@@ -709,33 +722,338 @@ void registerOpenHostsRestoreControllerTests() {
       // Foreground unexpected disconnect removes hostA immediately.
       run.sessions.simulateDisconnect(hostA.id, aId, explicit: false);
       await run.controller.flushForTesting();
-      var stored = await settings.getJson(SettingKeys.openHostsRestore);
-      expect((stored!['hosts'] as List).map((e) => (e as Map)['id']), [
-        hostB.id,
-      ]);
+      expect(await storedHostIds(), [hostB.id]);
 
       // Background unexpected disconnect keeps hostB persisted so an OS kill
       // before returning to foreground still reconnects it.
       run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
       run.sessions.simulateDisconnect(hostB.id, bId, explicit: false);
       await run.controller.flushForTesting();
-      stored = await settings.getJson(SettingKeys.openHostsRestore);
-      expect((stored!['hosts'] as List).map((e) => (e as Map)['id']), [
-        hostB.id,
-      ]);
+      expect(await storedHostIds(), [hostB.id]);
 
-      // Returning to foreground while an auto-reconnect attempt is in flight
-      // keeps hostB; once no attempt is running, syncAfterResumeProbe prunes it.
+      // Nothing starts before the connections have been checked.
       run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
-      run.sessions.setInProgressAttempt(hostB.id);
-      run.controller.syncAfterResumeProbe();
       await run.controller.flushForTesting();
-      expect(await settings.getString(SettingKeys.openHostsRestore), isNotNull);
+      expect(run.sessions.connectCalls, isEmpty);
+      expect(await storedHostIds(), [hostB.id]);
 
-      run.sessions.clearConnectionAttempt(hostB.id);
-      run.controller.syncAfterResumeProbe();
+      run.controller.settleAfterReturn();
       await run.controller.flushForTesting();
-      expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+      expect(run.sessions.connectCalls.map((call) => call.hostId), [hostB.id]);
+      expect(await storedHostIds(), [hostB.id]);
+    });
+
+    group('when the app returns from the background', () {
+      Future<int> open(
+        ({
+          ProviderContainer container,
+          _FakeActiveSessionsNotifier sessions,
+          _TestAuthStateNotifier auth,
+          OpenHostsRestoreController controller,
+        })
+        run,
+        Host host, {
+        String? project,
+      }) async {
+        final id = run.sessions.simulateConnect(
+          host.id,
+          hostIdentity: openHostRestoreIdentity(host),
+          projectIdentity: project,
+        );
+        await run.controller.flushForTesting();
+        return id;
+      }
+
+      test('reconnects what dropped, the last used host first', () async {
+        final hosts = [
+          for (final name in ['a', 'b', 'c'])
+            await insertHost(label: name, hostname: '$name.local'),
+        ];
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        final ids = [for (final host in hosts) await open(run, host)];
+
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+        run.sessions.simulateDisconnect(hosts[0].id, ids[0], explicit: false);
+        run.controller
+          ..handleLifecycleStateChanged(AppLifecycleState.inactive)
+          ..handleLifecycleStateChanged(AppLifecycleState.resumed);
+        // The probe finds that the system had closed this one's socket.
+        run.sessions.simulateDisconnect(hosts[2].id, ids[2], explicit: false);
+        run.controller.settleAfterReturn();
+        await run.controller.flushForTesting();
+
+        expect(run.sessions.connectCalls.map((call) => call.hostId), [
+          hosts[2].id,
+          hosts[0].id,
+        ]);
+        for (final call in run.sessions.connectCalls) {
+          expect(call.allowInteractivePrompts, isFalse);
+          expect(call.cancellationToken!.isAutoRestore, isTrue);
+        }
+        expect((await storedHostIds()).toSet(), {
+          for (final host in hosts) host.id,
+        });
+
+        // Coming back again finds nothing to do.
+        run.controller
+          ..handleLifecycleStateChanged(AppLifecycleState.paused)
+          ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+          ..settleAfterReturn();
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls, hasLength(2));
+      });
+
+      test('reconnects nothing when the setting is off', () async {
+        final host = await insertHost(label: 'A', hostname: 'a.local');
+        await settings.setBool(
+          SettingKeys.autoReconnectOpenHosts,
+          value: false,
+        );
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        final id = await open(run, host);
+
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+        run.sessions.simulateDisconnect(host.id, id, explicit: false);
+        run.controller
+          ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+          ..settleAfterReturn();
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls, isEmpty);
+
+        // What was lost before does not come back when it is turned on.
+        await run.container
+            .read(autoReconnectOpenHostsNotifierProvider.notifier)
+            .setEnabled(enabled: true);
+        run.controller.settleAfterReturn();
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls, isEmpty);
+      });
+
+      test('waits until the app is unlocked', () async {
+        final host = await insertHost(label: 'A', hostname: 'a.local');
+        final run = createHarness(initialAuth: AuthState.unlocked);
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        final id = await open(run, host);
+
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+        run.sessions.simulateDisconnect(host.id, id, explicit: false);
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+        run.auth.authState = AuthState.locked;
+        run.controller.settleAfterReturn();
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls, isEmpty);
+
+        run.auth.authState = AuthState.unlocked;
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls.map((call) => call.hostId), [host.id]);
+      });
+
+      test(
+        'leaves a connection to its open terminal until that closes',
+        () async {
+          final host = await insertHost(label: 'A', hostname: 'a.local');
+          final run = createHarness();
+          addTearDown(run.container.dispose);
+          await run.controller.flushForTesting();
+          final id = await open(run, host);
+          final closeTerminal = run.container
+              .read(openTerminalsProvider)
+              .add(id);
+
+          run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+          run.sessions.simulateDisconnect(host.id, id, explicit: false);
+          run.controller
+            ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+            ..settleAfterReturn();
+          await run.controller.flushForTesting();
+          expect(run.sessions.connectCalls, isEmpty);
+
+          // Going back to Home while the terminal reconnects cancels only the
+          // attempt of the terminal.
+          run.sessions.simulateManualAttemptStarted(host.id);
+          closeTerminal();
+          await run.controller.flushForTesting();
+          expect(run.sessions.connectCalls, isEmpty);
+          run.sessions.simulateManualAttemptSettled(host.id, cancelled: true);
+          await run.controller.flushForTesting();
+          expect(run.sessions.connectCalls.map((call) => call.hostId), [
+            host.id,
+          ]);
+        },
+      );
+
+      test('does not bring back what the user gave up on', () async {
+        final dismissed = await insertHost(label: 'A', hostname: 'a.local');
+        final cancelled = await insertHost(label: 'B', hostname: 'b.local');
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        final dismissedId = await open(run, dismissed);
+        final cancelledId = await open(run, cancelled);
+        final closeTerminal = run.container
+            .read(openTerminalsProvider)
+            .add(dismissedId);
+
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+        run.sessions
+          ..simulateDisconnect(dismissed.id, dismissedId, explicit: false)
+          ..simulateDisconnect(cancelled.id, cancelledId, explicit: false);
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+        // Disconnect in the terminal, and Cancel in the progress dialog.
+        run.sessions
+          ..dismissLostConnection(dismissedId)
+          ..simulateManualAttemptStarted(cancelled.id)
+          ..simulateManualAttemptSettled(cancelled.id, cancelled: true);
+        closeTerminal();
+        run.controller.settleAfterReturn();
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls, isEmpty);
+        expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+      });
+
+      test(
+        'brings back the other projects after the terminal of one',
+        () async {
+          final host = await insertHost(label: 'A', hostname: 'a.local');
+          final run = createHarness();
+          addTearDown(run.container.dispose);
+          await run.controller.flushForTesting();
+          final digests = [
+            for (final digit in ['1', '2', '3']) digit * 64,
+          ];
+          final ids = [
+            for (final digest in digests)
+              await open(run, host, project: digest),
+          ];
+          run.container.read(openTerminalsProvider).add(ids[0]);
+
+          run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+          for (final id in ids) {
+            run.sessions.simulateDisconnect(host.id, id, explicit: false);
+          }
+          run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+          run.sessions.simulateManualAttemptStarted(host.id);
+          run.controller.settleAfterReturn();
+          await run.controller.flushForTesting();
+          expect(run.sessions.connectCalls, isEmpty);
+
+          await open(run, host, project: digests[0]);
+          run.sessions.simulateManualAttemptSettled(host.id);
+          await run.controller.flushForTesting();
+          final token = run.sessions.connectCalls.single.cancellationToken!;
+          expect(token.restoreProjects, {digests[1], digests[2]});
+        },
+      );
+    });
+
+    group('with a host that cannot be reached', () {
+      const unreachable = SshConnectionResult(
+        success: false,
+        error: 'Connection failed: Network is unreachable',
+        unreachable: true,
+      );
+
+      /// Runs [body] on a fake clock. Collects the seconds between attempts.
+      void retrying(
+        void Function(
+          FakeAsync async,
+          Host host,
+          List<int> attempts,
+          ({
+            ProviderContainer container,
+            _FakeActiveSessionsNotifier sessions,
+            _TestAuthStateNotifier auth,
+            OpenHostsRestoreController controller,
+          })
+          run,
+        )
+        body, {
+        SshConnectionResult result = unreachable,
+      }) {
+        fakeAsync((async) {
+          final lab = _RestoreLab(async, db, hostRepo);
+          final host = lab.addHost('a');
+          final attempts = <int>[];
+          final run = createHarness(
+            onConnect: (_, _) async {
+              attempts.add(async.elapsed.inSeconds);
+              return result;
+            },
+          );
+          async.elapse(Duration.zero);
+          final id = run.sessions.simulateConnect(
+            host.id,
+            hostIdentity: openHostRestoreIdentity(host),
+          );
+          run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+          run.sessions.simulateDisconnect(host.id, id, explicit: false);
+          run.controller
+            ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+            ..settleAfterReturn();
+          body(async, host, attempts, run);
+          run.container.dispose();
+          async.elapse(const Duration(minutes: 5));
+        });
+      }
+
+      test('tries again at growing intervals, then gives up', () {
+        retrying((async, host, attempts, run) {
+          async.elapse(const Duration(seconds: 100));
+          expect(attempts, [0, 3, 13, 43]);
+          expect(run.sessions.clearedAttempts, contains(host.id));
+          expect(
+            _RestoreLab(
+              async,
+              db,
+              hostRepo,
+            ).wait(settings.getString(SettingKeys.openHostsRestore)),
+            isNotNull,
+          );
+          async.elapse(const Duration(minutes: 10));
+          expect(attempts, [0, 3, 13, 43, 103]);
+          expect(
+            _RestoreLab(
+              async,
+              db,
+              hostRepo,
+            ).wait(settings.getString(SettingKeys.openHostsRestore)),
+            isNull,
+          );
+        });
+      });
+
+      test('pauses off screen and starts over on return', () {
+        retrying((async, host, attempts, run) {
+          async.elapse(const Duration(seconds: 20));
+          expect(attempts, [0, 3, 13]);
+          run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+          async.elapse(const Duration(seconds: 100));
+          expect(attempts, [0, 3, 13]);
+          run.controller
+            ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+            ..settleAfterReturn();
+          async.elapse(const Duration(seconds: 5));
+          expect(attempts, [0, 3, 13, 120, 123]);
+        });
+      });
+
+      test('does not repeat a failure that would happen again', () {
+        retrying(
+          (async, host, attempts, run) {
+            async.elapse(const Duration(minutes: 5));
+            expect(attempts, [0]);
+          },
+          result: const SshConnectionResult(
+            success: false,
+            error: 'Authentication failed: denied',
+          ),
+        );
+      });
     });
 
     test(
@@ -1001,38 +1319,34 @@ void registerOpenHostsRestoreControllerTests() {
       }
     });
 
-    test(
-      'prunes a background-dropped host when its foreground reconnect fails',
-      () async {
-        final hostA = await insertHost(label: 'A', hostname: 'a.local');
-        final run = createHarness();
-        addTearDown(run.container.dispose);
-        await run.controller.flushForTesting();
+    test('drops a background-dropped host when its reconnect fails', () async {
+      final hostA = await insertHost(label: 'A', hostname: 'a.local');
+      final release = Completer<SshConnectionResult>();
+      final run = createHarness(onConnect: (_, _) => release.future);
+      addTearDown(run.container.dispose);
+      await run.controller.flushForTesting();
 
-        final aId = run.sessions.simulateConnect(
-          hostA.id,
-          hostIdentity: openHostRestoreIdentity(hostA),
-        );
-        await run.controller.flushForTesting();
+      final aId = run.sessions.simulateConnect(
+        hostA.id,
+        hostIdentity: openHostRestoreIdentity(hostA),
+      );
+      await run.controller.flushForTesting();
 
-        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
-        run.sessions.simulateDisconnect(hostA.id, aId, explicit: false);
-        run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
-        run.sessions.setInProgressAttempt(hostA.id);
-        run.controller.syncAfterResumeProbe();
-        await run.controller.flushForTesting();
-        expect(
-          await settings.getString(SettingKeys.openHostsRestore),
-          isNotNull,
-        );
+      run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+      run.sessions.simulateDisconnect(hostA.id, aId, explicit: false);
+      run.controller
+        ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+        ..settleAfterReturn();
+      await pumpEventQueue();
+      expect(run.sessions.connectCalls, hasLength(1));
+      expect(await storedHostIds(), [hostA.id]);
 
-        // Once the foreground reconnect settles in error, hostA must be pruned
-        // immediately without waiting for another resume lifecycle event.
-        run.sessions.failInProgressAttempt(hostA.id);
-        await run.controller.flushForTesting();
-        expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
-      },
-    );
+      release.complete(
+        const SshConnectionResult(success: false, error: 'Host not found'),
+      );
+      await run.controller.flushForTesting();
+      expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+    });
 
     test(
       'disconnectAll during startup restore cancels active and queued workers',
@@ -1342,7 +1656,7 @@ void registerOpenHostsRestoreControllerTests() {
         );
       }
 
-      test('gives every attempt its own full limit, once', () {
+      test('gives every attempt its own full limit', () {
         restoring((lab) => [...silentHosts(lab, 6), lab.addHost('reachable')], (
           lab,
           hosts,
@@ -1358,8 +1672,12 @@ void registerOpenHostsRestoreControllerTests() {
           expect(run.sessions.clearedAttempts, {
             for (final host in hosts.take(6)) host.id,
           });
-          lab.async.elapse(const Duration(minutes: 2));
           expect(started(run.sessions), [for (final host in hosts) host.id]);
+          // Only the silent ones are tried again.
+          lab.async.elapse(const Duration(seconds: 5));
+          expect(started(run.sessions).skip(hosts.length), [
+            for (final host in hosts.take(6)) host.id,
+          ]);
         });
       });
 

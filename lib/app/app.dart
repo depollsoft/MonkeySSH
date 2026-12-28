@@ -177,6 +177,7 @@ class _BackgroundLifecycleBridgeState
   bool _hasLoadedHomeScreenShortcutHosts = false;
   bool _hasLoadedPinnedHomeScreenShortcutHostIds = false;
   AppLifecycleState? _lastLifecycleState;
+  int _lifecycleGeneration = 0;
   late final _tmuxAlertNavigation =
       NotificationNavigationScheduler<TmuxAlertNotificationPayload>(
         canNavigate: () =>
@@ -285,8 +286,8 @@ class _BackgroundLifecycleBridgeState
       acpHandoffServiceProvider,
       (_, _) {},
     );
-    // Tracks connected hosts and restores them on cold start after an
-    // unexpected close (skipping explicit disconnects and explicit app exits).
+    // Tracks connected hosts and reconnects them when the app comes back, on
+    // launch or from the background (skipping explicit disconnects and exits).
     _openHostsRestoreSubscription = ref
         .listenManual<OpenHostsRestoreController>(
           openHostsRestoreControllerProvider,
@@ -512,10 +513,28 @@ class _BackgroundLifecycleBridgeState
     return AppExitResponse.exit;
   }
 
+  /// Finds the connections that died while the app was away, then reconnects
+  /// what is missing. Leaving the app again ends the pass.
+  Future<void> _settleAfterReturn(int generation, {required bool probe}) async {
+    if (!mounted) return;
+    if (probe) {
+      try {
+        await ref
+            .read(activeSessionsProvider.notifier)
+            .probeActiveSessionsOnResume();
+      } on Object {
+        // Best effort: what is known to be lost still reconnects.
+      }
+    }
+    if (!mounted || generation != _lifecycleGeneration) return;
+    ref.read(openHostsRestoreControllerProvider).settleAfterReturn();
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final previousState = _lastLifecycleState;
     _lastLifecycleState = state;
+    final generation = ++_lifecycleGeneration;
     ref
         .read(openHostsRestoreControllerProvider)
         .handleLifecycleStateChanged(state);
@@ -532,26 +551,19 @@ class _BackgroundLifecycleBridgeState
     };
     _runLifecycleSync(
       () async {
-        await _syncAuthLifecycle(state);
-        if (isForeground) {
-          await _syncForegroundBackgroundStatus();
-          if (returningToForeground && mounted) {
+        try {
+          await _syncAuthLifecycle(state);
+          if (isForeground) {
+            await _syncForegroundBackgroundStatus();
+          } else {
+            await _syncBackgroundState();
+          }
+        } finally {
+          if (state == AppLifecycleState.resumed) {
             unawaited(
-              ref
-                  .read(activeSessionsProvider.notifier)
-                  .probeActiveSessionsOnResume()
-                  .then((_) {
-                    if (mounted) {
-                      ref
-                          .read(openHostsRestoreControllerProvider)
-                          .syncAfterResumeProbe();
-                    }
-                  })
-                  .catchError((Object _) {}),
+              _settleAfterReturn(generation, probe: returningToForeground),
             );
           }
-        } else {
-          await _syncBackgroundState();
         }
       },
       errorContext: isForeground
