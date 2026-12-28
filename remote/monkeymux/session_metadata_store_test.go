@@ -305,5 +305,55 @@ func TestSessionMetadataSkipsProfileScopedTools(t *testing.T) {
 		if _, ok := makeSessionMetadataKey(tool, "profile-sess-1"); ok {
 			t.Fatalf("makeSessionMetadataKey(%q, ...) = true, want false for profile-scoped tool", tool)
 		}
+		if key, ok := makeWindowSessionKey(tool, "profile-sess-1"); !ok || key.isPersistable() {
+			t.Fatalf("makeWindowSessionKey(%q, ...) = (%+v, %v), want ok=true, isPersistable=false", tool, key, ok)
+		}
+	}
+}
+
+func TestUpdateSessionWorktreesOrderedPreservesConcurrentAdds(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+
+	key, _ := makeSessionMetadataKey("claude", "sess-concurrent-adds")
+	dirs := make([]string, 8)
+	for i := range dirs {
+		dirs[i] = filepath.Join(home, "wt-"+string(rune('a'+i)))
+		if err := os.MkdirAll(dirs[i], 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dirs[i], err)
+		}
+	}
+
+	errCh := make(chan error, len(dirs))
+	start := make(chan struct{})
+	for _, dir := range dirs {
+		go func(p string) {
+			<-start
+			_, err := updateSessionWorktreesOrdered(key, "add", p)
+			errCh <- err
+		}(dir)
+	}
+	close(start)
+	for range dirs {
+		if err := <-errCh; err != nil {
+			t.Fatalf("updateSessionWorktreesOrdered: %v", err)
+		}
+	}
+
+	got := lookupSessionWorktrees(key)
+	if len(got) != len(dirs) {
+		t.Fatalf("concurrent adds lost entries: got %d (%v), want %d", len(got), got, len(dirs))
+	}
+	for _, dir := range dirs {
+		found := false
+		for _, g := range got {
+			if g == dir {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing concurrently added worktree %q in %v", dir, got)
+		}
 	}
 }

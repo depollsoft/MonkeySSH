@@ -6207,9 +6207,9 @@ func (s *muxServer) createWindowWithStarter(
 	initialPersistedWorktreePaths := slices.Clone(initialWorktreePaths)
 	var initialWorktreeKey sessionMetadataKey
 	if options.nativeAcpBridgeID == "" {
-		if key, ok := makeSessionMetadataKey(agentTool, options.agentSessionID); ok {
+		if key, ok := makeWindowSessionKey(agentTool, options.agentSessionID); ok {
 			initialWorktreeKey = key
-			if len(initialWorktreePaths) == 0 {
+			if len(initialWorktreePaths) == 0 && key.isPersistable() {
 				initialWorktreePaths, initialPersistedWorktreePaths = hydrateSessionWorktreesWithRaw(key)
 			}
 		}
@@ -10950,9 +10950,9 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 	prevKey := window.worktreeSessionKey
 	s.mu.Unlock()
 
-	key, hasKey := makeSessionMetadataKey(providerID, sessionID)
+	key, hasKey := makeWindowSessionKey(providerID, sessionID)
 	var hydratedLive, hydratedRaw []string
-	if hasKey && prevKey != key && needsHydration {
+	if hasKey && key.isPersistable() && prevKey != key && needsHydration {
 		hydratedLive, hydratedRaw = hydrateSessionWorktreesWithRaw(key)
 	}
 
@@ -10984,9 +10984,11 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 			window.worktreePersistedPaths = nextPersisted
 			window.pendingWorktreeOps = nil
 			window.worktreeSessionKey = key
-			persistPaths = slices.Clone(nextPersisted)
-			persistSeq = nextSessionMetadataWriteSeq()
-			shouldPersist = true
+			if key.isPersistable() {
+				persistPaths = slices.Clone(nextPersisted)
+				persistSeq = nextSessionMetadataWriteSeq()
+				shouldPersist = true
+			}
 		} else if window.worktreeSessionKey != key {
 			priorKey := window.worktreeSessionKey
 			window.worktreeSessionKey = key
@@ -10995,9 +10997,11 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 			if len(nextPersisted) == 0 && priorKey == (sessionMetadataKey{}) && len(window.worktreePaths) > 0 {
 				nextLive = slices.Clone(window.worktreePaths)
 				nextPersisted = slices.Clone(nextLive)
-				persistPaths = slices.Clone(nextPersisted)
-				persistSeq = nextSessionMetadataWriteSeq()
-				shouldPersist = true
+				if key.isPersistable() {
+					persistPaths = slices.Clone(nextPersisted)
+					persistSeq = nextSessionMetadataWriteSeq()
+					shouldPersist = true
+				}
 			}
 			window.worktreePaths = nextLive
 			window.worktreePersistedPaths = nextPersisted

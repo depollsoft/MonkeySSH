@@ -3952,4 +3952,73 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	if persisted := lookupSessionWorktrees(forkKey); !slices.Equal(persisted, []string{wtD, wtB}) {
 		t.Fatalf("fork persisted worktrees = %v, want [%s %s]", persisted, wtD, wtB)
 	}
+
+	// 12. Profile-scoped tools (Hermes/OpenClaw) preserve early worktrees on
+	// initial bind and clear stale worktrees on session switches, without
+	// persisting globally.
+	hermesAcpWin, err := server.createWindow(createWindowOptions{
+		name:                   "hermes-acp",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		nativeAcpBridgeID:      "bridge-hermes",
+		nativeAcpProviderID:    "builtin:hermes-acp",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create hermesAcpWin: %v", err)
+	}
+	hermesClient := newOrchestratorClient(sock, "orch-wt-resume", hermesAcpWin.id, hermesAcpWin.envToken)
+	callOrchestratorToolJSON(t, hermesClient, "set_worktree", map[string]any{"action": "add", "path": wtA})
+	// Initial bind preserves wtA reported before binding.
+	server.setNativeAcpSessionID(hermesAcpWin.id, "bridge-hermes", "hermes-sess-a", false)
+	server.mu.Lock()
+	gotHermes := slices.Clone(hermesAcpWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotHermes, []string{wtA}) {
+		t.Fatalf("hermes ACP initial bind dropped pre-bind worktree: %v", gotHermes)
+	}
+	// Switching to session B clears session A's stale worktrees.
+	server.setNativeAcpSessionID(hermesAcpWin.id, "bridge-hermes", "hermes-sess-b", true)
+	server.mu.Lock()
+	gotHermes = slices.Clone(hermesAcpWin.worktreePaths)
+	server.mu.Unlock()
+	if len(gotHermes) != 0 {
+		t.Fatalf("hermes ACP switch leaked session A worktrees: %v", gotHermes)
+	}
+
+	// Same session-switch clearing for terminal OpenClaw windows via syncWindowSessionWorktree.
+	openclawWin, err := server.createWindow(createWindowOptions{
+		name:                   "openclaw-term",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "openclaw",
+		agentToolConfirmed:     true,
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create openclawWin: %v", err)
+	}
+	openclawClient := newOrchestratorClient(sock, "orch-wt-resume", openclawWin.id, openclawWin.envToken)
+	callOrchestratorToolJSON(t, openclawClient, "set_worktree", map[string]any{"action": "add", "path": wtB})
+	server.mu.Lock()
+	openclawWin.agentSessionID = "oc-sess-a"
+	openclawWin.agentSessionIdentityExact = true
+	server.mu.Unlock()
+	server.syncWindowSessionWorktree(openclawWin.id)
+	server.mu.Lock()
+	gotOpenClaw := slices.Clone(openclawWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotOpenClaw, []string{wtB}) {
+		t.Fatalf("openclaw initial bind dropped pre-bind worktree: %v", gotOpenClaw)
+	}
+	server.mu.Lock()
+	openclawWin.agentSessionID = "oc-sess-b"
+	server.mu.Unlock()
+	server.syncWindowSessionWorktree(openclawWin.id)
+	server.mu.Lock()
+	gotOpenClaw = slices.Clone(openclawWin.worktreePaths)
+	server.mu.Unlock()
+	if len(gotOpenClaw) != 0 {
+		t.Fatalf("openclaw session switch leaked session A worktrees: %v", gotOpenClaw)
+	}
 }

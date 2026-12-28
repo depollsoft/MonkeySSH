@@ -318,12 +318,11 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 				serverID = s.serverIDLocked()
 				orderRevision = s.orderRevisionLocked()
 				stateRevision = s.stateRevisionLocked()
-				seq := nextSessionMetadataWriteSeq()
 				s.mu.Unlock()
 				if !hasScopedKey {
 					return nil, updated, serverID, orderRevision, stateRevision, nil
 				}
-				livePaths, err := updateSessionWorktreesOrdered(scopedKey, normalizedAction, resolvedPath, seq)
+				livePaths, err := updateSessionWorktreesOrdered(scopedKey, normalizedAction, resolvedPath)
 				if err != nil {
 					return nil, windowSnapshot{}, "", 0, 0, err
 				}
@@ -334,8 +333,9 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 		} else if discoveredNativeSessionID != "" && window.nativeAcpBridgeID == bridgeID && window.nativeAcpSessionID == "" {
 			window.nativeAcpSessionID = discoveredNativeSessionID
 		}
-		key, hasKey := window.sessionMetadataKeyLocked()
+		key, hasKey := window.windowSessionKeyLocked()
 		if hasKey &&
+			key.isPersistable() &&
 			window.worktreeSessionKey != key &&
 			isIncremental &&
 			pendingWorktreeOpsNeedHydration(window.pendingWorktreeOps) &&
@@ -357,8 +357,10 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 					basePersisted = window.worktreePaths
 				}
 			} else if isIncremental {
-				baseLive = hydratedLive
-				basePersisted = hydratedRaw
+				if key.isPersistable() {
+					baseLive = hydratedLive
+					basePersisted = hydratedRaw
+				}
 				if len(basePersisted) == 0 &&
 					window.worktreeSessionKey == (sessionMetadataKey{}) &&
 					len(window.pendingWorktreeOps) == 0 &&
@@ -375,19 +377,17 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 			window.worktreePersistedPaths = applyWindowWorktreeChange(basePersisted, normalizedAction, resolvedPath)
 			window.worktreeSessionKey = key
 			window.pendingWorktreeOps = nil
-			persistKey = key
-			persistPaths = slices.Clone(window.worktreePersistedPaths)
-			persistSeq = nextSessionMetadataWriteSeq()
-			shouldPersist = true
+			if key.isPersistable() {
+				persistKey = key
+				persistPaths = slices.Clone(window.worktreePersistedPaths)
+				persistSeq = nextSessionMetadataWriteSeq()
+				shouldPersist = true
+			}
 		} else {
 			window.worktreePaths = applyWindowWorktreeChange(window.worktreePaths, normalizedAction, resolvedPath)
 			window.worktreePersistedPaths = slices.Clone(window.worktreePaths)
 			window.worktreeSessionKey = sessionMetadataKey{}
-			if window.canPersistSessionMetadataLocked() {
-				window.pendingWorktreeOps = appendPendingWorktreeOp(window.pendingWorktreeOps, normalizedAction, resolvedPath)
-			} else {
-				window.pendingWorktreeOps = nil
-			}
+			window.pendingWorktreeOps = appendPendingWorktreeOp(window.pendingWorktreeOps, normalizedAction, resolvedPath)
 		}
 		reportedPaths = slices.Clone(window.worktreePaths)
 		updated = s.snapshotLocked(window)
