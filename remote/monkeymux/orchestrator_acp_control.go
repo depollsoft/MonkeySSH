@@ -472,6 +472,7 @@ func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message ac
 	if sessionID == "" {
 		sessionID = b.sessionID
 	}
+	currentPolicy := b.hostPermissionPolicyForSessionLocked(sessionID)
 	b.mu.Unlock()
 	if !running {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -488,6 +489,16 @@ func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message ac
 			Error:   "ACP bridge has no active session yet",
 		})
 		return
+	}
+	if currentPolicy == acpPermissionPolicyReadOnly {
+		if err := b.validateOrchestratorOptionsForPolicy(sessionID, opts, acpPermissionPolicyReadOnly); err != nil {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   err.Error(),
+			})
+			return
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), orchestratorAcpConfigureTimeout)
@@ -542,13 +553,14 @@ func acpBridgeConfigure(
 // --- Native ACP session initialization (create_window kind="acp") ---
 
 type acpOrchestratorInitSessionRequest struct {
-	Cwd              string                     `json:"cwd,omitempty"`
-	ResumeSessionID  string                     `json:"resumeSessionId,omitempty"`
-	Model            string                     `json:"model,omitempty"`
-	ThoughtLevel     string                     `json:"thoughtLevel,omitempty"`
-	Mode             string                     `json:"mode,omitempty"`
-	ConfigOptions    map[string]json.RawMessage `json:"configOptions,omitempty"`
-	PermissionPolicy string                     `json:"permissionPolicy,omitempty"`
+	Cwd                      string                     `json:"cwd,omitempty"`
+	ResumeSessionID          string                     `json:"resumeSessionId,omitempty"`
+	Model                    string                     `json:"model,omitempty"`
+	ThoughtLevel             string                     `json:"thoughtLevel,omitempty"`
+	Mode                     string                     `json:"mode,omitempty"`
+	ConfigOptions            map[string]json.RawMessage `json:"configOptions,omitempty"`
+	PermissionPolicy         string                     `json:"permissionPolicy,omitempty"`
+	ReadOnlyAutoApproveReads bool                       `json:"readOnlyAutoApproveReads,omitempty"`
 }
 
 type acpOrchestratorInitSessionResponse struct {
@@ -693,14 +705,33 @@ func (b *acpBridge) handleOrchestratorInitSessionCommand(conn net.Conn, message 
 		}
 		b.hostPermissionPolicyBySession[sessionID] = policy
 		b.hostAutoApproveBySession[sessionID] = policy == acpPermissionPolicyYolo
+		if policy == acpPermissionPolicyReadOnly {
+			if b.hostReadOnlyAutoApproveReadsBySession == nil {
+				b.hostReadOnlyAutoApproveReadsBySession = map[string]bool{}
+			}
+			b.hostReadOnlyAutoApproveReadsBySession[sessionID] = req.ReadOnlyAutoApproveReads
+		} else if b.hostReadOnlyAutoApproveReadsBySession != nil {
+			delete(b.hostReadOnlyAutoApproveReadsBySession, sessionID)
+		}
 		if b.sessionID == "" || b.sessionID == sessionID {
 			b.hostPermissionPolicy = policy
 			b.hostAutoApprove = policy == acpPermissionPolicyYolo
+			b.hostReadOnlyAutoApproveReads = policy == acpPermissionPolicyReadOnly && req.ReadOnlyAutoApproveReads
 		}
 		b.mu.Unlock()
 	}
 
 	if opts.hasOptionSwitches() {
+		if policy := normalizeAcpPermissionPolicy(req.PermissionPolicy); policy == acpPermissionPolicyReadOnly {
+			if err := b.validateOrchestratorOptionsForPolicy(sessionID, opts, policy); err != nil {
+				_ = writeAcpWireFrame(conn, acpWireMessage{
+					Version: acpBridgeProtocolVersion,
+					Type:    "error",
+					Error:   err.Error(),
+				})
+				return
+			}
+		}
 		if err := b.applyOrchestratorSessionOptions(ctx, sessionID, opts); err != nil {
 			_ = writeAcpWireFrame(conn, acpWireMessage{
 				Version: acpBridgeProtocolVersion,
@@ -741,6 +772,70 @@ func (b *acpBridge) handleOrchestratorInitSessionCommand(conn net.Conn, message 
 	})
 }
 
+func (b *acpBridge) validateOrchestratorOptionsForPolicy(
+	sessionID string,
+	opts handoffTurnOptions,
+	allowedPolicy string,
+) error {
+	b.mu.Lock()
+	label := cmp.Or(strings.TrimSpace(b.provider), "agent")
+	curOpts := b.sessionOptions[sessionID].clone()
+	b.mu.Unlock()
+
+	if opts.mode != "" {
+		spec := curOpts.modeSpec()
+		targetID, problem := resolveHandoffSelectOption(label, "mode", "modes", spec.options, opts.mode)
+		if problem != "" {
+			return errors.New(problem)
+		}
+		if handoffModeValueExceedsPolicy(spec, targetID, allowedPolicy) {
+			return fmt.Errorf("cannot switch %s to mode %q because it exceeds this window's permission policy",
+				label, handoffClip(targetID, handoffMaxModelLabelClip))
+		}
+	}
+	if len(opts.configOptions) > 0 {
+		keys := make([]string, 0, len(opts.configOptions))
+		for k := range opts.configOptions {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			val := opts.configOptions[key]
+			opt, ambiguous := curOpts.findConfigOption(key)
+			if len(ambiguous) > 1 {
+				names := make([]string, 0, len(ambiguous))
+				for _, a := range ambiguous {
+					names = append(names, a.id)
+				}
+				return fmt.Errorf("config option %q is ambiguous (%s); pass the exact id", key, strings.Join(names, ", "))
+			}
+			if opt == nil {
+				continue
+			}
+			switch opt.kind {
+			case "boolean":
+				if bVal, ok := val.(bool); ok && handoffConfigOptionValueExceedsPolicy(*opt, bVal, allowedPolicy) {
+					return fmt.Errorf("cannot set %s config option %q to %t because it exceeds this window's permission policy",
+						label, handoffClip(opt.id, handoffMaxModelLabelClip), bVal)
+				}
+			case "select":
+				if sVal, ok := val.(string); ok {
+					spec := handoffSelectSpec{optionID: opt.id, current: opt.currentStr, options: opt.options}
+					targetID, problem := resolveHandoffSelectOption(label, opt.id, opt.id+" values", spec.options, sVal)
+					if problem != "" {
+						return errors.New(problem)
+					}
+					if handoffConfigOptionValueExceedsPolicy(*opt, targetID, allowedPolicy) {
+						return fmt.Errorf("cannot set %s config option %q to %q because it exceeds this window's permission policy",
+							label, handoffClip(opt.id, handoffMaxModelLabelClip), handoffClip(targetID, handoffMaxModelLabelClip))
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (b *acpBridge) applyOrchestratorInheritedPermissions(
 	ctx context.Context,
 	sessionID string,
@@ -766,7 +861,7 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 		if explicitConfigIDs[opt.id] {
 			continue
 		}
-		if explicitMode && isHandoffPermissionModeOption(opt) {
+		if explicitMode && isHandoffModeSelectOption(opt) {
 			continue
 		}
 		desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
@@ -774,7 +869,7 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 			continue
 		}
 		currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
-		isDowngrade := acpPermissionPolicyRank(currentPolicy) > targetRank
+		isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
 		switch opt.kind {
 		case "boolean":
 			if opt.hasBool && opt.currentBool == desired.(bool) {
@@ -799,7 +894,7 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 	if !explicitMode && modeSpec.optionID == "" && modeSpec.hasLegacy {
 		if desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy); ok && desiredMode != modeSpec.current {
 			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
-			isDowngrade := acpPermissionPolicyRank(currentPolicy) > targetRank
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
 			err := b.applyOrchestratorSessionOptions(ctx, sessionID, handoffTurnOptions{
 				mode: desiredMode,
 			})

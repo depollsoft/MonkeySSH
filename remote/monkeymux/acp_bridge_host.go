@@ -562,6 +562,216 @@ func (b *acpBridge) hostPermissionPolicyForSessionLocked(sessionID string) strin
 	return ""
 }
 
+func (b *acpBridge) hostReadOnlyAutoApproveReadsForSessionLocked(sessionID string) bool {
+	seen := map[string]bool{}
+	for current := sessionID; current != "" && !seen[current]; {
+		seen[current] = true
+		if enabled, ok := b.hostReadOnlyAutoApproveReadsBySession[current]; ok {
+			return enabled
+		}
+		parent := b.childParentLocked(current)
+		if parent == "" {
+			parent = b.rootSessionIDLocked(current)
+		}
+		current = parent
+	}
+	return b.hostReadOnlyAutoApproveReads
+}
+
+type acpHostTrackedToolCall struct {
+	kind               string
+	hasNonReadKind     bool
+	hasMutationContent bool
+}
+
+type acpHostPermissionDecision int
+
+const (
+	acpHostPermissionRelay acpHostPermissionDecision = iota
+	acpHostPermissionApprove
+	acpHostPermissionDeny
+)
+
+const acpHostMaxTrackedToolCallMeta = 512
+
+func isAcpReadToolKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "read", "search", "think":
+		return true
+	default:
+		return false
+	}
+}
+
+func acpContentContainsMutation(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return false
+	}
+	checkOne := func(item json.RawMessage) bool {
+		var obj struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(item, &obj) != nil {
+			return true
+		}
+		switch strings.ToLower(strings.TrimSpace(obj.Type)) {
+		case "content", "terminal":
+			return false
+		default:
+			// "diff", "session_reference", or unknown content fails closed.
+			return true
+		}
+	}
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if json.Unmarshal(trimmed, &items) != nil {
+			return true
+		}
+		for _, item := range items {
+			if checkOne(item) {
+				return true
+			}
+		}
+		return false
+	}
+	return checkOne(trimmed)
+}
+
+func (b *acpBridge) observeHostToolCallUpdateLocked(sessionID, kind string, params json.RawMessage) {
+	if sessionID == "" || len(params) == 0 {
+		return
+	}
+	var payload struct {
+		Update struct {
+			ToolCallID json.RawMessage `json:"toolCallId"`
+			Kind       string          `json:"kind"`
+			Content    json.RawMessage `json:"content"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &payload) != nil {
+		return
+	}
+	toolCallID := acpJSONIdentifier(payload.Update.ToolCallID)
+	if toolCallID == "" {
+		return
+	}
+	key := sessionID + "\x00" + toolCallID
+	if b.hostToolCalls == nil {
+		b.hostToolCalls = map[string]acpHostTrackedToolCall{}
+	}
+	entry, exists := b.hostToolCalls[key]
+	if toolKind := strings.TrimSpace(payload.Update.Kind); toolKind != "" {
+		entry.kind = toolKind
+		if !isAcpReadToolKind(toolKind) {
+			entry.hasNonReadKind = true
+		}
+	}
+	if acpContentContainsMutation(payload.Update.Content) {
+		entry.hasMutationContent = true
+	}
+	b.hostToolCalls[key] = entry
+	if !exists {
+		b.hostToolCallOrder = append(b.hostToolCallOrder, key)
+		for len(b.hostToolCallOrder) > acpHostMaxTrackedToolCallMeta {
+			oldest := b.hostToolCallOrder[0]
+			b.hostToolCallOrder = b.hostToolCallOrder[1:]
+			delete(b.hostToolCalls, oldest)
+		}
+	}
+}
+
+func (b *acpBridge) acpIsReadOnlyPermissionRequestLocked(sessionID string, requestParams json.RawMessage) bool {
+	if acpIsInteractionPermission(requestParams) {
+		return false
+	}
+	var params struct {
+		ToolCall *struct {
+			ToolCallID json.RawMessage `json:"toolCallId"`
+			Kind       string          `json:"kind"`
+			Content    json.RawMessage `json:"content"`
+		} `json:"toolCall"`
+		Subject *struct {
+			Type     string `json:"type"`
+			ToolCall *struct {
+				ToolCallID json.RawMessage `json:"toolCallId"`
+				Kind       string          `json:"kind"`
+				Content    json.RawMessage `json:"content"`
+			} `json:"toolCall"`
+		} `json:"subject"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil {
+		return false
+	}
+	if params.Subject != nil {
+		subjectType := strings.ToLower(strings.TrimSpace(params.Subject.Type))
+		if subjectType != "" && subjectType != "tool_call" {
+			return false
+		}
+	}
+	var requestKind string
+	var hasMutationContent bool
+	if params.ToolCall != nil {
+		requestKind = strings.TrimSpace(params.ToolCall.Kind)
+		if acpContentContainsMutation(params.ToolCall.Content) {
+			hasMutationContent = true
+		}
+	}
+	if params.Subject != nil && params.Subject.ToolCall != nil {
+		subjKind := strings.TrimSpace(params.Subject.ToolCall.Kind)
+		if subjKind != "" {
+			if requestKind != "" && !strings.EqualFold(requestKind, subjKind) {
+				return false
+			}
+			if requestKind == "" {
+				requestKind = subjKind
+			}
+		}
+		if acpContentContainsMutation(params.Subject.ToolCall.Content) {
+			hasMutationContent = true
+		}
+	}
+	if hasMutationContent {
+		return false
+	}
+	if requestKind != "" && !isAcpReadToolKind(requestKind) {
+		return false
+	}
+	toolCallID := acpPermissionToolCallID(requestParams)
+	var tracked acpHostTrackedToolCall
+	if sessionID != "" && toolCallID != "" && b.hostToolCalls != nil {
+		tracked = b.hostToolCalls[sessionID+"\x00"+toolCallID]
+	}
+	if tracked.hasNonReadKind || tracked.hasMutationContent {
+		return false
+	}
+	resolvedKind := requestKind
+	if resolvedKind == "" {
+		resolvedKind = tracked.kind
+	}
+	return isAcpReadToolKind(resolvedKind)
+}
+
+func (b *acpBridge) hostPermissionDecisionForSessionLocked(sessionID string, requestParams json.RawMessage) acpHostPermissionDecision {
+	policy := b.hostPermissionPolicyForSessionLocked(sessionID)
+	if policy == acpPermissionPolicyReadOnly {
+		if acpIsInteractionPermission(requestParams) {
+			return acpHostPermissionRelay
+		}
+		if b.acpIsReadOnlyPermissionRequestLocked(sessionID, requestParams) {
+			if b.hostReadOnlyAutoApproveReadsForSessionLocked(sessionID) {
+				return acpHostPermissionApprove
+			}
+			return acpHostPermissionRelay
+		}
+		return acpHostPermissionDeny
+	}
+	if b.hostAutoApproveForSessionLocked(sessionID) {
+		return acpHostPermissionApprove
+	}
+	return acpHostPermissionRelay
+}
+
 // hostPrompt sends text to sessionID as a prompt once the session is idle,
 // and waits for the turn to end. Attached clients are told about the prompt.
 func (b *acpBridge) hostPrompt(ctx context.Context, sessionID string, text string) (acpHostTurnResult, error) {
@@ -911,6 +1121,27 @@ func acpAllowOnceOption(requestParams json.RawMessage) string {
 	return ""
 }
 
+// acpRejectOnceOption returns the reject-once option of a permission request,
+// or nothing when none is offered. Never picks reject_always so a persistent
+// provider deny cannot outlive a session's read-only limit.
+func acpRejectOnceOption(requestParams json.RawMessage) string {
+	var params struct {
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Kind     string `json:"kind"`
+		} `json:"options"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil {
+		return ""
+	}
+	for _, option := range params.Options {
+		if option.Kind == "reject_once" && option.OptionID != "" {
+			return option.OptionID
+		}
+	}
+	return ""
+}
+
 // hostApprovePermission answers a permission request the way the app does
 // for a session that approves on its own: with the request's allow-once
 // option. Interaction questions (interaction_*) and requests without an
@@ -923,6 +1154,20 @@ func (b *acpBridge) hostApprovePermission(request acpEnvelope) {
 	}
 	b.hostAnswer(request.ID, "result", map[string]any{
 		"outcome": map[string]string{"outcome": "selected", "optionId": option},
+	})
+}
+
+// hostDenyPermission rejects a permission request automatically under a
+// readOnly policy, picking reject_once when offered or cancelling otherwise.
+func (b *acpBridge) hostDenyPermission(request acpEnvelope) {
+	if option := acpRejectOnceOption(request.Params); option != "" {
+		b.hostAnswer(request.ID, "result", map[string]any{
+			"outcome": map[string]string{"outcome": "selected", "optionId": option},
+		})
+		return
+	}
+	b.hostAnswer(request.ID, "result", map[string]any{
+		"outcome": map[string]string{"outcome": "cancelled"},
 	})
 }
 
@@ -983,6 +1228,9 @@ type acpHostRelayFrame struct {
 	cancelled string
 	// approving is set for a permission request the bridge answers itself.
 	approving bool
+	// denying is set for a permission request the bridge denies itself under
+	// a readOnly permission policy.
+	denying bool
 }
 
 // acpHostRelayIDPrefix starts the id of every request a bridge publishes for

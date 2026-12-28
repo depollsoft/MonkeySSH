@@ -6,14 +6,16 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if got := normalizeAcpPermissionPolicy(" autoAcceptEdits "); got != acpPermissionPolicyAutoAcceptEdits {
 		t.Fatalf("normalize autoAcceptEdits = %q", got)
 	}
-	if !validAcpPermissionPolicy("") || !validAcpPermissionPolicy("ask") ||
+	if !validAcpPermissionPolicy("") || !validAcpPermissionPolicy("readOnly") ||
+		!validAcpPermissionPolicy("ask") ||
 		!validAcpPermissionPolicy("autoAcceptEdits") || !validAcpPermissionPolicy("yolo") {
 		t.Fatal("expected valid permission policies to pass")
 	}
 	if validAcpPermissionPolicy("super-yolo") {
 		t.Fatal("expected unknown policy to be invalid")
 	}
-	if !(acpPermissionPolicyRank("ask") < acpPermissionPolicyRank("autoAcceptEdits") &&
+	if !(acpPermissionPolicyRank("readOnly") < acpPermissionPolicyRank("ask") &&
+		acpPermissionPolicyRank("ask") < acpPermissionPolicyRank("autoAcceptEdits") &&
 		acpPermissionPolicyRank("autoAcceptEdits") < acpPermissionPolicyRank("yolo")) {
 		t.Fatal("unexpected policy rank ordering")
 	}
@@ -155,6 +157,58 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if _, ok := selectHandoffPermissionOptionValue(sandboxBool, acpPermissionPolicyYolo); ok {
 		t.Fatal("unknown polarity boolean option must not be mutated")
 	}
+
+	// Read-only selection across Claude, Codex, OpenCode workflow modes, sandbox, and dedicated options.
+	if got, ok := selectHandoffPermissionOptionValue(claudeMode, acpPermissionPolicyReadOnly); !ok || got != "plan" {
+		t.Fatalf("Claude readOnly = (%v, %v), want plan", got, ok)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(codexMode, acpPermissionPolicyReadOnly); !ok || got != "read-only" {
+		t.Fatalf("Codex readOnly = (%v, %v), want read-only", got, ok)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(workflowMode, acpPermissionPolicyReadOnly); !ok || got != "plan" {
+		t.Fatalf("workflow mode readOnly = (%v, %v), want plan", got, ok)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(approvalOpt, acpPermissionPolicyReadOnly); !ok || got != "on-request" {
+		t.Fatalf("approval_policy readOnly = (%v, %v), want on-request", got, ok)
+	}
+	sandboxSelect := handoffConfigOption{
+		id:         "sandbox",
+		name:       "Sandbox",
+		kind:       "select",
+		currentStr: "workspace-write",
+		options: []handoffModelOption{
+			{id: "read-only", name: "Read Only"},
+			{id: "workspace-write", name: "Workspace Write"},
+			{id: "danger-full-access", name: "Full Access"},
+		},
+	}
+	if got, ok := selectHandoffPermissionOptionValue(sandboxSelect, acpPermissionPolicyReadOnly); !ok || got != "read-only" {
+		t.Fatalf("sandbox select readOnly = (%v, %v), want read-only", got, ok)
+	}
+	if _, ok := selectHandoffPermissionOptionValue(sandboxSelect, acpPermissionPolicyYolo); ok {
+		t.Fatal("sandbox select should not be mutated on yolo")
+	}
+	if !handoffConfigOptionValueExceedsPolicy(sandboxSelect, "workspace-write", acpPermissionPolicyReadOnly) {
+		t.Fatal("workspace-write sandbox must exceed readOnly")
+	}
+	if handoffConfigOptionValueExceedsPolicy(sandboxSelect, "read-only", acpPermissionPolicyReadOnly) {
+		t.Fatal("read-only sandbox must be allowed under readOnly")
+	}
+	if !handoffConfigOptionValueExceedsPolicy(workflowMode, "code", acpPermissionPolicyReadOnly) {
+		t.Fatal("code workflow mode must exceed readOnly when plan is available")
+	}
+	if handoffConfigOptionValueExceedsPolicy(workflowMode, "plan", acpPermissionPolicyReadOnly) {
+		t.Fatal("plan workflow mode must be allowed under readOnly")
+	}
+	if got := effectiveOrchestratorPermissionPolicy(acpPermissionPolicyReadOnly, &orchestratorAcpOptionsSnapshot{
+		Mode: "default",
+		AvailableModes: []orchestratorAcpOptionChoice{
+			{ID: "default"},
+			{ID: "bypassPermissions"},
+		},
+	}); got != acpPermissionPolicyReadOnly {
+		t.Fatalf("effectiveOrchestratorPermissionPolicy(readOnly) = %q, want readOnly", got)
+	}
 }
 
 func TestIsCommandLineYoloForAgent(t *testing.T) {
@@ -176,6 +230,9 @@ func TestIsCommandLineYoloForAgent(t *testing.T) {
 		{tool: "claude", argv: []string{"git", "push", "--force"}, want: false},
 		{tool: "opencode", cmd: `OPENCODE_PERMISSION='{"*":"allow"}' opencode`, want: true},
 		{tool: "opencode", env: []string{`OPENCODE_PERMISSION={"*":"allow"}`}, want: true},
+		{tool: "opencode", env: []string{`OPENCODE_PERMISSION={"*":"ask","edit":"allow"}`}, want: false},
+		{tool: "opencode", env: []string{`OPENCODE_PERMISSION={"*":"allow","bash":"ask"}`}, want: false},
+		{tool: "opencode", cmd: `OPENCODE_PERMISSION='{"*":"ask"}' opencode /tmp/allow`, want: false},
 		{tool: "opencode", cmd: "opencode --auto", want: true},
 		{tool: "opencode", cmd: "opencode", want: false},
 		{tool: "", cmd: "claude --dangerously-skip-permissions", want: false},
@@ -185,5 +242,32 @@ func TestIsCommandLineYoloForAgent(t *testing.T) {
 			t.Errorf("isCommandLineYoloForAgent(%q, %q, %v, %v) = %v, want %v",
 				tc.tool, tc.cmd, tc.argv, tc.env, got, tc.want)
 		}
+	}
+}
+
+func TestIsCommandLineReadOnlyForAgent(t *testing.T) {
+	if !isCommandLineReadOnlyForAgent("claude", "claude --permission-mode plan", nil, nil) {
+		t.Fatal("expected claude --permission-mode plan to be read-only")
+	}
+	if !isCommandLineReadOnlyForAgent("codex", "", []string{"codex", "--sandbox", "read-only"}, nil) {
+		t.Fatal("expected codex --sandbox read-only to be read-only")
+	}
+	if !isCommandLineReadOnlyForAgent("codex", "", []string{"codex", "-s=read-only"}, nil) {
+		t.Fatal("expected codex -s=read-only to be read-only")
+	}
+	if isCommandLineReadOnlyForAgent("claude", "claude --permission-mode plan --dangerously-skip-permissions", nil, nil) {
+		t.Fatal("YOLO flag must override read-only detection")
+	}
+	if !hasReadOnlyLaunchConflict("codex", []string{"--sandbox", "workspace-write"}, nil) {
+		t.Fatal("expected workspace-write conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("claude", []string{"--permission-mode", "acceptEdits"}, nil) {
+		t.Fatal("expected acceptEdits conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"allow"}`}) {
+		t.Fatal("expected OPENCODE_PERMISSION allow-all conflict under read_only")
+	}
+	if hasReadOnlyLaunchConflict("codex", []string{"--sandbox", "read-only"}, nil) {
+		t.Fatal("read-only sandbox must not conflict with read_only")
 	}
 }

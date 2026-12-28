@@ -607,7 +607,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
-				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode)
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode, request.ReadOnlyAutoApproveReads)
 				if disableChildOrchestrator {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}
@@ -702,7 +702,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
-				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode)
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode, request.ReadOnlyAutoApproveReads)
 				if disableChildOrchestrator {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}

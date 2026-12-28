@@ -496,6 +496,16 @@ type acpBridge struct {
 	hostAutoApproveBySession      map[string]bool
 	hostPermissionPolicy          string
 	hostPermissionPolicyBySession map[string]string
+	hostSessionScopedPolicy       bool
+	// hostReadOnlyAutoApproveReads allows a readOnly bridge whose parent is in
+	// YOLO mode to auto-approve verified read/search/think permission requests
+	// while still denying all non-read requests.
+	hostReadOnlyAutoApproveReads          bool
+	hostReadOnlyAutoApproveReadsBySession map[string]bool
+	// hostToolCalls tracks bounded per-(session, toolCallId) tool kinds and
+	// mutation indicators for fail-closed readOnly permission evaluation.
+	hostToolCalls     map[string]acpHostTrackedToolCall
+	hostToolCallOrder []string
 	// hostRelay, on a bridge another bridge drives, is given each frame its
 	// provider wrote once this bridge has handled it.
 	hostRelay func(acpHostRelayFrame)
@@ -2251,7 +2261,7 @@ func parseAcpChildMonkeySSHMetaWithClear(raw json.RawMessage) (meta acpChildMonk
 		Model:            modelText,
 		DefaultModel:     parsed.MonkeySSH.DefaultModel,
 	}
-	if m.PermissionPolicy != "ask" {
+	if m.PermissionPolicy != acpPermissionPolicyAsk && m.PermissionPolicy != acpPermissionPolicyReadOnly {
 		m.PermissionPolicy = ""
 	}
 	clip := func(s string, max int) string {
@@ -2339,7 +2349,10 @@ func mergeAcpChildRetainedMeta(existing, incoming json.RawMessage) json.RawMessa
 		return marshalAcpChildMonkeySSHMeta(next)
 	}
 	if next.PermissionPolicy != "" {
-		prev.PermissionPolicy = next.PermissionPolicy
+		if prev.PermissionPolicy == "" ||
+			acpPermissionPolicyRank(next.PermissionPolicy) < acpPermissionPolicyRank(prev.PermissionPolicy) {
+			prev.PermissionPolicy = next.PermissionPolicy
+		}
 	}
 	if next.Agent != "" {
 		prev.Agent = next.Agent
@@ -3243,6 +3256,7 @@ func (b *acpBridge) publishRouted(
 	providerResponseID := ""
 	cancelledID := ""
 	hostApprove := false
+	hostDeny := false
 	var envelope acpEnvelope
 	if eventType == "output" && !notice {
 		envelope, cancelledID = parseAcpProviderOutput(data)
@@ -3385,8 +3399,14 @@ func (b *acpBridge) publishRouted(
 				b.push.attention[pendingID] = request
 			}
 		}
-		hostApprove = b.hostAutoApproveForSessionLocked(acpSessionID(envelope.Params)) &&
-			envelope.method == acpPermissionRequestMethod
+		if envelope.method == acpPermissionRequestMethod {
+			switch b.hostPermissionDecisionForSessionLocked(acpSessionID(envelope.Params), envelope.Params) {
+			case acpHostPermissionApprove:
+				hostApprove = true
+			case acpHostPermissionDeny:
+				hostDeny = true
+			}
+		}
 		// A reused id names a new request; only an older one was cancelled.
 		b.forgetCancelledRequestLocked(pendingID)
 		if acpBroadcastRequestMethod(envelope.method) {
@@ -3661,6 +3681,10 @@ func (b *acpBridge) publishRouted(
 			}
 		}
 		b.appendTranscriptLocked(transcriptKind, transcriptSession, message.Sequence, data)
+		if eventType == "output" && !notice &&
+			(transcriptKind == "tool_call" || transcriptKind == "tool_call_update" || transcriptKind == "tool_call_content_chunk") {
+			b.observeHostToolCallUpdateLocked(transcriptSession, transcriptKind, envelope.Params)
+		}
 		if turn := b.hostTurns[transcriptSession]; turn != nil {
 			turn.observe(transcriptKind, data)
 		}
@@ -3702,7 +3726,7 @@ func (b *acpBridge) publishRouted(
 		hostWaiter <- envelope
 	}
 	if hostRelay != nil {
-		hostRelay(acpHostRelayFrame{envelope: envelope, data: data, cancelled: cancelledID, approving: hostApprove})
+		hostRelay(acpHostRelayFrame{envelope: envelope, data: data, cancelled: cancelledID, approving: hostApprove, denying: hostDeny})
 	}
 	if hostReplayLoad != "" {
 		if child := b.handoffChildStartedBy(transcriptSession, data); child != "" {
@@ -3712,7 +3736,9 @@ func (b *acpBridge) publishRouted(
 	if loadFinished {
 		b.handoffLoadFinished(loadedSession)
 	}
-	if hostApprove {
+	if hostDeny {
+		go b.hostDenyPermission(envelope)
+	} else if hostApprove {
 		// Answering writes to the provider, which must never block the
 		// reader of its output.
 		go b.hostApprovePermission(envelope)

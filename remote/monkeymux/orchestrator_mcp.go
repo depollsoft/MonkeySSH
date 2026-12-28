@@ -1217,7 +1217,11 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			},
 			"yolo": map[string]any{
 				"type":        "boolean",
-				"description": "When launching `agent`, enable or disable auto-approve permissions. Omit to inherit from your current session.",
+				"description": "When launching `agent`, enable or disable auto-approve permissions. Omit to inherit from your current session. Cannot be combined with `read_only: true`.",
+			},
+			"read_only": map[string]any{
+				"type":        "boolean",
+				"description": "When launching `agent`, restrict the window to read-only permissions (disables auto-approve, applies read-only CLI flags when supported, and defaults `orchestrator_mcp` to false). Omit to inherit from your current session. Cannot be combined with `yolo: true`.",
 			},
 			"resume_session": map[string]any{
 				"type":        "string",
@@ -1373,7 +1377,11 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			},
 			"yolo": map[string]any{
 				"type":        "boolean",
-				"description": "When launching `agent`, enable or disable auto-approve permissions (CLI flags for terminal windows, and bridge/provider permissions for `kind: \"acp\"`). Omit to inherit from your current session.",
+				"description": "When launching `agent`, enable or disable auto-approve permissions (CLI flags for terminal windows, and bridge/provider permissions for `kind: \"acp\"`). Omit to inherit from your current session. Cannot be combined with `read_only: true`.",
+			},
+			"read_only": map[string]any{
+				"type":        "boolean",
+				"description": "When launching `agent`, restrict the window to read-only permissions (selects a read-only/plan mode and denies non-read permission requests for `kind: \"acp\"`, applies read-only CLI flags when supported for terminal windows, and defaults `orchestrator_mcp` to false). Omit to inherit from your current session. Cannot be combined with `yolo: true`.",
 			},
 			"resume_session": map[string]any{
 				"type":        "string",

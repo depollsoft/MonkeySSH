@@ -773,12 +773,14 @@ type controlMessage struct {
 
 	// StartInYoloMode applies YOLO flags when restarting a terminal agent
 	// window (window-restart). PermissionPolicy sets the initial ACP bridge
-	// permission policy ("ask", "autoAcceptEdits", or "yolo"). ReplaceBridgeID
-	// swaps an existing native ACP bridge window in place without dropping the
-	// workspace window count.
-	StartInYoloMode  bool   `json:"startInYoloMode,omitempty"`
-	PermissionPolicy string `json:"permissionPolicy,omitempty"`
-	ReplaceBridgeID  string `json:"replaceBridgeId,omitempty"`
+	// permission policy ("readOnly", "ask", "autoAcceptEdits", or "yolo").
+	// ReplaceBridgeID swaps an existing native ACP bridge window in place
+	// without dropping the workspace window count.
+	StartInYoloMode          bool   `json:"startInYoloMode,omitempty"`
+	StartInReadOnlyMode      bool   `json:"startInReadOnlyMode,omitempty"`
+	PermissionPolicy         string `json:"permissionPolicy,omitempty"`
+	ReadOnlyAutoApproveReads bool   `json:"readOnlyAutoApproveReads,omitempty"`
+	ReplaceBridgeID          string `json:"replaceBridgeId,omitempty"`
 	// ResumeSessionID names the session a start_acp_bridge is for, so two
 	// clients do not each start an agent for it; see acp_session_claim.go.
 	ResumeSessionID string `json:"resumeSessionId,omitempty"`
@@ -852,6 +854,7 @@ type windowSnapshot struct {
 	AgentTool                 string `json:"agentTool,omitempty"`
 	AgentToolConfirmed        bool   `json:"agentToolConfirmed,omitempty"`
 	AgentYolo                 bool   `json:"agentYolo,omitempty"`
+	AgentReadOnly             bool   `json:"agentReadOnly,omitempty"`
 	AgentModelProvider        string `json:"agentModelProvider,omitempty"`
 	AgentSessionID            string `json:"agentSessionId,omitempty"`
 	AgentSessionDir           string `json:"agentSessionDir,omitempty"`
@@ -1150,6 +1153,7 @@ type muxWindow struct {
 	agentTool                 string
 	agentToolConfirmed        bool
 	agentYolo                 bool
+	agentReadOnly             bool
 	agentModelProvider        string
 	agentSessionID            string
 	agentSessionDir           string
@@ -5949,6 +5953,7 @@ type createWindowOptions struct {
 	agentTool                  string
 	agentToolConfirmed         bool
 	agentYolo                  bool
+	agentReadOnly              bool
 	agentSessionID             string
 	agentSessionDir            string
 	agentSessionPath           string
@@ -6102,6 +6107,8 @@ func (s *muxServer) createWindowWithStarter(
 	agentTool, agentToolConfirmed := newWindowAgentTool(options, name)
 	agentYolo := options.agentYolo ||
 		(agentTool != "" && isCommandLineYoloForAgent(agentTool, options.command, options.args, options.env))
+	agentReadOnly := !agentYolo && (options.agentReadOnly ||
+		(agentTool != "" && isCommandLineReadOnlyForAgent(agentTool, options.command, options.args, options.env)))
 	// Keep agent windows open when the agent exits abnormally right after
 	// launching, so a fast startup failure (for example a locked macOS login
 	// keychain that makes cursor-agent print an error and exit immediately)
@@ -6247,6 +6254,7 @@ func (s *muxServer) createWindowWithStarter(
 		agentTool:                  agentTool,
 		agentToolConfirmed:         agentToolConfirmed,
 		agentYolo:                  agentYolo,
+		agentReadOnly:              agentReadOnly,
 		agentSessionID:             options.agentSessionID,
 		agentSessionDir:            options.agentSessionDir,
 		agentSessionPath:           options.agentSessionPath,
@@ -10026,6 +10034,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			args:            request.Args,
 			env:             request.Env,
 			agentYolo:       request.StartInYoloMode,
+			agentReadOnly:   request.StartInReadOnlyMode,
 			background:      request.Background,
 			orchestratorMcp: request.OrchestratorMcp,
 		}
@@ -10722,7 +10731,12 @@ func startAcpBridgeWithAbort(
 	return nil, errors.New("ACP bridge did not start")
 }
 
-func applyInitialAcpBridgePermissionPolicy(bridge *acpBridge, rawPolicy string, startInYoloMode bool) {
+func applyInitialAcpBridgePermissionPolicy(
+	bridge *acpBridge,
+	rawPolicy string,
+	startInYoloMode bool,
+	readOnlyAutoApproveReads bool,
+) {
 	policy := normalizeAcpPermissionPolicy(rawPolicy)
 	if policy == "" && startInYoloMode {
 		policy = acpPermissionPolicyYolo
@@ -10733,6 +10747,7 @@ func applyInitialAcpBridgePermissionPolicy(bridge *acpBridge, rawPolicy string, 
 	bridge.mu.Lock()
 	bridge.hostPermissionPolicy = policy
 	bridge.hostAutoApprove = policy == acpPermissionPolicyYolo
+	bridge.hostReadOnlyAutoApproveReads = policy == acpPermissionPolicyReadOnly && readOnlyAutoApproveReads
 	bridge.mu.Unlock()
 }
 
@@ -10819,7 +10834,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
-				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode)
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode, request.ReadOnlyAutoApproveReads)
 				if request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}
@@ -11282,6 +11297,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		AgentTool:                  window.agentToolLocked(),
 		AgentToolConfirmed:         window.agentToolConfirmedLocked(),
 		AgentYolo:                  window.agentYolo,
+		AgentReadOnly:              window.agentReadOnly,
 		AgentModelProvider:         window.agentModelProvider,
 		AgentSessionID:             window.agentSessionID,
 		AgentSessionDir:            window.agentSessionDir,
@@ -19040,6 +19056,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	existingCommand := w.foregroundCommand
 	existingAgent := w.foregroundAgent
 	existingAgentYolo := w.agentYolo
+	existingAgentReadOnly := w.agentReadOnly
 	s.mu.Unlock()
 
 	command := existingCommand
@@ -19059,9 +19076,13 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		tool = firstNonEmptyString(agentToolFromCommandName(command), fallbackTool)
 	}
 	probedYolo := false
-	if bridgeID == "" && tool != "" && pgrp > 0 && needCommandLookup && !existingAgentYolo {
-		if argv := processCommandLineForRestore(pgrp); isCommandLineYoloForAgent(tool, "", argv, nil) {
+	probedReadOnly := false
+	if bridgeID == "" && tool != "" && pgrp > 0 && needCommandLookup && (!existingAgentYolo || !existingAgentReadOnly) {
+		argv := processCommandLineForRestore(pgrp)
+		if !existingAgentYolo && isCommandLineYoloForAgent(tool, "", argv, nil) {
 			probedYolo = true
+		} else if !existingAgentYolo && !existingAgentReadOnly && isCommandLineReadOnlyForAgent(tool, "", argv, nil) {
+			probedReadOnly = true
 		}
 	}
 	versionTool := tool
@@ -19166,10 +19187,14 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		w.resetWheelGovernorIfInactiveLocked()
 		if bridgeID == "" && isShellCommandName(command) {
 			w.agentYolo = false
+			w.agentReadOnly = false
 		}
 	}
 	if bridgeID == "" && probedYolo {
 		w.agentYolo = true
+		w.agentReadOnly = false
+	} else if bridgeID == "" && probedReadOnly && !w.agentYolo {
+		w.agentReadOnly = true
 	}
 	if w.agentSessionPath == sessionPath && w.nativeAcpBridgeID == bridgeID &&
 		w.agentSessionID == boundSessionID && w.nativeAcpSessionID == knownNativeSessionID {

@@ -115,8 +115,8 @@ type handoffConfig struct {
 	// on its own. A handed-off chat gets the same and never more.
 	AutoApprove bool `json:"autoApprove"`
 	// PermissionPolicy carries the calling chat's granular permission policy
-	// ("ask", "autoAcceptEdits", or "yolo"). Older clients omit it and rely on
-	// AutoApprove.
+	// ("readOnly", "ask", "autoAcceptEdits", or "yolo"). Older clients omit it
+	// and rely on AutoApprove.
 	PermissionPolicy string `json:"permissionPolicy,omitempty"`
 	// SessionID scopes this policy and agent list to one session when forks
 	// share a bridge. Empty applies as the bridge default.
@@ -546,15 +546,6 @@ func (b *acpBridge) handleHandoffConnection(
 	}
 }
 
-func anyTrueBool(values map[string]bool) bool {
-	for _, v := range values {
-		if v {
-			return true
-		}
-	}
-	return false
-}
-
 // handleHandoffClientMessage takes the client's handoff messages, which are
 // for the bridge and never reach the provider.
 func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json.RawMessage) bool {
@@ -578,6 +569,12 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 			// permission downgrades so turning YOLO off stops auto-approval.
 			b.mu.Lock()
 			if message.Params.SessionID != "" {
+				if !b.hostSessionScopedPolicy {
+					b.hostSessionScopedPolicy = true
+					b.hostAutoApprove = false
+					b.hostPermissionPolicy = acpPermissionPolicyAsk
+					b.hostReadOnlyAutoApproveReads = false
+				}
 				if b.hostAutoApproveBySession == nil {
 					b.hostAutoApproveBySession = map[string]bool{}
 				}
@@ -586,17 +583,17 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 				}
 				b.hostAutoApproveBySession[message.Params.SessionID] = false
 				b.hostPermissionPolicyBySession[message.Params.SessionID] = effectivePolicy
-				if !anyTrueBool(b.hostAutoApproveBySession) {
-					b.hostAutoApprove = false
-					if b.hostPermissionPolicy == acpPermissionPolicyYolo {
-						b.hostPermissionPolicy = effectivePolicy
-					}
+				if b.hostReadOnlyAutoApproveReadsBySession != nil {
+					delete(b.hostReadOnlyAutoApproveReadsBySession, message.Params.SessionID)
 				}
 			} else {
+				b.hostSessionScopedPolicy = false
 				b.hostAutoApprove = false
 				b.hostAutoApproveBySession = nil
 				b.hostPermissionPolicy = effectivePolicy
 				b.hostPermissionPolicyBySession = nil
+				b.hostReadOnlyAutoApproveReads = false
+				b.hostReadOnlyAutoApproveReadsBySession = nil
 			}
 			b.mu.Unlock()
 			accepted = true
@@ -606,6 +603,12 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 			// orchestrator inheritance.
 			b.mu.Lock()
 			if message.Params.SessionID != "" {
+				if !b.hostSessionScopedPolicy {
+					b.hostSessionScopedPolicy = true
+					b.hostAutoApprove = false
+					b.hostPermissionPolicy = acpPermissionPolicyAsk
+					b.hostReadOnlyAutoApproveReads = false
+				}
 				if b.hostAutoApproveBySession == nil {
 					b.hostAutoApproveBySession = map[string]bool{}
 				}
@@ -615,8 +618,11 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 				b.hostAutoApproveBySession[message.Params.SessionID] = true
 				b.hostPermissionPolicyBySession[message.Params.SessionID] = effectivePolicy
 			} else {
+				b.hostSessionScopedPolicy = false
 				b.hostAutoApprove = true
 				b.hostPermissionPolicy = effectivePolicy
+				b.hostReadOnlyAutoApproveReads = false
+				b.hostReadOnlyAutoApproveReadsBySession = nil
 			}
 			b.mu.Unlock()
 			accepted = true
@@ -632,6 +638,15 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 		// when it is attached; the bridge does the same while it is away,
 		// so a result that arrives then does not strand the agent.
 		if config.SessionID != "" {
+			if !b.hostSessionScopedPolicy {
+				// Clear any launch-seeded bridge-wide YOLO fallback once the
+				// bridge tracks per-session policies so unrelated forks stay
+				// in Ask until configured.
+				b.hostSessionScopedPolicy = true
+				b.hostAutoApprove = false
+				b.hostPermissionPolicy = acpPermissionPolicyAsk
+				b.hostReadOnlyAutoApproveReads = false
+			}
 			if b.hostAutoApproveBySession == nil {
 				b.hostAutoApproveBySession = map[string]bool{}
 			}
@@ -640,15 +655,15 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 			}
 			b.hostAutoApproveBySession[config.SessionID] = autoApprove
 			b.hostPermissionPolicyBySession[config.SessionID] = effectivePolicy
-			if !autoApprove && !anyTrueBool(b.hostAutoApproveBySession) {
-				b.hostAutoApprove = false
-				if b.hostPermissionPolicy == acpPermissionPolicyYolo {
-					b.hostPermissionPolicy = effectivePolicy
-				}
+			if b.hostReadOnlyAutoApproveReadsBySession != nil {
+				delete(b.hostReadOnlyAutoApproveReadsBySession, config.SessionID)
 			}
 		} else {
+			b.hostSessionScopedPolicy = false
 			b.hostAutoApprove = autoApprove
 			b.hostPermissionPolicy = effectivePolicy
+			b.hostReadOnlyAutoApproveReads = false
+			b.hostReadOnlyAutoApproveReadsBySession = nil
 		}
 		state.mu.Lock()
 		first := state.config == nil
@@ -821,8 +836,10 @@ const handoffMcpInstructions = "MonkeySSH can hand work to other coding agents i
 	"Use these tools when the user asks for another agent or model by name, or wants a second opinion " +
 	"or an independent review from a different agent. Call " +
 	"list_agents before the first delegate_task. The user sees a handed-off agent working inside " +
-	"this conversation, like one of your subagents, and can stop it there. The other agent has the " +
-	"same permissions as this conversation, and only the user can approve what it asks for."
+	"this conversation, like one of your subagents, and can stop it there. The other agent inherits " +
+	"this conversation's permissions (never more), and only the user can approve what it asks for. " +
+	"Pass read_only: true on delegate_task when the task only needs to inspect or review without " +
+	"editing files or running mutating commands."
 
 func handoffObjectSchema(required []string, properties map[string]any) map[string]any {
 	return map[string]any{
@@ -944,7 +961,14 @@ var handoffMcpTools = []handoffMcpTool{
 				"type": "boolean",
 				"description": "Optional permission override. Pass false to require user approval " +
 					"even when this conversation auto-approves permissions. Cannot enable " +
-					"auto-approval when this conversation requires approval.",
+					"auto-approval when this conversation requires approval or when `read_only` is true.",
+			},
+			"read_only": map[string]any{
+				"type": "boolean",
+				"description": "Optional permission limit. Pass true to restrict this task to " +
+					"read-only access (disables YOLO launch flags, selects a read-only or plan " +
+					"mode when supported, and denies non-read permission requests). Cannot be " +
+					"combined with `auto_approve: true`.",
 			},
 			"timeout_seconds": handoffTimeoutSchema,
 			"wait_seconds":    handoffWaitSchema,

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"unicode"
 )
 
 const (
+	acpPermissionPolicyReadOnly        = "readOnly"
 	acpPermissionPolicyAsk             = "ask"
 	acpPermissionPolicyAutoAcceptEdits = "autoAcceptEdits"
 	acpPermissionPolicyYolo            = "yolo"
@@ -13,6 +15,8 @@ const (
 
 func normalizeAcpPermissionPolicy(raw string) string {
 	switch strings.TrimSpace(raw) {
+	case acpPermissionPolicyReadOnly:
+		return acpPermissionPolicyReadOnly
 	case acpPermissionPolicyAsk:
 		return acpPermissionPolicyAsk
 	case acpPermissionPolicyAutoAcceptEdits:
@@ -31,8 +35,12 @@ func validAcpPermissionPolicy(raw string) bool {
 func acpPermissionPolicyRank(policy string) int {
 	switch normalizeAcpPermissionPolicy(policy) {
 	case acpPermissionPolicyYolo:
-		return 2
+		return 4
 	case acpPermissionPolicyAutoAcceptEdits:
+		return 3
+	case acpPermissionPolicyAsk:
+		return 2
+	case acpPermissionPolicyReadOnly:
 		return 1
 	default:
 		return 0
@@ -305,6 +313,45 @@ func choicesCarryPermissions(choices []handoffModelOption) bool {
 	return false
 }
 
+func isHandoffReadOnlyPermissionToken(token string) bool {
+	return workflowReadOnlyPermissionTokens[token]
+}
+
+func isHandoffChoiceReadOnly(id, name string, checkName bool) bool {
+	if isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(id)) {
+		return true
+	}
+	if checkName && strings.TrimSpace(name) != "" {
+		return isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(name))
+	}
+	return false
+}
+
+func isHandoffSandboxSelectOption(opt handoffConfigOption) bool {
+	if opt.kind != "select" || len(opt.options) == 0 {
+		return false
+	}
+	if !strings.Contains(strings.ToLower(opt.id+" "+opt.name), "sandbox") {
+		return false
+	}
+	for _, c := range opt.options {
+		if normalizedAcpPermissionToken(c.id) == "readonly" ||
+			normalizedAcpPermissionToken(c.name) == "readonly" {
+			return true
+		}
+	}
+	return false
+}
+
+func modeChoicesHaveReadOnly(choices []handoffModelOption) bool {
+	for _, c := range choices {
+		if isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(c.id)) {
+			return true
+		}
+	}
+	return false
+}
+
 func isHandoffPermissionModeOption(opt handoffConfigOption) bool {
 	if isHandoffPermissionConfigOption(opt) || !isHandoffModeSelectOption(opt) {
 		return false
@@ -482,15 +529,17 @@ func pickHandoffPermissionChoice(
 	}
 
 	findWorkflowReadOnly := func() (string, bool) {
-		for _, c := range choices {
-			if workflowReadOnlyPermissionTokens[normalizedAcpPermissionToken(c.id)] {
-				return c.id, true
-			}
-		}
-		if dedicated {
+		for _, wanted := range []string{"readonly", "plan"} {
 			for _, c := range choices {
-				if strings.TrimSpace(c.name) != "" && workflowReadOnlyPermissionTokens[normalizedAcpPermissionToken(c.name)] {
+				if normalizedAcpPermissionToken(c.id) == wanted {
 					return c.id, true
+				}
+			}
+			if dedicated {
+				for _, c := range choices {
+					if strings.TrimSpace(c.name) != "" && normalizedAcpPermissionToken(c.name) == wanted {
+						return c.id, true
+					}
 				}
 			}
 		}
@@ -534,6 +583,14 @@ func pickHandoffPermissionChoice(
 			return findWorkflowReadOnly()
 		}
 		return "", false
+	case acpPermissionPolicyReadOnly:
+		if id, ok := findWorkflowReadOnly(); ok {
+			return id, true
+		}
+		if dedicated || choicesCarryPermissions(choices) {
+			return findInteractiveAsk()
+		}
+		return "", false
 	default:
 		return "", false
 	}
@@ -561,20 +618,135 @@ func selectHandoffPermissionOptionValue(opt handoffConfigOption, targetPolicy st
 		}
 	case "select":
 		dedicated := isHandoffPermissionConfigOption(opt)
-		if !dedicated && !isHandoffPermissionModeOption(opt) {
+		if dedicated {
+			return pickHandoffPermissionChoice(opt.options, opt.currentStr, true, targetPolicy)
+		}
+		if targetPolicy == acpPermissionPolicyReadOnly {
+			if isHandoffSandboxSelectOption(opt) {
+				return pickHandoffPermissionChoice(opt.options, opt.currentStr, true, targetPolicy)
+			}
+			if isHandoffModeSelectOption(opt) && (isHandoffPermissionModeOption(opt) || modeChoicesHaveReadOnly(opt.options)) {
+				return pickHandoffPermissionChoice(opt.options, opt.currentStr, false, targetPolicy)
+			}
 			return nil, false
 		}
-		return pickHandoffPermissionChoice(opt.options, opt.currentStr, dedicated, targetPolicy)
+		if !isHandoffPermissionModeOption(opt) {
+			return nil, false
+		}
+		return pickHandoffPermissionChoice(opt.options, opt.currentStr, false, targetPolicy)
 	default:
 		return nil, false
 	}
 }
 
 func selectHandoffPermissionModeValue(spec handoffSelectSpec, targetPolicy string) (string, bool) {
+	targetPolicy = normalizeAcpPermissionPolicy(targetPolicy)
+	if targetPolicy == "" {
+		return "", false
+	}
+	if targetPolicy == acpPermissionPolicyReadOnly {
+		if !isHandoffPermissionModeSpec(spec) && !modeChoicesHaveReadOnly(spec.options) {
+			return "", false
+		}
+		return pickHandoffPermissionChoice(spec.options, spec.current, false, targetPolicy)
+	}
 	if !isHandoffPermissionModeSpec(spec) {
 		return "", false
 	}
 	return pickHandoffPermissionChoice(spec.options, spec.current, false, targetPolicy)
+}
+
+func handoffModeValueExceedsPolicy(spec handoffSelectSpec, targetID string, allowedPolicy string) bool {
+	allowedPolicy = normalizeAcpPermissionPolicy(allowedPolicy)
+	if allowedPolicy == "" {
+		return false
+	}
+	if allowedPolicy == acpPermissionPolicyReadOnly {
+		if isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(targetID)) {
+			return false
+		}
+		if modeChoicesHaveReadOnly(spec.options) {
+			return true
+		}
+		if isHandoffPermissionModeSpec(spec) {
+			requested := classifyHandoffPermissionModeValue(spec, targetID)
+			return requested != acpPermissionPolicyAsk || acpPermissionPolicyRank(requested) > acpPermissionPolicyRank(acpPermissionPolicyAsk)
+		}
+		if len(spec.options) == 0 {
+			// Unknown mode list: reject permissive tokens and common writable modes.
+			tok := normalizedAcpPermissionToken(targetID)
+			if classifyHandoffPermissionChoice(targetID, "", false, true) != "" {
+				return true
+			}
+			return tok == "code" || tok == "build" || tok == "agent" || tok == "edit" || tok == "write"
+		}
+		return false
+	}
+	requestedPolicy := classifyHandoffPermissionModeValue(spec, targetID)
+	if requestedPolicy == "" && len(spec.options) == 0 {
+		requestedPolicy = classifyHandoffPermissionChoice(targetID, "", false, true)
+	}
+	return acpPermissionPolicyRank(requestedPolicy) > acpPermissionPolicyRank(allowedPolicy)
+}
+
+func handoffConfigOptionValueExceedsPolicy(opt handoffConfigOption, value any, allowedPolicy string) bool {
+	allowedPolicy = normalizeAcpPermissionPolicy(allowedPolicy)
+	if allowedPolicy == "" {
+		return false
+	}
+	if allowedPolicy == acpPermissionPolicyReadOnly {
+		switch opt.kind {
+		case "boolean":
+			bVal, ok := value.(bool)
+			if !ok {
+				return false
+			}
+			if desired, hasDesired := selectHandoffPermissionOptionValue(opt, acpPermissionPolicyReadOnly); hasDesired {
+				return bVal != desired.(bool)
+			}
+			return false
+		case "select":
+			sVal, ok := value.(string)
+			if !ok {
+				return false
+			}
+			choiceName := ""
+			for _, c := range opt.options {
+				if c.id == sVal {
+					choiceName = c.name
+					break
+				}
+			}
+			if isHandoffPermissionConfigOption(opt) {
+				if isHandoffChoiceReadOnly(sVal, choiceName, true) {
+					return false
+				}
+				for _, c := range opt.options {
+					if isHandoffChoiceReadOnly(c.id, c.name, true) {
+						return true
+					}
+				}
+				requested := classifyHandoffPermissionOptionValue(opt, sVal)
+				return acpPermissionPolicyRank(requested) > acpPermissionPolicyRank(acpPermissionPolicyAsk)
+			}
+			if isHandoffSandboxSelectOption(opt) {
+				return !isHandoffChoiceReadOnly(sVal, choiceName, true)
+			}
+			if isHandoffModeSelectOption(opt) {
+				spec := handoffSelectSpec{
+					optionID: opt.id,
+					current:  opt.currentStr,
+					options:  opt.options,
+				}
+				return handoffModeValueExceedsPolicy(spec, sVal, allowedPolicy)
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	requestedPolicy := classifyHandoffPermissionOptionValue(opt, value)
+	return acpPermissionPolicyRank(requestedPolicy) > acpPermissionPolicyRank(allowedPolicy)
 }
 
 func orchestratorSnapshotToHandoffOptions(snap *orchestratorAcpOptionsSnapshot) handoffSessionOptions {
@@ -627,6 +799,9 @@ func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestrat
 	local := normalizeAcpPermissionPolicy(bridgePolicy)
 	if local == "" {
 		local = acpPermissionPolicyAsk
+	}
+	if local == acpPermissionPolicyReadOnly {
+		return acpPermissionPolicyReadOnly
 	}
 	if snap == nil {
 		return local
@@ -733,6 +908,30 @@ func shellWordsForYoloCheck(commandLine string) []string {
 	return words
 }
 
+// isOpenCodePermissionYolo reports whether an OPENCODE_PERMISSION JSON value
+// grants unrestricted allow-all permissions ("*": "allow") with no restrictive
+// per-tool overrides.
+func isOpenCodePermissionYolo(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	var rules map[string]string
+	if json.Unmarshal([]byte(trimmed), &rules) != nil || len(rules) == 0 {
+		return false
+	}
+	wildcard, hasWildcard := rules["*"]
+	if !hasWildcard || !strings.EqualFold(strings.TrimSpace(wildcard), "allow") {
+		return false
+	}
+	for _, decision := range rules {
+		if !strings.EqualFold(strings.TrimSpace(decision), "allow") {
+			return false
+		}
+	}
+	return true
+}
+
 // isCommandLineYoloForAgent reports whether a terminal agent launch command,
 // live process argv, or environment enables YOLO / auto-approve permissions.
 func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, env []string) bool {
@@ -745,11 +944,7 @@ func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, e
 		return false
 	}
 	if envKey := desc.launch.yoloEnvKey; envKey != "" {
-		if val, found := envLookupValue(env, envKey); found && strings.Contains(strings.ToLower(val), "allow") {
-			return true
-		}
-		if commandLine != "" && strings.Contains(commandLine, envKey+"=") &&
-			strings.Contains(strings.ToLower(commandLine), "allow") {
+		if val, found := envLookupValue(env, envKey); found && isOpenCodePermissionYolo(val) {
 			return true
 		}
 	}
@@ -802,7 +997,98 @@ func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, e
 		}
 		// Inline env assignment such as OPENCODE_PERMISSION={"*":"allow"}
 		if envKey := desc.launch.yoloEnvKey; envKey != "" {
-			if val, cut := strings.CutPrefix(raw, envKey+"="); cut && strings.Contains(strings.ToLower(val), "allow") {
+			if val, cut := strings.CutPrefix(raw, envKey+"="); cut && isOpenCodePermissionYolo(val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isCommandLineReadOnlyForAgent reports whether a terminal agent launch
+// command or live process argv explicitly runs the agent in read-only/plan mode.
+func isCommandLineReadOnlyForAgent(tool string, commandLine string, argv []string, env []string) bool {
+	tool = strings.TrimSpace(tool)
+	if tool == "" {
+		return false
+	}
+	if isCommandLineYoloForAgent(tool, commandLine, argv, env) {
+		return false
+	}
+	tokens := make([]string, 0, len(argv)+8)
+	tokens = append(tokens, argv...)
+	if strings.TrimSpace(commandLine) != "" {
+		tokens = append(tokens, shellWordsForYoloCheck(commandLine)...)
+	}
+	for i, raw := range tokens {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			continue
+		}
+		switch tool {
+		case "claude":
+			if tok == "--permission-mode" && i+1 < len(tokens) {
+				if isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(tokens[i+1])) {
+					return true
+				}
+			} else if val, cut := strings.CutPrefix(tok, "--permission-mode="); cut {
+				if isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(val)) {
+					return true
+				}
+			}
+		case "codex":
+			if (tok == "--sandbox" || tok == "-s") && i+1 < len(tokens) {
+				if normalizedAcpPermissionToken(tokens[i+1]) == "readonly" {
+					return true
+				}
+			} else if val, cut := strings.CutPrefix(tok, "--sandbox="); cut {
+				if normalizedAcpPermissionToken(val) == "readonly" {
+					return true
+				}
+			} else if val, cut := strings.CutPrefix(tok, "-s="); cut {
+				if normalizedAcpPermissionToken(val) == "readonly" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// hasReadOnlyLaunchConflict reports whether caller-supplied CLI flags or env
+// vars would escalate or weaken a read_only: true terminal or ACP launch.
+func hasReadOnlyLaunchConflict(tool string, agentArgs []string, env []string) bool {
+	if isCommandLineYoloForAgent(tool, "", agentArgs, env) {
+		return true
+	}
+	for i, raw := range agentArgs {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		switch tool {
+		case "claude":
+			if tok == "--permission-mode" && i+1 < len(agentArgs) {
+				if !isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(agentArgs[i+1])) {
+					return true
+				}
+			} else if val, cut := strings.CutPrefix(tok, "--permission-mode="); cut {
+				if !isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(val)) {
+					return true
+				}
+			}
+		case "codex":
+			if (tok == "--sandbox" || tok == "-s") && i+1 < len(agentArgs) {
+				if normalizedAcpPermissionToken(agentArgs[i+1]) != "readonly" {
+					return true
+				}
+			} else if val, cut := strings.CutPrefix(tok, "--sandbox="); cut {
+				if normalizedAcpPermissionToken(val) != "readonly" {
+					return true
+				}
+			} else if val, cut := strings.CutPrefix(tok, "-s="); cut {
+				if normalizedAcpPermissionToken(val) != "readonly" {
+					return true
+				}
+			} else if tok == "--full-auto" || tok == "--approval-mode" || tok == "--ask-for-approval" || tok == "-a" ||
+				strings.HasPrefix(tok, "--approval-mode=") || strings.HasPrefix(tok, "--ask-for-approval=") || strings.HasPrefix(tok, "-a=") {
 				return true
 			}
 		}

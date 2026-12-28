@@ -3576,3 +3576,298 @@ for raw in sys.stdin:
 		t.Fatalf("child from terminal YOLO window did not inherit bypassPermissions: %s", termChildOut.Text)
 	}
 }
+
+func TestOrchestratorReadOnlyPermissionLimit(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 required for mock ACP provider")
+	}
+	t.Setenv("SHELL", "/bin/sh")
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	server, socket := startOrchestratorTestServer(t, "orch-ro-perm")
+
+	mockProviderScript := `
+import json, sys
+
+mode = "default"
+approval = "ask"
+
+def write(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+def config_options():
+    return [
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": mode,
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "plan", "name": "Plan"},
+                {"value": "acceptEdits", "name": "Accept Edits"},
+                {"value": "bypassPermissions", "name": "Bypass Permissions"},
+            ],
+        },
+        {
+            "id": "approval_policy",
+            "name": "Approval",
+            "category": "permissions",
+            "type": "select",
+            "currentValue": approval,
+            "options": [
+                {"value": "ask", "name": "Ask"},
+                {"value": "yolo", "name": "YOLO"},
+            ],
+        },
+    ]
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        write({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        write({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-ro-1", "configOptions": config_options()}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "mode":
+            mode = val
+        elif cid == "approval_policy":
+            approval = val
+        write({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": config_options()}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "sess-ro-1")
+        # Request one read permission and one edit permission, reporting both outcomes.
+        write({
+            "jsonrpc": "2.0",
+            "id": "perm-read",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": sid,
+                "toolCall": {"toolCallId": "tc-r", "kind": "read", "title": "Read file"},
+                "options": [
+                    {"optionId": "yes", "kind": "allow_once"},
+                    {"optionId": "no", "kind": "reject_once"},
+                ],
+            },
+        })
+        write({
+            "jsonrpc": "2.0",
+            "id": "perm-edit",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": sid,
+                "toolCall": {"toolCallId": "tc-w", "kind": "edit", "title": "Edit file"},
+                "options": [
+                    {"optionId": "yes", "kind": "allow_once"},
+                    {"optionId": "no", "kind": "reject_once"},
+                ],
+            },
+        })
+        answers = {}
+        for reply_raw in sys.stdin:
+            reply_raw = reply_raw.strip()
+            if not reply_raw:
+                continue
+            reply = json.loads(reply_raw)
+            rid = reply.get("id")
+            if rid in ("perm-read", "perm-edit"):
+                outcome = ((reply.get("result") or {}).get("outcome") or {})
+                answers[rid] = outcome.get("optionId") or outcome.get("outcome") or ""
+                if len(answers) == 2:
+                    break
+        write({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"RO[{mode}/{approval}|read={answers.get('perm-read')}|edit={answers.get('perm-edit')}]"},
+                },
+            },
+        })
+        write({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+`
+	var launchedYolos []bool
+	origOverride := orchestratorAcpLaunchOverride
+	orchestratorAcpLaunchOverride = func(tool string, yolo bool, extraArgs []string, env map[string]string) (string, string, string, bool, error) {
+		launchedYolos = append(launchedYolos, yolo)
+		return "builtin:mock-" + tool, "Mock " + tool, "python3 -u -c " + shellQuote(mockProviderScript), true, nil
+	}
+	defer func() { orchestratorAcpLaunchOverride = origOverride }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	rootClient := newOrchestratorClient(socket, "orch-ro-perm", "", "")
+
+	// 1. Start a YOLO parent ACP window.
+	parentOut := rootClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "parent-yolo-ro-test",
+		"yolo": true
+	}`))
+	if parentOut.IsError {
+		t.Fatalf("create parent YOLO window failed: %s", parentOut.Text)
+	}
+	var parentResp struct {
+		Window struct {
+			ID  string `json:"id"`
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	if err := json.Unmarshal([]byte(parentOut.Text), &parentResp); err != nil {
+		t.Fatalf("unmarshal parent: %v", err)
+	}
+	parentClient := newOrchestratorClient(socket, "orch-ro-perm", parentResp.Window.ID, "")
+	parentClient.bridgeID = parentResp.Window.Acp.BridgeID
+
+	// 2. Conflicting read_only + yolo is rejected.
+	if out := parentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp", "agent": "claude", "read_only": true, "yolo": true
+	}`)); !out.IsError || !strings.Contains(out.Text, "cannot combine") {
+		t.Fatalf("expected conflict error, got %s (err=%v)", out.Text, out.IsError)
+	}
+
+	// 3. YOLO parent creates a read_only: true child ACP window.
+	roOut := parentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "child-readonly",
+		"read_only": true,
+		"prompt": "check perms"
+	}`))
+	if roOut.IsError {
+		t.Fatalf("create read_only ACP window failed: %s", roOut.Text)
+	}
+	var roResp struct {
+		Window struct {
+			ID  string `json:"id"`
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	if err := json.Unmarshal([]byte(roOut.Text), &roResp); err != nil {
+		t.Fatalf("unmarshal ro child: %v", err)
+	}
+	if roResp.Window.Acp == nil || roResp.Window.Acp.Mode != "plan" {
+		t.Fatalf("read_only ACP window expected mode=plan, got %s", roOut.Text)
+	}
+	if len(launchedYolos) < 2 || launchedYolos[1] {
+		t.Fatalf("read_only child launch must pass yolo=false, got %v", launchedYolos)
+	}
+	roStatus, err := acpBridgeStatusContext(ctx, roResp.Window.Acp.BridgeID)
+	if err != nil || roStatus.PermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("read_only bridge PermissionPolicy = %q (err=%v), want readOnly", roStatus.PermissionPolicy, err)
+	}
+
+	// Wait for turn and confirm read was auto-approved (under YOLO parent) while edit was auto-denied.
+	if waitOut := parentClient.callTool(ctx, "wait_for_windows", json.RawMessage(fmt.Sprintf(`{"windows":[%q],"condition":"idle","timeout_seconds":5}`, roResp.Window.ID))); waitOut.IsError {
+		t.Fatalf("wait ro child failed: %s", waitOut.Text)
+	}
+	readOut := parentClient.callTool(ctx, "read_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"pattern":"RO\\["}`, roResp.Window.ID)))
+	if readOut.IsError || !strings.Contains(readOut.Text, "RO[plan/ask|read=yes|edit=no]") {
+		t.Fatalf("expected RO[plan/ask|read=yes|edit=no], got %s", readOut.Text)
+	}
+
+	// 4. configure_window refuses to escalate the readOnly window out of plan/read-only.
+	if cfgOut := rootClient.callTool(ctx, "configure_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"mode":"bypassPermissions"}`, roResp.Window.ID))); !cfgOut.IsError || !strings.Contains(cfgOut.Text, "exceeds this window's permission policy") {
+		t.Fatalf("expected configure_window escalation rejection, got %s (err=%v)", cfgOut.Text, cfgOut.IsError)
+	}
+
+	// 5. A readOnly caller inherits readOnly into grandchildren and cannot escalate or open raw shells.
+	roClient := newOrchestratorClient(socket, "orch-ro-perm", roResp.Window.ID, "")
+	roClient.bridgeID = roResp.Window.Acp.BridgeID
+	if out := roClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"acp","agent":"claude","yolo":true}`)); !out.IsError || !strings.Contains(out.Text, "cannot enable `yolo`") {
+		t.Fatalf("expected readOnly caller yolo rejection, got %s", out.Text)
+	}
+	if out := roClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"acp","agent":"claude","read_only":false}`)); !out.IsError || !strings.Contains(out.Text, "cannot disable `read_only`") {
+		t.Fatalf("expected readOnly caller read_only:false rejection, got %s", out.Text)
+	}
+	if out := roClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"terminal","command":"echo hi"}`)); !out.IsError || !strings.Contains(out.Text, "read-only session") {
+		t.Fatalf("expected readOnly caller shell rejection, got %s", out.Text)
+	}
+	grandchildOut := roClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"acp","agent":"claude","name":"grandchild-ro"}`))
+	if grandchildOut.IsError {
+		t.Fatalf("grandchild create_window failed: %s", grandchildOut.Text)
+	}
+	var gcResp struct {
+		Window struct {
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(grandchildOut.Text), &gcResp)
+	if gcResp.Window.Acp == nil || gcResp.Window.Acp.Mode != "plan" {
+		t.Fatalf("grandchild did not inherit plan mode: %s", grandchildOut.Text)
+	}
+	gcStatus, err := acpBridgeStatusContext(ctx, gcResp.Window.Acp.BridgeID)
+	if err != nil || gcStatus.PermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("grandchild PermissionPolicy = %q (err=%v), want readOnly", gcStatus.PermissionPolicy, err)
+	}
+
+	// 6. Terminal launch builder injects --permission-mode plan / --sandbox read-only and rejects conflicts.
+	origLookPath := orchestratorLookPath
+	orchestratorLookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+	defer func() { orchestratorLookPath = origLookPath }()
+	claudeCmd, _, _, _, err := buildOrchestratorAgentLaunchWithReadOnly("claude", nil, false, true, "", false, nil)
+	if err != nil || !strings.Contains(claudeCmd, "'--permission-mode' 'plan'") {
+		t.Fatalf("claude read_only cmd = %q (err=%v), want '--permission-mode' 'plan'", claudeCmd, err)
+	}
+	codexCmd, _, _, _, err := buildOrchestratorAgentLaunchWithReadOnly("codex", nil, false, true, "", false, nil)
+	if err != nil || !strings.Contains(codexCmd, "'--sandbox' 'read-only'") {
+		t.Fatalf("codex read_only cmd = %q (err=%v), want '--sandbox' 'read-only'", codexCmd, err)
+	}
+	if _, _, _, _, err := buildOrchestratorAgentLaunchWithReadOnly("codex", []string{"--sandbox", "workspace-write"}, false, true, "", false, nil); err == nil {
+		t.Fatal("expected conflict error for codex --sandbox workspace-write with read_only=true")
+	}
+
+	// 7. Terminal window launched with agentReadOnly propagates readOnly to child ACP window.
+	termROWin, err := server.createWindow(createWindowOptions{
+		name:          "claude-ro-term",
+		agentTool:     "claude",
+		agentReadOnly: true,
+		args:          []string{"/bin/sh", "-c", "sleep 30"},
+	})
+	if err != nil {
+		t.Fatalf("createWindow termROWin: %v", err)
+	}
+	termROClient := newOrchestratorClient(socket, "orch-ro-perm", termROWin.id, termROWin.envToken)
+	termROChild := termROClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"acp","agent":"claude","name":"child-from-term-ro"}`))
+	if termROChild.IsError {
+		t.Fatalf("child from terminal RO window failed: %s", termROChild.Text)
+	}
+	var termROChildResp struct {
+		Window struct {
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(termROChild.Text), &termROChildResp)
+	if termROChildResp.Window.Acp == nil || termROChildResp.Window.Acp.Mode != "plan" {
+		t.Fatalf("child from terminal RO window expected plan mode: %s", termROChild.Text)
+	}
+	termROStatus, err := acpBridgeStatusContext(ctx, termROChildResp.Window.Acp.BridgeID)
+	if err != nil || termROStatus.PermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("child from terminal RO window PermissionPolicy = %q (err=%v), want readOnly", termROStatus.PermissionPolicy, err)
+	}
+}
