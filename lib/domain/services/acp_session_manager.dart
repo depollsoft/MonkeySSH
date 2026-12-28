@@ -1603,11 +1603,12 @@ class AcpSessionManager {
 
     // Resolving and looking up the bridge change nothing here, so they
     // happen outside the queue.
+    final reconnectOrigin = snapshot == null || _canBindWindow(origin, key)
+        ? origin
+        : snapshot._origin;
     final launch = await _resolveLaunch(
       providerId,
-      origin: snapshot == null || _canBindWindow(origin, key)
-          ? origin
-          : snapshot._origin,
+      origin: reconnectOrigin,
       launchCommandOverride: launchCommandOverride,
     );
     // Attaching to a custom agent's running bridge starts no process, so it
@@ -1622,6 +1623,7 @@ class AcpSessionManager {
     final resolvedLaunch = launch is _ResolvedLaunch
         ? _withProviderLabel(launch, providerLabelOverride)
         : _ResolvedLaunch(
+            origin: reconnectOrigin,
             providerId: providerId,
             label:
                 providerLabelOverride ??
@@ -1897,11 +1899,7 @@ class AcpSessionManager {
         // Show the label the running agent was started with.
         final bridgeLabel = liveBridge.provider.trim();
         if (providerLabelOverride == null && bridgeLabel.isNotEmpty) {
-          resolved = _ResolvedLaunch(
-            providerId: providerId,
-            label: bridgeLabel,
-            argv: const <String>[],
-          );
+          resolved = _withProviderLabel(resolvedLaunch, bridgeLabel);
         }
       }
 

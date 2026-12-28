@@ -608,9 +608,9 @@ final class MonkeyMuxAcpBridgeConnector
   Future<SshSession> _launchSession(
     int hostId, {
     AcpWindowOrigin? origin,
-    int? promotionConnectionId,
+    int? exactConnectionId,
   }) async {
-    final connectionId = origin?.connectionId ?? promotionConnectionId;
+    final connectionId = origin?.connectionId ?? exactConnectionId;
     if (connectionId == null) return _sessionResolver(hostId);
     final session = _connectionSessionResolver == null
         ? await _sessionResolver(hostId)
@@ -743,10 +743,13 @@ final class MonkeyMuxAcpBridgeConnector
       if (released) return;
       released = true;
       try {
-        final currentSession = await _launchSession(hostId, origin: origin);
-        if (MonkeyMuxService.workspaceName(currentSession) != sessionName) {
-          return;
-        }
+        // The terminal may have switched while the guard was being created.
+        // Use only the original SSH session, workspace and stable window ID.
+        final currentSession = await _launchSession(
+          hostId,
+          exactConnectionId: session.connectionId,
+        );
+        if (!identical(currentSession, session)) return;
         if (!replacementStarted) {
           final windows = await monkeyMux.refreshWindows(
             currentSession,
@@ -828,7 +831,7 @@ final class MonkeyMuxAcpBridgeConnector
   }) async {
     final session = await _launchSession(
       hostId,
-      promotionConnectionId: connectionId,
+      exactConnectionId: connectionId,
     );
     final builtin = acpBuiltinProviderForId(providerId);
     final command =

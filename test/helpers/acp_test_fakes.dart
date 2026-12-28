@@ -339,6 +339,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   final String defaultProviderLabel;
 
   /// Recorded [startBridge] calls.
+  final startOrigins = <AcpWindowOrigin?>[];
   final List<RecordedAcpBridgeStart> started = <RecordedAcpBridgeStart>[];
 
   /// Running bridge IDs in creation order.
@@ -412,6 +413,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     String? resumeSessionId,
     bool Function()? cancelled,
   }) async {
+    startOrigins.add(origin);
     started.add((
       providerId: providerId,
       providerLabel: providerLabel,

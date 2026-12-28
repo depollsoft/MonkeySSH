@@ -2561,6 +2561,39 @@ void main() {
       verify(() => monkeyMux.killWindow(session, 'work', 1, windowId: 'w-temp'))
           .called(1);
 
+      // Switching while the guard is created must not leak the temporary
+      // shell or issue a close against the newly attached workspace.
+      when(
+        () => monkeyMux.createTemporaryWindow(
+          session,
+          'work',
+          workingDirectory: '/srv/app',
+        ),
+      ).thenAnswer((_) async {
+        session.remoteMuxSessionName = 'other';
+        return tempWindow;
+      });
+      final releaseSwitched = await connector
+          .acquireLegacyRestartWorkspaceGuard(
+            7,
+            origin: acpWindowOrigin(session),
+            cwd: '/srv/app',
+          );
+      await releaseSwitched!(replacementStarted: false);
+      verify(() => monkeyMux.killWindow(session, 'work', 1, windowId: 'w-temp'))
+          .called(1);
+      verifyNever(
+        () => monkeyMux.killWindow(session, 'other', 1, windowId: 'w-temp'),
+      );
+      session.remoteMuxSessionName = 'work';
+      when(
+        () => monkeyMux.createTemporaryWindow(
+          session,
+          'work',
+          workingDirectory: '/srv/app',
+        ),
+      ).thenAnswer((_) async => tempWindow);
+
       // 3) Failure path when temp window is the sole remaining window keeps
       // it open so the MonkeyMux workspace does not shut down.
       when(() => monkeyMux.refreshWindows(session, 'work'))
