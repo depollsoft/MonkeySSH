@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -212,33 +213,15 @@ func TestSessionMetadataStorePrunesExpiredCapsEntriesAndRespectsNewerSchema(t *t
 	}
 }
 
-func TestSessionMetadataStoreRejectsSupersededOrderedWrites(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-
-	wt := filepath.Join(home, "wt")
-	if err := os.MkdirAll(wt, 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
+func TestNormalizeWorktreePathsPreservesTrailingSpaces(t *testing.T) {
+	got := normalizeWorktreePaths([]string{"/repo/feature ", "/repo/feature", "/repo/feature /"}, "")
+	want := []string{"/repo/feature ", "/repo/feature"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("normalizeWorktreePaths = %q, want %q", got, want)
 	}
-	key, _ := makeSessionMetadataKey("claude", "sess-order-test")
-	seqSeed := nextSessionMetadataWriteSeq()
-	seqOlder := nextSessionMetadataWriteSeq()
-	seqNewer := nextSessionMetadataWriteSeq()
-
-	// Seed with an initial save at an earlier sequence.
-	if err := saveSessionWorktreesOrdered(key, []string{wt}, seqSeed); err != nil {
-		t.Fatalf("seed save: %v", err)
-	}
-	// Newer clear wins first.
-	if err := saveSessionWorktreesOrdered(key, nil, seqNewer); err != nil {
-		t.Fatalf("newer clear: %v", err)
-	}
-	// Stale older write arrives late and must be rejected.
-	if err := saveSessionWorktreesOrdered(key, []string{wt}, seqOlder); err != nil {
-		t.Fatalf("stale write: %v", err)
-	}
-	if got := lookupSessionWorktrees(key); len(got) != 0 {
-		t.Fatalf("stale write resurrected worktrees: %v", got)
+	gotLegacy := normalizeWorktreePaths(nil, "/repo/feature ")
+	if !slices.Equal(gotLegacy, []string{"/repo/feature "}) {
+		t.Fatalf("normalizeWorktreePaths(legacy) = %q, want [/repo/feature ]", gotLegacy)
 	}
 }
 
@@ -311,7 +294,7 @@ func TestSessionMetadataSkipsProfileScopedTools(t *testing.T) {
 	}
 }
 
-func TestUpdateSessionWorktreesOrderedPreservesConcurrentAdds(t *testing.T) {
+func TestMutateSessionWorktreesPreservesConcurrentAdds(t *testing.T) {
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 
@@ -329,14 +312,14 @@ func TestUpdateSessionWorktreesOrderedPreservesConcurrentAdds(t *testing.T) {
 	for _, dir := range dirs {
 		go func(p string) {
 			<-start
-			_, err := updateSessionWorktreesOrdered(key, "add", p)
+			_, _, err := mutateSessionWorktrees(key, nil, "add", p)
 			errCh <- err
 		}(dir)
 	}
 	close(start)
 	for range dirs {
 		if err := <-errCh; err != nil {
-			t.Fatalf("updateSessionWorktreesOrdered: %v", err)
+			t.Fatalf("mutateSessionWorktrees: %v", err)
 		}
 	}
 
@@ -345,39 +328,8 @@ func TestUpdateSessionWorktreesOrderedPreservesConcurrentAdds(t *testing.T) {
 		t.Fatalf("concurrent adds lost entries: got %d (%v), want %d", len(got), got, len(dirs))
 	}
 	for _, dir := range dirs {
-		found := false
-		for _, g := range got {
-			if g == dir {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(got, dir) {
 			t.Fatalf("missing concurrently added worktree %q in %v", dir, got)
 		}
-	}
-}
-
-func TestPendingWorktreeOpsCompactResetQueues(t *testing.T) {
-	var ops []pendingWorktreeOp
-	ops = appendPendingWorktreeOp(ops, "clear", "")
-	for range 80 {
-		ops = appendPendingWorktreeOp(ops, "add", "/tmp/wt-only")
-	}
-	if pendingWorktreeOpsNeedHydration(ops) {
-		t.Fatalf("reset queue lost leading clear/replace after repeated adds: %+v", ops)
-	}
-	got := replayPendingWorktreeOps([]string{"/tmp/wt-stale-a", "/tmp/wt-stale-b"}, ops)
-	if len(got) != 1 || got[0] != "/tmp/wt-only" {
-		t.Fatalf("replayed reset queue = %v, want [/tmp/wt-only]", got)
-	}
-
-	// Clearing after adding returns a single clear op.
-	ops = appendPendingWorktreeOp(ops, "remove", "/tmp/wt-only")
-	if pendingWorktreeOpsNeedHydration(ops) || len(ops) != 1 || ops[0].action != "clear" {
-		t.Fatalf("expected compacted clear op, got %+v", ops)
-	}
-	if got := replayPendingWorktreeOps([]string{"/tmp/wt-stale-a"}, ops); len(got) != 0 {
-		t.Fatalf("replayed cleared queue resurrected stale worktrees: %v", got)
 	}
 }

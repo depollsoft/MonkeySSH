@@ -864,6 +864,18 @@ void main() {
         ['alpha/fix', 'beta/fix', 'repo'],
       );
     });
+
+    test('preserves trailing spaces in worktree directory names', () {
+      expect(
+        resolveWorkingTreeChangesDirectories(
+          paneContext: const TmuxPaneContext(
+            currentPath: '/repo',
+            worktreePaths: ['/repo/feature ', '/repo/feature'],
+          ),
+        ),
+        ['/repo/feature ', '/repo/feature', '/repo'],
+      );
+    });
   });
 
   testWidgets('switches between multiple active worktrees and hides on diff', (
@@ -889,7 +901,7 @@ void main() {
       diffs: {'docs/guide.md': twoHunkDiff()},
     );
 
-    await _pumpSheet(
+    final host = await _pumpSheet(
       tester,
       service: service,
       directory: '/repo.worktrees/feat-b',
@@ -918,5 +930,10 @@ void main() {
     await tester.tap(find.text('guide.md'));
     await tester.pumpAndSettle();
     expect(find.byType(ChoiceChip), findsNothing);
+
+    // Asking the agent from a multi-worktree sheet names the active checkout.
+    await tester.tap(askAgent.first);
+    await tester.pumpAndSettle();
+    expect(host.prompt, contains('in /repo.worktrees/feat-a):'));
   });
 }

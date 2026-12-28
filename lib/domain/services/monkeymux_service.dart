@@ -1478,7 +1478,7 @@ class MonkeyMuxService
     return TmuxPaneContext(
       currentPath: trimmedOrNull(response.currentPath),
       currentCommand: trimmedOrNull(response.currentCommand),
-      worktreePath: trimmedOrNull(response.worktreePath),
+      worktreePath: _nonBlankPath(response.worktreePath),
       worktreePaths: response.worktreePaths,
     );
   }
@@ -5904,10 +5904,13 @@ _AppReviewDemoMonkeyMuxState _appReviewDemoMuxState(_MonkeyMuxWatchKey key) =>
     MonkeyMuxService._stateFor(key).appReviewDemo ??=
         _AppReviewDemoMonkeyMuxState();
 
+String? _nonBlankPath(Object? value) =>
+    value is String && value.trim().isNotEmpty ? value : null;
+
 List<String> _worktreePathsFromJson(Object? value) => switch (value) {
   final List<Object?> items => [
     for (final item in items)
-      if (item is String && item.trim().isNotEmpty) item.trim(),
+      if (item is String && item.trim().isNotEmpty) item,
   ],
   _ => const <String>[],
 };
@@ -5958,7 +5961,7 @@ TmuxWindow? _windowFromJson(Object? value) {
     isPinned: value['pinned'] == true,
     currentCommand: trimmedOrNull(value['currentCommand'] as String?),
     currentPath: trimmedOrNull(value['currentPath'] as String?),
-    worktreePath: trimmedOrNull(value['worktreePath'] as String?),
+    worktreePath: _nonBlankPath(value['worktreePath']),
     worktreePaths: _worktreePathsFromJson(value['worktreePaths']),
     panePid: value['panePid'] as int?,
     flags: trimmedOrNull(value['flags'] as String?),

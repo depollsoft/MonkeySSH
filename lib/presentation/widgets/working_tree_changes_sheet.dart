@@ -84,7 +84,7 @@ List<String> resolveWorkingTreeChangesDirectories({
   }
 
   String dedupeKey(String path) {
-    var normalized = path.trim();
+    var normalized = path;
     while (normalized.length > 1 && normalized.endsWith('/')) {
       normalized = normalized.substring(0, normalized.length - 1);
     }
@@ -250,7 +250,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     final seen = <String>{};
     void add(String? candidate) {
       if (candidate == null || candidate.trim().isEmpty) return;
-      var key = candidate.trim();
+      var key = candidate;
       while (key.length > 1 && key.endsWith('/')) {
         key = key.substring(0, key.length - 1);
       }
@@ -464,8 +464,16 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     GitDiffHunk hunk, {
     required bool cutOff,
   }) {
-    Navigator.of(context)
-        .pop(buildGitHunkPrompt(file: file, hunk: hunk, cutOff: cutOff));
+    Navigator.of(context).pop(
+      buildGitHunkPrompt(
+        file: file,
+        hunk: hunk,
+        cutOff: cutOff,
+        repositoryRoot: _directories.length > 1
+            ? _snapshot?.repositoryRoot
+            : null,
+      ),
+    );
   }
 
   GitLineCounts? _countsFor(GitChangedFile file) =>

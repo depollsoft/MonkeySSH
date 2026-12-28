@@ -65,14 +65,12 @@ List<String> _effectiveWorktreePaths({
 }) {
   final out = <String>[];
   for (final path in worktreePaths) {
-    final trimmed = path.trim();
-    if (trimmed.isNotEmpty && !out.contains(trimmed)) {
-      out.add(trimmed);
+    if (path.trim().isNotEmpty && !out.contains(path)) {
+      out.add(path);
     }
   }
-  final primary = worktreePath?.trim();
-  if (out.isEmpty && primary != null && primary.isNotEmpty) {
-    out.add(primary);
+  if (out.isEmpty && worktreePath != null && worktreePath.trim().isNotEmpty) {
+    out.add(worktreePath);
   }
   return out;
 }

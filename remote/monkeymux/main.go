@@ -1153,10 +1153,8 @@ type muxWindow struct {
 	name                      string
 	cwd                       string
 	worktreePaths             []string
-	worktreePersistedPaths    []string
-	worktreeSessionKey        sessionMetadataKey
-	worktreeAppliedSeq        uint64
-	pendingWorktreeOps        []pendingWorktreeOp
+	worktreeOwnerKey          sessionMetadataKey
+	worktreeRev               uint64
 	command                   string
 	launchCommand             string
 	restoreCommand            string
@@ -6205,8 +6203,7 @@ func (s *muxServer) createWindowWithStarter(
 	}
 
 	initialWorktreePaths := normalizeWorktreePaths(options.worktreePaths, "")
-	initialPersistedWorktreePaths := slices.Clone(initialWorktreePaths)
-	var initialWorktreeKey sessionMetadataKey
+	var initialWorktreeOwnerKey sessionMetadataKey
 	deferSyncPersistableWorktree := false
 	if options.nativeAcpBridgeID == "" {
 		if key, ok := makeWindowSessionKey(agentTool, options.agentSessionID); ok {
@@ -6216,7 +6213,7 @@ func (s *muxServer) createWindowWithStarter(
 				// from other windows never miss the newly created window.
 				deferSyncPersistableWorktree = true
 			} else {
-				initialWorktreeKey = key
+				initialWorktreeOwnerKey = key
 			}
 		}
 	}
@@ -6273,8 +6270,7 @@ func (s *muxServer) createWindowWithStarter(
 		name:                       name,
 		cwd:                        cwd,
 		worktreePaths:              initialWorktreePaths,
-		worktreePersistedPaths:     initialPersistedWorktreePaths,
-		worktreeSessionKey:         initialWorktreeKey,
+		worktreeOwnerKey:           initialWorktreeOwnerKey,
 		command:                    filepath.Base(cmd.Path),
 		launchCommand:              options.launchCommand,
 		restoreCommand:             options.restoreCommand,
@@ -10941,12 +10937,6 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 	if sessionID == "" || windowID == "" || bridgeID == "" {
 		return
 	}
-	// Serialize ACP session binding with direct set_worktree mutations and
-	// background syncs under sessionMetadataPersistMu (always acquired before
-	// s.mu) so pending pre-bind operations persist before the queue clears.
-	sessionMetadataPersistMu.Lock()
-	defer sessionMetadataPersistMu.Unlock()
-
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -10960,138 +10950,25 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 		s.mu.Unlock()
 		return
 	}
-	key, hasKey := makeWindowSessionKey(window.nativeAcpProviderID, sessionID)
-	if !hasKey || !key.isPersistable() {
-		if window.nativeAcpSessionID != "" {
-			window.agentSessionTitle = ""
-		}
-		window.nativeAcpSessionID = sessionID
-		if hasKey {
-			var nextLive []string
-			if len(window.pendingWorktreeOps) > 0 {
-				nextLive = replayPendingWorktreeOps(nil, window.pendingWorktreeOps)
-				window.pendingWorktreeOps = nil
-			} else if window.worktreeSessionKey == key {
-				nextLive = slices.Clone(window.worktreePaths)
-			} else if window.worktreeSessionKey == (sessionMetadataKey{}) && len(window.worktreePaths) > 0 {
-				nextLive = slices.Clone(window.worktreePaths)
-			}
-			if window.worktreeSessionKey != key {
-				window.worktreeAppliedSeq = 0
-			}
-			window.worktreeSessionKey = key
-			window.worktreePaths = nextLive
-			window.worktreePersistedPaths = slices.Clone(nextLive)
-		}
-		snapshot := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
-		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snapshot,
-		})
-		s.mu.Unlock()
-		return
-	}
-
-	pendingOps := slices.Clone(window.pendingWorktreeOps)
-	var seedPaths []string
-	if window.worktreeSessionKey == (sessionMetadataKey{}) && len(pendingOps) == 0 && len(window.worktreePaths) > 0 {
-		seedPaths = slices.Clone(window.worktreePaths)
-	}
-	needSync := len(pendingOps) > 0 || window.worktreeSessionKey != key
-	s.mu.Unlock()
-
-	var livePaths, rawPaths []string
-	var seq uint64
-	var saved bool
-	var persistErr error
-	if needSync {
-		livePaths, rawPaths, seq, saved, persistErr = applySessionWorktreesMutationLocked(key, seedPaths, pendingOps, "", "")
-	}
-
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	window = s.windowByIDLocked(windowID)
-	if window == nil || window.closed ||
-		window.nativeAcpBridgeID != bridgeID ||
-		window.nativeAcpSessionID == sessionID ||
-		(!overwrite && window.nativeAcpSessionID != "") {
-		s.mu.Unlock()
-		return
-	}
 	if window.nativeAcpSessionID != "" {
 		window.agentSessionTitle = ""
 	}
 	window.nativeAcpSessionID = sessionID
-	var siblingSnapshots []windowSnapshot
-	if needSync && persistErr == nil {
-		window.worktreePaths = slices.Clone(livePaths)
-		window.worktreePersistedPaths = slices.Clone(rawPaths)
-		window.pendingWorktreeOps = nil
-		if window.worktreeSessionKey != key {
-			window.worktreeAppliedSeq = 0
-		}
-		window.worktreeSessionKey = key
-		if saved {
-			window.worktreeAppliedSeq = seq
-			for _, other := range s.windows {
-				if other.closed || other.id == window.id {
-					continue
-				}
-				otherKey, ok := other.windowSessionKeyLocked()
-				if !ok || otherKey != key {
-					continue
-				}
-				if len(other.pendingWorktreeOps) > 0 {
-					s.scheduleWindowSessionWorktreeSyncLocked(other)
-					continue
-				}
-				if other.worktreeSessionKey == key && other.worktreeAppliedSeq > seq {
-					continue
-				}
-				other.worktreePaths = slices.Clone(livePaths)
-				other.worktreePersistedPaths = slices.Clone(rawPaths)
-				other.worktreeSessionKey = key
-				other.worktreeAppliedSeq = seq
-				other.lastBroadcast = time.Now()
-				siblingSnapshots = append(siblingSnapshots, s.snapshotLocked(other))
-			}
-		}
+	key, hasKey := makeWindowSessionKey(window.nativeAcpProviderID, sessionID)
+	if hasKey && window.worktreeOwnerKey != (sessionMetadataKey{}) && window.worktreeOwnerKey != key {
+		// Clear the previous session's live worktrees immediately before
+		// publishing the new session ID so hydration failures never leave
+		// stale paths visible under the new session.
+		window.worktreePaths = nil
+		window.worktreeOwnerKey = sessionMetadataKey{}
+		window.worktreeRev = 0
 	}
-	snapshot := s.snapshotLocked(window)
-	serverID := s.serverIDLocked()
-	orderRevision := s.orderRevisionLocked()
-	stateRevision := s.bumpStateRevisionLocked()
-	window.lastBroadcast = time.Now()
-	s.broadcastLocked(controlResponse{
-		Type:          "window_updated",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: orderRevision,
-		StateRevision: stateRevision,
-		Window:        &snapshot,
-	})
-	for i := range siblingSnapshots {
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        ptrWindowSnapshot(siblingSnapshots[i]),
-		})
-	}
+	s.broadcastWindowUpdatedLocked(window)
 	s.mu.Unlock()
+
+	if hasKey {
+		s.syncWindowSessionWorktree(windowID)
+	}
 }
 
 // acpBridgeForChat sets up the bridge of a chat's agent before any client

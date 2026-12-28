@@ -181,15 +181,14 @@ func (s *muxServer) renameWindow(windowID, rawName string) (windowSnapshot, erro
 	return updated, nil
 }
 
-func resolveWorktreePathForRemove(rawPath, fallbackCwd string) (string, error) {
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" {
+func resolveWorktreePath(rawPath, fallbackCwd string, mustExist bool) (string, error) {
+	if strings.TrimSpace(rawPath) == "" {
 		return "", nil
 	}
-	if strings.ContainsRune(trimmed, 0) {
+	if strings.ContainsRune(rawPath, 0) {
 		return "", errors.New("worktree path contains NUL byte")
 	}
-	expanded, err := expandHomePath(trimmed)
+	expanded, err := expandHomePath(rawPath)
 	if err != nil {
 		return "", err
 	}
@@ -202,21 +201,25 @@ func resolveWorktreePathForRemove(rawPath, fallbackCwd string) (string, error) {
 			expanded = filepath.Join(base, expanded)
 		}
 	}
-	return filepath.Clean(expanded), nil
+	cleaned := filepath.Clean(expanded)
+	if mustExist && !directoryExists(cleaned) {
+		return "", fmt.Errorf("working directory %q does not exist", cleaned)
+	}
+	return cleaned, nil
 }
 
 func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope string) ([]string, windowSnapshot, string, uint64, uint64, error) {
-	trimmed := strings.TrimSpace(rawPath)
-	if strings.ContainsRune(trimmed, 0) {
+	if strings.ContainsRune(rawPath, 0) {
 		return nil, windowSnapshot{}, "", 0, 0, errors.New("worktree path contains NUL byte")
 	}
-	if len(trimmed) > maxWorktreePathBytes {
+	if len(rawPath) > maxWorktreePathBytes {
 		return nil, windowSnapshot{}, "", 0, 0, errors.New("worktree path is too long")
 	}
+	isBlankPath := strings.TrimSpace(rawPath) == ""
 	normalizedAction := strings.ToLower(strings.TrimSpace(action))
 	switch normalizedAction {
 	case "":
-		if trimmed == "" {
+		if isBlankPath {
 			normalizedAction = "clear"
 		} else {
 			normalizedAction = "add"
@@ -225,7 +228,7 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 	default:
 		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("invalid worktree action %q", action)
 	}
-	if normalizedAction != "clear" && trimmed == "" {
+	if normalizedAction != "clear" && isBlankPath {
 		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("worktree path is required for action %q", normalizedAction)
 	}
 	sessionScope = strings.TrimSpace(sessionScope)
@@ -245,12 +248,7 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 	resolvedPath := ""
 	if normalizedAction != "clear" {
 		var err error
-		if normalizedAction == "remove" {
-			// Allow unregistering a worktree that was already removed from disk.
-			resolvedPath, err = resolveWorktreePathForRemove(trimmed, windowCwd)
-		} else {
-			resolvedPath, err = resolveOrchestratorCwd(trimmed, windowCwd)
-		}
+		resolvedPath, err = resolveWorktreePath(rawPath, windowCwd, normalizedAction != "remove")
 		if err != nil {
 			return nil, windowSnapshot{}, "", 0, 0, err
 		}
@@ -274,12 +272,6 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 	} else if needTerminalSessionID {
 		s.refreshProcessMetadata(windowID)
 	}
-
-	// Lock order: always acquire sessionMetadataPersistMu before s.mu so
-	// reading pendingWorktreeOps, persisting to disk, clearing pending ops,
-	// and refreshing windows sharing the session key are serialized atomically.
-	sessionMetadataPersistMu.Lock()
-	defer sessionMetadataPersistMu.Unlock()
 
 	s.mu.Lock()
 	window = s.windowByIDLocked(windowID)
@@ -310,11 +302,11 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 			if !hasScopedKey {
 				return nil, updated, serverID, orderRevision, stateRevision, nil
 			}
-			livePaths, rawPaths, seq, _, err := applySessionWorktreesMutationLocked(scopedKey, nil, nil, normalizedAction, resolvedPath)
+			livePaths, rev, err := mutateSessionWorktrees(scopedKey, nil, normalizedAction, resolvedPath)
 			if err != nil {
 				return nil, windowSnapshot{}, "", 0, 0, err
 			}
-			s.refreshWindowsForSessionWorktrees(scopedKey, livePaths, rawPaths, seq, "", "")
+			_, _, _, _, _ = s.applySessionWorktrees(scopedKey, livePaths, rev, "")
 			return livePaths, updated, serverID, orderRevision, stateRevision, nil
 		} else if window.nativeAcpSessionID == "" {
 			window.nativeAcpSessionID = scopedSessionID
@@ -325,52 +317,30 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 
 	key, hasKey := window.windowSessionKeyLocked()
 	if hasKey && key.isPersistable() {
-		pendingOps := slices.Clone(window.pendingWorktreeOps)
 		var seedPaths []string
-		if window.worktreeSessionKey == (sessionMetadataKey{}) && len(pendingOps) == 0 && len(window.worktreePaths) > 0 {
+		if window.worktreeOwnerKey == (sessionMetadataKey{}) && len(window.worktreePaths) > 0 {
 			seedPaths = slices.Clone(window.worktreePaths)
 		}
 		s.mu.Unlock()
 
-		livePaths, rawPaths, seq, _, err := applySessionWorktreesMutationLocked(key, seedPaths, pendingOps, normalizedAction, resolvedPath)
+		livePaths, rev, err := mutateSessionWorktrees(key, seedPaths, normalizedAction, resolvedPath)
 		if err != nil {
 			return nil, windowSnapshot{}, "", 0, 0, err
 		}
-		updated, serverID, orderRevision, stateRevision, refreshErr := s.refreshWindowsForSessionWorktrees(key, livePaths, rawPaths, seq, windowID, windowID)
+		updated, serverID, orderRevision, stateRevision, refreshErr := s.applySessionWorktrees(key, livePaths, rev, windowID)
 		if refreshErr != nil {
 			return nil, windowSnapshot{}, "", 0, 0, refreshErr
 		}
 		return slices.Clone(livePaths), updated, serverID, orderRevision, stateRevision, nil
 	}
 
-	// Non-persistable (profile-scoped) or unbound window: mutate in memory.
-	isIncremental := normalizedAction == "add" || normalizedAction == "remove"
-	if hasKey {
-		var base []string
-		if window.worktreeSessionKey == key {
-			base = window.worktreePaths
-		} else if isIncremental {
-			if window.worktreeSessionKey == (sessionMetadataKey{}) && len(window.pendingWorktreeOps) == 0 && len(window.worktreePaths) > 0 {
-				base = window.worktreePaths
-			}
-			if len(window.pendingWorktreeOps) > 0 {
-				base = replayPendingWorktreeOps(base, window.pendingWorktreeOps)
-			}
-		}
-		window.worktreePaths = applyWindowWorktreeChange(base, normalizedAction, resolvedPath)
-		window.worktreePersistedPaths = slices.Clone(window.worktreePaths)
-		if window.worktreeSessionKey != key {
-			window.worktreeAppliedSeq = 0
-		}
-		window.worktreeSessionKey = key
-		window.pendingWorktreeOps = nil
-	} else {
-		window.worktreePaths = applyWindowWorktreeChange(window.worktreePaths, normalizedAction, resolvedPath)
-		window.worktreePersistedPaths = slices.Clone(window.worktreePaths)
-		window.worktreeSessionKey = sessionMetadataKey{}
-		window.worktreeAppliedSeq = 0
-		window.pendingWorktreeOps = appendPendingWorktreeOp(window.pendingWorktreeOps, normalizedAction, resolvedPath)
+	// Unbound or profile-scoped (Hermes/OpenClaw) window: update in memory.
+	if hasKey && window.worktreeOwnerKey != (sessionMetadataKey{}) && window.worktreeOwnerKey != key {
+		window.worktreePaths = nil
 	}
+	window.worktreePaths = applyWindowWorktreeChange(window.worktreePaths, normalizedAction, resolvedPath)
+	window.worktreeOwnerKey = key
+	window.worktreeRev = 0
 	reportedPaths := slices.Clone(window.worktreePaths)
 	updated := s.snapshotLocked(window)
 	snapshots := s.snapshotsLocked()
@@ -397,18 +367,13 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 	return reportedPaths, updated, serverID, orderRevision, stateRevision, nil
 }
 
-// refreshWindowsForSessionWorktrees propagates a persisted session worktree
-// update to every live window currently bound to key, ignoring updates
-// superseded by a higher sequence number. Only consumedWindowID has its
-// pendingWorktreeOps cleared; sibling windows with unconsumed pending queues
-// keep their ops and are scheduled to sync against the updated shared record.
-func (s *muxServer) refreshWindowsForSessionWorktrees(
+// applySessionWorktrees updates every live window bound to key whose cached
+// revision is no newer than rev, broadcasting window_updated and window_list.
+func (s *muxServer) applySessionWorktrees(
 	key sessionMetadataKey,
 	livePaths []string,
-	rawPaths []string,
-	seq uint64,
+	rev uint64,
 	targetWindowID string,
-	consumedWindowID string,
 ) (windowSnapshot, string, uint64, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -425,22 +390,12 @@ func (s *muxServer) refreshWindowsForSessionWorktrees(
 		if !ok || wKey != key {
 			continue
 		}
-		if w.id != consumedWindowID && len(w.pendingWorktreeOps) > 0 {
-			s.scheduleWindowSessionWorktreeSyncLocked(w)
-			continue
-		}
-		if seq > 0 && w.worktreeSessionKey == key && w.worktreeAppliedSeq > seq {
+		if w.worktreeOwnerKey == key && w.worktreeRev > rev {
 			continue
 		}
 		w.worktreePaths = slices.Clone(livePaths)
-		w.worktreePersistedPaths = slices.Clone(rawPaths)
-		w.worktreeSessionKey = key
-		if seq > 0 {
-			w.worktreeAppliedSeq = seq
-		}
-		if w.id == consumedWindowID {
-			w.pendingWorktreeOps = nil
-		}
+		w.worktreeOwnerKey = key
+		w.worktreeRev = rev
 		w.lastBroadcast = time.Now()
 		updatedSnapshots = append(updatedSnapshots, s.snapshotLocked(w))
 	}

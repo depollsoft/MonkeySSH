@@ -3693,44 +3693,8 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("resumed cleared session worktreePath = %q, want empty", gotResumedBeta)
 	}
 
-	// 6. A clear issued BEFORE session ID binds stays pending and deletes the
-	// previously saved worktree once the session ID binds, instead of hydrating it.
-	gammaKey, _ := makeSessionMetadataKey("claude", "sess-gamma")
-	if err := saveSessionWorktrees(gammaKey, []string{wtA}); err != nil {
-		t.Fatalf("seed sess-gamma: %v", err)
-	}
-	gammaWin, err := server.createWindow(createWindowOptions{
-		name:                   "claude-gamma",
-		cwd:                    repoDir,
-		args:                   []string{"/bin/sh"},
-		agentTool:              "claude",
-		agentToolConfirmed:     true,
-		activateOnlyIfNoActive: true,
-	})
-	if err != nil {
-		t.Fatalf("create gammaWin: %v", err)
-	}
-	gammaClient := newOrchestratorClient(sock, "orch-wt-resume", gammaWin.id, gammaWin.envToken)
-	callOrchestratorToolJSON(t, gammaClient, "set_worktree", map[string]any{"clear": true})
-
-	server.mu.Lock()
-	gammaWin.agentSessionID = "sess-gamma"
-	gammaWin.agentSessionIdentityExact = true
-	server.mu.Unlock()
-	server.syncWindowSessionWorktree(gammaWin.id)
-
-	server.mu.Lock()
-	gotGamma := slices.Clone(gammaWin.worktreePaths)
-	server.mu.Unlock()
-	if len(gotGamma) != 0 {
-		t.Fatalf("pending clear was overridden by hydration: %v", gotGamma)
-	}
-	if persisted := lookupSessionWorktrees(gammaKey); len(persisted) != 0 {
-		t.Fatalf("pending clear did not erase persisted worktree: %v", persisted)
-	}
-
-	// 7. Early incremental remove/add before session ID binds replays against
-	// the saved session worktrees rather than discarding sibling entries.
+	// 6. Pre-bind worktree additions on a new session seed the store once the
+	// session ID binds (both terminal and native ACP).
 	wtRoot := filepath.Dir(wtA)
 	wtC := filepath.Join(wtRoot, "wt-gamma-c")
 	wtD := filepath.Join(wtRoot, "wt-gamma-d")
@@ -3740,9 +3704,6 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		}
 	}
 	deltaKey, _ := makeSessionMetadataKey("claude", "sess-delta")
-	if err := saveSessionWorktrees(deltaKey, []string{wtA, wtB}); err != nil {
-		t.Fatalf("seed sess-delta: %v", err)
-	}
 	deltaWin, err := server.createWindow(createWindowOptions{
 		name:                   "claude-delta",
 		cwd:                    repoDir,
@@ -3755,7 +3716,7 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("create deltaWin: %v", err)
 	}
 	deltaClient := newOrchestratorClient(sock, "orch-wt-resume", deltaWin.id, deltaWin.envToken)
-	callOrchestratorToolJSON(t, deltaClient, "set_worktree", map[string]any{"action": "remove", "path": wtA})
+	callOrchestratorToolJSON(t, deltaClient, "set_worktree", map[string]any{"action": "add", "path": wtB})
 	callOrchestratorToolJSON(t, deltaClient, "set_worktree", map[string]any{"action": "add", "path": wtC})
 
 	server.mu.Lock()
@@ -3769,52 +3730,21 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	gotDelta := slices.Clone(deltaWin.worktreePaths)
 	server.mu.Unlock()
 	if !slices.Equal(gotDelta, wantDelta) {
-		t.Fatalf("replayed terminal worktreePaths = %v, want %v", gotDelta, wantDelta)
+		t.Fatalf("bound terminal worktreePaths = %v, want %v", gotDelta, wantDelta)
 	}
 	if persisted := lookupSessionWorktrees(deltaKey); !slices.Equal(persisted, wantDelta) {
 		t.Fatalf("persisted delta worktreePaths = %v, want %v", persisted, wantDelta)
 	}
 
-	// 8. Same pending incremental replay during setNativeAcpSessionID binding.
-	acpReplayKey, _ := makeSessionMetadataKey("builtin:claude-agent-acp", "sess-acp-replay")
-	if err := saveSessionWorktrees(acpReplayKey, []string{wtA, wtB}); err != nil {
-		t.Fatalf("seed sess-acp-replay: %v", err)
-	}
-	acpReplayWin, err := server.createWindow(createWindowOptions{
-		name:                   "acp-replay",
-		cwd:                    repoDir,
-		args:                   []string{"/bin/sh"},
-		nativeAcpBridgeID:      "bridge-replay",
-		nativeAcpProviderID:    "builtin:claude-agent-acp",
-		activateOnlyIfNoActive: true,
-	})
-	if err != nil {
-		t.Fatalf("create acpReplayWin: %v", err)
-	}
-	acpReplayClient := newOrchestratorClient(sock, "orch-wt-resume", acpReplayWin.id, acpReplayWin.envToken)
-	callOrchestratorToolJSON(t, acpReplayClient, "set_worktree", map[string]any{"action": "remove", "path": wtA})
-	server.setNativeAcpSessionID(acpReplayWin.id, "bridge-replay", "sess-acp-replay", false)
-
-	wantAcp := []string{wtB}
-	server.mu.Lock()
-	gotAcp := slices.Clone(acpReplayWin.worktreePaths)
-	server.mu.Unlock()
-	if !slices.Equal(gotAcp, wantAcp) {
-		t.Fatalf("replayed ACP worktreePaths = %v, want %v", gotAcp, wantAcp)
-	}
-	if persisted := lookupSessionWorktrees(acpReplayKey); !slices.Equal(persisted, wantAcp) {
-		t.Fatalf("persisted ACP worktreePaths = %v, want %v", persisted, wantAcp)
-	}
-
-	// 9. Incremental set_worktree immediately after an OSC session switch
+	// 7. Incremental set_worktree immediately after an OSC session switch
 	// (before async syncWindowSessionWorktree runs) hydrates the new session
 	// instead of mutating the previous session's paths.
 	epsKey, _ := makeSessionMetadataKey("claude", "sess-epsilon")
 	if err := saveSessionWorktrees(epsKey, []string{wtB, wtC}); err != nil {
 		t.Fatalf("seed sess-epsilon: %v", err)
 	}
-	// deltaWin currently holds worktreeSessionKey=sess-delta ([wtC, wtB]);
-	// switch agentSessionID directly to sess-epsilon without running sync yet.
+	// deltaWin currently holds worktreeOwnerKey=sess-delta; switch
+	// agentSessionID directly to sess-epsilon without running sync yet.
 	server.mu.Lock()
 	deltaWin.worktreePaths = []string{wtA}
 	deltaWin.agentSessionID = "sess-epsilon"
@@ -3833,7 +3763,7 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("persisted post-switch worktrees = %v, want %v", persisted, wantEps)
 	}
 
-	// 10. Incremental updates preserve temporarily unmounted worktrees in
+	// 8. Incremental updates preserve temporarily unmounted worktrees in
 	// persisted metadata while filtering them from live window metadata.
 	unmountedDir := filepath.Join(wtRoot, "wt-unmounted")
 	unmountedKey, _ := makeSessionMetadataKey("claude", "sess-unmounted")
@@ -3846,20 +3776,14 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		args:                   []string{"/bin/sh"},
 		agentTool:              "claude",
 		agentToolConfirmed:     true,
+		agentSessionID:         "sess-unmounted",
 		activateOnlyIfNoActive: true,
 	})
 	if err != nil {
 		t.Fatalf("create unmountedWin: %v", err)
 	}
 	unmountedClient := newOrchestratorClient(sock, "orch-wt-resume", unmountedWin.id, unmountedWin.envToken)
-	// Early no-op remove before session binding must keep unmountedDir saved.
 	callOrchestratorToolJSON(t, unmountedClient, "set_worktree", map[string]any{"action": "remove", "path": wtD})
-	server.mu.Lock()
-	unmountedWin.agentSessionID = "sess-unmounted"
-	unmountedWin.agentSessionIdentityExact = true
-	server.mu.Unlock()
-	server.syncWindowSessionWorktree(unmountedWin.id)
-
 	server.mu.Lock()
 	gotUnmountedLive := slices.Clone(unmountedWin.worktreePaths)
 	server.mu.Unlock()
@@ -3867,9 +3791,8 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("live unmounted window paths = %v, want [%s]", gotUnmountedLive, wtB)
 	}
 	if persisted := lookupSessionWorktrees(unmountedKey); !slices.Equal(persisted, []string{unmountedDir, wtB}) {
-		t.Fatalf("pending no-op remove dropped unmounted dir: %v", persisted)
+		t.Fatalf("no-op remove dropped unmounted dir: %v", persisted)
 	}
-	// Direct incremental add on the bound window also preserves unmountedDir on disk.
 	callOrchestratorToolJSON(t, unmountedClient, "set_worktree", map[string]any{"action": "add", "path": wtC})
 	server.mu.Lock()
 	gotUnmountedLive = slices.Clone(unmountedWin.worktreePaths)
@@ -3881,7 +3804,7 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("direct incremental add dropped unmounted dir: %v", persisted)
 	}
 
-	// 11. Forked ACP session calling set_worktree with its own sessionScope
+	// 9. Forked ACP session calling set_worktree with its own sessionScope
 	// updates only its own persisted metadata without mutating the bridge
 	// window currently displaying a different session.
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -3913,7 +3836,6 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	if err := saveSessionWorktrees(forkKey, []string{wtB}); err != nil {
 		t.Fatalf("seed forkKey: %v", err)
 	}
-	// Window is currently displaying sess-fork ([wtB]).
 	server.setNativeAcpSessionID(forkedWin.id, bridge.id, "sess-fork", false)
 
 	parentClient := newOrchestratorClient(sock, "orch-wt-resume", forkedWin.id, forkedWin.envToken)
@@ -3923,7 +3845,6 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	forkClient.bridgeID = bridge.id
 	forkClient.sessionScope = forkScope
 
-	// Parent session adds wtC while window displays sess-fork.
 	parentResp := callOrchestratorToolJSON(t, parentClient, "set_worktree", map[string]any{"action": "add", "path": wtC})
 	if got := parentResp["worktreePath"]; got != wtC {
 		t.Fatalf("parent scoped set_worktree returned worktreePath=%v, want %q", got, wtC)
@@ -3941,7 +3862,6 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("fork persisted worktrees mutated by parent = %v, want [%s]", persisted, wtB)
 	}
 
-	// Fork session updates its own active displayed window normally.
 	callOrchestratorToolJSON(t, forkClient, "set_worktree", map[string]any{"action": "add", "path": wtD})
 	server.mu.Lock()
 	gotForkWin = slices.Clone(forkedWin.worktreePaths)
@@ -3953,7 +3873,7 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("fork persisted worktrees = %v, want [%s %s]", persisted, wtD, wtB)
 	}
 
-	// 12. Profile-scoped tools (Hermes/OpenClaw) preserve early worktrees on
+	// 10. Profile-scoped tools (Hermes/OpenClaw) preserve early worktrees on
 	// initial bind and clear stale worktrees on session switches, without
 	// persisting globally.
 	hermesAcpWin, err := server.createWindow(createWindowOptions{
@@ -3969,7 +3889,6 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	}
 	hermesClient := newOrchestratorClient(sock, "orch-wt-resume", hermesAcpWin.id, hermesAcpWin.envToken)
 	callOrchestratorToolJSON(t, hermesClient, "set_worktree", map[string]any{"action": "add", "path": wtA})
-	// Initial bind preserves wtA reported before binding.
 	server.setNativeAcpSessionID(hermesAcpWin.id, "bridge-hermes", "hermes-sess-a", false)
 	server.mu.Lock()
 	gotHermes := slices.Clone(hermesAcpWin.worktreePaths)
@@ -3977,7 +3896,6 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	if !slices.Equal(gotHermes, []string{wtA}) {
 		t.Fatalf("hermes ACP initial bind dropped pre-bind worktree: %v", gotHermes)
 	}
-	// Switching to session B clears session A's stale worktrees.
 	server.setNativeAcpSessionID(hermesAcpWin.id, "bridge-hermes", "hermes-sess-b", true)
 	server.mu.Lock()
 	gotHermes = slices.Clone(hermesAcpWin.worktreePaths)
@@ -3986,7 +3904,6 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("hermes ACP switch leaked session A worktrees: %v", gotHermes)
 	}
 
-	// Same session-switch clearing for terminal OpenClaw windows via syncWindowSessionWorktree.
 	openclawWin, err := server.createWindow(createWindowOptions{
 		name:                   "openclaw-term",
 		cwd:                    repoDir,
@@ -4022,7 +3939,7 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("openclaw session switch leaked session A worktrees: %v", gotOpenClaw)
 	}
 
-	// 13. Two live windows sharing the same session key merge incremental
+	// 11. Two live windows sharing the same session key merge incremental
 	// updates against the shared session record and refresh both windows.
 	sharedKey, _ := makeSessionMetadataKey("claude", "sess-shared-pair")
 	if err := saveSessionWorktrees(sharedKey, []string{wtA}); err != nil {
@@ -4070,9 +3987,8 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("shared persisted worktrees = %v, want %v", persisted, wantShared)
 	}
 
-	// 14. Restored terminal window carrying worktrees when its session record
-	// has disappeared seeds the session record instead of losing carried paths
-	// on the next incremental set_worktree.
+	// 12. Restored terminal window carrying worktrees when its session record
+	// has disappeared seeds the session record instead of losing carried paths.
 	restoredSeedKey, _ := makeSessionMetadataKey("claude", "sess-restored-expired")
 	restoredSeedWin, err := server.createWindow(createWindowOptions{
 		name:                   "claude-restored-expired",
@@ -4100,8 +4016,7 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("persisted restored carried worktrees = %v, want %v", persisted, wantRestoredSeed)
 	}
 
-	// 15. Concurrent binding sync and set_worktree with pre-bind pending ops
-	// serialize cleanly under sessionMetadataPersistMu without losing A.
+	// 13. Concurrent binding sync and set_worktree preserve both worktrees.
 	raceKey, _ := makeSessionMetadataKey("claude", "sess-bind-race")
 	raceWin, err := server.createWindow(createWindowOptions{
 		name:                   "claude-bind-race",
@@ -4142,54 +4057,9 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("concurrent bind+add lost worktree: persisted=%v want both %q and %q", persistedRace, wtA, wtB)
 	}
 
-	// 16. Two sibling windows with distinct pending ops that discover the same
-	// session ID preserve and replay both queues instead of clearing the
-	// sibling's unconsumed ops.
-	sibKey, _ := makeSessionMetadataKey("claude", "sess-sibling-pending")
-	sibWin1, err := server.createWindow(createWindowOptions{
-		name:                   "claude-sib-1",
-		cwd:                    repoDir,
-		args:                   []string{"/bin/sh"},
-		agentTool:              "claude",
-		agentToolConfirmed:     true,
-		activateOnlyIfNoActive: true,
-	})
-	if err != nil {
-		t.Fatalf("create sibWin1: %v", err)
-	}
-	sibWin2, err := server.createWindow(createWindowOptions{
-		name:                   "claude-sib-2",
-		cwd:                    repoDir,
-		args:                   []string{"/bin/sh"},
-		agentTool:              "claude",
-		agentToolConfirmed:     true,
-		activateOnlyIfNoActive: true,
-	})
-	if err != nil {
-		t.Fatalf("create sibWin2: %v", err)
-	}
-	sibClient1 := newOrchestratorClient(sock, "orch-wt-resume", sibWin1.id, sibWin1.envToken)
-	sibClient2 := newOrchestratorClient(sock, "orch-wt-resume", sibWin2.id, sibWin2.envToken)
-	callOrchestratorToolJSON(t, sibClient1, "set_worktree", map[string]any{"action": "add", "path": wtA})
-	callOrchestratorToolJSON(t, sibClient2, "set_worktree", map[string]any{"action": "add", "path": wtB})
-
-	server.mu.Lock()
-	sibWin1.agentSessionID = "sess-sibling-pending"
-	sibWin1.agentSessionIdentityExact = true
-	sibWin2.agentSessionID = "sess-sibling-pending"
-	sibWin2.agentSessionIdentityExact = true
-	server.mu.Unlock()
-
-	server.syncWindowSessionWorktree(sibWin1.id)
-	server.syncWindowSessionWorktree(sibWin2.id)
-
-	persistedSib := lookupSessionWorktrees(sibKey)
-	if !slices.Contains(persistedSib, wtA) || !slices.Contains(persistedSib, wtB) {
-		t.Fatalf("sibling pending sync dropped unconsumed ops: persisted=%v want both %q and %q", persistedSib, wtA, wtB)
-	}
-
-	// 17. Failed persistence returns an error from set_worktree instead of
-	// acknowledging a clear/update that did not save.
+	// 14. Failed persistence returns an error from set_worktree without
+	// mutating live state, and switching sessions during a store failure clears
+	// the previous session's live worktrees instead of leaking them.
 	metaPath, err := sessionMetadataStatePath()
 	if err != nil {
 		t.Fatalf("sessionMetadataStatePath: %v", err)
@@ -4207,5 +4077,12 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	server.mu.Unlock()
 	if !slices.Equal(gotAfterFail, wantShared) {
 		t.Fatalf("failed persistence mutated live window: got %v, want %v", gotAfterFail, wantShared)
+	}
+	server.setNativeAcpSessionID(forkedWin.id, bridge.id, "sess-after-store-err", true)
+	server.mu.Lock()
+	gotForkAfterErr := slices.Clone(forkedWin.worktreePaths)
+	server.mu.Unlock()
+	if len(gotForkAfterErr) != 0 {
+		t.Fatalf("ACP switch during metadata error leaked previous session worktrees: %v", gotForkAfterErr)
 	}
 }

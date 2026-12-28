@@ -2047,11 +2047,7 @@ func (c *orchestratorClient) toolSetWorktree(ctx context.Context, rawArgs json.R
 	worktreePath := ""
 	if action != "clear" {
 		fallbackCwd := firstNonEmptyString(resolved.CurrentPath, c.callerFallbackCwd(ctx, args.Workspace))
-		if action == "remove" {
-			worktreePath, err = resolveWorktreePathForRemove(*args.Path, fallbackCwd)
-		} else {
-			worktreePath, err = resolveOrchestratorCwd(*args.Path, fallbackCwd)
-		}
+		worktreePath, err = resolveWorktreePath(*args.Path, fallbackCwd, action != "remove")
 		if err != nil {
 			return orchestratorErrorOutcome("%v", err)
 		}
