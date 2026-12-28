@@ -29,21 +29,12 @@ enum SshExecPriority {
 /// SSH exec channels are single-use, so this does not reuse a channel. Instead,
 /// it bounds short-lived exec channels per connection, preserving room for the
 /// terminal, tmux watcher, SFTP, and other long-lived channels.
-/// A shared transport keeps one short-command slot for [isProjectCommand]
-/// jobs when sibling projects each hold a persistent native chat.
+/// Even when both native chat slots are occupied, one short command can run.
 Future<T> runQueuedSshExec<T>(
   int connectionId,
   Future<T> Function() operation, {
   SshExecPriority priority = SshExecPriority.normal,
-  bool isProjectCommand = false,
-}) {
-  final queue = _queueFor(connectionId);
-  return queue.run(
-    operation,
-    priority: priority,
-    isProjectCommand: isProjectCommand,
-  );
-}
+}) => _queueFor(connectionId).run(operation, priority: priority);
 
 _SshExecQueue _queueFor(int id) =>
     _execQueues.putIfAbsent(id, () => _SshExecQueue(id));
@@ -242,16 +233,20 @@ class _SshExecQueue {
   Future<SSHSession> openNativeChat(Future<SSHSession> Function() open) async {
     _openingNativeChats++;
     try {
-      return await run(() async {
-        final channel = await open();
-        _heldNativeChats++;
-        channel.done.whenComplete(() {
-          _heldNativeChats--;
-          _drain();
-          _evictIfIdle();
-        }).ignore();
-        return channel;
-      }, priority: SshExecPriority.normal);
+      return await run(
+        () async {
+          final channel = await open();
+          _heldNativeChats++;
+          channel.done.whenComplete(() {
+            _heldNativeChats--;
+            _drain();
+            _evictIfIdle();
+          }).ignore();
+          return channel;
+        },
+        priority: SshExecPriority.normal,
+        isNativeChat: true,
+      );
     } finally {
       _openingNativeChats--;
       _drain();
@@ -276,10 +271,10 @@ class _SshExecQueue {
   Future<T> run<T>(
     Future<T> Function() operation, {
     required SshExecPriority priority,
-    bool isProjectCommand = false,
+    bool isNativeChat = false,
   }) {
     final job = _QueuedSshExecJob<T>(
-      isProjectCommand: isProjectCommand,
+      isNativeChat: isNativeChat,
       id: _nextJobId++,
       priority: priority,
       enqueuedAt: DateTime.now(),
@@ -310,13 +305,12 @@ class _SshExecQueue {
 
   void _drain() {
     if (_heldNativeChats == _maxExecJobsPerConnection) {
-      // Two chat attachments can live for hours. Keep one command running
-      // across the whole project pool. A waiting third chat cannot use that
-      // slot or hold up short commands behind it.
+      // A restored chat and a preload can hold both SSH channels for hours.
+      // Let one short command through, even behind a waiting attachment.
       _QueuedSshExecJob<dynamic>? command;
       for (final jobs in [_normalJobs, _lowJobs]) {
         for (final job in jobs) {
-          if (job.isProjectCommand) {
+          if (!job.isNativeChat) {
             command ??= job;
             continue;
           }
@@ -326,7 +320,7 @@ class _SshExecQueue {
                 jobs.remove(job)) {
               job.completer.completeError(
                 TimeoutException(
-                  'All SSH command slots are occupied by native chats.',
+                  'Both SSH native chat channels are occupied.',
                   _nativeChannelCapacityTimeout,
                 ),
               );
@@ -422,13 +416,13 @@ class _QueuedSshExecJob<T> {
     required this.priority,
     required this.enqueuedAt,
     required this.operation,
-    required this.isProjectCommand,
+    required this.isNativeChat,
   });
 
   final int id;
   final SshExecPriority priority;
   final DateTime enqueuedAt;
-  final bool isProjectCommand;
+  final bool isNativeChat;
   final Future<T> Function() operation;
   final completer = Completer<T>();
 

@@ -5720,6 +5720,66 @@ touch "$HOME/installed"
       String type,
     ) => frames.where((frame) => frame['type'] == type).toList();
 
+    test(
+      'a watched native window can relay before the shell attaches',
+      () async {
+        final h = harness(connectionId: 1817);
+        h.session
+          ..remoteMuxBackend = null
+          ..remoteMuxSessionName = null;
+        final windows = h.mux
+            .watchWindowChanges(h.session, 'work')
+            .listen((_) {});
+        addTearDown(windows.cancel);
+        await _waitUntil(() => h.controls.isNotEmpty);
+        h.controls.single.addText(
+          _frame({
+            'type': 'window_list',
+            'status': 'ok',
+            'windows': [
+              {
+                'id': '@1',
+                'index': 0,
+                'name': 'chat',
+                'active': true,
+                'nativeAcpBridgeId': _bridgeId,
+                'nativeAcpProviderId': 'copilot',
+              },
+            ],
+          }),
+        );
+        await _waitUntil(
+          () =>
+              MonkeyMuxService.cachedWindowForAcpBridge([
+                h.session.connectionId,
+              ], _bridgeId) !=
+              null,
+        );
+
+        // A different bridge or another connection to the same host still
+        // needs its own route.
+        expect(await h.mux.openAcpStream(h.session, _otherBridgeId), isNull);
+        final sibling = _sshSession(MockSshClient(), connectionId: 1818);
+        expect(await h.mux.openAcpStream(sibling, _bridgeId), isNull);
+        final transport = h.bridge.connect(
+          sessionProvider: () async => h.session,
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+        );
+        addTearDown(transport.close);
+        await _waitUntil(() => transport.isConnected);
+        expect(h.sshAttaches, isEmpty);
+        expect(h.controls, hasLength(1));
+        expect(framesOfType(h.streamFrames, 'acp_stream_open'), hasLength(1));
+        expect(MonkeyMuxService.workspaceName(h.session), isNull);
+
+        await transport.close();
+        await windows.cancel();
+        await _waitUntil(() => h.controls.single.localCloseCount == 1);
+        expect(await h.mux.openAcpStream(h.session, _bridgeId), isNull);
+      },
+    );
+
     test('attaches without an SSH channel of its own', () async {
       final h = harness();
       final transport = h.bridge.connect(

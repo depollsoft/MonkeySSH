@@ -5332,6 +5332,20 @@ class SshSession {
         : _terminalColorOverrides.applyTo(configuredTheme);
   }
 
+  bool _awaitingFirstShell = false;
+
+  /// Allocates the terminal for layout before the first shell is requested.
+  /// If the screen goes away during helper installation, the next screen
+  /// still needs to prepare the startup command for this terminal.
+  ({Terminal terminal, bool reuseShell}) prepareTerminal() {
+    final existing = terminal;
+    if (existing != null) {
+      return (terminal: existing, reuseShell: !_awaitingFirstShell);
+    }
+    _awaitingFirstShell = true;
+    return (terminal: getOrCreateTerminal(), reuseShell: false);
+  }
+
   /// Ensure a [Terminal] exists and is wired to the shell streams.
   Terminal getOrCreateTerminal({int maxLines = 10000}) =>
       _runtime.getOrCreateTerminal(maxLines: maxLines);
@@ -5565,13 +5579,17 @@ class SshSession {
     bool forceNew = false,
     String? command,
     bool returnToLoginShell = false,
-  }) => _runtime.getShell(
-    pty: pty,
-    requestPty: requestPty,
-    forceNew: forceNew,
-    command: command,
-    returnToLoginShell: returnToLoginShell,
-  );
+  }) {
+    // From dispatch onwards, reopening must never repeat a startup command.
+    _awaitingFirstShell = false;
+    return _runtime.getShell(
+      pty: pty,
+      requestPty: requestPty,
+      forceNew: forceNew,
+      command: command,
+      returnToLoginShell: returnToLoginShell,
+    );
+  }
 
   /// The current live channel and an opaque identity unique to that channel.
   /// Reading it never waits for or creates a replacement shell.
@@ -6414,7 +6432,6 @@ class SshSession {
     _execQueueId,
     () => _whileOpen(operation),
     priority: priority,
-    isProjectCommand: project != null,
   );
 
   /// Enables or disables automatic forwarding for this SSH session.
