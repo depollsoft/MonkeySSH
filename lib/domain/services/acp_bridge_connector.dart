@@ -285,7 +285,8 @@ final class AcpBridgeSession {
 /// in-memory fakes and never has to construct an [SshSession] directly.
 abstract interface class AcpBridgeConnector {
   /// Starts a new persistent provider bridge on [hostId] and returns its
-  /// opaque identifier.
+  /// opaque identifier. If [connectionId] is specified the new window must
+  /// belong to that connection's workspace, even on a shared SSH transport.
   ///
   /// [resumeSessionId] names the session the agent is started to load. When
   /// a bridge on the host already runs that session, nothing starts and the
@@ -296,6 +297,7 @@ abstract interface class AcpBridgeConnector {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
     bool Function()? cancelled,
@@ -580,6 +582,22 @@ final class MonkeyMuxAcpBridgeConnector
     );
   }
 
+  Future<SshSession> _launchSession(int hostId, int? connectionId) async {
+    if (connectionId == null) return _sessionResolver(hostId);
+    final session = _connectionSessionResolver == null
+        ? await _sessionResolver(hostId)
+        : await _connectionSessionResolver(connectionId);
+    if (session.connectionId != connectionId ||
+        session.hostId != hostId ||
+        session.isClosing) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'The originating MonkeyMux workspace connection is no longer active.',
+      );
+    }
+    return session;
+  }
+
   @override
   Future<MonkeyMuxAcpBridgeStartResult> startBridge({
     required int hostId,
@@ -587,11 +605,12 @@ final class MonkeyMuxAcpBridgeConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
     bool Function()? cancelled,
   }) async {
-    final session = await _sessionResolver(hostId);
+    final session = await _launchSession(hostId, connectionId);
     // Restoring an expired bridge can supply the default command without
     // going through the new-window executable picker.
     final builtin = acpBuiltinProviderForId(providerId);
@@ -760,15 +779,7 @@ final class MonkeyMuxAcpBridgeConnector
     int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
-    final session = connectionId != null && _connectionSessionResolver != null
-        ? await _connectionSessionResolver(connectionId)
-        : await _sessionResolver(hostId);
-    if (connectionId != null && session.connectionId != connectionId) {
-      throw const MonkeyMuxAcpBridgeException(
-        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
-        'The originating MonkeyMux workspace connection is no longer active.',
-      );
-    }
+    final session = await _launchSession(hostId, connectionId);
     final builtin = acpBuiltinProviderForId(providerId);
     final command =
         builtin != null &&

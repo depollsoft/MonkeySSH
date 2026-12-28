@@ -125,6 +125,7 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
     required int hostId,
     required String providerId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,

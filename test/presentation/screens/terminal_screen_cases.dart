@@ -284,6 +284,7 @@ class _HeldLookupAcpSessionManager extends FakeAcpSessionManager {
       <
         ({
           String sessionId,
+          int? connectionId,
           ValueChanged<AcpSessionKey>? publish,
           Completer<AcpSessionLaunchResult> outcome,
         })
@@ -327,6 +328,7 @@ class _HeldLookupAcpSessionManager extends FakeAcpSessionManager {
     required String providerId,
     required String acpSessionId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -342,6 +344,7 @@ class _HeldLookupAcpSessionManager extends FakeAcpSessionManager {
     final outcome = Completer<AcpSessionLaunchResult>();
     resumes.add((
       sessionId: acpSessionId,
+      connectionId: connectionId,
       publish: onSessionPublished,
       outcome: outcome,
     ));
@@ -361,6 +364,7 @@ class _GatedNativeAcpLaunchSessionManager extends FakeAcpSessionManager {
     required int hostId,
     required String providerId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -376,6 +380,7 @@ class _GatedNativeAcpLaunchSessionManager extends FakeAcpSessionManager {
     if (!startRequested.isCompleted) startRequested.complete();
     await startGate.future;
     return super.startNewSession(
+      connectionId: connectionId,
       stillWanted: stillWanted,
       hostId: hostId,
       providerId: providerId,
@@ -23894,6 +23899,10 @@ void registerTerminalScreenTests({
           expect(manager.starts, hasLength(1));
           await pickNewWindow(tester, nativeChat: true);
           expect(manager.starts, hasLength(2));
+          expect(manager.startConnectionIds, [
+            session.connectionId,
+            session.connectionId,
+          ]);
           expect(starting, findsOneWidget);
 
           // The earlier chat waits in the window list.
@@ -24083,6 +24092,7 @@ void registerTerminalScreenTests({
           await showSavedChats(tester);
           await pickSavedChat(tester);
           expect(manager.resumes.single.sessionId, 'saved');
+          expect(manager.resumes.single.connectionId, session.connectionId);
           expect(starting, findsOneWidget);
           await tester.tap(row(1));
           await settle(tester);

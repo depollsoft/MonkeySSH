@@ -213,6 +213,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<({String key, bool resetAttempts})> retryReconnectCalls = [];
   bool retryReconnectResult = true;
   final List<({int hostId, String providerId, String cwd})> starts = [];
+  final startConnectionIds = <int?>[];
 
   /// Handed out by [takeReturnedPrompts], by session key value.
   final Map<String, List<List<AcpContentBlock>>> returnedPrompts =
@@ -951,6 +952,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     required int hostId,
     required String providerId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -969,6 +971,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
             ? AcpPermissionPolicy.yolo
             : AcpPermissionPolicy.ask);
     starts.add((hostId: hostId, providerId: providerId, cwd: cwd));
+    startConnectionIds.add(connectionId);
     startLaunchOverrides.add(launchCommandOverride);
     startPermissionPolicies.add(resolvedPolicy);
     startAutoApprovePermissions.add(resolvedPolicy == AcpPermissionPolicy.yolo);

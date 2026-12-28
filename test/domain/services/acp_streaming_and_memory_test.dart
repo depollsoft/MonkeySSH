@@ -187,6 +187,7 @@ class _StreamingFakeConnector implements AcpBridgeConnector {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    int? connectionId,
     String? resumeSessionId,
     bool Function()? cancelled,
     MonkeyMuxInstallConfirmation? confirmInstall,

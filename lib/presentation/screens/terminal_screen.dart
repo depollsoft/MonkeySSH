@@ -11942,6 +11942,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return resumeSessionId == null
           ? manager.startNewSession(
               hostId: session.hostId,
+              connectionId: session.connectionId,
               providerId: providerId,
               cwd: cwd,
               confirmInstall: confirmInstall,
@@ -11957,6 +11958,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             )
           : manager.resumeProviderSession(
               hostId: session.hostId,
+              connectionId: session.connectionId,
               providerId: providerId,
               acpSessionId: resumeSessionId,
               cwd: cwd,

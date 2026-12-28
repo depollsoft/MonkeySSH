@@ -803,6 +803,8 @@ class _FakeConnector
 
   final List<String> startedBridges = <String>[];
 
+  final startConnectionIds = <int?>[];
+
   /// The session each bridge start named, in order.
   final List<String?> startResumeSessionIds = <String?>[];
 
@@ -886,11 +888,13 @@ class _FakeConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
     bool Function()? cancelled,
   }) async {
     if (startError case final error?) throw error;
+    startConnectionIds.add(connectionId);
     startResumeSessionIds.add(resumeSessionId);
     if (resumeSessionId != null) {
       if (bridgeRunningSession?.call(resumeSessionId) case final running?) {
@@ -1164,6 +1168,28 @@ void registerDomainServicesAcpSessionManagerTests() {
       expect(result, isA<AcpSessionLaunchStarted>());
       return (result as AcpSessionLaunchStarted).key;
     }
+
+    test(
+      'project launches keep the connection for new and resumed chats',
+      () async {
+        isPro = true;
+        await manager.startNewSession(
+          hostId: 1,
+          connectionId: 22,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+          providerLabelOverride: 'Work',
+        );
+        await manager.resumeProviderSession(
+          hostId: 1,
+          connectionId: 33,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          acpSessionId: 'existing',
+          cwd: '/repo',
+        );
+        expect(connector.startConnectionIds, [22, 33]);
+      },
+    );
 
     test(
       'restarts the agent on a fresh bridge after a terminal sign-in',

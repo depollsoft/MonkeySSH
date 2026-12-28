@@ -600,6 +600,8 @@ class AcpSessionManager {
   /// and a `terminal` choice returns at once so the out-of-band login runs
   /// after the launch has finished.
   ///
+  /// [connectionId] targets the originating terminal's MonkeyMux workspace.
+  ///
   /// [workspace] selects MCP servers and additional directories; when it is
   /// `null` (or its server list is), the default MCP servers are attached.
   ///
@@ -614,6 +616,7 @@ class AcpSessionManager {
     required int hostId,
     required String providerId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -633,6 +636,7 @@ class AcpSessionManager {
             : await _rememberedPermissionPolicy(hostId, providerId) ??
                   AcpPermissionPolicy.ask);
     return _launchProviderSession(
+      connectionId: connectionId,
       stillWanted: stillWanted,
       hostId: hostId,
       providerId: providerId,
@@ -681,6 +685,7 @@ class AcpSessionManager {
     required String providerId,
     required String acpSessionId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -693,6 +698,7 @@ class AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool Function()? stillWanted,
   }) => _launchProviderSession(
+    connectionId: connectionId,
     stillWanted: stillWanted,
     hostId: hostId,
     providerId: providerId,
@@ -951,6 +957,7 @@ class AcpSessionManager {
     required String cwd,
     required AcpPermissionPolicy permissionPolicy,
     required List<AcpSessionKey> replace,
+    int? connectionId,
     bool preserveHostYoloPermissions = false,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
@@ -970,6 +977,7 @@ class AcpSessionManager {
     // Resolving changes nothing here, so it happens outside the queue.
     final launch = await _resolveLaunch(
       providerId,
+      connectionId: connectionId,
       launchCommandOverride: launchCommandOverride,
     );
     if (launch is _LaunchError) {
@@ -5374,6 +5382,7 @@ class AcpSessionManager {
       }
       startResult = await _connector.startBridge(
         cancelled: cancelled,
+        connectionId: launch.connectionId,
         hostId: hostId,
         providerId: launch.providerId,
         providerLabel: launch.label,
@@ -5851,6 +5860,7 @@ class AcpSessionManager {
                       )
                     : _launchProviderSession(
                         hostId: hostId,
+                        connectionId: launch.connectionId,
                         providerId: launch.providerId,
                         cwd: cwd,
                         permissionPolicy: permissionPolicy,
@@ -6251,6 +6261,7 @@ class AcpSessionManager {
     final label = providerLabelOverride?.trim();
     if (label == null || label.isEmpty || label == launch.label) return launch;
     return _ResolvedLaunch(
+      connectionId: launch.connectionId,
       providerId: launch.providerId,
       label: label,
       argv: launch.argv,
@@ -6513,6 +6524,7 @@ class AcpSessionManager {
 
   Future<_LaunchOutcome> _resolveLaunch(
     String providerId, {
+    int? connectionId,
     AcpLaunchCommand? launchCommandOverride,
   }) async {
     final builtin = acpBuiltinProviderForId(providerId);
@@ -6527,6 +6539,7 @@ class AcpSessionManager {
         );
       }
       return _ResolvedLaunch(
+        connectionId: connectionId,
         providerId: builtin.id,
         label: builtin.label,
         argv: (launchCommandOverride ?? builtin.launchCommand).argv,
@@ -6554,6 +6567,7 @@ class AcpSessionManager {
       );
     }
     return _ResolvedLaunch(
+      connectionId: connectionId,
       providerId: custom.id,
       label: custom.label,
       argv: custom.launchCommand.argv,
@@ -20197,8 +20211,10 @@ final class _ResolvedLaunch extends _LaunchOutcome {
     required this.label,
     required this.argv,
     this.startsInHomeDirectory = false,
+    this.connectionId,
   });
 
+  final int? connectionId;
   final String providerId;
   final String label;
   final List<String> argv;

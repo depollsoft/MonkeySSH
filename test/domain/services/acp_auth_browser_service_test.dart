@@ -119,6 +119,7 @@ final class _AuthTestConnector implements AcpBridgeConnector {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
     bool Function()? cancelled,

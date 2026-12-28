@@ -157,6 +157,39 @@ void registerDomainServicesAcpBridgeConnectorTests() {
       verify(channel.channel.destroy).called(1);
     });
 
+    test('project launches never fall back to a sibling connection', () async {
+      final sibling = MockSshSession();
+      when(() => sibling.connectionId).thenReturn(11);
+      when(() => sibling.hostId).thenReturn(42);
+      final requested = <int>[];
+      final connector = MonkeyMuxAcpBridgeConnector(
+        bridgeService: _unusedBridgeService(),
+        sessionResolver: (_) async => sibling,
+        connectionSessionResolver: (id) async {
+          requested.add(id);
+          return sibling;
+        },
+      );
+      await expectLater(
+        connector.startBridge(
+          hostId: 42,
+          connectionId: 22,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          providerLabel: 'Copilot',
+          launchArgv: ['copilot', '--acp'],
+          cwd: '/repo',
+        ),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (error) => error.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          ),
+        ),
+      );
+      expect(requested, [22]);
+    });
+
     test(
       'restoring Antigravity rejects an alias without built-in ACP',
       () async {
