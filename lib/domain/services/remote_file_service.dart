@@ -851,6 +851,7 @@ class RemoteFileService {
   /// before the first byte. [staging] is only for private temporary names
   /// under a verified parent. [replacing] binds a batch replacement to its
   /// observed target. A missing or changed target fails without a retry.
+  /// [onCleanupFailed] is told when a temporary name of either may be left.
   ///
   /// [expectNew] saves the check for an existing file by trying to create
   /// [remotePath] first. The result is the same when something is there, but
@@ -865,12 +866,14 @@ class RemoteFileService {
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
+    void Function()? onCleanupFailed,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) => _replaceFile(
     sftp: sftp,
     remotePath: remotePath,
     stream: stream,
     applyPrivateMode: applyPrivateMode,
+    onCleanupFailed: onCleanupFailed,
     createOnly: createOnly,
     staging: staging,
     replacing: replacing,
@@ -1246,6 +1249,7 @@ class RemoteFileService {
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
+    void Function()? onCleanupFailed,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
     Future<SftpFile> createFile(String path) => sftp.open(
@@ -1331,7 +1335,7 @@ class RemoteFileService {
           throw const RemoteUploadUnconfirmed();
         }
         if (verifiedParent) {
-          await _batchCleanup(() => sftp.remove(remotePath));
+          await _batchCleanup(() => sftp.remove(remotePath), onCleanupFailed);
         }
         rethrow;
       }
@@ -1590,7 +1594,7 @@ class RemoteFileService {
         if (temporaryExists) {
           await _batchCleanup(() => sftp.remove(temporaryPath));
         }
-        await _batchCleanup(() => sftp.rmdir(scratch));
+        await _batchCleanup(() => sftp.rmdir(scratch), onCleanupFailed);
       } else {
         if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
         // Fails, keeping the original, if restoring it after a failed rename
@@ -1822,18 +1826,24 @@ class RemoteFileService {
 
   // Closing or removing a failed upload must not replace its original
   // error. Cleanup after a successful publication cannot undo it either.
-  Future<void> _batchCleanup(Future<void> Function() action) => _cleanUpQuietly(
+  Future<void> _batchCleanup(
+    Future<void> Function() action, [
+    void Function()? onFailed,
+  ]) => _cleanUpQuietly(
     Future<void>.sync(action).timeout(_cancelDrainTimeout),
     published: true,
+    onFailed: onFailed,
   );
 
   Future<void> _cleanUpQuietly(
     Future<void> removal, {
     bool published = false,
+    void Function()? onFailed,
   }) async {
     try {
       await removal;
     } on Object catch (error) {
+      onFailed?.call();
       if (!published &&
           error is! Exception &&
           !isExpectedSshOperationError(error)) {

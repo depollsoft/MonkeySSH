@@ -31,6 +31,9 @@ class DistantSftpClient extends Fake implements SftpClient {
   /// failure as a server that ran out of them.
   int? maxOpenFiles;
 
+  /// Breaks off as soon as this many files are open, instead of refusing one.
+  int? breaksAtOpenFiles;
+
   /// What this host makes of a path, for one that takes different names for
   /// the same file. Two paths with the same result are one file.
   String Function(String path)? fold;
@@ -270,6 +273,7 @@ class DistantSftpClient extends Fake implements SftpClient {
     }
     final file = await host.open(_found(path), mode: mode);
     openFiles++;
+    if (openFiles == breaksAtOpenFiles) drop();
     mostOpenFiles = max(mostOpenFiles, openFiles);
     return _DistantSftpFile(this, _found(path), file);
   });

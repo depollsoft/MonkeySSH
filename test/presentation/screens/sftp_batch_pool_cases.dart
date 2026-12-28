@@ -526,6 +526,109 @@ void registerPresentationScreensSftpBatchPoolTests() {
     });
   });
 
+  group('a request that changes the server', () {
+    final paths = [for (var i = 0; i < 40; i++) '/a/$i.txt'];
+
+    /// Deletes or moves [paths], with [disturb] called before each request,
+    /// and checks that every result agrees with what is on the host.
+    Future<SftpBatchReport> run(
+      void Function(int requests, DistantSftpClient, SftpBatchProgress)
+      disturb, {
+      required bool deletes,
+    }) async {
+      final host = InMemorySftpClient()..directories.addAll(['/a', '/to']);
+      for (final path in paths) {
+        host.writeFile(path, utf8.encode(path));
+      }
+      final sftp = DistantSftpClient(host);
+      final progress = SftpBatchProgress(verb: '', total: paths.length);
+      sftp.onRequest = (requests) => disturb(requests, sftp, progress);
+      final files = [for (final path in paths) _file(path)];
+      final report = await (deletes
+          ? deleteSftpFiles(sftp: sftp, files: files, progress: progress)
+          : moveSftpFiles(
+              sftp: sftp,
+              files: files,
+              destination: '/to',
+              progress: progress,
+            ));
+      // Requests that had arrived before the connection was lost.
+      await pumpEventQueue();
+      final mayBe = deletes
+          ? 'Connection lost. It may be deleted already'
+          : 'Connection lost. It may be moved already';
+      var unsure = 0;
+      for (final (index, result) in report.results.indexed) {
+        final gone = !host.files.containsKey(paths[index]);
+        final reason = '${result.name}: ${result.outcome} ${result.detail}';
+        switch (result.outcome) {
+          case SftpBatchOutcome.done:
+            expect(gone, isTrue, reason: reason);
+          case SftpBatchOutcome.skipped:
+            expect(gone, isFalse, reason: reason);
+          case SftpBatchOutcome.failed:
+            expect(result.detail, anyOf(mayBe, 'Connection lost'));
+            if (gone) expect(result.detail, mayBe);
+            unsure++;
+        }
+        if (gone && !deletes) {
+          expect(host.files, contains('/to/${result.name}'));
+        }
+      }
+      expect(unsure, lessThanOrEqualTo(sftpBatchWidth));
+      return report;
+    }
+
+    for (final deletes in [true, false]) {
+      final what = deletes ? 'delete' : 'move';
+      test('a lost connection stops a $what and says what is not '
+          'known', () async {
+        var unsure = 0;
+        for (var dropAt = 1; dropAt <= (deletes ? 40 : 80); dropAt++) {
+          final report = await run(deletes: deletes, (requests, sftp, _) {
+            if (requests == dropAt) sftp.drop();
+          });
+          expect(report.firstError, isA<SftpAbortError>());
+          expect(report.unanswered, isTrue);
+          unsure += report.results
+              .where((r) => r.detail?.contains('may be') ?? false)
+              .length;
+        }
+        expect(unsure, isPositive);
+      });
+
+      test('a cancelled $what tells exactly what was done', () async {
+        for (var at = 1; at <= (deletes ? 40 : 80); at++) {
+          late int sent;
+          final report = await run(deletes: deletes, (requests, _, progress) {
+            if (requests == at) progress.cancel();
+            sent = requests;
+          });
+          // One step for each file under way, and no new file.
+          expect(sent, lessThan(at + sftpBatchWidth));
+          expect(report.firstError, isNull);
+          expect(
+            report.results.map((r) => r.outcome),
+            isNot(contains(SftpBatchOutcome.failed)),
+          );
+        }
+      });
+    }
+
+    test('a refused delete keeps its reason', () async {
+      final host = InMemorySftpClient()..writeFile('/a/x', [1]);
+      final sftp = DistantSftpClient(host)..failures['/a/x'] = _refusal;
+      final report = await deleteSftpFiles(
+        sftp: sftp,
+        files: [_file('/a/x')],
+        progress: SftpBatchProgress(verb: 'Deleting', total: 1),
+      );
+      expect(_results(report), ['x: failed The server refused it']);
+      expect(report.firstError, same(_refusal));
+      expect(report.unanswered, isFalse);
+    });
+  });
+
   group('moveSftpFiles', () {
     Future<SftpBatchReport> move(
       DistantSftpClient sftp,
@@ -1397,6 +1500,69 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(contentOf(host), {'/to/a.txt': 'theirs', '/to/b.txt': 'b'});
     });
 
+    for (final handles in [1, 3]) {
+      test('goes on with fewer at a time when the server allows $handles '
+          'open files', () async {
+        final host = emptyHost();
+        for (var i = 0; i < 40; i += 2) {
+          host.writeFile('/to/$i.txt', 'old'.codeUnits);
+        }
+        final sftp = DistantSftpClient(host)..maxOpenFiles = handles;
+        final report = await upload(sftp, [
+          for (var i = 0; i < 40; i++) local('$i.txt', 'new $i'),
+        ]);
+        expect(report.allDone, isTrue);
+        expect(report.warning, isNull);
+        expect(contentOf(host), {
+          for (var i = 0; i < 40; i++) '/to/$i.txt': 'new $i',
+        });
+        expect(sftp.openFiles, 0);
+      });
+    }
+
+    test('what another program did before the second try stays', () async {
+      for (final (before, after) in [
+        ('old', 'theirs'),
+        ('old', null),
+        (null, 'theirs'),
+      ]) {
+        final host = emptyHost();
+        if (before != null) host.writeFile('/to/b.txt', before.codeUnits);
+        // The first file takes the only handle, so the second one waits.
+        host.afterWrite = (_) {
+          host.afterWrite = null;
+          after == null
+              ? host.deleteFile('/to/b.txt')
+              : host.writeFile('/to/b.txt', after.codeUnits);
+        };
+        final report = await upload(DistantSftpClient(host)..maxOpenFiles = 1, [
+          local('a.txt', 'a'),
+          local('b.txt', 'ours'),
+        ]);
+        expect(_results(report), [
+          'a.txt: done',
+          if (before == null)
+            'b.txt: failed A file with this name is already here'
+          else
+            'b.txt: failed The file here has changed',
+        ]);
+        expect(contentOf(host), {'/to/a.txt': 'a', '/to/b.txt': ?after});
+      }
+    });
+
+    test('a server that breaks off at too many open files takes half as '
+        'many', () async {
+      Future<SftpBatchReport> attempt(int width) => upload(
+        DistantSftpClient(emptyHost())..breaksAtOpenFiles = 12,
+        [for (var i = 0; i < 40; i++) local('$i.txt', '$i')],
+        width: width,
+      );
+      final broken = await attempt(sftpBatchWidth);
+      expect(broken.unanswered, isTrue);
+      expect(broken.warning, startsWith('Temporary files may remain'));
+      expect((await attempt(sftpBatchWidth ~/ 2)).allDone, isTrue);
+    });
+
     test('a refused replacement is never retried or moved aside', () async {
       final host = emptyHost()
         ..posixRename = false
@@ -1548,6 +1714,16 @@ void registerPresentationScreensSftpBatchPoolTests() {
           );
           if (report.firstError is RemoteUploadUnconfirmed) {
             expect(report.warning, contains('check the destination'));
+          }
+          if ([
+            ...host.files.keys,
+            ...host.directories,
+          ].any((path) => path.contains('/.monkeyssh-'))) {
+            expect(
+              report.warning,
+              contains('hidden names that start with .monkeyssh-'),
+              reason: 'drop at $dropAt',
+            );
           }
           var missing = 0;
           for (final (index, result) in report.results.indexed) {
