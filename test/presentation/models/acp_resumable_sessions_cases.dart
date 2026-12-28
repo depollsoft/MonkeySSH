@@ -73,6 +73,99 @@ void registerAcpResumableSessionsTests() {
       expect(result.attemptedTools, {'Codex'});
     });
 
+    test(
+      'resume resolves names against the final discovery snapshot',
+      () async {
+        const first = ToolSessionInfo(
+          toolName: 'Codex',
+          sessionId: 'first',
+          summary: 'Review',
+        );
+        const second = ToolSessionInfo(
+          toolName: 'Codex',
+          sessionId: 'second',
+          summary: 'Review',
+        );
+        final config = AcpResumableSessionPickerConfig.resolve(
+          toolName: 'Codex',
+          discoverFallback: (_) async* {
+            yield DiscoveredSessionsResult(sessions: const [first]);
+            yield DiscoveredSessionsResult(sessions: const [first, second]);
+          },
+        );
+
+        expect(await config.findResumeTargets('review'), [first, second]);
+      },
+    );
+
+    test('resume matches the one-line titles shown by the picker', () async {
+      final session = fakeAcpSession();
+      final manager = FakeAcpSessionManager(sessions: [session])
+        ..storedSessions = const [
+          AcpSessionInfo(
+            sessionId: 'a',
+            cwd: '',
+            title: 'Fix   discovery\nfor worktrees',
+          ),
+          AcpSessionInfo(
+            sessionId: 'b',
+            cwd: '',
+            title: 'Fix discovery for worktrees',
+          ),
+        ];
+      final config = AcpResumableSessionPickerConfig.resolve(
+        toolName: 'Codex',
+        manager: manager,
+        acpSession: session,
+      );
+
+      final rows = await config.findResumeTargets(
+        'Fix discovery for worktrees',
+      );
+      expect(rows.map((row) => row.sessionId), ['a', 'b']);
+    });
+
+    test('resume checks for duplicate names past the first page', () async {
+      final session = fakeAcpSession();
+      final manager = FakeAcpSessionManager(sessions: [session])
+        ..storedSessions = [
+          for (var i = 0; i <= 256; i++)
+            AcpSessionInfo(
+              sessionId: 's$i',
+              cwd: '',
+              title: i % 256 == 0 ? 'Review' : null,
+            ),
+        ];
+      final config = AcpResumableSessionPickerConfig.resolve(
+        toolName: 'Codex',
+        manager: manager,
+        acpSession: session,
+      );
+
+      final rows = await config.findResumeTargets('review');
+      expect(rows.map((row) => row.sessionId), ['s0', 's256']);
+    });
+
+    test('partial discovery can confirm an ID but not a unique name', () async {
+      const row = ToolSessionInfo(
+        toolName: 'Codex',
+        sessionId: 'exact-id',
+        summary: 'Review',
+      );
+      final config = AcpResumableSessionPickerConfig.resolve(
+        toolName: 'Codex',
+        discoverFallback: (_) => Stream.value(
+          DiscoveredSessionsResult(
+            sessions: const [row],
+            incompleteTools: const ['Codex'],
+          ),
+        ),
+      );
+
+      expect(await config.findResumeTargets('exact-id'), [row]);
+      await expectLater(config.findResumeTargets('Review'), throwsStateError);
+    });
+
     test('reads session files when the agent does not list sessions', () async {
       final manager = FakeAcpSessionManager();
       final result = await loadResumableAcpSessions(

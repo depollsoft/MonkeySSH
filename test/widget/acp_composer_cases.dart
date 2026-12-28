@@ -2323,7 +2323,7 @@ void registerWidgetAcpComposerTests() {
       controller
         ..setClientCommands(const [
           AcpAvailableCommand(name: 'resume', description: 'Resume'),
-        ], (_) {})
+        ], (_, _) {})
         ..setText('/resume');
       await tester.pump();
       expect(canOpenOptions(), isFalse);
