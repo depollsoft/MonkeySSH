@@ -422,10 +422,15 @@ class AcpComposerController extends ChangeNotifier {
   /// A single bang shares the finished transcript. Two keep it in the chat.
   bool get sendsShellOutput => isShellCommandMode && !_text.startsWith('!!');
 
-  /// The shell script with only the command prefix and outer whitespace removed.
-  String get shellCommandText => isShellCommandMode
-      ? _text.substring(sendsShellOutput ? 1 : 2).trim()
-      : '';
+  /// The script verbatim after the mode prefix. In `! !cmd`, the separator
+  /// keeps the shell's negation distinct from the private `!!` prefix.
+  String get shellCommandText {
+    if (!isShellCommandMode) return '';
+    final prefixLength = _text.startsWith('!!') || _text.startsWith('! !')
+        ? 2
+        : 1;
+    return _text.substring(prefixLength);
+  }
 
   /// Attachment safety and resource limits in effect.
   AcpAttachmentLimits get limits => _preparationService.limits;
@@ -478,7 +483,8 @@ class AcpComposerController extends ChangeNotifier {
       return false;
     }
     if (isShellCommandMode) {
-      return shellCommandText.isNotEmpty;
+      return _session?.remoteWriter == null &&
+          shellCommandText.trim().isNotEmpty;
     }
     return hasContent &&
         (isSessionReady ||
@@ -742,6 +748,7 @@ class AcpComposerController extends ChangeNotifier {
         recoveryChanged ||
         commandsChanged ||
         previous?.status != session?.status ||
+        (previous?.remoteWriter == null) != (session?.remoteWriter == null) ||
         (previous?.initialization == null) !=
             (session?.initialization == null) ||
         previous?.promptStatus != session?.promptStatus ||
