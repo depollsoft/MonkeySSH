@@ -7,6 +7,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart' show SystemChannels;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -2480,6 +2481,88 @@ void registerAgentChatScreenTests({required int slice}) {
       expect(manager.sentPrompts, isEmpty);
     },
   );
+
+  testWidgets(
+    'Run this reopens the keyboard when Back left the field focused',
+    (tester) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(timeline: fakeAcpTimeline('```bash\npwd\n```')),
+        ],
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+      await tester.pumpAndSettle();
+      await _openComposer(tester);
+      expect(tester.testTextInput.isVisible, isTrue);
+      await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+      expect(tester.testTextInput.isVisible, isFalse);
+      final field = tester.widget<TextField>(
+        find.byKey(const ValueKey('acp-composer-field')),
+      );
+      expect(field.focusNode!.hasFocus, isTrue);
+
+      await tester.tap(findTooltip('Run this'));
+      await tester.pumpAndSettle();
+      expect(field.controller!.text, '!pwd');
+      expect(tester.testTextInput.isVisible, isTrue);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets('Run this preserves the draft if another device takes over', (
+    tester,
+  ) async {
+    final session = fakeAcpSession(
+      timeline: fakeAcpTimeline('```bash\npwd\n```'),
+    );
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+    final composer =
+        tester.widget<AcpComposer>(find.byType(AcpComposer)).controller
+          ..setText('Keep this note');
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Run this'));
+    await tester.pumpAndSettle();
+
+    final held = session.copyWith(
+      attached: false,
+      status: AcpConnectionStatus.detached,
+      transportState: MonkeyMuxAcpTransportState(
+        status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+        bridgeId: session.key.bridgeId,
+        lastDeliveredSequence: 0,
+        writer: MonkeyMuxAcpRemoteWriter(
+          label: 'iPad',
+          lastActiveAt: DateTime(2026),
+          leaseLost: false,
+        ),
+      ),
+    );
+    manager.emit(AcpSessionManagerState(sessions: [held]));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Replace text'));
+    await tester.pumpAndSettle();
+
+    expect(composer.text, 'Keep this note');
+    expect(findTooltip('Copy code'), findsOneWidget);
+    expect(findTooltip('Run this'), findsNothing);
+    // A takeover after staging should also leave the script unsent.
+    manager.emit(AcpSessionManagerState(sessions: [session]));
+    composer.setText('');
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Run this'));
+    await tester.pumpAndSettle();
+    expect(composer.canSend, isTrue);
+    manager.emit(AcpSessionManagerState(sessions: [held]));
+    await tester.pumpAndSettle();
+    expect(composer.canSend, isFalse);
+    expect(await composer.send(), isFalse);
+    expect(composer.text, '!pwd');
+    expect(find.byType(AcpInlineTerminalCard), findsNothing);
+  });
 
   testWidgets('Run this protects drafts and keeps a Bash negation separate', (
     tester,

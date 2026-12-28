@@ -1326,10 +1326,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     unawaited(_refreshAuth(session, quiet: true));
   }
 
-  bool get _canInsertShellCommand =>
-      !_sessionChanging &&
-      _composer.isEditable &&
-      !_composer.isEditingQueuedPrompt;
+  bool get _canInsertShellCommand {
+    // Ownership can change while the replacement dialog is open.
+    final session = _sessionIn(ref.read(acpSessionManagerProvider).state);
+    return session != null &&
+        session.remoteWriter == null &&
+        session.editingQueuedMessageId == null &&
+        !_sessionChanging &&
+        _composer.isEditable &&
+        !_composer.isEditingQueuedPrompt;
+  }
 
   Future<void> _insertShellCommand(String code) async {
     if (!_canInsertShellCommand || code.trim().isEmpty) return;
@@ -1357,7 +1363,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
     _composer.setText(command);
     (widget.composerFocusController ?? _ownComposerFocusController)
-        .requestFocus();
+        .showComposerKeyboard();
   }
 
   bool _runInlineTerminalCommand(
@@ -1365,11 +1371,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     required bool sendToAgent,
     String? cwd,
   }) {
-    final trimmed = command.trim();
-    if (trimmed.isEmpty) return false;
+    if (command.trim().isEmpty) return false;
     final session =
-        _lastSession ??
-        ref.read(acpSessionManagerProvider).state.byKeyValue(_key.value);
+        _sessionIn(ref.read(acpSessionManagerProvider).state) ?? _lastSession;
+    if (session?.remoteWriter != null) return false;
     final starter = _buildInlineTerminalStarter(
       sshService: ref.read(sshServiceProvider),
       hostId: widget.hostId,
@@ -1377,7 +1382,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
     _inlineTerminals.launch(
       sessionKey: _key,
-      command: trimmed,
+      command: command,
       cwd: cwd ?? session?.cwd,
       sendToAgent: sendToAgent,
       entries: _lastBaseEntries ?? const [],
@@ -3832,7 +3837,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 onTapLink: _openMarkdownLink,
                 onCopyCode: _copyCode,
                 onInsertCommand:
-                    _sessionChanging || session.editingQueuedMessageId != null
+                    _sessionChanging ||
+                        session.remoteWriter != null ||
+                        session.editingQueuedMessageId != null
                     ? null
                     : _insertShellCommand,
                 onOpenLocation: _openLocation,

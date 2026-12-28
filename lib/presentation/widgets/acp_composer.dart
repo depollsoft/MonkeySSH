@@ -174,8 +174,12 @@ class AcpComposerFocusController {
   /// Whether a composer is built and attached to this controller.
   bool get isAttached => _state != null;
 
-  /// Focuses the composer and opens the platform keyboard.
+  /// Requests focus without reopening a keyboard dismissed while focused.
   void requestFocus() => _state?._focusNode.requestFocus();
+
+  /// Opens the composer's keyboard even if it retained focus after Android
+  /// Back, or an inline terminal currently owns focus.
+  void showComposerKeyboard() => _state?._showKeyboard();
 
   /// Focuses the active input surface (a focused inline terminal or the
   /// composer) and opens the platform keyboard, also when focus stayed after
@@ -185,7 +189,7 @@ class AcpComposerFocusController {
       terminal.showKeyboard();
       return;
     }
-    _state?._showKeyboard();
+    showComposerKeyboard();
   }
 
   /// Hides the toolbar and handles without changing the selection or focus.

@@ -714,6 +714,8 @@ void main() {
       (tester) async {
         final key = fakeAcpKey();
         final now = DateTime(2026);
+        // The trailing space is escaped and part of the final argument.
+        const script = r"  read name && printf '<%s>\n' foo\ ";
         final initial = AcpSessionState(
           key: key,
           providerLabel: 'Copilot',
@@ -726,7 +728,7 @@ void main() {
               domain.AcpMessageEntry(
                 role: domain.AcpMessageRole.agent,
                 order: 0,
-                content: const [AcpTextContent('Hello from agent')],
+                content: const [AcpTextContent('```bash\n$script\n```')],
               ),
             ],
           ),
@@ -786,12 +788,11 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 
-        // Type `!read name` in the composer.
         final field = find.byKey(const ValueKey('acp-composer-field'));
-        await tester.tap(field);
+        await tester.tap(findTooltip('Run this'));
         await tester.pumpAndSettle();
-        await tester.enterText(field, '!read name');
-        await tester.pump();
+        expect(tester.widget<TextField>(field).controller!.text, '!$script');
+        expect(launches, isEmpty);
 
         expect(
           find.byKey(const ValueKey('acp-shell-mode-indicator')),
@@ -804,7 +805,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 150));
 
         expect(manager.sentPrompts, isEmpty);
-        expect(launches, [(command: 'read name', cwd: '/repo/app')]);
+        expect(launches, [(command: script, cwd: '/repo/app')]);
         expect(processes, hasLength(1));
         expect(find.byType(AcpInlineTerminalCard), findsOneWidget);
         expect(find.byType(MonkeyTerminalView), findsOneWidget);
