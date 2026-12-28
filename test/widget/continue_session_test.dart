@@ -1781,12 +1781,17 @@ void main() {
         expect(first.activeMuxWindowId, '@1');
         expect(sessions.attempts, cold ? 1 : 0);
         if (cold || fork) {
+          expect(manager.reconnectConnectionIds, [remote.connectionId]);
           expect(manager.reconnects.single.bridgeId, selected.bridgeId);
           expect(manager.reconnects.single.acpSessionId, selected.acpSessionId);
           expect(manager.reconnectUserInitiated, [true]);
           expect(manager.reconnectSelectOnSuccess, [false]);
         }
         if (scenario == 'present' || scenario == 'cold start' || fork) {
+          expect(
+            manager.windowBindings,
+            contains((selected.key, remote.connectionId)),
+          );
           final chat = tester.widget<AgentChatScreen>(
             find.byType(AgentChatScreen),
           );

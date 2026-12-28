@@ -1017,6 +1017,12 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// Outcomes of deferred Continue handoffs in the test.
   final resumeDecisions = <bool>[];
   final reconnectConnectionIds = <int?>[];
+  final windowBindings = <(AcpSessionKey, int)>[];
+
+  @override
+  void bindWindowConnection(AcpSessionKey key, int connectionId) {
+    windowBindings.add((key, connectionId));
+  }
 
   @override
   Future<AcpSessionLaunchResult> reconnectSession({

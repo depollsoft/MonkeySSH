@@ -11844,6 +11844,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       final launch = await showAcpNewSessionSheet(
         context,
         initialHostId: session.hostId,
+        connectionId: session.connectionId,
         initialWorkingDirectory: workingDirectory,
         lockHost: true,
       );
@@ -18783,6 +18784,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final launch = await showAcpNewSessionSheet(
       context,
       initialHostId: hostId,
+      connectionId: session?.connectionId,
       initialWorkingDirectory: paneCwd,
       lockHost: true,
     );

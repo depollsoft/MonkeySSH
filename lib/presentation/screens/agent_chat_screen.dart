@@ -1698,6 +1698,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         _providerSignInRequested = false;
         return manager.reconnectSession(
           hostId: _key.hostId,
+          connectionId: widget.connectionId,
           providerId: _key.providerId,
           bridgeId: _key.bridgeId,
           acpSessionId: _key.acpSessionId,
@@ -5432,6 +5433,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final launch = await showAcpNewSessionSheet(
       context,
       initialHostId: _key.hostId,
+      connectionId: widget.connectionId,
       initialProviderId: _key.providerId,
       initialWorkingDirectory: session.cwd,
       lockHost: true,
