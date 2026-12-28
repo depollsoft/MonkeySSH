@@ -3960,10 +3960,11 @@ void main() {
     },
   );
 
-  for (final restored in [true, false]) {
+  for (final source in ['restored', 'attached', 'switched']) {
     testWidgets(
-      'project windows in Connections use the assigned workspace (restored=$restored)',
+      'project windows in Connections match the workspace ($source)',
       (tester) async {
+        final restored = source == 'restored';
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
         final host =
@@ -3990,7 +3991,9 @@ void main() {
                 hostId: host.id,
                 client: MockSshClient(),
                 config: connection.config,
-                project: host.projects.last,
+                project: source == 'switched'
+                    ? host.projects.first
+                    : host.projects.last,
                 projectBackend: host.projectBackend,
                 isAutoRestored: restored,
               )
@@ -4031,6 +4034,8 @@ void main() {
         expect(find.text('Sibling task'), findsNothing);
         expect(find.text('api shell'), findsOneWidget);
         expect(find.text('api · 1 window'), findsOneWidget);
+        expect(find.text('api'), findsOneWidget);
+        expect(find.text('/api'), findsOneWidget);
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );

@@ -2476,15 +2476,32 @@ class _ConnectionsPanel extends ConsumerWidget {
     // connection order and only group projects on the very same SSH client.
     final groups = Map<Object, List<int>>.identity();
     final counts = <(int, String), int>{};
-    final projects = <int, (int, String)>{};
+    final projects = <int, HostProject>{};
     for (final id in connectionIds) {
       final assignment = ref.watch(connectionProjectProvider(id));
       if (assignment == null) {
         groups[id] = [id];
         continue;
       }
-      final key = (assignment.hostId, assignment.project.name);
-      projects[id] = key;
+      // A terminal can switch between saved workspaces. Keep its header,
+      // duplicate numbers and close action aligned with the windows below.
+      final workspace = assignment.backend == null
+          ? null
+          : ref.watch(
+              activeConnectionProvider(id).select(
+                (c) => c?.remoteMuxBackend == assignment.backend
+                    ? c?.remoteMuxSessionName
+                    : null,
+              ),
+            );
+      final project = workspace == null || workspace == assignment.project.name
+          ? assignment.project
+          : hostLookup[assignment.hostId]?.projects
+                    .where((p) => p.name == workspace)
+                    .firstOrNull ??
+                assignment.project;
+      final key = (assignment.hostId, project.name);
+      projects[id] = project;
       counts[key] = (counts[key] ?? 0) + 1;
       (groups[assignment.client] ??= []).add(id);
     }
@@ -2494,16 +2511,17 @@ class _ConnectionsPanel extends ConsumerWidget {
         (primaryCount == 2 && MediaQuery.sizeOf(context).width >= 900);
     Widget row(int id) {
       final project = projects[id];
+      final hostId = sessionsNotifier.getActiveConnection(id)?.hostId;
       return _ConnectionRow(
         key: ValueKey(id),
         connectionId: id,
         showNumber: project == null
             ? connectionIds.length > 1
-            : counts[project]! > 1,
-        grouped: project != null,
+            : (counts[(hostId, project.name)] ?? 0) > 1,
+        groupedProject: project,
         secondaryAttachments: secondary,
         showWindows: showWindows,
-        host: hostLookup[sessionsNotifier.getActiveConnection(id)?.hostId],
+        host: hostLookup[hostId],
       );
     }
 
@@ -2651,14 +2669,14 @@ class _ConnectionRow extends ConsumerWidget {
     required this.showWindows,
     required this.secondaryAttachments,
     required this.showNumber,
-    required this.grouped,
+    required this.groupedProject,
     this.host,
     super.key,
   });
   final bool showWindows;
   final Set<int> secondaryAttachments;
   final bool showNumber;
-  final bool grouped;
+  final HostProject? groupedProject;
 
   final int connectionId;
   final Host? host;
@@ -2708,8 +2726,9 @@ class _ConnectionRow extends ConsumerWidget {
         connection.config.hostLabel ??
         'Host ${connection.hostId}';
     final assignment = ref.watch(connectionProjectProvider(connectionId));
+    final grouped = groupedProject != null;
     final project =
-        assignment?.project ??
+        groupedProject ??
         host?.projects
             .where((p) => p.name == connection.remoteMuxSessionName)
             .firstOrNull;
