@@ -1336,6 +1336,7 @@ class SshConnectionResult {
     this.reusedConnection = false,
     Future<void> Function()? releaseSession,
     this.cancelled = false,
+    this.unreachable = false,
     this.dependentClients = const <SSHClient>[],
   }) : _releaseSession = releaseSession;
 
@@ -1349,6 +1350,7 @@ class SshConnectionResult {
       reusedConnection = false,
       _releaseSession = null,
       cancelled = true,
+      unreachable = false,
       dependentClients = const <SSHClient>[];
 
   final Future<void> Function()? _releaseSession;
@@ -1358,6 +1360,11 @@ class SshConnectionResult {
 
   /// Whether the attempt stopped because the user cancelled it.
   final bool cancelled;
+
+  /// Whether the attempt failed because the server, or a jump host on the way,
+  /// could not be reached or stopped answering. A later attempt may succeed
+  /// without any change to the host's settings.
+  final bool unreachable;
 
   /// Error message if connection failed.
   final String? error;
@@ -1565,7 +1572,8 @@ class SshConnectionCancellationToken {
       pacer = null,
       isAutoRestore = false;
 
-  /// Creates a token for silent startup unexpected-close host restoration.
+  /// Creates a token for silently bringing back a host after an unexpected
+  /// close or a connection that was lost while the app was away.
   SshConnectionCancellationToken.forAutoRestore({
     required String this.expectedHostIdentity,
     this.restoreProjects = const {},
@@ -1585,8 +1593,8 @@ class SshConnectionCancellationToken {
   final String? projectName;
 
   /// Whether this attempt may open interactive UI prompts (host key trust or
-  /// interactive authentication). Background startup restore disables this so
-  /// unexpected-close recovery never interrupts the user with modal dialogs.
+  /// interactive authentication). Bringing back open hosts disables this so it
+  /// never interrupts the user with modal dialogs.
   final bool allowInteractivePrompts;
 
   /// Optional expected identity digest from [computeOpenHostRestoreIdentity].
@@ -1597,8 +1605,8 @@ class SshConnectionCancellationToken {
   /// Makes this attempt wait for others that run beside it.
   final SshConnectionPacer? pacer;
 
-  /// Whether this attempt is establishing an unattached connection for
-  /// unexpected-close startup recovery.
+  /// Whether this attempt brings back a connection that was open before,
+  /// without attaching a terminal to it.
   final bool isAutoRestore;
 
   /// A new connection needs a separate decision to start forwarding.
@@ -2114,8 +2122,7 @@ class SshService {
             ))
               entry,
       ];
-      final project =
-          name != null && !cancellationToken!.deferAutomaticForwarding
+      var project = name != null && !cancellationToken!.deferAutomaticForwarding
           ? host.projects.where((entry) => entry.name == name).firstOrNull
           : restored.firstOrNull;
       if ((name != null || requested.isNotEmpty) && project == null) {
@@ -2209,10 +2216,33 @@ class SshService {
 
       preflightPhase = 'connect';
       cancellationToken?.throwIfCancelled();
+      if (requested.isNotEmpty) {
+        // A terminal may have brought back some of the projects already.
+        int? open;
+        restored.removeWhere((entry) {
+          final live = _findProjectSession(
+            host,
+            entry,
+            connectedHostIdentity,
+            config,
+          );
+          if (live == null || !live.resume) return false;
+          open ??= live.session.connectionId;
+          return true;
+        });
+        if (restored.isEmpty) {
+          return SshConnectionResult(
+            success: true,
+            connectionId: open,
+            reusedConnection: true,
+          );
+        }
+        project = restored.first;
+      }
       // A legacy host-only recovery can leave a login unassigned.
       // Only project opens may claim it, under the per-host gate and
       // after checking the same identity and credentials as a shared login.
-      final match = project == null || requested.isNotEmpty
+      final match = project == null
           ? null
           : _findProjectSession(host, project, connectedHostIdentity, config);
       final existing = match?.session;
@@ -2242,7 +2272,10 @@ class SshService {
       String? darkTheme(HostProject? entry) => useHostThemeOverrides
           ? entry?.themes.dark ?? host.terminalThemeDarkId
           : null;
-      if (existing != null && existing.isUnclaimedRestore && project != null) {
+      if (existing != null &&
+          existing.isUnclaimedRestore &&
+          project != null &&
+          requested.isEmpty) {
         existing._assignRestoredProject(
           host,
           project,
@@ -3176,6 +3209,7 @@ class SshService {
           return SshConnectionResult(
             success: false,
             error: 'Failed to connect to jump host: ${jumpResult.error}',
+            unreachable: jumpResult.unreachable,
           );
         }
         dependentClients
@@ -3333,7 +3367,14 @@ class SshService {
             'disconnectReasonCode': reasonCode,
         },
       );
-      return SshConnectionResult(success: false, error: error);
+      return SshConnectionResult(
+        success: false,
+        error: error,
+        unreachable:
+            e is SocketException ||
+            e is TimeoutException ||
+            e is SSHSocketError,
+      );
     } finally {
       authGate?.forgetTypedPassword();
       if (!connected) {
@@ -4813,8 +4854,8 @@ class SshSession {
   /// connection, or `null` for synthetic/test sessions.
   final String? connectedHostIdentity;
 
-  /// Whether this connection was established by unexpected-close startup
-  /// recovery (without an attached terminal or shell yet).
+  /// Whether the app brought this connection back by itself (without an
+  /// attached terminal or shell yet).
   final bool isAutoRestored;
 
   /// Unique foreground-client identity shared by MonkeyMux attach and control
@@ -8227,6 +8268,9 @@ class SshSession {
     isStop: true,
   );
 
+  /// Whether the SSH connection itself has ended, not only its shell.
+  bool get isTransportClosed => _isClientClosed;
+
   bool get _isClientClosed {
     try {
       return client.isClosed;
@@ -8918,6 +8962,20 @@ final previewedConnectionsProvider = Provider((_) => ConnectionViewers());
 /// of windows other than the active one only while a list shows them.
 final windowTitleViewersProvider = Provider((_) => ConnectionViewers());
 
+/// The connections of open terminal screens, on screen or covered. Such a
+/// screen brings a lost connection back itself, together with its shell, so it
+/// counts until the screen has another connection or closes.
+final openTerminalsProvider = Provider((_) => ConnectionViewers());
+
+/// The pauses before new attempts to bring back a host that cannot be reached.
+/// A phone often needs a moment to join a network again.
+const lostConnectionRetryDelays = [
+  Duration(seconds: 3),
+  Duration(seconds: 10),
+  Duration(seconds: 30),
+  Duration(minutes: 1),
+];
+
 /// Provider for tracking active SSH sessions.
 final activeSessionsProvider =
     NotifierProvider<ActiveSessionsNotifier, Map<int, SshConnectionState>>(
@@ -9081,6 +9139,16 @@ final class ActiveSessionDisconnectedEvent extends ActiveSessionLifecycleEvent {
   final bool explicit;
 }
 
+/// The user no longer wants a connection that was lost.
+final class ActiveSessionLossDismissedEvent
+    extends ActiveSessionLifecycleEvent {
+  /// Creates an [ActiveSessionLossDismissedEvent].
+  const ActiveSessionLossDismissedEvent({required this.connectionId});
+
+  /// The lost connection.
+  final int connectionId;
+}
+
 /// All sessions were explicitly disconnected via `disconnectAll`.
 final class ActiveSessionsClearedEvent extends ActiveSessionLifecycleEvent {
   /// Creates an [ActiveSessionsClearedEvent].
@@ -9096,6 +9164,22 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   final Set<void Function(ActiveSessionLifecycleEvent)> _lifecycleListeners =
       {};
   final Set<VoidCallback> _muxAttachmentListeners = {};
+
+  /// Whether the app left the foreground and its connections have not been
+  /// checked since. One that drops meanwhile was lost while the app was away,
+  /// even when that only shows after the app is back.
+  bool isAway = false;
+  final _lostWhileAway = <int>{};
+
+  /// Whether [connectionId] dropped while [isAway].
+  bool wasLostWhileAway(int connectionId) =>
+      _lostWhileAway.contains(connectionId);
+
+  /// Tells listeners that the user gave up on the lost [connectionId], so
+  /// nothing brings it back.
+  void dismissLostConnection(int connectionId) => _emitLifecycleEvent(
+    ActiveSessionLossDismissedEvent(connectionId: connectionId),
+  );
 
   /// Registers [listener] for connect, disconnect, and attempt-start events.
   /// Returns a callback that removes the listener.
@@ -9543,7 +9627,9 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       unawaited(reconfigureAutomaticPortForwardingForHost(hostId));
     }
 
-    if (!forceNew && cancellationToken.projectName == null) {
+    if (!forceNew &&
+        cancellationToken.projectName == null &&
+        cancellationToken.restoreProjects.isEmpty) {
       final existingConnectionId = getPreferredConnectionForHost(hostId);
       if (existingConnectionId != null) {
         markReused(existingConnectionId);
@@ -9728,7 +9814,10 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         fields: {'connectionId': connectionId, 'hostId': hostId},
       );
     }
-    if (message != null) session?._transportLost = true;
+    if (message != null) {
+      session?._transportLost = true;
+      if (isAway) _lostWhileAway.add(connectionId);
+    }
     _detachConnection(
       connectionId,
       session,
@@ -10372,11 +10461,14 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   ConnectionAttemptStatus? getConnectionAttempt(int hostId) =>
       _connectionAttempts[hostId];
 
+  /// Whether an attempt to connect to [hostId] is running.
+  bool isConnecting(int hostId) =>
+      _connectionCancellationTokens.containsKey(hostId);
+
   /// Whether changing this route could leave an active or pending session
   /// connected to a destination different from the saved host.
   bool isHostRouteInUse(int hostId) =>
-      _connectionCancellationTokens.containsKey(hostId) ||
-      getConnectionsForHost(hostId).isNotEmpty;
+      isConnecting(hostId) || getConnectionsForHost(hostId).isNotEmpty;
 
   /// Get all active connection IDs for a host.
   List<int> getConnectionsForHost(int hostId) {
