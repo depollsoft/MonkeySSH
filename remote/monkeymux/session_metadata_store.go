@@ -563,11 +563,32 @@ func appendPendingWorktreeOp(ops []pendingWorktreeOp, action, path string) []pen
 	if action == "clear" || action == "replace" {
 		return []pendingWorktreeOp{{action: action, path: path}}
 	}
-	ops = append(ops, pendingWorktreeOp{action: action, path: path})
-	if len(ops) > maxPendingWorktreeOps {
-		ops = append([]pendingWorktreeOp(nil), ops[len(ops)-maxPendingWorktreeOps:]...)
+	if len(ops) > 0 && (ops[0].action == "clear" || ops[0].action == "replace") {
+		// Compact reset-based queues into an equivalent bounded reset sequence
+		// so truncation can never discard the leading clear/replace.
+		resolved := replayPendingWorktreeOps(nil, append(ops, pendingWorktreeOp{action: action, path: path}))
+		if len(resolved) == 0 {
+			return []pendingWorktreeOp{{action: "clear"}}
+		}
+		compacted := make([]pendingWorktreeOp, 0, len(resolved))
+		compacted = append(compacted, pendingWorktreeOp{action: "replace", path: resolved[len(resolved)-1]})
+		for i := len(resolved) - 2; i >= 0; i-- {
+			compacted = append(compacted, pendingWorktreeOp{action: "add", path: resolved[i]})
+		}
+		return compacted
 	}
-	return ops
+	filtered := make([]pendingWorktreeOp, 0, len(ops)+1)
+	for _, op := range ops {
+		if op.path == path && (op.action == "add" || op.action == "remove") {
+			continue
+		}
+		filtered = append(filtered, op)
+	}
+	filtered = append(filtered, pendingWorktreeOp{action: action, path: path})
+	if len(filtered) > maxPendingWorktreeOps {
+		filtered = append([]pendingWorktreeOp(nil), filtered[len(filtered)-maxPendingWorktreeOps:]...)
+	}
+	return filtered
 }
 
 func pendingWorktreeOpsNeedHydration(ops []pendingWorktreeOp) bool {

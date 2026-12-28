@@ -6209,10 +6209,17 @@ func (s *muxServer) createWindowWithStarter(
 	var initialWorktreeKey sessionMetadataKey
 	if options.nativeAcpBridgeID == "" {
 		if key, ok := makeWindowSessionKey(agentTool, options.agentSessionID); ok {
-			initialWorktreeKey = key
-			if len(initialWorktreePaths) == 0 && key.isPersistable() {
-				initialWorktreePaths, initialPersistedWorktreePaths = hydrateSessionWorktreesWithRaw(key)
+			if len(initialWorktreePaths) == 0 {
+				initialWorktreeKey = key
+				if key.isPersistable() {
+					initialWorktreePaths, initialPersistedWorktreePaths = hydrateSessionWorktreesWithRaw(key)
+				}
+			} else if !key.isPersistable() {
+				initialWorktreeKey = key
 			}
+			// Leave persistable windows with carried worktree paths unbound so
+			// background sync (or the next incremental set_worktree) seeds or
+			// reconciles them against the session metadata store.
 		}
 	}
 
@@ -6339,6 +6346,7 @@ func (s *muxServer) createWindowWithStarter(
 		s.windows = append(s.windows, window)
 	}
 	s.normalizeWindowPartitionLocked()
+	s.scheduleWindowSessionWorktreeSyncLocked(window)
 	if s.recovery != nil {
 		// A new window here means this server is serving the workspace again.
 		s.recovery.handoff = nil

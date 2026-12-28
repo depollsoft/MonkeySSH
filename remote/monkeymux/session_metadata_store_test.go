@@ -357,3 +357,27 @@ func TestUpdateSessionWorktreesOrderedPreservesConcurrentAdds(t *testing.T) {
 		}
 	}
 }
+
+func TestPendingWorktreeOpsCompactResetQueues(t *testing.T) {
+	var ops []pendingWorktreeOp
+	ops = appendPendingWorktreeOp(ops, "clear", "")
+	for range 80 {
+		ops = appendPendingWorktreeOp(ops, "add", "/tmp/wt-only")
+	}
+	if pendingWorktreeOpsNeedHydration(ops) {
+		t.Fatalf("reset queue lost leading clear/replace after repeated adds: %+v", ops)
+	}
+	got := replayPendingWorktreeOps([]string{"/tmp/wt-stale-a", "/tmp/wt-stale-b"}, ops)
+	if len(got) != 1 || got[0] != "/tmp/wt-only" {
+		t.Fatalf("replayed reset queue = %v, want [/tmp/wt-only]", got)
+	}
+
+	// Clearing after adding returns a single clear op.
+	ops = appendPendingWorktreeOp(ops, "remove", "/tmp/wt-only")
+	if pendingWorktreeOpsNeedHydration(ops) || len(ops) != 1 || ops[0].action != "clear" {
+		t.Fatalf("expected compacted clear op, got %+v", ops)
+	}
+	if got := replayPendingWorktreeOps([]string{"/tmp/wt-stale-a"}, ops); len(got) != 0 {
+		t.Fatalf("replayed cleared queue resurrected stale worktrees: %v", got)
+	}
+}

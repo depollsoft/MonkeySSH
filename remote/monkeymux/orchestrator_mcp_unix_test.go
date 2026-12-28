@@ -4070,7 +4070,37 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("shared persisted worktrees = %v, want %v", persisted, wantShared)
 	}
 
-	// 14. Failed persistence returns an error from set_worktree instead of
+	// 14. Restored terminal window carrying worktrees when its session record
+	// has disappeared seeds the session record instead of losing carried paths
+	// on the next incremental set_worktree.
+	restoredSeedKey, _ := makeSessionMetadataKey("claude", "sess-restored-expired")
+	restoredSeedWin, err := server.createWindow(createWindowOptions{
+		name:                   "claude-restored-expired",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		agentSessionID:         "sess-restored-expired",
+		worktreePaths:          []string{wtA},
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create restoredSeedWin: %v", err)
+	}
+	restoredSeedClient := newOrchestratorClient(sock, "orch-wt-resume", restoredSeedWin.id, restoredSeedWin.envToken)
+	callOrchestratorToolJSON(t, restoredSeedClient, "set_worktree", map[string]any{"action": "add", "path": wtB})
+	wantRestoredSeed := []string{wtB, wtA}
+	server.mu.Lock()
+	gotRestoredSeed := slices.Clone(restoredSeedWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotRestoredSeed, wantRestoredSeed) {
+		t.Fatalf("restored carried worktrees lost on incremental add: got %v, want %v", gotRestoredSeed, wantRestoredSeed)
+	}
+	if persisted := lookupSessionWorktrees(restoredSeedKey); !slices.Equal(persisted, wantRestoredSeed) {
+		t.Fatalf("persisted restored carried worktrees = %v, want %v", persisted, wantRestoredSeed)
+	}
+
+	// 15. Failed persistence returns an error from set_worktree instead of
 	// acknowledging a clear/update that did not save.
 	metaPath, err := sessionMetadataStatePath()
 	if err != nil {
