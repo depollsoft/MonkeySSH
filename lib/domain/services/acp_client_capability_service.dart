@@ -865,19 +865,29 @@ final class AcpClientCapabilityService {
   /// its place. Set by whoever attaches this service.
   bool Function(String sessionId) hasChatFor = (_) => true;
 
+  /// Optional live fallback policy for a session with no explicit per-session
+  /// override on a non-shared bridge, so policy toggles on the parent session
+  /// apply immediately even to subagents that ask before being admitted.
+  AcpPermissionPolicy? Function(String sessionId)? fallbackPermissionPolicy;
+
   /// Active permission policy for [sessionId].
   ///
-  /// A session with no policy of its own gets [permissionPolicy], except on a
-  /// bridge other devices share. There this device asks about every session
-  /// that no chat it has open shows. Such a session may be open on another
-  /// device, where it answers to the choice made on that device. That covers
-  /// a session this device never set up, and one whose chat it detached while
-  /// another of its chats keeps the connection, which keeps its policy for
-  /// when it reattaches. The device shows no request for such a session,
-  /// which leaves the answer to a device that does.
+  /// A session with no policy of its own gets [fallbackPermissionPolicy] or
+  /// [permissionPolicy], except on a bridge other devices share. There this
+  /// device asks about every session that no chat it has open shows. Such a
+  /// session may be open on another device, where it answers to the choice
+  /// made on that device. That covers a session this device never set up, and
+  /// one whose chat it detached while another of its chats keeps the
+  /// connection, which keeps its policy for when it reattaches. The device
+  /// shows no request for such a session, which leaves the answer to a device
+  /// that does.
   AcpPermissionPolicy permissionPolicyForSession(String sessionId) {
     final own = _sessionPermissionPolicies[sessionId];
-    if (!sharesBridge()) return own ?? permissionPolicy;
+    if (!sharesBridge()) {
+      return own ??
+          fallbackPermissionPolicy?.call(sessionId) ??
+          permissionPolicy;
+    }
     return own != null && hasChatFor(sessionId) ? own : AcpPermissionPolicy.ask;
   }
 

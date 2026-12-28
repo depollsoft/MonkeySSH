@@ -847,6 +847,117 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         expect(updated.liveTools.containsKey(otherToolId), isTrue);
       },
     );
+
+    test(
+      'unannounced subagent on a single-session bridge follows live parent '
+      'permission policy toggles and provider permission mode updates',
+      () async {
+        const modeOptions = <Map<String, Object?>>[
+          {
+            'id': 'mode',
+            'name': 'Mode',
+            'category': 'mode',
+            'type': 'select',
+            'currentValue': 'default',
+            'options': [
+              {'value': 'default', 'name': 'Default'},
+              {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+            ],
+          },
+        ];
+        final (:manager, connector: _, :wire) = build(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'root',
+                'configOptions': modeOptions,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final val = params['value']! as String;
+              transport.reply(id, {
+                'configOptions': [
+                  {...modeOptions.single, 'currentValue': val},
+                ],
+              });
+              return true;
+            }
+            return false;
+          },
+        );
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+
+        // Toggle parent from Ask -> YOLO via provider permission mode; an
+        // unannounced subagent permission request must auto-approve instead of
+        // inheriting the stale constructor Ask policy.
+        await manager.setConfigOption(
+          key,
+          configId: 'mode',
+          value: 'bypassPermissions',
+        );
+        await _pump();
+
+        final yoloReqId = transport.sendServerRequest(
+          'session/request_permission',
+          {
+            'sessionId': 'unannounced-child-1',
+            'toolCall': {
+              'toolCallId': 'tc-yolo',
+              'title': 'Run command',
+              'kind': 'execute',
+            },
+            'options': [
+              {'optionId': 'allow', 'kind': 'allow_once', 'name': 'Allow'},
+              {'optionId': 'reject', 'kind': 'reject_once', 'name': 'Reject'},
+            ],
+          },
+        );
+        await _pump();
+        expect(
+          ((transport.responses[yoloReqId]?['result'] as Map?)?['outcome']
+              as Map?)?['optionId'],
+          'allow',
+        );
+        expect(
+          manager.state.byKeyValue(key.value)!.pendingPermissions,
+          isEmpty,
+        );
+
+        // Downgrade parent back to default (Ask); the next unannounced child
+        // permission request must NOT auto-approve, and surfaces once admitted.
+        await manager.setConfigOption(key, configId: 'mode', value: 'default');
+        await _pump();
+
+        final askReqId = transport.sendServerRequest(
+          'session/request_permission',
+          {
+            'sessionId': 'unannounced-child-2',
+            'toolCall': {
+              'toolCallId': 'tc-ask',
+              'title': 'Run command',
+              'kind': 'execute',
+            },
+            'options': [
+              {'optionId': 'allow', 'kind': 'allow_once', 'name': 'Allow'},
+              {'optionId': 'reject', 'kind': 'reject_once', 'name': 'Reject'},
+            ],
+          },
+        );
+        await _pump();
+        expect(transport.responses[askReqId], isNull);
+
+        announce(transport, 'root', 'unannounced-child-2', {
+          'title': 'Subagent 2',
+          'state': {'state': 'running'},
+        });
+        await _pump();
+        final pending = manager.state.byKeyValue(key.value)!.pendingPermissions;
+        expect(pending, hasLength(1));
+        expect(pending.single.sessionId, 'unannounced-child-2');
+      },
+    );
   });
 }
 

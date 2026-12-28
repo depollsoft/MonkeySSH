@@ -12865,6 +12865,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           : acpAuthenticationChooser(context, share: share),
       stillWanted: share == null ? null : requestIsCurrent,
       autoApprovePermissions: _startClisInYoloMode,
+      permissionPolicy: manager.state.byKeyValue(provisionalKey.value) == null
+          ? bridge?.permissionPolicy
+          : null,
       knownRemoteBridge: afterSignIn ? null : bridge,
       restoredWindow: _restoredNativeWindows.contains(provisionalKey),
       replace: replace,

@@ -2015,5 +2015,117 @@ void registerDomainServicesAcpHandoffServiceTests() {
         expect(noLaunchable.agents, isEmpty);
       },
     );
+
+    test('sends granular permissionPolicy in handoff configure even when '
+        'handoff is off, and syncs on provider permission option changes', () async {
+      // 1. Even with host agentHandoff disabled, YOLO policy is sent to the
+      //    bridge so parent & native subagents can auto-approve while away.
+      enabled = false;
+      final disabledYolo = await start(autoApprove: true);
+      final disabledCfg = configs(wireOf(disabledYolo)).single;
+      expect(disabledCfg['enabled'], isFalse);
+      expect(disabledCfg['autoApprove'], isTrue);
+      expect(disabledCfg['permissionPolicy'], 'yolo');
+
+      // 2. Enabling handoff with autoAcceptEdits sends permissionPolicy.
+      enabled = true;
+      final editsResult = await manager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/repo',
+        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+      );
+      await _pump();
+      final editsKey = (editsResult as AcpSessionLaunchStarted).key;
+      final editsCfg = configs(wireOf(editsKey)).single;
+      expect(editsCfg['enabled'], isTrue);
+      expect(editsCfg['autoApprove'], isFalse);
+      expect(editsCfg['permissionPolicy'], 'autoAcceptEdits');
+
+      // 3. Provider-side permission option changes synchronize local
+      //    permissionPolicy and reconfigure handoff on the bridge.
+      service.dispose();
+      await manager.dispose();
+      const providerOptions = <Map<String, Object?>>[
+        {
+          'id': 'approval_policy',
+          'name': 'Approval',
+          'category': 'permissions',
+          'type': 'select',
+          'currentValue': 'ask',
+          'options': [
+            {'value': 'ask', 'name': 'Ask'},
+            {'value': 'yolo', 'name': 'YOLO'},
+          ],
+        },
+      ];
+      connector = FakeAcpBridgeConnector(
+        supportsAgentHandoff: true,
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'perm-opt-session',
+                'configOptions': providerOptions,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final val = params['value']! as String;
+              transport.reply(id, {
+                'configOptions': [
+                  {...providerOptions.single, 'currentValue': val},
+                ],
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: AcpRecentSessionsService(SettingsService(database)),
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      service = AcpHandoffService(
+        manager: manager,
+        agents: agents,
+        isEnabledForHost: (_) => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+        clock: () => now,
+      );
+
+      final key = await start();
+      final wire = wireOf(key);
+      expect(configs(wire).last['permissionPolicy'], 'ask');
+      expect(configs(wire).last['autoApprove'], isFalse);
+
+      await manager.setConfigOption(
+        key,
+        configId: 'approval_policy',
+        value: 'yolo',
+      );
+      await _pump();
+      expect(stateOf(key).permissionPolicy, AcpPermissionPolicy.yolo);
+      expect(configs(wire).last['permissionPolicy'], 'yolo');
+      expect(configs(wire).last['autoApprove'], isTrue);
+
+      // Live server update downgrading approval_policy back to ask also syncs.
+      wire.notify('session/update', {
+        'sessionId': key.acpSessionId,
+        'update': {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': [
+            {...providerOptions.single, 'currentValue': 'ask'},
+          ],
+        },
+      });
+      await _pump();
+      expect(stateOf(key).permissionPolicy, AcpPermissionPolicy.ask);
+      expect(configs(wire).last['permissionPolicy'], 'ask');
+      expect(configs(wire).last['autoApprove'], isFalse);
+    });
   });
 }

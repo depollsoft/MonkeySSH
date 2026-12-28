@@ -27,6 +27,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_active_model.dart';
+import '../../domain/models/acp_agent_config_preferences.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_background_work.dart'
@@ -36,6 +37,7 @@ import '../../domain/models/acp_content.dart'
     show AcpContentBlock, AcpTextContent;
 import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_native_preview.dart';
+import '../../domain/models/acp_permission_policy.dart';
 import '../../domain/models/acp_protocol.dart'
     show AcpAuthState, AcpSteeringOutcome;
 import '../../domain/models/acp_provider.dart';
@@ -5743,9 +5745,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final request = _loadingSwitchAgents = Object();
     unawaited(() async {
       try {
+        final effectivePolicy = effectiveAcpPermissionPolicy(
+          localPolicy: session.permissionPolicy,
+          configOptions: session.configOptions,
+          modeState: session.modeState,
+        );
         final config = await service.configFor(
           hostId,
-          autoApprove: session.autoApprovePermissions,
+          autoApprove: effectivePolicy == AcpPermissionPolicy.yolo,
+          permissionPolicy: effectivePolicy,
         );
         if (!mounted ||
             _loadingSwitchAgents != request ||
@@ -5869,10 +5877,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _composer.sendingPaused = true;
     AcpSessionLaunchResult result;
     try {
+      final effectivePolicy = effectiveAcpPermissionPolicy(
+        localPolicy: session.permissionPolicy,
+        configOptions: session.configOptions,
+        modeState: session.modeState,
+      );
+      final effectiveYolo = effectivePolicy == AcpPermissionPolicy.yolo;
       final launchCommandOverride = await _resolveSwitchLaunchCommand(
         hostId: previous.hostId,
         agent: agent,
-        autoApprovePermissions: session.autoApprovePermissions,
+        autoApprovePermissions: effectiveYolo,
       );
       if (!mounted) return;
       result = await manager.handOffSession(
@@ -5880,8 +5894,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         providerId: agent.providerId,
         cwd: session.cwd,
         launchCommandOverride: launchCommandOverride,
-        autoApprovePermissions: session.autoApprovePermissions,
-        permissionPolicy: session.permissionPolicy,
+        autoApprovePermissions: effectiveYolo,
+        permissionPolicy: effectivePolicy,
         pendingHandoffContext: pendingHandoff,
         chooseAuthentication: acpAuthenticationChooser(
           context,

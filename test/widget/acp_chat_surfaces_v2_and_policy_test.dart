@@ -448,6 +448,58 @@ void main() {
             activeManager.handOffPendingContexts.single?.note,
             contains('Existing message'),
           );
+
+          // 3. Parent with provider-side YOLO permission option (while local
+          // permissionPolicy is ask) hands off with AcpPermissionPolicy.yolo.
+          final providerYoloManager = _HandoffPolicyManager(
+            sessions: [
+              fakeAcpSession(
+                capabilities: const AcpAgentCapabilities(loadSession: true),
+                configOptions: const [
+                  ...modelOptions,
+                  AcpSelectConfigOption(
+                    id: 'approval_policy',
+                    name: 'Approval',
+                    category: 'permissions',
+                    currentValue: 'yolo',
+                    options: [
+                      AcpConfigValue(value: 'ask', name: 'Ask'),
+                      AcpConfigValue(value: 'yolo', name: 'YOLO'),
+                    ],
+                  ),
+                ],
+              ).copyWith(permissionPolicy: AcpPermissionPolicy.ask),
+            ],
+          )..handOffResults.add(AcpSessionLaunchStarted(takenKey));
+          addTearDown(providerYoloManager.dispose);
+
+          await tester.pumpWidget(
+            _wrapChat(
+              providerYoloManager,
+              embedded: true,
+              onSessionChanged: (_) {},
+              extraOverrides: [
+                acpHandoffServiceProvider.overrideWithValue(
+                  AcpHandoffService(
+                    manager: providerYoloManager,
+                    agents: const _FixedHandoffAgents(handoffAgents),
+                    isEnabledForHost: (_) => true,
+                  ),
+                ),
+              ],
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.byType(TextField));
+          await tester.pumpAndSettle();
+          await tester.tap(findTooltip('Change model'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Codex'));
+          await tester.pumpAndSettle();
+
+          expect(providerYoloManager.handOffPermissionPolicies, [
+            AcpPermissionPolicy.yolo,
+          ]);
         },
       );
     },

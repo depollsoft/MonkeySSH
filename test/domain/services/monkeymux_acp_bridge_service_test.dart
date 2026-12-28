@@ -12,6 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
@@ -3285,7 +3286,7 @@ touch "$HOME/installed"
               'clientId': _otherBridgeId,
               'canSend': true,
               'capabilities': ['writer_lease', kAcpAgentHandoffCapability],
-              'bridge': _metadata(),
+              'bridge': {..._metadata(), 'permissionPolicy': 'autoAcceptEdits'},
             }),
           )
           // The bridge sends it outside the replay sequence.
@@ -3332,11 +3333,16 @@ touch "$HOME/installed"
         'params': {
           'enabled': true,
           'autoApprove': false,
+          'permissionPolicy': 'ask',
           'initialize': containsPair('protocolVersion', 1),
           'agents': isEmpty,
         },
       },
     ]);
+    expect(
+      transport.handshakeMetadata?.permissionPolicy,
+      AcpPermissionPolicy.autoAcceptEdits,
+    );
   });
 
   test('replacement transport resumes from the supplied bridge ACK', () async {
