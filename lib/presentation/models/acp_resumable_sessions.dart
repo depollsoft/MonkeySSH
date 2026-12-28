@@ -3,7 +3,11 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/services/acp_client.dart'
+    show AcpUnsupportedCapabilityException;
 import '../../domain/services/acp_session_manager.dart';
+import '../../domain/services/acp_session_page_cache.dart'
+    show kAcpMaxListedSessions;
 import '../../domain/services/agent_session_discovery_service.dart';
 
 /// Whether an agent with [capabilities] can load one of its stored sessions
@@ -479,6 +483,28 @@ final class AcpResumableSessionPickerConfig {
 
   /// Default session loader used when archive filtering is unavailable.
   final Stream<DiscoveredSessionsResult> Function(int maxSessions) loadSessions;
+
+  /// Looks beyond the picker's first screen for an exact ID or full title.
+  /// Wait for the final discovery snapshot before deciding a title is unique.
+  Future<List<ToolSessionInfo>> findResumeTargets(String target) async {
+    final DiscoveredSessionsResult result;
+    try {
+      result = await loadSessions(kAcpMaxListedSessions).last;
+    } on AcpUnsupportedCapabilityException {
+      // Some agents can load a known ID but cannot list their sessions.
+      return const [];
+    }
+    final name = target.toLowerCase();
+    final matches = <ToolSessionInfo>[];
+    for (final session in result.sessions) {
+      if (session.sessionId == target) return [session];
+      if (session.summary?.trim().toLowerCase() == name) matches.add(session);
+    }
+    if (result.hasFailures || result.isIncomplete) {
+      throw StateError('Could not check all session names.');
+    }
+    return matches;
+  }
 
   /// Archive-aware session loader used when [supportsArchive] is true.
   final Stream<DiscoveredSessionsResult> Function(

@@ -40,6 +40,12 @@ typedef AcpShellCommandHandler = bool Function(
   required bool sendToAgent,
 });
 
+/// Runs an app command with the trimmed text following its slash token.
+typedef AcpClientCommandHandler = void Function(
+  AcpAvailableCommand command,
+  String arguments,
+);
+
 /// Coarse activity of the composer's primary action.
 enum AcpComposerActivity {
   /// Nothing is in flight; the primary action sends.
@@ -269,7 +275,7 @@ class AcpComposerController extends ChangeNotifier {
 
   AcpSessionState? _session;
   List<AcpAvailableCommand> _clientCommands = const <AcpAvailableCommand>[];
-  void Function(AcpAvailableCommand command)? _onClientCommand;
+  AcpClientCommandHandler? _onClientCommand;
   AcpShellCommandHandler? _onShellCommand;
 
   /// Opens a separate conversation. False leaves the draft for another try.
@@ -299,7 +305,8 @@ class AcpComposerController extends ChangeNotifier {
   /// arguments in an attachment destined for the main chat.
   bool keepPasteInline(String draft) =>
       (supportsShellCommands && draft.startsWith('!')) ||
-      _sideChatCommand(draft) != null;
+      _sideChatCommand(draft) != null ||
+      _clientCommandForDraft(draft) != null;
 
   var _sendingPaused = false;
   var _text = '';
@@ -506,7 +513,7 @@ class AcpComposerController extends ChangeNotifier {
       !isEditingQueuedPrompt &&
       !isShellCommandMode &&
       !isSideChat &&
-      _clientCommandForDraft() == null &&
+      _clientCommandForDraft(_text) == null &&
       (_session?.canSteerQueuedPrompt ?? false);
 
   /// Captures the current session and active turn for a steering request, or
@@ -797,7 +804,9 @@ class AcpComposerController extends ChangeNotifier {
         _session?.remoteWriter != null) {
       return 'Finish editing or sending first.';
     }
-    if (isShellCommandMode || isSideChat || _clientCommandForDraft() != null) {
+    if (isShellCommandMode ||
+        isSideChat ||
+        _clientCommandForDraft(_text) != null) {
       return 'Finish the current command first.';
     }
     if (file != null) {
@@ -1017,11 +1026,11 @@ class AcpComposerController extends ChangeNotifier {
   ///
   /// They are offered in the slash picker ahead of the agent's own commands
   /// and replace an agent command with the same name. Choosing one, or
-  /// sending a draft that starts with one, calls [onRun] and never reaches
-  /// the agent.
+  /// sending a draft that starts with one, calls [onRun] with the command
+  /// and its trimmed argument text and never reaches the agent.
   void setClientCommands(
     List<AcpAvailableCommand> commands,
-    void Function(AcpAvailableCommand command) onRun,
+    AcpClientCommandHandler onRun,
   ) {
     _onClientCommand = onRun;
     if (const ListEquality<String>().equals(
@@ -1043,19 +1052,25 @@ class AcpComposerController extends ChangeNotifier {
     return text.substring(1, end < 0 ? text.length : end);
   }
 
-  AcpAvailableCommand? _clientCommandForDraft() {
-    final name = _leadingCommandName(_text);
+  AcpAvailableCommand? _clientCommandForDraft(String draft) {
+    final name = _leadingCommandName(draft);
     if (name == null) return null;
     return _clientCommands.where((command) => command.name == name).firstOrNull;
   }
 
   void _runClientCommand(AcpAvailableCommand command) {
+    // A picker selection can complete a partial command like /res.
+    final draft = _text.trimLeft();
+    final token = _leadingCommandName(draft);
+    final arguments = token == null
+        ? ''
+        : draft.substring(1 + token.length).trim();
     _text = '';
     _caret = 0;
     _selectionCollapsed = true;
     _recomputeSlash();
     notifyListeners();
-    _onClientCommand?.call(command);
+    _onClientCommand?.call(command, arguments);
   }
 
   /// Inserts [command] for the active slash token, or runs it when it is one
@@ -1364,7 +1379,7 @@ class AcpComposerController extends ChangeNotifier {
         notifyListeners();
         return true;
       }
-      if (_clientCommandForDraft() case final command?) {
+      if (_clientCommandForDraft(_text) case final command?) {
         _runClientCommand(command);
         return true;
       }

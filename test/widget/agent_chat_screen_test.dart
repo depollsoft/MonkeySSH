@@ -6326,6 +6326,100 @@ void registerAgentChatScreenTests({required int slice}) {
       expect(changed.single.acpSessionId, 'stored-1');
     });
 
+    for (final target in ['stored-1', 'fix the FLAKY parser test']) {
+      testWidgets('/resume $target loads the matching session directly', (
+        tester,
+      ) async {
+        final manager =
+            FakeAcpSessionManager(
+                sessions: [fakeAcpSession(capabilities: loadCapabilities)],
+              )
+              ..storedSessions = const [
+                AcpSessionInfo(sessionId: 'other', cwd: '/', title: 'stored-1'),
+                AcpSessionInfo(
+                  sessionId: 'stored-1',
+                  cwd: '/repo',
+                  title: 'Fix the flaky parser test',
+                  additionalDirectories: ['/shared'],
+                ),
+              ];
+        final changed = <AcpSessionKey>[];
+        await tester.pumpWidget(
+          _wrap(manager, embedded: true, onSessionChanged: changed.add),
+        );
+        await tester.pumpAndSettle();
+
+        await sendDraft(tester, '  /resume\t $target  ');
+
+        expect(manager.sentPrompts, isEmpty);
+        expect(changed.single.acpSessionId, 'stored-1');
+        final request = manager.resumesInPlace.single;
+        expect(request.cwd, '/repo');
+        expect(request.additionalDirectories, ['/shared']);
+        expect(request.title, 'Fix the flaky parser test');
+        expect(find.text('Fix the flaky parser test'), findsNothing);
+      });
+    }
+
+    testWidgets('/resume accepts an ID when the agent cannot list sessions', (
+      tester,
+    ) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(capabilities: loadCapabilities)],
+      );
+      await tester.pumpWidget(_wrap(manager, embedded: true));
+      await tester.pumpAndSettle();
+
+      await sendDraft(tester, '/resume opaque-123');
+
+      expect(manager.resumesInPlace.single.acpSessionId, 'opaque-123');
+      expect(manager.resumesInPlace.single.additionalDirectories, isEmpty);
+      expect(manager.sentPrompts, isEmpty);
+    });
+
+    testWidgets('/resume asks which of two sessions with the same name', (
+      tester,
+    ) async {
+      final manager =
+          FakeAcpSessionManager(
+              sessions: [fakeAcpSession(capabilities: loadCapabilities)],
+            )
+            ..storedSessions = const [
+              AcpSessionInfo(sessionId: 'a', cwd: '/one', title: 'Review'),
+              AcpSessionInfo(sessionId: 'b', cwd: '/two', title: 'Review'),
+              AcpSessionInfo(sessionId: 'c', cwd: '/three', title: 'Other'),
+            ];
+      await tester.pumpWidget(_wrap(manager, embedded: true));
+      await tester.pumpAndSettle();
+
+      await sendDraft(tester, '/resume review');
+
+      expect(manager.resumesInPlace, isEmpty);
+      expect(find.text('Review'), findsNWidgets(2));
+      expect(find.text('Other'), findsNothing);
+      await tester.tap(find.text('Review').last);
+      await tester.pumpAndSettle();
+      expect(manager.resumesInPlace.single.acpSessionId, 'b');
+    });
+
+    testWidgets('/resume stays in this chat for a missing or current name', (
+      tester,
+    ) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(capabilities: loadCapabilities)],
+      )..storedSessions = stored;
+      await tester.pumpWidget(_wrap(manager, embedded: true));
+      await tester.pumpAndSettle();
+
+      await sendDraft(tester, '/resume no such session');
+      expect(find.textContaining('No matching session'), findsOneWidget);
+      await sendDraft(tester, '/resume The open conversation');
+
+      expect(manager.sentPrompts, isEmpty);
+      expect(manager.resumesInPlace, isEmpty);
+      expect(find.text('Fix the flaky parser test'), findsNothing);
+    });
+
     testWidgets('the open session cannot be picked again', (tester) async {
       final key = fakeAcpKey();
       final manager = FakeAcpSessionManager(

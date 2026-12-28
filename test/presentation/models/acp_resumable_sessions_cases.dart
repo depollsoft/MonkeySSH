@@ -73,6 +73,51 @@ void registerAcpResumableSessionsTests() {
       expect(result.attemptedTools, {'Codex'});
     });
 
+    test(
+      'resume resolves names against the final discovery snapshot',
+      () async {
+        const first = ToolSessionInfo(
+          toolName: 'Codex',
+          sessionId: 'first',
+          summary: 'Review',
+        );
+        const second = ToolSessionInfo(
+          toolName: 'Codex',
+          sessionId: 'second',
+          summary: 'Review',
+        );
+        final config = AcpResumableSessionPickerConfig.resolve(
+          toolName: 'Codex',
+          discoverFallback: (_) async* {
+            yield DiscoveredSessionsResult(sessions: const [first]);
+            yield DiscoveredSessionsResult(sessions: const [first, second]);
+          },
+        );
+
+        expect(await config.findResumeTargets('review'), [first, second]);
+      },
+    );
+
+    test('partial discovery can confirm an ID but not a unique name', () async {
+      const row = ToolSessionInfo(
+        toolName: 'Codex',
+        sessionId: 'exact-id',
+        summary: 'Review',
+      );
+      final config = AcpResumableSessionPickerConfig.resolve(
+        toolName: 'Codex',
+        discoverFallback: (_) => Stream.value(
+          DiscoveredSessionsResult(
+            sessions: const [row],
+            incompleteTools: const ['Codex'],
+          ),
+        ),
+      );
+
+      expect(await config.findResumeTargets('exact-id'), [row]);
+      await expectLater(config.findResumeTargets('Review'), throwsStateError);
+    });
+
     test('reads session files when the agent does not list sessions', () async {
       final manager = FakeAcpSessionManager();
       final result = await loadResumableAcpSessions(
