@@ -32,6 +32,7 @@ const (
 )
 
 type acpCustomInstructionsState struct {
+	linkedArtifacts bool
 	mode            acpCustomInstructionsMode
 	cwd             string
 	text            string
@@ -298,6 +299,21 @@ func (b *acpBridge) recordCustomInstructionsSessionLocked(sessionID string, stat
 	ci.sessions[sessionID] = state
 }
 
+// Environment-based providers read user/project files at subprocess startup,
+// before the bridge knows whether this session will receive MonkeyMux MCP.
+// Deliver only the built-in rule at setup or on the first prompt in that case.
+func acpSessionInstructions(cwd string, deliveredViaEnv, linkedArtifacts bool) customInstructionsBundle {
+	env := osEnvironSlice()
+	var bundle customInstructionsBundle
+	if !deliveredViaEnv {
+		bundle = resolveCustomInstructions(cwd, env)
+	}
+	if linkedArtifacts {
+		bundle = bundle.withLinkedArtifacts(env)
+	}
+	return bundle
+}
+
 // injectCustomInstructionsForSessionSetup attaches MonkeyMux custom
 // instructions to ACP session setup requests when the provider advertises
 // native systemPrompt (or Antigravity _meta.antigravity.systemPrompt) support,
@@ -307,12 +323,13 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 	method string,
 	requestID string,
 ) json.RawMessage {
+	linkedArtifacts := b.offersOrchestratorMcp()
 	b.mu.Lock()
 	deliveredViaEnv := b.customInstructions != nil && b.customInstructions.deliveredViaEnv
 	initResult := b.initializeResult
 	bridgeCwd := b.cwd
 	b.mu.Unlock()
-	if deliveredViaEnv {
+	if deliveredViaEnv && !linkedArtifacts {
 		return raw
 	}
 
@@ -356,7 +373,7 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 	supportsSystemPrompt := acpInitializeSupportsSystemPrompt(initResult)
 	supportsAntigravity := !supportsSystemPrompt && acpInitializeSupportsAntigravitySystemPrompt(initResult)
 
-	bundle := resolveCustomInstructions(cwd, osEnvironSlice())
+	bundle := acpSessionInstructions(cwd, deliveredViaEnv, linkedArtifacts)
 	if !bundle.HasInstructions() {
 		// Even when no file exists right now, arm Tier 3 fallback on new/cold
 		// sessions for providers without systemPrompt capability so creating a
@@ -369,8 +386,9 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 				ci.pendingSetup = make(map[string]acpCustomInstructionsState)
 			}
 			ci.pendingSetup[requestID] = acpCustomInstructionsState{
-				mode: acpCustomInstructionsPromptPending,
-				cwd:  cwd,
+				linkedArtifacts: linkedArtifacts,
+				mode:            acpCustomInstructionsPromptPending,
+				cwd:             cwd,
 			}
 			b.mu.Unlock()
 		}
@@ -446,8 +464,9 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 				ci.pendingSetup = make(map[string]acpCustomInstructionsState)
 			}
 			ci.pendingSetup[requestID] = acpCustomInstructionsState{
-				mode: acpCustomInstructionsPromptPending,
-				cwd:  cwd,
+				linkedArtifacts: linkedArtifacts,
+				mode:            acpCustomInstructionsPromptPending,
+				cwd:             cwd,
 			}
 			b.mu.Unlock()
 		}
@@ -520,10 +539,11 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 		return raw
 	}
 	b.mu.Lock()
-	if b.customInstructions == nil || b.customInstructions.deliveredViaEnv {
+	if b.customInstructions == nil {
 		b.mu.Unlock()
 		return raw
 	}
+	deliveredViaEnv := b.customInstructions.deliveredViaEnv
 	state, ok := b.customInstructions.sessions[sessionID]
 	b.mu.Unlock()
 	if !ok || (state.mode != acpCustomInstructionsPromptPending && state.mode != acpCustomInstructionsPromptDelivered) {
@@ -560,7 +580,7 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 		return raw
 	}
 
-	bundle := resolveCustomInstructions(state.cwd, osEnvironSlice())
+	bundle := acpSessionInstructions(state.cwd, deliveredViaEnv, state.linkedArtifacts && b.offersOrchestratorMcp())
 	if !bundle.HasInstructions() {
 		b.mu.Lock()
 		if cur, exists := b.customInstructions.sessions[sessionID]; exists && cur.mode == acpCustomInstructionsPromptPending {

@@ -151,6 +151,10 @@ func (c *orchestratorClient) callTool(
 		return c.toolWatchWindows(ctx, rawArgs)
 	case "notify_user":
 		return c.toolNotifyUser(ctx, rawArgs)
+	case "report_artifact":
+		return c.toolReportArtifact(ctx, rawArgs)
+	case "remove_artifact":
+		return c.toolRemoveArtifact(ctx, rawArgs)
 	default:
 		return orchestratorErrorOutcome("unknown tool %q", tool)
 	}
@@ -408,6 +412,7 @@ type orchestratorWindowInfo struct {
 	LastActivityUnix   int64                   `json:"lastActivityUnix,omitempty"`
 	IdleSeconds        int64                   `json:"idleSeconds,omitempty"`
 	Notifications      []string                `json:"notifications,omitempty"`
+	LinkedArtifacts    []windowLinkedArtifact  `json:"linkedArtifacts,omitempty"`
 	Acp                *orchestratorAcpSummary `json:"acp,omitempty"`
 	Preview            string                  `json:"preview,omitempty"`
 }
@@ -566,6 +571,7 @@ func classifyOrchestratorWindowWithMeta(
 		LastActivityUnix:   lastActivity,
 		IdleSeconds:        idleSeconds,
 		Notifications:      notifications,
+		LinkedArtifacts:    copyWindowLinkedArtifacts(w.LinkedArtifacts),
 	}
 
 	if w.NativeAcpBridgeID != "" {

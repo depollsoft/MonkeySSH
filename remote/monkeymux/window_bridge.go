@@ -235,6 +235,7 @@ func (s *muxServer) promoteWindowToAcp(
 		nativeAcpPreviousBridgeIDs: window.nativeAcpPreviousBridgeIDs,
 		nativeAcpProviderID:        request.ProviderID,
 		nativeAcpDefaultStore:      request.NativeAcpDefaultStore,
+		linkedArtifacts:            rebindWindowLinkedArtifactsSession(cliState.LinkedArtifacts, targetAcpSessionID),
 		replaceOrder:               oldOrder,
 		activateOnlyIfNoActive:     true,
 	}
@@ -456,6 +457,7 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	}
 	oldOrder := s.windowOrderLocked(window)
 	wasActive := s.activeID == window.id
+	oldLinkedArtifacts := rebindWindowLinkedArtifactsSession(window.linkedArtifacts, "")
 	oldProc := window.proc
 	oldPty := window.pty
 	s.retireWindowLocked(window)
@@ -486,6 +488,7 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 		AgentSessionID:             sessionID,
 		AgentSessionIdentityExact:  true,
 		OrchestratorMcpDisabled:    oldOrchestratorMcpDisable,
+		LinkedArtifacts:            oldLinkedArtifacts,
 	}
 	return s.resumeCliInSlot(state, oldOrder, wasActive, request.StartInYoloMode)
 }

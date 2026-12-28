@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.362"
+	monkeyMuxVersion                  = "0.1.363"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -403,6 +403,7 @@ var capabilities = []string{
 	windowRestartCapability,
 	windowLayoutCapability,
 	windowPromoteDemoteCapability,
+	windowArtifactsCapability,
 }
 
 var (
@@ -790,6 +791,11 @@ type controlMessage struct {
 	// (window-promote-demote-v1).
 	AgentTool      string `json:"agentTool,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
+
+	// Artifact and ArtifactURL configure report_artifact and remove_artifact
+	// (window-artifacts-v1).
+	Artifact    *windowLinkedArtifact `json:"artifact,omitempty"`
+	ArtifactURL string                `json:"artifactUrl,omitempty"`
 }
 
 type controlResponse struct {
@@ -832,6 +838,11 @@ type controlResponse struct {
 	// handed off by promote_window_to_acp (window-promote-demote-v1).
 	AgentTool      string `json:"agentTool,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
+
+	// Artifact and ArtifactRemoved report report_artifact / remove_artifact
+	// results (window-artifacts-v1).
+	Artifact        *windowLinkedArtifact `json:"artifact,omitempty"`
+	ArtifactRemoved bool                  `json:"artifactRemoved,omitempty"`
 }
 
 type windowSnapshot struct {
@@ -881,6 +892,9 @@ type windowSnapshot struct {
 	// captured from this window while it ran in the background, oldest
 	// first. Absent for plain shells and older clients ignore it.
 	Notifications []pendingWindowOscNotification `json:"notifications,omitempty"`
+	// LinkedArtifacts holds durable external artifacts (such as pull requests)
+	// reported for this window via MonkeyMux MCP.
+	LinkedArtifacts []windowLinkedArtifact `json:"linkedArtifacts,omitempty"`
 }
 
 type terminalProgressSnapshot struct {
@@ -963,6 +977,7 @@ type restoreWindowState struct {
 	ApplicationKeypadEnabled   bool                      `json:"applicationKeypadEnabled,omitempty"`
 	ApplicationKeypadKnown     bool                      `json:"applicationKeypadKnown,omitempty"`
 	TerminalProgress           *terminalProgressSnapshot `json:"terminalProgress,omitempty"`
+	LinkedArtifacts            []windowLinkedArtifact    `json:"linkedArtifacts,omitempty"`
 	// ProgramResume is the command the window's program reported through
 	// OSC 7577; see programResumeForRestore.
 	ProgramResume *programResumeState `json:"programResume,omitempty"`
@@ -1169,6 +1184,7 @@ type muxWindow struct {
 	nativeAcpDefaultStore      bool
 	nativeAcpSessionID         string
 	orchestratorMcpDisabled    bool
+	linkedArtifacts            []windowLinkedArtifact
 	foregroundPid              int
 	// interactiveShell marks a window started as the user's shell rather than
 	// with a command.
@@ -5770,6 +5786,7 @@ func createWindowOptionsForRestore(
 			cursorVisibilityKnown:      state.CursorVisibilityKnown,
 			privateModes:               privateModesForRestore(state.PrivateModes),
 			terminalProgress:           copyTerminalProgressSnapshot(state.TerminalProgress),
+			linkedArtifacts:            sanitizeRestoredLinkedArtifacts(state.LinkedArtifacts),
 		}
 	}
 	agentTool := agentToolForRestore(state)
@@ -5901,6 +5918,7 @@ func createWindowOptionsForRestore(
 		cursorVisible:              state.CursorVisible,
 		cursorVisibilityKnown:      state.CursorVisibilityKnown,
 		privateModes:               privateModesForRestore(state.PrivateModes),
+		linkedArtifacts:            sanitizeRestoredLinkedArtifacts(state.LinkedArtifacts),
 	}
 }
 
@@ -5958,6 +5976,7 @@ type createWindowOptions struct {
 	cursorVisibilityKnown      bool
 	privateModes               map[string]bool
 	terminalProgress           *terminalProgressSnapshot
+	linkedArtifacts            []windowLinkedArtifact
 	themeHint                  []byte
 	capabilityHint             []byte
 	// programResume starts the window with a command reported through
@@ -6246,6 +6265,7 @@ func (s *muxServer) createWindowWithStarter(
 		nativeAcpProviderID:        options.nativeAcpProviderID,
 		nativeAcpDefaultStore:      options.nativeAcpDefaultStore,
 		orchestratorMcpDisabled:    orchestratorMcpDisabled,
+		linkedArtifacts:            copyWindowLinkedArtifacts(options.linkedArtifacts),
 		foregroundPid:              proc.Pid(),
 		foregroundCommand:          filepath.Base(cmd.Path),
 		foregroundCommandPid:       proc.Pid(),
@@ -10100,6 +10120,35 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		s.handlePinWindowRequest(client, request)
 	case "move_window":
 		s.handleMoveWindowRequest(client, request)
+	case "report_artifact":
+		snapshot, artifact, _, err := s.reportWindowArtifact(request)
+		if err != nil {
+			client.sendError(request, err)
+			return
+		}
+		artifactCopy := artifact
+		client.send(controlResponse{
+			ID:       request.ID,
+			Type:     "artifact_reported",
+			Status:   "ok",
+			Session:  s.session,
+			Window:   ptrWindowSnapshot(snapshot),
+			Artifact: &artifactCopy,
+		})
+	case "remove_artifact":
+		snapshot, removed, err := s.removeWindowArtifact(request)
+		if err != nil {
+			client.sendError(request, err)
+			return
+		}
+		client.send(controlResponse{
+			ID:              request.ID,
+			Type:            "artifact_removed",
+			Status:          "ok",
+			Session:         s.session,
+			Window:          ptrWindowSnapshot(snapshot),
+			ArtifactRemoved: removed,
+		})
 	case "view_acp_window":
 		if !s.viewAcpWindow(request.BridgeID) {
 			client.sendError(request, errors.New("native agent window not found"))
@@ -10876,6 +10925,7 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 	}
 	if window.nativeAcpSessionID != "" {
 		window.agentSessionTitle = ""
+		window.linkedArtifacts = nil
 	}
 	window.nativeAcpSessionID = sessionID
 	snapshot := s.snapshotLocked(window)
@@ -11271,6 +11321,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		TerminalProgress:           copyTerminalProgressSnapshot(window.terminalProgress),
 		ProgramStatus:              window.programStatusSummaryLocked().snapshot(),
 		ProgramStatusReporter:      window.programStatusReporter != nil,
+		LinkedArtifacts:            copyWindowLinkedArtifacts(window.linkedArtifacts),
 	}
 }
 

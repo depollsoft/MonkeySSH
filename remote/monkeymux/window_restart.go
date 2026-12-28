@@ -105,6 +105,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		CursorVisibilityKnown:      window.cursorVisibilityKnown,
 		PrivateModes:               copyPrivateModes(window.privateModes),
 		TerminalProgress:           copyTerminalProgressSnapshot(window.terminalProgress),
+		LinkedArtifacts:            copyWindowLinkedArtifacts(window.linkedArtifacts),
 		InsertModeEnabled:          window.insertModeEnabled,
 		InsertModeKnown:            window.insertModeKnown,
 		ApplicationKeypadEnabled:   window.applicationKeypadEnabled,
@@ -582,15 +583,16 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	startBeforeStop := crossProvider && sessionID == "" && oldWindow != nil
 
 	var (
-		bridge       *acpBridge
-		bridgeID     string
-		windowArgs   []string
-		hasOldWindow bool
-		oldOrder     uint64
-		oldPinned    bool
-		wasActive    bool
-		oldProc      muxProcess
-		oldPty       muxPty
+		bridge             *acpBridge
+		bridgeID           string
+		windowArgs         []string
+		hasOldWindow       bool
+		oldOrder           uint64
+		oldPinned          bool
+		oldLinkedArtifacts []windowLinkedArtifact
+		wasActive          bool
+		oldProc            muxProcess
+		oldPty             muxPty
 	)
 
 	if startBeforeStop {
@@ -652,6 +654,9 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			hasOldWindow = true
 			oldOrder = s.windowOrderLocked(current)
 			oldPinned = current.pinned
+			if !crossProvider {
+				oldLinkedArtifacts = copyWindowLinkedArtifacts(current.linkedArtifacts)
+			}
 			oldOrchestratorMcpDisable = current.orchestratorMcpDisabled
 			wasActive = s.activeID == current.id
 			oldWindowName = replacementAcpWindowName(
@@ -739,6 +744,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	}
 	if hasOldWindow {
 		options.nativeAcpPreviousBridgeIDs = retiredBridgeIDs
+		options.linkedArtifacts = oldLinkedArtifacts
 		options.replaceOrder = oldOrder
 		options.activateOnlyIfNoActive = true
 	}
