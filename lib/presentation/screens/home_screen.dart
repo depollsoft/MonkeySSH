@@ -2380,14 +2380,17 @@ class _HostProjects extends ConsumerWidget {
       ],
     );
     if (!context.mounted || selected == null) return;
-    // The workspace may have switched or reconnected while the menu was open.
+    // A switch or reconnect can finish in the menu or during cache cleanup.
     final sessions = ref.read(activeSessionsProvider.notifier);
     final id = selected.connectionId;
-    if (identical(sessions.getSession(id), selected) &&
-        _workspace(selected, sessions.getActiveConnection(id)) ==
-            project.name) {
-      await disconnectConnectionAndClearMuxCaches(ref, id);
-    }
+    await disconnectConnectionAndClearMuxCaches(
+      ref,
+      id,
+      stillOwnsConnection: () =>
+          identical(sessions.getSession(id), selected) &&
+          _workspace(selected, sessions.getActiveConnection(id)) ==
+              project.name,
+    );
   }
 
   @override

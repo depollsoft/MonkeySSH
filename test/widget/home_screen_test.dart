@@ -712,6 +712,36 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    for (final clearingMux in [false, true]) {
+      testWidgets(
+        'project switch during cache cleanup (MonkeyMux=$clearingMux)',
+        (tester) async {
+          final sessions = await pumpProjects(tester);
+          final gate = Completer<void>();
+          if (clearingMux) {
+            when(() => mux.clearCache(1)).thenAnswer((_) => gate.future);
+          } else {
+            when(() => tmux.clearCache(1)).thenAnswer((_) => gate.future);
+          }
+          await tester.longPress(find.text('api'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Disconnect project'));
+          await tester.pumpAndSettle();
+          verify(() => tmux.clearCache(1)).called(1);
+          if (clearingMux) verify(() => mux.clearCache(1)).called(1);
+          sessions.setActiveConnections([
+            attached(1, 'docs'),
+            ...connections.skip(1),
+          ]);
+          gate.complete();
+          await tester.pumpAndSettle();
+          expect(sessions.disconnectedConnectionIds, isEmpty);
+          if (!clearingMux) verifyNever(() => mux.clearCache(1));
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+    }
+
     testWidgets('right click ignores a workspace that has since changed', (
       tester,
     ) async {
