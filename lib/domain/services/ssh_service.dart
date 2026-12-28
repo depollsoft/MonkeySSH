@@ -9154,6 +9154,16 @@ final class ActiveSessionLossDismissedEvent
   final int connectionId;
 }
 
+/// The user closed a host, with the connections it lost.
+final class ActiveSessionHostDismissedEvent
+    extends ActiveSessionLifecycleEvent {
+  /// Creates an [ActiveSessionHostDismissedEvent].
+  const ActiveSessionHostDismissedEvent({required this.hostId});
+
+  /// The closed host.
+  final int hostId;
+}
+
 /// All sessions were explicitly disconnected via `disconnectAll`.
 final class ActiveSessionsClearedEvent extends ActiveSessionLifecycleEvent {
   /// Creates an [ActiveSessionsClearedEvent].
@@ -9185,6 +9195,11 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   void dismissLostConnection(int connectionId) => _emitLifecycleEvent(
     ActiveSessionLossDismissedEvent(connectionId: connectionId),
   );
+
+  /// Tells listeners that the user closes [hostId] as a whole, so nothing
+  /// brings back the connections that it lost before.
+  void dismissLostConnectionsOfHost(int hostId) =>
+      _emitLifecycleEvent(ActiveSessionHostDismissedEvent(hostId: hostId));
 
   /// Registers [listener] for connect, disconnect, and attempt-start events.
   /// Returns a callback that removes the listener.
@@ -9632,9 +9647,10 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       unawaited(reconfigureAutomaticPortForwardingForHost(hostId));
     }
 
+    // An open login may lead to an address that the host had before.
     if (!forceNew &&
         cancellationToken.projectName == null &&
-        cancellationToken.restoreProjects.isEmpty) {
+        !cancellationToken.isAutoRestore) {
       final existingConnectionId = getPreferredConnectionForHost(hostId);
       if (existingConnectionId != null) {
         markReused(existingConnectionId);

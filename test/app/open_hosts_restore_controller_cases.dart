@@ -174,6 +174,10 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
   void dismissLostConnection(int connectionId) =>
       _emit(ActiveSessionLossDismissedEvent(connectionId: connectionId));
 
+  @override
+  void dismissLostConnectionsOfHost(int hostId) =>
+      _emit(ActiveSessionHostDismissedEvent(hostId: hostId));
+
   int simulateConnect(
     int hostId, {
     bool isDemo = false,
@@ -882,32 +886,79 @@ void registerOpenHostsRestoreControllerTests() {
         expect(run.sessions.connectCalls.map((call) => call.hostId), [host.id]);
       });
 
-      test('reconnects although a login to the old address is left', () async {
-        final host = await insertHost(label: 'A', hostname: 'old.local');
-        final run = createHarness();
-        addTearDown(run.container.dispose);
-        await run.controller.flushForTesting();
-        await open(run, host);
-        final edited = host.copyWith(hostname: 'new.local');
-        await hostRepo.update(edited);
-        final id = await open(run, edited);
+      for (final (label, order) in [
+        ('only the new login drops', [1]),
+        ('the new login drops last', [0, 1]),
+        ('the old login drops last', [1, 0]),
+      ]) {
+        test('uses the new address of an edited host when $label', () async {
+          final host = await insertHost(label: 'A', hostname: 'old.local');
+          final run = createHarness();
+          addTearDown(run.container.dispose);
+          await run.controller.flushForTesting();
+          final edited = host.copyWith(hostname: 'new.local');
+          final ids = [await open(run, host)];
+          await hostRepo.update(edited);
+          ids.add(await open(run, edited));
 
-        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
-        run.sessions.simulateDisconnect(host.id, id, explicit: false);
-        run.controller
-          ..handleLifecycleStateChanged(AppLifecycleState.resumed)
-          ..settleAfterReturn();
-        await run.controller.flushForTesting();
-        expect(
-          run
-              .sessions
-              .connectCalls
-              .single
-              .cancellationToken!
-              .expectedHostIdentity,
-          openHostRestoreIdentity(edited),
-        );
-      });
+          run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+          for (final index in order) {
+            run.sessions.simulateDisconnect(
+              host.id,
+              ids[index],
+              explicit: false,
+            );
+          }
+          await run.controller.flushForTesting();
+          final stored = await settings.getJson(SettingKeys.openHostsRestore);
+          expect(
+            ((stored!['hosts'] as List).single as Map)['identity'],
+            openHostRestoreIdentity(edited),
+          );
+          run.controller
+            ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+            ..settleAfterReturn();
+          await run.controller.flushForTesting();
+          expect(
+            run
+                .sessions
+                .connectCalls
+                .single
+                .cancellationToken!
+                .expectedHostIdentity,
+            openHostRestoreIdentity(edited),
+          );
+        });
+      }
+
+      test(
+        'forgets the lost projects of a host that the user closes',
+        () async {
+          final host = await insertHost(label: 'A', hostname: 'a.local');
+          final other = await insertHost(label: 'B', hostname: 'b.local');
+          final run = createHarness();
+          addTearDown(run.container.dispose);
+          await run.controller.flushForTesting();
+          final lost = await open(run, host, project: '1' * 64);
+          final left = await open(run, host, project: '2' * 64);
+          final otherId = await open(run, other);
+
+          run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+          run.sessions
+            ..simulateDisconnect(host.id, lost, explicit: false)
+            ..simulateDisconnect(other.id, otherId, explicit: false);
+          run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+          run.sessions
+            ..dismissLostConnectionsOfHost(host.id)
+            ..simulateDisconnect(host.id, left, explicit: true);
+          run.controller.settleAfterReturn();
+          await run.controller.flushForTesting();
+          expect(run.sessions.connectCalls.map((call) => call.hostId), [
+            other.id,
+          ]);
+          expect(await storedHostIds(), [other.id]);
+        },
+      );
 
       test(
         'leaves a connection to its open terminal until that closes',
@@ -1190,6 +1241,41 @@ void registerOpenHostsRestoreControllerTests() {
       await nextRun.controller.flushForTesting();
       expect(nextRun.sessions.connectCalls, isEmpty);
     });
+
+    test(
+      'leaves hosts alone that the user closed while it still read them',
+      () async {
+        final hosts = [
+          for (final name in ['cancelled', 'closed', 'dismissed', 'untouched'])
+            await insertHost(label: name, hostname: '$name.local'),
+        ];
+        await settings.setJson(SettingKeys.openHostsRestore, {
+          'v': 1,
+          'hosts': [
+            for (final host in hosts)
+              {'id': host.id, 'identity': openHostRestoreIdentity(host)},
+          ],
+        });
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        run.sessions
+          ..simulateManualAttemptStarted(hosts[0].id)
+          ..simulateManualAttemptSettled(hosts[0].id, cancelled: true)
+          ..simulateDisconnect(
+            hosts[1].id,
+            run.sessions.simulateConnect(
+              hosts[1].id,
+              hostIdentity: openHostRestoreIdentity(hosts[1]),
+            ),
+            explicit: true,
+          )
+          ..dismissLostConnectionsOfHost(hosts[2].id);
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls.map((call) => call.hostId), [
+          hosts[3].id,
+        ]);
+      },
+    );
 
     test('skips deleted hosts, identity-mismatched hosts, and App Review demo hosts', () async {
       final edited = await insertHost(label: 'Edited', hostname: 'old.local');

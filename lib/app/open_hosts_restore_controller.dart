@@ -170,6 +170,10 @@ class OpenHostsRestoreController {
   /// The disconnect callbacks arrive one logical session at a time.
   final Map<int, _LostHost> _lost = {};
   final Map<int, _InFlightRestore> _inFlightRestores = {};
+
+  /// Hosts that the user connected to or closed. The startup restore leaves
+  /// them alone, as this can happen while it still reads what was open.
+  final Set<int> _touchedHostIds = {};
   final _queue = _RestoreQueue();
   final Set<Future<void>> _runningRestores = {};
 
@@ -432,6 +436,7 @@ class OpenHostsRestoreController {
         if (inFlight != null && identical(inFlight.owner, owner)) {
           return;
         }
+        _touchedHostIds.add(hostId);
         inFlight?.interrupt();
         if (_lost[hostId] case final lost?) _takeOver(lost);
         return;
@@ -459,6 +464,11 @@ class OpenHostsRestoreController {
         for (final hostId in _lost.keys.toList(growable: false)) {
           _removeLost(hostId, (lost) => lost.connectionId == connectionId);
         }
+        return;
+      case ActiveSessionHostDismissedEvent(:final hostId):
+        _touchedHostIds.add(hostId);
+        _inFlightRestores[hostId]?.interrupt();
+        _forgetLost(hostId);
         return;
       case ActiveSessionForwardingHoldReleasedEvent(:final hostId):
         final connections = _connectedConnectionsByHost[hostId];
@@ -499,12 +509,14 @@ class OpenHostsRestoreController {
           forwardingHeld: forwardingHeld,
         );
         if (_isExplicitExit) return;
+        _touchedHostIds.add(hostId);
         // Any connection to the host stands for one without a project.
         _removeLost(
           hostId,
           (lost) =>
-              lost.projectIdentity == null ||
-              lost.projectIdentity == projectIdentity,
+              (hostIdentity == null || lost.identity == hostIdentity) &&
+              (lost.projectIdentity == null ||
+                  lost.projectIdentity == projectIdentity),
         );
         _trackedHostOrder
           ..remove(hostId)
@@ -533,6 +545,7 @@ class OpenHostsRestoreController {
         }
         if (_isExplicitExit) return;
         if (explicit) {
+          _touchedHostIds.add(hostId);
           _removeLost(hostId, (lost) => lost.projectIdentity == null);
         } else if (_ref.read(activeSessionsProvider.notifier).isAway &&
             _trackedHostOrder.contains(hostId) &&
@@ -640,17 +653,19 @@ class OpenHostsRestoreController {
   ];
 
   String? _establishedIdentityForHost(int hostId) {
-    final connections = _connectedConnectionsByHost[hostId];
-    if (connections != null && connections.isNotEmpty) {
-      for (final connection
-          in connections.values.toList(growable: false).reversed) {
-        if (!connection.forwardingHeld && connection.identity != null) {
-          return connection.identity;
-        }
+    // The newest connection has the latest address of an edited host.
+    _TrackedConnection? newest;
+    for (final connection in [
+      ...?_connectedConnectionsByHost[hostId]?.values,
+      ...?_lost[hostId]?.connections,
+    ]) {
+      if (!connection.forwardingHeld &&
+          connection.identity != null &&
+          (connection.connectionId ?? 0) >= (newest?.connectionId ?? 0)) {
+        newest = connection;
       }
-      return null;
     }
-    return _lost[hostId]?.connections.lastOrNull?.identity;
+    return newest?.identity;
   }
 
   void _restoreTrackedOrderFromConnected() {
@@ -844,7 +859,10 @@ class OpenHostsRestoreController {
 
     final sessions = _ref.read(activeSessionsProvider.notifier);
     for (final entry in stored) {
-      if (sessions.isHostRouteInUse(entry.hostId)) continue;
+      if (_touchedHostIds.contains(entry.hostId) ||
+          sessions.isHostRouteInUse(entry.hostId)) {
+        continue;
+      }
       _lost[entry.hostId] = _LostHost()
         ..ready = true
         ..connections.addAll([
@@ -881,17 +899,16 @@ class OpenHostsRestoreController {
     // the exact row it loads.
     final host = await _ref.read(hostRepositoryProvider).getById(hostId);
     if (!_canRestore(hostId, lost)) return;
-    final wanted = lost.connections
-        .where((connection) => !_isInOpenTerminal(connection))
-        .toList(growable: false);
-    final identity = wanted.last.identity;
-    if (identity == null ||
-        host == null ||
-        isAppReviewDemoHost(host) ||
-        computeOpenHostRestoreIdentity(host) != identity) {
+    if (host == null || isAppReviewDemoHost(host)) {
       _forgetLost(hostId);
       return;
     }
+    final identity = computeOpenHostRestoreIdentity(host);
+    _removeLost(hostId, (connection) => connection.identity != identity);
+    final wanted = lost.connections
+        .where((connection) => !_isInOpenTerminal(connection))
+        .toList(growable: false);
+    if (wanted.isEmpty) return;
 
     final monetizationState =
         _ref.read(monetizationStateProvider).asData?.value ??

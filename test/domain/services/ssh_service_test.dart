@@ -6835,6 +6835,64 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       },
     );
 
+    test(
+      'silent recovery does not settle for a login to the old address',
+      () async {
+        var host = _automaticForwardHost(enabled: false);
+        final hosts = MockHostRepository();
+        when(() => hosts.getById(host.id)).thenAnswer((_) async => host);
+        when(() => hosts.updateLastConnected(host.id))
+            .thenAnswer((_) async => true);
+        final service = _CapturingSshService(
+          hostRepository: hosts,
+          keyRepository: null,
+        );
+        SshConnectionResult login() {
+          final client = MockSshClient();
+          when(client.close).thenAnswer((_) async {});
+          when(() => client.isClosed).thenReturn(false);
+          when(() => client.done).thenAnswer((_) => Completer<void>().future);
+          return SshConnectionResult(success: true, client: client);
+        }
+
+        service.result = login();
+        final local = ProviderContainer.test(
+          overrides: [
+            sshServiceProvider.overrideWithValue(service),
+            telemetryServiceProvider.overrideWithValue(telemetry),
+            hostRepositoryProvider.overrideWithValue(hosts),
+            portForwardRepositoryProvider.overrideWithValue(
+              _emptyPortForwardRepository(),
+            ),
+            localNotificationServiceProvider.overrideWithValue(
+              notificationService,
+            ),
+            appReviewPromptServiceProvider.overrideWithValue(
+              _RecordingAppReviewPromptService(),
+            ),
+          ],
+        );
+        final notifier = local.read(activeSessionsProvider.notifier);
+        addTearDown(() async {
+          await notifier.disconnectAll();
+          await pumpEventQueue();
+        });
+        final old = await notifier.connect(host.id);
+        host = host.copyWith(hostname: 'new.example.com');
+        service.result = login();
+        final restored = await notifier.connect(
+          host.id,
+          cancellationToken: SshConnectionCancellationToken.forAutoRestore(
+            expectedHostIdentity: computeOpenHostRestoreIdentity(host),
+          ),
+        );
+        expect(restored.success, isTrue);
+        expect(restored.reusedConnection, isFalse);
+        expect(restored.connectionId, isNot(old.connectionId));
+        expect(service.capturedConfig!.hostname, 'new.example.com');
+      },
+    );
+
     test('a cancelled share cannot overwrite the newer same-host connection progress', () async {
       final service = _CancellableConnectSshService(expectedAttempts: 2);
       final hosts = MockHostRepository();

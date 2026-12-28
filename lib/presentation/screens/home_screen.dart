@@ -1517,12 +1517,14 @@ enum _HostContextAction {
 
 Future<void> _disconnectHostConnections(
   WidgetRef ref,
+  int hostId,
   Iterable<int> connectionIds,
 ) async {
   // Read providers up front. Closing a project can remove the group widget.
   final sessions = ref.read(activeSessionsProvider.notifier);
   final tmux = ref.read(tmuxServiceProvider);
   final monkeyMux = ref.read(monkeyMuxServiceProvider);
+  sessions.dismissLostConnectionsOfHost(hostId);
   for (final id in connectionIds.toList(growable: false)) {
     await disconnectAndClearMuxCaches(
       id,
@@ -2246,7 +2248,7 @@ class _HostRow extends ConsumerWidget {
         );
         return;
       case _HostContextAction.disconnect:
-        await _disconnectHostConnections(ref, connectionIds);
+        await _disconnectHostConnections(ref, host.id, connectionIds);
         return;
       case _HostContextAction.edit:
         unawaited(context.push('/hosts/edit/${host.id}'));
@@ -2789,7 +2791,9 @@ class _ProjectConnectionHeader extends ConsumerWidget {
               ),
             ),
           ],
-          onSelected: (_) => unawaited(_disconnectHostConnections(ref, ids)),
+          onSelected: (_) => unawaited(
+            _disconnectHostConnections(ref, connection.hostId, ids),
+          ),
         ),
       ),
     );
