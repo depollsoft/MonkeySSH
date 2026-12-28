@@ -30,7 +30,7 @@ If you enable automatic recovery after an unexpected close, MonkeySSH reconnects
 
 ## Give agents project instructions
 
-Open the terminal menu and choose **Agents**, then **Custom instructions**. Select **Project** to edit `.agents/monkeymux.md` in the current folder or **User** to edit `~/.agents/monkeymux.md` on the host. The SFTP editor can create either file.
+Open the terminal menu and choose **Options**, then **Custom instructions**. Select **Project** to edit `.agents/monkeymux.md` in the current folder or **User** to edit `~/.agents/monkeymux.md` on the host. The SFTP editor can create either file.
 
 For example, put the test command in your project's file so you don't have to repeat it in every chat.
 

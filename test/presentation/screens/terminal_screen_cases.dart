@@ -128,7 +128,6 @@ import 'package:monkeyssh/presentation/widgets/snippet_key_sender.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_key_input.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
-import 'package:monkeyssh/presentation/widgets/terminal_overflow_submenu_button.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_theme_picker.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
@@ -5022,7 +5021,7 @@ void registerTerminalScreenTests({
             expect(dotVisible(), isTrue);
             expect(find.byType(MaterialBanner), findsNothing);
             expect(find.text('Update now'), findsNothing);
-            await openTerminalOverflowSubmenu(tester, 'Agents');
+            await openTerminalOverflowMenu(tester);
             expect(
               tester
                   .widget<Badge>(
@@ -5030,17 +5029,6 @@ void registerTerminalScreenTests({
                   )
                   .isLabelVisible,
               isTrue,
-            );
-            expect(
-              tester
-                  .widget<TerminalOverflowSubmenuButton>(
-                    find.widgetWithText(
-                      TerminalOverflowSubmenuButton,
-                      'Agents',
-                    ),
-                  )
-                  .statusLabel,
-              isNotNull,
             );
             await tester.tap(terminalMenuItemButton('Agent management'));
             await _settle(tester);
@@ -5165,7 +5153,7 @@ void registerTerminalScreenTests({
             await _settle(tester);
             expect(dotVisible(), isTrue);
 
-            await openTerminalOverflowSubmenu(tester, 'Agents');
+            await openTerminalOverflowMenu(tester);
             await tester.tap(terminalMenuItemButton('Agent management'));
             await _settle(tester);
             await tester.tap(find.byKey(const ValueKey('agent-update-all')));
@@ -5183,7 +5171,7 @@ void registerTerminalScreenTests({
             firstDone.complete();
             await _settle(tester);
             expect(dotVisible(), isFalse);
-            await openTerminalOverflowSubmenu(tester, 'Agents');
+            await openTerminalOverflowMenu(tester);
             expect(
               tester
                   .widget<Badge>(
@@ -5191,17 +5179,6 @@ void registerTerminalScreenTests({
                   )
                   .isLabelVisible,
               isFalse,
-            );
-            expect(
-              tester
-                  .widget<TerminalOverflowSubmenuButton>(
-                    find.widgetWithText(
-                      TerminalOverflowSubmenuButton,
-                      'Agents',
-                    ),
-                  )
-                  .statusLabel,
-              isNull,
             );
             expect(tester.takeException(), isNull);
           },
@@ -5388,7 +5365,7 @@ void registerTerminalScreenTests({
           verifyNever(
             () => management.checkForUpdates(session, forceRefresh: true),
           );
-          await openTerminalOverflowSubmenu(tester, 'Agents');
+          await openTerminalOverflowMenu(tester);
           final item = tester.widget<MenuItemButton>(
             terminalMenuItemButton('Agent management'),
           );
@@ -5412,7 +5389,7 @@ void registerTerminalScreenTests({
       testWidgets('terminal overflow lists agent management', (tester) async {
         await pumpScreen(tester);
 
-        await openTerminalOverflowSubmenu(tester, 'Agents');
+        await openTerminalOverflowMenu(tester);
 
         expect(terminalMenuItemButton('Agent management'), findsOneWidget);
       });
@@ -5457,7 +5434,7 @@ void registerTerminalScreenTests({
           session.terminal!.write('\u001b]7;file://demo/workspace/app\u0007');
           await _settle(tester);
 
-          await openTerminalOverflowSubmenu(tester, 'Agents');
+          await openTerminalOverflowSubmenu(tester, 'Options');
           expect(terminalMenuItemButton('Custom instructions'), findsOneWidget);
 
           await tester.tap(terminalMenuItemButton('Custom instructions'));
@@ -5491,7 +5468,7 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(find.text('Saved "monkeymux.md"'), findsOneWidget);
 
-          await openTerminalOverflowSubmenu(tester, 'Agents');
+          await openTerminalOverflowSubmenu(tester, 'Options');
           await tester.tap(terminalMenuItemButton('Custom instructions'));
           await _settle(tester);
           await tester.tap(
@@ -5630,7 +5607,7 @@ void registerTerminalScreenTests({
               .getTopLeft(terminalMenuItemButton('Working tree changes'))
               .dy;
           final agentsTop = tester
-              .getTopLeft(terminalSubmenuButton('Agents'))
+              .getTopLeft(terminalMenuItemButton('Agent management'))
               .dy;
           final connectionTop = tester
               .getTopLeft(terminalSubmenuButton('Connection'))
@@ -5667,7 +5644,6 @@ void registerTerminalScreenTests({
 
           // Host tools wait in their submenus until one opens.
           for (final (submenu, actions) in [
-            ('Agents', ['Agent management', 'Custom instructions']),
             (
               'Connection',
               [
@@ -5696,6 +5672,7 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(find.text('display'), findsOneWidget);
           expect(terminalMenuItemButton('Change theme'), findsOneWidget);
+          expect(terminalMenuItemButton('Custom instructions'), findsOneWidget);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );

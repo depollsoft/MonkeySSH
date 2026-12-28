@@ -2003,11 +2003,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required IconData icon,
     required String label,
     required List<Widget> menuChildren,
-    String? statusLabel,
   }) => TerminalOverflowSubmenuButton(
     icon: icon,
     label: label,
-    statusLabel: statusLabel,
     maxHeight: _terminalOverflowMenuMaxHeight(
       context: context,
       isMobilePlatform: isMobile,
@@ -2309,6 +2307,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required bool hasTerminalInfo,
     required bool isMobile,
     required bool nativeAgentActive,
+    required bool isConnected,
   }) {
     final inputItems = <Widget>[
       if (!nativeAgentActive && isMobile)
@@ -2361,6 +2360,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         TerminalMenuStyles.sectionHeader(context, 'input'),
         ...inputItems,
       ],
+      _terminalOverflowMenuDivider(context),
+      TerminalMenuStyles.sectionHeader(context, 'agents'),
+      _terminalOverflowMenuItem(
+        context: context,
+        icon: Icons.edit_note_rounded,
+        label: 'Custom instructions',
+        action: 'custom_instructions',
+        enabled: isConnected,
+      ),
       if (reloadState.visible) ...[
         _terminalOverflowMenuDivider(context),
         TerminalMenuStyles.sectionHeader(context, 'recovery'),
@@ -15958,34 +15966,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         label: 'Working tree changes',
         action: 'working_tree_changes',
       ),
-      _terminalOverflowSubmenuButton(
+      _terminalOverflowMenuItem(
         context: context,
-        isMobile: isMobile,
         icon: Icons.smart_toy_outlined,
-        label: 'Agents',
-        statusLabel: hasAgentUpdates ? 'Agent updates available' : null,
-        menuChildren: [
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.smart_toy_outlined,
-            label: 'Agent management',
-            action: 'agent_management',
-            showStatusDot: hasAgentUpdates,
-            showProBadge: !canManageAgents,
-            enabled:
-                _connectionId != null &&
-                connectionState == SshConnectionState.connected,
-          ),
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.edit_note_rounded,
-            label: 'Custom instructions',
-            action: 'custom_instructions',
-            enabled:
-                _connectionId != null &&
-                connectionState == SshConnectionState.connected,
-          ),
-        ],
+        label: 'Agent management',
+        action: 'agent_management',
+        showStatusDot: hasAgentUpdates,
+        showProBadge: !canManageAgents,
+        enabled:
+            _connectionId != null &&
+            connectionState == SshConnectionState.connected,
       ),
       _terminalOverflowSubmenuButton(
         context: context,
@@ -16044,6 +16034,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           hasTerminalInfo: statusChips.isNotEmpty,
           isMobile: isMobile,
           nativeAgentActive: showsNativeAgent,
+          isConnected:
+              _connectionId != null &&
+              connectionState == SshConnectionState.connected,
         ),
       ),
       _terminalOverflowMenuDivider(context),

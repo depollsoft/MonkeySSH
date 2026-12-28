@@ -19,7 +19,6 @@ class TerminalOverflowSubmenuButton extends StatefulWidget {
     required this.label,
     required this.menuChildren,
     this.maxHeight,
-    this.statusLabel,
     super.key,
   });
 
@@ -34,10 +33,6 @@ class TerminalOverflowSubmenuButton extends StatefulWidget {
 
   /// Tallest the submenu may grow, or null for no limit.
   final double? maxHeight;
-
-  /// Read out for the dot on [icon] that says a submenu row wants attention.
-  /// No dot shows when null.
-  final String? statusLabel;
 
   @override
   State<TerminalOverflowSubmenuButton> createState() =>
@@ -180,15 +175,7 @@ class _TerminalOverflowSubmenuButtonState
         -(_lift ?? 0),
       ),
       style: TerminalMenuStyles.overflowItemButtonStyle(context, open: _open),
-      leadingIcon: Semantics(
-        label: widget.statusLabel,
-        child: Badge(
-          isLabelVisible: widget.statusLabel != null,
-          backgroundColor: Theme.of(context).colorScheme.primary,
-          smallSize: 8,
-          child: Icon(widget.icon, size: TerminalMenuStyles.iconSize),
-        ),
-      ),
+      leadingIcon: Icon(widget.icon, size: TerminalMenuStyles.iconSize),
       submenuIcon: WidgetStatePropertyAll<Widget?>(
         measured == null
             ? const SizedBox.square(dimension: _arrowSize)

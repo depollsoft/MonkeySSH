@@ -69,39 +69,6 @@ void registerPresentationWidgetsTerminalOverflowSubmenuButtonTests() {
       );
     });
 
-    testWidgets('shows and reads out a dot only while it has a status', (
-      tester,
-    ) async {
-      final semantics = tester.ensureSemantics();
-      for (final status in ['Agent updates available', null]) {
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: MenuBar(
-                children: [
-                  TerminalOverflowSubmenuButton(
-                    icon: Icons.smart_toy_outlined,
-                    label: 'Agents',
-                    statusLabel: status,
-                    menuChildren: const [Text('Agent management')],
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-        expect(
-          tester.widget<Badge>(find.byType(Badge)).isLabelVisible,
-          status != null,
-        );
-        expect(
-          find.bySemanticsLabel(RegExp('Agent updates available')),
-          status == null ? findsNothing : findsOneWidget,
-        );
-      }
-      semantics.dispose();
-    });
-
     testWidgets('preserves top and bottom screen margins on a short viewport', (
       tester,
     ) async {
