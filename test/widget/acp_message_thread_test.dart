@@ -2283,14 +2283,16 @@ void main() {
     }
 
     await show(AcpStreamStatus.streaming);
-    expect(find.text('Run this'), findsNothing);
+    expect(findTooltip('Run this'), findsNothing);
     await show(AcpStreamStatus.complete);
-    expect(find.text('Run this'), findsOneWidget);
+    expect(find.text('Run this'), findsNothing);
+    expect(findTooltip('Run this'), findsOneWidget);
+    expect(find.byIcon(Icons.terminal_rounded), findsOneWidget);
     expect(findTooltip('Copy code'), findsNWidgets(4));
-    await tester.tap(find.text('Run this'));
+    await tester.tap(findTooltip('Run this'));
     expect(inserted, ['ls -l']);
     await show(AcpStreamStatus.complete, readOnly: true);
-    expect(find.text('Run this'), findsNothing);
+    expect(findTooltip('Run this'), findsNothing);
   });
 
   testWidgets('a split Bash fence stages every row from one header', (
@@ -2314,8 +2316,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.byType(AcpCodeBlock), findsAtLeastNWidgets(2));
-    expect(find.text('Run this'), findsOneWidget);
-    await tester.tap(find.text('Run this'));
+    expect(findTooltip('Run this'), findsOneWidget);
+    await tester.tap(findTooltip('Run this'));
     expect(inserted, [code]);
   });
 

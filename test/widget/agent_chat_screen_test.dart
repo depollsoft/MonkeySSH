@@ -2462,7 +2462,7 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pumpWidget(_wrap(manager, connectOnMount: false));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Run this'));
+      await tester.tap(findTooltip('Run this'));
       await tester.pumpAndSettle();
 
       final field = tester.widget<TextField>(
@@ -2498,13 +2498,13 @@ void registerAgentChatScreenTests({required int slice}) {
           ..setText('Keep this note');
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Run this'));
+    await tester.tap(findTooltip('Run this'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(composer.text, 'Keep this note');
 
-    await tester.tap(find.text('Run this'));
+    await tester.tap(findTooltip('Run this'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Replace text'));
     await tester.pumpAndSettle();

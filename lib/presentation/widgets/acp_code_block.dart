@@ -639,14 +639,6 @@ class _CodeBlockHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final label = Text(
-      language != null && language!.isNotEmpty ? language! : 'text',
-      style: AcpChatTypography.monoStyleOf(context).copyWith(
-        fontSize: 12,
-        fontWeight: FontWeight.w600,
-        color: scheme.onSurfaceVariant,
-      ),
-    );
     return Padding(
       padding: const EdgeInsetsDirectional.only(
         start: FluttyTheme.spacingMd,
@@ -654,34 +646,26 @@ class _CodeBlockHeader extends StatelessWidget {
       ),
       child: Row(
         children: [
-          if (onInsertCommand == null)
-            Expanded(child: label)
-          else ...[
-            label,
-            Expanded(
-              child: Align(
-                alignment: AlignmentDirectional.centerEnd,
-                child: Tooltip(
-                  message: 'Insert as a ! command in the composer',
-                  child: TextButton.icon(
-                    onPressed: onInsertCommand,
-                    style: TextButton.styleFrom(
-                      foregroundColor: legibleColor(
-                        scheme.primary,
-                        background: scheme.surfaceContainerHighest,
-                      ),
-                      minimumSize: const Size(48, 48),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: FluttyTheme.spacingSm,
-                      ),
-                    ),
-                    icon: const Icon(Icons.terminal_rounded, size: 18),
-                    label: const Text('Run this'),
-                  ),
-                ),
+          Expanded(
+            child: Text(
+              language != null && language!.isNotEmpty ? language! : 'text',
+              style: AcpChatTypography.monoStyleOf(context).copyWith(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurfaceVariant,
               ),
             ),
-          ],
+          ),
+          if (onInsertCommand != null)
+            IconButton(
+              tooltip: 'Run this',
+              onPressed: onInsertCommand,
+              icon: const Icon(Icons.terminal_rounded, size: 18),
+              color: legibleColor(
+                scheme.primary,
+                background: scheme.surfaceContainerHighest,
+              ),
+            ),
           Tooltip(
             message: copied ? 'Copied' : 'Copy code',
             child: InkWell(
