@@ -476,6 +476,28 @@ void registerDomainServicesSftpListingTests() {
       });
     }
 
+    test(
+      'does not ask again after an empty batch when the folder was left',
+      () {
+        fakeAsync((async) {
+          final server = SftpFolderServer(
+            sftpFolder(1000),
+            habit: SftpServerHabit.emptyBatch,
+            connection: SftpServerTraits()..parallelReaddir = false,
+          );
+          final left = clock.now().add(const Duration(milliseconds: 1250));
+          final outcome = _list(
+            async,
+            server,
+            stillWanted: () => clock.now().isBefore(left),
+          );
+          expect(outcome.error, isA<SftpAbortError>());
+          expect(server.readdirs, 2);
+          server.expectNothingLeft(async);
+        });
+      },
+    );
+
     test('fails once when the connection closes, and leaves no late error', () {
       fakeAsync((async) {
         final server = SftpFolderServer(sftpFolder(10000));

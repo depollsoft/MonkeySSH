@@ -88,7 +88,8 @@ extension on SftpClient {
     try {
       _checkWanted(stillWanted);
       while (true) {
-        final names = await _readdir(dir, timeout: timeout);
+        final names =
+            await _readdir(dir, timeout: timeout, stillWanted: stillWanted);
         _checkWanted(stillWanted);
         if (names == null) return result;
         result.addAll(names);
