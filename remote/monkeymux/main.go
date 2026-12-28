@@ -5550,13 +5550,16 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 	}
 
 	reservedIDs, maxReservedID := reserveRestoreWindowIDs(restore.Windows)
-	if maxReservedID > 0 {
-		s.mu.Lock()
-		if maxReservedID > s.nextID {
-			s.nextID = maxReservedID
-		}
-		s.mu.Unlock()
+	s.mu.Lock()
+	if maxReservedID > s.nextID {
+		s.nextID = maxReservedID
 	}
+	// The window of a chat that has ended closes again. While it is the only
+	// one, that must not end the server before the others are restored.
+	s.pendingWindowStarts.Add(1)
+	s.pendingWindowStartCount++
+	s.mu.Unlock()
+	defer s.releasePendingStartReservation()
 
 	var activeID string
 	var firstID string

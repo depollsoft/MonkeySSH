@@ -223,22 +223,57 @@ func TestWindowOfAnEndedChatIsAnnouncedBeforeItIsRemoved(t *testing.T) {
 	}
 }
 
-// A signal that ends the server stops its chats too. Their windows stay until
-// the server has saved them for the next start.
+// A signal that ends the server stops its chats too, and an agent can end
+// before the server has seen the signal. Their windows stay until the server
+// has saved them for the next start.
 func TestInterruptedServerKeepsItsNativeChatWindows(t *testing.T) {
-	acpBridgeHostInterrupted.Store(true)
 	t.Cleanup(func() { acpBridgeHostInterrupted.Store(false) })
 	bridge := serveTestChat(t)
 	wait := newAcpWaitWindow()
+	wait.grace = 200 * time.Millisecond
 	go wait.run(bridge.id)
 	go func() { _, _ = io.Copy(io.Discard, wait) }()
 	waitForHeldStatus(t, bridge)
 	endTestChat(bridge)
+	time.Sleep(20 * time.Millisecond)
+	acpBridgeHostInterrupted.Store(true)
 	select {
 	case <-wait.ctx.Done():
 		t.Fatal("the window closed before its server did")
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(400 * time.Millisecond):
 	}
 	wait.Hangup()
 	_ = wait.Wait()
+}
+
+// The first restored window can close before the second one opens.
+func TestRestoreOutlivesAnEndedChatInTheFirstWindow(t *testing.T) {
+	originalGrace, originalArgs := acpWaitInterruptGrace, nativeAcpWindowArguments
+	t.Cleanup(func() { acpWaitInterruptGrace, nativeAcpWindowArguments = originalGrace, originalArgs })
+	acpWaitInterruptGrace = 0
+	bridge := serveTestChat(t)
+	ended := strings.Repeat("1", 32)
+	s := newMuxServer("work")
+	t.Cleanup(s.close)
+	nativeAcpWindowArguments = func(id string) ([]string, error) {
+		if id == bridge.id {
+			waitUntil(t, 5*time.Second, time.Millisecond, func() bool {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return len(s.windows) == 0
+			}, func() { t.Fatal("the window of the ended chat stays") })
+		}
+		return []string{"monkeymux", "acp", "wait", id}, nil
+	}
+	if err := s.restoreOrCreateInitialWindow(&serverRestore{Windows: []restoreWindowState{
+		{Name: "Ended", NativeAcpBridgeID: ended, NativeAcpProviderID: "test:agent"},
+		{Name: "Chat", NativeAcpBridgeID: bridge.id, NativeAcpProviderID: "test:agent"},
+	}}, createWindowOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || len(s.windows) != 1 || s.windows[0].nativeAcpBridgeID != bridge.id {
+		t.Fatalf("server closed %v, %d windows", s.closed, len(s.windows))
+	}
 }

@@ -15,6 +15,11 @@ import (
 // chats stop then too, which must not look as if each had ended by itself.
 var acpBridgeHostInterrupted atomic.Bool
 
+// acpWaitInterruptGrace is how long the window of an ended chat stays. When the
+// system stops, it signals every process, and an agent or an older server that
+// hosts the chat can end before this server has seen its own signal.
+var acpWaitInterruptGrace = 100 * time.Millisecond
+
 // acpWaitWindow is the terminal and the process of a native chat window. The
 // window needs neither for real: it shows three lines and closes when the chat
 // ends. So the server runs the window's `acp wait` itself, instead of a helper
@@ -25,6 +30,7 @@ type acpWaitWindow struct {
 	output *io.PipeWriter
 	ctx    context.Context
 	end    context.CancelFunc
+	grace  time.Duration
 }
 
 // acpWaitWindowBridgeID returns the bridge whose window runs only `acp wait`,
@@ -39,7 +45,7 @@ func acpWaitWindowBridgeID(options createWindowOptions) string {
 }
 
 func newAcpWaitWindow() *acpWaitWindow {
-	w := &acpWaitWindow{}
+	w := &acpWaitWindow{grace: acpWaitInterruptGrace}
 	w.PipeReader, w.output = io.Pipe()
 	w.ctx, w.end = context.WithCancel(context.Background())
 	return w
@@ -63,6 +69,10 @@ func (w *acpWaitWindow) run(id string) {
 	}, ticker.C, w.output)
 	if err != nil {
 		fmt.Fprintf(w.output, "monkeymux: %v\r\n", err)
+	}
+	select {
+	case <-w.ctx.Done():
+	case <-time.After(w.grace):
 	}
 	if acpBridgeHostInterrupted.Load() {
 		// The server closes the window in a moment. Until then the chat
