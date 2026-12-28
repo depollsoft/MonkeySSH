@@ -150,6 +150,36 @@ void registerDomainServicesSftpListingTests() {
       });
     }
 
+    test('has the names behind an empty batch that overtakes the others', () {
+      fakeAsync((async) {
+        var replies = 0;
+        final server =
+            SftpFolderServer(
+                sftpFolder(10000),
+                habit: SftpServerHabit.emptyBatch,
+                detour: () => _roundTrip * (++replies == 8 ? 0 : 1),
+              )
+              // The last of the first eight requests.
+              ..emptyBatch = 7;
+        expect(_list(async, server).names, hasLength(10002 - 100));
+        server.expectNothingLeft(async);
+      });
+    });
+
+    for (final parallel in [null, false]) {
+      test('reports an error behind an empty batch (parallel: $parallel)', () {
+        fakeAsync((async) {
+          final server = SftpFolderServer(
+            sftpFolder(1000),
+            habit: SftpServerHabit.failsBehindEmptyBatch,
+            connection: SftpServerTraits()..parallelReaddir = parallel,
+          );
+          expect(_list(async, server).error, isA<SftpStatusError>());
+          server.expectNothingLeft(async);
+        });
+      });
+    }
+
     test('tells names apart that differ in bytes that are not UTF-8', () {
       fakeAsync((async) {
         final server = SftpFolderServer([
@@ -295,6 +325,22 @@ void registerDomainServicesSftpListingTests() {
         Timer(const Duration(seconds: 30), () => server.linkLost = false);
         expect(_list(async, server).error, isA<TimeoutException>());
         expect(_list(async, server).took, _roundTrip * 3);
+      });
+    });
+
+    test('asks ahead again after a slow link was lost', () {
+      fakeAsync((async) {
+        final server = SftpFolderServer(
+          sftpFolder(1000),
+          // Slow enough for a ping between two replies.
+          pageCost: const Duration(milliseconds: 1200),
+        );
+        Timer(const Duration(milliseconds: 3700), () => server.linkLost = true);
+        Timer(const Duration(seconds: 60), () => server.linkLost = false);
+        expect(_list(async, server).error, isA<TimeoutException>());
+        server.mostAtOnce = 0;
+        expect(_list(async, server).names, hasLength(1002));
+        expect(server.mostAtOnce, greaterThan(1));
       });
     });
 

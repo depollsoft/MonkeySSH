@@ -43,8 +43,11 @@ enum SftpServerHabit {
   /// Gives requests that are open together the same part of the folder.
   repeats,
 
-  /// Leaves out the files it can't read, so that the second batch is empty.
+  /// Leaves out the files it can't read, so that one batch is empty.
   emptyBatch,
+
+  /// As [emptyBatch], but fails after it.
+  failsBehindEmptyBatch,
 
   /// As [drops], and answers nothing else after that either.
   hangs,
@@ -110,6 +113,7 @@ class SftpFolderServer {
   final List<List<int>> names;
   final int Function() pageSize;
   SftpServerHabit habit;
+  int emptyBatch = 1;
 
   /// Extra time for a reply, so that others overtake it.
   Duration Function()? detour;
@@ -216,12 +220,16 @@ class SftpFolderServer {
     if (failsOne ||
         habit == SftpServerHabit.refuses && others > 0 ||
         habit == SftpServerHabit.failsHalfway && halfway ||
-        habit == SftpServerHabit.closesAtEnd && at > names.length) {
+        habit == SftpServerHabit.closesAtEnd && at > names.length ||
+        habit == SftpServerHabit.failsBehindEmptyBatch &&
+            at > emptyBatch * 100) {
       reply = _status(id, SftpStatusCode.failure);
     } else if (habit == SftpServerHabit.endsWhenBusy && others.isOdd) {
       reply = _status(id, SftpStatusCode.eof);
-    } else if (habit == SftpServerHabit.emptyBatch && at == pageSize()) {
-      _positions[handle] = at + pageSize();
+    } else if ((habit == SftpServerHabit.emptyBatch ||
+            habit == SftpServerHabit.failsBehindEmptyBatch) &&
+        at == emptyBatch * 100) {
+      _positions[handle] = at + 100;
       reply = _page(id, const []);
     } else if (at >= names.length && habit != SftpServerHabit.startsOver) {
       _positions[handle] = names.length + 1;
@@ -251,7 +259,7 @@ class SftpFolderServer {
   ]) {
     final now = clock.now();
     var arrival = now.add(roundTrip + extra);
-    if (cost > Duration.zero) {
+    if (pageCost > Duration.zero) {
       if (_linkFree.isAfter(arrival)) arrival = _linkFree;
       _linkFree = arrival = arrival.add(cost);
     }

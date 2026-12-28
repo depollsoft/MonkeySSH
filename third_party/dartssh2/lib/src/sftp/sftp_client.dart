@@ -408,7 +408,6 @@ class SftpClient {
       // Either the end, or a batch of files that the server left out because it
       // couldn't read them.
       reply = await _sendReadDir(handle, timeout: timeout);
-      if (reply is! SftpNamePacket) return null;
     }
     if (_endsFolder(reply)) return null;
     if (reply is SftpNamePacket) return reply.names;
