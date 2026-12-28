@@ -877,7 +877,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
             expect(arguments, isEmpty);
             ran.add(command.name);
           })
-          ..setText('/res');
+          ..setText('/res Review', caret: '/res'.length);
         addTearDown(controller.dispose);
 
         controller.selectSlashCommand(controller.slashCommands.single);

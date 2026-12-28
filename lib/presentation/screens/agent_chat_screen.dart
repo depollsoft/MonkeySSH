@@ -6482,25 +6482,28 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     String target,
   ) async {
     final original = _key;
-    final List<ToolSessionInfo> matches;
+    List<ToolSessionInfo>? matches;
     try {
       matches = await picker.findResumeTargets(target);
     } on Object {
-      if (mounted && _key == original) {
-        _showSnack('Couldn’t load sessions. Check the connection.');
-      }
-      return null;
+      matches = null;
     }
     if (!mounted || _key != original) return null;
-    if (matches.isEmpty) {
-      // IDs are opaque and can fall outside the recent session list.
+    if (matches == null || matches.isEmpty) {
+      // An agent may load an opaque ID even if discovery failed or the
+      // session falls outside its recent list.
       if (!target.contains(RegExp(r'\s'))) {
         return ToolSessionInfo(toolName: toolName, sessionId: target);
       }
-      _showSnack('No matching session found. Use /resume to browse.');
+      _showSnack(
+        matches == null
+            ? 'Couldn’t load sessions. Try a session ID or browse with /resume.'
+            : 'No matching session found. Use /resume to browse.',
+      );
       return null;
     }
     if (matches.length == 1) return matches.single;
+    final result = DiscoveredSessionsResult(sessions: matches);
     return showAiSessionPickerDialog(
       context: context,
       toolName: toolName,
@@ -6509,8 +6512,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       querySessionStatus: picker.querySessionStatus,
       // The entire result is here. Don't offer to fetch another page.
       initialMaxSessions: matches.length + 1,
-      loadSessions: (_) =>
-          Stream.value(DiscoveredSessionsResult(sessions: matches)),
+      loadSessions: (_) => Stream.value(result),
     );
   }
 

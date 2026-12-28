@@ -53,6 +53,7 @@ import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_side_chat.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
+import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
@@ -6264,6 +6265,14 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pumpAndSettle();
     }
 
+    Future<void> dismissNotice(WidgetTester tester) async {
+      // The notice covers Send until it goes away.
+      tester
+          .state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger).first)
+          .removeCurrentSnackBar();
+      await tester.pumpAndSettle();
+    }
+
     testWidgets('/resume picks a stored session and loads it into this chat', (
       tester,
     ) async {
@@ -6377,6 +6386,51 @@ void registerAgentChatScreenTests({required int slice}) {
       expect(manager.sentPrompts, isEmpty);
     });
 
+    testWidgets('/resume can still load IDs when file discovery fails', (
+      tester,
+    ) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(capabilities: loadCapabilities)],
+      );
+      final discovery = MockAgentSessionDiscoveryService();
+      registerFallbackValue(MockSshSession());
+      when(
+        () => discovery.discoverSessionsStream(
+          any(),
+          workingDirectory: any(named: 'workingDirectory'),
+          maxPerTool: any(named: 'maxPerTool'),
+          toolName: any(named: 'toolName'),
+        ),
+      ).thenAnswer(
+        (_) => Stream.value(
+          DiscoveredSessionsResult(
+            sessions: const [],
+            failedTools: const ['Copilot CLI'],
+          ),
+        ),
+      );
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          embedded: true,
+          hasActiveSshSession: true,
+          overrides: [
+            agentSessionDiscoveryServiceProvider.overrideWithValue(discovery),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      await sendDraft(tester, '/resume Some name');
+      expect(find.textContaining('Couldn’t load sessions'), findsOneWidget);
+      expect(manager.resumesInPlace, isEmpty);
+      await dismissNotice(tester);
+
+      await sendDraft(tester, '/resume opaque-123');
+      expect(manager.storedSessionLists, hasLength(2));
+      expect(manager.resumesInPlace.single.acpSessionId, 'opaque-123');
+      expect(manager.sentPrompts, isEmpty);
+    });
+
     testWidgets('/resume asks which of two sessions with the same name', (
       tester,
     ) async {
@@ -6413,8 +6467,10 @@ void registerAgentChatScreenTests({required int slice}) {
 
       await sendDraft(tester, '/resume no such session');
       expect(find.textContaining('No matching session'), findsOneWidget);
+      await dismissNotice(tester);
       await sendDraft(tester, '/resume The open conversation');
 
+      expect(find.text('This session is already open.'), findsOneWidget);
       expect(manager.sentPrompts, isEmpty);
       expect(manager.resumesInPlace, isEmpty);
       expect(find.text('Fix the flaky parser test'), findsNothing);
@@ -10831,6 +10887,7 @@ class _ArchiveAwareSessionManager extends FakeAcpSessionManager {
     required int max,
     String? cwd,
     AcpSessionArchiveFilter? archived,
+    void Function()? onPageLimitReached,
     Duration timeout = const Duration(seconds: 8),
   }) async {
     storedSessionLists.add((max: max, cwd: cwd));
