@@ -146,6 +146,10 @@ class _MutableActiveSessionsNotifier extends ActiveSessionsNotifier {
   final Map<int, ActiveConnection> _connections = <int, ActiveConnection>{};
   final Map<int, SshSession> _sessions = <int, SshSession>{};
   final disconnectedConnectionIds = <int>[];
+  final closedHostIds = <int>[];
+
+  @override
+  void dismissLostConnectionsOfHost(int hostId) => closedHostIds.add(hostId);
 
   @override
   Future<void> disconnect(int connectionId) async {
@@ -1028,12 +1032,14 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('connection-disconnect-3')));
       await tester.pumpAndSettle();
       expect(sessions.disconnectedConnectionIds, [3]);
+      expect(sessions.closedHostIds, isEmpty);
       sessions.disconnectedConnectionIds.clear();
       await tester.tap(findTooltip('Connection actions').first);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Disconnect all projects'));
       await tester.pumpAndSettle();
       expect(sessions.disconnectedConnectionIds, [1, 3]);
+      expect(sessions.closedHostIds, [1]);
       await tester.pumpWidget(const SizedBox());
     },
   );
