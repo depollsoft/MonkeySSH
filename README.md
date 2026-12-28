@@ -62,8 +62,10 @@ Native Codex chats use the host's `codex` executable so they can use the same mo
 ### Ask a side question
 
 In native chat, choose **+ → Side chat** or send `/ask Why did you choose that approach?`
-The aliases `/btw`, `/wtf`, and `/side` work the same way. Ask follow-ups in the
-sheet and close it to return to the main chat. The main task keeps running.
+Send `/ask` on its own to type your question in the sheet. It opens immediately,
+even while the main task is running. The aliases `/btw`, `/wtf`, and `/side` work
+the same way. Ask follow-ups in the sheet and close it to return to the main
+chat. Any files you attached stay in the main draft.
 
 Side chats use a second live session (Pro) on the same host with the same
 agent. MonkeySSH sends a snapshot of recent conversation context with the

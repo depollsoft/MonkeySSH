@@ -287,11 +287,19 @@ class AcpComposerController extends ChangeNotifier {
   ];
 
   /// A leading side command must never enter the main prompt or steer queue.
-  bool get isSideChat {
-    if (onSideChat == null) return false;
-    final name = _leadingCommandName?.toLowerCase();
-    return name != null && _sideCommands.any((command) => command.name == name);
+  bool get isSideChat => _sideChatCommand(_text) != null;
+
+  static String? _sideChatCommand(String draft) {
+    final name = _leadingCommandName(draft)?.toLowerCase();
+    if (name == null) return null;
+    return _sideCommands.any((command) => command.name == name) ? name : null;
   }
+
+  /// Check the resulting draft before a paste can hide the command or its
+  /// arguments in an attachment destined for the main chat.
+  bool keepPasteInline(String draft) =>
+      (supportsShellCommands && draft.startsWith('!')) ||
+      _sideChatCommand(draft) != null;
 
   var _sendingPaused = false;
   var _text = '';
@@ -1028,15 +1036,15 @@ class AcpComposerController extends ChangeNotifier {
     notifyListeners();
   }
 
-  String? get _leadingCommandName {
-    final text = _text.trimLeft();
+  static String? _leadingCommandName(String draft) {
+    final text = draft.trimLeft();
     if (!text.startsWith('/')) return null;
     final end = text.indexOf(RegExp(r'\s'));
     return text.substring(1, end < 0 ? text.length : end);
   }
 
   AcpAvailableCommand? _clientCommandForDraft() {
-    final name = _leadingCommandName;
+    final name = _leadingCommandName(_text);
     if (name == null) return null;
     return _clientCommands.where((command) => command.name == name).firstOrNull;
   }
@@ -1302,29 +1310,32 @@ class AcpComposerController extends ChangeNotifier {
     }
     final editingMessageId = _editingQueuedMessageId;
     final preservedBlocks = _editingPreservedBlocks;
-    if (isSideChat) {
+    if (_sideChatCommand(_text) case final command?) {
       if (_openingSideChat) return false;
-      if (editingMessageId != null ||
-          _attachments.isNotEmpty ||
-          !isSessionReady) {
+      final open = onSideChat;
+      if (open == null || !isSessionReady) {
         _setError(
           const AcpComposerError(
             AcpComposerErrorKind.send,
-            'Ask a side question in a connected chat with a new text-only draft.',
+            'Side chat is unavailable. Connect to an agent first.',
           ),
         );
         return false;
       }
+      // Side chat takes only the question. Leave attachments for the main chat.
       final draft = _text;
-      final question = draft
-          .trimLeft()
-          .substring(1 + _leadingCommandName!.length)
-          .trim();
+      final question = draft.trimLeft().substring(1 + command.length).trim();
       final key = _sessionKey;
       _openingSideChat = true;
       try {
-        final used = await onSideChat!(question);
-        if (used && !_disposed && key == _sessionKey && _text == draft) {
+        final used = await open(question);
+        // A side question never saves, cancels or clears a pending edit.
+        if (used &&
+            !_disposed &&
+            editingMessageId == null &&
+            !isEditingQueuedPrompt &&
+            key == _sessionKey &&
+            _text == draft) {
           _error = null;
           setText('');
         }
@@ -2161,8 +2172,7 @@ class AcpComposerController extends ChangeNotifier {
     final clientCommands = isEditingQueuedPrompt || !isLeadingCommand
         ? const <AcpAvailableCommand>[]
         : _clientCommands;
-    final sideCommands =
-        onSideChat != null && isLeadingCommand && !isEditingQueuedPrompt
+    final sideCommands = onSideChat != null && isLeadingCommand
         ? _sideCommands
         : const <AcpAvailableCommand>[];
     final clientNames = {
