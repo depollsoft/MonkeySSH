@@ -250,8 +250,12 @@ void main() {
         final manager = createManager(
           connector: connector,
           isPro: true,
-          windowOrigin: (id) =>
-              (connectionId: id, backend: null, workspace: workspace),
+          windowOrigin: (id) => (
+            connectionId: id,
+            backend: null,
+            workspace: workspace,
+            isProject: true,
+          ),
         );
         final pending = manager.promoteTerminalWindowToSession(
           hostId: 1,

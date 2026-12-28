@@ -340,7 +340,12 @@ class AcpSessionManager {
     // Keep an explicit target even if it has gone away. A missing connection
     // must fail validation instead of selecting the first login on the host.
     return _windowOrigin?.call(connectionId) ??
-        (connectionId: connectionId, backend: null, workspace: null);
+        (
+          connectionId: connectionId,
+          backend: null,
+          workspace: null,
+          isProject: false,
+        );
   }
 
   bool _originCurrent(AcpWindowOrigin? origin) =>
@@ -1546,8 +1551,18 @@ class AcpSessionManager {
     // A provider can return a running bridge from another workspace on
     // this host. Only a confirmed native window may claim that bridge.
     bool wrongWorkspace() =>
-        origin?.backend == RemoteMuxBackend.monkeyMux &&
+        origin != null &&
+        origin.isProject &&
+        origin.backend == RemoteMuxBackend.monkeyMux &&
         !_canBindWindow(origin, key);
+    // A detached agent on an ordinary login need not own a native window.
+    // It can follow that login, but cannot claim a tracked project's origin.
+    bool canRebind(AcpWindowOrigin? previous) =>
+        origin != null &&
+        ((!origin.isProject &&
+                previous?.isProject != true &&
+                _originCurrent(origin)) ||
+            _canBindWindow(origin, key));
     AcpSessionLaunchFailed wrongWorkspaceFailure() => AcpSessionLaunchFailed(
       key,
       const AcpSessionError(
@@ -1580,7 +1595,7 @@ class AcpSessionManager {
         final existing = _controllers[key.value];
         if (existing != null && existing.state.isLive) {
           if (wrongWorkspace()) return _Done(wrongWorkspaceFailure());
-          if (_canBindWindow(origin, key)) existing._origin = origin;
+          if (canRebind(existing._origin)) existing._origin = origin;
           if (selectOnSuccess) _select(key.value);
           return _Done(AcpSessionLaunchStarted(key));
         }
@@ -1618,9 +1633,13 @@ class AcpSessionManager {
 
     // Resolving and looking up the bridge change nothing here, so they
     // happen outside the queue.
-    final reconnectOrigin = snapshot == null || _canBindWindow(origin, key)
+    // A saved transcript can be tracked without a connection. If the bridge
+    // expired, recreate it on the requested connection. A running bridge
+    // still has to pass the ownership check after lookup.
+    final priorOrigin = snapshot?._origin;
+    final reconnectOrigin = priorOrigin == null || canRebind(priorOrigin)
         ? origin
-        : snapshot._origin;
+        : priorOrigin;
     final launch = await _resolveLaunch(
       providerId,
       origin: reconnectOrigin,
@@ -1779,7 +1798,7 @@ class AcpSessionManager {
         return _Done(wrongWorkspaceFailure());
       }
       if (tracked != null && tracked.state.isLive) {
-        if (_canBindWindow(origin, key)) tracked._origin = origin;
+        if (canRebind(tracked._origin)) tracked._origin = origin;
         if (selectOnSuccess) _select(key.value);
         return _Done(AcpSessionLaunchStarted(key));
       }
@@ -2049,7 +2068,7 @@ class AcpSessionManager {
                   acpBackgroundReconnectCancelled,
                 );
               }
-              if (_canBindWindow(origin, key)) existing._origin = origin;
+              if (canRebind(existing._origin)) existing._origin = origin;
               // A session selected while this one reattached stays selected.
               if (selectOnSuccess &&
                   (_selectedKeyValue == selectedBefore ||

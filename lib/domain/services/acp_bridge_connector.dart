@@ -286,6 +286,7 @@ typedef AcpWindowOrigin = ({
   int connectionId,
   RemoteMuxBackend? backend,
   String? workspace,
+  bool isProject,
 });
 
 /// Captures the workspace at the time of a terminal action.
@@ -293,6 +294,7 @@ AcpWindowOrigin acpWindowOrigin(SshSession session) => (
   connectionId: session.connectionId,
   backend: session.remoteMuxBackend,
   workspace: session.remoteMuxSessionName,
+  isProject: session.project != null,
 );
 
 /// Abstraction over remote bridge lifecycle and ACP client construction.

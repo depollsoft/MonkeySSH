@@ -1121,6 +1121,7 @@ void registerDomainServicesAcpSessionManagerTests() {
       connectionId: id,
       backend: RemoteMuxBackend.monkeyMux,
       workspace: activeWorkspace,
+      isProject: true,
     );
 
     AcpSessionManager buildManager({int? owner}) => AcpSessionManager(
@@ -1204,6 +1205,39 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(connector.startConnectionIds, [22, 33]);
       },
     );
+
+    test('ordinary MonkeyMux reconnect accepts a detached chat without a native window', () async {
+      await manager.dispose();
+      manager = AcpSessionManager(
+        connector: connector,
+        windowOrigin: (id) => (
+          connectionId: id,
+          backend: RemoteMuxBackend.monkeyMux,
+          workspace: 'ordinary',
+          isProject: false,
+        ),
+        ownsWindow: (_, _) => false,
+        recentSessions: recentSessions,
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      final key = await startCopilot();
+      await manager.detachSession(key);
+      final result = await manager.reconnectSession(
+        hostId: key.hostId,
+        connectionId: 22,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/repo',
+      );
+      expect(result, isA<AcpSessionLaunchStarted>());
+      expect(
+        await manager.restartAfterSignIn(key),
+        isA<AcpSessionLaunchStarted>(),
+      );
+      expect(connector.startConnectionIds, [null, 22]);
+    });
 
     for (final tracked in [false, true]) {
       test(
