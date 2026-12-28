@@ -1659,7 +1659,6 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 	go func() {
 		select {
 		case <-signals:
-			acpBridgeHostInterrupted.Store(true)
 			bridge.stop()
 		case <-bridge.done:
 		}

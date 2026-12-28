@@ -11,8 +11,9 @@ import (
 	"time"
 )
 
-// acpBridgeHostInterrupted reports that this process was told to end. Its
-// chats stop then too, which must not look as if each had ended by itself.
+// acpBridgeHostInterrupted reports that this server was told to end and is about
+// to close. Its chats stop then too, which must not look as if each had ended by
+// itself.
 var acpBridgeHostInterrupted atomic.Bool
 
 // acpWaitInterruptGrace is how long the window of an ended chat stays. When the
