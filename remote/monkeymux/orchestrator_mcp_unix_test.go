@@ -4100,7 +4100,49 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("persisted restored carried worktrees = %v, want %v", persisted, wantRestoredSeed)
 	}
 
-	// 15. Failed persistence returns an error from set_worktree instead of
+	// 15. Concurrent binding sync and set_worktree with pre-bind pending ops
+	// serialize cleanly under sessionMetadataPersistMu without losing A.
+	raceKey, _ := makeSessionMetadataKey("claude", "sess-bind-race")
+	raceWin, err := server.createWindow(createWindowOptions{
+		name:                   "claude-bind-race",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create raceWin: %v", err)
+	}
+	raceClient := newOrchestratorClient(sock, "orch-wt-resume", raceWin.id, raceWin.envToken)
+	callOrchestratorToolJSON(t, raceClient, "set_worktree", map[string]any{"action": "add", "path": wtA})
+	server.mu.Lock()
+	raceWin.agentSessionID = "sess-bind-race"
+	raceWin.agentSessionIdentityExact = true
+	server.mu.Unlock()
+
+	raceStart := make(chan struct{})
+	raceDone := make(chan struct{}, 2)
+	go func() {
+		<-raceStart
+		server.syncWindowSessionWorktree(raceWin.id)
+		raceDone <- struct{}{}
+	}()
+	go func() {
+		<-raceStart
+		callOrchestratorToolJSON(t, raceClient, "set_worktree", map[string]any{"action": "add", "path": wtB})
+		raceDone <- struct{}{}
+	}()
+	close(raceStart)
+	<-raceDone
+	<-raceDone
+
+	persistedRace := lookupSessionWorktrees(raceKey)
+	if !slices.Contains(persistedRace, wtA) || !slices.Contains(persistedRace, wtB) {
+		t.Fatalf("concurrent bind+add lost worktree: persisted=%v want both %q and %q", persistedRace, wtA, wtB)
+	}
+
+	// 16. Failed persistence returns an error from set_worktree instead of
 	// acknowledging a clear/update that did not save.
 	metaPath, err := sessionMetadataStatePath()
 	if err != nil {

@@ -275,6 +275,12 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 		s.refreshProcessMetadata(windowID)
 	}
 
+	// Lock order: always acquire sessionMetadataPersistMu before s.mu so
+	// reading pendingWorktreeOps, persisting to disk, clearing pending ops,
+	// and refreshing windows sharing the session key are serialized atomically.
+	sessionMetadataPersistMu.Lock()
+	defer sessionMetadataPersistMu.Unlock()
+
 	s.mu.Lock()
 	window = s.windowByIDLocked(windowID)
 	if window == nil || window.closed {
@@ -304,7 +310,7 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 			if !hasScopedKey {
 				return nil, updated, serverID, orderRevision, stateRevision, nil
 			}
-			livePaths, rawPaths, seq, err := applySessionWorktreesMutation(scopedKey, nil, nil, normalizedAction, resolvedPath)
+			livePaths, rawPaths, seq, _, err := applySessionWorktreesMutationLocked(scopedKey, nil, nil, normalizedAction, resolvedPath)
 			if err != nil {
 				return nil, windowSnapshot{}, "", 0, 0, err
 			}
@@ -326,7 +332,7 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 		}
 		s.mu.Unlock()
 
-		livePaths, rawPaths, seq, err := applySessionWorktreesMutation(key, seedPaths, pendingOps, normalizedAction, resolvedPath)
+		livePaths, rawPaths, seq, _, err := applySessionWorktreesMutationLocked(key, seedPaths, pendingOps, normalizedAction, resolvedPath)
 		if err != nil {
 			return nil, windowSnapshot{}, "", 0, 0, err
 		}

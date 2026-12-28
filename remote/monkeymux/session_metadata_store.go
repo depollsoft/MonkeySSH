@@ -502,11 +502,64 @@ func saveSessionWorktreesOrdered(key sessionMetadataKey, paths []string, seq uin
 	return err
 }
 
-// applySessionWorktreesMutation atomically applies seedPaths, pendingOps, and
-// (action, path) against the shared persisted session record under
-// sessionMetadataPersistMu. Returning the assigned sequence number lets callers
-// refresh all windows sharing key without an older goroutine overwriting a
-// newer in-memory state.
+// applySessionWorktreesMutationLocked applies seedPaths, pendingOps, and
+// optional (action, path) against the shared persisted session record.
+// Callers MUST hold sessionMetadataPersistMu and MUST NOT hold s.mu.
+func applySessionWorktreesMutationLocked(
+	key sessionMetadataKey,
+	seedPaths []string,
+	pendingOps []pendingWorktreeOp,
+	action string,
+	path string,
+) (live []string, raw []string, seq uint64, saved bool, err error) {
+	if !key.isPersistable() {
+		return nil, nil, 0, false, nil
+	}
+	hasAction := action != ""
+	needLookup := !hasAction || ((action == "add" || action == "remove") && pendingWorktreeOpsNeedHydration(pendingOps))
+	var current []string
+	if needLookup {
+		current = lookupSessionWorktrees(key)
+	}
+	shouldSave := false
+	updatedRaw := current
+	if len(pendingOps) > 0 {
+		if hasAction && (action == "clear" || action == "replace") {
+			updatedRaw = applyWindowWorktreeChange(nil, action, path)
+		} else {
+			base := current
+			if !pendingWorktreeOpsNeedHydration(pendingOps) {
+				base = nil
+			}
+			updatedRaw = replayPendingWorktreeOps(base, pendingOps)
+			if hasAction {
+				updatedRaw = applyWindowWorktreeChange(updatedRaw, action, path)
+			}
+		}
+		shouldSave = true
+	} else if hasAction {
+		base := current
+		if len(base) == 0 && len(seedPaths) > 0 && (action == "add" || action == "remove") {
+			base = slices.Clone(seedPaths)
+		}
+		updatedRaw = applyWindowWorktreeChange(base, action, path)
+		shouldSave = true
+	} else if len(current) == 0 && len(seedPaths) > 0 {
+		updatedRaw = slices.Clone(seedPaths)
+		shouldSave = true
+	}
+	if shouldSave {
+		if err := saveSessionWorktrees(key, updatedRaw); err != nil {
+			return nil, nil, 0, false, err
+		}
+		seq = nextSessionMetadataWriteSeq()
+		sessionMetadataAppliedSeq[key] = seq
+	}
+	return filterExistingWorktreePaths(updatedRaw), updatedRaw, seq, shouldSave, nil
+}
+
+// applySessionWorktreesMutation serializes a direct persisted session mutation
+// under sessionMetadataPersistMu.
 func applySessionWorktreesMutation(
 	key sessionMetadataKey,
 	seedPaths []string,
@@ -514,29 +567,10 @@ func applySessionWorktreesMutation(
 	action string,
 	path string,
 ) (live []string, raw []string, seq uint64, err error) {
-	if !key.isPersistable() {
-		return nil, nil, 0, nil
-	}
 	sessionMetadataPersistMu.Lock()
 	defer sessionMetadataPersistMu.Unlock()
-
-	var current []string
-	if (action == "add" || action == "remove") && pendingWorktreeOpsNeedHydration(pendingOps) {
-		current = lookupSessionWorktrees(key)
-		if len(current) == 0 && len(seedPaths) > 0 && len(pendingOps) == 0 {
-			current = slices.Clone(seedPaths)
-		}
-	}
-	if len(pendingOps) > 0 && (action == "add" || action == "remove") {
-		current = replayPendingWorktreeOps(current, pendingOps)
-	}
-	updatedRaw := applyWindowWorktreeChange(current, action, path)
-	if err := saveSessionWorktrees(key, updatedRaw); err != nil {
-		return nil, nil, 0, err
-	}
-	seq = nextSessionMetadataWriteSeq()
-	sessionMetadataAppliedSeq[key] = seq
-	return filterExistingWorktreePaths(updatedRaw), updatedRaw, seq, nil
+	live, raw, seq, _, err = applySessionWorktreesMutationLocked(key, seedPaths, pendingOps, action, path)
+	return live, raw, seq, err
 }
 
 // updateSessionWorktreesOrdered applies action/path directly to the unfiltered
@@ -620,11 +654,17 @@ func (s *muxServer) scheduleWindowSessionWorktreeSyncLocked(w *muxWindow) {
 
 // syncWindowSessionWorktree persists worktrees that were reported before the
 // window's agent session ID was known, or hydrates/updates the window's
-// worktrees when a session is resumed or switched.
+// worktrees when a session is resumed or switched. It runs under
+// sessionMetadataPersistMu (always acquired before s.mu) so pending-op replay,
+// persistence, and live-window updates are serialized with direct set_worktree
+// calls and native ACP session bindings.
 func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 	if s == nil || windowID == "" {
 		return
 	}
+	sessionMetadataPersistMu.Lock()
+	defer sessionMetadataPersistMu.Unlock()
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -640,19 +680,55 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 		s.mu.Unlock()
 		return
 	}
-	needsHydration := key.isPersistable() &&
-		w.worktreeSessionKey != key &&
-		pendingWorktreeOpsNeedHydration(w.pendingWorktreeOps)
-	s.mu.Unlock()
-
-	var hydratedLive, hydratedRaw []string
-	if needsHydration {
-		hydratedLive, hydratedRaw = hydrateSessionWorktreesWithRaw(key)
+	if !key.isPersistable() {
+		var nextLive []string
+		if len(w.pendingWorktreeOps) > 0 {
+			nextLive = replayPendingWorktreeOps(nil, w.pendingWorktreeOps)
+			w.pendingWorktreeOps = nil
+		} else if w.worktreeSessionKey == (sessionMetadataKey{}) && len(w.worktreePaths) > 0 {
+			nextLive = slices.Clone(w.worktreePaths)
+		}
+		if w.worktreeSessionKey != key {
+			w.worktreeAppliedSeq = 0
+		}
+		w.worktreeSessionKey = key
+		w.worktreePersistedPaths = slices.Clone(nextLive)
+		if !slices.Equal(w.worktreePaths, nextLive) {
+			w.worktreePaths = nextLive
+			snapshot := s.snapshotLocked(w)
+			serverID := s.serverIDLocked()
+			orderRevision := s.orderRevisionLocked()
+			stateRevision := s.bumpStateRevisionLocked()
+			w.lastBroadcast = time.Now()
+			s.broadcastLocked(controlResponse{
+				Type:          "window_updated",
+				Session:       s.session,
+				ServerID:      serverID,
+				OrderRevision: orderRevision,
+				StateRevision: stateRevision,
+				Window:        &snapshot,
+			})
+		}
+		s.mu.Unlock()
+		return
 	}
 
-	var persistPaths []string
-	var persistSeq uint64
-	shouldPersist := false
+	pendingOps := slices.Clone(w.pendingWorktreeOps)
+	var seedPaths []string
+	if w.worktreeSessionKey == (sessionMetadataKey{}) && len(pendingOps) == 0 && len(w.worktreePaths) > 0 {
+		seedPaths = slices.Clone(w.worktreePaths)
+	}
+	s.mu.Unlock()
+
+	livePaths, rawPaths, seq, saved, err := applySessionWorktreesMutationLocked(key, seedPaths, pendingOps, "", "")
+	if err != nil {
+		return
+	}
+	if saved {
+		_, _, _, _, _ = s.refreshWindowsForSessionWorktrees(key, livePaths, rawPaths, seq, "")
+		return
+	}
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -664,54 +740,15 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 		return
 	}
 	curKey, ok := w.windowSessionKeyLocked()
-	if !ok || curKey != key {
+	if !ok || curKey != key || len(w.pendingWorktreeOps) > 0 || w.worktreeSessionKey == key {
 		s.mu.Unlock()
 		return
 	}
-	if len(w.pendingWorktreeOps) == 0 && w.worktreeSessionKey == key {
-		s.mu.Unlock()
-		return
-	}
-	var nextLive, nextPersisted []string
-	if len(w.pendingWorktreeOps) > 0 {
-		nextLive = replayPendingWorktreeOps(hydratedLive, w.pendingWorktreeOps)
-		nextPersisted = replayPendingWorktreeOps(hydratedRaw, w.pendingWorktreeOps)
-		w.pendingWorktreeOps = nil
-		if w.worktreeSessionKey != key {
-			w.worktreeAppliedSeq = 0
-		}
-		w.worktreeSessionKey = key
-		w.worktreePersistedPaths = nextPersisted
-		if key.isPersistable() {
-			persistPaths = slices.Clone(nextPersisted)
-			persistSeq = nextSessionMetadataWriteSeq()
-			w.worktreeAppliedSeq = persistSeq
-			shouldPersist = true
-		}
-	} else {
-		prevKey := w.worktreeSessionKey
-		if prevKey != key {
-			w.worktreeAppliedSeq = 0
-		}
-		w.worktreeSessionKey = key
-		nextLive = hydratedLive
-		nextPersisted = hydratedRaw
-		if len(nextPersisted) == 0 && prevKey == (sessionMetadataKey{}) && len(w.worktreePaths) > 0 {
-			// Preserve worktrees carried over from a window restore or promote/demote
-			// when no entry was stored yet, and persist them under the newly bound session.
-			nextLive = slices.Clone(w.worktreePaths)
-			nextPersisted = slices.Clone(nextLive)
-			if key.isPersistable() {
-				persistPaths = slices.Clone(nextPersisted)
-				persistSeq = nextSessionMetadataWriteSeq()
-				w.worktreeAppliedSeq = persistSeq
-				shouldPersist = true
-			}
-		}
-		w.worktreePersistedPaths = nextPersisted
-	}
-	if !slices.Equal(w.worktreePaths, nextLive) {
-		w.worktreePaths = nextLive
+	w.worktreeAppliedSeq = 0
+	w.worktreeSessionKey = key
+	w.worktreePersistedPaths = slices.Clone(rawPaths)
+	if !slices.Equal(w.worktreePaths, livePaths) {
+		w.worktreePaths = slices.Clone(livePaths)
 		snapshot := s.snapshotLocked(w)
 		serverID := s.serverIDLocked()
 		orderRevision := s.orderRevisionLocked()
@@ -727,8 +764,4 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 		})
 	}
 	s.mu.Unlock()
-
-	if shouldPersist {
-		_ = saveSessionWorktreesOrdered(key, persistPaths, persistSeq)
-	}
 }
