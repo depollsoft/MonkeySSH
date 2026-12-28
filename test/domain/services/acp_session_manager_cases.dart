@@ -1121,7 +1121,7 @@ void registerDomainServicesAcpSessionManagerTests() {
       connectionId: id,
       backend: RemoteMuxBackend.monkeyMux,
       workspace: activeWorkspace,
-      isProject: true,
+      projectIdentity: 'work-id',
     );
 
     AcpSessionManager buildManager({int? owner}) => AcpSessionManager(
@@ -1206,6 +1206,66 @@ void registerDomainServicesAcpSessionManagerTests() {
       },
     );
 
+    for (final mux in [true, false]) {
+      for (final expired in [true, false]) {
+        test(
+          'reopening a project updates a detached chat (mux=$mux, expired=$expired)',
+          () async {
+            await manager.dispose();
+            var removed = false;
+            manager = AcpSessionManager(
+              connector: connector,
+              windowOrigin: (id) => id == 11 && removed
+                  ? null
+                  : (
+                      connectionId: id,
+                      backend: mux ? RemoteMuxBackend.monkeyMux : null,
+                      workspace: mux ? 'work' : null,
+                      projectIdentity: 'work-id',
+                    ),
+              ownsWindow: (_, _) => false,
+              recentSessions: recentSessions,
+              isProUnlocked: () => true,
+              diagnostics: const NoopDiagnosticsLogger(),
+            );
+            final started = await manager.startNewSession(
+              hostId: 1,
+              connectionId: 11,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              cwd: '/repo',
+            );
+            final key = (started as AcpSessionLaunchStarted).key;
+            await manager.detachSession(key);
+            removed = true;
+            if (expired) connector.availableBridges.clear();
+            final result = await manager.reconnectSession(
+              hostId: key.hostId,
+              connectionId: 22,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              cwd: '/repo',
+            );
+            if (mux && !expired) {
+              // Even a matching project cannot claim another running bridge
+              // without its confirmed native window.
+              expect(result, isA<AcpSessionLaunchFailed>());
+              expect(connector.stoppedBridges, isEmpty);
+              return;
+            }
+            expect(result, isA<AcpSessionLaunchStarted>());
+            if (!expired) {
+              expect(
+                await manager.restartAfterSignIn(key),
+                isA<AcpSessionLaunchStarted>(),
+              );
+            }
+            expect(connector.startConnectionIds, [11, 22]);
+          },
+        );
+      }
+    }
+
     test('ordinary MonkeyMux reconnect accepts a detached chat without a native window', () async {
       await manager.dispose();
       manager = AcpSessionManager(
@@ -1214,7 +1274,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           connectionId: id,
           backend: RemoteMuxBackend.monkeyMux,
           workspace: 'ordinary',
-          isProject: false,
+          projectIdentity: null,
         ),
         ownsWindow: (_, _) => false,
         recentSessions: recentSessions,

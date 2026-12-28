@@ -254,7 +254,7 @@ void main() {
             connectionId: id,
             backend: null,
             workspace: workspace,
-            isProject: true,
+            projectIdentity: 'work-id',
           ),
         );
         final pending = manager.promoteTerminalWindowToSession(

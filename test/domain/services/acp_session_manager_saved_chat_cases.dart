@@ -350,7 +350,7 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
           connectionId: id,
           backend: RemoteMuxBackend.monkeyMux,
           workspace: 'api',
-          isProject: true,
+          projectIdentity: 'work-id',
         ),
         recentSessions: AcpRecentSessionsService(SettingsService(database)),
         savedChats: store,

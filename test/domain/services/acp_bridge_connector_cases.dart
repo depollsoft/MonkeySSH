@@ -177,7 +177,7 @@ void registerDomainServicesAcpBridgeConnectorTests() {
             connectionId: 22,
             backend: RemoteMuxBackend.monkeyMux,
             workspace: 'api',
-            isProject: true,
+            projectIdentity: 'work-id',
           ),
           providerId: AcpBuiltinProviderIds.copilotCli,
           providerLabel: 'Copilot',

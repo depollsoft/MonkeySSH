@@ -1846,7 +1846,7 @@ void main() {
               connectionId: id,
               backend: RemoteMuxBackend.monkeyMux,
               workspace: name,
-              isProject: true,
+              projectIdentity: 'work-id',
             ),
             recentSessions: _MemoryRecentSessions(),
             isProUnlocked: () => true,

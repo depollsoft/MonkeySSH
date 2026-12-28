@@ -344,7 +344,7 @@ class AcpSessionManager {
           connectionId: connectionId,
           backend: null,
           workspace: null,
-          isProject: false,
+          projectIdentity: null,
         );
   }
 
@@ -1560,17 +1560,26 @@ class AcpSessionManager {
     // this host. Only a confirmed native window may claim that bridge.
     bool wrongWorkspace() =>
         origin != null &&
-        origin.isProject &&
+        origin.projectIdentity != null &&
         origin.backend == RemoteMuxBackend.monkeyMux &&
         !_canBindWindow(origin, key);
-    // A detached agent on an ordinary login need not own a native window.
-    // It can follow that login, but cannot claim a tracked project's origin.
-    bool canRebind(AcpWindowOrigin? previous) =>
-        origin != null &&
-        ((!origin.isProject &&
-                previous?.isProject != true &&
-                _originCurrent(origin)) ||
-            _canBindWindow(origin, key));
+    // Match a reopened project without relying on a now-removed connection.
+    // Mux terminals follow the attached workspace after a switch. Shells
+    // keep their saved folder identity. A running project bridge must still
+    // pass wrongWorkspace() before we attach or change its controller.
+    bool canRebind(AcpWindowOrigin? previous) {
+      if (origin == null || !_originCurrent(origin)) return false;
+      if (_canBindWindow(origin, key)) return true;
+      if (previous?.projectIdentity == null) return true;
+      if (origin.projectIdentity == null) return false;
+      if (origin.backend == RemoteMuxBackend.monkeyMux &&
+          previous!.backend == RemoteMuxBackend.monkeyMux) {
+        return origin.workspace != null &&
+            origin.workspace == previous.workspace;
+      }
+      return origin.projectIdentity == previous!.projectIdentity;
+    }
+
     AcpSessionLaunchFailed wrongWorkspaceFailure() => AcpSessionLaunchFailed(
       key,
       const AcpSessionError(
@@ -1780,6 +1789,9 @@ class AcpSessionManager {
     }
     if (replace.isNotEmpty && lookupFailure != null) return lookupFailure;
     if (bridgeCanResume() && wrongWorkspace()) return wrongWorkspaceFailure();
+    if (!bridgeCanResume() && origin != null && reconnectOrigin != origin) {
+      return wrongWorkspaceFailure();
+    }
     // An expired bridge can also resolve to an agent already running under
     // another bridge ID. Do not stop the chosen chats until we know which.
     final pendingStops = !bridgeCanResume() && resolvedLaunch.isProjectWorkspace
@@ -20420,7 +20432,7 @@ final class _ResolvedLaunch extends _LaunchOutcome {
 
   final AcpWindowOrigin? origin;
   bool get isProjectWorkspace =>
-      origin?.isProject == true &&
+      origin?.projectIdentity != null &&
       origin?.backend == RemoteMuxBackend.monkeyMux;
   final String providerId;
   final String label;
