@@ -68,28 +68,40 @@ class MeasuredRowListState extends State<MeasuredRowList> {
         if (height == null) return null;
         return (top: top + row * height, height: height, exact: true);
       }
-      return _placeIn(sliver as RenderSliverMultiBoxAdaptor, row, top);
+      return _placeIn(sliver as RenderSliverMultiBoxAdaptor, run, row, top);
     }
     return null;
   }
 
-  RowPlace? _placeIn(RenderSliverMultiBoxAdaptor rows, int row, double top) {
+  RowPlace _placeIn(
+    RenderSliverMultiBoxAdaptor rows,
+    RowRun run,
+    int row,
+    double top,
+  ) {
+    // Count from the nearest row that is built, at the average height.
+    final height = rows.geometry!.scrollExtent / run.count;
+    var nearest = 0;
+    var start = 0.0;
     for (
       var child = rows.firstChild;
       child != null;
       child = rows.childAfter(child)
     ) {
-      final start = rows.childScrollOffset(child)!;
-      if (rows.indexOf(child) == row) {
-        return (top: top + start, height: child.size.height, exact: true);
+      nearest = rows.indexOf(child);
+      start = rows.childScrollOffset(child)!;
+      if (nearest == row) {
+        // The rows above this run are all known once it is near the screen.
+        final exact = rows.geometry!.cacheExtent > 0;
+        return (top: top + start, height: child.size.height, exact: exact);
       }
-      if (child == rows.lastChild) {
-        // Go by the average height of the rows so far.
-        final height = (start + child.size.height) / (rows.indexOf(child) + 1);
-        return (top: top + row * height, height: height, exact: false);
-      }
+      if (nearest > row) break;
     }
-    return null;
+    return (
+      top: top + start + (row - nearest) * height,
+      height: height,
+      exact: false,
+    );
   }
 
   @override
@@ -165,14 +177,18 @@ class _RenderSteadyRows extends RenderProxySliver {
     child?.markNeedsLayout();
   }
 
-  /// The height of every row, once there were any.
+  /// The height of every row, or null when there are none.
   double? rowHeight;
 
   @override
   void performLayout() {
     super.performLayout();
-    if (_count == 0 || geometry!.scrollOffsetCorrection != null) return;
+    if (geometry!.scrollOffsetCorrection != null) return;
     final before = rowHeight;
+    if (_count == 0) {
+      rowHeight = null;
+      return;
+    }
     final now = rowHeight = geometry!.scrollExtent / _count;
     if (before == null || (now - before).abs() < 0.01) return;
     // This many rows are above the top of the screen, the last one in part.

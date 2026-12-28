@@ -132,20 +132,36 @@ List<String> popSftpPathHistory(List<String> history) {
   return List<String>.from(history)..removeLast();
 }
 
-/// Picks one character of each script in the names of [files], for a row that
-/// has to be as tall as the tallest of theirs.
+/// A name as tall as the tallest of [files], or null when they have more than
+/// [limit] different characters beyond ASCII to look at.
 ///
-/// Letters that need another font come in blocks: 64 code points that lie
-/// next to each other share one.
-String sampleSftpNameScripts(Iterable<SftpName> files) {
-  final samples = <int, int>{};
+/// Characters that the app's font lacks come from fonts with taller lines. A
+/// character is given a font together with its neighbors, so each one stands
+/// between two hyphens, where it gets its own.
+String? tallestSftpName(Iterable<SftpName> files, {int limit = 250}) {
+  final characters = <String>{};
   for (final file in files) {
-    for (final rune in file.filename.runes) {
-      if (rune > 0x7f) samples.putIfAbsent(rune >> 6, () => rune);
+    final name = file.filename;
+    if (_isAscii(name)) continue;
+    for (final character in name.characters) {
+      if (_isAscii(character) || !characters.add(character)) continue;
+      // After a line break the rest would not count.
+      if (characters.length > limit || _lineBreak.hasMatch(character)) {
+        return null;
+      }
     }
   }
-  return String.fromCharCodes(samples.values);
+  return ['Ag', ...characters, ''].join('-');
 }
+
+bool _isAscii(String text) {
+  for (var i = 0; i < text.length; i++) {
+    if (text.codeUnitAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+final _lineBreak = RegExp('[\u0085\u2028\u2029]');
 
 /// Resolves the list offset needed to reveal a highlighted file row.
 double resolveSftpHighlightedFileScrollOffset({

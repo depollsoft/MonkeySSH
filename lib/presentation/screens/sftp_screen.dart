@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
@@ -362,8 +363,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   ({String path, Route<Object?> route})? _folderPreview;
   List<SftpName> _files = [];
 
-  /// A character of each script in the names of [_files].
-  String _fileScripts = '';
+  /// A name as tall as any of [_files], or null when that isn't known.
+  String? _tallestName;
   bool _isLoading = true;
 
   /// A refresh of the directory on screen is in flight; its rows stay up.
@@ -862,7 +863,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         // according to `_viewSettings`, avoiding a redundant O(N log N) pass.
         _files = items
           ..removeWhere((e) => e.filename == '.' || e.filename == '..');
-        _fileScripts = sampleSftpNameScripts(_files);
+        _tallestName = tallestSftpName(_files);
         if (nextHistory != null) {
           _pathHistory
             ..clear()
@@ -1562,8 +1563,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     unawaited(_openFallbackDirectory(preferredPath: _currentPath));
   }
 
-  void _queueScrollHighlightedFileIntoView({int retries = 5}) {
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
+  void _queueScrollHighlightedFileIntoView({int attempt = 0}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
           _highlightedDirectoryPath != _currentPath ||
           _highlightedFileName == null ||
@@ -1591,23 +1592,29 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         viewportExtent: position.viewportDimension - _fileListBottomPadding,
         maxScrollExtent: position.maxScrollExtent,
       );
-      if ((targetOffset - position.pixels).abs() >= 0.5) {
-        await _fileListScrollController.animateTo(
+      if (!row.exact) {
+        // Go where the row should be and look again from there, unless the
+        // user scrolls away. Each step leaves fewer rows to guess at.
+        if (attempt == 0 ||
+            attempt < 30 &&
+                position.userScrollDirection == ScrollDirection.idle) {
+          position.jumpTo(targetOffset);
+          _queueScrollHighlightedFileIntoView(attempt: attempt + 1);
+          WidgetsBinding.instance.ensureVisualUpdate();
+        }
+        return;
+      }
+      if ((targetOffset - position.pixels).abs() < 0.5) {
+        return;
+      }
+
+      unawaited(
+        _fileListScrollController.animateTo(
           targetOffset,
           duration: _sftpScrollAnimationDuration,
           curve: Curves.easeOutCubic,
-        );
-      }
-      // Rows of unknown height were only guessed at. Now that those around the
-      // target are built, look again, unless a finger took over.
-      if (!row.exact &&
-          retries > 0 &&
-          mounted &&
-          _fileListScrollController.hasClients &&
-          (_fileListScrollController.offset - targetOffset).abs() < 0.5) {
-        _queueScrollHighlightedFileIntoView(retries: retries - 1);
-        WidgetsBinding.instance.ensureVisualUpdate();
-      }
+        ),
+      );
     });
   }
 
@@ -2301,22 +2308,26 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       (_canAddToFolder && !_useToolbarAdd ? 88 : 8);
 
   /// A row as tall as the tallest of its kind in this folder. Rows only differ
-  /// by the scripts of their names, whose fonts have lines of other heights.
-  Widget _prototypeRow({required bool isDirectory}) => _FileListTile(
-    file: SftpName(
-      filename: 'Ag$_fileScripts',
-      longname: '',
-      attr: SftpFileAttrs(
-        mode: SftpFileMode.value(isDirectory ? 1 << 14 : 1 << 15),
+  /// by the fonts of their names.
+  Widget? _prototypeRow({required bool isDirectory}) {
+    final name = _tallestName;
+    if (name == null) return null;
+    return _FileListTile(
+      file: SftpName(
+        filename: name,
+        longname: '',
+        attr: SftpFileAttrs(
+          mode: SftpFileMode.value(isDirectory ? 1 << 14 : 1 << 15),
+        ),
       ),
-    ),
-    showWholeName: true,
-    onTap: () {},
-    onShowOptions: _selectionActive ? null : () {},
-    trailingIcon: _selectionActive && !isDirectory
-        ? Icons.radio_button_unchecked
-        : null,
-  );
+      showWholeName: true,
+      onTap: () {},
+      onShowOptions: _selectionActive ? null : () {},
+      trailingIcon: _selectionActive && !isDirectory
+          ? Icons.radio_button_unchecked
+          : null,
+    );
+  }
 
   /// Lets an empty state scroll when the bottom panels leave it less room
   /// than it needs, as in landscape, instead of overflowing.

@@ -375,9 +375,12 @@ void main() {
 
       // The archive is the first file, some way up.
       final archive = find.text('archive.zip');
-      while (archive.evaluate().isEmpty) {
-        await _scrollTo(tester, _position(tester).pixels - 200);
-      }
+      await tester.scrollUntilVisible(
+        archive,
+        -400,
+        scrollable: _list,
+        maxScrolls: 100,
+      );
       await tester.pumpAndSettle();
       await tester.longPress(archive);
       await tester.pumpAndSettle();
@@ -389,21 +392,49 @@ void main() {
       await _close(tester);
     });
 
-    testWidgets('files a picker gives reasons to refuse', (tester) async {
-      await _open(
+    // The heights of the first rows say little about those further down.
+    for (final (where, refused) in <(String, bool Function(int))>[
+      ('here and there', (i) => i % 7 < 3),
+      ('at the start', (i) => i < 1000),
+      ('at the end', (i) => i >= 1000),
+    ]) {
+      testWidgets('files a picker gives reasons to refuse, $where', (
         tester,
-        _host(files: 1000),
-        path: '$_home/${_fileName(700)}',
-        constraints: RemoteFilePickerConstraints(
+      ) async {
+        final constraints = RemoteFilePickerConstraints(
           selectionAvailability: (file) =>
-              int.parse(file.remotePath.split(RegExp('[-.]'))[1]) % 7 < 3
+              refused(int.parse(file.remotePath.split(RegExp('[-.]'))[1]))
               ? 'This file is too large to attach, so it is only listed here '
                     'to say why it cannot be picked.'
               : null,
-        ),
-      );
-      _expectMarkedInView(tester, _fileName(700));
-      await _close(tester);
+        );
+        for (final wanted in [900, 1700, 1999]) {
+          await _open(
+            tester,
+            _host(files: 2000),
+            path: '$_home/${_fileName(wanted)}',
+            constraints: constraints,
+          );
+          _expectMarkedInView(tester, _fileName(wanted));
+          await _close(tester);
+        }
+      });
+    }
+
+    testWidgets('names with too many characters to measure', (tester) async {
+      final names = [
+        for (var i = 0; i < 1000; i++)
+          '${String.fromCharCode(0x4e00 + i)}-${_fileName(i)}',
+      ];
+      final server = _host(folders: 0, more: names);
+      server.directories.addAll([for (final n in names) '$_home/folder-$n']);
+      for (final wanted in [names[0], names[500], names[999]]) {
+        await _open(tester, server, path: '$_home/$wanted');
+        await tester.tap(findTooltip('Close editor'));
+        await tester.pumpAndSettle();
+        _expectMarkedInView(tester, wanted);
+        await _close(tester);
+      }
     });
 
     testWidgets('files in the app’s own picker', (tester) async {
@@ -593,6 +624,30 @@ void main() {
         expect(part, closeTo(before.$2, 0.001), reason: '$size at $scale');
       }
     }
+    await _close(tester);
+  });
+
+  testWidgets('folders that a filter hid come back without a jolt', (
+    tester,
+  ) async {
+    await _open(tester, _host(folders: 100, files: 400));
+    await tester.tap(findTooltip('Show filter bar'));
+    await tester.pumpAndSettle();
+    final filter = find.byKey(const ValueKey('sftpFilterField'));
+    await tester.enterText(filter, 'report');
+    await tester.pumpAndSettle();
+    expect(_rows(tester).first.name, _fileName(0));
+
+    // The folders had another height when they were last on screen.
+    tester.platformDispatcher.textScaleFactorTestValue = 4;
+    await tester.pumpAndSettle();
+    await _scrollTo(tester, 9000);
+    await tester.enterText(filter, '');
+    await tester.pumpAndSettle();
+    expect(_position(tester).pixels, 9000);
+    await _scrollTo(tester, 0);
+    expect(_rows(tester).first.name, _folderName(0));
+    expect(_rows(tester).first.rect.height, greaterThan(52));
     await _close(tester);
   });
 
@@ -831,10 +886,19 @@ void main() {
         'a-name-too-long-for-any-phone-to-show',
       ];
       const other = ['∀∈∉', 'mixed-▓▒░'];
+      // Inter has the first, but not its neighbor in Unicode.
+      const neighbors = ['a-∂', 'b-∀'];
+      final heights = <double>{};
+      // So many that each row keeps a height of its own.
+      final many = String.fromCharCodes([
+        for (var i = 0; i < 300; i++) 0x4e00 + i,
+      ]);
 
       for (final (names, sameAsAlone) in [
         (latin, true),
         (latin + other, false),
+        (latin + neighbors, false),
+        ([...latin, ...other, many], true),
       ]) {
         for (final width in [320.0, 411.0, 800.0]) {
           for (final scale in [0.85, 1.0, 1.3, 2.0, 3.0]) {
@@ -845,9 +909,15 @@ void main() {
               server,
               size: Size(width, 3000),
               textScale: scale,
+              // Without a line height, which hides the difference between
+              // these two fonts, though not between all.
               theme: FluttyTheme.dark.copyWith(
-                textTheme: FluttyTheme.dark.textTheme.apply(
-                  fontFamilyFallback: ['Taller Script'],
+                listTileTheme: FluttyTheme.dark.listTileTheme.copyWith(
+                  titleTextStyle: const TextStyle(
+                    inherit: false,
+                    textBaseline: TextBaseline.alphabetic,
+                    fontFamilyFallback: ['Taller Script'],
+                  ),
                 ),
               ),
             );
@@ -877,6 +947,7 @@ void main() {
                 );
                 if (sameAsAlone) expect(box.size.height, alone, reason: where);
                 if (alone == box.size.height) tallest = alone;
+                if (scale == 3 && width == 320) heights.add(alone);
                 for (final text
                     in find
                         .descendant(of: row, matching: find.byType(RichText))
@@ -907,6 +978,8 @@ void main() {
           }
         }
       }
+      // Folders and files, each with and without the taller font.
+      expect(heights.length, greaterThanOrEqualTo(4));
     });
   });
 }

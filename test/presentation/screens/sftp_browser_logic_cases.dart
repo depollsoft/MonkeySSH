@@ -157,19 +157,25 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       );
     });
 
-    test('samples one character of each script in file names', () {
-      SftpName file(String name) =>
-          SftpName(filename: name, longname: '', attr: SftpFileAttrs());
-      expect(sampleSftpNameScripts([file('plain.txt'), file('a b_c')]), '');
+    test('measures file names by every character beyond ASCII', () {
+      String? tallest(List<String> names, {int limit = 250}) =>
+          tallestSftpName([
+            for (final name in names)
+              SftpName(filename: name, longname: '', attr: SftpFileAttrs()),
+          ], limit: limit);
+
+      expect(tallest([]), 'Ag-');
+      expect(tallest(['plain.txt', 'a b_c']), 'Ag-');
+      // ∂ and ∀ are neighbors in Unicode, but few fonts have both.
+      expect(tallest(['∂-été.txt', 'plain', '∀-été']), 'Ag-∂-é-∀-');
+      // What is shown as one character needs one font.
       expect(
-        sampleSftpNameScripts([
-          file('été.txt'),
-          file('ภาษา ไทย'),
-          file('ทดสอบ'),
-          file('photo 😀.jpg'),
-        ]),
-        'éภไ😀',
+        tallest(['e\u0301', '\u2764\ufe0f.jpg', '1\ufe0f\u20e3']),
+        'Ag-e\u0301-\u2764\ufe0f-1\ufe0f\u20e3-',
       );
+      expect(tallest(['äöü'], limit: 3), 'Ag-ä-ö-ü-');
+      expect(tallest(['äö', 'üß'], limit: 3), isNull);
+      expect(tallest(['one\u2028two']), isNull);
     });
 
     test('detects previewable image file names including svg', () {
