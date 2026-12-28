@@ -8128,6 +8128,93 @@ void registerTerminalScreenTests({
         );
       }
 
+      testWidgets(
+        'reopening after interrupted MonkeyMux installation attaches once',
+        (tester) async {
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session = SshSession(
+            connectionId: session.connectionId,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
+          final installer = _MockMonkeyMuxInstallerService();
+          final installed = Completer<MonkeyMuxInstallation>();
+          var installs = 0;
+          when(
+            () => installer.ensureInstalled(
+              session,
+              priority: any(named: 'priority'),
+              confirmInstall: any(named: 'confirmInstall'),
+              reuseInstallation: any(named: 'reuseInstallation'),
+            ),
+          ).thenAnswer((_) {
+            installs++;
+            return installed.future;
+          });
+          final mux = _MockMonkeyMuxService();
+          final fixture = createMuxFixture(_MockTmuxService(), mux, 'work')
+            ..stubPrefetch()
+            ..stubForegroundClient()
+            ..stubWindows(
+              () => const [
+                TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
+              ],
+            )
+            ..stubPaneContext()
+            ..stubThemeRefresh();
+          when(() => mux.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          final attaches = <bool>[];
+          when(() => sshClient.execute(any(), pty: _interactivePty()))
+              .thenAnswer((invocation) async {
+                final command = invocation.positionalArguments.single as String;
+                attaches.add(command.contains(' attach'));
+                return shellChannel;
+              });
+
+          Future<void> open() async {
+            await fixture.pump(
+              tester,
+              overrides: [
+                monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
+              ],
+            );
+            await _settle(tester);
+          }
+
+          await open();
+          expect(installs, 1);
+          expect(session.terminal, isNotNull);
+          expect(attaches, isEmpty);
+          await tester.pumpWidget(const SizedBox.shrink());
+          installed.complete(
+            const MonkeyMuxInstallation(
+              executablePath: '/tmp/monkeymux',
+              platform: 'darwin-arm64',
+              version: '1.0.0',
+            ),
+          );
+          await tester.pump();
+          await open();
+
+          expect(attaches, [true]);
+          expect(MonkeyMuxService.workspaceName(session), 'work');
+          final installedCount = installs;
+          await tester.pumpWidget(const SizedBox.shrink());
+          await open();
+          expect(installs, installedCount);
+          expect(attaches, [true]);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(abandonedSshExecCloseGrace);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
       testWidgets('MonkeyMux attach opens as the shell startup command', (
         tester,
       ) async {
