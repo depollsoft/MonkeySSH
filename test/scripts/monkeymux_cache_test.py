@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from verify_monkeymux_assets import PLATFORMS, read_helpers, verify, write_helpers
+from verify_monkeymux_assets import (
+    GO_EDITS, MAX_WINDOWS_ZEROED_BYTES, PLATFORMS, pack, read_helpers, verify, write_go_overlay,
+    write_helpers)
 from sign_monkeymux_assets import IDENTIFIER, TEAM, sign_assets, verify_signature
 
 
@@ -343,6 +346,72 @@ class MonkeyMuxCacheTest(unittest.TestCase):
                     verify(self.assets, '1.2.3')
                 self.manifest = original
                 self.write_manifest()
+
+
+def windows_executable(zeroed):
+    """The headers of an executable whose variables outgrow its file by ``zeroed`` bytes."""
+    sections = [(b'.text', 0x1000, 0x1200), (b'.data', 0x800 + zeroed, 0x800)]
+    data = b'MZ'.ljust(0x3C, b'\0') + struct.pack('<I', 0x80)
+    data = data.ljust(0x80, b'\0') + b'PE\0\0' + struct.pack('<HHIIIHH', 0x8664, len(sections), 0, 0, 0, 240, 0)
+    data += bytes(240)
+    for name, in_memory, in_file in sections:
+        data += struct.pack('<8sIIIIIIHHI', name, in_memory, 0x1000, in_file, 0x400, 0, 0, 0, 0, 0)
+    return data
+
+
+class GoBufferTest(unittest.TestCase):
+    SOURCE = 'src/crypto/internal/fips140/drbg/entropy_fips140.go'
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def overlay(self, text):
+        source = self.root / 'go' / self.SOURCE
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(text, encoding='utf-8')
+        write_go_overlay(self.root / 'go', self.root)
+        self.assertEqual(source.read_text(encoding='utf-8'), text)
+        replace = json.loads((self.root / 'overlay.json').read_text(encoding='utf-8'))['Replace']
+        return replace.get(str(source)), replace
+
+    def test_the_buffer_becomes_an_allocation_at_first_use(self):
+        edited, _ = self.overlay(
+            'package drbg\n\nimport entropy "crypto/internal/entropy/v1.0.0"\n\n'
+            '// memory is shared.\nvar memory entropy.ScratchBuffer\n\nfunc getEntropy() {\n'
+            '\tentropy.Seed(&memory)\n\tentropy.Seed(&memory)\n}\n')
+        self.assertEqual(
+            Path(edited).read_text(encoding='utf-8'),
+            'package drbg\n\nimport entropy "crypto/internal/entropy/v1.0.0"\nimport "sync"\n\n'
+            '// memory is shared.\nvar memory = sync.OnceValue(func() *entropy.ScratchBuffer '
+            '{ return new(entropy.ScratchBuffer) })\n\nfunc getEntropy() {\n'
+            '\tentropy.Seed(memory())\n\tentropy.Seed(memory())\n}\n')
+
+    def test_a_go_with_another_file_is_left_alone(self):
+        whole = ''.join(old for old, _ in GO_EDITS[self.SOURCE])
+        self.assertEqual(len(self.overlay(whole)[1]), 1)
+        for old, _ in GO_EDITS[self.SOURCE]:
+            with self.subTest(missing=old):
+                self.assertEqual(self.overlay(whole.replace(old, ''))[1], {})
+        write_go_overlay(self.root / 'no-go', self.root)
+        self.assertEqual(json.loads((self.root / 'overlay.json').read_text()), {'Replace': {}})
+
+    def test_a_windows_helper_with_the_buffer_is_not_packed(self):
+        for platform in PLATFORMS:
+            (self.root / platform).mkdir()
+            (self.root / platform / 'monkeymux').write_bytes(windows_executable(MAX_WINDOWS_ZEROED_BYTES))
+        assets = self.root / 'assets'
+        pack(self.root, assets, '1.2.3')
+        verify(assets, '1.2.3')
+        for platform in ('windows-amd64', 'windows-arm64'):
+            with self.subTest(platform=platform):
+                helper = self.root / platform / 'monkeymux'
+                helper.write_bytes(windows_executable(32 << 20))
+                with self.assertRaisesRegex(SystemExit, f'{platform} helper has 32 MB of zeroed variables'):
+                    pack(self.root, self.root / 'other', '1.2.3')
+                self.assertFalse((self.root / 'other').exists())
+                helper.write_bytes(windows_executable(0))
 
 
 class SignedMacHelpersTest(unittest.TestCase):

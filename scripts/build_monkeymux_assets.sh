@@ -206,22 +206,42 @@ rm -f "$STAMP_FILE"
 rm -rf "${ASSET_DIR:?}/bin"
 mkdir -p "$ASSET_DIR/bin"
 
+# The Windows helpers are built with an edited copy of some of Go's own files,
+# see GO_EDITS in verify_monkeymux_assets.py. Go takes no overlay for files in
+# its module cache, where a downloaded toolchain lives. So these builds call that
+# toolchain directly and fill a module cache of their own from the usual one.
+go_env="$(cd "$REMOTE_DIR" && env GOENV=off GOTOOLCHAIN="$GO_TOOLCHAIN" go env GOROOT GOMODCACHE GOPROXY)"
+{
+  read -r go_root
+  read -r go_mod_cache
+  read -r go_proxy
+} <<<"${go_env//\\//}"
+python3 "$ROOT_DIR/scripts/verify_monkeymux_assets.py" overlay "$go_root" "$TMP_DIR"
+
 build_target() {
   local goos="$1"
   local goarch="$2"
   local platform="$3"
-  local arch_env=()
+  local go=go
+  local flags=(-buildvcs=false -trimpath)
+  local target_env=()
   case "$goarch" in
-  amd64) arch_env+=(GOAMD64=v1) ;;
-  arm64) arch_env+=(GOARM64=v8.0) ;;
+  amd64) target_env+=(GOAMD64=v1) ;;
+  arm64) target_env+=(GOARM64=v8.0) ;;
   esac
+  if [[ "$goos" == windows ]]; then
+    go="$go_root/bin/go"
+    flags+=(-overlay="$TMP_DIR/overlay.json" -modcacherw)
+    target_env+=(GOTOOLCHAIN=local GOMODCACHE="$TMP_DIR/modcache"
+      GOPROXY="file:///${go_mod_cache#/}/cache/download,$go_proxy")
+  fi
   local raw_output="$TMP_DIR/$platform/monkeymux"
   mkdir -p "$(dirname "$raw_output")"
   (
     cd "$REMOTE_DIR"
     env GOENV=off GOFLAGS= GOEXPERIMENT= GOFIPS140=off GOWORK=off \
       GOTOOLCHAIN="$GO_TOOLCHAIN" GOOS="$goos" GOARCH="$goarch" \
-      CGO_ENABLED=0 "${arch_env[@]}" go build -buildvcs=false -trimpath \
+      CGO_ENABLED=0 "${target_env[@]}" "$go" build "${flags[@]}" \
       -ldflags="-s -w" -o "$raw_output" .
   )
 }

@@ -27,6 +27,15 @@ The exact packaging toolchain is declared by the `toolchain` directive in
 record no timestamps, so the same source and toolchain produce the same
 executables, and the same SHA-256 digests, on every supported build host.
 
+The Windows helpers are compiled with an edited copy of one of Go's own files,
+through `go build -overlay`. Go 1.26 and 1.27 hold a 32 MB buffer that only FIPS
+mode uses, and Windows charges every process for it from the start. The edited
+copy allocates the buffer when FIPS mode needs it. The build stops if a Windows
+helper has more than 4 MB of zeroed variables, so a Go update cannot bring the
+buffer back unnoticed. Go 1.28 has its own fix: delete the edits in
+`scripts/verify_monkeymux_assets.py` when the toolchain moves to it. A plain
+`go build` or `go test` uses Go's files as they are.
+
 The helpers for each CPU share most of their code, so they are packed one after
 another into one xz archive per CPU (`assets/monkeymux/bin/helpers-<cpu>.xz`).
 The manifest records the offset, size and SHA-256 of each helper and the SHA-256 of its archive.
