@@ -9,6 +9,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../domain/models/app_distribution.dart';
+
 part 'database.g.dart';
 
 /// Hosts table - stores SSH connection configurations.
@@ -97,6 +99,10 @@ class Hosts extends Table {
   ///
   /// Passed as `-c <dir>` to `tmux new-session`.
   TextColumn get tmuxWorkingDirectory => text().nullable()();
+
+  /// Named project directories, encoded as JSON.
+  TextColumn get projectDirectories =>
+      text().named('monkey_mux_projects').nullable()();
 
   /// Extra tmux flags appended to the generated `tmux new-session` command.
   TextColumn get tmuxExtraFlags => text().nullable()();
@@ -385,7 +391,7 @@ class AppDatabase extends _$AppDatabase {
   final AppleDatabaseFilePolicyApplier _appleDatabaseFilePolicyApplier;
 
   @override
-  int get schemaVersion => 13;
+  int get schemaVersion => 14;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -495,6 +501,12 @@ class AppDatabase extends _$AppDatabase {
         final hostColumnNames = await _readColumnNames('hosts');
         if (!hostColumnNames.contains(hosts.notificationsMutedUntilMs.$name)) {
           await m.addColumn(hosts, hosts.notificationsMutedUntilMs);
+        }
+      }
+      if (from < 14) {
+        final columns = await _readColumnNames('hosts');
+        if (!columns.contains(hosts.projectDirectories.$name)) {
+          await m.addColumn(hosts, hosts.projectDirectories);
         }
       }
     },
@@ -694,6 +706,12 @@ Future<File> resolveDatabaseFile({
   final supportDirectory = await supportDirectoryProvider();
   await supportDirectory.create(recursive: true);
   final supportFile = File(p.join(supportDirectory.path, _databaseFileName));
+  // The direct app has always used a bundle-specific support directory.
+  // Its unsandboxed Documents folder could contain a different app's database.
+  if (isDirectMac) {
+    await filePolicyApplier(supportDirectory, supportFile);
+    return supportFile;
+  }
   final migrationMarker = File(
     p.join(supportDirectory.path, '$_databaseFileName$_migrationMarkerSuffix'),
   );
@@ -703,6 +721,17 @@ Future<File> resolveDatabaseFile({
       '$_databaseFileName$_legacyCleanupDoneSuffix',
     ),
   );
+
+  // Linux desktops may have no XDG_DOCUMENTS_DIR. Only a pending
+  // migration needs the legacy directory to finish moving companion files.
+  Future<Directory?> legacyDocuments() async {
+    try {
+      return await documentsDirectoryProvider();
+    } on MissingPlatformDirectoryException {
+      if (defaultTargetPlatform != TargetPlatform.linux) rethrow;
+      return null;
+    }
+  }
 
   if (await _databaseFileExists(supportFile)) {
     if (await _databaseFileExists(migrationMarker)) {
@@ -720,12 +749,14 @@ Future<File> resolveDatabaseFile({
       return supportFile;
     }
     if (!await _databaseFileExists(legacyCleanupDoneMarker)) {
-      final documentsDirectory = await documentsDirectoryProvider();
-      final legacyFile = File(
-        p.join(documentsDirectory.path, _databaseFileName),
-      );
-      await _deleteLegacyCompanionFiles(legacyFile);
-      await legacyCleanupDoneMarker.writeAsString('done');
+      final documentsDirectory = await legacyDocuments();
+      if (documentsDirectory != null) {
+        final legacyFile = File(
+          p.join(documentsDirectory.path, _databaseFileName),
+        );
+        await _deleteLegacyCompanionFiles(legacyFile);
+        await legacyCleanupDoneMarker.writeAsString('done');
+      }
     }
     if (applyFilePolicyOnExisting) {
       await filePolicyApplier(supportDirectory, supportFile);
@@ -733,7 +764,8 @@ Future<File> resolveDatabaseFile({
     return supportFile;
   }
 
-  final documentsDirectory = await documentsDirectoryProvider();
+  final documentsDirectory = await legacyDocuments();
+  if (documentsDirectory == null) return supportFile;
   final legacyFile = File(p.join(documentsDirectory.path, _databaseFileName));
   if (await _databaseFileExists(legacyFile)) {
     await migrationMarker.writeAsString('pending');

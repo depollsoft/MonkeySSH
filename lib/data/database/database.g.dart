@@ -2295,6 +2295,17 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
         type: DriftSqlType.string,
         requiredDuringInsert: false,
       );
+  static const VerificationMeta _projectDirectoriesMeta =
+      const VerificationMeta('projectDirectories');
+  @override
+  late final GeneratedColumn<String> projectDirectories =
+      GeneratedColumn<String>(
+        'monkey_mux_projects',
+        aliasedName,
+        true,
+        type: DriftSqlType.string,
+        requiredDuringInsert: false,
+      );
   static const VerificationMeta _tmuxExtraFlagsMeta = const VerificationMeta(
     'tmuxExtraFlags',
   );
@@ -2495,6 +2506,7 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
     autoConnectRequiresConfirmation,
     tmuxSessionName,
     tmuxWorkingDirectory,
+    projectDirectories,
     tmuxExtraFlags,
     remoteMuxBackend,
     autoForwardPorts,
@@ -2704,6 +2716,15 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
         tmuxWorkingDirectory.isAcceptableOrUnknown(
           data['tmux_working_directory']!,
           _tmuxWorkingDirectoryMeta,
+        ),
+      );
+    }
+    if (data.containsKey('monkey_mux_projects')) {
+      context.handle(
+        _projectDirectoriesMeta,
+        projectDirectories.isAcceptableOrUnknown(
+          data['monkey_mux_projects']!,
+          _projectDirectoriesMeta,
         ),
       );
     }
@@ -2930,6 +2951,10 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
         DriftSqlType.string,
         data['${effectivePrefix}tmux_working_directory'],
       ),
+      projectDirectories: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}monkey_mux_projects'],
+      ),
       tmuxExtraFlags: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}tmux_extra_flags'],
@@ -3075,6 +3100,9 @@ class Host extends DataClass implements Insertable<Host> {
   /// Passed as `-c <dir>` to `tmux new-session`.
   final String? tmuxWorkingDirectory;
 
+  /// Named project directories, encoded as JSON.
+  final String? projectDirectories;
+
   /// Extra tmux flags appended to the generated `tmux new-session` command.
   final String? tmuxExtraFlags;
 
@@ -3116,7 +3144,7 @@ class Host extends DataClass implements Insertable<Host> {
   final int? notificationsMutedUntilMs;
 
   /// Whether native agent chats on this host may delegate tasks to other host
-  /// agents and start "Any agent" chats.
+  /// agents.
   final bool agentHandoff;
 
   /// Whether MonkeyMux on this host exposes workspace orchestrator MCP tools
@@ -3148,6 +3176,7 @@ class Host extends DataClass implements Insertable<Host> {
     required this.autoConnectRequiresConfirmation,
     this.tmuxSessionName,
     this.tmuxWorkingDirectory,
+    this.projectDirectories,
     this.tmuxExtraFlags,
     this.remoteMuxBackend,
     required this.autoForwardPorts,
@@ -3223,6 +3252,9 @@ class Host extends DataClass implements Insertable<Host> {
     }
     if (!nullToAbsent || tmuxWorkingDirectory != null) {
       map['tmux_working_directory'] = Variable<String>(tmuxWorkingDirectory);
+    }
+    if (!nullToAbsent || projectDirectories != null) {
+      map['monkey_mux_projects'] = Variable<String>(projectDirectories);
     }
     if (!nullToAbsent || tmuxExtraFlags != null) {
       map['tmux_extra_flags'] = Variable<String>(tmuxExtraFlags);
@@ -3309,6 +3341,9 @@ class Host extends DataClass implements Insertable<Host> {
       tmuxWorkingDirectory: tmuxWorkingDirectory == null && nullToAbsent
           ? const Value.absent()
           : Value(tmuxWorkingDirectory),
+      projectDirectories: projectDirectories == null && nullToAbsent
+          ? const Value.absent()
+          : Value(projectDirectories),
       tmuxExtraFlags: tmuxExtraFlags == null && nullToAbsent
           ? const Value.absent()
           : Value(tmuxExtraFlags),
@@ -3381,6 +3416,9 @@ class Host extends DataClass implements Insertable<Host> {
       tmuxWorkingDirectory: serializer.fromJson<String?>(
         json['tmuxWorkingDirectory'],
       ),
+      projectDirectories: serializer.fromJson<String?>(
+        json['projectDirectories'],
+      ),
       tmuxExtraFlags: serializer.fromJson<String?>(json['tmuxExtraFlags']),
       remoteMuxBackend: serializer.fromJson<String?>(json['remoteMuxBackend']),
       autoForwardPorts: serializer.fromJson<bool>(json['autoForwardPorts']),
@@ -3435,6 +3473,7 @@ class Host extends DataClass implements Insertable<Host> {
       ),
       'tmuxSessionName': serializer.toJson<String?>(tmuxSessionName),
       'tmuxWorkingDirectory': serializer.toJson<String?>(tmuxWorkingDirectory),
+      'projectDirectories': serializer.toJson<String?>(projectDirectories),
       'tmuxExtraFlags': serializer.toJson<String?>(tmuxExtraFlags),
       'remoteMuxBackend': serializer.toJson<String?>(remoteMuxBackend),
       'autoForwardPorts': serializer.toJson<bool>(autoForwardPorts),
@@ -3481,6 +3520,7 @@ class Host extends DataClass implements Insertable<Host> {
     bool? autoConnectRequiresConfirmation,
     Value<String?> tmuxSessionName = const Value.absent(),
     Value<String?> tmuxWorkingDirectory = const Value.absent(),
+    Value<String?> projectDirectories = const Value.absent(),
     Value<String?> tmuxExtraFlags = const Value.absent(),
     Value<String?> remoteMuxBackend = const Value.absent(),
     bool? autoForwardPorts,
@@ -3539,6 +3579,9 @@ class Host extends DataClass implements Insertable<Host> {
     tmuxWorkingDirectory: tmuxWorkingDirectory.present
         ? tmuxWorkingDirectory.value
         : this.tmuxWorkingDirectory,
+    projectDirectories: projectDirectories.present
+        ? projectDirectories.value
+        : this.projectDirectories,
     tmuxExtraFlags: tmuxExtraFlags.present
         ? tmuxExtraFlags.value
         : this.tmuxExtraFlags,
@@ -3614,6 +3657,9 @@ class Host extends DataClass implements Insertable<Host> {
       tmuxWorkingDirectory: data.tmuxWorkingDirectory.present
           ? data.tmuxWorkingDirectory.value
           : this.tmuxWorkingDirectory,
+      projectDirectories: data.projectDirectories.present
+          ? data.projectDirectories.value
+          : this.projectDirectories,
       tmuxExtraFlags: data.tmuxExtraFlags.present
           ? data.tmuxExtraFlags.value
           : this.tmuxExtraFlags,
@@ -3684,6 +3730,7 @@ class Host extends DataClass implements Insertable<Host> {
           )
           ..write('tmuxSessionName: $tmuxSessionName, ')
           ..write('tmuxWorkingDirectory: $tmuxWorkingDirectory, ')
+          ..write('projectDirectories: $projectDirectories, ')
           ..write('tmuxExtraFlags: $tmuxExtraFlags, ')
           ..write('remoteMuxBackend: $remoteMuxBackend, ')
           ..write('autoForwardPorts: $autoForwardPorts, ')
@@ -3728,6 +3775,7 @@ class Host extends DataClass implements Insertable<Host> {
     autoConnectRequiresConfirmation,
     tmuxSessionName,
     tmuxWorkingDirectory,
+    projectDirectories,
     tmuxExtraFlags,
     remoteMuxBackend,
     autoForwardPorts,
@@ -3772,6 +3820,7 @@ class Host extends DataClass implements Insertable<Host> {
               this.autoConnectRequiresConfirmation &&
           other.tmuxSessionName == this.tmuxSessionName &&
           other.tmuxWorkingDirectory == this.tmuxWorkingDirectory &&
+          other.projectDirectories == this.projectDirectories &&
           other.tmuxExtraFlags == this.tmuxExtraFlags &&
           other.remoteMuxBackend == this.remoteMuxBackend &&
           other.autoForwardPorts == this.autoForwardPorts &&
@@ -3813,6 +3862,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
   final Value<bool> autoConnectRequiresConfirmation;
   final Value<String?> tmuxSessionName;
   final Value<String?> tmuxWorkingDirectory;
+  final Value<String?> projectDirectories;
   final Value<String?> tmuxExtraFlags;
   final Value<String?> remoteMuxBackend;
   final Value<bool> autoForwardPorts;
@@ -3852,6 +3902,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
     this.autoConnectRequiresConfirmation = const Value.absent(),
     this.tmuxSessionName = const Value.absent(),
     this.tmuxWorkingDirectory = const Value.absent(),
+    this.projectDirectories = const Value.absent(),
     this.tmuxExtraFlags = const Value.absent(),
     this.remoteMuxBackend = const Value.absent(),
     this.autoForwardPorts = const Value.absent(),
@@ -3892,6 +3943,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
     this.autoConnectRequiresConfirmation = const Value.absent(),
     this.tmuxSessionName = const Value.absent(),
     this.tmuxWorkingDirectory = const Value.absent(),
+    this.projectDirectories = const Value.absent(),
     this.tmuxExtraFlags = const Value.absent(),
     this.remoteMuxBackend = const Value.absent(),
     this.autoForwardPorts = const Value.absent(),
@@ -3934,6 +3986,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
     Expression<bool>? autoConnectRequiresConfirmation,
     Expression<String>? tmuxSessionName,
     Expression<String>? tmuxWorkingDirectory,
+    Expression<String>? projectDirectories,
     Expression<String>? tmuxExtraFlags,
     Expression<String>? remoteMuxBackend,
     Expression<bool>? autoForwardPorts,
@@ -3982,6 +4035,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
       if (tmuxSessionName != null) 'tmux_session_name': tmuxSessionName,
       if (tmuxWorkingDirectory != null)
         'tmux_working_directory': tmuxWorkingDirectory,
+      if (projectDirectories != null) 'monkey_mux_projects': projectDirectories,
       if (tmuxExtraFlags != null) 'tmux_extra_flags': tmuxExtraFlags,
       if (remoteMuxBackend != null) 'remote_mux_backend': remoteMuxBackend,
       if (autoForwardPorts != null) 'auto_forward_ports': autoForwardPorts,
@@ -4029,6 +4083,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
     Value<bool>? autoConnectRequiresConfirmation,
     Value<String?>? tmuxSessionName,
     Value<String?>? tmuxWorkingDirectory,
+    Value<String?>? projectDirectories,
     Value<String?>? tmuxExtraFlags,
     Value<String?>? remoteMuxBackend,
     Value<bool>? autoForwardPorts,
@@ -4071,6 +4126,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
           this.autoConnectRequiresConfirmation,
       tmuxSessionName: tmuxSessionName ?? this.tmuxSessionName,
       tmuxWorkingDirectory: tmuxWorkingDirectory ?? this.tmuxWorkingDirectory,
+      projectDirectories: projectDirectories ?? this.projectDirectories,
       tmuxExtraFlags: tmuxExtraFlags ?? this.tmuxExtraFlags,
       remoteMuxBackend: remoteMuxBackend ?? this.remoteMuxBackend,
       autoForwardPorts: autoForwardPorts ?? this.autoForwardPorts,
@@ -4179,6 +4235,9 @@ class HostsCompanion extends UpdateCompanion<Host> {
         tmuxWorkingDirectory.value,
       );
     }
+    if (projectDirectories.present) {
+      map['monkey_mux_projects'] = Variable<String>(projectDirectories.value);
+    }
     if (tmuxExtraFlags.present) {
       map['tmux_extra_flags'] = Variable<String>(tmuxExtraFlags.value);
     }
@@ -4257,6 +4316,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
           )
           ..write('tmuxSessionName: $tmuxSessionName, ')
           ..write('tmuxWorkingDirectory: $tmuxWorkingDirectory, ')
+          ..write('projectDirectories: $projectDirectories, ')
           ..write('tmuxExtraFlags: $tmuxExtraFlags, ')
           ..write('remoteMuxBackend: $remoteMuxBackend, ')
           ..write('autoForwardPorts: $autoForwardPorts, ')
@@ -7378,6 +7438,7 @@ typedef $$HostsTableCreateCompanionBuilder = HostsCompanion Function({
   Value<bool> autoConnectRequiresConfirmation,
   Value<String?> tmuxSessionName,
   Value<String?> tmuxWorkingDirectory,
+  Value<String?> projectDirectories,
   Value<String?> tmuxExtraFlags,
   Value<String?> remoteMuxBackend,
   Value<bool> autoForwardPorts,
@@ -7418,6 +7479,7 @@ typedef $$HostsTableUpdateCompanionBuilder = HostsCompanion Function({
   Value<bool> autoConnectRequiresConfirmation,
   Value<String?> tmuxSessionName,
   Value<String?> tmuxWorkingDirectory,
+  Value<String?> projectDirectories,
   Value<String?> tmuxExtraFlags,
   Value<String?> remoteMuxBackend,
   Value<bool> autoForwardPorts,
@@ -7636,6 +7698,11 @@ class $$HostsTableFilterComposer extends Composer<_$AppDatabase, $HostsTable> {
 
   ColumnFilters<String> get tmuxWorkingDirectory => $composableBuilder(
     column: $table.tmuxWorkingDirectory,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get projectDirectories => $composableBuilder(
+    column: $table.projectDirectories,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -7937,6 +8004,11 @@ class $$HostsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get projectDirectories => $composableBuilder(
+    column: $table.projectDirectories,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<String> get tmuxExtraFlags => $composableBuilder(
     column: $table.tmuxExtraFlags,
     builder: (column) => ColumnOrderings(column),
@@ -8188,6 +8260,11 @@ class $$HostsTableAnnotationComposer
     builder: (column) => column,
   );
 
+  GeneratedColumn<String> get projectDirectories => $composableBuilder(
+    column: $table.projectDirectories,
+    builder: (column) => column,
+  );
+
   GeneratedColumn<String> get tmuxExtraFlags => $composableBuilder(
     column: $table.tmuxExtraFlags,
     builder: (column) => column,
@@ -8429,6 +8506,7 @@ class $$HostsTableTableManager
                     const Value.absent(),
                 Value<String?> tmuxSessionName = const Value.absent(),
                 Value<String?> tmuxWorkingDirectory = const Value.absent(),
+                Value<String?> projectDirectories = const Value.absent(),
                 Value<String?> tmuxExtraFlags = const Value.absent(),
                 Value<String?> remoteMuxBackend = const Value.absent(),
                 Value<bool> autoForwardPorts = const Value.absent(),
@@ -8469,6 +8547,7 @@ class $$HostsTableTableManager
                     autoConnectRequiresConfirmation,
                 tmuxSessionName: tmuxSessionName,
                 tmuxWorkingDirectory: tmuxWorkingDirectory,
+                projectDirectories: projectDirectories,
                 tmuxExtraFlags: tmuxExtraFlags,
                 remoteMuxBackend: remoteMuxBackend,
                 autoForwardPorts: autoForwardPorts,
@@ -8511,6 +8590,7 @@ class $$HostsTableTableManager
                     const Value.absent(),
                 Value<String?> tmuxSessionName = const Value.absent(),
                 Value<String?> tmuxWorkingDirectory = const Value.absent(),
+                Value<String?> projectDirectories = const Value.absent(),
                 Value<String?> tmuxExtraFlags = const Value.absent(),
                 Value<String?> remoteMuxBackend = const Value.absent(),
                 Value<bool> autoForwardPorts = const Value.absent(),
@@ -8551,6 +8631,7 @@ class $$HostsTableTableManager
                     autoConnectRequiresConfirmation,
                 tmuxSessionName: tmuxSessionName,
                 tmuxWorkingDirectory: tmuxWorkingDirectory,
+                projectDirectories: projectDirectories,
                 tmuxExtraFlags: tmuxExtraFlags,
                 remoteMuxBackend: remoteMuxBackend,
                 autoForwardPorts: autoForwardPorts,

@@ -1137,6 +1137,7 @@ final class MonkeyMuxAcpBridgeService {
     String? resumeSessionId,
     bool Function()? cancelled,
   }) async {
+    final workspace = MonkeyMuxService.workspaceName(session);
     final resumeSession = _resumeSessionArgument(resumeSessionId);
     _validateLaunch(providerId, providerLabel, cwd);
     if (replaceBridgeId != null) {
@@ -1192,6 +1193,9 @@ final class MonkeyMuxAcpBridgeService {
       final policy = orchestratorMcpHandshake != null && replaceBridgeId == null
           ? await acquirePolicy()
           : (enabled: orchestratorMcp, unverified: false);
+      // Installing the helper or acquiring policy can outlive an attachment.
+      // Never start a replacement on the workspace the terminal switched to.
+      _checkLaunchWorkspace(session, workspace);
       final message = await _runStartHelper(
         session,
         installation,
@@ -1307,6 +1311,7 @@ final class MonkeyMuxAcpBridgeService {
       }
     }
     try {
+      _checkLaunchWorkspace(session, sessionName);
       final result = await monkeyMux.promoteWindowToAcp(
         session,
         sessionName,
@@ -1505,17 +1510,21 @@ final class MonkeyMuxAcpBridgeService {
   /// When [waitForExit] is true, waits until the remote bridge and its
   /// provider process have exited and released their runtime lock before
   /// returning, throwing [MonkeyMuxAcpBridgeErrorKind.stopTimeout] if the old
-  /// process does not exit in time.
+  /// process does not exit in time. [cancelled] can veto dispatch, including
+  /// a legacy fallback. Once sent, the stop still waits for confirmation.
   Future<void> stop(
     SshSession session,
     String bridgeId, {
     bool waitForExit = false,
     bool Function()? cancelled,
   }) async {
-    if (cancelled != null && waitForExit) {
-      throw ArgumentError('A revocable stop cannot wait for provider exit.');
-    }
     _validateBridgeId(bridgeId);
+    if (cancelled?.call() == true) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'The stop was cancelled before dispatch.',
+      );
+    }
     final installation = await _installer.ensureInstalled(
       session,
       priority: SshExecPriority.normal,
@@ -1538,6 +1547,7 @@ final class MonkeyMuxAcpBridgeService {
     final result = await _runCommandResult(
       session,
       _buildHelperCommand(installation, ['acp', 'stop', '--wait', bridgeId]),
+      cancelled: cancelled,
     );
     if (result.timedOut) {
       throw const MonkeyMuxAcpBridgeException(
@@ -1581,7 +1591,12 @@ final class MonkeyMuxAcpBridgeService {
       result,
       isWindows: installation.isWindows,
     )) {
-      await _stopAndWaitLegacy(session, installation, bridgeId);
+      await _stopAndWaitLegacy(
+        session,
+        installation,
+        bridgeId,
+        cancelled: cancelled,
+      );
       return;
     }
     if (result.stderr.contains(_acpBridgeStopTimeoutMessage)) {
@@ -1654,9 +1669,15 @@ final class MonkeyMuxAcpBridgeService {
   Future<void> _stopAndWaitLegacy(
     SshSession session,
     MonkeyMuxInstallation installation,
-    String bridgeId,
-  ) async {
-    await _sendStopRequest(session, installation, bridgeId);
+    String bridgeId, {
+    bool Function()? cancelled,
+  }) async {
+    await _sendStopRequest(
+      session,
+      installation,
+      bridgeId,
+      cancelled: cancelled,
+    );
     final probeCommand = _buildLegacyBridgeFilesProbeCommand(
       bridgeId,
       isWindows: installation.isWindows,
@@ -1862,6 +1883,7 @@ final class MonkeyMuxAcpBridgeService {
     String command, {
     SshExecPriority priority = SshExecPriority.normal,
     Duration timeout = _helperTimeout,
+    bool Function()? cancelled,
   }) async {
     final workspace = MonkeyMuxService.workspaceName(session);
     final mux = _monkeyMuxService;
@@ -1872,6 +1894,7 @@ final class MonkeyMuxAcpBridgeService {
           workspace,
           command,
           priority: priority,
+          cancelled: cancelled,
         );
         if (result.timedOut) {
           return (
@@ -1904,7 +1927,12 @@ final class MonkeyMuxAcpBridgeService {
         );
       }
       return await session.runQueuedExec(
-        () => _readHelperExecResult(session, command, timeout: timeout),
+        () => _readHelperExecResult(
+          session,
+          command,
+          timeout: timeout,
+          cancelled: cancelled,
+        ),
         priority: priority,
       );
     } on MonkeyMuxAcpBridgeException {
@@ -1921,8 +1949,12 @@ final class MonkeyMuxAcpBridgeService {
     SshSession session,
     String command, {
     Duration timeout = _helperTimeout,
+    bool Function()? cancelled,
   }) async {
-    final channel = await openSshExec(session.execute(command), timeout);
+    final channel = await openSshExec(
+      session.executeWhileAuthorized(command, cancelled),
+      timeout,
+    );
     final stdoutBytes = BytesBuilder(copy: false);
     final stderrBytes = BytesBuilder(copy: false);
     final stdoutDone = Completer<void>();
@@ -2838,7 +2870,10 @@ final class MonkeyMuxAcpTransport
       session = await _sessionProvider();
       if (_closed || _terminalFailure || generation != _generation) return;
       _lastHostId = session.hostId;
-      _lastWorkspace = MonkeyMuxService.workspaceName(session);
+      _lastWorkspace = MonkeyMuxService.acpStreamWorkspaceName(
+        session,
+        _bridgeId,
+      );
       final installation = await _installer.ensureInstalled(
         session,
         priority: SshExecPriority.normal,
@@ -2856,7 +2891,7 @@ final class MonkeyMuxAcpTransport
       if (channel == null) {
         final ssh = session;
         channel = _SshAcpBridgeChannel(
-          await openNativeChatSshChannel(ssh.connectionId, () {
+          await ssh.openNativeChatChannel(() {
             if (_closed || _terminalFailure || generation != _generation) {
               throw const AcpTransportClosedException(
                 'The ACP attachment closed.',
@@ -5264,6 +5299,16 @@ MonkeyMuxAcpProviderState _parseProviderState(Object? state) => switch (state) {
   'protocol_error' => MonkeyMuxAcpProviderState.protocolError,
   _ => MonkeyMuxAcpProviderState.unknown,
 };
+
+void _checkLaunchWorkspace(SshSession session, String? workspace) {
+  if (session.isClosing ||
+      MonkeyMuxService.workspaceName(session) != workspace) {
+    throw const MonkeyMuxAcpBridgeException(
+      MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+      'The active MonkeyMux workspace changed during setup.',
+    );
+  }
+}
 
 void _validateLaunch(String providerId, String providerLabel, String cwd) {
   if (providerId.trim().isEmpty ||

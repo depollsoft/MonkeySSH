@@ -2,12 +2,21 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, kSecondaryMouseButton;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_archive_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
@@ -22,6 +31,9 @@ import '../../helpers/tooltip_finder.dart';
 
 const _home = '/home/demo';
 
+/// How the path of a file that is still being uploaded beside others starts.
+const _staged = '$_home/.monkeyssh-upload-';
+
 /// Flat host tree: files with sizes and folders, plus per-path failures.
 class _HostSftp extends Fake implements SftpClient {
   _HostSftp({Map<String, int>? files, Set<String>? directories})
@@ -30,6 +42,7 @@ class _HostSftp extends Fake implements SftpClient {
 
   final Map<String, int> files;
   final Set<String> directories;
+  final links = <String>{};
   final failures = <String, Object>{};
   final removed = <String>[];
   final renamed = <(String, String)>[];
@@ -44,11 +57,17 @@ class _HostSftp extends Fake implements SftpClient {
   }
 
   SftpFileAttrs _attrs(String path) {
-    if (directories.contains(path)) {
-      return SftpFileAttrs(mode: const SftpFileMode.value(0x41ED));
+    if (path == '/' || path == '/home' || directories.contains(path)) {
+      return SftpFileAttrs(
+        mode: const SftpFileMode.value(0x41ED),
+        userID: path == '/' ? 0 : 1000,
+      );
     }
     if (files[path] case final size?) {
-      return SftpFileAttrs(size: size, mode: const SftpFileMode.value(0x81A4));
+      return SftpFileAttrs(
+        size: size,
+        mode: SftpFileMode.value(links.contains(path) ? 0xA1FF : 0x81A4),
+      );
     }
     _missing();
   }
@@ -81,9 +100,16 @@ class _HostSftp extends Fake implements SftpClient {
   }
 
   final removeGates = <String, Completer<void>>{};
+  bool loseLinkReply = false;
+  bool keepStagingLinks = false;
 
   @override
   Future<void> remove(String filename) async {
+    if (keepStagingLinks && filename.startsWith(_staged)) {
+      return Future<void>.error(
+        SftpStatusError(SftpStatusCode.permissionDenied, 'denied'),
+      );
+    }
     await removeGates[filename]?.future;
     _failIfAsked(filename);
     if (files.remove(filename) == null) _missing();
@@ -96,6 +122,28 @@ class _HostSftp extends Fake implements SftpClient {
     final size = files.remove(oldPath) ?? _missing();
     files[newPath] = size;
     renamed.add((oldPath, newPath));
+  }
+
+  @override
+  Future<bool> get supportsHardLink async => true;
+
+  @override
+  Future<void> hardLink(String source, String target) async {
+    if (files.containsKey(target)) {
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      throw SftpStatusError(SftpStatusCode.failure, 'exists');
+    }
+    files[target] = files[source] ?? _missing();
+    if (loseLinkReply) return Future<void>.error(SftpAbortError('lost'));
+  }
+
+  @override
+  Future<void> renameNoReplace(String oldPath, String newPath) async {
+    if (files.containsKey(newPath)) {
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      throw SftpStatusError(SftpStatusCode.failure, 'Failure');
+    }
+    await rename(oldPath, newPath);
   }
 
   @override
@@ -150,6 +198,9 @@ class _TransferService extends RemoteFileService {
     required String remotePath,
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
+    bool createOnly = false,
+    ({int? owner})? staging,
+    SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
@@ -159,6 +210,7 @@ class _TransferService extends RemoteFileService {
     final created = !host.files.containsKey(remotePath);
     if (created) host.files[remotePath] = 0;
     try {
+      beforeWrite?.call();
       await onProgress?.call(1);
       await uploadGate?.future;
       // ignore: only_throw_errors, dartssh2 models protocol errors this way.
@@ -298,6 +350,7 @@ ProviderContainer _container(
   required MemorySftpBrowserViewStore store,
   RemoteFileService? files,
   RemoteCommandRunner? runner,
+  HostRepository? hosts,
 }) {
   final ssh = ClosableMockSshClient();
   when(ssh.sftp).thenAnswer((_) async => sftp);
@@ -324,6 +377,7 @@ ProviderContainer _container(
         (ref) => Stream.value(freeMonetizationState),
       ),
       sftpBrowserViewStoreProvider.overrideWithValue(store),
+      if (hosts != null) hostRepositoryProvider.overrideWithValue(hosts),
       if (files != null) remoteFileServiceProvider.overrideWithValue(files),
       if (runner != null)
         remoteCommandRunnerFactoryProvider.overrideWithValue((_) => runner),
@@ -446,6 +500,157 @@ void main() {
   setUpAll(() {
     registerFallbackValue(Uint8List(0));
   });
+
+  for (final mode in ['monkey_mux', 'tmux', null]) {
+    testWidgets('SFTP adds a folder as a $mode project on this host', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final hosts = HostRepository(db, SecretEncryptionService.forTesting());
+      final id = await hosts.insert(
+        HostsCompanion.insert(
+          label: 'Studio',
+          hostname: 'demo.example.com',
+          username: 'demo',
+          remoteMuxBackend: Value(mode),
+          tmuxSessionName: Value(mode == null ? null : 'mobile-app'),
+          tmuxWorkingDirectory: Value(mode == null ? null : '/src'),
+          projectDirectories: const Value(
+            '[{"name":"api","directory":"/api"}]',
+          ),
+        ),
+      );
+      final sftp = _HostSftp(
+        directories: {'$_home/Mobile app'},
+        files: {'$_home/README.md': 4},
+      );
+      await _pumpBrowser(
+        tester,
+        _container(sftp, store: MemorySftpBrowserViewStore(), hosts: hosts),
+        hostId: id,
+      );
+      await tester.longPress(find.text('README.md'));
+      await tester.pumpAndSettle();
+      expect(find.text('Add as project'), findsNothing);
+      await tester.tapAt(const Offset(8, 8));
+      await tester.pumpAndSettle();
+      if (mode == 'tmux') {
+        final click = await tester.startGesture(
+          tester.getCenter(find.text('Mobile app')),
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await click.up();
+      } else {
+        await tester.longPress(find.text('Mobile app'));
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add as project'));
+      await tester.pumpAndSettle();
+      expect(find.text('$_home/Mobile app'), findsOneWidget);
+      final name = find.byKey(const Key('project-workspace'));
+      expect(
+        tester.widget<TextFormField>(name).controller!.text,
+        mode == null ? 'mobile-app' : 'mobile-app-2',
+      );
+      await tester.enterText(name, 'mobile');
+      await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+      await tester.pumpAndSettle();
+      final host = (await hosts.getById(id))!;
+      expect(host.projects, [
+        if (mode != null)
+          const HostProject(name: 'mobile-app', directory: '/src'),
+        const HostProject(name: 'api', directory: '/api'),
+        const HostProject(name: 'mobile', directory: '$_home/Mobile app'),
+      ]);
+      expect(host.remoteMuxBackend, mode);
+      expect(find.text('Mobile app'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('More actions for Mobile app'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add as project'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('This folder is already a project on this host.'),
+        findsOneWidget,
+      );
+      expect(name, findsNothing);
+    });
+  }
+
+  testWidgets(
+    'SFTP adding the first project promotes the live pre-project mux session',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final hosts = HostRepository(db, SecretEncryptionService.forTesting());
+      final id = await hosts.insert(
+        HostsCompanion.insert(
+          label: 'Studio',
+          hostname: 'demo.example.com',
+          username: 'demo',
+          remoteMuxBackend: const Value('monkey_mux'),
+          tmuxSessionName: const Value('mobile-app'),
+          tmuxWorkingDirectory: const Value('/src'),
+        ),
+      );
+      final host = (await hosts.getById(id))!;
+      final sftp = _HostSftp(directories: {'$_home/Mobile app'});
+      final ssh = ClosableMockSshClient();
+      when(ssh.sftp).thenAnswer((_) async => sftp);
+      final session =
+          SshSession(
+              connectionId: 7,
+              hostId: id,
+              client: ssh,
+              config: const SshConnectionConfig(
+                hostname: 'demo.example.com',
+                port: 22,
+                username: 'demo',
+              ),
+              connectedHostIdentity: computeOpenHostRestoreIdentity(host),
+              canShareWithProjects: true,
+            )
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'mobile-app';
+      addTearDown(session.close);
+      final container = ProviderContainer(
+        overrides: [
+          activeSessionsProvider.overrideWith(
+            () => TestActiveSessionsNotifier(sessions: [session]),
+          ),
+          monetizationServiceProvider.overrideWithValue(
+            createMockMonetizationService(),
+          ),
+          monetizationStateProvider.overrideWith(
+            (ref) => Stream.value(freeMonetizationState),
+          ),
+          sftpBrowserViewStoreProvider.overrideWithValue(
+            MemorySftpBrowserViewStore(),
+          ),
+          hostRepositoryProvider.overrideWithValue(hosts),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await _pumpBrowser(tester, container, hostId: id);
+      expect(session.project, isNull);
+      await tester.longPress(find.text('Mobile app'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add as project'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+      await tester.pumpAndSettle();
+
+      expect(
+        session.project,
+        const HostProject(name: 'mobile-app', directory: '/src'),
+      );
+      expect(session.projectBackend, RemoteMuxBackend.monkeyMux);
+    },
+  );
 
   testWidgets('filter toggle removes the whole row and reclaims its height', (
     tester,
@@ -733,6 +938,51 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final lost in [true, false]) {
+    testWidgets(
+      'upload warning when ${lost ? 'the reply is lost' : 'a hidden name remains'}',
+      (tester) async {
+        _usePicker(
+          _Picker()
+            ..files = [
+              AppPlatformFile(name: 'a.txt', bytes: Uint8List(2)),
+              AppPlatformFile(name: 'b.txt', bytes: Uint8List(2)),
+            ],
+        );
+        final sftp = _HostSftp()
+          ..loseLinkReply = lost
+          ..keepStagingLinks = !lost;
+        await _pumpBrowser(
+          tester,
+          _container(
+            sftp,
+            store: MemorySftpBrowserViewStore(),
+            files: _TransferService(),
+          ),
+        );
+        await _tapUploadFiles(tester);
+        await tester.pumpAndSettle();
+        expect(sftp.files.keys, containsAll(['$_home/a.txt', '$_home/b.txt']));
+        expect(
+          find.textContaining(
+            lost
+                ? 'Reconnect and check the destination'
+                : 'Temporary files may remain',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('Check the connection and try again'),
+          findsNothing,
+        );
+        if (!lost) {
+          expect(find.textContaining('Uploaded 2 files'), findsOneWidget);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
   testWidgets('cancelling an upload removes the partial file', (tester) async {
     final picker = _Picker()
       ..files = [
@@ -740,7 +990,10 @@ void main() {
           name: 'first.txt',
           bytes: Uint8List.fromList([1, 2, 3, 4]),
         ),
-        AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([2])),
+        AppPlatformFile(
+          name: 'second.txt',
+          bytes: Uint8List.fromList([2, 3, 4]),
+        ),
       ];
     final previous = FilePickerPlatform.instance;
     FilePickerPlatform.instance = picker;
@@ -760,10 +1013,41 @@ void main() {
     transfers.uploadGate!.complete();
     await tester.pumpAndSettle();
 
-    expect(transfers.uploads, ['$_home/first.txt']);
-    expect(sftp.removed, ['$_home/first.txt']);
+    // Both were under way, and neither had its own name yet.
+    expect(transfers.uploads, hasLength(2));
+    expect(transfers.uploads, everyElement(startsWith(_staged)));
+    expect(sftp.removed, unorderedEquals(transfers.uploads));
+    expect(sftp.files.keys, ['$_home/other.txt']);
     expect(find.text('Upload cancelled'), findsOneWidget);
     expect(findTooltip('Add to folder'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('uploads through a link go one at a time', (tester) async {
+    _usePicker(
+      _Picker()
+        ..files = [
+          // The link itself on a host that ignores case.
+          AppPlatformFile(name: 'alias.txt', bytes: Uint8List.fromList([1])),
+          AppPlatformFile(name: 'target.txt', bytes: Uint8List.fromList([2])),
+        ],
+    );
+    final sftp = _HostSftp(files: {'$_home/Alias.txt': 1})
+      ..links.add('$_home/Alias.txt');
+    final transfers = _TransferService()..uploadGate = Completer<void>();
+    await _pumpBrowser(
+      tester,
+      _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
+    );
+
+    await _tapUploadFiles(tester);
+    expect(transfers.uploads, ['$_home/alias.txt']);
+    transfers.uploadGate!.complete();
+    await tester.pumpAndSettle();
+    expect(transfers.completedUploads, [
+      '$_home/alias.txt',
+      '$_home/target.txt',
+    ]);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1253,7 +1537,10 @@ void main() {
     final picker = _Picker()
       ..files = [
         AppPlatformFile(name: 'first.txt', bytes: Uint8List.fromList([1, 2])),
-        AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([3])),
+        AppPlatformFile(
+          name: 'second.txt',
+          bytes: Uint8List.fromList([3, 4, 5]),
+        ),
       ];
     final previous = FilePickerPlatform.instance;
     FilePickerPlatform.instance = picker;
@@ -1271,8 +1558,11 @@ void main() {
     transfers.uploadGate!.complete();
     await tester.pumpAndSettle();
 
-    expect(sftp.removed, isEmpty);
-    expect(transfers.completedUploads, ['$_home/first.txt']);
+    expect(transfers.uploads, hasLength(2));
+    expect(transfers.uploads, everyElement(startsWith(_staged)));
+    expect(sftp.removed, unorderedEquals(transfers.uploads));
+    expect(transfers.completedUploads, [transfers.uploads.first]);
+    expect(sftp.files.keys, ['$_home/first.txt']);
     expect(find.text('Upload cancelled. Uploaded 1 of 2 files.'), findsOne);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -1517,7 +1807,10 @@ void main() {
             name: 'notes.txt',
             bytes: Uint8List.fromList([1, 2, 3, 4]),
           ),
-          AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([5])),
+          AppPlatformFile(
+            name: 'second.txt',
+            bytes: Uint8List.fromList([5, 6, 7]),
+          ),
         ],
     );
     final sftp = _HostSftp(files: {'$_home/notes.txt': 9});
@@ -1537,8 +1830,12 @@ void main() {
     // Opening the file already dropped its old contents, so the new ones
     // are written in full rather than cut short.
     expect(transfers.completedUploads, ['$_home/notes.txt']);
-    expect(transfers.uploads, ['$_home/notes.txt']);
-    expect(sftp.removed, isEmpty);
+    expect(
+      transfers.uploads,
+      unorderedEquals(['$_home/notes.txt', startsWith(_staged)]),
+    );
+    expect(sftp.removed, [startsWith(_staged)]);
+    expect(sftp.files.keys, ['$_home/notes.txt']);
     expect(find.text('Upload cancelled. Uploaded 1 of 2 files.'), findsOne);
     await tester.pumpWidget(const SizedBox.shrink());
   });

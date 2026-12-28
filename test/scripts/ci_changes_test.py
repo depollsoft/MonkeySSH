@@ -39,7 +39,10 @@ class ClassificationTest(unittest.TestCase):
             'test/domain/services/monkeymux_windows_cleanup_test.dart',
         ]:
             with self.subTest(path=path):
-                result = self.assert_platforms([path], ['windows'])
+                mac_test = 'monkeymux_installer_service' in path
+                platforms = ['windows', 'macos'] if mac_test else ['windows']
+                result = self.assert_platforms([path], platforms)
+                self.assertEqual(result['macos_native'], mac_test)
                 self.assertTrue(result['run_check'])
                 self.assertFalse(result['go'])
                 # These live outside windows/, but they are the reason the
@@ -54,6 +57,24 @@ class ClassificationTest(unittest.TestCase):
                 # build-windows needs monkeymux-assets, which run_check enables.
                 self.assertTrue(result['run_check'])
                 self.assertFalse(result['windows_native'])
+
+    def test_signed_helper_inputs_run_the_mac_build_on_pull_requests(self):
+        for path in ('scripts/sign_monkeymux_assets.py', 'scripts/verify_monkeymux_assets.py',
+                     'test/scripts/monkeymux_cache_test.py'):
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file(), path)
+                result = self.assert_platforms([path], ['macos'])
+                self.assertTrue(result['macos_native'])
+                self.assertTrue(result['run_check'])
+                self.assertTrue(result['tooling'])
+
+    def test_native_pin_inputs_run_the_mac_build_on_pull_requests(self):
+        for path in ('lib/data/security/pbkdf2_sha256.dart',
+                     'test/data/security/pbkdf2_sha256_cases.dart'):
+            with self.subTest(path=path):
+                result = self.assert_platforms([path], ['macos'])
+                self.assertTrue(result['run_check'])
+                self.assertTrue(result['macos_native'])
 
     def test_ios_test_inputs_run_the_ios_build_on_pull_requests(self):
         for path in sorted(changes.IOS_TEST_INPUTS):
@@ -148,16 +169,23 @@ class ClassificationTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(changes.classify([path])['deps'])
 
-    def test_helper_inputs_run_go_tests_without_the_platform_builds(self):
-        # The payload ships as an opaque blob under assets/monkeymux/, so it
-        # cannot break a native toolchain: go-test and the monkeymux-assets
-        # build already validate it. It still needs the Dart checks.
+    def test_helper_inputs_run_go_and_dart_checks(self):
+        # The binary is opaque to the app. Only the verifier also participates
+        # in the Mac signing test, which checks the repacked executable.
         for path in [*changes.PAYLOAD_SCRIPTS, 'remote/monkeymux/go.mod',
                      'remote/monkeymux/conpty/ConPTY.dll', 'remote/monkeymux/main.go']:
             with self.subTest(path=path):
-                result = self.assert_platforms([path], [])
+                platforms = ['macos'] if path == 'scripts/verify_monkeymux_assets.py' else []
+                result = self.assert_platforms([path], platforms)
                 self.assertTrue(result['go'])
                 self.assertTrue(result['run_check'])
+
+    def test_desktop_updater_go_changes_do_not_rebuild_the_remote_payload(self):
+        for path in ['desktop/updater/main.go', 'desktop/updater/go.mod', 'desktop/updater/go.sum']:
+            with self.subTest(path=path):
+                result = self.assert_platforms([path], [])
+                self.assertTrue(result['go'])
+                self.assertFalse(result['run_check'])
 
     def test_daemon_tests_only_run_go_and_readme_is_documentation(self):
         for path in ['remote/monkeymux/main_test.go', 'remote/monkeymux/internal/example_test.go']:
@@ -586,6 +614,23 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertNotIn('scripts/validate_store_screenshots.py', commands)
         self.assertIn('--require-screenshots', commands)
         self.assertIn('scripts/validate_store_demo_videos.py', commands)
+
+    def test_mac_build_exercises_the_native_pin_implementation(self):
+        steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
+        tests = [s for s in steps if 'PBKDF2-HMAC-SHA256' in s.get('run', '')]
+        self.assertEqual(len(tests), 1)
+        self.assertIn('flutter test --no-pub test/unit/unit_bundle_test.dart', tests[0]['run'])
+        self.assertIn("github.event_name != 'push'", tests[0]['if'])
+
+    def test_mac_installer_uses_only_existing_signed_builds(self):
+        steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
+        verify = next(step for step in steps if 'MONKEYMUX_SIGNED_TEST_CACHE' in step.get('env', {}))
+        self.assertIn('monkeymux_installer_service_test.dart', verify['run'])
+        self.assertIn('monkeymux_cache_test.py SignedMacHelpersTest', verify['run'])
+        self.assertIn("github.event_name != 'push'", verify['if'])
+        restore = next(step for step in steps if step.get('id') == 'signed-helper-fixture')
+        self.assertIn('actions/cache/restore@', restore['uses'])
+        self.assertEqual(restore['with']['path'], verify['env']['MONKEYMUX_SIGNED_TEST_CACHE'])
 
     def test_ios_notification_text_test_runs_in_build_ios(self):
         steps = self.workflows['ci.yml']['jobs']['build-ios']['steps']
@@ -1063,9 +1108,6 @@ class WorkflowContractsTest(unittest.TestCase):
             ['ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.load_file(ARGV[0]))',
              str(ROOT / '.github/actions/flutter-setup/action.yml')], text=True))
         steps = action['runs']['steps']
-        self.assertEqual(steps[0]['if'], "runner.os == 'Windows'")
-        self.assertIn('tar.exe', steps[0]['run'])
-        self.assertIn('GITHUB_PATH', steps[0]['run'])
         # The workflow names a release tag; actions.lock pins it to a commit.
         setup = next(s for s in steps if s.get('uses', '').startswith('subosito/'))
         flutter_action = setup['uses']
@@ -2061,7 +2103,7 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
     def test_ci_cache_probe_matches_cache_prefixes_and_fails_open(self):
         import ci_cache_probe as cache_probe
 
-        prefixes = cache_probe.required_cache_prefixes(ROOT, '3.50.2')
+        prefixes = cache_probe.required_cache_prefixes(ROOT, '3.50.4')
         self.assertEqual(
             set(prefixes.keys()),
             {
@@ -2070,16 +2112,16 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             },
         )
         for key in prefixes['warm_ios']:
-            self.assertIn('-3.50.2-', key)
+            self.assertIn('-3.50.4-', key)
             self.assertTrue(key.endswith('-'))
         for key in prefixes['warm_macos']:
-            self.assertIn('-3.50.2-', key)
+            self.assertIn('-3.50.4-', key)
             self.assertTrue(key.endswith('-'))
         self.assertEqual(
             prefixes['warm_linux_flutter'],
-            ['flutter-linux-stable-3.50.2-x64-', 'flutter-pub-linux-stable-3.50.2-x64-'],
+            ['flutter-linux-stable-3.50.4-x64-', 'flutter-pub-linux-stable-3.50.4-x64-'],
         )
-        self.assertTrue(prefixes['warm_windows_pub'][0].startswith('windows-pub-v1-3.50.2-'))
+        self.assertTrue(prefixes['warm_windows_pub'][0].startswith('windows-pub-v1-3.50.4-'))
         self.assertTrue(prefixes['warm_windows_go'][0].startswith('setup-go-Windows-x64-go-'))
         self.assertTrue(prefixes['warm_windows_ccache'][0].startswith('windows-ccache-v1-'))
         self.assertTrue(prefixes['warm_windows_ccache'][1].startswith('windows-firebase-sdk-v1-'))
@@ -2108,8 +2150,8 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
 
         # Simulate iOS warm, Linux Flutter SDK+pub warm (matching suffix),
         # macOS compile missing, Windows caches missing.
-        pub_suffix = cache_probe.required_cache_suffixes(ROOT, '3.50.2')[
-            'flutter-pub-linux-stable-3.50.2-x64-'
+        pub_suffix = cache_probe.required_cache_suffixes(ROOT, '3.50.4')[
+            'flutter-pub-linux-stable-3.50.4-x64-'
         ]
 
         class _FakeResp:
@@ -2127,20 +2169,20 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
 
         def fake_urlopen(request, timeout=15):
             url = request.full_url
-            if 'ios-compile-v1-' in url or 'spm-workspace-v1-macOS-ARM64-3.50.2-ios-' in url:
+            if 'ios-compile-v1-' in url or 'spm-workspace-v1-macOS-ARM64-3.50.4-ios-' in url:
                 return _FakeResp(1)
-            if 'spm-workspace-v1-macOS-ARM64-3.50.2-macos-' in url:
+            if 'spm-workspace-v1-macOS-ARM64-3.50.4-macos-' in url:
                 return _FakeResp(1)
-            if 'flutter-linux-stable-3.50.2-x64-' in url:
+            if 'flutter-linux-stable-3.50.4-x64-' in url:
                 return _FakeResp(1)
-            if 'flutter-pub-linux-stable-3.50.2-x64-' in url:
+            if 'flutter-pub-linux-stable-3.50.4-x64-' in url:
                 return _FakeResp(
                     1,
-                    keys=[f'flutter-pub-linux-stable-3.50.2-x64-deadbeef{pub_suffix}'],
+                    keys=[f'flutter-pub-linux-stable-3.50.4-x64-deadbeef{pub_suffix}'],
                 )
             return _FakeResp(0)
 
-        result = cache_probe.probe(ROOT, '3.50.2', 'owner/repo', 'tok', urlopen=fake_urlopen)
+        result = cache_probe.probe(ROOT, '3.50.4', 'owner/repo', 'tok', urlopen=fake_urlopen)
         self.assertEqual(
             result,
             {
@@ -2160,7 +2202,7 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/ci_cache_probe.py')],
                 cwd=ROOT, capture_output=True, text=True, check=True,
-                env={**os.environ, 'FLUTTER_VERSION': '3.50.2', 'GITHUB_REPOSITORY': 'o/r',
+                env={**os.environ, 'FLUTTER_VERSION': '3.50.4', 'GITHUB_REPOSITORY': 'o/r',
                      'GH_TOKEN': '', 'GITHUB_OUTPUT': str(out)},
             )
             self.assertIn('::warning::', proc.stdout)

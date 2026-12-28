@@ -45,6 +45,7 @@ import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/command_names.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/remote_multiplexer.dart';
@@ -58,6 +59,7 @@ import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/services/acp_bridge_connector.dart' show acpWindowOrigin;
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_notification_target.dart';
 import '../../domain/services/acp_pending_draft_service.dart';
@@ -826,6 +828,7 @@ class TerminalScreen extends ConsumerStatefulWidget {
     this.connectionId,
     this.connectionProcessGeneration,
     this.continueTarget,
+    this.initialProjectName,
     this.initialTmuxSessionName,
     this.initialNativeAcpSessionKey,
     this.initialRequest,
@@ -872,6 +875,9 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
   /// SHA-256 reference of the originating ACP session from a push tap.
   final String? initialNativeAcpSessionRef;
+
+  /// Named project selected on the host card.
+  final String? initialProjectName;
 
   /// Optional tmux session to focus after opening the terminal.
   final String? initialTmuxSessionName;
@@ -1136,7 +1142,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _reserveMuxChromeBeforeActivation = false;
   _InitialTmuxWindowTarget? _pendingInitialTmuxWindowTarget;
   late ContinueTarget? _continuationTarget = widget.continueTarget;
-  late final _continuationToken = SshConnectionCancellationToken();
+  late final _continuationToken = SshConnectionCancellationToken(
+    projectName: _host == null
+        ? null
+        : _continuationTarget?.projectFor(_host!)?.name,
+  );
   bool _leaveContinueWhenVisible = false;
   Object? _continuationChatLease;
   AcpResumeDecision? _finishContinueDispatch;
@@ -1182,6 +1192,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   })?
   _pendingNativeAcpOpenTarget;
   int? _unconfirmedNotificationReuseConnectionId;
+  bool _notificationTargetConfirmed = false;
   bool _retriedNotificationReconnect = false;
   // One entry per reconnect in progress. A chat left while it loads keeps
   // loading, so several can be in progress, even for the same chat.
@@ -1484,7 +1495,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   // Theme state
   Host? _host;
-  AgentLaunchPreset? _autoConnectAgentPreset;
+  // Sync can replace host startup settings while leaving a device-local
+  // preset behind. It must not launch or override a project's directory.
+  AgentLaunchPreset? _savedAgentPreset;
+  AgentLaunchPreset? get _autoConnectAgentPreset =>
+      _selectedProject == null ? _savedAgentPreset : null;
   bool _hasUnsupportedAutoConnectAgentPreset = false;
   bool _startClisInYoloMode = false;
   TerminalThemeData? _currentTheme;
@@ -2022,6 +2037,66 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ),
   ];
 
+  /// Rows for past commands and what they printed. They share a submenu unless
+  /// exporting is all there is.
+  List<Widget> _terminalOutputMenuItems({
+    required BuildContext context,
+    required bool isMobile,
+    required int commandMarkCount,
+  }) {
+    final hasDirectory = _workingDirectoryPath != null;
+    final items = <Widget>[
+      if (commandMarkCount > 0) ...[
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.terminal_rounded,
+          label: 'Last command',
+          action: 'last_command',
+        ),
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.view_list_rounded,
+          label: commandMarkCount == 1
+              ? 'Command blocks'
+              : 'Command blocks ($commandMarkCount)',
+          action: 'command_blocks',
+        ),
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.history_rounded,
+          label: commandMarkCount == 1
+              ? 'Previous command'
+              : 'Previous command ($commandMarkCount)',
+          action: 'previous_command',
+        ),
+        _terminalOverflowMenuDivider(context),
+      ],
+      if (hasDirectory)
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.folder_copy_outlined,
+          label: 'Copy current directory',
+          action: 'copy_working_directory',
+        ),
+      _terminalOverflowMenuItem(
+        context: context,
+        icon: terminalScrollbackExportIcon(defaultTargetPlatform),
+        label: 'Export scrollback',
+        action: 'export_scrollback',
+      ),
+    ];
+    if (commandMarkCount == 0 && !hasDirectory) return items;
+    return [
+      _terminalOverflowSubmenuButton(
+        context: context,
+        isMobile: isMobile,
+        icon: Icons.history_rounded,
+        label: 'History',
+        menuChildren: items,
+      ),
+    ];
+  }
+
   TmuxWindow? _nativeAcpMuxWindowForBridge(String? bridgeId) {
     final normalized = bridgeId?.trim();
     if (normalized == null || normalized.isEmpty) return null;
@@ -2145,6 +2220,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Fork session',
           action: 'fork_chat',
         ),
+      _terminalOverflowMenuItem(
+        context: context,
+        icon: Icons.adaptive.share,
+        label: 'Export chat',
+        action: 'export_chat',
+      ),
     ];
     final sessionNeedsSignIn =
         sessionState != null &&
@@ -2219,12 +2300,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Model providers',
           action: 'model_providers_chat',
         ),
-      _terminalOverflowMenuItem(
-        context: context,
-        icon: Icons.adaptive.share,
-        label: 'Export chat',
-        action: 'export_chat',
-      ),
       if (totalLifecycleCount >= 2)
         _terminalOverflowSubmenuButton(
           context: context,
@@ -2253,6 +2328,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required bool hasTerminalInfo,
     required bool isMobile,
     required bool nativeAgentActive,
+    required bool isConnected,
   }) {
     final inputItems = <Widget>[
       if (!nativeAgentActive && isMobile)
@@ -2305,6 +2381,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         TerminalMenuStyles.sectionHeader(context, 'input'),
         ...inputItems,
       ],
+      _terminalOverflowMenuDivider(context),
+      TerminalMenuStyles.sectionHeader(context, 'agents'),
+      _terminalOverflowMenuItem(
+        context: context,
+        icon: Icons.edit_note_rounded,
+        label: 'Custom instructions',
+        action: 'custom_instructions',
+        enabled: isConnected,
+      ),
       if (reloadState.visible) ...[
         _terminalOverflowMenuDivider(context),
         TerminalMenuStyles.sectionHeader(context, 'recovery'),
@@ -4141,7 +4226,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       widget.hostId,
     );
     if (!mounted) return;
-    _autoConnectAgentPreset = presetState.preset;
+    _savedAgentPreset = presetState.preset;
     _hasUnsupportedAutoConnectAgentPreset = presetState.isUnsupported;
     final cliLaunchPreferences = await cliPreferencesService
         .getPreferencesForHost(widget.hostId);
@@ -4209,7 +4294,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted) return;
     }
     var forceNew = false;
-    if (connectionId == null) {
+    if (connectionId == null &&
+        widget.connectionId == null &&
+        host != null &&
+        !widget.openedFromShare &&
+        !widget.openedFromLink &&
+        !widget.openedFromNotification &&
+        nativeTarget == null &&
+        _pendingInitialNativeAcpBridgeId == null) {
+      // Host.projects excludes hosts configured with commands or snippets.
+      final requested =
+          widget.initialProjectName ?? widget.initialTmuxSessionName;
+      final projects = host.projects;
+      _selectedProject = requested == null
+          ? projects.firstOrNull
+          : projects.where((p) => p.name == requested).firstOrNull;
+    }
+    // SshService resolves the current credentials and jump chain before
+    // choosing a terminal for a named project. Only explicit connection IDs
+    // may resume a session without rechecking that configuration.
+    if (_selectedProject == null && connectionId == null) {
       final choice = resolveMuxSessionConnection(
         hostId: widget.hostId,
         sessionName: _initialTmuxSessionName,
@@ -4366,6 +4470,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool showProgressDialog = false,
   }) async {
     if (!mounted || _connectionCancelled) return;
+    if (widget.initialProjectName != null && _selectedProject == null) {
+      setState(() {
+        _isConnecting = false;
+        _error = missingProjectMessage;
+      });
+      return;
+    }
     final connectGeneration = ++_connectGeneration;
     bool isCurrentConnect() =>
         mounted &&
@@ -4394,6 +4505,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     _sessionsNotifier = ref.read(activeSessionsProvider.notifier);
     _unconfirmedNotificationReuseConnectionId = null;
+    _notificationTargetConfirmed = false;
     if (!widget.openedFromShare) {
       // By the time the host names its windows, their chats are ready to show.
       unawaited(
@@ -4403,6 +4515,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     Future<bool> openReusedSession(SshSession reusedSession) async {
       _connectionId = reusedSession.connectionId;
+      // Routes from Connections carry only an ID. Preserve its workspace on
+      // reopen and reconnect even when it differs from the host default.
+      if (!widget.openedFromShare &&
+          !widget.openedFromLink &&
+          !widget.openedFromNotification &&
+          _continuationTarget == null) {
+        _selectedProject = _resumedProject(reusedSession);
+      }
       if (widget.openedFromNotification && !_retriedNotificationReconnect) {
         _unconfirmedNotificationReuseConnectionId = reusedSession.connectionId;
       }
@@ -4417,6 +4537,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         connectGeneration: connectGeneration,
       );
       if (opened) {
+        // Notification targets control the initial attachment. Once confirmed,
+        // a later reconnect should keep the project that owns that session.
+        if (widget.openedFromNotification) {
+          _notificationTargetConfirmed = true;
+          _selectedProject = _resumedProject(reusedSession);
+        }
         return true;
       }
       if (_connectionCancelled) {
@@ -4439,6 +4565,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // a resume liveness probe); preserve any native target and open a fresh
       // connection instead of leaving the screen disconnected.
       _unconfirmedNotificationReuseConnectionId = null;
+      _adoptPromotedProject(reusedSession);
       _rememberMonkeyMuxReconnectTarget(reusedSession);
       _preserveNativeTargetForReconnect(fallbackToActive: true);
       _nativeAcpWindowRequestGeneration++;
@@ -4460,7 +4587,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return false;
     }
 
-    var shouldForceNew = forceNew;
+    var shouldForceNew = forceNew || _selectedProject != null;
     if (preferredConnectionId != null) {
       final existingSession = _sessionsNotifier!.getSessionForHost(
         preferredConnectionId,
@@ -4491,6 +4618,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ? SshConnectionCancellationToken.forLink()
           : SshConnectionCancellationToken(
               deferAutomaticForwarding: widget.openedFromShare,
+              projectName: _selectedProject?.name,
             );
       final SshConnectionResult result;
       try {
@@ -4559,7 +4687,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
 
-      if (result.reusedConnection && !shouldForceNew) {
+      if (result.reusedConnection &&
+          (!shouldForceNew || _selectedProject != null)) {
         if (await openReusedSession(session)) {
           return;
         }
@@ -4568,11 +4697,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
 
       _connectionId = result.connectionId;
+      // The project can move between the initial host lookup and a reconnect.
+      // Use the assignment actually resolved for this shell.
+      if (session.project != null) _selectedProject = session.project;
       final opened = await _openShell(
         session,
         connectGeneration: connectGeneration,
       );
-      if (!opened) {
+      if (opened) {
+        if (widget.openedFromNotification) {
+          _notificationTargetConfirmed = true;
+        }
+      } else {
         await _handleUnsuccessfulFreshShellOpen(
           session: session,
           reusedConnection: result.reusedConnection,
@@ -4684,10 +4820,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
 
     try {
-      // Reuse the session's persistent terminal if it exists (preserves
-      // scrollback and screen buffer across screen navigations).
-      final existingTerminal = session.terminal;
-      final sessionTerminal = existingTerminal ?? session.getOrCreateTerminal();
+      final (:terminal, :reuseShell) = session.prepareTerminal();
       if (_defaultMuxWindow case final choice?) {
         // The first window list settles the choice, so load this before one
         // can arrive.
@@ -4704,9 +4837,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sharedClipboardLocalReadProvider.future,
       );
       if (!stillOwnsSession()) return false;
-      final existingMuxBackend = existingTerminal != null
-          ? session.remoteMuxBackend
-          : null;
+      final existingMuxBackend = reuseShell ? session.remoteMuxBackend : null;
       if (existingMuxBackend != null) {
         _activeMuxBackend = existingMuxBackend;
       }
@@ -4720,7 +4851,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ..clipboardAccessSuspended = false;
       }
       _terminal.removeListener(_onTerminalStateChanged);
-      _terminal = sessionTerminal;
+      _terminal = terminal;
       _terminalVisibility.show(_terminal, session);
       _terminalHyperlinkTracker = session.terminalHyperlinkTracker;
       _observeSessionMetadata(session);
@@ -4728,7 +4859,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _terminalReportsMouseWheel = _terminal.mouseMode.reportScroll;
       _lastObservedTerminalBufferRevision = _terminal.bufferRevision;
       _terminal.addListener(_onTerminalStateChanged);
-      if (existingTerminal != null) {
+      if (reuseShell) {
         // getShell can open a replacement after the original channel exits.
         // Continue must only bind the actual channel we checked on Home.
         final target = _continuationTarget;
@@ -6652,7 +6783,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         .read(agentLaunchPresetServiceProvider)
         .getPresetStateForHost(host.id);
     if (!mounted || !identical(session, _activeSession())) return null;
-    _autoConnectAgentPreset = preset.preset;
+    _savedAgentPreset = session.project == null ? preset.preset : null;
     _hasUnsupportedAutoConnectAgentPreset = preset.isUnsupported;
     if ((!cached.autoConnectRequiresConfirmation &&
             host.autoConnectRequiresConfirmation) ||
@@ -6674,7 +6805,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<({_PreparedRemoteMuxCommand? command, bool handled})>
   _prepareNewShellInitialAutoConnect(SshSession session) async {
     var host = await _startupHost(session);
-    if (host == null) {
+    if (host == null || session.loginDirectory != null) {
       return (command: null, handled: true);
     }
     if (isAppReviewDemoHost(host)) {
@@ -7139,9 +7270,39 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
+  HostProject? _selectedProject;
+
+  // Plain shells belong to the directory they were opened in. A running mux
+  // workspace keeps its windows when the saved starting directory changes.
+  // Use its current settings without sending a directory change to the shell.
+  HostProject? _resumedProject(SshSession session) {
+    final assigned = session.project;
+    final host = _host;
+    if (assigned == null || host == null) return assigned;
+    final backend = session.remoteMuxBackend ?? session.projectBackend;
+    if (backend == null || backend != host.projectBackend) return assigned;
+    final workspace = session.remoteMuxSessionName ?? assigned.name;
+    return host.projects.where((p) => p.name == workspace).firstOrNull ??
+        assigned;
+  }
+
   String? get _initialTmuxSessionName {
     final sessionName = widget.initialTmuxSessionName?.trim();
-    return sessionName == null || sessionName.isEmpty ? null : sessionName;
+    if (sessionName != null && sessionName.isNotEmpty) return sessionName;
+    return _host?.projectBackend == null ? null : _selectedProject?.name;
+  }
+
+  String? get _projectDirectory =>
+      _host?.projectBackend == null && _selectedProject != null
+      ? _selectedProject!.directory
+      : _directoryForWorkspace(_tmuxSessionName ?? _initialTmuxSessionName);
+
+  String? _directoryForWorkspace(String? name) {
+    final project = _selectedProject;
+    if (project != null && project.name == name) {
+      return project.directory.isEmpty ? null : project.directory;
+    }
+    return _host?.directoryForWorkspace(name);
   }
 
   Future<_PreparedRemoteMuxCommand?> _prepareRemoteMuxAttachCommand(
@@ -7457,7 +7618,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           recovery: prepared.recovery,
           terminalColumns: viewportCellSize.columns,
           terminalRows: viewportCellSize.rows,
-          workingDirectory: host.tmuxWorkingDirectory,
+          workingDirectory: _directoryForWorkspace(sessionName),
           terminalThemeReports: terminalThemeReports,
           terminalCapabilityReports: buildTerminalCapabilityHintReports(),
           serverUpdatePolicy: prepared.updatePolicy,
@@ -7474,7 +7635,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return (
       command: buildTmuxCommand(
         sessionName: sessionName,
-        workingDirectory: host.tmuxWorkingDirectory,
+        workingDirectory: _directoryForWorkspace(sessionName),
         extraFlags: host.tmuxExtraFlags,
       ),
       backend: RemoteMuxBackend.tmux,
@@ -8558,7 +8719,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     agentPreset: _autoConnectAgentPreset,
     backend: backend,
     sessionName: sessionName,
-    hostWorkingDirectory: _host?.tmuxWorkingDirectory,
+    hostWorkingDirectory: _directoryForWorkspace(sessionName),
   );
 
   PushPageFocusNotifier? _pushFocus;
@@ -10831,7 +10992,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       connectionId: session.connectionId,
       windows: windows,
       fallbackWorkingDirectory:
-          _workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~',
+          _workingDirectoryPath ?? _projectDirectory ?? '~',
     );
   }
 
@@ -11212,7 +11373,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             workingDirectory: resolveNativeAcpNewWindowWorkingDirectory(
               connectionWorkingDirectory: _connectionOpenedWorkingDirectory,
               launchWorkingDirectory: _tmuxLaunchWorkingDirectory,
-              hostWorkingDirectory: _host?.tmuxWorkingDirectory,
+              hostWorkingDirectory: _projectDirectory,
             ),
           );
         case TmuxOpenAcpSessionAction(:final key):
@@ -11778,6 +11939,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       final launch = await showAcpNewSessionSheet(
         context,
         initialHostId: session.hostId,
+        connectionId: session.connectionId,
         initialWorkingDirectory: workingDirectory,
         lockHost: true,
       );
@@ -11788,19 +11950,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
 
+    // Leaving the starting view can run the launch in the background.
+    // Switching the connection's workspace changes its destination.
+    final origin = acpWindowOrigin(session);
+    bool sameWorkspace() =>
+        !session.isClosing && acpWindowOrigin(session) == origin;
     final navigationGeneration = _nativeAcpNavigationGeneration;
     AcpSessionKey? publishedKey;
-    bool userIsHere() => _isOnNativeAcpLaunch(
-      launchGeneration,
-      navigationGeneration,
-      published: publishedKey,
-    );
+    bool userIsHere() =>
+        sameWorkspace() &&
+        _isOnNativeAcpLaunch(
+          launchGeneration,
+          navigationGeneration,
+          published: publishedKey,
+        );
     final adapterLaunch = await _resolveNativeAdapterLaunch(
       session,
       providerId,
       userIsHere: userIsHere,
     );
-    if (!mounted || adapterLaunch == null) return;
+    if (!mounted || adapterLaunch == null || !sameWorkspace()) return;
     if (launchGeneration != null) {
       _updateNativeAcpLaunchPhase(
         launchGeneration,
@@ -11814,7 +11983,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           session,
           tool,
         );
-        if (!mounted) return;
+        if (!mounted || !sameWorkspace()) return;
         final profile = adapterLaunch.profile;
         final windowName = profile != null && profile.showInTitle
             ? '${tool.label} · ${profile.label}'
@@ -11839,7 +12008,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final manager = ref.read(acpSessionManagerProvider);
     final cwd = workingDirectory?.trim().isNotEmpty ?? false
         ? workingDirectory!.trim()
-        : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+        : (_workingDirectoryPath ?? _projectDirectory ?? '~');
 
     // The chat replaces the starting view as soon as the bridge, and with it
     // the MonkeyMux window, exists. The agent then initializes behind a
@@ -11876,6 +12045,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return resumeSessionId == null
           ? manager.startNewSession(
               hostId: session.hostId,
+              connectionId: session.connectionId,
               providerId: providerId,
               cwd: cwd,
               confirmInstall: confirmInstall,
@@ -11891,6 +12061,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             )
           : manager.resumeProviderSession(
               hostId: session.hostId,
+              connectionId: session.connectionId,
               providerId: providerId,
               acpSessionId: resumeSessionId,
               cwd: cwd,
@@ -11916,6 +12087,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     Future<void> finishLaunch() async {
+      if (!sameWorkspace()) return;
       final result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
@@ -12545,6 +12717,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (sessionName == null) return;
     final manager = ref.read(acpSessionManagerProvider);
     if (tracked != null && tracked.isLive) {
+      manager.bindWindowConnection(tracked.key, sshSession.connectionId);
       if (tracked.status == AcpConnectionStatus.reconnecting) {
         manager.retryReconnect(tracked.key);
       }
@@ -12684,7 +12857,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ? recentCwd!
         : (workingDirectory?.trim().isNotEmpty ?? false)
         ? workingDirectory!.trim()
-        : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+        : (_workingDirectoryPath ?? _projectDirectory ?? '~');
     final provisionalKey = AcpSessionKey.of(
       hostId: sshSession.hostId,
       providerId: providerId,
@@ -12697,6 +12870,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       bool afterSignIn = false,
     }) => manager.reconnectSession(
       hostId: sshSession.hostId,
+      connectionId: sshSession.connectionId,
       providerId: providerId,
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
@@ -13521,16 +13695,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final tool = eligibility.tool!;
     final cwd = window.currentPath?.trim().isNotEmpty ?? false
         ? window.currentPath!.trim()
-        : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+        : (_workingDirectoryPath ?? _projectDirectory ?? '~');
 
+    final origin = acpWindowOrigin(session);
+    bool sameWorkspace() =>
+        !session.isClosing && acpWindowOrigin(session) == origin;
     final requestedGeneration = _nativeAcpNavigationGeneration;
-    bool stillHere() => _isOnNativeAcpLaunch(null, requestedGeneration);
+    bool stillHere() =>
+        sameWorkspace() && _isOnNativeAcpLaunch(null, requestedGeneration);
     final adapterLaunch = await _resolveNativeAdapterLaunch(
       session,
       providerId,
       userIsHere: stillHere,
     );
-    if (!mounted || adapterLaunch == null || adapterLaunch.terminal) {
+    if (!mounted ||
+        adapterLaunch == null ||
+        adapterLaunch.terminal ||
+        !sameWorkspace()) {
       return;
     }
 
@@ -13556,11 +13737,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
     AcpSessionKey? publishedKey;
-    bool userIsHere() => _isOnNativeAcpLaunch(
-      launchGeneration,
-      navigationGeneration,
-      published: publishedKey,
-    );
+    bool userIsHere() =>
+        sameWorkspace() &&
+        _isOnNativeAcpLaunch(
+          launchGeneration,
+          navigationGeneration,
+          published: publishedKey,
+        );
     final manager = ref.read(acpSessionManagerProvider);
     final stopwatch = Stopwatch()..start();
     DiagnosticsLogService.instance.info(
@@ -14787,6 +14970,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final suppressAutomaticReconnect =
         _suppressNextAutomaticReconnectConnectionId == connectionId;
     _suppressNextAutomaticReconnectConnectionId = null;
+    _adoptPromotedProject(_observedSession);
     _rememberMonkeyMuxReconnectTarget(_observedSession);
     _prepareTerminalForLostConnection(_observedSession);
     if (_wasBackgrounded) {
@@ -14886,7 +15070,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   void _handleShellClosed() {
     final connectionId = _connectionId;
-    _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
+    final previousSession = _observedSession ?? _activeSession();
+    _adoptPromotedProject(previousSession);
+    _rememberMonkeyMuxReconnectTarget(previousSession);
     _preserveNativeTargetForReconnect();
     _nativeAcpWindowRequestGeneration++;
     _nativeAcpNavigationGeneration++;
@@ -15088,7 +15274,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         mounted && !_connectionCancelled && generation == _connectGeneration;
     _unconfirmedNotificationReuseConnectionId = null;
     _preserveNativeTargetForReconnect(fallbackToActive: true);
-    _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
+    final previousSession = _observedSession ?? _activeSession();
+    _adoptPromotedProject(previousSession);
+    _rememberMonkeyMuxReconnectTarget(previousSession);
     _nativeAcpWindowRequestGeneration++;
     _nativeAcpLaunchGeneration++;
     _cancelNativeAcpWindowOpen(abandon: true);
@@ -15135,6 +15323,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _isConnecting = false;
       }
     }
+  }
+
+  void _adoptPromotedProject(SshSession? session) {
+    if (_selectedProject != null ||
+        session?.project == null ||
+        widget.openedFromShare ||
+        widget.openedFromLink ||
+        (widget.openedFromNotification &&
+            (!_notificationTargetConfirmed ||
+                _unconfirmedNotificationReuseConnectionId ==
+                    session!.connectionId)) ||
+        _continuationTarget != null) {
+      return;
+    }
+    _selectedProject = _resumedProject(session!);
   }
 
   void _rememberMonkeyMuxReconnectTarget(SshSession? session) {
@@ -15734,30 +15937,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Find',
           action: 'find_in_scrollback',
         ),
-        if (commandMarkCount > 0) ...[
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.terminal_rounded,
-            label: 'Last command',
-            action: 'last_command',
-          ),
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.view_list_rounded,
-            label: commandMarkCount == 1
-                ? 'Command blocks'
-                : 'Command blocks ($commandMarkCount)',
-            action: 'command_blocks',
-          ),
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.history_rounded,
-            label: commandMarkCount == 1
-                ? 'Previous command'
-                : 'Previous command ($commandMarkCount)',
-            action: 'previous_command',
-          ),
-        ],
         _terminalOverflowMenuItem(
           context: context,
           icon: Icons.code_rounded,
@@ -15795,18 +15974,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 : 'Native selection',
             action: 'native_select',
           ),
-        if (_workingDirectoryPath != null)
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.folder_copy_outlined,
-            label: 'Copy current directory',
-            action: 'copy_working_directory',
-          ),
-        _terminalOverflowMenuItem(
+        ..._terminalOutputMenuItems(
           context: context,
-          icon: terminalScrollbackExportIcon(defaultTargetPlatform),
-          label: 'Export scrollback',
-          action: 'export_scrollback',
+          isMobile: isMobile,
+          commandMarkCount: commandMarkCount,
         ),
         _terminalOverflowMenuDivider(context),
       ],
@@ -15836,53 +16007,52 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             _connectionId != null &&
             connectionState == SshConnectionState.connected,
       ),
-      _terminalOverflowMenuItem(
+      _terminalOverflowSubmenuButton(
         context: context,
-        icon: Icons.edit_note_rounded,
-        label: 'Custom instructions',
-        action: 'custom_instructions',
-        enabled:
-            _connectionId != null &&
-            connectionState == SshConnectionState.connected,
+        isMobile: isMobile,
+        icon: Icons.lan_outlined,
+        label: 'Connection',
+        menuChildren: [
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.alt_route_rounded,
+            label: 'Port forwards',
+            action: 'port_forwards',
+            enabled:
+                _connectionId != null &&
+                connectionState == SshConnectionState.connected,
+          ),
+          if (isPortForwardBrowserSupported())
+            _terminalOverflowMenuItem(
+              context: context,
+              icon: Icons.open_in_browser_outlined,
+              label: 'Open forwarded browser',
+              action: 'open_port_forward_browser',
+            ),
+          if (_host == null || !isAppReviewDemoHost(_host!))
+            _terminalOverflowMenuItem(
+              context: context,
+              icon: Icons.key_outlined,
+              label: 'Install authorized key',
+              action: 'install_authorized_key',
+              enabled:
+                  _connectionId != null &&
+                  connectionState == SshConnectionState.connected,
+            ),
+          if (showsDeviceDebugAction)
+            _terminalOverflowSwitchMenuItem(
+              context: context,
+              icon: Icons.bug_report_outlined,
+              label: 'Device debugging',
+              value: deviceDebugController?.state.isActive ?? false,
+              loading: deviceDebugController?.state.isBusy ?? false,
+              action: 'toggle_device_debug',
+              enabled:
+                  deviceDebugController != null &&
+                  connectionState == SshConnectionState.connected,
+            ),
+        ],
       ),
-      _terminalOverflowMenuItem(
-        context: context,
-        icon: Icons.alt_route_rounded,
-        label: 'Port forwards',
-        action: 'port_forwards',
-        enabled:
-            _connectionId != null &&
-            connectionState == SshConnectionState.connected,
-      ),
-      if (isPortForwardBrowserSupported())
-        _terminalOverflowMenuItem(
-          context: context,
-          icon: Icons.open_in_browser_outlined,
-          label: 'Open forwarded browser',
-          action: 'open_port_forward_browser',
-        ),
-      if (_host == null || !isAppReviewDemoHost(_host!))
-        _terminalOverflowMenuItem(
-          context: context,
-          icon: Icons.key_outlined,
-          label: 'Install authorized key',
-          action: 'install_authorized_key',
-          enabled:
-              _connectionId != null &&
-              connectionState == SshConnectionState.connected,
-        ),
-      if (showsDeviceDebugAction)
-        _terminalOverflowSwitchMenuItem(
-          context: context,
-          icon: Icons.bug_report_outlined,
-          label: 'Device debugging',
-          value: deviceDebugController?.state.isActive ?? false,
-          loading: deviceDebugController?.state.isBusy ?? false,
-          action: 'toggle_device_debug',
-          enabled:
-              deviceDebugController != null &&
-              connectionState == SshConnectionState.connected,
-        ),
       _terminalOverflowMenuDivider(context),
       _terminalOverflowSubmenuButton(
         context: context,
@@ -15894,6 +16064,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           hasTerminalInfo: statusChips.isNotEmpty,
           isMobile: isMobile,
           nativeAgentActive: showsNativeAgent,
+          isConnected:
+              _connectionId != null &&
+              connectionState == SshConnectionState.connected,
         ),
       ),
       _terminalOverflowMenuDivider(context),
@@ -17436,8 +17609,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       reason: 'theme_picker',
     );
 
-    // Show option to save to host
+    // Scope the saved appearance to this project, independent of siblings
+    // using the same SSH client.
     if (_host != null) {
+      final project = _selectedProject ?? _activeSession()?.project;
+      final destination = project == null ? 'Host' : 'Project';
       final scaffoldMessenger = ScaffoldMessenger.of(context);
 
       // Clear any existing snackbar first to prevent stacking
@@ -17452,10 +17628,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 FilledButton.tonal(
                   onPressed: () {
                     scaffoldMessenger.hideCurrentSnackBar();
-                    _saveThemeToHost(theme, isDark: isDark);
+                    _saveThemeToHost(theme, isDark: isDark, project: project);
                   },
                   child: Text(
-                    hasHostThemeAccess ? 'Save to Host' : 'Save to Host (Pro)',
+                    hasHostThemeAccess
+                        ? 'Save to $destination'
+                        : 'Save to $destination (Pro)',
                   ),
                 ),
               ],
@@ -17506,6 +17684,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<void> _saveThemeToHost(
     TerminalThemeData theme, {
     required bool isDark,
+    required HostProject? project,
   }) async {
     // The messenger can keep this snackbar alive after the terminal is closed.
     if (!mounted) return;
@@ -17515,15 +17694,37 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       context: context,
       ref: ref,
       feature: MonetizationFeature.hostSpecificThemes,
-      blockedAction: 'Save this theme to the host',
-      blockedOutcome:
-          'Unlock Pro to keep this host on the selected terminal theme.',
+      blockedAction: project == null
+          ? 'Save this theme to the host'
+          : 'Save this theme to the project',
+      blockedOutcome: project == null
+          ? 'Unlock Pro to keep this host on the selected terminal theme.'
+          : 'Unlock Pro to keep this project on the selected terminal theme.',
     );
     if (!hasAccess || !mounted) {
       return;
     }
 
     final hostRepo = ref.read(hostRepositoryProvider);
+    if (project != null) {
+      final saved = await hostRepo.saveProjectTheme(
+        host,
+        project,
+        theme.id,
+        isDark: isDark,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            saved
+                ? 'Theme saved to ${project.name}'
+                : 'The project changed. Reopen it to save the theme.',
+          ),
+        ),
+      );
+      return;
+    }
     final updatedHost = isDark
         ? host.copyWith(terminalThemeDarkId: drift.Value(theme.id))
         : host.copyWith(terminalThemeLightId: drift.Value(theme.id));
@@ -18332,7 +18533,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (muxPath != null && muxPath.isNotEmpty) return muxPath;
     final shellPath = _workingDirectoryPath?.trim();
     if (shellPath != null && shellPath.isNotEmpty) return shellPath;
-    final hostPath = _host?.tmuxWorkingDirectory?.trim();
+    final hostPath = _projectDirectory?.trim();
     if (hostPath != null && hostPath.isNotEmpty) return hostPath;
     return null;
   }
@@ -18717,6 +18918,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final launch = await showAcpNewSessionSheet(
       context,
       initialHostId: hostId,
+      connectionId: session?.connectionId,
       initialWorkingDirectory: paneCwd,
       lockHost: true,
     );

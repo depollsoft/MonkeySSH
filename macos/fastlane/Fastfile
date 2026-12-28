@@ -10,6 +10,11 @@ require_relative '../../scripts/preview_release_notes'
 require_relative '../../scripts/testflight_delivery'
 require_relative '../../scripts/match_git_persistence'
 
+# When App Store Connect answers 500 to a new screenshot, Fastlane waits this many
+# minutes for it to appear anyway, and only then uploads the missing ones again.
+# The default of 20 used up the whole job.
+ENV['SPACESHIP_SCREENSHOT_UPLOAD_TIMEOUT'] ||= '1'
+
 platform :mac do
   before_all do
     setup_ci if ENV['CI'] && RUBY_PLATFORM.include?('darwin')

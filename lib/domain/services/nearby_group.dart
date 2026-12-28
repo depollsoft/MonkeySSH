@@ -4,23 +4,35 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:async/async.dart';
+import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 
 import '../models/initial_sync.dart';
+import 'nearby_pro.dart';
 import 'sync_snapshot.dart';
 
 /// Group secret transferred privately between trusted devices. A fresh
 /// advertisement hides the group identity from passive discovery browsers.
 class NearbyGroup {
   /// Parses the exact QR payload, rejecting passwords and other QR formats.
-  NearbyGroup(String code) : _key = _parse(code), previewOnly = false;
+  NearbyGroup(String code, {this.pro})
+    : _key = _parse(code),
+      previewOnly = false;
 
   /// An unpaired reader can request a snapshot but never offer its library.
-  NearbyGroup.preview(String code) : _key = _parse(code), previewOnly = true;
+  NearbyGroup.preview(String code, {this.pro})
+    : _key = _parse(code),
+      previewOnly = true;
+
+  /// Purchase sharing is negotiated independently of the library schema.
+  final NearbyProExchange? pro;
 
   /// Preview readers browse existing members without advertising themselves.
   final bool previewOnly;
+
+  /// Version 2 includes the ordered host project list in startup settings.
+  static const currentSchemaVersion = 2;
 
   static const _prefix = 'monkeyssh-nearby-v1:';
   final Uint8List _key;
@@ -128,8 +140,9 @@ class NearbyGroup {
     required bool Function() active,
     void Function()? onAuthenticated,
     void Function()? onPreview,
+    void Function()? onPaused,
     void Function(Object)? onPreviewFailure,
-    int schemaVersion = 1,
+    int schemaVersion = currentSchemaVersion,
     Duration proofTimeout = const Duration(seconds: 4),
   }) async {
     final input = ChunkedStreamReader<int>(socket);
@@ -191,9 +204,14 @@ class NearbyGroup {
       // Bump the schema before changing portable columns or merge units.
       // Neither side reads credentials until the peer proves membership
       // and confirms it understands the complete library.
+      // A peer can send its remaining lifetimes as soon as it sees our
+      // proof. Include time spent receiving and processing its proof.
+      final proofStarted = clock.now();
       await send('proof', {
         'schema': schemaVersion,
         if (previewOnly) 'preview': true,
+        // Stay within the original 64-byte proof, including AEAD overhead.
+        if (pro != null) 'p': 1,
       });
       final proof = await receive('proof');
       check();
@@ -206,6 +224,38 @@ class NearbyGroup {
       // Alternate the large frames so simultaneous flushes can't deadlock.
       if (initiator ? peerPreview : previewOnly) {
         throw const SyncSchemaMismatch();
+      }
+      // Exchange small source maps even when both libraries are paused.
+      // Neither side reads credentials until both confirm current access.
+      final sharing = pro;
+      NearbyProSources? previewSources;
+      if (sharing != null && proof['p'] == 1) {
+        final sources = previewOnly ? NearbyProSources() : await sharing.read();
+        await send('sources', sources.toWire(clock.now()));
+        final incoming = NearbyProSources.fromWire(
+          await receive('sources', limit: 16384),
+          proofStarted,
+        );
+        check();
+        if (previewOnly) {
+          previewSources = incoming;
+        } else if (!peerPreview) {
+          await sharing.receive(incoming);
+        }
+        final allowed =
+            sharing.allowed() ||
+            (previewOnly && incoming.sharedUntil() != null);
+        await send('access', {'ready': allowed});
+        final remoteAccess = await receive('access');
+        if (!allowed || remoteAccess['ready'] != true) {
+          if (previewOnly) await sharing.receive(incoming.withdrawals);
+          onPaused?.call();
+          return;
+        }
+      } else if (sharing != null && !sharing.allowed()) {
+        // Legacy clients cannot refresh access.
+        onPaused?.call();
+        return;
       }
       // Keep the empty frame compatible with older group members. Even a
       // peer that ignores the optional flag has no local edits to apply.
@@ -260,6 +310,7 @@ class NearbyGroup {
       // At the sampling deadline only fully acknowledged replies count.
       if (previewOnly) {
         check();
+        if (previewSources != null) await sharing!.receive(previewSources);
         await accept(theirs);
       }
     } finally {

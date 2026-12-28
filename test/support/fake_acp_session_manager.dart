@@ -213,6 +213,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<({String key, bool resetAttempts})> retryReconnectCalls = [];
   bool retryReconnectResult = true;
   final List<({int hostId, String providerId, String cwd})> starts = [];
+  final startConnectionIds = <int?>[];
 
   /// Handed out by [takeReturnedPrompts], by session key value.
   final Map<String, List<List<AcpContentBlock>>> returnedPrompts =
@@ -951,6 +952,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     required int hostId,
     required String providerId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -969,6 +971,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
             ? AcpPermissionPolicy.yolo
             : AcpPermissionPolicy.ask);
     starts.add((hostId: hostId, providerId: providerId, cwd: cwd));
+    startConnectionIds.add(connectionId);
     startLaunchOverrides.add(launchCommandOverride);
     startPermissionPolicies.add(resolvedPolicy);
     startAutoApprovePermissions.add(resolvedPolicy == AcpPermissionPolicy.yolo);
@@ -1013,6 +1016,13 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   /// Outcomes of deferred Continue handoffs in the test.
   final resumeDecisions = <bool>[];
+  final reconnectConnectionIds = <int?>[];
+  final windowBindings = <(AcpSessionKey, int)>[];
+
+  @override
+  void bindWindowConnection(AcpSessionKey key, int connectionId) {
+    windowBindings.add((key, connectionId));
+  }
 
   @override
   Future<AcpSessionLaunchResult> reconnectSession({
@@ -1021,6 +1031,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     required String bridgeId,
     required String acpSessionId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -1038,6 +1049,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool Function()? stillWanted,
   }) async {
+    reconnectConnectionIds.add(connectionId);
     reconnectPermissionPolicies.add(
       permissionPolicy ??
           (autoApprovePermissions

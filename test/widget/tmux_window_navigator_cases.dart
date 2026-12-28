@@ -24,6 +24,7 @@ import 'package:monkeyssh/domain/models/agent_usage_rings.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
@@ -3328,6 +3329,74 @@ void registerTmuxWindowNavigatorTests() {
           },
         );
 
+        for (final inBar in [true, false]) {
+          testWidgets(
+            'project windows exclude another workspace on the same host (bar=$inBar)',
+            (tester) async {
+              session =
+                  _navigatorSession(
+                      project: const HostProject(
+                        name: 'main',
+                        directory: '/src',
+                      ),
+                    )
+                    ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+                    ..remoteMuxSessionName = 'main';
+              // Two chats can use the same directory. Only the server window
+              // identifies which workspace owns a conversation.
+              final local = fakeAcpSession(title: 'Local task');
+              final other = fakeAcpSession(
+                key: fakeAcpKey(bridgeId: 'other', acpSessionId: 'other'),
+                title: 'Sibling task',
+              );
+              final manager = FakeAcpSessionManager(sessions: [local, other]);
+              final chat = TmuxWindow(
+                index: 1,
+                id: '@2',
+                name: 'native',
+                isActive: false,
+                nativeAcpBridgeId: local.key.bridgeId,
+                nativeAcpProviderId: local.key.providerId,
+              );
+              final windows = [shell, chat];
+              if (inBar) {
+                addTearDown(manager.dispose);
+                await pumpBar(
+                  tester,
+                  activeMuxBackend: RemoteMuxBackend.monkeyMux,
+                  acpManager: manager,
+                  initialWindows: windows,
+                );
+              } else {
+                when(() => tmuxService.watchWindowChanges(session, 'main'))
+                    .thenAnswer(
+                      (_) => const Stream<TmuxWindowChangeEvent>.empty(),
+                    );
+                when(() => tmuxService.listWindows(session, 'main'))
+                    .thenAnswer((_) async => windows);
+                await pumpNavigatorHost(
+                  tester,
+                  tmuxSessionName: 'main',
+                  remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+                  acpManager: manager,
+                );
+                await tester.tap(find.text('Open'));
+                await tester.pumpAndSettle();
+              }
+              expect(find.text('Local task'), findsWidgets);
+              expect(find.text('Sibling task'), findsNothing);
+              if (inBar) {
+                await show(tester, []);
+                expect(find.text('Local task'), findsNothing);
+                await show(tester, [chat]);
+                expect(find.text('Local task'), findsWidgets);
+              }
+              await tester.pumpWidget(const SizedBox.shrink());
+              await tester.pumpAndSettle();
+            },
+          );
+        }
+
         testWidgets('native handle keeps one label through restore retries', (
           tester,
         ) async {
@@ -5975,7 +6044,9 @@ Widget _pickerHost(Future<void> Function(BuildContext) open) => MaterialApp(
   ),
 );
 
-SshSession _navigatorSession() => SshSession(
+SshSession _navigatorSession({HostProject? project}) => SshSession(
+  project: project,
+  projectBackend: project == null ? null : RemoteMuxBackend.monkeyMux,
   connectionId: 1,
   hostId: 1,
   client: MockSshClient(),

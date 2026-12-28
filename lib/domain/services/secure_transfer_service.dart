@@ -16,6 +16,7 @@ import '../../data/repositories/snippet_repository.dart';
 import '../models/acp_provider.dart';
 import '../models/auto_connect_command.dart';
 import '../models/host_cli_launch_preferences.dart';
+import '../models/host_project.dart';
 import '../models/port_forward_type.dart';
 import '../models/snippet_key_tokens.dart';
 import 'diagnostics_log_service.dart';
@@ -246,6 +247,22 @@ class SecureTransferService {
     SettingKeys.sftpBrowserFilters,
   };
 
+  // An archive cannot make its recipient a purchase source. Keep this
+  // installation's own store state when replacing the library.
+  static const _billingSettings = {
+    SettingKeys.monetizationProUnlocked,
+    SettingKeys.monetizationDebugUnlocked,
+    SettingKeys.monetizationActiveProductId,
+    SettingKeys.monetizationActiveOfferId,
+    SettingKeys.monetizationEntitlementUpdatedAt,
+  };
+
+  static const _preservedSettings = {
+    ..._billingSettings,
+    SettingKeys.desktopAutoUpdate,
+    SettingKeys.desktopLastUpdateCheck,
+  };
+
   /// Settings that stay on this device and never travel. The MonkeyMux offer
   /// list belongs to this device's onboarding, and its host ids would point
   /// at other hosts elsewhere. Agent forwarding hands a host this phone's
@@ -254,6 +271,8 @@ class SecureTransferService {
   /// exist on this device. Extended keyboard visibility depends on the
   /// device's own keyboard and form factor.
   static const _deviceLocalSettingsKeys = {
+    ..._preservedSettings,
+    SettingKeys.nearbyProSources,
     SettingKeys.nearbySyncKey,
     SettingKeys.nearbySyncState,
     monkeyMuxOfferPendingSettingKey,
@@ -702,6 +721,10 @@ class SecureTransferService {
           }
         }
       });
+      if (mode == MigrationImportMode.replace) {
+        // The old keys were deleted without going through the repository.
+        _keyRepository.clearDecryptionCache();
+      }
       await _notifyHostsChanged();
       _diagnosticsLogger.info(
         'secure_transfer',
@@ -910,6 +933,13 @@ class SecureTransferService {
     terminalFontFamily: Value(_optionalString(item['terminalFontFamily'])),
     tmuxSessionName: Value(_optionalString(item['tmuxSessionName'])),
     tmuxWorkingDirectory: Value(_optionalString(item['tmuxWorkingDirectory'])),
+    projectDirectories: Value(
+      canonicalHostProjects(
+        _optionalString(
+          item['projectDirectories'] ?? item['monkeyMuxProjects'],
+        ),
+      ),
+    ),
     remoteMuxBackend: Value(_optionalString(item['remoteMuxBackend'])),
     autoConnectCommand: Value(autoConnectCommand),
     autoConnectSnippetId: Value(snippetId),
@@ -1270,7 +1300,9 @@ class SecureTransferService {
         ? await _settingsService.getString(SettingKeys.showKeyboardToolbar)
         : null;
     if (clearExisting) {
-      await _db.customStatement('DELETE FROM settings');
+      await (_db.delete(
+        _db.settings,
+      )..where((row) => row.key.isNotIn(_preservedSettings))).go();
     }
     if (localShowKeyboardToolbar != null) {
       await _db

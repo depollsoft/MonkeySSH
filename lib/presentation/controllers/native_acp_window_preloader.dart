@@ -743,6 +743,7 @@ class NativeAcpWindowPreloader {
       try {
         result = await _manager.reconnectSession(
           hostId: hostId,
+          connectionId: connectionId,
           providerId: providerId,
           bridgeId: bridgeId,
           acpSessionId: acpSessionId,

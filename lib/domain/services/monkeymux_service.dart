@@ -774,7 +774,7 @@ String buildMonkeyMuxAttachCommand({
       '--command',
       _monkeyMuxQuoteArg(launchCommand.trim(), windows: windows),
     ],
-    _monkeyMuxQuoteArg(sessionName, windows: windows),
+    _monkeyMuxWorkspaceArg(sessionName, windows: windows),
   ];
   return _helperCommand(
     executablePath,
@@ -2516,6 +2516,30 @@ class MonkeyMuxService
     return name == null || name.isEmpty ? null : name;
   }
 
+  /// The control connection that can carry this chat. During shell startup
+  /// the navigator may already be watching a workspace. Only use a live
+  /// channel that listed this exact bridge on this session, without claiming
+  /// that the terminal has attached to that workspace.
+  static String? acpStreamWorkspaceName(SshSession session, String bridgeId) {
+    final attached = workspaceName(session);
+    if (attached != null) return attached;
+    for (final state in _states.values) {
+      final observer = state.observer;
+      if (observer == null ||
+          !identical(observer.session, session) ||
+          !observer.isControlChannelReady ||
+          !(observer.connectionStatus?.supportsAcpStreams ?? false)) {
+        continue;
+      }
+      final windows = observer._statusWindows;
+      if (windows != null &&
+          windows.any((w) => w.nativeAcpBridgeId == bridgeId)) {
+        return observer.sessionName;
+      }
+    }
+    return null;
+  }
+
   /// Whether native chats on [session] attach over its workspace control
   /// connection, as far as its server has said yet. Each other chat needs an
   /// SSH channel of its own.
@@ -2530,8 +2554,8 @@ class MonkeyMuxService
 
   /// Opens [bridgeId] over [session]'s workspace control connection.
   ///
-  /// Returns `null` when [session] has no MonkeyMux workspace or its server
-  /// cannot relay bridge streams, so the caller attaches over SSH instead.
+  /// Returns `null` when no attached or watching workspace can relay this
+  /// bridge, so the caller attaches over SSH instead.
   ///
   /// The decision uses the hello of the control connection the stream will
   /// travel on. Other connections can reach a different server: an upgrade
@@ -2544,7 +2568,7 @@ class MonkeyMuxService
     String bridgeId, {
     String? installedVersion,
   }) async {
-    final workspace = workspaceName(session);
+    final workspace = acpStreamWorkspaceName(session, bridgeId);
     if (workspace == null || isAppReviewDemoSession(session)) return null;
     final key = _MonkeyMuxWatchKey(session.connectionId, workspace);
     final state = _stateFor(key);
@@ -3564,7 +3588,7 @@ class MonkeyMuxService
         r'[ -x "$helper" ] || continue; '
         '$monkeyMuxCheckDiscoveredMacHelper'
         r'"$helper" control --json '
-        '${shellEscapePosix(sessionName)}'
+        '${_monkeyMuxWorkspaceArg(sessionName, windows: false)}'
         ' 2>/dev/null && exit 0; done; exit 1';
     try {
       final status = await session.runQueuedExec(
@@ -6235,6 +6259,14 @@ String _windowsQuoteArg(String value) {
   return buffer.toString();
 }
 
+// Shell quoting preserves a single argument, but Go's flag parser still
+// treats a leading hyphen as an option. End option parsing for those names
+// on both attach and control, including workspaces saved on older clients.
+String _monkeyMuxWorkspaceArg(String name, {required bool windows}) {
+  final quoted = _monkeyMuxQuoteArg(name, windows: windows);
+  return name.startsWith('-') ? '-- $quoted' : quoted;
+}
+
 /// Builds the `<helper> control --json <session>` command for an installation,
 /// quoting for the installed platform's shell.
 String _buildMonkeyMuxControlCommand(
@@ -6244,7 +6276,7 @@ String _buildMonkeyMuxControlCommand(
   final windows = installation.isWindows;
   return _helperCommand(
     installation.executablePath,
-    'control --json ${_monkeyMuxQuoteArg(sessionName, windows: windows)}',
+    'control --json ${_monkeyMuxWorkspaceArg(sessionName, windows: windows)}',
     windows: windows,
   );
 }

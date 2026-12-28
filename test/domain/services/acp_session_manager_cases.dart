@@ -28,6 +28,7 @@ import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
 import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
@@ -803,6 +804,8 @@ class _FakeConnector
 
   final List<String> startedBridges = <String>[];
 
+  final startConnectionIds = <int?>[];
+
   /// The session each bridge start named, in order.
   final List<String?> startResumeSessionIds = <String?>[];
 
@@ -886,11 +889,13 @@ class _FakeConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
     bool Function()? cancelled,
   }) async {
     if (startError case final error?) throw error;
+    startConnectionIds.add(origin?.connectionId);
     startResumeSessionIds.add(resumeSessionId);
     if (resumeSessionId != null) {
       if (bridgeRunningSession?.call(resumeSessionId) case final running?) {
@@ -1111,8 +1116,20 @@ void registerDomainServicesAcpSessionManagerTests() {
     late AcpSessionManager manager;
     var isPro = false;
 
-    AcpSessionManager buildManager() => AcpSessionManager(
+    late String activeWorkspace;
+    AcpWindowOrigin windowOrigin(int id) => (
+      connectionId: id,
+      backend: RemoteMuxBackend.monkeyMux,
+      workspace: activeWorkspace,
+      projectIdentity: 'work-id',
+    );
+
+    AcpSessionManager buildManager({int? owner}) => AcpSessionManager(
       connector: connector,
+      windowOrigin: windowOrigin,
+      ownsWindow: (origin, key) =>
+          origin.connectionId == owner &&
+          connector.availableBridges.contains(key.bridgeId),
       recentSessions: recentSessions,
       isProUnlocked: () => isPro,
       diagnostics: const NoopDiagnosticsLogger(),
@@ -1128,6 +1145,7 @@ void registerDomainServicesAcpSessionManagerTests() {
     }) {
       final built = AcpSessionManager(
         connector: custom,
+        windowOrigin: windowOrigin,
         streamCoalesceInterval: streamCoalesceInterval,
         abandonedLoadQuietLimit: abandonedLoadQuietLimit,
         catchUpStep: catchUpStep,
@@ -1146,6 +1164,7 @@ void registerDomainServicesAcpSessionManagerTests() {
       settings = SettingsService(database);
       recentSessions = AcpRecentSessionsService(settings);
       connector = _FakeConnector();
+      activeWorkspace = 'work';
       isPro = false;
       manager = buildManager();
     });
@@ -1164,6 +1183,177 @@ void registerDomainServicesAcpSessionManagerTests() {
       expect(result, isA<AcpSessionLaunchStarted>());
       return (result as AcpSessionLaunchStarted).key;
     }
+
+    test(
+      'project launches keep the connection for new and resumed chats',
+      () async {
+        isPro = true;
+        await manager.startNewSession(
+          hostId: 1,
+          connectionId: 22,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+          providerLabelOverride: 'Work',
+        );
+        await manager.resumeProviderSession(
+          hostId: 1,
+          connectionId: 33,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          acpSessionId: 'existing',
+          cwd: '/repo',
+        );
+        expect(connector.startConnectionIds, [22, 33]);
+      },
+    );
+
+    for (final mux in [true, false]) {
+      for (final expired in [true, false]) {
+        test(
+          'reopening a project updates a detached chat (mux=$mux, expired=$expired)',
+          () async {
+            await manager.dispose();
+            var removed = false;
+            manager = AcpSessionManager(
+              connector: connector,
+              windowOrigin: (id) => id == 11 && removed
+                  ? null
+                  : (
+                      connectionId: id,
+                      backend: mux ? RemoteMuxBackend.monkeyMux : null,
+                      workspace: mux ? 'work' : null,
+                      projectIdentity: 'work-id',
+                    ),
+              ownsWindow: (_, _) => false,
+              recentSessions: recentSessions,
+              isProUnlocked: () => true,
+              diagnostics: const NoopDiagnosticsLogger(),
+            );
+            final started = await manager.startNewSession(
+              hostId: 1,
+              connectionId: 11,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              cwd: '/repo',
+            );
+            final key = (started as AcpSessionLaunchStarted).key;
+            await manager.detachSession(key);
+            removed = true;
+            if (expired) connector.availableBridges.clear();
+            final result = await manager.reconnectSession(
+              hostId: key.hostId,
+              connectionId: 22,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              cwd: '/repo',
+            );
+            if (mux && !expired) {
+              // Even a matching project cannot claim another running bridge
+              // without its confirmed native window.
+              expect(result, isA<AcpSessionLaunchFailed>());
+              expect(connector.stoppedBridges, isEmpty);
+              return;
+            }
+            expect(result, isA<AcpSessionLaunchStarted>());
+            if (!expired) {
+              expect(
+                await manager.restartAfterSignIn(key),
+                isA<AcpSessionLaunchStarted>(),
+              );
+            }
+            expect(connector.startConnectionIds, [11, 22]);
+          },
+        );
+      }
+    }
+
+    test('ordinary MonkeyMux reconnect accepts a detached chat without a native window', () async {
+      await manager.dispose();
+      manager = AcpSessionManager(
+        connector: connector,
+        windowOrigin: (id) => (
+          connectionId: id,
+          backend: RemoteMuxBackend.monkeyMux,
+          workspace: 'ordinary',
+          projectIdentity: null,
+        ),
+        ownsWindow: (_, _) => false,
+        recentSessions: recentSessions,
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      final key = await startCopilot();
+      await manager.detachSession(key);
+      final result = await manager.reconnectSession(
+        hostId: key.hostId,
+        connectionId: 22,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/repo',
+      );
+      expect(result, isA<AcpSessionLaunchStarted>());
+      expect(
+        await manager.restartAfterSignIn(key),
+        isA<AcpSessionLaunchStarted>(),
+      );
+      expect(connector.startConnectionIds, [null, 22]);
+    });
+
+    for (final tracked in [false, true]) {
+      test(
+        'project window reconnect binds its live connection (tracked=$tracked)',
+        () async {
+          await manager.dispose();
+          manager = buildManager(owner: 22);
+          final started = await manager.startNewSession(
+            hostId: 1,
+            connectionId: 11,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/repo',
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+          await manager.detachSession(key);
+          if (!tracked) {
+            await manager.dispose();
+            manager = buildManager(owner: 22);
+          }
+          final reconnected = await manager.reconnectSession(
+            hostId: key.hostId,
+            connectionId: 22,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+          );
+          expect(reconnected, isA<AcpSessionLaunchStarted>());
+          // A different project's terminal cannot take ownership of a chat.
+          manager.bindWindowConnection(key, 33);
+          final restarted = await manager.restartAfterSignIn(key);
+          expect(restarted, isA<AcpSessionLaunchStarted>());
+          expect(connector.startConnectionIds, [11, 22]);
+        },
+      );
+    }
+
+    test(
+      'project window reconnect rebinds a live chat only to its owner',
+      () async {
+        await manager.dispose();
+        manager = buildManager(owner: 22);
+        final session = await manager.startNewSession(
+          hostId: 1,
+          connectionId: 11,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/repo',
+        );
+        final key = (session as AcpSessionLaunchStarted).key;
+        manager
+          ..bindWindowConnection(key, 22)
+          ..bindWindowConnection(key, 33);
+        await manager.restartAfterSignIn(key);
+        expect(connector.startConnectionIds, [11, 22]);
+      },
+    );
 
     test(
       'restarts the agent on a fresh bridge after a terminal sign-in',
@@ -10586,6 +10776,43 @@ void registerDomainServicesAcpSessionManagerTests() {
         });
 
         test(
+          'project retry after a failed reattach rejects a workspace switch',
+          () async {
+            await manager.dispose();
+            connector = _FakeConnector(
+              serverFactory: (_, id) =>
+                  _FakeAcpServer(rejectInitialize: id == 'restored'),
+            )..availableBridges.add('restored');
+            manager = buildManager(owner: 22);
+            final result = await manager.reconnectSession(
+              hostId: 1,
+              connectionId: 22,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              bridgeId: 'restored',
+              acpSessionId: 'session',
+              cwd: '/repo',
+              restoredWindow: true,
+              onSessionPublished: (_) {},
+            );
+            final key = (result as AcpSessionLaunchFailed).key!;
+            expect(manager.setupFailure(key), isNotNull);
+            connector.availableBridges.clear();
+            activeWorkspace = 'other';
+            expect(
+              await manager.retrySetup(key),
+              isA<AcpSessionLaunchFailed>(),
+            );
+            expect(connector.startedBridges, isEmpty);
+            activeWorkspace = 'work';
+            expect(
+              await manager.retrySetup(key),
+              isA<AcpSessionLaunchStarted>(),
+            );
+            expect(connector.startConnectionIds, [22]);
+          },
+        );
+
+        test(
           'a retry on a cold restored bridge still checks the lock',
           () async {
             final custom = _FakeConnector(
@@ -10912,6 +11139,53 @@ void registerDomainServicesAcpSessionManagerTests() {
               startedAt: DateTime(2026),
               nextSequence: 1,
             );
+
+        for (final resume in [false, true]) {
+          for (final queued in [false, true]) {
+            test(
+              'project switch vetoes replacement stops (resume=$resume, queued=$queued)',
+              () async {
+                isPro = true;
+                final gate = heldGate();
+                final (target, remote, first) = await restoredWithHeldLoad(
+                  gate,
+                );
+                final loading = reconnect(target, first, background: true);
+                await _pump();
+                expect(
+                  remote.servers[first.bridgeId]!.loadRequests,
+                  hasLength(1),
+                );
+                final before = remote.startedBridges.length;
+                final launch = resume
+                    ? target.reconnectSession(
+                        hostId: 1,
+                        connectionId: 22,
+                        providerId: first.providerId,
+                        bridgeId: 'gone',
+                        acpSessionId: 'other-session',
+                        cwd: '/repo',
+                        replace: [first],
+                      )
+                    : target.startNewSession(
+                        hostId: 1,
+                        connectionId: 22,
+                        providerId: first.providerId,
+                        cwd: '/repo',
+                        replace: [first],
+                      );
+                if (queued) await _pump();
+                activeWorkspace = 'other';
+                gate.complete();
+                await loading;
+                expect(await launch, isA<AcpSessionLaunchFailed>());
+                expect(remote.stoppedBridges, isEmpty);
+                expect(target.liveSessionKeyValues, {first.value});
+                expect(remote.startedBridges, hasLength(before));
+              },
+            );
+          }
+        }
 
         test('a revoked foreground share cannot stop a live chat to resume another', () async {
           final key = await startCopilot();
@@ -12646,6 +12920,135 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(recents.map((recent) => recent.key), contains(joined));
         expect(recents.map((recent) => recent.key), isNot(contains(key)));
       });
+
+      for (final joined in [false, true]) {
+        test(
+          'project window reconnect refuses a sibling bridge (joined=$joined)',
+          () async {
+            await manager.dispose();
+            manager = buildManager(owner: 11);
+            const bridge = 'bridge-theirs';
+            connector
+              ..availableBridges.add(bridge)
+              ..bridgeRunningSession = (_) => bridge;
+            final result = joined
+                ? await manager.resumeProviderSession(
+                    hostId: 1,
+                    connectionId: 22,
+                    providerId: AcpBuiltinProviderIds.copilotCli,
+                    acpSessionId: 'theirs',
+                    cwd: '/repo',
+                  )
+                : await manager.reconnectSession(
+                    hostId: 1,
+                    connectionId: 22,
+                    providerId: AcpBuiltinProviderIds.copilotCli,
+                    acpSessionId: 'theirs',
+                    bridgeId: bridge,
+                    cwd: '/repo',
+                  );
+            expect(result, isA<AcpSessionLaunchFailed>());
+            expect(manager.state.sessions, isEmpty);
+            expect(connector.connectTakeOvers, isEmpty);
+            expect(connector.stoppedBridges, isEmpty);
+          },
+        );
+      }
+
+      for (final expired in [false, true]) {
+        for (final target in ['sibling', 'owned', 'fresh']) {
+          test(
+            'project resume protects replacement candidates (expired=$expired, target=$target)',
+            () async {
+              await manager.dispose();
+              manager = buildManager(owner: target == 'sibling' ? 11 : 22);
+              final first = await startCopilot();
+              if (target != 'fresh') {
+                connector
+                  ..availableBridges.add('running')
+                  ..bridgeRunningSession = (_) => 'running';
+              }
+              final result = expired
+                  ? await manager.reconnectSession(
+                      hostId: 1,
+                      connectionId: 22,
+                      providerId: first.providerId,
+                      bridgeId: 'gone',
+                      acpSessionId: 'second',
+                      cwd: '/repo',
+                      replace: [first],
+                    )
+                  : await manager.resumeProviderSession(
+                      hostId: 1,
+                      connectionId: 22,
+                      providerId: first.providerId,
+                      acpSessionId: 'second',
+                      cwd: '/repo',
+                      replace: [first],
+                    );
+              if (target == 'sibling') {
+                expect(result, isA<AcpSessionLaunchFailed>());
+                expect(connector.stoppedBridges, isEmpty);
+                expect(manager.liveSessionKeyValues, {first.value});
+              } else {
+                expect(result, isA<AcpSessionLaunchStarted>());
+                expect(connector.stoppedBridges, [first.bridgeId]);
+                expect(manager.liveSessionKeyValues, {
+                  (result as AcpSessionLaunchStarted).key.value,
+                });
+              }
+            },
+          );
+        }
+      }
+
+      test('project resume protects a live chat if a fresh bridge outlives its workspace', () async {
+        final first = await startCopilot();
+        final gate = Completer<void>();
+        connector.startGate = gate.future;
+        final pending = manager.resumeProviderSession(
+          hostId: 1,
+          connectionId: 22,
+          providerId: first.providerId,
+          acpSessionId: 'second',
+          cwd: '/repo',
+          replace: [first],
+        );
+        await _pump();
+        expect(connector.startedBridges, hasLength(2));
+        expect(connector.stoppedBridges, isEmpty);
+        activeWorkspace = 'other';
+        gate.complete();
+        expect(await pending, isA<AcpSessionLaunchFailed>());
+        expect(connector.askedToStopIfUnattached, [
+          connector.startedBridges.last,
+        ]);
+        expect(connector.stoppedBridges, [connector.startedBridges.last]);
+        expect(manager.liveSessionKeyValues, {first.value});
+      });
+
+      test(
+        'project window reconnect preserves a joined bridge connection',
+        () async {
+          await manager.dispose();
+          manager = buildManager(owner: 22);
+          const bridge = 'bridge-theirs';
+          connector
+            ..availableBridges.add(bridge)
+            ..bridgeRunningSession = (_) => bridge;
+          final result = await manager.resumeProviderSession(
+            hostId: 1,
+            connectionId: 22,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            acpSessionId: 'theirs',
+            cwd: '/repo',
+          );
+          final joined = (result as AcpSessionLaunchStarted).key;
+          connector.bridgeRunningSession = null;
+          await manager.restartAfterSignIn(joined);
+          expect(connector.startConnectionIds, [22, 22]);
+        },
+      );
 
       test('a session that fails to open on another device\'s agent leaves '
           'that agent running', () async {

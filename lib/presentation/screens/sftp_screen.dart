@@ -21,6 +21,7 @@ import 'package:video_player/video_player.dart';
 
 import '../../app/theme.dart';
 import '../../data/repositories/host_repository.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/android_saf_export_service.dart';
@@ -45,6 +46,7 @@ import '../widgets/connection_preview_snippet.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/full_screen_video.dart';
+import '../widgets/host_projects.dart';
 import '../widgets/image_viewer_screen.dart';
 import '../widgets/incoming_share.dart';
 import '../widgets/markdown_document_view.dart';
@@ -2354,6 +2356,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     SftpName file, {
     void Function(VoidCallback action)? onChoose,
   }) {
+    final folder = file.attr.isDirectory
+        ? joinRemotePath(_currentPath, file.filename)
+        : null;
     // A document can present the same menu and defer the chosen operation
     // until its unsaved-changes guard has allowed the route to close.
     void choose(BuildContext sheet, VoidCallback action) {
@@ -2387,6 +2392,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                 title: const Text('Info'),
                 onTap: () => choose(context, () => _showFileInfo(file)),
               ),
+              if (folder != null && _movingFiles == null && !_batchRunning)
+                ListTile(
+                  leading: const Icon(Icons.create_new_folder_outlined),
+                  title: const Text('Add as project'),
+                  onTap: () => choose(
+                    context,
+                    () => unawaited(_addFolderProject(folder)),
+                  ),
+                ),
               if (!file.attr.isDirectory &&
                   _movingFiles == null &&
                   !_batchRunning)
@@ -2482,6 +2496,81 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _addFolderProject(String path) async {
+    final id = _connectionId;
+    if (id == null) return;
+    final session = ref.read(activeSessionsProvider.notifier).getSession(id);
+    final hosts = ref.read(hostRepositoryProvider);
+    try {
+      final host = await hosts.getById(widget.hostId);
+      if (!mounted) return;
+      if (host == null ||
+          session == null ||
+          session.hostId != host.id ||
+          (session.connectedHostIdentity != null &&
+              session.connectedHostIdentity !=
+                  computeOpenHostRestoreIdentity(host))) {
+        _showMessage('Reconnect to the saved host to add a project.');
+        return;
+      }
+      if (!host.supportsProjects) {
+        _showMessage(
+          'Choose Plain SSH, tmux or MonkeyMux in Edit Host to add projects.',
+        );
+        return;
+      }
+      final folder = remoteShellPathForSftpPath(
+        path,
+        windows: session.remoteIsWindows,
+      );
+      if (folder.trim() != folder || validateProjectDirectory(folder) != null) {
+        _showMessage('This folder name cannot be used as a project directory.');
+        return;
+      }
+      final projects = decodeHostProjects(host.projectDirectories);
+      if (host.tmuxWorkingDirectory?.trim() == folder ||
+          projects.any((project) => project.directory == folder)) {
+        _showMessage('This folder is already a project on this host.');
+        return;
+      }
+      final result = await showHostProjectEditor(
+        context,
+        backend: host.projectBackend,
+        folder: folder,
+        taken: [
+          if (host.tmuxSessionName case final name?) name.trim(),
+          for (final project in projects) project.name,
+        ],
+      );
+      if (!mounted || result?.project == null) return;
+      final project = result!.project!;
+      final sessions = ref.read(activeSessionsProvider.notifier);
+      final useHostThemeOverrides =
+          (ref.read(monetizationStateProvider).asData?.value ??
+                  ref.read(monetizationServiceProvider).currentState)
+              .allowsFeature(MonetizationFeature.hostSpecificThemes);
+      final added = await hosts.addProject(host, project);
+      if (added) {
+        final updated = await hosts.getById(host.id);
+        if (updated != null) {
+          sessions.syncHostProjects(
+            updated,
+            useHostThemeOverrides: useHostThemeOverrides,
+            preferredConnectionId: id,
+          );
+        }
+      }
+      if (!mounted) return;
+      _showMessage(
+        added
+            ? 'Added ${project.name} to ${host.label}'
+            : 'The host or its projects changed. Try adding the folder again.',
+      );
+    } on Exception {
+      _showMessage('Could not save the project. Try again.');
+    }
   }
 
   void _showFileInfo(SftpName file) {
@@ -2700,7 +2789,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     // let it replace a link that points nowhere.
     final taken = onlyCaseDiffers
         ? (await sftp.listdir(directory)).any((entry) => entry.filename == to)
-        : await _remoteEntryExists(sftp, target);
+        : await RemoteFileService.exists(sftp, target);
     if (taken) return false;
     try {
       await sftp.renameNoReplace(source, target);
@@ -3265,6 +3354,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     final destinationDirectory = _currentPath;
+    final links = [
+      for (final entry in _files)
+        if (entry.attr.isSymbolicLink) entry.filename,
+    ];
     final telemetryService = ref.read(telemetryServiceProvider);
     final remoteFileService = ref.read(remoteFileServiceProvider);
     late final List<PlatformFile> result;
@@ -3333,54 +3426,27 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     _beginBatch(progress);
     final SftpBatchReport report;
     try {
-      // A failure stops the batch: the rest usually fail the same way, and a
-      // dropped connection would otherwise report every file separately.
-      report = await runSftpBatch<PlatformFile>(
-        items: selectedFiles,
-        nameOf: (file) => file.name,
+      report = await uploadSftpFiles(
+        sftp: sftp,
+        service: remoteFileService,
+        files: selectedFiles,
+        destination: destinationDirectory,
         progress: progress,
-        stopOnFailure: true,
-        stoppedDetail: 'Not uploaded',
-        run: (file, index) async {
-          int? totalBytes;
-          try {
-            totalBytes = await file.length();
-          } on Exception {
-            // Progress falls back to counting files.
-          }
-          progress.start(index, file.name, totalBytes: totalBytes);
-          final remotePath = joinRemotePath(destinationDirectory, file.name);
-          final existed = await _remoteEntryExists(sftp, remotePath);
-          progress.throwIfCancelled();
-          // Once a replacement starts, finish publishing it before stopping
-          // the batch. The service owns the staged file and its cleanup.
-          if (existed) progress.finishCurrentItem();
-          try {
-            await remoteFileService.uploadStream(
-              sftp: sftp,
-              remotePath: remotePath,
-              stream: file.readAsByteStream(),
-              onProgress: (uploadedBytes) {
-                // A file whose last byte is written is kept even when Cancel
-                // arrives as it finishes.
-                if (!existed &&
-                    (totalBytes == null || uploadedBytes < totalBytes)) {
-                  progress.throwIfCancelled();
-                }
-                progress.updateBytes(uploadedBytes);
-              },
-            );
-          } on Object catch (error) {
-            if (!existed || !progress.cancelRequested) rethrow;
-            // A failed publish still needs to be reported after Cancel.
-            throw SftpBatchItemFailure(describeSftpBatchError(error));
-          }
-        },
+        // Through a link, two of the names can lead to one file.
+        width:
+            links.any(
+              (link) => selectedFiles.any(
+                (file) => mayBeSameFileName(link, file.name),
+              ),
+            )
+            ? 1
+            : sftpBatchWidth,
       );
     } finally {
       _endBatch(progress);
     }
     final uploadedFileCount = report.doneCount;
+    final warning = report.warning;
     if (report.cancelled || report.firstError != null) {
       final error = report.firstError;
       unawaited(
@@ -3394,7 +3460,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               : _sftpTelemetryFailureCategory(error),
         ),
       );
-      if (uploadedFileCount > 0 && mounted) {
+      if ((uploadedFileCount > 0 || warning != null) && mounted) {
         await _loadDirectory(_currentPath);
       }
       if (error == null) {
@@ -3402,10 +3468,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           report,
           title: 'Upload results',
           pastVerb: 'Uploaded',
-          message: uploadedFileCount == 0
-              ? 'Upload cancelled'
-              : 'Upload cancelled. Uploaded $uploadedFileCount of '
-                    '${selectedFiles.length} files.',
+          message:
+              warning ??
+              (uploadedFileCount == 0
+                  ? 'Upload cancelled'
+                  : 'Upload cancelled. Uploaded $uploadedFileCount of '
+                        '${selectedFiles.length} files.'),
         );
         return;
       }
@@ -3416,10 +3484,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       );
       _showUploadFailure(
         report,
-        uploadedFileCount == 0
-            ? 'Upload failed. Check the connection and try again.'
-            : 'Uploaded $uploadedFileCount of ${selectedFiles.length} files. '
-                  'Upload failed. Check the connection and try again.',
+        warning ??
+            (error is RemoteFileRefusedException
+                ? error.message
+                : uploadedFileCount == 0
+                ? 'Upload failed. Check the connection and try again.'
+                : 'Uploaded $uploadedFileCount of ${selectedFiles.length} files. '
+                      'Upload failed. Check the connection and try again.'),
       );
       return;
     }
@@ -3429,8 +3500,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         final message = selectedFiles.length == 1
             ? 'Uploaded "${selectedFiles.single.name}"'
             : 'Uploaded ${selectedFiles.length} files';
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(message)));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(warning == null ? message : '$message. $warning'),
+          ),
+        );
       }
     }
     unawaited(
@@ -4597,7 +4671,13 @@ class _FileListTile extends StatelessWidget {
     );
 
     if (semanticsLabel == null && semanticsHint == null) {
-      return tile;
+      return onShowOptions == null
+          ? tile
+          : GestureDetector(
+              excludeFromSemantics: true,
+              onSecondaryTap: onShowOptions,
+              child: tile,
+            );
     }
 
     return Semantics(

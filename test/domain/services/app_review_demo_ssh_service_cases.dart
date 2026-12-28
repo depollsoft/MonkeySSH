@@ -39,7 +39,7 @@ void registerAppReviewDemoSshServiceTests() {
       await database.close();
     });
 
-    Future<SftpFile> openDemoFile() async {
+    Future<SftpClient> connectDemoSftp() async {
       final hostId = await database
           .into(database.hosts)
           .insert(
@@ -53,7 +53,30 @@ void registerAppReviewDemoSshServiceTests() {
           );
       final result = await service.connectToHost(hostId);
       expect(result.success, isTrue);
-      final sftp = await service.getSession(result.connectionId!)!.sftp();
+      return service.getSession(result.connectionId!)!.sftp();
+    }
+
+    test('private browser uploads work in the review demo and do not replace a new name', () async {
+      final sftp = await connectDemoSftp();
+      expect(await sftp.supportsHardLink, isFalse);
+      const path = '/home/reviewer/work/monkeyssh-demo/batch.txt';
+      await const RemoteFileService().uploadStream(
+        sftp: sftp,
+        remotePath: path,
+        stream: Stream.value([1, 2, 3]),
+        createOnly: true,
+      );
+      await expectLater(
+        sftp.createPrivateFile(path),
+        throwsA(isA<SftpStatusError>()),
+      );
+      final file = await sftp.open(path);
+      expect(await file.readBytes(), [1, 2, 3]);
+      await file.close();
+    });
+
+    Future<SftpFile> openDemoFile() async {
+      final sftp = await connectDemoSftp();
       return sftp.open(
         '/home/reviewer/work/monkeyssh-demo/test.bin',
         mode: SftpFileOpenMode.create | SftpFileOpenMode.write,

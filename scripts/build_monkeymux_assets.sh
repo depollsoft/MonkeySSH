@@ -7,7 +7,6 @@ ASSET_DIR="$ROOT_DIR/assets/monkeymux"
 VERSION="$(sh "$REMOTE_DIR/monkeymux-version.sh")"
 STAMP_FILE="$ASSET_DIR/.build-inputs.sha256"
 TMP_DIR="$(mktemp -d)"
-GZIP_TOOL="$TMP_DIR/deterministic-gzip"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 force=false
@@ -80,7 +79,6 @@ build_fingerprint() {
   )
   inputs+=(
     "scripts/build_monkeymux_assets.sh"
-    "scripts/deterministic_gzip.go"
     "scripts/verify_monkeymux_assets.py"
   )
   {
@@ -208,17 +206,6 @@ rm -f "$STAMP_FILE"
 rm -rf "${ASSET_DIR:?}/bin"
 mkdir -p "$ASSET_DIR/bin"
 
-# Use the pinned Go standard library for compression so payload bytes do not
-# depend on the host's gzip implementation or version.
-(
-  unset GOOS GOARCH CGO_ENABLED
-  cd "$REMOTE_DIR"
-  env GOENV=off GOFLAGS= GOEXPERIMENT= GOFIPS140=off GOWORK=off \
-    GOTOOLCHAIN="$GO_TOOLCHAIN" GOAMD64=v1 GOARM64=v8.0 \
-    go build -buildvcs=false -trimpath -o "$GZIP_TOOL" \
-    "$ROOT_DIR/scripts/deterministic_gzip.go"
-)
-
 build_target() {
   local goos="$1"
   local goarch="$2"
@@ -228,10 +215,8 @@ build_target() {
   amd64) arch_env+=(GOAMD64=v1) ;;
   arm64) arch_env+=(GOARM64=v8.0) ;;
   esac
-  local output_dir="$ASSET_DIR/bin/$platform"
   local raw_output="$TMP_DIR/$platform/monkeymux"
-  local output="$output_dir/monkeymux.gz"
-  mkdir -p "$output_dir" "$(dirname "$raw_output")"
+  mkdir -p "$(dirname "$raw_output")"
   (
     cd "$REMOTE_DIR"
     env GOENV=off GOFLAGS= GOEXPERIMENT= GOFIPS140=off GOWORK=off \
@@ -239,12 +224,6 @@ build_target() {
       CGO_ENABLED=0 "${arch_env[@]}" go build -buildvcs=false -trimpath \
       -ldflags="-s -w" -o "$raw_output" .
   )
-  "$GZIP_TOOL" "$raw_output" "$output"
-  local size sha
-  size="$(wc -c <"$raw_output" | tr -d ' ')"
-  sha="$(sha256 "$raw_output")"
-  printf '    {"platform":"%s","asset":"assets/monkeymux/bin/%s/monkeymux.gz","encoding":"gzip","sha256":"%s","size":%s}' \
-    "$platform" "$platform" "$sha" "$size" >"$TMP_DIR/$platform.entry"
 }
 
 pids=()
@@ -264,25 +243,7 @@ if [[ "$build_failed" -ne 0 ]]; then
   exit 1
 fi
 
-manifest_entries=()
-for target in "${targets[@]}"; do
-  read -r _ _ platform <<<"$target"
-  manifest_entries+=("$(<"$TMP_DIR/$platform.entry")")
-done
-
-{
-  printf '{\n'
-  printf '  "version": "%s",\n' "$VERSION"
-  printf '  "entries": [\n'
-  for i in "${!manifest_entries[@]}"; do
-    if [ "$i" -gt 0 ]; then
-      printf ',\n'
-    fi
-    printf '%s' "${manifest_entries[$i]}"
-  done
-  printf '\n  ]\n'
-  printf '}\n'
-} >"$ASSET_DIR/manifest.json"
+python3 "$ROOT_DIR/scripts/verify_monkeymux_assets.py" pack "$TMP_DIR" "$ASSET_DIR" "$VERSION"
 
 printf '%s\n' "$fingerprint" >"$STAMP_FILE"
 if local_cache_enabled; then

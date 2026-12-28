@@ -28,6 +28,7 @@ import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
@@ -43,10 +44,12 @@ import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/openssh_key_generator.dart';
 import 'package:monkeyssh/domain/services/port_forward_browser_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
+import 'package:monkeyssh/domain/services/ssh_identity_cache.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/domain/services/terminal_command_mark_tracker.dart';
@@ -170,6 +173,8 @@ class _AuthenticationFixture {
     required List<int> keyBytes,
     InteractiveAuthPromptHandler? promptHandler,
     HostRepository? hostRepository,
+    SshIdentityCache? identityCache,
+    int connections = 1,
   }) async {
     final fixture = _AuthenticationFixture();
     final db = AppDatabase.forTesting(NativeDatabase.memory());
@@ -181,10 +186,13 @@ class _AuthenticationFixture {
       hostname: hostname,
       hostKeyBytes: hostKeyBytes,
     );
-    final sockets = [_FakeHostKeySocket(hostKeyBytes)];
+    final sockets = [
+      for (var i = 0; i < connections; i++) _FakeHostKeySocket(hostKeyBytes),
+    ];
     var socketIndex = 0;
     when(fixture.client.close).thenAnswer((_) async {});
     fixture.service = SshService(
+      identityCache: identityCache,
       hostRepository: hostRepository,
       knownHostsRepository: knownHostsRepository,
       interactiveAuthPromptHandler: promptHandler,
@@ -795,6 +803,23 @@ class _RecordingAutomaticForwardSession extends SshSession {
       includeHostLevelListeners: includeHostLevelListeners,
     ));
   }
+}
+
+class _FixedSessionsNotifier extends ActiveSessionsNotifier {
+  _FixedSessionsNotifier(List<SshSession> sessions)
+    : _sessions = {
+        for (final session in sessions) session.connectionId: session,
+      };
+
+  final Map<int, SshSession> _sessions;
+
+  @override
+  Map<int, SshConnectionState> build() => {
+    for (final id in _sessions.keys) id: SshConnectionState.connected,
+  };
+
+  @override
+  SshSession? getSession(int connectionId) => _sessions[connectionId];
 }
 
 class _OwnershipActiveSessionsNotifier extends ActiveSessionsNotifier {
@@ -3513,6 +3538,39 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       await session.closeShell(waitForStreams: false);
     });
 
+    test('plain project login quotes the directory and rejects a fallback in home', () async {
+      final client = MockSshClient();
+      final session = SshSession(
+        connectionId: 1,
+        hostId: 1,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'example.com',
+          port: 22,
+          username: 'demo',
+        ),
+        project: const HostProject(
+          name: 'client',
+          directory: r'~/web app/$(echo hi)',
+        ),
+      );
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenThrow(SSHChannelRequestError('exec request rejected'));
+      await expectLater(
+        session.getShell(),
+        throwsA(isA<SSHChannelRequestError>()),
+      );
+      final command =
+          verify(() => client.execute(captureAny(), pty: any(named: 'pty')))
+                  .captured
+                  .single
+              as String;
+      const script =
+          r'''unset CDPATH; cd "$HOME"'/web app/$(echo hi)' || exit 1; if [ -n "$SHELL" ]; then exec "$SHELL" -l; else exec /bin/sh; fi''';
+      expect(command, endsWith(_quoteTestPosixShellArgument(script)));
+      verifyNever(() => client.shell(pty: any(named: 'pty')));
+    });
+
     test('opens commands without an outer PTY when requested', () async {
       final client = MockSshClient();
       final shell = MockSessionWithChannel();
@@ -4132,6 +4190,49 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           () => client.execute(_expectedLoginShellCommand(session), pty: pty),
         ).called(1);
         verify(() => client.shell(pty: pty)).called(1);
+        await session.closeShell(waitForStreams: false);
+      },
+    );
+
+    test(
+      'plain Windows projects open the detected shell at a literal path',
+      () async {
+        final client = MockSshClient();
+        final detection = MockSessionWithChannel();
+        final shell = MockSessionWithChannel();
+        final session = SshSession(
+          connectionId: 1,
+          hostId: 1,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.com',
+            port: 22,
+            username: 'demo',
+          ),
+          project: const HostProject(
+            name: 'client',
+            directory: "~/dev/O'Brien [1]",
+          ),
+        );
+        when(() => client.remoteVersion)
+            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
+          (call) async => call.namedArguments[#pty] == null ? detection : shell,
+        );
+        _stubSessionStreams(detection, stdout: 'pwsh');
+        _stubSessionStreams(shell);
+        expect(await session.getShell(), same(shell));
+        final commands = verify(
+          () => client.execute(captureAny(), pty: any(named: 'pty')),
+        ).captured.cast<String>();
+        final script = decodeEncodedPowerShell(commands.last);
+        expect(
+          script,
+          contains(
+            r"Set-Location -LiteralPath ($HOME + '/dev/O''Brien [1]') -ErrorAction Stop",
+          ),
+        );
+        expect(script, endsWith('& pwsh.exe -NoLogo'));
         await session.closeShell(waitForStreams: false);
       },
     );
@@ -6565,6 +6666,100 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
     }
 
+    test('silent recovery registers only matching projects on one transport and resumes by name', () async {
+      final host = _automaticForwardHost(enabled: false).copyWith(
+        projectDirectories: const Value(
+          '[{"name":"app","directory":"/app"},{"name":"api","directory":"/api","themes":{"dark":"nord"}},{"name":"edited","directory":"/new"}]',
+        ),
+      );
+      final hosts = MockHostRepository();
+      when(() => hosts.getById(host.id)).thenAnswer((_) async => host);
+      when(() => hosts.updateLastConnected(host.id))
+          .thenAnswer((_) async => true);
+      final service = _CapturingSshService(
+        hostRepository: hosts,
+        keyRepository: null,
+      );
+      final client = MockSshClient();
+      when(client.close).thenAnswer((_) async {});
+      when(() => client.isClosed).thenReturn(false);
+      when(() => client.done).thenAnswer((_) => Completer<void>().future);
+      service.result = SshConnectionResult(success: true, client: client);
+      final local = ProviderContainer.test(
+        overrides: [
+          sshServiceProvider.overrideWithValue(service),
+          telemetryServiceProvider.overrideWithValue(telemetry),
+          hostRepositoryProvider.overrideWithValue(hosts),
+          portForwardRepositoryProvider.overrideWithValue(
+            _emptyPortForwardRepository(),
+          ),
+          localNotificationServiceProvider.overrideWithValue(
+            notificationService,
+          ),
+          appReviewPromptServiceProvider.overrideWithValue(
+            _RecordingAppReviewPromptService(),
+          ),
+        ],
+      );
+      final notifier = local.read(activeSessionsProvider.notifier);
+      addTearDown(() async {
+        await notifier.disconnectAll();
+        await pumpEventQueue();
+      });
+      final connected = <String?>[];
+      notifier.addLifecycleListener((event) {
+        if (event is ActiveSessionConnectedEvent) {
+          connected.add(event.projectIdentity);
+        }
+      });
+      final previous = projectRestoreIdentity(
+        const HostProject(name: 'edited', directory: '/old'),
+        null,
+      );
+      SshConnectionCancellationToken restore(Set<String> ids) =>
+          SshConnectionCancellationToken.forAutoRestore(
+            expectedHostIdentity: computeOpenHostRestoreIdentity(host),
+            restoreProjects: ids,
+          );
+      expect(
+        (await notifier.connect(
+          host.id,
+          cancellationToken: restore({previous}),
+        )).success,
+        isFalse,
+      );
+      expect(service.capturedConfig, isNull);
+      final ids = host.projects
+          .take(2)
+          .map((p) => projectRestoreIdentity(p, null))
+          .toSet();
+      final result = await notifier.connect(
+        host.id,
+        cancellationToken: restore({...ids, previous}),
+      );
+      expect(result.success, isTrue);
+      expect(connected, unorderedEquals(ids));
+      final sessions = service.getSessionsForHost(host.id);
+      expect(sessions.map((s) => s.loginDirectory), ['/app', '/api']);
+      expect(
+        sessions.every((s) => s.isUnopenedRestore && s.client == client),
+        isTrue,
+      );
+      expect(notifier.getConnectionsForHost(host.id), hasLength(2));
+      expect(sessions.last.terminalThemeDarkId, 'nord');
+      service.result = const SshConnectionResult(success: false);
+      final resumed = await notifier.connect(
+        host.id,
+        cancellationToken: SshConnectionCancellationToken(projectName: 'api'),
+      );
+      expect(resumed.connectionId, sessions.last.connectionId);
+      expect(resumed.reusedConnection, isTrue);
+      await notifier.disconnect(sessions.first.connectionId);
+      verifyNever(client.close);
+      await notifier.disconnect(sessions.last.connectionId);
+      verify(client.close).called(1);
+    });
+
     test('a cancelled share cannot overwrite the newer same-host connection progress', () async {
       final service = _CancellableConnectSshService(expectedAttempts: 2);
       final hosts = MockHostRepository();
@@ -8554,6 +8749,633 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(sshService.getSession(999), isNull);
     });
 
+    test(
+      'a cancelled project waiting for the host never starts a connection',
+      () async {
+        final repository = MockHostRepository();
+        final lookup = Completer<Host?>();
+        when(() => repository.getById(42)).thenAnswer((_) => lookup.future);
+        final service = SshService(hostRepository: repository);
+        final first = service.connectToHost(
+          42,
+          cancellationToken: SshConnectionCancellationToken(projectName: 'app'),
+        );
+        final token = SshConnectionCancellationToken(projectName: 'api');
+        final second = service.connectToHost(42, cancellationToken: token);
+        token.cancel();
+        expect((await second).cancelled, isTrue);
+        lookup.complete(null);
+        await first;
+        await pumpEventQueue();
+        verify(() => repository.getById(42)).called(1);
+        expect(service.sessions, isEmpty);
+      },
+    );
+
+    for (final mode in ['monkey_mux', 'tmux', null]) {
+      test(
+        '$mode concurrent project opens share one handshake until the last close',
+        () async {
+          final host = _automaticForwardHost(enabled: false).copyWith(
+            remoteMuxBackend: Value(mode),
+            tmuxSessionName: Value(mode == null ? null : 'app'),
+            terminalThemeLightId: const Value('host-light'),
+            terminalThemeDarkId: const Value('host-dark'),
+            projectDirectories: Value(
+              encodeHostProjects(
+                [
+                  if (mode == null)
+                    const HostProject(
+                      name: 'app',
+                      directory: '~/src/app',
+                      themes: (light: 'app-light', dark: null),
+                    ),
+                  const HostProject(
+                    name: 'api',
+                    directory: '~/src/api',
+                    themes: (light: null, dark: 'api-dark'),
+                  ),
+                ],
+                primary: mode == null
+                    ? inheritHostThemes
+                    : (light: 'app-light', dark: null),
+              ),
+            ),
+          );
+          final repository = MockHostRepository();
+          when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+          when(() => repository.updateLastConnected(host.id))
+              .thenAnswer((_) async => true);
+          // The fixture supplies just one socket. A second handshake fails.
+          final fixture = await _AuthenticationFixture.create(
+            hostname: host.hostname,
+            keyBytes: [1, 3, 5],
+            hostRepository: repository,
+          );
+          when(() => fixture.client.isClosed).thenReturn(false);
+          final service = fixture.service;
+          addTearDown(service.disconnectAll);
+          final results = await Future.wait([
+            for (final workspace in ['app', 'api'])
+              service.connectToHost(
+                host.id,
+                cancellationToken: SshConnectionCancellationToken(
+                  projectName: workspace,
+                ),
+              ),
+          ]);
+          final sessions = service.getSessionsForHost(host.id);
+          expect(sessions, hasLength(2));
+          expect(sessions.map((s) => s.project?.name), ['app', 'api']);
+          expect(sessions.map((s) => s.terminalThemeLightId), [
+            'app-light',
+            'host-light',
+          ]);
+          expect(sessions.map((s) => s.terminalThemeDarkId), [
+            'host-dark',
+            'api-dark',
+          ]);
+          expect(
+            sessions.last.loginDirectory,
+            mode == null ? '~/src/api' : null,
+          );
+          expect(sessions.first.client, same(sessions.last.client));
+          expect(
+            sessions.first.monkeyMuxClientId,
+            isNot(sessions.last.monkeyMuxClientId),
+          );
+          expect(
+            sessions.first.getOrCreateTerminal(),
+            isNot(same(sessions.last.getOrCreateTerminal())),
+          );
+          if (mode == null) {
+            // Detecting tmux started inside a plain shell must not change
+            // which project owns the live terminal.
+            sessions.last
+              ..remoteMuxBackend = RemoteMuxBackend.tmux
+              ..remoteMuxSessionName = 'manual';
+          }
+          // Even with a sibling first in the pool, reopening api must select
+          // the existing terminal. A borrowed result owns no extra channel.
+          final reopened = await service.connectToHost(
+            host.id,
+            cancellationToken: SshConnectionCancellationToken(
+              projectName: 'api',
+            ),
+          );
+          expect(reopened.reusedConnection, isTrue);
+          expect(reopened.connectionId, sessions.last.connectionId);
+          await reopened.closeAll();
+          expect(service.getSessionsForHost(host.id), hasLength(2));
+          await results.first.closeAll();
+          verifyNever(fixture.client.close);
+          expect(
+            service.getSession(results.last.connectionId!),
+            same(sessions.last),
+          );
+          await service.disconnectAll();
+          verify(fixture.client.close).called(1);
+        },
+      );
+    }
+
+    test(
+      'sibling projects share exec capacity until the transport closes',
+      () async {
+        final host = _automaticForwardHost(enabled: false).copyWith(
+          projectDirectories: Value(
+            encodeHostProjects([
+              for (final name in ['app', 'api', 'docs', 'web'])
+                HostProject(name: name, directory: '/$name'),
+            ]),
+          ),
+        );
+        final repository = MockHostRepository();
+        when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+        when(() => repository.updateLastConnected(host.id))
+            .thenAnswer((_) async => true);
+        final service = _CapturingSshService(
+          hostRepository: repository,
+          keyRepository: null,
+        );
+        addTearDown(service.disconnectAll);
+        Future<SshSession> open(String? name) async {
+          final client = MockSshClient();
+          when(client.close).thenAnswer((_) async {});
+          when(() => client.isClosed).thenReturn(false);
+          service.result = SshConnectionResult(success: true, client: client);
+          final result = await service.connectToHost(
+            host.id,
+            cancellationToken: SshConnectionCancellationToken(
+              projectName: name,
+            ),
+          );
+          return service.getSession(result.connectionId!)!;
+        }
+
+        final projects = [
+          for (final project in host.projects) await open(project.name),
+        ];
+        final independent = await open(null);
+        final started = <int>[];
+        final gate = Completer<void>();
+        final jobs = [
+          for (final (i, session) in projects.indexed)
+            session.runQueuedExec(() {
+              started.add(i);
+              return gate.future;
+            }),
+        ];
+        final separate = independent.runQueuedExec(() async => started.add(4));
+        await pumpEventQueue();
+        final before = [...started];
+        gate.complete();
+        await Future.wait([...jobs, separate]);
+        expect(before, [0, 1, 4]);
+        expect(started, [0, 1, 4, 2, 3]);
+
+        // A native chat leaves one command slot across all the projects.
+        final native = MockSessionWithChannel();
+        final nativeDone = Completer<void>();
+        when(() => native.done).thenAnswer((_) => nativeDone.future);
+        await projects[1].openNativeChatChannel(() async => native);
+        final busy = Completer<void>();
+        final active = projects[2].runQueuedExec(() => busy.future);
+        final closed = expectLater(
+          projects.first.runQueuedExec(() async => started.add(5)),
+          throwsA(isA<SSHStateError>()),
+        );
+        final sibling = projects.last.runQueuedExec(() async => started.add(6));
+        await service.disconnect(projects.first.connectionId);
+        await pumpEventQueue();
+        expect(started, [0, 1, 4, 2, 3]);
+        busy.complete();
+        await Future.wait([active, closed, sibling]);
+        expect(started, [0, 1, 4, 2, 3, 6]);
+
+        // Two native chats stay attached, but a third waiting for capacity
+        // must not block either foreground or discovery commands.
+        final second = MockSessionWithChannel();
+        final secondDone = Completer<void>();
+        when(() => second.done).thenAnswer((_) => secondDone.future);
+        await projects[2].openNativeChatChannel(() async => second);
+        final third = MockSessionWithChannel();
+        final thirdDone = Completer<void>();
+        when(() => third.done).thenAnswer((_) => thirdDone.future);
+        final order = <String>[];
+        final waiting = projects.last.openNativeChatChannel(() async {
+          order.add('third');
+          return third;
+        });
+        final release = Completer<void>();
+        final probe = projects[1].runQueuedExec(() {
+          order.add('probe');
+          return release.future;
+        });
+        final discovery = projects.last.runQueuedExec(
+          () async => order.add('discovery'),
+          priority: SshExecPriority.low,
+        );
+        await pumpEventQueue();
+        final duringProbe = [...order];
+        release.complete();
+        await pumpEventQueue();
+        final beforeDetach = [...order];
+        secondDone.complete();
+        await pumpEventQueue();
+        thirdDone.complete();
+        await waiting;
+        await Future.wait([probe, discovery]);
+        expect(duringProbe, ['probe']);
+        expect(beforeDetach, ['probe', 'discovery']);
+        expect(order, ['probe', 'discovery', 'third']);
+
+        // Side chats have their own single slot, even after the original owner
+        // of the shared queue ID has disconnected.
+        final side = MockSessionWithChannel();
+        final sideDone = Completer<void>();
+        when(() => side.done).thenAnswer((_) => sideDone.future);
+        await projects[2].openSideChatChannel(() async => side);
+        var opened = false;
+        final next = projects.last.openSideChatChannel(() async {
+          opened = true;
+          return side;
+        });
+        await pumpEventQueue();
+        expect(opened, isFalse);
+        sideDone.complete();
+        await next;
+        expect(opened, isTrue);
+        nativeDone.complete();
+        await pumpEventQueue();
+      },
+    );
+
+    test('a project adopts an unused restored connection and shares it with siblings', () async {
+      final host = _automaticForwardHost(enabled: false).copyWith(
+        projectDirectories: const Value(
+          '[{"name":"app","directory":"/app"},{"name":"api","directory":"/api","themes":{"dark":"iterm2-nord"}}]',
+        ),
+      );
+      final repository = MockHostRepository();
+      when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+      when(() => repository.updateLastConnected(host.id))
+          .thenAnswer((_) async => true);
+      final service = _CapturingSshService(
+        hostRepository: repository,
+        keyRepository: null,
+      );
+      addTearDown(service.disconnectAll);
+      final client = MockSshClient();
+      when(client.close).thenAnswer((_) async {});
+      when(() => client.isClosed).thenReturn(false);
+      service.result = SshConnectionResult(success: true, client: client);
+      final restored = await service.connectToHost(
+        host.id,
+        cancellationToken: SshConnectionCancellationToken.forAutoRestore(
+          expectedHostIdentity: computeOpenHostRestoreIdentity(host),
+        ),
+      );
+      expect(restored.success, isTrue);
+      final session = service.getSession(restored.connectionId!)!;
+      expect(session.project, isNull);
+      // Any additional SSH handshake would now fail.
+      service.result = const SshConnectionResult(success: false);
+      Future<SshConnectionResult> open(String name) => service.connectToHost(
+        host.id,
+        cancellationToken: SshConnectionCancellationToken(projectName: name),
+      );
+      session.remoteMuxSessionName = 'elsewhere';
+      expect((await open('app')).success, isFalse);
+      session.remoteMuxSessionName = null;
+      final api = await open('api');
+      expect(api.connectionId, restored.connectionId);
+      expect(api.reusedConnection, isTrue);
+      expect(session.loginDirectory, '/api');
+      expect(session.terminalThemeDarkId, 'iterm2-nord');
+      final app = await open('app');
+      expect(app.success, isTrue);
+      expect(app.connectionId, isNot(api.connectionId));
+      expect(service.getSessionsForHost(host.id), hasLength(2));
+      await api.closeAll();
+      verifyNever(client.close);
+      await app.closeAll();
+      verify(client.close).called(1);
+    });
+
+    for (final mode in ['monkey_mux', 'tmux', null]) {
+      test(
+        '$mode projects added after connecting reuse the existing host SSH connection',
+        () async {
+          var host = _automaticForwardHost(enabled: false).copyWith(
+            remoteMuxBackend: Value(mode),
+            tmuxSessionName: Value(mode == null ? null : 'app'),
+          );
+          final repository = MockHostRepository();
+          when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+          when(() => repository.updateLastConnected(host.id))
+              .thenAnswer((_) async => true);
+          final service = _CapturingSshService(
+            hostRepository: repository,
+            keyRepository: null,
+          );
+          addTearDown(service.disconnectAll);
+          final client = MockSshClient();
+          when(client.close).thenAnswer((_) async {});
+          when(() => client.isClosed).thenReturn(false);
+          service.result = SshConnectionResult(success: true, client: client);
+
+          final initial = await service.connectToHost(host.id);
+          expect(initial.success, isTrue);
+          final firstSession = service.getSession(initial.connectionId!)!;
+          expect(firstSession.project, isNull);
+          if (mode != null) {
+            firstSession
+              ..remoteMuxBackend = host.projectBackend
+              ..remoteMuxSessionName = 'app';
+          }
+
+          // Add a project after connecting (e.g., via SFTP viewer).
+          host = host.copyWith(
+            projectDirectories: const Value(
+              '[{"name":"api","directory":"/src/api"}]',
+            ),
+          );
+          // Any second SSH handshake must fail.
+          service.result = const SshConnectionResult(
+            success: false,
+            error: 'unexpected second SSH connection',
+          );
+
+          final api = await service.connectToHost(
+            host.id,
+            cancellationToken: SshConnectionCancellationToken(
+              projectName: 'api',
+            ),
+          );
+          expect(api.success, isTrue);
+          expect(api.client, same(client));
+          expect(api.connectionId, isNot(initial.connectionId));
+          final apiSession = service.getSession(api.connectionId!)!;
+          expect(apiSession.client, same(client));
+          expect(apiSession.project?.name, 'api');
+          expect(apiSession.loginDirectory, mode == null ? '/src/api' : null);
+
+          if (mode != null) {
+            expect(firstSession.project?.name, 'app');
+            expect(api.promotedProjectIds, [initial.connectionId]);
+            final resumed = await service.connectToHost(
+              host.id,
+              cancellationToken: SshConnectionCancellationToken(
+                projectName: 'app',
+              ),
+            );
+            expect(resumed.success, isTrue);
+            expect(resumed.reusedConnection, isTrue);
+            expect(resumed.connectionId, initial.connectionId);
+          } else {
+            expect(firstSession.project, isNull);
+            expect(api.promotedProjectIds, isEmpty);
+          }
+
+          await api.closeAll();
+          verifyNever(client.close);
+          expect(service.getSession(initial.connectionId!), same(firstSession));
+          await initial.closeAll();
+          verify(client.close).called(1);
+        },
+      );
+    }
+
+    test('pre-project forwarding holds and changed credentials never share transports with later projects', () async {
+      var host = _automaticForwardHost(enabled: false).copyWith(
+        password: const Value('old'),
+        remoteMuxBackend: const Value('monkey_mux'),
+        tmuxSessionName: const Value('app'),
+      );
+      final repository = MockHostRepository();
+      when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+      when(() => repository.updateLastConnected(host.id))
+          .thenAnswer((_) async => true);
+      final service = _CapturingSshService(
+        hostRepository: repository,
+        keyRepository: null,
+      );
+      addTearDown(service.disconnectAll);
+      Future<SshConnectionResult> open({
+        SshConnectionCancellationToken? token,
+      }) {
+        final client = MockSshClient();
+        when(client.close).thenAnswer((_) async {});
+        when(() => client.isClosed).thenReturn(false);
+        service.result = SshConnectionResult(success: true, client: client);
+        return service.connectToHost(host.id, cancellationToken: token);
+      }
+
+      // A link hold opened before projects existed must stay isolated.
+      final link = await open(token: SshConnectionCancellationToken.forLink());
+      expect(link.success, isTrue);
+      final normal = await open();
+      expect(normal.success, isTrue);
+      expect(normal.client, isNot(same(link.client)));
+
+      // Add a project and change credentials; neither pre-project login
+      // may be reused.
+      host = host.copyWith(
+        password: const Value('new'),
+        projectDirectories: const Value(
+          '[{"name":"api","directory":"/src/api"}]',
+        ),
+      );
+      final project = await open(
+        token: SshConnectionCancellationToken(projectName: 'api'),
+      );
+      expect(project.success, isTrue);
+      expect(project.client, isNot(same(link.client)));
+      expect(project.client, isNot(same(normal.client)));
+    });
+
+    test('syncHostProjects promotes pre-project mux sessions and ignores independent ones', () async {
+      final host = _automaticForwardHost(enabled: false).copyWith(
+        remoteMuxBackend: const Value('monkey_mux'),
+        tmuxSessionName: const Value('app'),
+        projectDirectories: const Value(
+          '[{"name":"api","directory":"/src/api"}]',
+        ),
+      );
+      final identity = computeOpenHostRestoreIdentity(host);
+      final preProject =
+          SshSession(
+              connectionId: 1,
+              hostId: host.id,
+              client: MockSshClient(),
+              config: const SshConnectionConfig(
+                hostname: 'example.com',
+                port: 22,
+                username: 'tester',
+              ),
+              connectedHostIdentity: identity,
+              canShareWithProjects: true,
+            )
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'app';
+      final independent =
+          SshSession(
+              connectionId: 2,
+              hostId: host.id,
+              client: MockSshClient(),
+              config: const SshConnectionConfig(
+                hostname: 'example.com',
+                port: 22,
+                username: 'tester',
+              ),
+              connectedHostIdentity: identity,
+            )
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'app';
+      final notifier = _FixedSessionsNotifier([preProject, independent]);
+      final container = ProviderContainer(
+        overrides: [activeSessionsProvider.overrideWith(() => notifier)],
+      );
+      addTearDown(container.dispose);
+      container.read(activeSessionsProvider);
+      final events = <ActiveSessionConnectedEvent>[];
+      notifier
+        ..addLifecycleListener((event) {
+          if (event is ActiveSessionConnectedEvent) events.add(event);
+        })
+        ..syncHostProjects(host, useHostThemeOverrides: true);
+
+      expect(preProject.project?.name, 'app');
+      expect(preProject.projectBackend, RemoteMuxBackend.monkeyMux);
+      expect(independent.project, isNull);
+      expect(events, hasLength(1));
+      expect(events.single.connectionId, 1);
+      expect(
+        events.single.projectIdentity,
+        projectRestoreIdentity(host.projects.first, host.projectBackend),
+      );
+    });
+
+    test(
+      'project reuse compares automatic credentials, ignoring key labels',
+      () async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final keys = KeyRepository(db, SecretEncryptionService.forTesting());
+        final id = await keys.insert(
+          SshKeysCompanion.insert(
+            name: 'before',
+            keyType: 'ed25519',
+            publicKey: 'public',
+            privateKey: 'private',
+          ),
+        );
+        final host = _automaticForwardHost(enabled: false).copyWith(
+          projectDirectories: const Value(
+            '[{"name":"app","directory":"/app"},{"name":"api","directory":"/api"}]',
+          ),
+        );
+        final hosts = MockHostRepository();
+        when(() => hosts.getById(host.id)).thenAnswer((_) async => host);
+        when(() => hosts.updateLastConnected(host.id))
+            .thenAnswer((_) async => true);
+        final service = _CapturingSshService(
+          hostRepository: hosts,
+          keyRepository: keys,
+        );
+        addTearDown(service.disconnectAll);
+        Future<SshConnectionResult> open(String name) {
+          final client = MockSshClient();
+          when(client.close).thenAnswer((_) async {});
+          when(() => client.isClosed).thenReturn(false);
+          service.result = SshConnectionResult(success: true, client: client);
+          return service.connectToHost(
+            host.id,
+            cancellationToken: SshConnectionCancellationToken(
+              projectName: name,
+            ),
+          );
+        }
+
+        final app = await open('app');
+        final renamed = (await keys.getById(id))!.copyWith(name: 'after');
+        await keys.update(renamed);
+        final api = await open('api');
+        expect(app.client, isNotNull);
+        expect(api.client, same(app.client));
+        await keys.update(
+          renamed.copyWith(passphrase: const Value('different')),
+        );
+        final changed = await open('api');
+        expect(changed.client, isNotNull);
+        expect(changed.client, isNot(same(api.client)));
+        expect(changed.connectionId, isNot(api.connectionId));
+      },
+    );
+
+    test('projects do not reuse changed credentials, closed clients or ordinary connections', () async {
+      var host = _automaticForwardHost(enabled: false).copyWith(
+        password: const Value('old'),
+        remoteMuxBackend: const Value('monkey_mux'),
+        tmuxSessionName: const Value('app'),
+        projectDirectories: const Value(
+          '[{"name":"api","directory":"~/src/api"}]',
+        ),
+      );
+      final repository = MockHostRepository();
+      when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+      when(() => repository.updateLastConnected(host.id))
+          .thenAnswer((_) async => true);
+      final service = _CapturingSshService(
+        hostRepository: repository,
+        keyRepository: null,
+      );
+      addTearDown(service.disconnectAll);
+      Future<MockSshClient> open(String? workspace) async {
+        final client = MockSshClient();
+        when(client.close).thenAnswer((_) async {});
+        when(() => client.isClosed).thenReturn(false);
+        service.result = SshConnectionResult(success: true, client: client);
+        final result = await service.connectToHost(
+          host.id,
+          cancellationToken: SshConnectionCancellationToken(
+            projectName: workspace,
+          ),
+        );
+        expect(result.client, same(client));
+        return client;
+      }
+
+      await open(null);
+      final first = await open('app');
+      when(() => first.isClosed).thenReturn(true);
+      await open('api');
+      host = host.copyWith(password: const Value('new'));
+      await open('app');
+      await open(null);
+      var jump = _automaticForwardHost(
+        enabled: false,
+        id: 73,
+      ).copyWith(hostname: 'gateway');
+      when(() => repository.getById(jump.id)).thenAnswer((_) async => jump);
+      host = host.copyWith(jumpHostId: Value(jump.id));
+      await open('app');
+      jump = jump.copyWith(hostname: 'other-gateway');
+      await open('app');
+      expect(service.capturedConfig?.jumpHost?.hostname, 'other-gateway');
+      service.capturedConfig = null;
+      final missing = await service.connectToHost(
+        host.id,
+        cancellationToken: SshConnectionCancellationToken(
+          projectName: 'removed',
+        ),
+      );
+      expect(missing.success, isFalse);
+      expect(missing.error, contains('project'));
+      expect(service.capturedConfig, isNull);
+    });
+
     test('connectToHost fails without host repository', () async {
       final result = await sshService.connectToHost(1);
 
@@ -9626,6 +10448,53 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         await result.closeAll();
       },
     );
+
+    test('reconnects without deriving a protected key again', () async {
+      final parsedKeys = <(String, String?)>[];
+      final fixture = await _AuthenticationFixture.create(
+        hostname: 'destination',
+        keyBytes: [1, 2, 3],
+        connections: 3,
+        identityCache: SshIdentityCache(
+          parse: (keys) {
+            parsedKeys.addAll(keys);
+            return parseOpenSshPrivateKeys(keys);
+          },
+        ),
+      );
+      final key = SshKey(
+        id: 1,
+        name: 'test',
+        keyType: 'ssh-ed25519',
+        publicKey: '',
+        privateKey: sshEd25519EncryptedPrivateKey,
+        passphrase: sshKeyFixturePassphrase,
+        createdAt: DateTime(2026),
+      );
+      final selected = SshConnectionConfig(
+        hostname: 'destination',
+        port: 22,
+        username: 'test',
+        privateKey: key.privateKey,
+        passphrase: key.passphrase,
+      );
+      final automatic = SshConnectionConfig(
+        hostname: 'destination',
+        port: 22,
+        username: 'test',
+        identityKeys: [key],
+      );
+
+      final identities = <SSHKeyPair>{};
+      for (final config in [selected, selected, automatic]) {
+        final result = await fixture.service.connect(config);
+        expect(result.success, isTrue);
+        identities.add(fixture.capturedIdentities!.single);
+        await result.closeAll();
+      }
+      expect(identities, hasLength(1));
+      expect(parsedKeys, hasLength(1));
+    });
 
     test('parses shared auto identities once for host and jump host', () async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());

@@ -5,6 +5,8 @@ import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:cryptography/cryptography.dart';
 
+import '../models/host_project.dart';
+
 /// Each installation has one writer ID. Each snapshot includes explicit deletion
 /// markers. Wall clocks never participate in ordering changes.
 typedef SyncLibrary = Map<String, SyncRecord>;
@@ -45,6 +47,7 @@ String _unit(String kind, String column) => switch ((kind, column)) {
         'autoConnectSnippetId' ||
         'tmuxSessionName' ||
         'tmuxWorkingDirectory' ||
+        'projectDirectories' ||
         'remoteMuxBackend',
   ) =>
     'startup',
@@ -78,10 +81,18 @@ Map<String, SyncFields> _parts(String id, SyncFields row) {
 String _digest(Object value) =>
     sha256.convert(utf8.encode(jsonEncode(value))).toString();
 
+/// An absent project list hashes exactly like the previous sync schema.
+/// Upgrading alone must not count as a startup edit on every paired device.
+String syncRowHash(SyncFields row) => _digest(
+  row.containsKey('projectDirectories') && row['projectDirectories'] == null
+      ? (Map<String, dynamic>.of(row)..remove('projectDirectories'))
+      : row,
+);
+
 /// Fingerprints for detecting local edits without persisting a second copy
 /// of passwords or private keys. Stored inside encrypted device metadata.
 Map<String, String> syncFieldHashes(String id, SyncFields row) =>
-    _parts(id, row).map((key, fields) => MapEntry(key, _digest(fields)));
+    _parts(id, row).map((key, fields) => MapEntry(key, syncRowHash(fields)));
 
 /// A portable record. The whole-record version orders deletions against
 /// edits. Each independently editable field also retains its own history.
@@ -116,7 +127,7 @@ class SyncRecord {
   }) {
     final prior = (baseline?['v'] as Map?)?.cast<String, int>() ?? {};
     final clocks = _readFields(baseline?['fields'], prior);
-    if (baseline?['hash'] == _digest(value)) {
+    if (baseline?['hash'] == syncRowHash(value)) {
       return SyncRecord(prior, value, fields: clocks);
     }
     final version = {...prior, writer: counter};
@@ -239,6 +250,24 @@ List<_Candidate> _latest(List<_Candidate> copies) => copies
     )
     .toList();
 
+Iterable<String> _projectPreview(String data) sync* {
+  String describe(ProjectThemes themes) => [
+    if (themes.light case final id?) 'Light · $id',
+    if (themes.dark case final id?) 'Dark · $id',
+  ].join(' · ');
+  final settings = decodeHostProjectSettings(data);
+  if (settings.primary != inheritHostThemes) {
+    yield 'Default project · ${describe(settings.primary)}';
+  }
+  for (final project in settings.entries) {
+    yield [
+      project.name,
+      project.directory,
+      if (project.themes != inheritHostThemes) describe(project.themes),
+    ].join(' · ');
+  }
+}
+
 _Candidate _choose(
   String id,
   List<_Candidate> candidates,
@@ -279,6 +308,7 @@ _Candidate _choose(
     'icon',
     'tmuxSessionName',
     'tmuxWorkingDirectory',
+    'projectDirectories',
     'remoteMuxBackend',
     'forwardType',
     'localHost',
@@ -302,7 +332,10 @@ _Candidate _choose(
       '$origin · $label',
       if (row != null)
         for (final field in differences.where(preview.contains))
-          '${fieldName(field)} — ${row[field] == null ? 'Cleared' : jsonEncode(row[field])}',
+          if (field == 'projectDirectories' && row[field] != null)
+            ..._projectPreview(row[field] as String)
+          else
+            '${fieldName(field)} — ${row[field] == null ? 'Cleared' : jsonEncode(row[field])}',
     ].join('\n');
   }
   final differing = differences.map(fieldName);

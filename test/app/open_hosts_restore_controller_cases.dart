@@ -18,6 +18,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/known_hosts_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/app_review_demo_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
@@ -167,6 +168,7 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
     int hostId, {
     bool isDemo = false,
     String? hostIdentity,
+    String? projectIdentity,
     bool forwardingHeld = false,
   }) {
     final connectionId = _nextConnectionId++;
@@ -181,6 +183,7 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
         connectionId: connectionId,
         isDemo: isDemo,
         hostIdentity: hostIdentity,
+        projectIdentity: projectIdentity,
         forwardingHeld: forwardingHeld,
       ),
     );
@@ -516,6 +519,46 @@ void registerOpenHostsRestoreControllerTests() {
         controller: controller,
       );
     }
+
+    test('project recovery keeps open siblings through a background drop and omits closed projects', () async {
+      final host = await insertHost(label: 'Dev', hostname: 'dev.local');
+      final first = createHarness();
+      await first.controller.flushForTesting();
+      String digest(String name) => projectRestoreIdentity(
+        HostProject(name: name, directory: '/private/src/$name'),
+        null,
+      );
+      int open(String name) => first.sessions.simulateConnect(
+        host.id,
+        hostIdentity: openHostRestoreIdentity(host),
+        projectIdentity: digest(name),
+      );
+      final app = open('website');
+      final api = open('backend');
+      final closed = open('mobile');
+      first.sessions.simulateDisconnect(host.id, closed, explicit: true);
+      await first.controller.flushForTesting();
+      first.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+      first.sessions.simulateDisconnect(host.id, app, explicit: false);
+      await first.controller.flushForTesting();
+      first.sessions.simulateDisconnect(host.id, api, explicit: false);
+      await first.controller.flushForTesting();
+      final stored = await settings.getString(SettingKeys.openHostsRestore);
+      expect(stored, isNot(contains('/private')));
+      expect(stored, isNot(contains('website')));
+      expect(stored, isNot(contains('backend')));
+      first.container.dispose();
+
+      final second = createHarness();
+      addTearDown(second.container.dispose);
+      await second.controller.flushForTesting();
+      final call = second.sessions.connectCalls.single;
+      expect(call.allowInteractivePrompts, isFalse);
+      expect(call.cancellationToken!.restoreProjects, {
+        digest('website'),
+        digest('backend'),
+      });
+    });
 
     test('persists connected hosts and reconnects them on cold launch after unexpected close', () async {
       final hostA = await insertHost(label: 'Prod', hostname: 'prod.local');

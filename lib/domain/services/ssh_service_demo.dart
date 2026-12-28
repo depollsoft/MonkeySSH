@@ -412,6 +412,24 @@ class _AppReviewDemoSftpClient implements SftpClient {
   }
 
   @override
+  Future<bool> get supportsHardLink async => false;
+
+  @override
+  Future<SftpFile> createPrivateFile(String path) async {
+    final normalized = _normalizeDemoSftpPath(path);
+    if (_exists(normalized) || !_hasDirectoryParent(normalized)) _refuse();
+    final file = await open(
+      normalized,
+      mode:
+          SftpFileOpenMode.write |
+          SftpFileOpenMode.create |
+          SftpFileOpenMode.exclusive,
+    );
+    await file.setStat(SftpFileAttrs(mode: const SftpFileMode.value(0x8180)));
+    return file;
+  }
+
+  @override
   Future<SftpFile> open(
     String path, {
     SftpFileOpenMode mode = SftpFileOpenMode.read,

@@ -15,6 +15,7 @@ import '../../domain/models/acp_timeline.dart' show AcpActivityRecord;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../../domain/models/tmux_state.dart';
 
 /// Computes `(completed, total)` for the session's latest root checklist plan,
 /// covering both ACP v1 [AcpSessionState.plan] and ACP v2 `plan_update`
@@ -452,6 +453,27 @@ TerminalProgress? acpActivityTerminalProgress(AcpStatusDisplay activity) {
   return activity.indeterminate
       ? const TerminalProgress(state: TerminalProgressState.indeterminate)
       : null;
+}
+
+/// Only the workspace's server windows establish ownership of a project chat.
+/// Host-wide chat state also includes sibling projects, even in the same
+/// directory. Keep forks on a matching bridge, but never synthesize a row
+/// from a different workspace's chat.
+List<AcpSessionState> acpSessionsInWorkspace(
+  List<AcpSessionState> sessions,
+  List<TmuxWindow> windows,
+) {
+  if (sessions.isEmpty || windows.isEmpty) return const [];
+  final bridges = {
+    for (final window in windows)
+      if (window.isNativeAcp)
+        (window.nativeAcpBridgeId, window.nativeAcpProviderId),
+  };
+  return [
+    for (final session in sessions)
+      if (bridges.contains((session.key.bridgeId, session.key.providerId)))
+        session,
+  ];
 }
 
 /// Selects the conversation for each remote window. A locally selected fork

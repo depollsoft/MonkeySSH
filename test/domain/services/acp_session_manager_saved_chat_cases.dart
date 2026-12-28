@@ -20,6 +20,7 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_copilot_event_bridge.dart';
@@ -345,6 +346,12 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       store = _Store(secrets, baseDirectory: () async => directory);
       return manager = AcpSessionManager(
         connector: host,
+        windowOrigin: (id) => (
+          connectionId: id,
+          backend: RemoteMuxBackend.monkeyMux,
+          workspace: 'api',
+          projectIdentity: 'work-id',
+        ),
         recentSessions: AcpRecentSessionsService(SettingsService(database)),
         savedChats: store,
         savedChatDelay: delay,
@@ -493,6 +500,27 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       await manager.loadSavedChats(1);
       expect(showSaved(), isNull);
     });
+
+    test(
+      'saved chat with an expired bridge restarts in the chosen project',
+      () async {
+        await saved();
+        await manager.loadSavedChats(1);
+        expect(showSaved()?.key, key);
+        host.availableBridges.clear();
+        bridges['bridge-1'] = _Bridge('bridge-1');
+        final result = await manager.reconnectSession(
+          hostId: key.hostId,
+          connectionId: 22,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+        expect(result, isA<AcpSessionLaunchStarted>());
+        expect(host.startOrigins.single?.connectionId, 22);
+      },
+    );
 
     test('shows the copy before the host is asked anything', () async {
       await saved();

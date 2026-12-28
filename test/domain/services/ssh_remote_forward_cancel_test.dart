@@ -1,11 +1,14 @@
 // ignore_for_file: implementation_imports
 
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/forward/socket_tunnel_io.dart';
 import 'package:dartssh2/src/message/msg_channel.dart';
 import 'package:dartssh2/src/message/msg_request.dart';
+import 'package:dartssh2/src/ssh_channel.dart';
 import 'package:dartssh2/src/ssh_client.dart' show clientTestHooks;
 import 'package:dartssh2/src/ssh_message.dart';
 import 'package:dartssh2/src/ssh_transport.dart' show transportTestHooks;
@@ -13,6 +16,61 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/uncaught_errors.dart';
+
+class _FailingDoneSocket extends Stream<Uint8List> implements Socket {
+  _FailingDoneSocket({required this.doneError});
+
+  final Object doneError;
+  final _input = StreamController<Uint8List>();
+  final _done = Completer<void>();
+
+  void triggerDoneError() {
+    if (!_done.isCompleted) {
+      _done.completeError(doneError);
+    }
+  }
+
+  void finishInput() {
+    if (!_input.isClosed) {
+      unawaited(_input.close());
+    }
+  }
+
+  @override
+  StreamSubscription<Uint8List> listen(
+    void Function(Uint8List event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => _input.stream.listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    triggerDoneError();
+    throw const SocketException('Connection reset by peer');
+  }
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<void> close() async {
+    finishInput();
+  }
+
+  @override
+  void destroy() {
+    finishInput();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 class _LoopbackTestSshSocket implements SSHSocket {
   _LoopbackTestSshSocket() {
@@ -486,6 +544,135 @@ void main() {
         });
         expect(zoneErrors, isEmpty);
       }
+    });
+  });
+
+  group('SSHClient.forwardRemotePort cancellation and socket errors', () {
+    test('propagates rejected cancellation, refuses incoming channels, and retries on next close', () async {
+      final socket = _LoopbackTestSshSocket();
+      final client = _authenticatedTestClient(socket);
+      final hooks = clientTestHooks(client);
+      addTearDown(client.close);
+
+      final target = await ServerSocket.bind('127.0.0.1', 0);
+      var acceptedCount = 0;
+      final targetSub = target.listen((incoming) {
+        acceptedCount++;
+        incoming.destroy();
+      });
+      addTearDown(() async {
+        await targetSub.cancel();
+        await target.close();
+      });
+
+      final starting = client.forwardRemotePort(
+        '127.0.0.1',
+        target.port,
+        bindHost: '127.0.0.1',
+        bindPort: 0,
+      );
+      await Future<void>.delayed(Duration.zero);
+      hooks.transport.onMessage!(_tcpipForwardSuccessPayload(9456));
+      final portForward = await starting;
+      expect(portForward.port, 9456);
+
+      var doneCompleted = false;
+      unawaited(portForward.done.then((_) => doneCompleted = true));
+
+      // First close attempt is rejected by the server.
+      final firstClose = portForward.close();
+      await Future<void>.delayed(Duration.zero);
+      hooks.transport.onMessage!(SSH_Message_Request_Failure().encode());
+      await expectLater(firstClose, throwsA(isA<SSHForwardError>()));
+      await pumpEventQueue();
+      expect(portForward.isClosed, isTrue);
+      expect(doneCompleted, isFalse);
+
+      // Incoming forwarded-tcpip channel while server still listens must be
+      // rejected at the SSH layer and never dialed to the local target.
+      final chunksBeforeOpen = socket.sentChunks.length;
+      hooks.transport.onMessage!(
+        SSH_Message_Channel_Open.forwardedTcpip(
+          senderChannel: 77,
+          initialWindowSize: 65536,
+          maximumPacketSize: 32768,
+          host: '127.0.0.1',
+          port: 9456,
+          originatorIP: '127.0.0.1',
+          originatorPort: 50001,
+        ).encode(),
+      );
+      await pumpEventQueue();
+      final replyIds = _outboundMessageIds(socket, from: chunksBeforeOpen);
+      expect(replyIds, contains(SSH_Message_Channel_Open_Failure.messageId));
+      expect(
+        replyIds,
+        isNot(contains(SSH_Message_Channel_Confirmation.messageId)),
+      );
+      expect(acceptedCount, 0);
+
+      // Second close retries cancel-tcpip-forward and completes done on success.
+      final secondClose = portForward.close();
+      await Future<void>.delayed(Duration.zero);
+      hooks.transport.onMessage!(
+        SSH_Message_Request_Success(Uint8List(0)).encode(),
+      );
+      await secondClose;
+      await portForward.done.timeout(const Duration(seconds: 2));
+      expect(doneCompleted, isTrue);
+    });
+
+    test(
+      'completes done when the SSH connection ends after a rejected cancel',
+      () async {
+        final socket = _LoopbackTestSshSocket();
+        final client = _authenticatedTestClient(socket);
+        final hooks = clientTestHooks(client);
+        addTearDown(client.close);
+
+        final starting = client.forwardRemotePort(
+          '127.0.0.1',
+          9,
+          bindHost: '127.0.0.1',
+          bindPort: 0,
+        );
+        await Future<void>.delayed(Duration.zero);
+        hooks.transport.onMessage!(_tcpipForwardSuccessPayload(9457));
+        final portForward = await starting;
+
+        final firstClose = portForward.close();
+        await Future<void>.delayed(Duration.zero);
+        hooks.transport.onMessage!(SSH_Message_Request_Failure().encode());
+        await expectLater(firstClose, throwsA(isA<SSHForwardError>()));
+
+        hooks.handleTransportClosed(null);
+        await portForward.done.timeout(const Duration(seconds: 2));
+      },
+    );
+
+    test('joinSocket consumes socket.done errors on peer reset without uncaught async errors', () async {
+      final zoneErrors = await collectUncaughtErrors(() async {
+        final fakeSocket = _FailingDoneSocket(
+          doneError: const SocketException('Broken pipe'),
+        );
+        final controller = SSHChannelController(
+          localId: 1,
+          localInitialWindowSize: 65536,
+          localMaximumPacketSize: 32768,
+          remoteId: 2,
+          remoteInitialWindowSize: 65536,
+          remoteMaximumPacketSize: 32768,
+          sendMessage: (_) {},
+        );
+        final channel = SSHForwardChannel(controller.channel);
+        // Finish the socket input stream right after addStream rejects so
+        // channel.sink.addStream completes and joinSocket finishes cleanly.
+        unawaited(Future<void>.delayed(Duration.zero, fakeSocket.finishInput));
+        await joinSocket(fakeSocket, channel);
+        channel.destroy();
+        await pumpEventQueue();
+      });
+      expect(zoneErrors, isEmpty);
     });
   });
 }

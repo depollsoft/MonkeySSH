@@ -273,6 +273,26 @@ exit 17
         }
       });
 
+      test('delimits project names that look like helper flags', () {
+        for (final name in ['-api', '--existing', '--']) {
+          for (final windows in [false, true]) {
+            final command = buildMonkeyMuxAttachCommand(
+              executablePath: windows ? r'C:\mux.exe' : '/mux',
+              sessionName: name,
+              windows: windows,
+            );
+            expect(
+              command,
+              endsWith(
+                windows
+                    ? 'attach --quiet -- $name'
+                    : "attach --quiet -- '$name'",
+              ),
+            );
+          }
+        }
+      });
+
       test('passes the force reload policy to attach', () {
         final command = buildMonkeyMuxAttachCommand(
           executablePath: '/home/me/.monkeyssh/bin/monkeymux',
@@ -4161,14 +4181,13 @@ exit 17
               );
             });
 
-        final version = await MonkeyMuxService(installer: installer)
-            .detectedVersion(session, 'work');
-
-        expect(version, '0.2.4');
-        expect(
-          commands.single,
+        final service = MonkeyMuxService(installer: installer);
+        expect(await service.detectedVersion(session, 'work'), '0.2.4');
+        expect(await service.detectedVersion(session, '--existing'), '0.2.4');
+        expect(commands, [
           "'/home/tester/.monkeyssh/bin/monkeymux' control --json 'work'",
-        );
+          "'/home/tester/.monkeyssh/bin/monkeymux' control --json -- '--existing'",
+        ]);
       });
 
       test(

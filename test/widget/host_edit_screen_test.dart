@@ -15,9 +15,11 @@ import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/port_proxy_name.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_themes.dart' as themes;
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/app_permission_service.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -31,6 +33,7 @@ import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/host_edit_screen.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/host_agent_features_section.dart';
+import 'package:monkeyssh/presentation/widgets/terminal_theme_picker.dart';
 
 import '../helpers/host_edit_fixture.dart';
 import '../helpers/tooltip_finder.dart';
@@ -112,6 +115,8 @@ const _proMonetizationState = MonetizationState(
 MonetizationService _buildProMonetizationService() {
   final service = _MockMonetizationService();
   when(() => service.currentState).thenReturn(_proMonetizationState);
+  when(() => service.canUseFeature(MonetizationFeature.hostSpecificThemes))
+      .thenAnswer((_) async => true);
   when(() => service.states)
       .thenAnswer((_) => Stream.value(_proMonetizationState));
   when(() => service.canUseFeature(MonetizationFeature.autoConnectAutomation))
@@ -824,6 +829,143 @@ void main() {
       );
     });
 
+    for (final mode in ['MonkeyMux', 'tmux', 'Plain SSH']) {
+      testWidgets('$mode projects suggest a name, reject duplicates and save', (
+        tester,
+      ) async {
+        Future<void> advance() async {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pump();
+        }
+
+        final harness = await _pumpHostCreateScreen(tester);
+        await _fillRequiredHostFields(tester);
+        if (mode != 'Plain SSH') await _selectStartupMode(tester, mode);
+        await tester.ensureVisible(find.text('Add project'));
+        await tester.tap(find.text('Add project'));
+        await advance();
+        const name = Key('project-workspace');
+        const path = Key('project-directory');
+        await tester.enterText(find.byKey(path), '~/src/web client/');
+        expect(_fieldText(tester, name), 'web-client');
+        if (mode != 'Plain SSH') {
+          await tester.enterText(find.byKey(name), 'new-host');
+          await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+          await advance();
+          expect(
+            find.text('This project is already on this host'),
+            findsOneWidget,
+          );
+        }
+        await tester.enterText(find.byKey(name), 'web');
+        await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+        await advance();
+        await tester.ensureVisible(find.text('web'));
+        await tester.tap(find.text('web'));
+        await advance();
+        await tester.enterText(find.byKey(path), '~/src/frontend');
+        await tester.tap(find.widgetWithText(FilledButton, 'Done'));
+        await advance();
+        await _tapBottomSave(tester);
+        final saved = harness.hostRepository.insertedHost!;
+        expect(
+          saved.tmuxSessionName.value,
+          mode == 'Plain SSH' ? null : 'new-host',
+        );
+        expect(decodeHostProjects(saved.projectDirectories.value), [
+          const HostProject(name: 'web', directory: '~/src/frontend'),
+        ]);
+      });
+    }
+
+    testWidgets(
+      'switching to tmux requires fixing incompatible project names',
+      (tester) async {
+        final harness = await _pumpHostCreateScreen(tester);
+        await _fillRequiredHostFields(tester);
+        await tester.ensureVisible(find.text('Add project'));
+        await tester.tap(find.text('Add project'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.enterText(
+          find.byKey(const Key('project-directory')),
+          '/src/v1.2',
+        );
+        await tester.enterText(
+          find.byKey(const Key('project-workspace')),
+          'v1.2',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await _selectStartupMode(tester, 'tmux');
+        await _tapBottomSave(tester);
+        expect(harness.hostRepository.insertedHost, isNull);
+        expect(find.textContaining('Rename “v1.2”'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'project theme selection and reset are independent of the primary workspace',
+      (tester) async {
+        final harness = await _pumpHostCreateScreen(tester, hasPro: true);
+        await _fillRequiredHostFields(tester);
+        await _selectStartupMode(tester, 'MonkeyMux');
+        Future<void> settle() async {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pump();
+        }
+
+        Future<void> tap(Finder finder) async {
+          await tester.ensureVisible(finder);
+          await tester.tap(finder);
+          await settle();
+        }
+
+        Future<void> choose(String label) async {
+          await tap(find.text(label));
+          tester
+              .widget<TerminalThemePicker>(find.byType(TerminalThemePicker))
+              .onThemeSelected(
+                label == 'Light theme'
+                    ? themes.TerminalThemes.solarizedLight
+                    : themes.TerminalThemes.dracula,
+              );
+          await settle();
+        }
+
+        await tap(find.text('Add project'));
+        await tester.enterText(
+          find.byKey(const Key('project-directory')),
+          '/src/test',
+        );
+        await tap(find.text('Project theme'));
+        await choose('Light theme');
+        await tap(findTooltip('Reset to default').last);
+        await choose('Dark theme');
+        await tap(find.widgetWithText(FilledButton, 'Add project'));
+        await tap(find.text('Default project theme'));
+        await choose('Light theme');
+        await _tapBottomSave(tester);
+        final saved = harness.hostRepository.insertedHost!;
+        final settings = decodeHostProjectSettings(
+          saved.projectDirectories.value,
+        );
+        expect(settings.primary, (
+          light: themes.TerminalThemes.solarizedLight.id,
+          dark: null,
+        ));
+        expect(settings.entries.single.themes, (
+          light: null,
+          dark: themes.TerminalThemes.dracula.id,
+        ));
+        expect(saved.terminalThemeLightId.value, isNull);
+        expect(saved.terminalThemeDarkId.value, isNull);
+      },
+    );
+
     testWidgets('choosing MonkeyMux names the workspace after the label', (
       tester,
     ) async {
@@ -1219,7 +1361,7 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.text('Enter a command or choose "Do nothing"'),
+          find.text('Enter a command or choose "Plain SSH"'),
           findsOneWidget,
         );
         expect(
@@ -1288,7 +1430,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.text('Choose a snippet or select "Do nothing"'),
+        find.text('Choose a snippet or select "Plain SSH"'),
         findsOneWidget,
       );
       expect(harness.hostRepository.insertedHost, isNull);
@@ -2181,7 +2323,7 @@ void main() {
         await _selectStartupMode(tester, 'tmux');
 
         // Navigating back must trigger the discard dialog because startup mode
-        // changed from the initial "Do nothing" value.
+        // changed from the initial "Plain SSH" value.
         await tester.pageBack();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));

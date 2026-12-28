@@ -16,6 +16,7 @@ import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/services/acp_inline_transcript_store.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -24,9 +25,11 @@ import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_offer_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_identity_cache.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/ssh_key_fixtures.dart';
 import '../../helpers/test_fixtures.dart';
 
 const _publicKeyA =
@@ -64,6 +67,19 @@ const _fastArgon2idProfile = TransferArgon2idProfile(
   memoryKiB: 8192,
 );
 
+/// A host in the version 1 format, whose key comes from PBKDF2 with 120,000
+/// iterations. The passphrase is 'example passphrase'.
+const _version1Payload =
+    'MSSH1:eyJ2IjoxLCJhbGciOiJBRVMtR0NNLTI1NiIsImtkZiI6IlBCS0RGMi1ITUFDLVNIQT'
+    'I1NiIsIml0ZXIiOjEyMDAwMCwic2FsdCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHc9PSIsIm'
+    '5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTCIsImNpcGhlcnRleHQiOiJTVDlNNVlxcjlJbjlLVm'
+    'Z6cmFGRzNUa2VCNmtYaFFEbEd1ZmwxTVBZb3FISW41cTJNNmp2TUt3RUI1cHdoTnZXenZPZn'
+    'VLRkNEUktJMWJGeVgxc0wzUXBleDRCLXRjd1JfZFQwNWh1WXVDM3h3OXIwN0xMQ0c5Vk94aH'
+    'BJTDIybnhsWm54aHZMVWVoSVB2c0ZmQlMzSEk3bVI5dnZlYnJvdjNiclJBUEpKUGM2d0tuXz'
+    'ZkY0FRZXBpUXo0VTUxckEyZWN4aTJESFBrbG9tNGJmIiwibWFjIjoiUXJZcDBJcGNTSVdTNz'
+    'BlUGh6dHUtdz09IiwiY2hlY2tzdW0iOiItekxrRVRRb3VEVDRFR1NUY0lLc0FzRHhlM2VJUU'
+    'JwQ19VTDJPcVMyMy00PSJ9';
+
 void main() {
   test('keeps production Argon2id work factors', () {
     const profile = TransferArgon2idProfile();
@@ -90,6 +106,7 @@ void main() {
   late AppDatabase db;
   late HostRepository hostRepository;
   late KeyRepository keyRepository;
+  late SshIdentityCache identityCache;
   late SecretEncryptionService encryptionService;
   late SecureTransferService transferService;
   late int hostsChangedCount;
@@ -98,7 +115,12 @@ void main() {
     db = AppDatabase.forTesting(NativeDatabase.memory());
     encryptionService = SecretEncryptionService.forTesting();
     hostRepository = HostRepository(db, encryptionService);
-    keyRepository = KeyRepository(db, encryptionService);
+    identityCache = SshIdentityCache();
+    keyRepository = KeyRepository(
+      db,
+      encryptionService,
+      identityCache: identityCache,
+    );
     hostsChangedCount = 0;
     transferService = SecureTransferService(
       db,
@@ -129,6 +151,9 @@ void main() {
             username: 'demo',
             tmuxSessionName: const Value('workspace'),
             tmuxWorkingDirectory: const Value('/repo'),
+            projectDirectories: const Value(
+              '[{"name":"api","directory":"/api"}]',
+            ),
             remoteMuxBackend: const Value('monkeyMux'),
             tmuxExtraFlags: const Value('-f /untrusted/config'),
             autoConnectCommand: const Value('echo review'),
@@ -170,12 +195,122 @@ void main() {
         expect(imported.sortOrder, migration ? 8 : 9);
         expect(imported.tmuxSessionName, 'workspace');
         expect(imported.tmuxWorkingDirectory, '/repo');
+        expect(
+          imported.projectDirectories,
+          '[{"name":"api","directory":"/api"}]',
+        );
         expect(imported.remoteMuxBackend, 'monkeyMux');
         expect(imported.tmuxExtraFlags, isNull);
         expect(imported.autoConnectRequiresConfirmation, isTrue);
       },
     );
   }
+
+  test('host transfers and full backups preserve ordered, usable projects for each backend', () async {
+    const projects = [
+      HostProject(name: 'web', directory: '~/Web client'),
+      HostProject(
+        name: 'api',
+        directory: '/src/api',
+        themes: (light: 'iterm2-github-light', dark: 'iterm2-dracula'),
+      ),
+    ];
+    final expected = <String, List<HostProject>>{};
+    for (final backend in ['tmux', 'monkey_mux', null]) {
+      final label = backend ?? 'shell';
+      final id = await hostRepository.insert(
+        HostsCompanion.insert(
+          label: label,
+          hostname: 'example.com',
+          username: 'user',
+          remoteMuxBackend: Value(backend),
+          tmuxSessionName: Value(backend == null ? null : 'main'),
+          tmuxWorkingDirectory: Value(backend == null ? null : '~/main'),
+          projectDirectories: Value(
+            encodeHostProjects(
+              projects,
+              primary: backend == null
+                  ? inheritHostThemes
+                  : (light: null, dark: 'iterm2-nord'),
+            ),
+          ),
+        ),
+      );
+      final host = (await hostRepository.getById(id))!;
+      expected[label] = [
+        if (backend != null)
+          const HostProject(
+            name: 'main',
+            directory: '~/main',
+            themes: (light: null, dark: 'iterm2-nord'),
+          ),
+        ...projects,
+      ];
+      final payload = await transferService.decryptPayload(
+        encodedPayload: await transferService.createHostPayload(
+          host: host,
+          transferPassphrase: 'test',
+        ),
+        transferPassphrase: 'test',
+      );
+      final copy = await transferService.importHostPayload(payload);
+      expect(copy.projects, expected[label]);
+      expect(copy.remoteMuxBackend, backend);
+      await hostRepository.delete(copy.id);
+    }
+    final archive = await transferService.decryptPayload(
+      encodedPayload: await transferService.createFullMigrationPayload(
+        transferPassphrase: 'test',
+      ),
+      transferPassphrase: 'test',
+    );
+    for (final mode in [
+      MigrationImportMode.replace,
+      MigrationImportMode.merge,
+    ]) {
+      await transferService.importFullMigrationPayload(
+        payload: archive,
+        mode: mode,
+      );
+      final restored = await hostRepository.getAll();
+      expect(restored, hasLength(mode == MigrationImportMode.replace ? 3 : 6));
+      for (final host in restored) {
+        expect(host.projects, expected[host.label]);
+        expect(
+          host.remoteMuxBackend,
+          host.label == 'shell' ? null : host.label,
+        );
+      }
+    }
+  });
+
+  test(
+    'replacing all data forgets the keys that were kept in memory',
+    () async {
+      final id = await keyRepository.insert(
+        SshKeysCompanion.insert(
+          name: 'Old',
+          keyType: 'ed25519',
+          publicKey: '',
+          privateKey: 'made-up key',
+          passphrase: const Value('made-up passphrase'),
+        ),
+      );
+      await keyRepository.getById(id);
+      expect(keyRepository.debugDecryptionCacheSize, 2);
+      await identityCache.load([
+        (sshEd25519EncryptedPrivateKey, sshKeyFixturePassphrase),
+      ]);
+      expect(identityCache.debugLength, 1);
+      await transferService.importMigrationData(
+        data: {},
+        mode: MigrationImportMode.replace,
+      );
+      expect(await keyRepository.getAll(), isEmpty);
+      expect(keyRepository.debugDecryptionCacheSize, 0);
+      expect(identityCache.debugLength, 0);
+    },
+  );
 
   for (final table in ['groups', 'snippetFolders']) {
     for (final cycle in [false, true]) {
@@ -1796,6 +1931,27 @@ void main() {
         expect(await commands(), ['{key:esc}{key:esc}']);
         expect(await flag(), 'true');
       });
+    });
+
+    test('opens a version 1 payload', () async {
+      final payload = await transferService.decryptPayload(
+        encodedPayload: _version1Payload,
+        transferPassphrase: 'example passphrase',
+      );
+
+      expect(payload.type, TransferPayloadType.host);
+      expect(payload.data['host'], {
+        'label': 'Old file',
+        'hostname': 'old.example.com',
+        'username': 'user',
+      });
+      await expectLater(
+        transferService.decryptPayload(
+          encodedPayload: _version1Payload,
+          transferPassphrase: 'example passphrasf',
+        ),
+        throwsFormatException,
+      );
     });
 
     test('rejects invalid passphrase', () async {

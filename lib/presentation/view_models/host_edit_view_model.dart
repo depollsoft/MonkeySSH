@@ -11,6 +11,7 @@ import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/tmux_state.dart';
@@ -48,7 +49,7 @@ enum HostStartupMode {
 extension HostStartupModePresentation on HostStartupMode {
   /// Human-readable label used in the startup mode dropdown.
   String get label => switch (this) {
-    HostStartupMode.none => 'Do nothing',
+    HostStartupMode.none => 'Plain SSH',
     HostStartupMode.muxAuto => 'Automatic windows',
     HostStartupMode.monkeyMux => 'MonkeyMux',
     HostStartupMode.tmux => 'tmux',
@@ -128,6 +129,7 @@ typedef HostEditDraft = ({
   String autoConnectCommand,
   String tmuxSession,
   String tmuxWorkingDirectory,
+  String? projectDirectories,
   String tmuxExtraFlags,
   String agentWorkingDirectory,
   String agentTmuxSession,
@@ -422,6 +424,22 @@ class HostEditViewModel extends Notifier<HostEditState> {
                 : 'Fix MonkeyMux workspace name to save this host',
           );
         }
+        if (draft.selectedStartupMode == HostStartupMode.tmux) {
+          for (final project in decodeHostProjects(draft.projectDirectories)) {
+            final issue = validateProjectName(
+              project.name,
+              const [],
+              backend: RemoteMuxBackend.tmux,
+            );
+            if (issue != null) {
+              return HostEditValidationIssue(
+                target: HostEditValidationTarget.tmuxSession,
+                message:
+                    'Rename “${project.name}” in Additional projects. $issue.',
+              );
+            }
+          }
+        }
         return null;
       case HostStartupMode.agent:
         if (validateAgentTmuxExtraFlags(draft.agentTmuxExtraFlags, draft) !=
@@ -494,7 +512,8 @@ class HostEditViewModel extends Notifier<HostEditState> {
 
     // A new plain-shell host is offered MonkeyMux on its first connection.
     if (hostId == null &&
-        request.draft.selectedStartupMode == HostStartupMode.none) {
+        request.draft.selectedStartupMode == HostStartupMode.none &&
+        request.draft.projectDirectories == null) {
       await ref.read(monkeyMuxOfferServiceProvider).markPending(savedHostId);
     }
     ref.invalidate(allHostsProvider);
@@ -625,6 +644,7 @@ class HostEditViewModel extends Notifier<HostEditState> {
       autoConnectRequiresConfirmation: autoConnectRequiresConfirmation,
       tmuxSessionName: normalizedTmuxSessionName,
       tmuxWorkingDirectory: normalizedTmuxWorkingDirectory,
+      projectDirectories: draft.projectDirectories,
       tmuxExtraFlags: normalizedTmuxExtraFlags,
       remoteMuxBackend: normalizedRemoteMuxBackend,
       autoForwardPorts: draft.autoForwardPorts,

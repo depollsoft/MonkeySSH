@@ -6,6 +6,7 @@ import '../../../app/theme.dart';
 import '../../../domain/models/agent_catalog.dart';
 import '../../../domain/services/app_privacy_cover_service.dart';
 import '../../../domain/services/background_ssh_service.dart';
+import '../../../domain/services/desktop_update_service.dart';
 import '../../../domain/services/nearby_sync_controller.dart';
 import '../../../domain/services/port_forward_browser_service.dart';
 import '../../../domain/services/settings_service.dart';
@@ -461,6 +462,15 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       ),
 
     // About
+    if (supportsDesktopUpdates)
+      const SettingsSearchEntry(
+        target: SettingsControl.desktopUpdates,
+        title: 'Automatic updates',
+        subtitle: 'Check for desktop updates from GitHub Releases',
+        category: SettingsCategory.about,
+        icon: Icons.system_update_alt_rounded,
+        keywords: ['install', 'download', 'update'],
+      ),
     const SettingsSearchEntry(
       target: SettingsControl.about,
       title: 'App version & licenses',

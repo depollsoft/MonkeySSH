@@ -17,9 +17,20 @@
 
 One connected native chat is free, and [MonkeySSH Pro](#monkeyssh-pro) adds more at once. [See screenshots and videos for iPhone, iPhone Duo, iPad, Android, and Mac](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets).
 
+## Save several projects on one host
+
+In **Edit Host → Launch after connect**, choose **Plain SSH**, **MonkeyMux** or **tmux**. Select **Add project** and enter a remote directory and a name. You can also open a folder's menu in **Files** and choose **Add as project**. Each project can use its own light and dark terminal themes with Pro.
+
+- **Plain SSH** starts a login shell in the selected directory. The first project is the default. A new login starts a fresh shell.
+- **MonkeyMux and tmux** use the project name as the workspace or session name. The directory applies when the workspace is created. Reopening it keeps the running windows and their current directories. The original workspace remains the default.
+
+In **Hosts**, tap the host to open its default project or tap a folder below it to open that project. **Connections** groups projects that share one SSH login. Close one project to leave its siblings running, or choose **Disconnect all projects** to close the group. The last close releases the shared login. **New connection** creates an independent login. Changes to credentials or the jump route can also require a new login.
+
+If you enable automatic recovery after an unexpected close, MonkeySSH reconnects the saved projects that were open. It waits for you to open a project before starting a shell. Nearby sync, encrypted host transfers and app backups include project settings. Files and running workspaces stay on the server.
+
 ## Give agents project instructions
 
-Open the terminal menu and choose **Custom instructions**. Select **Project** to edit `.agents/monkeymux.md` in the current folder or **User** to edit `~/.agents/monkeymux.md` on the host. The SFTP editor can create either file.
+Open the terminal menu and choose **Options**, then **Custom instructions**. Select **Project** to edit `.agents/monkeymux.md` in the current folder or **User** to edit `~/.agents/monkeymux.md` on the host. The SFTP editor can create either file.
 
 For example, put the test command in your project's file so you don't have to repeat it in every chat.
 
@@ -51,8 +62,10 @@ Native Codex chats use the host's `codex` executable so they can use the same mo
 ### Ask a side question
 
 In native chat, choose **+ → Side chat** or send `/ask Why did you choose that approach?`
-The aliases `/btw`, `/wtf`, and `/side` work the same way. Ask follow-ups in the
-sheet and close it to return to the main chat. The main task keeps running.
+Send `/ask` on its own to type your question in the sheet. It opens immediately,
+even while the main task is running. The aliases `/btw`, `/wtf`, and `/side` work
+the same way. Ask follow-ups in the sheet and close it to return to the main
+chat. Any files you attached stay in the main draft.
 
 Side chats use a second live session (Pro) on the same host with the same
 agent. MonkeySSH sends a snapshot of recent conversation context with the
@@ -94,15 +107,18 @@ MonkeySSH Pro is a monthly or annual subscription. It unlocks:
 - auto-connect automation
 - encrypted host and key transfers
 - encrypted backups and [nearby device sync](docs/nearby-sync.md)
-- host-specific terminal themes
+- host and project terminal themes
 
 Core SSH, terminal, SFTP, the agent window mode choice, and one connected native chat with supported chat and tool controls stay available without Pro.
 
 ## Backup and sync
 
-On Mac, iPhone, iPad and Android, open **Settings → Import & Export → Nearby sync**.
-Start a group on one device. On each additional device, choose **Scan code**
-or **Enter code**. For camera-free pairing, choose **Show text code** on
+On Mac, iPhone, iPad, Android, Windows or Linux, open **Settings → Import & Export → Nearby sync**.
+Start a group on a device with Pro. Your other devices can join to share Pro
+and the library, including passwords and private keys. Keep at least one
+purchase device syncing with the group every 30 days. On each additional
+device, choose **Scan code** or **Enter code** (Windows and Linux use **Enter code**).
+For camera-free pairing, choose **Show text code** on
 the device displaying the QR. Select **Preview libraries** to compare item
 counts. Merge both libraries or confirm which one should replace the other.
 Keep MonkeySSH active on the same local network
@@ -117,7 +133,31 @@ Firebase Analytics and Crashlytics are compiled only into telemetry-enabled buil
 
 ## Platforms
 
-Store releases target iPhone, iPhone Duo, iPad, Android, and macOS (Mac App Store and TestFlight). The repository also carries Windows, Linux, and web targets.
+Store releases target iPhone, iPhone Duo, iPad, Android, and macOS (Mac App Store and TestFlight).
+
+Download desktop builds from [GitHub Releases](https://github.com/depollsoft/MonkeySSH/releases/latest).
+
+**Mac without the App Store** — Open the universal `.dmg` on Apple silicon or
+Intel and drag **MonkeySSH Direct** to Applications. Launch the installed copy.
+It keeps its own library and Keychain entries, so the Mac App Store version
+can stay installed. To share Pro and your library, join your existing group
+under **Settings → Import & Export → Nearby sync**. The direct build has no
+store checkout or restore flow.
+
+Choose the **Windows x64 installer** for a Start menu entry, or extract the entire
+portable ZIP and run `monkeyssh.exe`. On **Linux x64**, install the `.deb`
+with `sudo apt install ./MonkeySSH-1.2.3-linux-amd64.deb` (substitute the
+downloaded filename), or make the AppImage executable and run it. The Linux
+build targets Ubuntu 24.04 and compatible systems. It uses GTK 3, a desktop
+Secret Service keyring and Avahi for Nearby sync.
+
+See [desktop verification and setup](docs/deployment.md#desktop-downloads)
+to check a package before installing it. GitHub desktop builds check for stable
+updates daily. Under **Settings → About → Automatic updates**, you can turn off
+future checks or check manually. MonkeySSH Direct installs updates when you
+quit. Windows installs when you close all windows.
+An AppImage updates in place for the next launch. Debian users choose **Install
+update** and approve the system prompt. No update forces an SSH session to close.
 
 ## Development
 

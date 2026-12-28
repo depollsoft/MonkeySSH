@@ -1335,16 +1335,55 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     unawaited(_refreshAuth(session, quiet: true));
   }
 
+  bool get _canInsertShellCommand {
+    // Ownership can change while the replacement dialog is open.
+    final session = _sessionIn(ref.read(acpSessionManagerProvider).state);
+    return session != null &&
+        session.remoteWriter == null &&
+        session.editingQueuedMessageId == null &&
+        !_sessionChanging &&
+        _composer.isEditable &&
+        !_composer.isEditingQueuedPrompt;
+  }
+
+  Future<void> _insertShellCommand(String code) async {
+    if (!_canInsertShellCommand || code.trim().isEmpty) return;
+    // A leading Bash negation must not turn the single bang into !!.
+    final command = code.startsWith('!') ? '! $code' : '!$code';
+    final draft = _composer.text;
+    if (draft.trim().isNotEmpty && draft != command) {
+      final key = _key;
+      final replace = await showDeleteConfirmationDialog(
+        context,
+        title: 'Replace draft text?',
+        message:
+            'Your current text will be lost. You can review the command '
+            'before running it.',
+        confirmLabel: 'Replace text',
+        requestFocus: terminalOverlayRouteRequestFocus(context),
+      );
+      if (!replace ||
+          !mounted ||
+          _key != key ||
+          !_canInsertShellCommand ||
+          _composer.text != draft) {
+        return;
+      }
+    }
+    _composer.setText(command);
+    (widget.composerFocusController ?? _ownComposerFocusController)
+        .showComposerKeyboard();
+  }
+
   bool _runInlineTerminalCommand(
     String command, {
     required bool sendToAgent,
     String? cwd,
   }) {
-    final trimmed = command.trim();
-    if (trimmed.isEmpty) return false;
+    if (command.trim().isEmpty) return false;
     final session =
-        _lastSession ??
-        ref.read(acpSessionManagerProvider).state.byKeyValue(_key.value);
+        _sessionIn(ref.read(acpSessionManagerProvider).state) ?? _lastSession;
+    if (session?.remoteWriter != null) return false;
     final starter = _buildInlineTerminalStarter(
       sshService: ref.read(sshServiceProvider),
       hostId: widget.hostId,
@@ -1352,7 +1391,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
     _inlineTerminals.launch(
       sessionKey: _key,
-      command: trimmed,
+      command: command,
       cwd: cwd ?? session?.cwd,
       sendToAgent: sendToAgent,
       entries: _lastBaseEntries ?? const [],
@@ -1707,6 +1746,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         _providerSignInRequested = false;
         return manager.reconnectSession(
           hostId: _key.hostId,
+          connectionId: widget.connectionId,
           providerId: _key.providerId,
           bridgeId: _key.bridgeId,
           acpSessionId: _key.acpSessionId,
@@ -3806,6 +3846,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 mcpAppActions: _mcpAppActions(context),
                 onTapLink: _openMarkdownLink,
                 onCopyCode: _copyCode,
+                onInsertCommand:
+                    _sessionChanging ||
+                        session.remoteWriter != null ||
+                        session.editingQueuedMessageId != null
+                    ? null
+                    : _insertShellCommand,
                 onOpenLocation: _openLocation,
                 onOpenSubagent: _openSubagentFromThread,
                 onOpenLinkedMessage: _openLinkedMessage,
@@ -5448,6 +5494,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final launch = await showAcpNewSessionSheet(
       context,
       initialHostId: _key.hostId,
+      connectionId: widget.connectionId,
       initialProviderId: _key.providerId,
       initialWorkingDirectory: session.cwd,
       lockHost: true,
