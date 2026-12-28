@@ -1762,7 +1762,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       );
 
       final draft = _currentDraft();
-      await ref
+      final savedHostId = await ref
           .read(hostEditViewModelProvider(widget.hostId).notifier)
           .save(
             HostEditSaveRequest(
@@ -1771,6 +1771,21 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               hasAgentPresetAccess: hasAgentPresetAccess,
             ),
           );
+      if (widget.hostId != null) {
+        final sessions = ref.read(activeSessionsProvider.notifier);
+        final useHostThemeOverrides = monetizationState.allowsFeature(
+          MonetizationFeature.hostSpecificThemes,
+        );
+        final updated = await ref
+            .read(hostRepositoryProvider)
+            .getById(savedHostId);
+        if (updated != null) {
+          sessions.syncHostProjects(
+            updated,
+            useHostThemeOverrides: useHostThemeOverrides,
+          );
+        }
+      }
       unawaited(_applySavedAutomaticPortForwarding());
       if (widget.hostId == null) {
         unawaited(

@@ -4470,6 +4470,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // a resume liveness probe); preserve any native target and open a fresh
       // connection instead of leaving the screen disconnected.
       _unconfirmedNotificationReuseConnectionId = null;
+      _adoptPromotedProject(reusedSession);
       _rememberMonkeyMuxReconnectTarget(reusedSession);
       _preserveNativeTargetForReconnect(fallbackToActive: true);
       _nativeAcpWindowRequestGeneration++;
@@ -14839,6 +14840,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final suppressAutomaticReconnect =
         _suppressNextAutomaticReconnectConnectionId == connectionId;
     _suppressNextAutomaticReconnectConnectionId = null;
+    _adoptPromotedProject(_observedSession);
     _rememberMonkeyMuxReconnectTarget(_observedSession);
     _prepareTerminalForLostConnection(_observedSession);
     if (_wasBackgrounded) {
@@ -14938,7 +14940,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   void _handleShellClosed() {
     final connectionId = _connectionId;
-    _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
+    final previousSession = _observedSession ?? _activeSession();
+    _adoptPromotedProject(previousSession);
+    _rememberMonkeyMuxReconnectTarget(previousSession);
     _preserveNativeTargetForReconnect();
     _nativeAcpWindowRequestGeneration++;
     _nativeAcpNavigationGeneration++;
@@ -15140,7 +15144,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         mounted && !_connectionCancelled && generation == _connectGeneration;
     _unconfirmedNotificationReuseConnectionId = null;
     _preserveNativeTargetForReconnect(fallbackToActive: true);
-    _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
+    final previousSession = _observedSession ?? _activeSession();
+    _adoptPromotedProject(previousSession);
+    _rememberMonkeyMuxReconnectTarget(previousSession);
     _nativeAcpWindowRequestGeneration++;
     _nativeAcpLaunchGeneration++;
     _cancelNativeAcpWindowOpen(abandon: true);
@@ -15187,6 +15193,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _isConnecting = false;
       }
     }
+  }
+
+  void _adoptPromotedProject(SshSession? session) {
+    if (_selectedProject != null ||
+        session?.project == null ||
+        widget.openedFromShare ||
+        widget.openedFromLink ||
+        widget.openedFromNotification ||
+        _continuationTarget != null) {
+      return;
+    }
+    _selectedProject = _resumedProject(session!);
   }
 
   void _rememberMonkeyMuxReconnectTarget(SshSession? session) {
