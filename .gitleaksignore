@@ -1,0 +1,30 @@
+# Reviewed historical false positives only. Keep the commit SHA on every fingerprint.
+
+# Private key tests use empty markers, ellipses and dummy text. Some matches span multiple tests.
+098c03f90a7c12421f801cc2cc3dae89b79a4bf6:test/widget/key_add_screen_test.dart:private-key:44
+0e377ce8d3088752cb32bf21353ab12f9b1f2d56:test/data/repositories/decrypt_cost_characterization_test.dart:private-key:83
+9c2081d8dd183256c1127713a68661f34000ad56:test/data/repositories/ssh_key_repository_test.dart:private-key:192
+9c2081d8dd183256c1127713a68661f34000ad56:test/domain/services/key_service_test.dart:private-key:47
+9c2081d8dd183256c1127713a68661f34000ad56:test/domain/services/key_service_test.dart:private-key:85
+9c2081d8dd183256c1127713a68661f34000ad56:test/domain/services/key_service_test.dart:private-key:118
+9c2081d8dd183256c1127713a68661f34000ad56:test/domain/services/key_service_test.dart:private-key:150
+9c2081d8dd183256c1127713a68661f34000ad56:test/widget/keys_screen_test.dart:private-key:82
+9c2081d8dd183256c1127713a68661f34000ad56:test/widget/keys_screen_test.dart:private-key:138
+9c2081d8dd183256c1127713a68661f34000ad56:test/widget/keys_screen_test.dart:private-key:191
+a8998f025e940ee99ae0eb786f0df32dbcffc938:test/domain/services/secure_transfer_service_test.dart:private-key:77
+b9ef5a0c0eb57cbb613873df1e3da8ba726dc967:test/widget/keys_screen_test.dart:private-key:21
+
+# SSH repository tests use literal placeholder labels ending in ellipses.
+08dea484c476ce5e60b1f18aee26994b77524958:test/data/repositories/ssh_key_repository_test.dart:generic-api-key:156
+08dea484c476ce5e60b1f18aee26994b77524958:test/data/repositories/ssh_key_repository_test.dart:generic-api-key:222
+08dea484c476ce5e60b1f18aee26994b77524958:test/data/repositories/ssh_key_repository_test.dart:generic-api-key:230
+97981ad6a9d9030662cab1b519561dc128da4d5a:test/data/repositories/ssh_key_repository_test.dart:generic-api-key:156
+97981ad6a9d9030662cab1b519561dc128da4d5a:test/data/repositories/ssh_key_repository_test.dart:generic-api-key:222
+97981ad6a9d9030662cab1b519561dc128da4d5a:test/data/repositories/ssh_key_repository_test.dart:generic-api-key:230
+
+# The Play Billing unit test stubs a transaction token and asserts that the mock returns it.
+1249883033c242c3d839853ec3f051fe0b6fda7d:third_party/in_app_purchase_android/android/src/test/java/io/flutter/plugins/inapppurchase/MethodCallHandlerTest.java:generic-api-key:384
+
+# CocoaPods records local_auth_darwin under SPEC CHECKSUMS in these generated lockfiles.
+e1f9315a09aa546ae3741be0877467024362d8a8:macos/Podfile.lock:generic-api-key:68
+e33b8dbdf4a86eb68d16e118bbf204a2f82a6b20:ios/Podfile.lock:generic-api-key:116

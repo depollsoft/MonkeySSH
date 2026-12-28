@@ -176,36 +176,47 @@ void registerDomainServicesSshExecQueueTests() {
         final second = openNativeChatSshChannel(1, open);
         await tester.pump();
         await Future.wait([first, second]);
-        var probes = 0;
-        final probe = runQueuedSshExec(1, () async => ++probes);
+        // A restored chat and a background preload can stay open for hours.
+        // A third SSH attach waits, but the launch probes still have to run.
         final third = openNativeChatSshChannel(1, open);
+        final order = <String>[];
+        final release = Completer<void>();
+        final active = runQueuedSshExec(1, () {
+          order.add('active');
+          return release.future;
+        });
+        final discovery = runQueuedSshExec(
+          1,
+          () async => order.add('discovery'),
+          priority: SshExecPriority.low,
+        );
+        final probe = runQueuedSshExec(1, () async => order.add('probe'));
         await tester.pump();
         expect(opens, 2);
-        expect(probes, 0);
-        expect(pendingQueuedSshExecCountForTesting(1), 2);
+        expect(order, ['active']);
+        expect(pendingQueuedSshExecCountForTesting(1), 3);
+        release.complete();
+        await tester.pump();
+        expect(order, ['active', 'probe', 'discovery']);
+        await Future.wait([active, probe, discovery]);
+        expect(opens, 2);
 
         ends.first.complete();
         await tester.pump();
-        expect(await probe, 1);
         await third;
         expect(opens, 3);
         final expired = expectLater(
           openNativeChatSshChannel(1, open),
           throwsA(isA<TimeoutException>()),
         );
-        final staleProbe = expectLater(
-          runQueuedSshExec(1, () async => ++probes),
-          throwsA(isA<TimeoutException>()),
-        );
         await tester.pump(const Duration(seconds: 11));
-        await Future.wait([expired, staleProbe]);
+        await expired;
         expect(pendingQueuedSshExecCountForTesting(1), 0);
 
         ends[1].completeError(StateError('connection lost'));
         ends[2].complete();
         await tester.pump();
         expect(opens, 3);
-        expect(probes, 1);
         expect(await runQueuedSshExec(1, () async => 'ready'), 'ready');
       });
 

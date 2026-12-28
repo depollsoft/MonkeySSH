@@ -2843,7 +2843,10 @@ final class MonkeyMuxAcpTransport
       session = await _sessionProvider();
       if (_closed || _terminalFailure || generation != _generation) return;
       _lastHostId = session.hostId;
-      _lastWorkspace = MonkeyMuxService.workspaceName(session);
+      _lastWorkspace = MonkeyMuxService.acpStreamWorkspaceName(
+        session,
+        _bridgeId,
+      );
       final installation = await _installer.ensureInstalled(
         session,
         priority: SshExecPriority.normal,

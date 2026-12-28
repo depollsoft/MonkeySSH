@@ -1763,6 +1763,13 @@ class _HostRow extends ConsumerWidget {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
+    // The host opens its primary mux workspace. Plain SSH has only
+    // explicitly saved folders, including the first one.
+    final projects = host.projects;
+    final projectRows = host.projectBackend == null
+        ? projects
+        : projects.skip(1);
+
     // Single per-host watch, paused while another route covers Home.
     return _RouteVisibleValue<HostRowData>(
       provider: hostRowDataProvider((
@@ -1773,8 +1780,8 @@ class _HostRow extends ConsumerWidget {
       )),
       builder: (context, ref, rowData) => ConnectionPreviewViewer(
         connectionIds: rowData.connectionIds,
-        visible: reorderHandle == null && host.projects.isEmpty,
-        child: _buildRow(context, ref, theme, rowData),
+        visible: reorderHandle == null && projectRows.isEmpty,
+        child: _buildRow(context, ref, theme, rowData, projectRows),
       ),
     );
   }
@@ -1784,6 +1791,7 @@ class _HostRow extends ConsumerWidget {
     WidgetRef ref,
     ThemeData theme,
     HostRowData rowData,
+    Iterable<HostProject> projects,
   ) {
     final colorScheme = theme.colorScheme;
     final isConnected = rowData.isConnected;
@@ -1797,7 +1805,16 @@ class _HostRow extends ConsumerWidget {
       hostname: host.hostname,
       port: host.port,
     );
-    final projects = host.projects;
+    final status = projects.isNotEmpty && reorderHandle == null
+        ? _HostProjects.watchStatus(
+            ref,
+            backend: host.projectBackend,
+            projects: projects,
+            connectionIds: rowData.connectionIds,
+          )
+        : null;
+    final resumePrimary =
+        status?.open.containsKey(host.tmuxSessionName?.trim()) ?? false;
     void openHostConnection() => unawaited(_openHostConnection(context, ref));
 
     return _HomeListRow(
@@ -1901,6 +1918,15 @@ class _HostRow extends ConsumerWidget {
                   ],
                 ),
               ),
+              if (resumePrimary) ...[
+                const SizedBox(width: 8),
+                Text(
+                  'Resume',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: colorScheme.onPrimaryContainer,
+                  ),
+                ),
+              ],
               if (reorderHandle case final grip?)
                 grip
               else
@@ -1918,12 +1944,12 @@ class _HostRow extends ConsumerWidget {
                 ),
             ],
           ),
-          if (projects.isNotEmpty && reorderHandle == null)
+          if (status != null)
             _HostProjects(
-              hostId: host.id,
-              backend: host.projectBackend,
+              host: host,
               projects: projects,
-              connectionIds: rowData.connectionIds,
+              open: status.open,
+              count: status.count,
             )
           else if (previewEntries.any((entry) => entry.hasPreview) &&
               reorderHandle == null) ...[
@@ -2069,7 +2095,24 @@ class _HostRow extends ConsumerWidget {
     if (overlayBox == null) {
       return;
     }
-    final selection = await showMenu<_HostContextAction>(
+    // A mux host's primary project lives on this row. Keep its own
+    // disconnect available beside the host-wide action for pooled logins.
+    final primary = host.projectBackend == null
+        ? null
+        : host.projects.firstOrNull?.name;
+    final matches = <SshSession>[
+      if (primary != null && connectionIds.length > 1)
+        for (final id in connectionIds)
+          if (sessionsNotifier.getSession(id) case final session?)
+            if (_HostProjects._workspace(
+                  session,
+                  sessionsNotifier.getActiveConnection(id),
+                  host.projectBackend,
+                ) ==
+                primary)
+              session,
+    ];
+    final selection = await showMenu<Object>(
       context: context,
       position: RelativeRect.fromRect(
         Rect.fromLTWH(globalPosition.dx, globalPosition.dy, 0, 0),
@@ -2092,6 +2135,21 @@ class _HostRow extends ConsumerWidget {
             title: Text('New connection'),
           ),
         ),
+        for (final session in matches)
+          PopupMenuItem<SshSession>(
+            value: session,
+            child: ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.link_off_rounded),
+              title: Text(
+                matches.length == 1
+                    ? 'Disconnect “$primary”'
+                    : 'Disconnect #${session.connectionId} · $primary',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ),
         if (connectionIds.isNotEmpty)
           PopupMenuItem<_HostContextAction>(
             value: _HostContextAction.disconnect,
@@ -2169,6 +2227,10 @@ class _HostRow extends ConsumerWidget {
       return;
     }
 
+    if (selection is SshSession && primary != null) {
+      await _HostProjects._disconnect(ref, host, primary, selection);
+      return;
+    }
     switch (selection) {
       case _HostContextAction.connect:
         await _openHostConnection(context, ref);
@@ -2300,18 +2362,22 @@ void _openProject(BuildContext context, int hostId, String name) {
 
 class _HostProjects extends ConsumerWidget {
   const _HostProjects({
-    required this.hostId,
-    required this.backend,
+    required this.host,
     required this.projects,
-    required this.connectionIds,
+    required this.open,
+    required this.count,
   });
 
-  final int hostId;
-  final RemoteMuxBackend? backend;
-  final List<HostProject> projects;
-  final List<int> connectionIds;
+  final Host host;
+  final Iterable<HostProject> projects;
+  final Map<String, List<SshSession>> open;
+  final int count;
 
-  String? _workspace(SshSession session, ActiveConnection? connection) {
+  static String? _workspace(
+    SshSession session,
+    ActiveConnection? connection,
+    RemoteMuxBackend? backend,
+  ) {
     if (session.isClosing ||
         connection?.state != SshConnectionState.connected) {
       return null;
@@ -2356,7 +2422,7 @@ class _HostProjects extends ConsumerWidget {
         const PopupMenuDivider(height: 8),
         PopupMenuItem(
           onTap: () {
-            if (context.mounted) _openProject(context, hostId, project.name);
+            if (context.mounted) _openProject(context, host.id, project.name);
           },
           child: ListTile(
             contentPadding: EdgeInsets.zero,
@@ -2380,6 +2446,15 @@ class _HostProjects extends ConsumerWidget {
       ],
     );
     if (!context.mounted || selected == null) return;
+    await _disconnect(ref, host, project.name, selected);
+  }
+
+  static Future<void> _disconnect(
+    WidgetRef ref,
+    Host host,
+    String workspace,
+    SshSession selected,
+  ) async {
     // A switch or reconnect can finish in the menu or during cache cleanup.
     final sessions = ref.read(activeSessionsProvider.notifier);
     final id = selected.connectionId;
@@ -2388,14 +2463,21 @@ class _HostProjects extends ConsumerWidget {
       id,
       stillOwnsConnection: () =>
           identical(sessions.getSession(id), selected) &&
-          _workspace(selected, sessions.getActiveConnection(id)) ==
-              project.name,
+          _workspace(
+                selected,
+                sessions.getActiveConnection(id),
+                host.projectBackend,
+              ) ==
+              workspace,
     );
   }
 
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
+  static ({Map<String, List<SshSession>> open, int count}) watchStatus(
+    WidgetRef ref, {
+    required RemoteMuxBackend? backend,
+    required Iterable<HostProject> projects,
+    required List<int> connectionIds,
+  }) {
     final sessions = ref.read(activeSessionsProvider.notifier);
     final clients = Set<Object>.identity();
     final open = <String, List<SshSession>>{};
@@ -2406,7 +2488,8 @@ class _HostProjects extends ConsumerWidget {
       clients.add(session.client);
       if (assignment == null) continue;
       final workspace = ref.watch(
-        activeConnectionProvider(id).select((c) => _workspace(session, c)),
+        activeConnectionProvider(id)
+            .select((c) => _workspace(session, c, backend)),
       );
       if (workspace != null &&
           (backend != null ||
@@ -2418,19 +2501,24 @@ class _HostProjects extends ConsumerWidget {
         (open[workspace] ??= []).add(session);
       }
     }
+    return (open: open, count: clients.length);
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
     Widget tile(HostProject project) {
       final matches = open[project.name] ?? const <SshSession>[];
       return HostProjectTile(
         project: project,
         active: matches.isNotEmpty,
-        onTap: () => _openProject(context, hostId, project.name),
+        onTap: () => _openProject(context, host.id, project.name),
         onShowMenu: (position) => unawaited(
           _showProjectMenu(context, ref, position, project, matches),
         ),
       );
     }
 
-    final count = clients.length;
     return Padding(
       padding: const EdgeInsetsDirectional.fromSTEB(24, 14, 12, 0),
       child: Column(

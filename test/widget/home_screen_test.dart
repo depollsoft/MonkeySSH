@@ -511,6 +511,49 @@ void main() {
     ),
   );
 
+  testWidgets('a themed primary session alone keeps the normal host preview', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final host =
+        _buildHost(
+          id: 1,
+          label: 'Studio',
+          sortOrder: 0,
+          tmuxSessionName: 'main',
+          remoteMuxBackend: RemoteMuxBackend.tmux,
+        ).copyWith(
+          projectDirectories: Value(
+            encodeHostProjects([], primary: (light: null, dark: 'midnight')),
+          ),
+        );
+    final sessions = _MutableActiveSessionsNotifier(
+      initialConnections: [
+        _buildActiveConnection(connectionId: 1, hostId: 1, preview: 'ready'),
+      ],
+    );
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        overrides: [
+          activeSessionsProvider.overrideWith(() => sessions),
+          allHostsProvider.overrideWith((ref) => Stream.value([host])),
+        ],
+        child: const MaterialApp(home: Scaffold(body: HostsPanel())),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Projects'), findsNothing);
+    expect(find.text('main'), findsNothing);
+    expect(find.byType(ConnectionPreviewStack), findsOneWidget);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(HostsPanel)),
+    );
+    expect(container.read(previewedConnectionsProvider).contains(1), isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'host projects show one shared SSH connection and route by workspace',
     (tester) async {
@@ -579,6 +622,9 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      expect(find.text('app'), findsNothing);
+      expect(find.text('~/src/app'), findsNothing);
+      expect(find.text('api & docs'), findsOneWidget);
       expect(find.text('1 SSH connection'), findsOneWidget);
       // Matching workspace names on independent logins don't resume projects.
       expect(find.text('Resume'), findsNothing);
@@ -600,6 +646,11 @@ void main() {
       expect(Uri.parse(routes.single).queryParameters, {
         'project': 'api & docs',
       });
+      router.pop();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Alpha'));
+      await tester.pumpAndSettle();
+      expect(routes.last, '/terminal/1?project=app');
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -709,6 +760,21 @@ void main() {
       await tester.longPress(find.text('Studio'));
       await tester.pumpAndSettle();
       expect(find.text('Disconnect all'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('the host menu can disconnect just its primary workspace', (
+      tester,
+    ) async {
+      final sessions = await pumpProjects(tester);
+      await tester.longPress(find.text('Studio'));
+      await tester.pumpAndSettle();
+      expect(find.text('Disconnect all'), findsOneWidget);
+      await tester.tap(find.text('Disconnect “app”'));
+      await tester.pumpAndSettle();
+      expect(sessions.disconnectedConnectionIds, [2]);
+      verify(() => tmux.clearCache(2)).called(1);
+      verify(() => mux.clearCache(2)).called(1);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -833,6 +899,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(find.text('/src/api'), findsOneWidget);
     expect(find.text('Resume'), findsOneWidget);
     await tester.longPress(find.text('/src/api'));
     await tester.pumpAndSettle();

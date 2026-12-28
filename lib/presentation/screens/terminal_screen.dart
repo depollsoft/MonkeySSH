@@ -4720,10 +4720,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
 
     try {
-      // Reuse the session's persistent terminal if it exists (preserves
-      // scrollback and screen buffer across screen navigations).
-      final existingTerminal = session.terminal;
-      final sessionTerminal = existingTerminal ?? session.getOrCreateTerminal();
+      final (:terminal, :reuseShell) = session.prepareTerminal();
       if (_defaultMuxWindow case final choice?) {
         // The first window list settles the choice, so load this before one
         // can arrive.
@@ -4740,9 +4737,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sharedClipboardLocalReadProvider.future,
       );
       if (!stillOwnsSession()) return false;
-      final existingMuxBackend = existingTerminal != null
-          ? session.remoteMuxBackend
-          : null;
+      final existingMuxBackend = reuseShell ? session.remoteMuxBackend : null;
       if (existingMuxBackend != null) {
         _activeMuxBackend = existingMuxBackend;
       }
@@ -4756,7 +4751,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ..clipboardAccessSuspended = false;
       }
       _terminal.removeListener(_onTerminalStateChanged);
-      _terminal = sessionTerminal;
+      _terminal = terminal;
       _terminalVisibility.show(_terminal, session);
       _terminalHyperlinkTracker = session.terminalHyperlinkTracker;
       _observeSessionMetadata(session);
@@ -4764,7 +4759,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _terminalReportsMouseWheel = _terminal.mouseMode.reportScroll;
       _lastObservedTerminalBufferRevision = _terminal.bufferRevision;
       _terminal.addListener(_onTerminalStateChanged);
-      if (existingTerminal != null) {
+      if (reuseShell) {
         // getShell can open a replacement after the original channel exits.
         // Continue must only bind the actual channel we checked on Home.
         final target = _continuationTarget;
