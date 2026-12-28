@@ -1564,12 +1564,20 @@ final class AcpClientCapabilityService {
     final sessionId = permission.sessionId;
     final toolCallId = permission.toolCall.toolCallId;
     final isPosix = _isPosixForSession(sessionId);
-    final requestRequiresApproval =
-        AcpJson.object(permission.meta['monkeyssh'])?['permissionPolicy'] ==
-        'ask';
-    final policy = requestRequiresApproval
-        ? AcpPermissionPolicy.ask
-        : permissionPolicyForSession(sessionId);
+    final rawMetaPolicy = AcpJson.object(
+      permission.meta['monkeyssh'],
+    )?['permissionPolicy'];
+    final requestPolicyOverride = switch (rawMetaPolicy) {
+      'readOnly' => AcpPermissionPolicy.readOnly,
+      'ask' => AcpPermissionPolicy.ask,
+      _ => null,
+    };
+    final sessionPolicy = permissionPolicyForSession(sessionId);
+    final policy =
+        requestPolicyOverride != null &&
+            requestPolicyOverride.index < sessionPolicy.index
+        ? requestPolicyOverride
+        : sessionPolicy;
     final policyRevision = _sessionPolicyRevisions[sessionId] ?? 0;
     final rootSessionId = _rootSessionIds[sessionId];
     final sessionRootsRevision = _sessionRootRevisions[sessionId] ?? 0;
@@ -1595,10 +1603,15 @@ final class AcpClientCapabilityService {
         );
     _ensureRequestActive(request);
     final currentRootSessionId = _rootSessionIds[sessionId];
+    final latestSessionPolicy = permissionPolicyForSession(sessionId);
+    final latestEffectivePolicy =
+        requestPolicyOverride != null &&
+            requestPolicyOverride.index < latestSessionPolicy.index
+        ? requestPolicyOverride
+        : latestSessionPolicy;
     final stateChanged =
         // Its chat may have been detached while the paths were checked.
-        (!requestRequiresApproval &&
-            permissionPolicyForSession(sessionId) != policy) ||
+        latestEffectivePolicy != policy ||
         (_sessionPolicyRevisions[sessionId] ?? 0) != policyRevision ||
         (_sessionRootRevisions[sessionId] ?? 0) != sessionRootsRevision ||
         currentRootSessionId != rootSessionId ||
@@ -1607,6 +1620,23 @@ final class AcpClientCapabilityService {
                 parentRootsRevision) ||
         _toolCallPathTracker.revisionFor(sessionId, toolCallId) !=
             toolCallRevision;
+    if (!stateChanged && decision.autoDeny) {
+      final option = decision.selectedOption;
+      await request.respond(<String, Object?>{
+        'outcome': option != null
+            ? AcpSelectedPermissionOutcome(option.id).toJson()
+            : const AcpCancelledPermissionOutcome().toJson(),
+      });
+      _diagnostics.info(
+        'acp.capability',
+        'permission_auto_denied',
+        fields: {
+          'policy': policy.name,
+          'outcome': option != null ? 'selected' : 'cancelled',
+        },
+      );
+      return;
+    }
     if (!stateChanged &&
         decision.autoApprove &&
         decision.selectedOption != null) {
@@ -1835,6 +1865,11 @@ final class AcpClientCapabilityService {
       );
     }
     final policy = permissionPolicyForSession(sessionId);
+    if (policy == AcpPermissionPolicy.readOnly) {
+      throw const AcpClientCapabilityException(
+        'File writes are disabled in read-only mode',
+      );
+    }
     if (AcpPermissionPolicyEvaluator.shouldAutoApproveValidatedWrite(policy)) {
       await _writeFile(path, content);
       _ensureRequestActive(request);
@@ -1885,6 +1920,11 @@ final class AcpClientCapabilityService {
     }
     final params = _objectParams(request);
     final sessionId = _requiredSessionId(params);
+    if (permissionPolicyForSession(sessionId) == AcpPermissionPolicy.readOnly) {
+      throw const AcpClientCapabilityException(
+        'Terminal commands are disabled in read-only mode',
+      );
+    }
     final command = _requiredString(params, 'command');
     final arguments = _stringList(params['args'], 'args');
     final environment = _environment(params['env']);

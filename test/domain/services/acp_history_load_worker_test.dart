@@ -1017,37 +1017,64 @@ void main() {
       expect(result.unread.single.controlLine, isTrue);
     });
 
-    test('preserves requireApproval from _meta.monkeyssh.permissionPolicy on '
-        'subagent_update during history replay', () {
-      final absorber = _absorber();
-      final items = <Object>[];
-      final queries = _feed(
-        absorber,
-        _hello() +
-            [
-              _update({
-                'sessionUpdate': 'subagent_update',
-                'sessionId': 'handoff-ask-child',
-                'title': 'Codex · Careful',
-                '_meta': {
-                  'monkeyssh': {'permissionPolicy': 'ask'},
-                },
-              }),
-              _update({
-                'sessionUpdate': 'subagent_update',
-                'sessionId': 'normal-child',
-                'title': 'Helper',
-              }),
-            ].map(_frame).join(),
-        items,
-        adopt: (_) => true,
-      );
+    test(
+      'preserves ask and readOnly overrides from _meta.monkeyssh.permissionPolicy on '
+      'subagent_update during history replay and tightens ask to readOnly',
+      () {
+        final absorber = _absorber();
+        final items = <Object>[];
+        final queries = _feed(
+          absorber,
+          _hello() +
+              [
+                _update({
+                  'sessionUpdate': 'subagent_update',
+                  'sessionId': 'handoff-ask-child',
+                  'title': 'Codex · Careful',
+                  '_meta': {
+                    'monkeyssh': {'permissionPolicy': 'ask'},
+                  },
+                }),
+                _update({
+                  'sessionUpdate': 'subagent_update',
+                  'sessionId': 'handoff-ask-child',
+                  'title': 'Codex · Careful',
+                  '_meta': {
+                    'monkeyssh': {'permissionPolicy': 'readOnly'},
+                  },
+                }),
+                _update({
+                  'sessionUpdate': 'subagent_update',
+                  'sessionId': 'handoff-ro-child',
+                  'title': 'Claude · Review',
+                  '_meta': {
+                    'monkeyssh': {'permissionPolicy': 'readOnly'},
+                  },
+                }),
+                _update({
+                  'sessionUpdate': 'subagent_update',
+                  'sessionId': 'normal-child',
+                  'title': 'Helper',
+                }),
+              ].map(_frame).join(),
+          items,
+          adopt: (_) => true,
+        );
 
-      expect(queries, hasLength(2));
-      expect(queries[0].child, 'handoff-ask-child');
-      expect(queries[0].requireApproval, isTrue);
-      expect(queries[1].child, 'normal-child');
-      expect(queries[1].requireApproval, isFalse);
-    });
+        expect(queries, hasLength(4));
+        expect(queries[0].child, 'handoff-ask-child');
+        expect(queries[0].requireApproval, isTrue);
+        expect(queries[0].permissionPolicy, 'ask');
+        expect(queries[1].child, 'handoff-ask-child');
+        expect(queries[1].requireApproval, isTrue);
+        expect(queries[1].permissionPolicy, 'readOnly');
+        expect(queries[2].child, 'handoff-ro-child');
+        expect(queries[2].requireApproval, isTrue);
+        expect(queries[2].permissionPolicy, 'readOnly');
+        expect(queries[3].child, 'normal-child');
+        expect(queries[3].requireApproval, isFalse);
+        expect(queries[3].permissionPolicy, isNull);
+      },
+    );
   });
 }

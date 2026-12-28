@@ -2126,6 +2126,42 @@ void registerDomainServicesAcpHandoffServiceTests() {
       expect(stateOf(key).permissionPolicy, AcpPermissionPolicy.ask);
       expect(configs(wire).last['permissionPolicy'], 'ask');
       expect(configs(wire).last['autoApprove'], isFalse);
+
+      // 4. Granular downgrade (autoAcceptEdits -> ask) bypasses discovery
+      //    failure deferral so the bridge does not retain autoAcceptEdits.
+      service.dispose();
+      await manager.dispose();
+      connector = FakeAcpBridgeConnector(supportsAgentHandoff: true);
+      manager = AcpSessionManager(
+        connector: connector,
+        recentSessions: AcpRecentSessionsService(SettingsService(database)),
+        isProUnlocked: () => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      service = AcpHandoffService(
+        manager: manager,
+        agents: agents,
+        isEnabledForHost: (_) => true,
+        diagnostics: const NoopDiagnosticsLogger(),
+        clock: () => now,
+      );
+      final localKey = await start();
+      final localWire = wireOf(localKey);
+      await manager.setPermissionPolicy(
+        localKey,
+        AcpPermissionPolicy.autoAcceptEdits,
+      );
+      await _pump();
+      expect(configs(localWire).last['permissionPolicy'], 'autoAcceptEdits');
+
+      // Expire agent discovery cache and make the next discovery fail.
+      now = now.add(const Duration(minutes: 5));
+      agents.error = Exception('temporary probe failure');
+
+      await manager.setPermissionPolicy(localKey, AcpPermissionPolicy.ask);
+      await _pump();
+      expect(configs(localWire).last['permissionPolicy'], 'ask');
+      expect(configs(localWire).last['autoApprove'], isFalse);
     });
   });
 }

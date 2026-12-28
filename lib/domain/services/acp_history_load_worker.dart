@@ -24,6 +24,7 @@ final class AcpChildSessionQuery {
     required this.parent,
     required this.child,
     this.requireApproval = false,
+    this.permissionPolicy,
   });
 
   /// Identifies the query in its answer.
@@ -35,9 +36,13 @@ final class AcpChildSessionQuery {
   /// The announced session.
   final String child;
 
-  /// Whether the announcement explicitly marked [child] as requiring user
-  /// approval (`_meta.monkeyssh.permissionPolicy == 'ask'`).
+  /// Whether the announcement explicitly restricted [child]'s permissions
+  /// (`_meta.monkeyssh.permissionPolicy` is `'ask'` or `'readOnly'`).
   final bool requireApproval;
+
+  /// Explicit restricted policy from `_meta.monkeyssh.permissionPolicy`
+  /// (`'ask'` or `'readOnly'`), if present.
+  final String? permissionPolicy;
 }
 
 /// Bridge input a worker was given: one undecoded MonkeyMux control line, or
@@ -110,7 +115,7 @@ final class AcpHistoryAbsorber {
   /// Child sessions the controller owns, each with the session that
   /// announced it.
   final Map<String, String> _children;
-  final Set<String> _requireApprovalChildren = <String>{};
+  final Map<String, String> _restrictedChildren = <String, String>{};
   AcpChildSessionQuery? _query;
   var _queries = 0;
   ({String child, String parent, bool adopt})? _answer;
@@ -325,11 +330,19 @@ final class AcpHistoryAbsorber {
       }
       // The controller drops an announcement it does not accept.
       final child = AcpJson.identifier(fields, 'sessionId');
-      final requireApproval =
-          AcpJson.object(
-            AcpJson.object(fields['_meta'])?['monkeyssh'],
-          )?['permissionPolicy'] ==
-          'ask';
+      final rawPolicy = AcpJson.object(
+        AcpJson.object(fields['_meta'])?['monkeyssh'],
+      )?['permissionPolicy'];
+      final restrictedPolicy = switch (rawPolicy) {
+        'readOnly' => 'readOnly',
+        'ask' => 'ask',
+        _ => null,
+      };
+      final existingPolicy = child == null ? null : _restrictedChildren[child];
+      final tightensPolicy =
+          restrictedPolicy != null &&
+          (existingPolicy == null ||
+              (restrictedPolicy == 'readOnly' && existingPolicy != 'readOnly'));
       final answer = _answer;
       _answer = null;
       if (resent) {
@@ -344,16 +357,17 @@ final class AcpHistoryAbsorber {
           answer.parent == session) {
         if (answer.adopt) {
           _children[child] = session;
-          if (requireApproval) _requireApprovalChildren.add(child);
+          if (tightensPolicy) _restrictedChildren[child] = restrictedPolicy;
         }
         applies = answer.adopt;
-      } else if (requireApproval && !_requireApprovalChildren.contains(child)) {
+      } else if (tightensPolicy) {
         _endRun(out);
         final query = _query = AcpChildSessionQuery(
           id: ++_queries,
           parent: session,
           child: child,
           requireApproval: true,
+          permissionPolicy: restrictedPolicy,
         );
         out.add(query);
         return false;

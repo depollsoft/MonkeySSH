@@ -272,6 +272,12 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
           label: 'Permission',
           currentValue: session.permissionPolicy.name,
           choices: [
+            if (session.permissionPolicy == AcpPermissionPolicy.readOnly)
+              AcpQuickChoice(
+                value: AcpPermissionPolicy.readOnly.name,
+                label: 'Read-only',
+                description: 'Restrict this session to read-only actions.',
+              ),
             AcpQuickChoice(
               value: AcpPermissionPolicy.ask.name,
               label: 'Ask',

@@ -686,6 +686,44 @@ AcpPermissionPolicy? inferAcpModePermissionPolicy(
   return inferAcpPermissionPolicyFromModeState(modeState);
 }
 
+/// Whether [option] is a sandbox selector offering a read-only choice.
+bool isAcpSandboxSelectConfigOption(AcpSelectConfigOption option) {
+  final identity = '${option.id} ${option.name}'.toLowerCase();
+  if (!identity.contains('sandbox')) return false;
+  return _selectConfigValues(option).any(
+    (entry) =>
+        _normalizedPermissionToken(entry.value) == 'readonly' ||
+        _normalizedPermissionToken(entry.name) == 'readonly',
+  );
+}
+
+bool _choicesHaveReadOnlyMode(Iterable<({String id, String? name})> choices) =>
+    choices.any(
+      (choice) => _kWorkflowReadOnlyPermissionTokens.contains(
+        _normalizedPermissionToken(choice.id),
+      ),
+    );
+
+/// Whether [option] is a mode selector whose choices include a read-only or
+/// plan choice (such as OpenCode's `[build, plan]` or Codex's `[read-only,
+/// auto, full-access]`).
+bool isAcpReadOnlyCapableModeOption(AcpSelectConfigOption option) {
+  if (!_isModeSelectOption(option)) return false;
+  return _choicesHaveReadOnlyMode(
+    _selectConfigValues(option).map((e) => (id: e.value, name: e.name)),
+  );
+}
+
+/// Whether legacy [modeState] includes a read-only or plan mode choice.
+bool isAcpReadOnlyCapableModeState(AcpSessionModeState modeState) {
+  if (modeState.availableModes.isEmpty || isAcpLegacyModeEffort(modeState)) {
+    return false;
+  }
+  return _choicesHaveReadOnlyMode(
+    modeState.availableModes.map((m) => (id: m.id, name: m.name)),
+  );
+}
+
 /// Returns the effective permission policy for a session combining its
 /// [localPolicy] with any provider-side permission selector or mode.
 AcpPermissionPolicy effectiveAcpPermissionPolicy({
@@ -693,6 +731,9 @@ AcpPermissionPolicy effectiveAcpPermissionPolicy({
   required List<AcpSessionConfigOption> configOptions,
   AcpSessionModeState? modeState,
 }) {
+  if (localPolicy == AcpPermissionPolicy.readOnly) {
+    return AcpPermissionPolicy.readOnly;
+  }
   final dedicated = inferAcpDedicatedPermissionPolicy(configOptions);
   final modePolicy = inferAcpModePermissionPolicy(configOptions, modeState);
   if (dedicated != null) {
@@ -802,18 +843,16 @@ String? _pickPermissionChoice(
   }
 
   String? findWorkflowReadOnly() {
-    for (final choice in list) {
-      final token = _normalizedPermissionToken(choice.id);
-      if (_kWorkflowReadOnlyPermissionTokens.contains(token)) return choice.id;
-    }
-    if (dedicatedPermissionOption) {
+    for (final wanted in const ['readonly', 'plan']) {
       for (final choice in list) {
-        final name = choice.name;
-        if (name != null &&
-            _kWorkflowReadOnlyPermissionTokens.contains(
-              _normalizedPermissionToken(name),
-            )) {
-          return choice.id;
+        if (_normalizedPermissionToken(choice.id) == wanted) return choice.id;
+      }
+      if (dedicatedPermissionOption) {
+        for (final choice in list) {
+          final name = choice.name;
+          if (name != null && _normalizedPermissionToken(name) == wanted) {
+            return choice.id;
+          }
         }
       }
     }
@@ -853,6 +892,24 @@ String? _pickPermissionChoice(
         return findAutoAcceptEdits() ?? findWorkflowReadOnly();
       }
       return null;
+    case AcpPermissionPolicy.readOnly:
+      if (findWorkflowReadOnly() case final roChoice?) return roChoice;
+      final carriesPermissions =
+          dedicatedPermissionOption ||
+          list.any((choice) {
+            final policy = _classifyPermissionChoice(
+              choice.id,
+              choice.name,
+              dedicatedPermissionOption: false,
+              hasExplicitYoloChoice: hasExplicitYolo,
+            );
+            return policy == AcpPermissionPolicy.yolo ||
+                policy == AcpPermissionPolicy.autoAcceptEdits;
+          });
+      if (carriesPermissions) {
+        return findInteractiveAsk();
+      }
+      return null;
   }
 }
 
@@ -876,12 +933,44 @@ Object? selectAcpPermissionOptionValue(
       };
     case AcpSelectConfigOption(:final currentValue):
       final dedicated = isAcpPermissionConfigOption(option);
-      if (!dedicated && !isAcpPermissionModeOption(option)) return null;
+      if (dedicated) {
+        return _pickPermissionChoice(
+          _selectConfigValues(option)
+              .map((entry) => (id: entry.value, name: entry.name)),
+          currentId: currentValue,
+          dedicatedPermissionOption: true,
+          targetPolicy: targetPolicy,
+        );
+      }
+      if (targetPolicy == AcpPermissionPolicy.readOnly) {
+        if (isAcpSandboxSelectConfigOption(option)) {
+          return _pickPermissionChoice(
+            _selectConfigValues(option)
+                .map((entry) => (id: entry.value, name: entry.name)),
+            currentId: currentValue,
+            dedicatedPermissionOption: true,
+            targetPolicy: targetPolicy,
+          );
+        }
+        if (_isModeSelectOption(option) &&
+            (isAcpPermissionModeOption(option) ||
+                isAcpReadOnlyCapableModeOption(option))) {
+          return _pickPermissionChoice(
+            _selectConfigValues(option)
+                .map((entry) => (id: entry.value, name: entry.name)),
+            currentId: currentValue,
+            dedicatedPermissionOption: false,
+            targetPolicy: targetPolicy,
+          );
+        }
+        return null;
+      }
+      if (!isAcpPermissionModeOption(option)) return null;
       return _pickPermissionChoice(
         _selectConfigValues(option)
             .map((entry) => (id: entry.value, name: entry.name)),
         currentId: currentValue,
-        dedicatedPermissionOption: dedicated,
+        dedicatedPermissionOption: false,
         targetPolicy: targetPolicy,
       );
     case AcpUnknownConfigOption():
@@ -896,6 +985,18 @@ String? selectAcpPermissionModeId(
   AcpSessionModeState modeState,
   AcpPermissionPolicy targetPolicy,
 ) {
+  if (targetPolicy == AcpPermissionPolicy.readOnly) {
+    if (!isAcpPermissionModeState(modeState) &&
+        !isAcpReadOnlyCapableModeState(modeState)) {
+      return null;
+    }
+    return _pickPermissionChoice(
+      modeState.availableModes.map((mode) => (id: mode.id, name: mode.name)),
+      currentId: modeState.currentModeId,
+      dedicatedPermissionOption: false,
+      targetPolicy: targetPolicy,
+    );
+  }
   if (!isAcpPermissionModeState(modeState)) return null;
   return _pickPermissionChoice(
     modeState.availableModes.map((mode) => (id: mode.id, name: mode.name)),

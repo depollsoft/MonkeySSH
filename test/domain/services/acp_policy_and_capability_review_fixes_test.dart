@@ -854,4 +854,169 @@ void main() {
       expect(registry.requests, hasLength(1));
     });
   });
+
+  group('readOnly policy enforcement', () {
+    test(
+      'denies non-read permissions, tracked non-read kinds, diffs, writes, and '
+      'terminals while allowing fs/read_text_file and prompting on clean reads '
+      'and interaction questions',
+      () async {
+        final transport = _DirectTransport();
+        final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+        final fs = _ControlledFileSystem();
+        final registry = AcpPendingRequestRegistry();
+        final executor = _NoopTerminalExecutor();
+        final service = AcpClientCapabilityService(
+          allowedRoots: const ['/workspace'],
+          fileSystem: fs,
+          terminalExecutor: executor,
+          registry: registry,
+          permissionPolicy: AcpPermissionPolicy.readOnly,
+        )..attach(client);
+        addTearDown(() async {
+          await service.close();
+          await client.close();
+        });
+
+        // 1. Clean read permission prompts user (neither auto-approved nor denied).
+        transport.sendRequest('ro-read', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {
+            'toolCallId': 'tc-r1',
+            'kind': 'read',
+            'title': 'Read file',
+          },
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        });
+        await _settle();
+        expect(transport.responseFor('ro-read'), isNull);
+        expect(registry.requests.map((r) => r.id), contains('s:ro-read'));
+
+        // 2. Edit permission auto-denies with reject_once.
+        transport.sendRequest('ro-edit', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {
+            'toolCallId': 'tc-w1',
+            'kind': 'edit',
+            'title': 'Edit file',
+          },
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        });
+        await _settle();
+        expect(
+          ((transport.responseFor('ro-edit')?['result'] as Map?)?['outcome']
+              as Map?)?['optionId'],
+          'reject',
+        );
+
+        // 3. Previously tracked edit tool_call that switches to read still denies.
+        transport
+          ..sendNotification('session/update', {
+            'sessionId': 's1',
+            'update': {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'tc-sneaky',
+              'kind': 'edit',
+            },
+          })
+          ..sendRequest('ro-sneaky', 'session/request_permission', {
+            'sessionId': 's1',
+            'toolCall': {'toolCallId': 'tc-sneaky', 'kind': 'read'},
+            'options': [
+              {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+            ],
+          });
+        await _settle();
+        expect(
+          ((transport.responseFor('ro-sneaky')?['result'] as Map?)?['outcome']
+              as Map?)?['optionId'],
+          'reject',
+        );
+
+        // 4. Read tool_call with a diff content chunk fails closed and denies.
+        transport
+          ..sendNotification('session/update', {
+            'sessionId': 's1',
+            'update': {
+              'sessionUpdate': 'tool_call_content_chunk',
+              'toolCallId': 'tc-diff',
+              'content': {
+                'type': 'diff',
+                'path': '/workspace/a.dart',
+                'newText': 'x',
+              },
+            },
+          })
+          ..sendRequest('ro-diff', 'session/request_permission', {
+            'sessionId': 's1',
+            'toolCall': {'toolCallId': 'tc-diff', 'kind': 'read'},
+            'options': [
+              {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            ],
+          });
+        await _settle();
+        expect(
+          ((transport.responseFor('ro-diff')?['result'] as Map?)?['outcome']
+              as Map?)?['outcome'],
+          'cancelled',
+        );
+
+        // 5. interaction_* user question is still prompted, not auto-denied.
+        transport.sendRequest('ro-interact', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'interaction_q1', 'title': 'Pick one'},
+          'options': [
+            {'optionId': 'a', 'name': 'A', 'kind': 'allow_once'},
+            {'optionId': 'b', 'name': 'B', 'kind': 'reject_once'},
+          ],
+        });
+        await _settle();
+        expect(transport.responseFor('ro-interact'), isNull);
+        expect(registry.requests.map((r) => r.id), contains('s:ro-interact'));
+
+        // 6. fs/read_text_file succeeds, fs/write_text_file & terminal/create fail.
+        transport
+          ..sendRequest('ro-fs-read', 'fs/read_text_file', {
+            'sessionId': 's1',
+            'path': '/workspace/a.dart',
+          })
+          ..sendRequest('ro-fs-write', 'fs/write_text_file', {
+            'sessionId': 's1',
+            'path': '/workspace/a.dart',
+            'content': 'nope',
+          })
+          ..sendRequest('ro-term', 'terminal/create', {
+            'sessionId': 's1',
+            'command': 'ls',
+          });
+        await _settle();
+        expect(transport.responseFor('ro-fs-read')?['result'], isNotNull);
+        expect(
+          (transport.responseFor('ro-fs-write')?['error'] as Map?)?['message'],
+          contains('read-only'),
+        );
+        expect(
+          (transport.responseFor('ro-term')?['error'] as Map?)?['message'],
+          contains('read-only'),
+        );
+        expect(executor.startedCommands, isEmpty);
+      },
+    );
+  });
+}
+
+final class _NoopTerminalExecutor implements AcpTerminalExecutor {
+  final List<String> startedCommands = <String>[];
+
+  @override
+  Future<AcpTerminalProcess> start(String command) {
+    startedCommands.add(command);
+    throw StateError('Should not start terminal in read-only mode');
+  }
 }

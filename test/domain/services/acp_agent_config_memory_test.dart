@@ -2224,5 +2224,185 @@ void main() {
         expect(setCalls, isNot(contains('approval_policy=ask')));
       },
     );
+
+    test('readOnly policy selects plan/read-only/sandbox and fails closed on '
+        'downgrade errors while suppressing mid-loop reconciliation', () async {
+      // 1. Pure selection helpers for readOnly.
+      const workflowMode = AcpSelectConfigOption(
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        currentValue: 'build',
+        options: [
+          AcpConfigValue(value: 'build', name: 'Build'),
+          AcpConfigValue(value: 'plan', name: 'Plan'),
+        ],
+      );
+      const sandboxOpt = AcpSelectConfigOption(
+        id: 'sandbox',
+        name: 'Sandbox',
+        currentValue: 'workspace-write',
+        options: [
+          AcpConfigValue(value: 'read-only', name: 'Read Only'),
+          AcpConfigValue(value: 'workspace-write', name: 'Workspace Write'),
+        ],
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          workflowMode,
+          AcpPermissionPolicy.readOnly,
+        ),
+        'plan',
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          sandboxOpt,
+          AcpPermissionPolicy.readOnly,
+        ),
+        'read-only',
+      );
+      expect(
+        selectAcpPermissionOptionValue(workflowMode, AcpPermissionPolicy.ask),
+        isNull,
+      );
+      expect(
+        effectiveAcpPermissionPolicy(
+          localPolicy: AcpPermissionPolicy.readOnly,
+          configOptions: const [workflowMode],
+        ),
+        AcpPermissionPolicy.readOnly,
+      );
+
+      // 2. Ask handoff to a target starting in bypassPermissions +
+      //    approval_policy=yolo downgrades BOTH without mid-loop
+      //    reconciliation resetting _permissionPolicy back to YOLO.
+      final options = <Map<String, Object?>>[
+        {
+          'id': 'mode',
+          'name': 'Mode',
+          'category': 'mode',
+          'type': 'select',
+          'currentValue': 'bypassPermissions',
+          'options': [
+            {'value': 'default', 'name': 'Default'},
+            {'value': 'plan', 'name': 'Plan'},
+            {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+          ],
+        },
+        {
+          'id': 'approval_policy',
+          'name': 'Approval',
+          'category': 'permissions',
+          'type': 'select',
+          'currentValue': 'yolo',
+          'options': [
+            {'value': 'ask', 'name': 'Ask'},
+            {'value': 'yolo', 'name': 'YOLO'},
+          ],
+        },
+      ];
+      final setCalls = <String>[];
+      var rejectDowngrade = false;
+      var nextSession = 0;
+      final stateBySession = <String, List<Map<String, Object?>>>{};
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              final sid = 'ro-s-${++nextSession}';
+              final initial = [
+                for (final opt in options) Map<String, Object?>.of(opt),
+              ];
+              stateBySession[sid] = initial;
+              transport.reply(id, {'sessionId': sid, 'configOptions': initial});
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final sid = params['sessionId']! as String;
+              final cid = params['configId']! as String;
+              final val = params['value']! as String;
+              setCalls.add('$cid=$val');
+              if (rejectDowngrade && cid == 'approval_policy') {
+                transport.replyError(id, -32602, 'Refused downgrade');
+                return true;
+              }
+              final updated = _applyOptionChange(
+                stateBySession[sid]!,
+                cid,
+                val,
+              );
+              stateBySession[sid] = updated;
+              // Simulate a live config_option_update notification arriving
+              // right after the first RPC while approval_policy is still yolo.
+              transport
+                ..notify('session/update', {
+                  'sessionId': sid,
+                  'update': {
+                    'sessionUpdate': 'config_option_update',
+                    'configOptions': updated,
+                  },
+                })
+                ..reply(id, {'configOptions': updated});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+      final parentKey = await startNew(manager);
+      await manager.setConfigOption(
+        parentKey,
+        configId: 'mode',
+        value: 'default',
+      );
+      await manager.setConfigOption(
+        parentKey,
+        configId: 'approval_policy',
+        value: 'ask',
+      );
+      await manager.setPermissionPolicy(parentKey, AcpPermissionPolicy.ask);
+
+      setCalls.clear();
+      final askHandoff = await manager.handOffSession(
+        parentKey,
+        providerId: AcpBuiltinProviderIds.codex,
+        cwd: '/home/test',
+      );
+      expect(askHandoff, isA<AcpSessionLaunchStarted>());
+      expect(setCalls, ['mode=default', 'approval_policy=ask']);
+      final childKey = (askHandoff as AcpSessionLaunchStarted).key;
+      expect(
+        manager.state.byKeyValue(childKey.value)!.permissionPolicy,
+        AcpPermissionPolicy.ask,
+      );
+
+      // 3. Direct handoff from a readOnly session switches target to plan + ask.
+      await manager.setPermissionPolicy(childKey, AcpPermissionPolicy.readOnly);
+      setCalls.clear();
+      final roHandoff = await manager.handOffSession(
+        childKey,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+      );
+      expect(roHandoff, isA<AcpSessionLaunchStarted>());
+      expect(setCalls, ['mode=plan', 'approval_policy=ask']);
+      final roKey = (roHandoff as AcpSessionLaunchStarted).key;
+      expect(
+        manager.state.byKeyValue(roKey.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+
+      // 4. Failed permission downgrade fails the handoff launch closed.
+      rejectDowngrade = true;
+      final failedHandoff = await manager.handOffSession(
+        parentKey,
+        providerId: AcpBuiltinProviderIds.codex,
+        cwd: '/home/test',
+      );
+      expect(failedHandoff, isA<AcpSessionLaunchFailed>());
+    });
   });
 }
