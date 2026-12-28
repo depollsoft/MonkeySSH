@@ -12858,6 +12858,78 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
       }
 
+      for (final expired in [false, true]) {
+        for (final target in ['sibling', 'owned', 'fresh']) {
+          test(
+            'project resume protects replacement candidates (expired=$expired, target=$target)',
+            () async {
+              await manager.dispose();
+              manager = buildManager(owner: target == 'sibling' ? 11 : 22);
+              final first = await startCopilot();
+              if (target != 'fresh') {
+                connector
+                  ..availableBridges.add('running')
+                  ..bridgeRunningSession = (_) => 'running';
+              }
+              final result = expired
+                  ? await manager.reconnectSession(
+                      hostId: 1,
+                      connectionId: 22,
+                      providerId: first.providerId,
+                      bridgeId: 'gone',
+                      acpSessionId: 'second',
+                      cwd: '/repo',
+                      replace: [first],
+                    )
+                  : await manager.resumeProviderSession(
+                      hostId: 1,
+                      connectionId: 22,
+                      providerId: first.providerId,
+                      acpSessionId: 'second',
+                      cwd: '/repo',
+                      replace: [first],
+                    );
+              if (target == 'sibling') {
+                expect(result, isA<AcpSessionLaunchFailed>());
+                expect(connector.stoppedBridges, isEmpty);
+                expect(manager.liveSessionKeyValues, {first.value});
+              } else {
+                expect(result, isA<AcpSessionLaunchStarted>());
+                expect(connector.stoppedBridges, [first.bridgeId]);
+                expect(manager.liveSessionKeyValues, {
+                  (result as AcpSessionLaunchStarted).key.value,
+                });
+              }
+            },
+          );
+        }
+      }
+
+      test('project resume protects a live chat if a fresh bridge outlives its workspace', () async {
+        final first = await startCopilot();
+        final gate = Completer<void>();
+        connector.startGate = gate.future;
+        final pending = manager.resumeProviderSession(
+          hostId: 1,
+          connectionId: 22,
+          providerId: first.providerId,
+          acpSessionId: 'second',
+          cwd: '/repo',
+          replace: [first],
+        );
+        await _pump();
+        expect(connector.startedBridges, hasLength(2));
+        expect(connector.stoppedBridges, isEmpty);
+        activeWorkspace = 'other';
+        gate.complete();
+        expect(await pending, isA<AcpSessionLaunchFailed>());
+        expect(connector.askedToStopIfUnattached, [
+          connector.startedBridges.last,
+        ]);
+        expect(connector.stoppedBridges, [connector.startedBridges.last]);
+        expect(manager.liveSessionKeyValues, {first.value});
+      });
+
       test(
         'project window reconnect preserves a joined bridge connection',
         () async {
