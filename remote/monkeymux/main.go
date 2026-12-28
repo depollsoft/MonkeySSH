@@ -791,10 +791,11 @@ type controlMessage struct {
 	AgentTool      string `json:"agentTool,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
 
-	// WorktreePath and WorktreeAction report, update, remove, or clear active
-	// git worktrees for a window via set_window_worktree.
+	// WorktreePath, WorktreeAction, and SessionScope report, update, remove,
+	// or clear active git worktrees for a window via set_window_worktree.
 	WorktreePath   string `json:"worktreePath,omitempty"`
 	WorktreeAction string `json:"worktreeAction,omitempty"`
+	SessionScope   string `json:"sessionScope,omitempty"`
 }
 
 type controlResponse struct {
@@ -1152,6 +1153,7 @@ type muxWindow struct {
 	name                      string
 	cwd                       string
 	worktreePaths             []string
+	worktreePersistedPaths    []string
 	worktreeSessionKey        sessionMetadataKey
 	pendingWorktreeOps        []pendingWorktreeOp
 	command                   string
@@ -6202,12 +6204,13 @@ func (s *muxServer) createWindowWithStarter(
 	}
 
 	initialWorktreePaths := normalizeWorktreePaths(options.worktreePaths, "")
+	initialPersistedWorktreePaths := slices.Clone(initialWorktreePaths)
 	var initialWorktreeKey sessionMetadataKey
 	if options.nativeAcpBridgeID == "" {
 		if key, ok := makeSessionMetadataKey(agentTool, options.agentSessionID); ok {
 			initialWorktreeKey = key
 			if len(initialWorktreePaths) == 0 {
-				initialWorktreePaths = hydrateSessionWorktrees(key)
+				initialWorktreePaths, initialPersistedWorktreePaths = hydrateSessionWorktreesWithRaw(key)
 			}
 		}
 	}
@@ -6264,6 +6267,7 @@ func (s *muxServer) createWindowWithStarter(
 		name:                       name,
 		cwd:                        cwd,
 		worktreePaths:              initialWorktreePaths,
+		worktreePersistedPaths:     initialPersistedWorktreePaths,
 		worktreeSessionKey:         initialWorktreeKey,
 		command:                    filepath.Base(cmd.Path),
 		launchCommand:              options.launchCommand,
@@ -10107,7 +10111,12 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if id == "" {
 			id = s.activeWindowID()
 		}
-		window, serverID, orderRevision, stateRevision, err := s.setWindowWorktree(id, request.WorktreeAction, request.WorktreePath)
+		reportedPaths, window, serverID, orderRevision, stateRevision, err := s.setWindowWorktree(
+			id,
+			request.WorktreeAction,
+			request.WorktreePath,
+			request.SessionScope,
+		)
 		if err != nil {
 			client.sendError(request, err)
 			return
@@ -10120,6 +10129,8 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			ServerID:      serverID,
 			OrderRevision: orderRevision,
 			StateRevision: stateRevision,
+			WorktreePath:  primaryWorktreePath(reportedPaths),
+			WorktreePaths: reportedPaths,
 			Window:        ptrWindowSnapshot(window),
 		})
 	case "read_window":
@@ -10940,9 +10951,9 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 	s.mu.Unlock()
 
 	key, hasKey := makeSessionMetadataKey(providerID, sessionID)
-	var hydrated []string
+	var hydratedLive, hydratedRaw []string
 	if hasKey && prevKey != key && needsHydration {
-		hydrated = hydrateSessionWorktrees(key)
+		hydratedLive, hydratedRaw = hydrateSessionWorktreesWithRaw(key)
 	}
 
 	var persistPaths []string
@@ -10967,24 +10978,29 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 	window.nativeAcpSessionID = sessionID
 	if hasKey {
 		if len(window.pendingWorktreeOps) > 0 {
-			nextPaths := replayPendingWorktreeOps(hydrated, window.pendingWorktreeOps)
-			window.worktreePaths = nextPaths
+			nextLive := replayPendingWorktreeOps(hydratedLive, window.pendingWorktreeOps)
+			nextPersisted := replayPendingWorktreeOps(hydratedRaw, window.pendingWorktreeOps)
+			window.worktreePaths = nextLive
+			window.worktreePersistedPaths = nextPersisted
 			window.pendingWorktreeOps = nil
 			window.worktreeSessionKey = key
-			persistPaths = slices.Clone(nextPaths)
+			persistPaths = slices.Clone(nextPersisted)
 			persistSeq = nextSessionMetadataWriteSeq()
 			shouldPersist = true
 		} else if window.worktreeSessionKey != key {
 			priorKey := window.worktreeSessionKey
 			window.worktreeSessionKey = key
-			nextPaths := hydrated
-			if len(nextPaths) == 0 && priorKey == (sessionMetadataKey{}) && len(window.worktreePaths) > 0 {
-				nextPaths = slices.Clone(window.worktreePaths)
-				persistPaths = slices.Clone(nextPaths)
+			nextLive := hydratedLive
+			nextPersisted := hydratedRaw
+			if len(nextPersisted) == 0 && priorKey == (sessionMetadataKey{}) && len(window.worktreePaths) > 0 {
+				nextLive = slices.Clone(window.worktreePaths)
+				nextPersisted = slices.Clone(nextLive)
+				persistPaths = slices.Clone(nextPersisted)
 				persistSeq = nextSessionMetadataWriteSeq()
 				shouldPersist = true
 			}
-			window.worktreePaths = nextPaths
+			window.worktreePaths = nextLive
+			window.worktreePersistedPaths = nextPersisted
 		}
 	}
 	snapshot := s.snapshotLocked(window)

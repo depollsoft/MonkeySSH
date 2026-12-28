@@ -205,13 +205,13 @@ func resolveWorktreePathForRemove(rawPath, fallbackCwd string) (string, error) {
 	return filepath.Clean(expanded), nil
 }
 
-func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowSnapshot, string, uint64, uint64, error) {
+func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope string) ([]string, windowSnapshot, string, uint64, uint64, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if strings.ContainsRune(trimmed, 0) {
-		return windowSnapshot{}, "", 0, 0, errors.New("worktree path contains NUL byte")
+		return nil, windowSnapshot{}, "", 0, 0, errors.New("worktree path contains NUL byte")
 	}
 	if len(trimmed) > maxWorktreePathBytes {
-		return windowSnapshot{}, "", 0, 0, errors.New("worktree path is too long")
+		return nil, windowSnapshot{}, "", 0, 0, errors.New("worktree path is too long")
 	}
 	normalizedAction := strings.ToLower(strings.TrimSpace(action))
 	switch normalizedAction {
@@ -223,21 +223,22 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowS
 		}
 	case "add", "replace", "remove", "clear":
 	default:
-		return windowSnapshot{}, "", 0, 0, fmt.Errorf("invalid worktree action %q", action)
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("invalid worktree action %q", action)
 	}
 	if normalizedAction != "clear" && trimmed == "" {
-		return windowSnapshot{}, "", 0, 0, fmt.Errorf("worktree path is required for action %q", normalizedAction)
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("worktree path is required for action %q", normalizedAction)
 	}
+	sessionScope = strings.TrimSpace(sessionScope)
 
 	s.mu.Lock()
 	window := s.windowByIDLocked(windowID)
 	if window == nil || window.closed {
 		s.mu.Unlock()
-		return windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", windowID)
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", windowID)
 	}
 	windowCwd := window.cwd
 	bridgeID := window.nativeAcpBridgeID
-	needNativeSessionID := bridgeID != "" && strings.TrimSpace(window.nativeAcpSessionID) == ""
+	needNativeSessionID := bridgeID != "" && sessionScope == "" && strings.TrimSpace(window.nativeAcpSessionID) == ""
 	needTerminalSessionID := bridgeID == "" && strings.TrimSpace(window.agentSessionID) == ""
 	s.mu.Unlock()
 
@@ -251,7 +252,17 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowS
 			resolvedPath, err = resolveOrchestratorCwd(trimmed, windowCwd)
 		}
 		if err != nil {
-			return windowSnapshot{}, "", 0, 0, err
+			return nil, windowSnapshot{}, "", 0, 0, err
+		}
+	}
+
+	var scopedSessionID string
+	hasSessionScope := sessionScope != "" && bridgeID != ""
+	if hasSessionScope {
+		var err error
+		scopedSessionID, err = acpBridgeResolveSessionScope(context.Background(), bridgeID, sessionScope)
+		if err != nil {
+			return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("resolve ACP session scope: %w", err)
 		}
 	}
 
@@ -271,10 +282,12 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowS
 	isIncremental := normalizedAction == "add" || normalizedAction == "remove"
 
 	var hydratedKey sessionMetadataKey
-	var hydratedPaths []string
+	var hydratedLive []string
+	var hydratedRaw []string
 	hydratedValid := false
 
 	var updated windowSnapshot
+	var reportedPaths []string
 	var snapshots []windowSnapshot
 	var serverID string
 	var orderRevision, stateRevision uint64
@@ -284,9 +297,41 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowS
 		window = s.windowByIDLocked(windowID)
 		if window == nil || window.closed {
 			s.mu.Unlock()
-			return windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", windowID)
+			return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", windowID)
 		}
-		if discoveredNativeSessionID != "" && window.nativeAcpBridgeID == bridgeID && window.nativeAcpSessionID == "" {
+		if hasSessionScope {
+			if window.nativeAcpBridgeID != bridgeID {
+				s.mu.Unlock()
+				return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q ACP bridge changed", windowID)
+			}
+			if scopedSessionID == "" {
+				if window.nativeAcpSessionID != "" {
+					s.mu.Unlock()
+					return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("ACP session scope is not bound to the displayed session")
+				}
+			} else if window.nativeAcpSessionID != "" && window.nativeAcpSessionID != scopedSessionID {
+				// Originating forked/parent session is not displayed on this
+				// bridge window: update only that session's persisted metadata
+				// without modifying the live window.
+				scopedKey, hasScopedKey := makeSessionMetadataKey(window.nativeAcpProviderID, scopedSessionID)
+				updated = s.snapshotLocked(window)
+				serverID = s.serverIDLocked()
+				orderRevision = s.orderRevisionLocked()
+				stateRevision = s.stateRevisionLocked()
+				seq := nextSessionMetadataWriteSeq()
+				s.mu.Unlock()
+				if !hasScopedKey {
+					return nil, updated, serverID, orderRevision, stateRevision, nil
+				}
+				livePaths, err := updateSessionWorktreesOrdered(scopedKey, normalizedAction, resolvedPath, seq)
+				if err != nil {
+					return nil, windowSnapshot{}, "", 0, 0, err
+				}
+				return livePaths, updated, serverID, orderRevision, stateRevision, nil
+			} else if window.nativeAcpSessionID == "" {
+				window.nativeAcpSessionID = scopedSessionID
+			}
+		} else if discoveredNativeSessionID != "" && window.nativeAcpBridgeID == bridgeID && window.nativeAcpSessionID == "" {
 			window.nativeAcpSessionID = discoveredNativeSessionID
 		}
 		key, hasKey := window.sessionMetadataKeyLocked()
@@ -296,40 +341,55 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowS
 			pendingWorktreeOpsNeedHydration(window.pendingWorktreeOps) &&
 			(!hydratedValid || hydratedKey != key) {
 			s.mu.Unlock()
-			hydratedPaths = hydrateSessionWorktrees(key)
+			hydratedLive, hydratedRaw = hydrateSessionWorktreesWithRaw(key)
 			hydratedKey = key
 			hydratedValid = true
 			continue
 		}
 
 		if hasKey {
-			var base []string
+			var baseLive, basePersisted []string
 			if window.worktreeSessionKey == key {
-				base = window.worktreePaths
+				baseLive = window.worktreePaths
+				if len(window.worktreePersistedPaths) > 0 {
+					basePersisted = window.worktreePersistedPaths
+				} else {
+					basePersisted = window.worktreePaths
+				}
 			} else if isIncremental {
-				base = hydratedPaths
-				if len(base) == 0 &&
+				baseLive = hydratedLive
+				basePersisted = hydratedRaw
+				if len(basePersisted) == 0 &&
 					window.worktreeSessionKey == (sessionMetadataKey{}) &&
 					len(window.pendingWorktreeOps) == 0 &&
 					len(window.worktreePaths) > 0 {
-					base = window.worktreePaths
+					baseLive = window.worktreePaths
+					basePersisted = window.worktreePaths
 				}
 				if len(window.pendingWorktreeOps) > 0 {
-					base = replayPendingWorktreeOps(base, window.pendingWorktreeOps)
+					baseLive = replayPendingWorktreeOps(baseLive, window.pendingWorktreeOps)
+					basePersisted = replayPendingWorktreeOps(basePersisted, window.pendingWorktreeOps)
 				}
 			}
-			window.worktreePaths = applyWindowWorktreeChange(base, normalizedAction, resolvedPath)
+			window.worktreePaths = applyWindowWorktreeChange(baseLive, normalizedAction, resolvedPath)
+			window.worktreePersistedPaths = applyWindowWorktreeChange(basePersisted, normalizedAction, resolvedPath)
 			window.worktreeSessionKey = key
 			window.pendingWorktreeOps = nil
 			persistKey = key
-			persistPaths = slices.Clone(window.worktreePaths)
+			persistPaths = slices.Clone(window.worktreePersistedPaths)
 			persistSeq = nextSessionMetadataWriteSeq()
 			shouldPersist = true
 		} else {
 			window.worktreePaths = applyWindowWorktreeChange(window.worktreePaths, normalizedAction, resolvedPath)
+			window.worktreePersistedPaths = slices.Clone(window.worktreePaths)
 			window.worktreeSessionKey = sessionMetadataKey{}
-			window.pendingWorktreeOps = appendPendingWorktreeOp(window.pendingWorktreeOps, normalizedAction, resolvedPath)
+			if window.canPersistSessionMetadataLocked() {
+				window.pendingWorktreeOps = appendPendingWorktreeOp(window.pendingWorktreeOps, normalizedAction, resolvedPath)
+			} else {
+				window.pendingWorktreeOps = nil
+			}
 		}
+		reportedPaths = slices.Clone(window.worktreePaths)
 		updated = s.snapshotLocked(window)
 		snapshots = s.snapshotsLocked()
 		serverID = s.serverIDLocked()
@@ -355,13 +415,13 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath string) (windowS
 		break
 	}
 	if updated.ID == "" {
-		return windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q session changed concurrently", windowID)
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q session changed concurrently", windowID)
 	}
 
 	if shouldPersist {
 		_ = saveSessionWorktreesOrdered(persistKey, persistPaths, persistSeq)
 	}
-	return updated, serverID, orderRevision, stateRevision, nil
+	return reportedPaths, updated, serverID, orderRevision, stateRevision, nil
 }
 
 func (s *muxServer) readWindowContent(

@@ -3832,4 +3832,124 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	if persisted := lookupSessionWorktrees(epsKey); !slices.Equal(persisted, wantEps) {
 		t.Fatalf("persisted post-switch worktrees = %v, want %v", persisted, wantEps)
 	}
+
+	// 10. Incremental updates preserve temporarily unmounted worktrees in
+	// persisted metadata while filtering them from live window metadata.
+	unmountedDir := filepath.Join(wtRoot, "wt-unmounted")
+	unmountedKey, _ := makeSessionMetadataKey("claude", "sess-unmounted")
+	if err := saveSessionWorktrees(unmountedKey, []string{unmountedDir, wtB}); err != nil {
+		t.Fatalf("seed sess-unmounted: %v", err)
+	}
+	unmountedWin, err := server.createWindow(createWindowOptions{
+		name:                   "claude-unmounted",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create unmountedWin: %v", err)
+	}
+	unmountedClient := newOrchestratorClient(sock, "orch-wt-resume", unmountedWin.id, unmountedWin.envToken)
+	// Early no-op remove before session binding must keep unmountedDir saved.
+	callOrchestratorToolJSON(t, unmountedClient, "set_worktree", map[string]any{"action": "remove", "path": wtD})
+	server.mu.Lock()
+	unmountedWin.agentSessionID = "sess-unmounted"
+	unmountedWin.agentSessionIdentityExact = true
+	server.mu.Unlock()
+	server.syncWindowSessionWorktree(unmountedWin.id)
+
+	server.mu.Lock()
+	gotUnmountedLive := slices.Clone(unmountedWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotUnmountedLive, []string{wtB}) {
+		t.Fatalf("live unmounted window paths = %v, want [%s]", gotUnmountedLive, wtB)
+	}
+	if persisted := lookupSessionWorktrees(unmountedKey); !slices.Equal(persisted, []string{unmountedDir, wtB}) {
+		t.Fatalf("pending no-op remove dropped unmounted dir: %v", persisted)
+	}
+	// Direct incremental add on the bound window also preserves unmountedDir on disk.
+	callOrchestratorToolJSON(t, unmountedClient, "set_worktree", map[string]any{"action": "add", "path": wtC})
+	server.mu.Lock()
+	gotUnmountedLive = slices.Clone(unmountedWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotUnmountedLive, []string{wtC, wtB}) {
+		t.Fatalf("live window paths after add = %v, want [%s %s]", gotUnmountedLive, wtC, wtB)
+	}
+	if persisted := lookupSessionWorktrees(unmountedKey); !slices.Equal(persisted, []string{wtC, unmountedDir, wtB}) {
+		t.Fatalf("direct incremental add dropped unmounted dir: %v", persisted)
+	}
+
+	// 11. Forked ACP session calling set_worktree with its own sessionScope
+	// updates only its own persisted metadata without mutating the bridge
+	// window currently displaying a different session.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	bridge, err := startAcpBridgeInProcess(ctx, "builtin:claude-agent-acp", "Claude Code", "cat", repoDir, nil)
+	if err != nil {
+		t.Fatalf("startAcpBridgeInProcess: %v", err)
+	}
+	t.Cleanup(func() { bridge.stop() })
+	forkedWin, err := server.createWindow(createWindowOptions{
+		name:                   "acp-forked",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		nativeAcpBridgeID:      bridge.id,
+		nativeAcpProviderID:    "builtin:claude-agent-acp",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create forkedWin: %v", err)
+	}
+	bridge.setOrchestratorContext("orch-wt-resume", sock, forkedWin.id)
+	parentScope := bridge.registerOrchestratorScope("req-parent", "sess-parent")
+	forkScope := bridge.registerOrchestratorScope("req-fork", "sess-fork")
+	parentKey, _ := makeSessionMetadataKey("builtin:claude-agent-acp", "sess-parent")
+	forkKey, _ := makeSessionMetadataKey("builtin:claude-agent-acp", "sess-fork")
+	if err := saveSessionWorktrees(parentKey, []string{wtA}); err != nil {
+		t.Fatalf("seed parentKey: %v", err)
+	}
+	if err := saveSessionWorktrees(forkKey, []string{wtB}); err != nil {
+		t.Fatalf("seed forkKey: %v", err)
+	}
+	// Window is currently displaying sess-fork ([wtB]).
+	server.setNativeAcpSessionID(forkedWin.id, bridge.id, "sess-fork", false)
+
+	parentClient := newOrchestratorClient(sock, "orch-wt-resume", forkedWin.id, forkedWin.envToken)
+	parentClient.bridgeID = bridge.id
+	parentClient.sessionScope = parentScope
+	forkClient := newOrchestratorClient(sock, "orch-wt-resume", forkedWin.id, forkedWin.envToken)
+	forkClient.bridgeID = bridge.id
+	forkClient.sessionScope = forkScope
+
+	// Parent session adds wtC while window displays sess-fork.
+	parentResp := callOrchestratorToolJSON(t, parentClient, "set_worktree", map[string]any{"action": "add", "path": wtC})
+	if got := parentResp["worktreePath"]; got != wtC {
+		t.Fatalf("parent scoped set_worktree returned worktreePath=%v, want %q", got, wtC)
+	}
+	server.mu.Lock()
+	gotForkWin := slices.Clone(forkedWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotForkWin, []string{wtB}) {
+		t.Fatalf("parent set_worktree mutated displayed fork window: got %v, want [%s]", gotForkWin, wtB)
+	}
+	if persisted := lookupSessionWorktrees(parentKey); !slices.Equal(persisted, []string{wtC, wtA}) {
+		t.Fatalf("parent persisted worktrees = %v, want [%s %s]", persisted, wtC, wtA)
+	}
+	if persisted := lookupSessionWorktrees(forkKey); !slices.Equal(persisted, []string{wtB}) {
+		t.Fatalf("fork persisted worktrees mutated by parent = %v, want [%s]", persisted, wtB)
+	}
+
+	// Fork session updates its own active displayed window normally.
+	callOrchestratorToolJSON(t, forkClient, "set_worktree", map[string]any{"action": "add", "path": wtD})
+	server.mu.Lock()
+	gotForkWin = slices.Clone(forkedWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotForkWin, []string{wtD, wtB}) {
+		t.Fatalf("fork set_worktree live paths = %v, want [%s %s]", gotForkWin, wtD, wtB)
+	}
+	if persisted := lookupSessionWorktrees(forkKey); !slices.Equal(persisted, []string{wtD, wtB}) {
+		t.Fatalf("fork persisted worktrees = %v, want [%s %s]", persisted, wtD, wtB)
+	}
 }

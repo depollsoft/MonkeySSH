@@ -2056,21 +2056,28 @@ func (c *orchestratorClient) toolSetWorktree(ctx context.Context, rawArgs json.R
 			return orchestratorErrorOutcome("%v", err)
 		}
 	}
+	sessionScope := ""
+	if resolved.ID == callerID && c.bridgeID != "" && c.sessionScope != "" {
+		sessionScope = c.sessionScope
+	}
 	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 		Type:           "set_window_worktree",
 		WindowID:       resolved.ID,
 		WorktreePath:   worktreePath,
 		WorktreeAction: action,
+		SessionScope:   sessionScope,
 	})
 	if err != nil {
 		return orchestratorErrorOutcome("failed to update window worktree: %v", err)
 	}
 	var info *orchestratorWindowInfo
-	reportedPath := ""
-	var reportedPaths []string
+	reportedPath := resp.WorktreePath
+	reportedPaths := slices.Clone(resp.WorktreePaths)
 	if resp.Window != nil {
-		reportedPath = resp.Window.WorktreePath
-		reportedPaths = slices.Clone(resp.Window.WorktreePaths)
+		if reportedPath == "" && len(reportedPaths) == 0 && sessionScope == "" {
+			reportedPath = resp.Window.WorktreePath
+			reportedPaths = slices.Clone(resp.Window.WorktreePaths)
+		}
 		classified := classifyOrchestratorWindowLive(ctx, *resp.Window, callerID, orchestratorNow())
 		info = &classified
 	}

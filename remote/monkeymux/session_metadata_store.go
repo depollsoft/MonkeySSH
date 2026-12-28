@@ -214,6 +214,13 @@ type sessionMetadataFile struct {
 	Entries []sessionMetadataRecord `json:"entries,omitempty"`
 }
 
+func sessionMetadataToolUsesProfileScopedIDs(tool string) bool {
+	// Hermes and OpenClaw scope session IDs to a launch profile/store (see
+	// window_recovery.go). Without a verified profile namespace, persisting
+	// globally by (tool, sessionID) would collide across profiles.
+	return tool == "hermes" || tool == "openclaw"
+}
+
 func makeSessionMetadataKey(toolOrProvider, sessionID string) (sessionMetadataKey, bool) {
 	sid := strings.TrimSpace(sessionID)
 	rawTool := strings.TrimSpace(toolOrProvider)
@@ -224,10 +231,25 @@ func makeSessionMetadataKey(toolOrProvider, sessionID string) (sessionMetadataKe
 		rawTool = canonical
 	}
 	tool := strings.ToLower(strings.TrimSpace(rawTool))
-	if tool == "" {
+	if tool == "" || sessionMetadataToolUsesProfileScopedIDs(tool) {
 		return sessionMetadataKey{}, false
 	}
 	return sessionMetadataKey{tool: tool, sessionID: sid}, true
+}
+
+func (w *muxWindow) canPersistSessionMetadataLocked() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	rawTool := w.agentToolLocked()
+	if w.nativeAcpBridgeID != "" {
+		rawTool = w.nativeAcpProviderID
+	}
+	if canonical := nativeAgentToolForProvider(strings.TrimSpace(rawTool)); canonical != "" {
+		rawTool = canonical
+	}
+	tool := strings.ToLower(strings.TrimSpace(rawTool))
+	return !sessionMetadataToolUsesProfileScopedIDs(tool)
 }
 
 func (w *muxWindow) sessionMetadataKeyLocked() (sessionMetadataKey, bool) {
@@ -396,17 +418,14 @@ func lookupSessionWorktree(key sessionMetadataKey) string {
 	return primaryWorktreePath(lookupSessionWorktrees(key))
 }
 
-// hydrateSessionWorktrees returns the persisted worktrees for key whose
-// directories still exist on disk, preserving recency order. Missing
-// directories are skipped without deleting the record so temporarily unmounted
-// volumes stay recoverable.
-func hydrateSessionWorktrees(key sessionMetadataKey) []string {
-	saved := lookupSessionWorktrees(key)
-	if len(saved) == 0 {
+// filterExistingWorktreePaths keeps only paths that currently exist as
+// directories on disk, preserving recency order.
+func filterExistingWorktreePaths(paths []string) []string {
+	if len(paths) == 0 {
 		return nil
 	}
-	live := make([]string, 0, len(saved))
-	for _, p := range saved {
+	live := make([]string, 0, len(paths))
+	for _, p := range paths {
 		if directoryExists(p) {
 			live = append(live, p)
 		}
@@ -414,6 +433,26 @@ func hydrateSessionWorktrees(key sessionMetadataKey) []string {
 	if len(live) == 0 {
 		return nil
 	}
+	return live
+}
+
+// hydrateSessionWorktreesWithRaw returns both the currently existing worktrees
+// (for live window display) and the full persisted list (so incremental updates
+// preserve temporarily unmounted worktrees).
+func hydrateSessionWorktreesWithRaw(key sessionMetadataKey) (live []string, raw []string) {
+	raw = lookupSessionWorktrees(key)
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	return filterExistingWorktreePaths(raw), raw
+}
+
+// hydrateSessionWorktrees returns the persisted worktrees for key whose
+// directories still exist on disk, preserving recency order. Missing
+// directories are skipped without deleting the record so temporarily unmounted
+// volumes stay recoverable.
+func hydrateSessionWorktrees(key sessionMetadataKey) []string {
+	live, _ := hydrateSessionWorktreesWithRaw(key)
 	return live
 }
 
@@ -453,6 +492,31 @@ func saveSessionWorktreesOrdered(key sessionMetadataKey, paths []string, seq uin
 		sessionMetadataAppliedSeq[key] = seq
 	}
 	return err
+}
+
+// updateSessionWorktreesOrdered applies action/path directly to the unfiltered
+// persisted worktree list for key under sessionMetadataPersistMu (used when a
+// forked ACP session updates its own metadata while the bridge window displays
+// a different session), returning the live-filtered paths.
+func updateSessionWorktreesOrdered(key sessionMetadataKey, action, path string, seq uint64) ([]string, error) {
+	if key.tool == "" || key.sessionID == "" {
+		return nil, nil
+	}
+	sessionMetadataPersistMu.Lock()
+	defer sessionMetadataPersistMu.Unlock()
+	if seq > 0 && seq < sessionMetadataAppliedSeq[key] {
+		return hydrateSessionWorktrees(key), nil
+	}
+	var updatedRaw []string
+	if action == "add" || action == "remove" {
+		updatedRaw = lookupSessionWorktrees(key)
+	}
+	updatedRaw = applyWindowWorktreeChange(updatedRaw, action, path)
+	err := saveSessionWorktrees(key, updatedRaw)
+	if err == nil && seq > 0 {
+		sessionMetadataAppliedSeq[key] = seq
+	}
+	return filterExistingWorktreePaths(updatedRaw), err
 }
 
 func saveSessionWorktree(key sessionMetadataKey, worktreePath string) error {
@@ -529,9 +593,9 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 	needsHydration := w.worktreeSessionKey != key && pendingWorktreeOpsNeedHydration(w.pendingWorktreeOps)
 	s.mu.Unlock()
 
-	var hydrated []string
+	var hydratedLive, hydratedRaw []string
 	if needsHydration {
-		hydrated = hydrateSessionWorktrees(key)
+		hydratedLive, hydratedRaw = hydrateSessionWorktreesWithRaw(key)
 	}
 
 	var persistPaths []string
@@ -556,29 +620,34 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 		s.mu.Unlock()
 		return
 	}
-	var nextPaths []string
+	var nextLive, nextPersisted []string
 	if len(w.pendingWorktreeOps) > 0 {
-		nextPaths = replayPendingWorktreeOps(hydrated, w.pendingWorktreeOps)
+		nextLive = replayPendingWorktreeOps(hydratedLive, w.pendingWorktreeOps)
+		nextPersisted = replayPendingWorktreeOps(hydratedRaw, w.pendingWorktreeOps)
 		w.pendingWorktreeOps = nil
 		w.worktreeSessionKey = key
-		persistPaths = slices.Clone(nextPaths)
+		w.worktreePersistedPaths = nextPersisted
+		persistPaths = slices.Clone(nextPersisted)
 		persistSeq = nextSessionMetadataWriteSeq()
 		shouldPersist = true
 	} else {
 		prevKey := w.worktreeSessionKey
 		w.worktreeSessionKey = key
-		nextPaths = hydrated
-		if len(nextPaths) == 0 && prevKey == (sessionMetadataKey{}) && len(w.worktreePaths) > 0 {
+		nextLive = hydratedLive
+		nextPersisted = hydratedRaw
+		if len(nextPersisted) == 0 && prevKey == (sessionMetadataKey{}) && len(w.worktreePaths) > 0 {
 			// Preserve worktrees carried over from a window restore or promote/demote
 			// when no entry was stored yet, and persist them under the newly bound session.
-			nextPaths = slices.Clone(w.worktreePaths)
-			persistPaths = slices.Clone(nextPaths)
+			nextLive = slices.Clone(w.worktreePaths)
+			nextPersisted = slices.Clone(nextLive)
+			persistPaths = slices.Clone(nextPersisted)
 			persistSeq = nextSessionMetadataWriteSeq()
 			shouldPersist = true
 		}
+		w.worktreePersistedPaths = nextPersisted
 	}
-	if !slices.Equal(w.worktreePaths, nextPaths) {
-		w.worktreePaths = nextPaths
+	if !slices.Equal(w.worktreePaths, nextLive) {
+		w.worktreePaths = nextLive
 		snapshot := s.snapshotLocked(w)
 		serverID := s.serverIDLocked()
 		orderRevision := s.orderRevisionLocked()

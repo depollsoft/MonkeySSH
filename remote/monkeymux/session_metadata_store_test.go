@@ -299,3 +299,11 @@ func containsWorktreePrompt(text string) bool {
 	return len(text) >= len(orchestratorWorktreeSystemPrompt) &&
 		text[len(text)-len(orchestratorWorktreeSystemPrompt):] == orchestratorWorktreeSystemPrompt
 }
+
+func TestSessionMetadataSkipsProfileScopedTools(t *testing.T) {
+	for _, tool := range []string{"hermes", "openclaw", "builtin:hermes-acp", "builtin:openclaw-acp", "HERMES"} {
+		if _, ok := makeSessionMetadataKey(tool, "profile-sess-1"); ok {
+			t.Fatalf("makeSessionMetadataKey(%q, ...) = true, want false for profile-scoped tool", tool)
+		}
+	}
+}
