@@ -4021,4 +4021,73 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 	if len(gotOpenClaw) != 0 {
 		t.Fatalf("openclaw session switch leaked session A worktrees: %v", gotOpenClaw)
 	}
+
+	// 13. Two live windows sharing the same session key merge incremental
+	// updates against the shared session record and refresh both windows.
+	sharedKey, _ := makeSessionMetadataKey("claude", "sess-shared-pair")
+	if err := saveSessionWorktrees(sharedKey, []string{wtA}); err != nil {
+		t.Fatalf("seed sharedKey: %v", err)
+	}
+	sharedWin1, err := server.createWindow(createWindowOptions{
+		name:                   "claude-shared-1",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		agentSessionID:         "sess-shared-pair",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create sharedWin1: %v", err)
+	}
+	sharedWin2, err := server.createWindow(createWindowOptions{
+		name:                   "claude-shared-2",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		agentSessionID:         "sess-shared-pair",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create sharedWin2: %v", err)
+	}
+	sharedClient1 := newOrchestratorClient(sock, "orch-wt-resume", sharedWin1.id, sharedWin1.envToken)
+	sharedClient2 := newOrchestratorClient(sock, "orch-wt-resume", sharedWin2.id, sharedWin2.envToken)
+
+	callOrchestratorToolJSON(t, sharedClient1, "set_worktree", map[string]any{"action": "add", "path": wtB})
+	callOrchestratorToolJSON(t, sharedClient2, "set_worktree", map[string]any{"action": "add", "path": wtC})
+
+	wantShared := []string{wtC, wtB, wtA}
+	server.mu.Lock()
+	gotShared1 := slices.Clone(sharedWin1.worktreePaths)
+	gotShared2 := slices.Clone(sharedWin2.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotShared1, wantShared) || !slices.Equal(gotShared2, wantShared) {
+		t.Fatalf("shared windows out of sync: win1=%v win2=%v want=%v", gotShared1, gotShared2, wantShared)
+	}
+	if persisted := lookupSessionWorktrees(sharedKey); !slices.Equal(persisted, wantShared) {
+		t.Fatalf("shared persisted worktrees = %v, want %v", persisted, wantShared)
+	}
+
+	// 14. Failed persistence returns an error from set_worktree instead of
+	// acknowledging a clear/update that did not save.
+	metaPath, err := sessionMetadataStatePath()
+	if err != nil {
+		t.Fatalf("sessionMetadataStatePath: %v", err)
+	}
+	if err := os.WriteFile(metaPath, []byte(`{"version":999,"entries":[]}`), 0o600); err != nil {
+		t.Fatalf("write newer schema version: %v", err)
+	}
+	failArgs, _ := json.Marshal(map[string]any{"clear": true})
+	failOutcome := sharedClient1.callTool(context.Background(), "set_worktree", failArgs)
+	if !failOutcome.IsError {
+		t.Fatalf("expected set_worktree to fail when persistence returns error, got: %+v", failOutcome)
+	}
+	server.mu.Lock()
+	gotAfterFail := slices.Clone(sharedWin1.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotAfterFail, wantShared) {
+		t.Fatalf("failed persistence mutated live window: got %v, want %v", gotAfterFail, wantShared)
+	}
 }

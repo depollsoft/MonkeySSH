@@ -502,28 +502,50 @@ func saveSessionWorktreesOrdered(key sessionMetadataKey, paths []string, seq uin
 	return err
 }
 
-// updateSessionWorktreesOrdered applies action/path directly to the unfiltered
-// persisted worktree list for key under sessionMetadataPersistMu (used when a
-// forked ACP session updates its own metadata while the bridge window displays
-// a different session), returning the live-filtered paths. Sequence numbers are
-// assigned under sessionMetadataPersistMu so concurrent action-based updates
-// serialize and never drop each other, while older snapshot saves still lose.
-func updateSessionWorktreesOrdered(key sessionMetadataKey, action, path string) ([]string, error) {
+// applySessionWorktreesMutation atomically applies seedPaths, pendingOps, and
+// (action, path) against the shared persisted session record under
+// sessionMetadataPersistMu. Returning the assigned sequence number lets callers
+// refresh all windows sharing key without an older goroutine overwriting a
+// newer in-memory state.
+func applySessionWorktreesMutation(
+	key sessionMetadataKey,
+	seedPaths []string,
+	pendingOps []pendingWorktreeOp,
+	action string,
+	path string,
+) (live []string, raw []string, seq uint64, err error) {
 	if !key.isPersistable() {
-		return nil, nil
+		return nil, nil, 0, nil
 	}
 	sessionMetadataPersistMu.Lock()
 	defer sessionMetadataPersistMu.Unlock()
-	var updatedRaw []string
-	if action == "add" || action == "remove" {
-		updatedRaw = lookupSessionWorktrees(key)
+
+	var current []string
+	if (action == "add" || action == "remove") && pendingWorktreeOpsNeedHydration(pendingOps) {
+		current = lookupSessionWorktrees(key)
+		if len(current) == 0 && len(seedPaths) > 0 && len(pendingOps) == 0 {
+			current = slices.Clone(seedPaths)
+		}
 	}
-	updatedRaw = applyWindowWorktreeChange(updatedRaw, action, path)
-	err := saveSessionWorktrees(key, updatedRaw)
-	if err == nil {
-		sessionMetadataAppliedSeq[key] = nextSessionMetadataWriteSeq()
+	if len(pendingOps) > 0 && (action == "add" || action == "remove") {
+		current = replayPendingWorktreeOps(current, pendingOps)
 	}
-	return filterExistingWorktreePaths(updatedRaw), err
+	updatedRaw := applyWindowWorktreeChange(current, action, path)
+	if err := saveSessionWorktrees(key, updatedRaw); err != nil {
+		return nil, nil, 0, err
+	}
+	seq = nextSessionMetadataWriteSeq()
+	sessionMetadataAppliedSeq[key] = seq
+	return filterExistingWorktreePaths(updatedRaw), updatedRaw, seq, nil
+}
+
+// updateSessionWorktreesOrdered applies action/path directly to the unfiltered
+// persisted worktree list for key under sessionMetadataPersistMu (used when a
+// forked ACP session updates its own metadata while the bridge window displays
+// a different session), returning the live-filtered paths.
+func updateSessionWorktreesOrdered(key sessionMetadataKey, action, path string) ([]string, error) {
+	live, _, _, err := applySessionWorktreesMutation(key, nil, nil, action, path)
+	return live, err
 }
 
 func saveSessionWorktree(key sessionMetadataKey, worktreePath string) error {
@@ -634,15 +656,22 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 		nextLive = replayPendingWorktreeOps(hydratedLive, w.pendingWorktreeOps)
 		nextPersisted = replayPendingWorktreeOps(hydratedRaw, w.pendingWorktreeOps)
 		w.pendingWorktreeOps = nil
+		if w.worktreeSessionKey != key {
+			w.worktreeAppliedSeq = 0
+		}
 		w.worktreeSessionKey = key
 		w.worktreePersistedPaths = nextPersisted
 		if key.isPersistable() {
 			persistPaths = slices.Clone(nextPersisted)
 			persistSeq = nextSessionMetadataWriteSeq()
+			w.worktreeAppliedSeq = persistSeq
 			shouldPersist = true
 		}
 	} else {
 		prevKey := w.worktreeSessionKey
+		if prevKey != key {
+			w.worktreeAppliedSeq = 0
+		}
 		w.worktreeSessionKey = key
 		nextLive = hydratedLive
 		nextPersisted = hydratedRaw
@@ -654,6 +683,7 @@ func (s *muxServer) syncWindowSessionWorktree(windowID string) {
 			if key.isPersistable() {
 				persistPaths = slices.Clone(nextPersisted)
 				persistSeq = nextSessionMetadataWriteSeq()
+				w.worktreeAppliedSeq = persistSeq
 				shouldPersist = true
 			}
 		}
