@@ -18,6 +18,7 @@ class HostProjectTile extends StatelessWidget {
   const HostProjectTile({
     required this.project,
     required this.onTap,
+    this.onShowMenu,
     this.editing = false,
     this.active = false,
     super.key,
@@ -28,6 +29,9 @@ class HostProjectTile extends StatelessWidget {
 
   /// Opens the workspace or its editor.
   final VoidCallback onTap;
+
+  /// Shows actions for this project at a global screen position.
+  final ValueChanged<Offset>? onShowMenu;
 
   /// Show the edit affordance in host settings.
   final bool editing;
@@ -40,8 +44,18 @@ class HostProjectTile extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final accent = colors.onPrimaryContainer;
+    final showMenu = onShowMenu;
     return InkWell(
       onTap: onTap,
+      onLongPress: showMenu == null
+          ? null
+          : () {
+              final box = context.findRenderObject()! as RenderBox;
+              showMenu(box.localToGlobal(box.size.bottomLeft(Offset.zero)));
+            },
+      onSecondaryTapUp: showMenu == null
+          ? null
+          : (details) => showMenu(details.globalPosition),
       borderRadius: BorderRadius.circular(8),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 9),

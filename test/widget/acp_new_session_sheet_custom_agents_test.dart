@@ -96,6 +96,7 @@ class _ResumingManager extends FakeAcpSessionManager {
     required String providerId,
     required String acpSessionId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,

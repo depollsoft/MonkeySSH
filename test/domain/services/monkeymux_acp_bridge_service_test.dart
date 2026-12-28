@@ -1959,25 +1959,28 @@ void main() {
     );
   }
 
-  test('rejects a revocable waiting stop before opening SSH', () async {
-    final installer = _FakeInstaller(
-      const MonkeyMuxInstallation(
-        executablePath: '/bin/monkeymux',
-        platform: 'darwin-arm64',
-        version: 'test',
-      ),
-    );
-    await expectLater(
-      MonkeyMuxAcpBridgeService(installer: installer).stop(
-        _sshSession(MockSshClient()),
-        _bridgeId,
-        waitForExit: true,
-        cancelled: () => false,
-      ),
-      throwsArgumentError,
-    );
-    expect(installer.ensureCount, 0);
-  });
+  test(
+    'rejects an already cancelled waiting stop before opening SSH',
+    () async {
+      final installer = _FakeInstaller(
+        const MonkeyMuxInstallation(
+          executablePath: '/bin/monkeymux',
+          platform: 'darwin-arm64',
+          version: 'test',
+        ),
+      );
+      await expectLater(
+        MonkeyMuxAcpBridgeService(installer: installer).stop(
+          _sshSession(MockSshClient()),
+          _bridgeId,
+          waitForExit: true,
+          cancelled: () => true,
+        ),
+        throwsA(isA<MonkeyMuxAcpBridgeException>()),
+      );
+      expect(installer.ensureCount, 0);
+    },
+  );
 
   test('a revoked share cannot send a stop after helper setup', () async {
     final gate = Completer<void>();
@@ -2181,6 +2184,64 @@ void main() {
     );
     await control.remoteClose();
   });
+
+  test(
+    'project workspace switch during helper setup cancels the start',
+    () async {
+      final session = _sshSession(MockSshClient())
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'api';
+      final mux = _MockMonkeyMuxService();
+      final service = MonkeyMuxAcpBridgeService(
+        installer: _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: '/home/demo/.monkeyssh/monkeymux',
+            platform: 'darwin-arm64',
+            version: 'test',
+          ),
+          onEnsureInstalled: (session) async {
+            session.remoteMuxSessionName = 'docs';
+          },
+        ),
+        monkeyMuxService: mux,
+      );
+      await expectLater(
+        service.start(
+          session: session,
+          providerId: 'builtin:copilot-cli',
+          providerLabel: 'Copilot',
+          launchArgv: const ['copilot', '--acp'],
+          cwd: '/repo',
+        ),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (e) => e.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          ),
+        ),
+      );
+      session.remoteMuxSessionName = 'api';
+      await expectLater(
+        service.promoteWindow(
+          session: session,
+          windowId: '@3',
+          providerId: 'builtin:copilot-cli',
+          providerLabel: 'Copilot',
+          launchArgv: const ['copilot', '--acp'],
+          cwd: '/repo',
+        ),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (e) => e.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          ),
+        ),
+      );
+      verifyZeroInteractions(mux);
+    },
+  );
 
   test('maps Cursor keychain lock from active MonkeyMux server', () async {
     final client = MockSshClient();
@@ -6917,6 +6978,40 @@ touch "$HOME/installed"
       }
     });
 
+    test('waited stop can be vetoed during helper setup', () async {
+      final client = MockSshClient();
+      var changed = false;
+      final service = MonkeyMuxAcpBridgeService(
+        installer: _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: '/helper',
+            platform: 'linux-amd64',
+            version: 'test',
+          ),
+          onEnsureInstalled: (_) async {
+            changed = true;
+          },
+        ),
+      );
+      await expectLater(
+        service.stop(
+          _sshSession(client),
+          _bridgeId,
+          waitForExit: true,
+          cancelled: () => changed,
+        ),
+        throwsA(isA<MonkeyMuxAcpBridgeException>()),
+      );
+      expect(changed, isTrue);
+      verifyNever(
+        () => client.execute(
+          any(),
+          pty: any(named: 'pty'),
+          cancelled: any(named: 'cancelled'),
+        ),
+      );
+    });
+
     test('runs acp stop --wait and verifies stopped response', () async {
       final commands = <String>[];
       final client = MockSshClient();
@@ -7061,9 +7156,13 @@ touch "$HOME/installed"
       final commands = <String>[];
       final client = MockSshClient();
       var call = 0;
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        invocation,
-      ) async {
+      when(
+        () => client.execute(
+          any(),
+          pty: any(named: 'pty'),
+          cancelled: any(named: 'cancelled'),
+        ),
+      ).thenAnswer((invocation) async {
         commands.add(invocation.positionalArguments.first as String);
         call += 1;
         final channel = _TestChannel();
@@ -7135,6 +7234,20 @@ touch "$HOME/installed"
       expect(probeArgv[2], contains(r'monkeymux-acp-$1.sock'));
       expect(probeArgv[2], contains(r'monkeymux-acp-$1.alive'));
       expect(probeArgv.last, _bridgeId);
+
+      // The wait flag was rejected before it stopped anything. A switch
+      // during that round trip must veto the second, destructive command.
+      call = 0;
+      await expectLater(
+        service.stop(
+          _sshSession(client),
+          _bridgeId,
+          waitForExit: true,
+          cancelled: () => call > 0,
+        ),
+        throwsA(isA<MonkeyMuxAcpBridgeException>()),
+      );
+      expect(call, 1);
     });
 
     test('legacy POSIX fallback throws stopTimeout when runtime files stay present', () async {
