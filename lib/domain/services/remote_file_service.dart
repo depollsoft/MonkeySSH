@@ -1336,6 +1336,8 @@ class RemoteFileService {
         }
         if (verifiedParent) {
           await _batchCleanup(() => sftp.remove(remotePath), onCleanupFailed);
+        } else {
+          onCleanupFailed?.call();
         }
         rethrow;
       }

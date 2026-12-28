@@ -49,6 +49,7 @@ class SftpBatchReport {
     this.cancelled = false,
     this.warning,
     this.unconfirmed = false,
+    this.unanswered = false,
   });
 
   /// Per-item results in the order the items were given.
@@ -67,17 +68,16 @@ class SftpBatchReport {
   /// Whether a file may be uploaded although no answer said so.
   final bool unconfirmed;
 
+  /// Whether the server stopped answering for any item, as some do when too
+  /// much is asked of them at once.
+  final bool unanswered;
+
   /// Number of items that completed.
   int get doneCount =>
       results.where((result) => result.outcome == SftpBatchOutcome.done).length;
 
   /// Whether every item completed.
   bool get allDone => doneCount == results.length;
-
-  /// Whether the batch failed because the server stopped answering, as some
-  /// do when too much is asked of them at once.
-  bool get unanswered =>
-      unconfirmed || (firstError != null && _isUnanswered(firstError!));
 }
 
 /// Thrown from a batch step when the user cancelled it.
@@ -100,7 +100,7 @@ class SftpBatchItemFailure implements Exception {
   /// A request that changes the server failed with [cause]. Without an answer
   /// nobody knows whether it was carried out, so [mayBe] says what to expect.
   SftpBatchItemFailure.sent(Object this.cause, String mayBe)
-    : detail = _isUnanswered(cause)
+    : detail = _isUnconfirmed(cause)
           ? '${describeSftpBatchError(cause)}. $mayBe'
           : describeSftpBatchError(cause);
 
@@ -284,6 +284,10 @@ bool _isConnectionLoss(Object error) =>
 bool _isUnanswered(Object error) =>
     _isConnectionLoss(error) || error is TimeoutException;
 
+// An answer that is no proper status leaves the outcome open as well.
+bool _isUnconfirmed(Object error) =>
+    _isUnanswered(error) || (error is SftpError && error is! SftpStatusError);
+
 /// Runs [run] for each item and records per-item results in the order given.
 ///
 /// Items start in order, up to [width] at once. With [sizeOf], those running
@@ -319,6 +323,7 @@ Future<SftpBatchReport> runSftpBatch<T>({
   final refused = <int>[];
   var tooMany = false;
   Object? firstError;
+  var unanswered = false;
   var cancelled = false;
   var stopped = false;
   var limit = width;
@@ -361,6 +366,10 @@ Future<SftpBatchReport> runSftpBatch<T>({
     } on SftpBatchItemSkipped catch (skip) {
       record(SftpBatchOutcome.skipped, detail: skip.detail);
     } on Object catch (error) {
+      final cause = error is SftpBatchItemFailure
+          ? error.cause ?? error
+          : error;
+      unanswered |= _isUnanswered(cause);
       if (isSftpBatchCancellation(error) ||
           (progress.cancelRequested &&
               error is! SftpBatchItemFailure &&
@@ -380,12 +389,11 @@ Future<SftpBatchReport> runSftpBatch<T>({
         refused.add(index);
         progress.start(index, name);
       } else {
-        final cause = error is SftpBatchItemFailure ? error.cause : null;
-        firstError ??= cause ?? error;
+        firstError ??= cause;
         record(SftpBatchOutcome.failed, detail: describeSftpBatchError(error));
         if (progress.cancelRequested) cancelled = true;
         // Nothing was asked of the server for the items that are left.
-        if (stopOnFailure || _isConnectionLoss(cause ?? error)) stopped = true;
+        if (stopOnFailure || _isConnectionLoss(cause)) stopped = true;
       }
     }
   }
@@ -431,6 +439,7 @@ Future<SftpBatchReport> runSftpBatch<T>({
     ],
     firstError: firstError,
     cancelled: cancelled,
+    unanswered: unanswered,
   );
 }
 
@@ -861,6 +870,8 @@ Future<SftpBatchReport> uploadSftpFiles({
       rethrow;
     } on Object catch (error) {
       if (stageNew &&
+          // The attributes of a link say nothing about the file behind it.
+          !(found?.isSymbolicLink ?? false) &&
           !begun &&
           !publishing &&
           !progress.cancelRequested &&
@@ -872,7 +883,7 @@ Future<SftpBatchReport> uploadSftpFiles({
         throw const _NeedsToRunAlone();
       }
       // The hidden copy may exist even if creating it got no answer.
-      if (_isUnanswered(error) && (stagedPath != null || found != null)) {
+      if (_isUnconfirmed(error) && (stagedPath != null || found != null)) {
         cleanupFailed = true;
       }
       if (!progress.cancelRequested || (found == null && !publishing)) rethrow;
@@ -903,6 +914,7 @@ Future<SftpBatchReport> uploadSftpFiles({
       if (cleanupFailed) 'Temporary files may remain. Check for hidden names that start with .monkeyssh-.',
     ].join(' '),
     unconfirmed: unconfirmed,
+    unanswered: report.unanswered || unconfirmed,
   );
 }
 

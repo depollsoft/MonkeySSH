@@ -52,7 +52,7 @@ class DistantSftpClient extends Fake implements SftpClient {
   Future<void> Function()? onRemove;
 
   /// Errors by path, for every request that names it.
-  final failures = <String, SftpStatusError>{};
+  final failures = <String, SftpError>{};
 
   /// Called with the number of requests so far, before each is sent.
   void Function(int requests)? onRequest;
@@ -123,7 +123,7 @@ class DistantSftpClient extends Fake implements SftpClient {
           throw SftpStatusError(SftpStatusCode.permissionDenied, 'refused');
         }
         value = await carryOut();
-      } on SftpStatusError catch (error) {
+      } on SftpError catch (error) {
         refusal = error;
       }
       await _travel();
@@ -215,6 +215,7 @@ class DistantSftpClient extends Fake implements SftpClient {
   int parentOwner = 1000;
   bool hangClose = false;
   bool hangStat = false;
+  SftpStatusError? handleStatFailure;
   bool hangLink = false;
   bool loseOpenReply = false;
   void Function()? onClose;
@@ -295,7 +296,11 @@ class _DistantSftpFile extends Fake implements SftpFile {
       });
 
   @override
-  Future<SftpFileAttrs> stat() => _request(_file.stat);
+  Future<SftpFileAttrs> stat() => _request(() {
+    // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+    if (_client.handleStatFailure case final failure?) throw failure;
+    return _file.stat();
+  });
 
   @override
   Future<void> setStat(SftpFileAttrs attrs) =>

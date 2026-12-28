@@ -627,6 +627,47 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(report.firstError, same(_refusal));
       expect(report.unanswered, isFalse);
     });
+
+    test('an answer that confirms nothing leaves it open', () async {
+      final host = InMemorySftpClient()
+        ..directories.addAll(['/a', '/to'])
+        ..writeFile('/a/x', [1]);
+      final sftp = DistantSftpClient(host)
+        ..failures['/a/x'] = SftpError('Unconfirmed SFTP operation');
+      final deleted = await deleteSftpFiles(
+        sftp: sftp,
+        files: [_file('/a/x')],
+        progress: SftpBatchProgress(verb: 'Deleting', total: 1),
+      );
+      expect(_results(deleted), [
+        'x: failed Failed. It may be deleted already',
+      ]);
+      final moved = await moveSftpFiles(
+        sftp: sftp,
+        files: [_file('/a/x')],
+        destination: '/to',
+        progress: SftpBatchProgress(verb: 'Moving', total: 1),
+      );
+      expect(_results(moved), ['x: failed Failed. It may be moved already']);
+    });
+
+    test('an earlier refusal does not hide a lost connection', () async {
+      final host = InMemorySftpClient();
+      for (final path in paths) {
+        host.writeFile(path, [1]);
+      }
+      final sftp = DistantSftpClient(host)..failures[paths.first] = _refusal;
+      sftp.onRequest = (requests) {
+        if (requests == sftpBatchWidth + 1) sftp.drop();
+      };
+      final report = await deleteSftpFiles(
+        sftp: sftp,
+        files: [for (final path in paths) _file(path)],
+        progress: SftpBatchProgress(verb: 'Deleting', total: paths.length),
+      );
+      expect(report.firstError, same(_refusal));
+      expect(report.unanswered, isTrue);
+    });
   });
 
   group('moveSftpFiles', () {
@@ -1548,6 +1589,44 @@ void registerPresentationScreensSftpBatchPoolTests() {
         ]);
         expect(contentOf(host), {'/to/a.txt': 'a', '/to/b.txt': ?after});
       }
+    });
+
+    test('a replaced link is not tried again', () async {
+      final host = emptyHost()
+        ..directories.add('/real')
+        ..writeFile('/real/b.txt', 'old'.codeUnits)
+        ..links['/to/b.txt'] = '/real/b.txt'
+        // Replacing takes long enough to hold the only handle meanwhile.
+        ..writeFile('/to/a.txt', 'old'.codeUnits);
+      final sftp = DistantSftpClient(host)..maxOpenFiles = 1;
+      host.afterWrite = (_) {
+        host
+          ..afterWrite = null
+          ..writeFile('/real/b.txt', 'theirs'.codeUnits);
+      };
+      final report = await upload(sftp, [
+        local('a.txt', 'a'),
+        local('b.txt', 'ours'),
+      ]);
+      expect(_results(report), [
+        'a.txt: done',
+        'b.txt: failed The server refused it',
+      ]);
+      expect(contentOf(host), {'/to/a.txt': 'a', '/real/b.txt': 'theirs'});
+    });
+
+    test('a hidden file that cannot be verified is mentioned', () async {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host)
+        ..handleStatFailure = SftpStatusError(
+          SftpStatusCode.permissionDenied,
+          'refused',
+        );
+      final report = await upload(sftp, [local('a', 'one'), local('b', 'two')]);
+      expect(report.doneCount, 0);
+      expect(host.files.keys, everyElement(contains('/.monkeyssh-upload-')));
+      expect(host.files, isNotEmpty);
+      expect(report.warning, startsWith('Temporary files may remain'));
     });
 
     test('a server that breaks off at too many open files takes half as '
