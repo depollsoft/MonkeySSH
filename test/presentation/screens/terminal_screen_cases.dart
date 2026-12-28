@@ -128,6 +128,7 @@ import 'package:monkeyssh/presentation/widgets/snippet_key_sender.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_key_input.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
+import 'package:monkeyssh/presentation/widgets/terminal_overflow_submenu_button.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_text_input_handler.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_theme_picker.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
@@ -4655,12 +4656,12 @@ void registerTerminalScreenTests({
           scrollController.jumpTo(scrollController.position.maxScrollExtent);
           await tester.pump();
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'History');
           await tester.tap(terminalMenuItemButton('Previous command (3)'));
           await _settle(tester);
           final firstOffset = scrollController.offset;
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'History');
           await tester.tap(terminalMenuItemButton('Previous command (3)'));
           await _settle(tester);
           final secondOffset = scrollController.offset;
@@ -5021,7 +5022,7 @@ void registerTerminalScreenTests({
             expect(dotVisible(), isTrue);
             expect(find.byType(MaterialBanner), findsNothing);
             expect(find.text('Update now'), findsNothing);
-            await openTerminalOverflowMenu(tester);
+            await openTerminalOverflowSubmenu(tester, 'Agents');
             expect(
               tester
                   .widget<Badge>(
@@ -5029,6 +5030,17 @@ void registerTerminalScreenTests({
                   )
                   .isLabelVisible,
               isTrue,
+            );
+            expect(
+              tester
+                  .widget<TerminalOverflowSubmenuButton>(
+                    find.widgetWithText(
+                      TerminalOverflowSubmenuButton,
+                      'Agents',
+                    ),
+                  )
+                  .statusLabel,
+              isNotNull,
             );
             await tester.tap(terminalMenuItemButton('Agent management'));
             await _settle(tester);
@@ -5153,7 +5165,7 @@ void registerTerminalScreenTests({
             await _settle(tester);
             expect(dotVisible(), isTrue);
 
-            await openTerminalOverflowMenu(tester);
+            await openTerminalOverflowSubmenu(tester, 'Agents');
             await tester.tap(terminalMenuItemButton('Agent management'));
             await _settle(tester);
             await tester.tap(find.byKey(const ValueKey('agent-update-all')));
@@ -5171,7 +5183,7 @@ void registerTerminalScreenTests({
             firstDone.complete();
             await _settle(tester);
             expect(dotVisible(), isFalse);
-            await openTerminalOverflowMenu(tester);
+            await openTerminalOverflowSubmenu(tester, 'Agents');
             expect(
               tester
                   .widget<Badge>(
@@ -5179,6 +5191,17 @@ void registerTerminalScreenTests({
                   )
                   .isLabelVisible,
               isFalse,
+            );
+            expect(
+              tester
+                  .widget<TerminalOverflowSubmenuButton>(
+                    find.widgetWithText(
+                      TerminalOverflowSubmenuButton,
+                      'Agents',
+                    ),
+                  )
+                  .statusLabel,
+              isNull,
             );
             expect(tester.takeException(), isNull);
           },
@@ -5365,7 +5388,7 @@ void registerTerminalScreenTests({
           verifyNever(
             () => management.checkForUpdates(session, forceRefresh: true),
           );
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Agents');
           final item = tester.widget<MenuItemButton>(
             terminalMenuItemButton('Agent management'),
           );
@@ -5389,7 +5412,7 @@ void registerTerminalScreenTests({
       testWidgets('terminal overflow lists agent management', (tester) async {
         await pumpScreen(tester);
 
-        await openTerminalOverflowMenu(tester);
+        await openTerminalOverflowSubmenu(tester, 'Agents');
 
         expect(terminalMenuItemButton('Agent management'), findsOneWidget);
       });
@@ -5434,7 +5457,7 @@ void registerTerminalScreenTests({
           session.terminal!.write('\u001b]7;file://demo/workspace/app\u0007');
           await _settle(tester);
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Agents');
           expect(terminalMenuItemButton('Custom instructions'), findsOneWidget);
 
           await tester.tap(terminalMenuItemButton('Custom instructions'));
@@ -5468,7 +5491,7 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(find.text('Saved "monkeymux.md"'), findsOneWidget);
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Agents');
           await tester.tap(terminalMenuItemButton('Custom instructions'));
           await _settle(tester);
           await tester.tap(
@@ -5606,14 +5629,11 @@ void registerTerminalScreenTests({
           final changesTop = tester
               .getTopLeft(terminalMenuItemButton('Working tree changes'))
               .dy;
-          final forwardsTop = tester
-              .getTopLeft(terminalMenuItemButton('Port forwards'))
+          final agentsTop = tester
+              .getTopLeft(terminalSubmenuButton('Agents'))
               .dy;
-          final browserTop = tester
-              .getTopLeft(terminalMenuItemButton('Open forwarded browser'))
-              .dy;
-          final keyInstallTop = tester
-              .getTopLeft(terminalMenuItemButton('Install authorized key'))
+          final connectionTop = tester
+              .getTopLeft(terminalSubmenuButton('Connection'))
               .dy;
           final optionsTop = tester
               .getTopLeft(terminalSubmenuButton('Options'))
@@ -5624,10 +5644,9 @@ void registerTerminalScreenTests({
 
           expect(findTop, lessThan(snippetsTop));
           expect(snippetsTop, lessThan(changesTop));
-          expect(changesTop, lessThan(forwardsTop));
-          expect(forwardsTop, lessThan(browserTop));
-          expect(browserTop, lessThan(keyInstallTop));
-          expect(keyInstallTop, lessThan(optionsTop));
+          expect(changesTop, lessThan(agentsTop));
+          expect(agentsTop, lessThan(connectionTop));
+          expect(connectionTop, lessThan(optionsTop));
           expect(optionsTop, lessThan(disconnectTop));
 
           // Disconnect uses the theme's destructive error foreground.
@@ -5646,6 +5665,30 @@ void registerTerminalScreenTests({
             theme.colorScheme.error,
           );
 
+          // Host tools wait in their submenus until one opens.
+          for (final (submenu, actions) in [
+            ('Agents', ['Agent management', 'Custom instructions']),
+            (
+              'Connection',
+              [
+                'Port forwards',
+                'Open forwarded browser',
+                'Install authorized key',
+              ],
+            ),
+          ]) {
+            for (final action in actions) {
+              expect(terminalMenuItemButton(action), findsNothing);
+            }
+            await tester.ensureVisible(terminalSubmenuButton(submenu));
+            await tester.pump();
+            await tester.tap(terminalSubmenuButton(submenu));
+            await _settle(tester);
+            for (final action in actions) {
+              expect(terminalMenuItemButton(action), findsOneWidget);
+            }
+          }
+
           // Options hosts display preferences including Change theme.
           await tester.ensureVisible(terminalSubmenuButton('Options'));
           await tester.pump();
@@ -5655,6 +5698,38 @@ void registerTerminalScreenTests({
           expect(terminalMenuItemButton('Change theme'), findsOneWidget);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets(
+        'terminal overflow groups history once there is more than export',
+        (tester) async {
+          await pumpScreen(tester);
+
+          await openTerminalOverflowMenu(tester);
+          expect(terminalSubmenuButton('History'), findsNothing);
+          expect(terminalMenuItemButton('Export scrollback'), findsOneWidget);
+          await openTerminalOverflowMenu(tester);
+          await _settle(tester);
+
+          session.terminal!.write('output\r\n');
+          session.debugHandlePrivateOsc('133', const ['C']);
+          session.terminal!.write('\u001b]7;file://demo/workspace\u0007');
+          await _settle(tester);
+
+          await openTerminalOverflowMenu(tester);
+          expect(terminalMenuItemButton('Export scrollback'), findsNothing);
+          await tester.tap(terminalSubmenuButton('History'));
+          await _settle(tester);
+          for (final action in [
+            'Last command',
+            'Command blocks',
+            'Previous command',
+            'Copy current directory',
+            'Export scrollback',
+          ]) {
+            expect(terminalMenuItemButton(action), findsOneWidget);
+          }
+        },
       );
 
       testWidgets('terminal overflow menu folds out paste actions', (
@@ -5683,7 +5758,7 @@ void registerTerminalScreenTests({
       ) async {
         await pumpScreen(tester);
 
-        await openTerminalOverflowMenu(tester);
+        await openTerminalOverflowSubmenu(tester, 'Connection');
         expect(terminalMenuItemButton('Port forwards'), findsOneWidget);
 
         await tester.tap(terminalMenuItemButton('Port forwards'));
@@ -5730,7 +5805,7 @@ void registerTerminalScreenTests({
             ],
           );
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Connection');
           final installItem = terminalMenuItemButton('Install authorized key');
           expect(installItem, findsOneWidget);
           await tester.ensureVisible(installItem);
@@ -5771,7 +5846,7 @@ void registerTerminalScreenTests({
         (tester) async {
           await pumpScreen(tester);
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Connection');
 
           final item = terminalMenuItemButton('Device debugging');
           expect(item, findsOneWidget);
@@ -5788,7 +5863,7 @@ void registerTerminalScreenTests({
       ) async {
         await pumpScreen(tester);
 
-        await openTerminalOverflowMenu(tester);
+        await openTerminalOverflowSubmenu(tester, 'Connection');
 
         expect(terminalMenuItemButton('Device debugging'), findsNothing);
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
@@ -5802,7 +5877,7 @@ void registerTerminalScreenTests({
           remoteAdbCommandRunner: _FakeRemoteAdbCommandRunner(),
         );
 
-        await openTerminalOverflowMenu(tester);
+        await openTerminalOverflowSubmenu(tester, 'Connection');
         await tester.tap(terminalMenuItemButton('Device debugging'));
         await _settle(tester);
 
@@ -5913,9 +5988,8 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tester.pump();
 
-          await tester.tap(find.byIcon(Icons.more_vert));
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 300));
+          await openTerminalOverflowSubmenu(tester, 'Connection');
+          await _settle(tester);
           final browserItem = terminalMenuItemButton('Open forwarded browser');
           expect(browserItem, findsOneWidget);
 
@@ -30224,7 +30298,7 @@ void registerTerminalScreenTests({
             await tester.pump(const Duration(milliseconds: 300));
             expect(sessions.automaticForwardHolds, [host.id]);
             if (viaSheet) {
-              await openTerminalOverflowMenu(tester);
+              await openTerminalOverflowSubmenu(tester, 'Connection');
               await tester.tap(terminalMenuItemButton('Port forwards'));
               await _settle(tester);
               await tester.tap(
@@ -30288,7 +30362,7 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(milliseconds: 300));
           expect(activeSessions.automaticForwardHolds, [host.id]);
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Connection');
           await tester.tap(terminalMenuItemButton('Port forwards'));
           await _settle(tester);
           await tester.tap(
