@@ -20,6 +20,7 @@ import '../models/terminal_program_status.dart';
 import '../models/terminal_progress.dart';
 import '../models/terminal_theme.dart';
 import '../models/tmux_state.dart';
+import '../models/window_linked_artifact.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_installer_service.dart';
 import 'monkeymux_window_layout.dart';
@@ -128,6 +129,10 @@ const monkeyMuxWindowRestartCapability = 'window-restart';
 /// terminal-to-native-chat promotion (`promote_window_to_acp`) and native-chat
 /// demotion (`demote_acp_window_to_terminal`) preserving the `@N` window ID.
 const monkeyMuxWindowPromoteDemoteCapability = 'window-promote-demote-v1';
+
+/// Capability advertised by MonkeyMux servers that support agent-reported
+/// linked artifacts (`report_artifact` / `remove_artifact`) on windows.
+const monkeyMuxWindowArtifactsCapability = 'window-artifacts-v1';
 
 /// Maximum per-command timeout accepted by MonkeyMux `run_command`.
 const monkeyMuxMaxRunCommandTimeout = Duration(seconds: 120);
@@ -930,6 +935,81 @@ class MonkeyMuxService
   static Stream<MonkeyMuxControlChannelReadyEvent> get controlChannelReady =>
       _controlChannelReady.stream;
 
+  /// Increments only when the linked artifacts attached to any cached window
+  /// change, letting standalone chat screens stay reactive without rebuilding
+  /// on routine terminal output or title updates.
+  static final ValueNotifier<int> windowArtifactsRevision = ValueNotifier<int>(
+    0,
+  );
+
+  static bool _sameWindowArtifacts(
+    List<TmuxWindow>? before,
+    List<TmuxWindow>? after,
+  ) {
+    final beforeList = before ?? const <TmuxWindow>[];
+    final afterList = after ?? const <TmuxWindow>[];
+    final beforeByKey = <String, List<WindowLinkedArtifact>>{
+      for (final w in beforeList)
+        if (w.linkedArtifacts.isNotEmpty) w.stableKey: w.linkedArtifacts,
+    };
+    final afterByKey = <String, List<WindowLinkedArtifact>>{
+      for (final w in afterList)
+        if (w.linkedArtifacts.isNotEmpty) w.stableKey: w.linkedArtifacts,
+    };
+    if (beforeByKey.length != afterByKey.length) return false;
+    for (final entry in beforeByKey.entries) {
+      if (!listEquals(entry.value, afterByKey[entry.key])) return false;
+    }
+    return true;
+  }
+
+  static void _notifyArtifactsChangedIfNeeded(
+    List<TmuxWindow>? before,
+    List<TmuxWindow>? after,
+  ) {
+    if (!_sameWindowArtifacts(before, after)) {
+      windowArtifactsRevision.value++;
+    }
+  }
+
+  /// Returns the cached MonkeyMux window and its linked artifacts for
+  /// [bridgeId] on any of [connectionIds], or `null` when not cached.
+  static ({
+    int connectionId,
+    String sessionName,
+    String windowId,
+    List<WindowLinkedArtifact> artifacts,
+  })?
+  cachedArtifactsForAcpBridge(
+    Iterable<int> connectionIds,
+    String bridgeId, {
+    bool includePrevious = false,
+  }) {
+    final allowed = connectionIds.toSet();
+    if (allowed.isEmpty || bridgeId.isEmpty) return null;
+    for (final MapEntry(:key, :value) in _states.entries) {
+      if (!allowed.contains(key.connectionId)) continue;
+      final windows = value.windows;
+      if (windows == null) continue;
+      for (final window in windows) {
+        if (window.nativeAcpBridgeId == bridgeId ||
+            (includePrevious &&
+                window.nativeAcpPreviousBridgeIds.contains(bridgeId))) {
+          final id = window.id?.trim();
+          if (id != null && id.isNotEmpty) {
+            return (
+              connectionId: key.connectionId,
+              sessionName: key.sessionName,
+              windowId: id,
+              artifacts: window.linkedArtifacts,
+            );
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   /// Returns the cached MonkeyMux `(sessionName, windowId)` that owns
   /// [bridgeId] on any of [connectionIds], or null when not cached.
   /// [includePrevious] also recognizes a restored window's prior bridges.
@@ -1401,6 +1481,7 @@ class MonkeyMuxService
               );
             }
             final windows = state.layoutController.confirmedWindows;
+            _notifyArtifactsChangedIfNeeded(cachedWindows, windows);
             if (windows != null) {
               observer.updateStatusWindows(windows);
               final panePids = _monkeyMuxAgentPanePids(windows);
@@ -1491,6 +1572,62 @@ class MonkeyMuxService
     priority: priority,
     extraFlags: extraFlags,
   ))?.currentPath;
+
+  /// Removes a linked artifact from [windowId] in [sessionName] across all
+  /// attached clients.
+  Future<bool> removeWindowArtifact(
+    SshSession session,
+    String sessionName, {
+    required String windowId,
+    required String url,
+  }) async {
+    final trimmedId = windowId.trim();
+    final normalizedUrl = normalizeSafeHttpsArtifactUrl(url);
+    if (trimmedId.isEmpty || normalizedUrl == null) return false;
+    if (isAppReviewDemoSession(session)) return false;
+    final response = await _runControlCommand(session, sessionName, {
+      'type': 'remove_artifact',
+      'windowId': trimmedId,
+      'artifactUrl': normalizedUrl,
+    });
+    DiagnosticsLogService.instance.info(
+      'monkeymux.artifacts',
+      'remove_completed',
+      fields: {
+        'connectionId': session.connectionId,
+        'removed': response.status == 'ok',
+      },
+    );
+    return response.status == 'ok';
+  }
+
+  /// Reports (or restores, e.g. for Undo) a linked artifact on [windowId] in
+  /// [sessionName].
+  Future<bool> reportWindowArtifact(
+    SshSession session,
+    String sessionName, {
+    required String windowId,
+    required WindowLinkedArtifact artifact,
+  }) async {
+    final trimmedId = windowId.trim();
+    if (trimmedId.isEmpty) return false;
+    if (isAppReviewDemoSession(session)) return false;
+    final response = await _runControlCommand(session, sessionName, {
+      'type': 'report_artifact',
+      'windowId': trimmedId,
+      'artifact': artifact.toJson(),
+    });
+    DiagnosticsLogService.instance.info(
+      'monkeymux.artifacts',
+      'report_completed',
+      fields: {
+        'connectionId': session.connectionId,
+        'kind': artifact.kind.wireValue,
+        'applied': response.status == 'ok',
+      },
+    );
+    return response.status == 'ok';
+  }
 
   @override
   Future<void> createWindow(
@@ -4039,6 +4176,10 @@ class MonkeyMuxService
     if (!result.accepted) {
       return result;
     }
+    _notifyArtifactsChangedIfNeeded(
+      previousConfirmed,
+      state.layoutController.confirmedWindows ?? windows,
+    );
     state.confirmedWindowListVersion++;
     if (hostId == null) {
       return result;
@@ -4135,8 +4276,10 @@ class MonkeyMuxService
     List<TmuxWindow> windows,
   ) {
     final state = _stateFor(key);
+    final previous = state.windows;
     state.layoutController.replaceUnversioned(windows);
     state.confirmedWindowListVersion++;
+    _notifyArtifactsChangedIfNeeded(previous, state.windows);
   }
 }
 
@@ -4261,7 +4404,9 @@ class _MonkeyMuxSessionState {
   void resetServerRuntime() {
     cancelAgentMetadataPeriodicRefresh();
     _failLayoutMutationQueue();
+    final previousWindows = windows;
     layoutController.resetAll();
+    MonkeyMuxService._notifyArtifactsChangedIfNeeded(previousWindows, null);
     windowListRequest?.ignore();
     agentMetadataRequest?.ignore();
     agentMetadataLastPanePids = null;
@@ -4482,6 +4627,8 @@ const _windowEdits = {
   'replay_active_window',
   'pin_window',
   'move_window',
+  'report_artifact',
+  'remove_artifact',
 };
 
 Duration _oneShotResponseTimeout(Map<String, Object?> request) {
@@ -5982,6 +6129,9 @@ TmuxWindow? _windowFromJson(Object? value) {
     lastActivityEpochSeconds: value['lastActivityEpochSeconds'] as int?,
     pendingNotifications: _muxWindowNotificationsFromJson(
       value['notifications'],
+    ),
+    linkedArtifacts: WindowLinkedArtifact.listFromJson(
+      value['linkedArtifacts'],
     ),
   );
 }

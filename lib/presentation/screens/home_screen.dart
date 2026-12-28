@@ -79,6 +79,7 @@ import '../widgets/host_setup_checklist.dart';
 import '../widgets/key_details_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/library_panel.dart';
+import '../widgets/linked_artifacts_sheet.dart';
 import '../widgets/mono_header_title.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/mux_window_status_badge.dart' show statusPillIconSize;
@@ -5166,6 +5167,20 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             showProgress: _badge.muxBackend == RemoteMuxBackend.monkeyMux,
           );
 
+    final activeSession = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(widget.connectionId);
+    final muxSessionName = _badge.sessionName;
+    final windowId = window?.id?.trim();
+    final muxService =
+        _badge.muxBackend == RemoteMuxBackend.monkeyMux &&
+            activeSession != null &&
+            muxSessionName != null &&
+            windowId != null &&
+            windowId.isNotEmpty
+        ? ref.read(monkeyMuxServiceProvider)
+        : null;
+
     return MuxWindowRow(
       key: ValueKey(entry.identity),
       inBar: true,
@@ -5173,6 +5188,38 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       connectionStatus: ConnectionWindowStatusChip(entry: entry),
       canEditLayout: canEdit,
       onTogglePin: canEdit ? () => unawaited(_togglePin(window)) : null,
+      onOpenLinkedArtifacts: presentation.linkedArtifacts.isNotEmpty
+          ? () => unawaited(
+              showLinkedArtifactsSheet(
+                context: context,
+                artifacts: presentation.linkedArtifacts,
+                onRemove:
+                    muxService != null &&
+                        activeSession != null &&
+                        muxSessionName != null &&
+                        windowId != null
+                    ? (artifact) => muxService.removeWindowArtifact(
+                        activeSession,
+                        muxSessionName,
+                        windowId: windowId,
+                        url: artifact.url,
+                      )
+                    : null,
+                onRestore:
+                    muxService != null &&
+                        activeSession != null &&
+                        muxSessionName != null &&
+                        windowId != null
+                    ? (artifact) => muxService.reportWindowArtifact(
+                        activeSession,
+                        muxSessionName,
+                        windowId: windowId,
+                        artifact: artifact,
+                      )
+                    : null,
+              ),
+            )
+          : null,
       onTap: key == null
           ? () => _switchAndOpenWindow(window!)
           : () => _openTerminalRoute(

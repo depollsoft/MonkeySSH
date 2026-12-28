@@ -59,6 +59,7 @@ import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/models/window_linked_artifact.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_notification_target.dart';
 import '../../domain/services/acp_pending_draft_service.dart';
@@ -155,6 +156,8 @@ import '../widgets/incoming_share.dart';
 import '../widgets/key_install_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/keyboard_toolbar.dart';
+import '../widgets/linked_artifact_pill.dart';
+import '../widgets/linked_artifacts_sheet.dart';
 import '../widgets/monkey_terminal_view.dart';
 import '../widgets/monkeymux_offer_sheet.dart';
 import '../widgets/monkeymux_recovery_dialog.dart';
@@ -1012,6 +1015,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       SystemKeyboardVisibilityController.instance;
   final _nativeComposerFocusController = AcpComposerFocusController();
   final _nativeChatActions = AcpChatActionsController(parentHandlesBack: true);
+  final _activeLinkedArtifactsNotifier =
+      ValueNotifier<List<WindowLinkedArtifact>>(const <WindowLinkedArtifact>[]);
+  List<TmuxWindow> _latestMuxWindows = const <TmuxWindow>[];
+  List<WindowLinkedArtifact> _activeWindowLinkedArtifacts =
+      const <WindowLinkedArtifact>[];
+  String? _activeArtifactsWindowId;
   bool _keyboardVisibilityRebuildScheduled = false;
   int _terminalFocusRestoreGeneration = 0;
   final _toolbarController = KeyboardToolbarController();
@@ -2196,6 +2205,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         label: 'Tasks',
         action: 'tasks_chat',
       ),
+      if (_activeWindowLinkedArtifacts.isNotEmpty)
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.link_rounded,
+          label: 'Linked artifacts (${_activeWindowLinkedArtifacts.length})',
+          action: 'linked_artifacts',
+        ),
       if (sessionState?.status == AcpConnectionStatus.ready)
         _terminalOverflowMenuItem(
           context: context,
@@ -8784,6 +8800,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   void _clearTmuxState() {
     _automaticPortForwardRootSyncGeneration++;
+    _latestMuxWindows = const <TmuxWindow>[];
+    _activeArtifactsWindowId = null;
+    _activeWindowLinkedArtifacts = const <WindowLinkedArtifact>[];
+    _activeLinkedArtifactsNotifier.value = const <WindowLinkedArtifact>[];
     final session = _observedSession ?? _activeSession();
     _clearPublishedMuxWindowSnapshot(session);
     if (session != null) {
@@ -10443,6 +10463,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _preloadNativeAcpMuxWindows(session, windows);
         }
         _publishActiveMuxWindowSnapshot(session, windows);
+        _syncActiveWindowLinkedArtifacts(windows);
         _syncTerminalOutdatedAgentOffer(session, windows);
         _syncAutomaticPortForwardProcessRoots(
           session,
@@ -10480,6 +10501,80 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final windowCwd = _activeNativeAcpMuxWindow?.currentPath?.trim();
     if (windowCwd != null && windowCwd.isNotEmpty) return windowCwd;
     return null;
+  }
+
+  void _syncActiveWindowLinkedArtifacts(List<TmuxWindow> windows) {
+    _latestMuxWindows = windows;
+    final active = _resolveActiveWindowForArtifacts(windows);
+    final nextArtifacts =
+        active?.linkedArtifacts ?? const <WindowLinkedArtifact>[];
+    final nextWindowId = active?.id?.trim();
+    if (listEquals(_activeWindowLinkedArtifacts, nextArtifacts) &&
+        _activeArtifactsWindowId == nextWindowId) {
+      return;
+    }
+    _activeArtifactsWindowId = nextWindowId;
+    _activeWindowLinkedArtifacts = nextArtifacts;
+    _activeLinkedArtifactsNotifier.value = nextArtifacts;
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  TmuxWindow? _resolveActiveWindowForArtifacts(List<TmuxWindow> windows) {
+    final activeNativeKey = _activeNativeAcpSessionKey;
+    if (activeNativeKey != null) {
+      for (final window in windows) {
+        if (window.hasNativeAcpBridge(activeNativeKey.bridgeId)) {
+          return window;
+        }
+      }
+    }
+    return activeTmuxWindow(windows);
+  }
+
+  Future<void> _openActiveLinkedArtifactsSheet() async {
+    if (_activeWindowLinkedArtifacts.isEmpty || !mounted) return;
+    final session = _activeSession();
+    final sessionName = _tmuxSessionName ?? session?.remoteMuxSessionName;
+    final windowId = _activeArtifactsWindowId;
+    final canMutate =
+        _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        session != null &&
+        sessionName != null &&
+        sessionName.isNotEmpty &&
+        windowId != null &&
+        windowId.isNotEmpty;
+    final muxService = canMutate ? ref.read(monkeyMuxServiceProvider) : null;
+    await showLinkedArtifactsSheet(
+      context: context,
+      artifacts: _activeWindowLinkedArtifacts,
+      artifactsListenable: _activeLinkedArtifactsNotifier,
+      onRemove:
+          muxService != null &&
+              session != null &&
+              sessionName != null &&
+              windowId != null
+          ? (artifact) => muxService.removeWindowArtifact(
+              session,
+              sessionName,
+              windowId: windowId,
+              url: artifact.url,
+            )
+          : null,
+      onRestore:
+          muxService != null &&
+              session != null &&
+              sessionName != null &&
+              windowId != null
+          ? (artifact) => muxService.reportWindowArtifact(
+              session,
+              sessionName,
+              windowId: windowId,
+              artifact: artifact,
+            )
+          : null,
+    );
   }
 
   /// Publishes this screen's foreground mux window for notification routing.
@@ -13038,6 +13133,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     setState(() {
       _nativeAcpLaunchState = null;
       _activeNativeAcpSessionKey = key;
+      final active = _resolveActiveWindowForArtifacts(_latestMuxWindows);
+      _activeArtifactsWindowId = active?.id?.trim();
+      _activeWindowLinkedArtifacts =
+          active?.linkedArtifacts ?? const <WindowLinkedArtifact>[];
+      _activeLinkedArtifactsNotifier.value = _activeWindowLinkedArtifacts;
     });
     _persistNativeAcpFocus(key);
     if (isMonkeyMuxActive && !preserveNavigationGeneration) {
@@ -13297,7 +13397,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // Paint the frozen terminal immediately. Only after that first frame do we
     // resume parsing and request one frame-budgeted MonkeyMux replay, so the
     // viewport switch itself never waits on a large terminal backlog.
-    setState(() => _activeNativeAcpSessionKey = null);
+    setState(() {
+      _activeNativeAcpSessionKey = null;
+      final active = _resolveActiveWindowForArtifacts(_latestMuxWindows);
+      _activeArtifactsWindowId = active?.id?.trim();
+      _activeWindowLinkedArtifacts =
+          active?.linkedArtifacts ?? const <WindowLinkedArtifact>[];
+      _activeLinkedArtifactsNotifier.value = _activeWindowLinkedArtifacts;
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _activeNativeAcpSessionKey != null) {
         return;
@@ -15284,6 +15391,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ..removeListener(_handleTerminalKeyboardVisibilityChanged)
       ..dispose();
     _deviceDebugController?.removeListener(_handleDeviceDebugStateChanged);
+    _activeLinkedArtifactsNotifier.dispose();
     _nativeChatActions.dispose();
     _titleChanges.dispose();
     _toolbarController.dispose();
@@ -15786,6 +15894,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Find',
           action: 'find_in_scrollback',
         ),
+        if (_activeWindowLinkedArtifacts.isNotEmpty)
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.link_rounded,
+            label: 'Linked artifacts (${_activeWindowLinkedArtifacts.length})',
+            action: 'linked_artifacts',
+          ),
         if (commandMarkCount > 0) ...[
           _terminalOverflowMenuItem(
             context: context,
@@ -16211,6 +16326,39 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _isTmuxActive &&
         (!_showTmuxBar || _proppedNavigatorCovered) &&
         connectionState == SshConnectionState.connected;
+    final showsArtifactsInBottomHandle =
+        isTmuxBarOverlay && !_isTmuxOverlayExpanded && !_isTmuxBarArranging;
+    final showsShellArtifactsAction =
+        _activeWindowLinkedArtifacts.isNotEmpty &&
+        !showsArtifactsInBottomHandle &&
+        connectionState == SshConnectionState.connected;
+    final linkedArtifactsAppBarAction = showsShellArtifactsAction
+        ? Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: LinkedArtifactPill(
+              pillKey: const ValueKey('terminal-appbar-artifact-pill'),
+              artifacts: _activeWindowLinkedArtifacts,
+              compact: screenSize.width < 430,
+              surfaceColor: theme.colorScheme.surfaceContainerHighest,
+              minTouchHeight:
+                  isMobile && theme.platform == TargetPlatform.android
+                  ? 48
+                  : 44,
+              onOpenSheet: () => unawaited(_openActiveLinkedArtifactsSheet()),
+            ),
+          )
+        : null;
+    final linkedArtifactsKeyButton = showsShellArtifactsAction
+        ? LinkedArtifactPill(
+            pillKey: const ValueKey('terminal-bar-artifact-pill'),
+            artifacts: _activeWindowLinkedArtifacts,
+            compact: true,
+            surfaceColor: theme.colorScheme.surfaceContainerHighest,
+            minTouchHeight: 44,
+            minTouchWidth: 44,
+            onOpenSheet: () => unawaited(_openActiveLinkedArtifactsSheet()),
+          )
+        : null;
     final muxWindowsButton = IconButton(
       icon: const Icon(Icons.window_outlined),
       onPressed: _connectionId == null || isOpeningTmuxNavigator
@@ -16281,6 +16429,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       TerminalVerticalBarControl.files,
       if (isMobile) TerminalVerticalBarControl.keyboard,
       if (impliesBack) TerminalVerticalBarControl.back,
+      if (showsShellArtifactsAction) TerminalVerticalBarControl.linkedArtifacts,
       if (showsMuxWindowsControl) TerminalVerticalBarControl.muxWindows,
     };
     // Propped up like a laptop, the top page tilts away, so the title bar
@@ -16423,6 +16572,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (keyControls != null) ...[
         if (keyControls.contains(TerminalVerticalBarControl.muxWindows))
           muxWindowsButton,
+        if (keyControls.contains(TerminalVerticalBarControl.linkedArtifacts) &&
+            linkedArtifactsKeyButton != null)
+          linkedArtifactsKeyButton,
         if (keyControls.contains(TerminalVerticalBarControl.files))
           browseFilesButton,
         if (keyControls.contains(TerminalVerticalBarControl.extraKeys))
@@ -16632,6 +16784,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               actions: showsProppedControls
                   ? null
                   : [
+                      ?linkedArtifactsAppBarAction,
                       if (showsMuxWindowsControl) muxWindowsButton,
                       browseFilesButton,
                       if (isMobile) keyboardButton,
@@ -19492,6 +19645,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         break;
       case 'working_tree_changes':
         await _openWorkingTreeChanges();
+        break;
+      case 'linked_artifacts':
+        await _openActiveLinkedArtifactsSheet();
         break;
       case 'force_monkeymux_reload':
         if (!_forceMonkeyMuxReloadMenuState.enabled) return;

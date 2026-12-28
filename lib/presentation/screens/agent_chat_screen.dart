@@ -51,6 +51,7 @@ import '../../domain/models/agent_outdated_restart.dart';
 import '../../domain/models/mcp_ui.dart' show McpUiResourcePayload;
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/models/window_linked_artifact.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
 import '../../domain/services/acp_handoff_service.dart';
@@ -62,6 +63,7 @@ import '../../domain/services/git_working_tree_service.dart';
 import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
+import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/user_engagement.dart';
@@ -143,6 +145,9 @@ import '../widgets/display_fold.dart';
 import '../widgets/image_viewer_screen.dart';
 import '../widgets/incoming_share.dart';
 import '../widgets/keyboard_toolbar.dart';
+import '../widgets/linked_artifact_icon.dart';
+import '../widgets/linked_artifact_pill.dart';
+import '../widgets/linked_artifacts_sheet.dart';
 import '../widgets/scroll_edge_fade.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_menu_style.dart';
@@ -496,6 +501,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   final AcpTranscriptSearchController _search = AcpTranscriptSearchController();
   MenuController? _permissionMenu;
   var _composerFocused = false;
+  final _standaloneLinkedArtifactsNotifier =
+      ValueNotifier<List<WindowLinkedArtifact>>(const <WindowLinkedArtifact>[]);
+  List<WindowLinkedArtifact> _standaloneLinkedArtifacts =
+      const <WindowLinkedArtifact>[];
+  ({int connectionId, String sessionName, String windowId})?
+  _standaloneArtifactsWindow;
   Timer? _previewPublishTimer;
   (int?, AcpSessionKey)? _previewTarget;
   AcpSessionState? _pendingPreviewSession;
@@ -576,6 +587,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _autoScroll = _retainedScroll?.autoScroll ?? true;
     _histories = ref.read(acpChatHistoriesProvider);
     _attachHistory();
+    if (!widget.embedded) {
+      MonkeyMuxService.windowArtifactsRevision.addListener(
+        _syncStandaloneLinkedArtifacts,
+      );
+      _syncStandaloneLinkedArtifacts();
+    }
     if (!_hasRetainedPlace()) {
       _retainedScroll = null;
       _scrollAnchor = null;
@@ -803,6 +820,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         ..markSessionViewed(widgetKey);
       _moveTo(widgetKey, manager.state.byKeyValue(widgetKey.value));
     }
+    if (!widget.embedded &&
+        (oldWidget.hostId != widget.hostId ||
+            oldWidget.bridgeId != widget.bridgeId ||
+            oldWidget.acpSessionId != widget.acpSessionId)) {
+      _syncStandaloneLinkedArtifacts();
+    }
   }
 
   /// Whether [key] names the session this view was opened for while that
@@ -944,6 +967,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _detachHistory();
     _key = next;
     _attachHistory();
+    if (!widget.embedded) {
+      MonkeyMuxService.windowArtifactsRevision.addListener(
+        _syncStandaloneLinkedArtifacts,
+      );
+      _syncStandaloneLinkedArtifacts();
+    }
     _syncProviderChatAdapter();
     _stickyPromptVisible = false;
     _unreadDividerPosition = null;
@@ -1269,6 +1298,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _openChats.remove(_key, _isOnScreen);
     _inlineTerminals.removeListener(_onInlineTerminalsChanged);
     _returnedPrompts.removeListener(_takeReturnedPromptsLater);
+    if (!widget.embedded) {
+      MonkeyMuxService.windowArtifactsRevision.removeListener(
+        _syncStandaloneLinkedArtifacts,
+      );
+    }
+    _standaloneLinkedArtifactsNotifier.dispose();
     _composer.removeListener(_takeReturnedPrompts);
     _composer.removeListener(_consumePendingComposerContext);
     final activitySheetRoute = _ongoingActivitySheetRoute;
@@ -3551,6 +3586,23 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         ),
       ),
       actions: [
+        if (!widget.embedded && _standaloneLinkedArtifacts.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: LinkedArtifactPill(
+              pillKey: const ValueKey('agent-chat-appbar-artifact-pill'),
+              artifacts: _standaloneLinkedArtifacts,
+              compact:
+                  !isWide || SystemVerticalBarScope.maybeOf(context) != null,
+              surfaceColor: colorScheme.surfaceContainerHighest,
+              minTouchHeight:
+                  Theme.of(context).platform == TargetPlatform.android
+                  ? 48
+                  : 44,
+              onOpenSheet: () =>
+                  unawaited(_openStandaloneLinkedArtifactsSheet()),
+            ),
+          ),
         IconButton(
           tooltip: 'Search chat',
           icon: const Icon(Icons.search),
@@ -5057,6 +5109,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               title: Text('Tasks'),
             ),
           ),
+          if (!widget.embedded && _standaloneLinkedArtifacts.isNotEmpty)
+            PopupMenuItem(
+              value: _ChatAction.linkedArtifacts,
+              child: ListTile(
+                leading: LinkedArtifactIcon(
+                  artifact: LinkedArtifactsSummary.from(
+                    _standaloneLinkedArtifacts,
+                  )?.primary,
+                  genericLink:
+                      LinkedArtifactsSummary.from(_standaloneLinkedArtifacts)
+                          ?.isGenericCountOnly ??
+                      true,
+                  size: 20,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+                title: Text(
+                  'Linked artifacts (${_standaloneLinkedArtifacts.length})',
+                ),
+              ),
+            ),
           const PopupMenuItem(
             value: _ChatAction.workingTreeChanges,
             child: ListTile(
@@ -5313,6 +5385,69 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     return confirmed ?? false;
   }
 
+  void _syncStandaloneLinkedArtifacts() {
+    if (widget.embedded || !mounted) return;
+    final ssh = ref.read(sshServiceProvider);
+    final connectionIds = ssh
+        .getSessionsForHost(_key.hostId)
+        .map((session) => session.connectionId);
+    final cached = MonkeyMuxService.cachedArtifactsForAcpBridge(
+      connectionIds,
+      _key.bridgeId,
+      includePrevious: true,
+    );
+    final nextArtifacts = cached?.artifacts ?? const <WindowLinkedArtifact>[];
+    final nextWindow = cached == null
+        ? null
+        : (
+            connectionId: cached.connectionId,
+            sessionName: cached.sessionName,
+            windowId: cached.windowId,
+          );
+    if (listEquals(_standaloneLinkedArtifacts, nextArtifacts) &&
+        _standaloneArtifactsWindow == nextWindow) {
+      return;
+    }
+    _standaloneArtifactsWindow = nextWindow;
+    _standaloneLinkedArtifacts = nextArtifacts;
+    _standaloneLinkedArtifactsNotifier.value = nextArtifacts;
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _openStandaloneLinkedArtifactsSheet() async {
+    if (_standaloneLinkedArtifacts.isEmpty || !mounted) return;
+    final owner = _standaloneArtifactsWindow;
+    final sshSession = owner == null
+        ? null
+        : ref.read(sshServiceProvider).getSession(owner.connectionId);
+    final muxService = owner != null && sshSession != null
+        ? ref.read(monkeyMuxServiceProvider)
+        : null;
+    await showLinkedArtifactsSheet(
+      context: context,
+      artifacts: _standaloneLinkedArtifacts,
+      artifactsListenable: _standaloneLinkedArtifactsNotifier,
+      onRemove: muxService != null && owner != null && sshSession != null
+          ? (artifact) => muxService.removeWindowArtifact(
+              sshSession,
+              owner.sessionName,
+              windowId: owner.windowId,
+              url: artifact.url,
+            )
+          : null,
+      onRestore: muxService != null && owner != null && sshSession != null
+          ? (artifact) => muxService.reportWindowArtifact(
+              sshSession,
+              owner.sessionName,
+              windowId: owner.windowId,
+              artifact: artifact,
+            )
+          : null,
+    );
+  }
+
   Future<void> _handleAction(
     _ChatAction action,
     AcpSessionState session,
@@ -5391,6 +5526,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           await _openOngoingActivitySheet(
             initialSection: AcpAgentWorkSection.tasks,
           );
+        case _ChatAction.linkedArtifacts:
+          await _openStandaloneLinkedArtifactsSheet();
         case _ChatAction.workingTreeChanges:
           await _openWorkingTreeChanges(session);
       }
@@ -7938,6 +8075,7 @@ enum _ChatAction {
   signOut,
   workingTreeChanges,
   tasks,
+  linkedArtifacts,
   account,
   usageLimits,
   modelProviders,

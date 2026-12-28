@@ -6,6 +6,7 @@ import 'command_names.dart';
 import 'terminal_backend.dart';
 import 'terminal_program_status.dart';
 import 'terminal_progress.dart';
+import 'window_linked_artifact.dart';
 
 /// Field separator used for tmux format strings.
 ///
@@ -185,6 +186,7 @@ class TmuxWindow {
     int? idleSeconds,
     this.lastActivityEpochSeconds,
     this.pendingNotifications = const [],
+    this.linkedArtifacts = const [],
   }) : _snapshotIdleSeconds = idleSeconds;
 
   /// Parses a [TmuxWindow] from a tmux format string.
@@ -392,6 +394,12 @@ class TmuxWindow {
   /// Only MonkeyMux reports these; plain tmux snapshots leave this empty.
   final List<MuxWindowNotification> pendingNotifications;
 
+  /// Durable external artifacts (such as pull requests, issues, CI runs,
+  /// previews, or documents) reported for this MonkeyMux window via MCP.
+  ///
+  /// Plain tmux snapshots and older MonkeyMux helpers leave this empty.
+  final List<WindowLinkedArtifact> linkedArtifacts;
+
   final int? _snapshotIdleSeconds;
 
   /// Seconds since last output activity in this window, if available.
@@ -454,6 +462,7 @@ class TmuxWindow {
     bool clearActiveAgentLaunchProfile = false,
     int? lastActivityEpochSeconds,
     bool clearLastActivityEpochSeconds = false,
+    List<WindowLinkedArtifact>? linkedArtifacts,
   }) => TmuxWindow(
     index: index ?? this.index,
     id: id,
@@ -507,6 +516,7 @@ class TmuxWindow {
         ? null
         : lastActivityEpochSeconds ?? this.lastActivityEpochSeconds,
     pendingNotifications: pendingNotifications,
+    linkedArtifacts: linkedArtifacts ?? this.linkedArtifacts,
   );
 
   /// A best-effort coding-agent session identifier found in tmux metadata.
@@ -862,7 +872,8 @@ class TmuxWindow {
           programStatusReporter == other.programStatusReporter &&
           lastActivityEpochSeconds == other.lastActivityEpochSeconds &&
           _snapshotIdleSeconds == other._snapshotIdleSeconds &&
-          listEquals(pendingNotifications, other.pendingNotifications);
+          listEquals(pendingNotifications, other.pendingNotifications) &&
+          listEquals(linkedArtifacts, other.linkedArtifacts);
 
   @override
   int get hashCode => Object.hashAll([
@@ -902,6 +913,7 @@ class TmuxWindow {
     lastActivityEpochSeconds,
     _snapshotIdleSeconds,
     Object.hashAll(pendingNotifications),
+    Object.hashAll(linkedArtifacts),
   ]);
 }
 
