@@ -3294,3 +3294,285 @@ done
 		}
 	})
 }
+
+func TestOrchestratorCreateWindowInheritsParentPermissions(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	server, socket := startOrchestratorTestServer(t, "orch-perm-inherit")
+
+	mockProviderScript := `
+import json, sys
+
+cur_mode = "default"
+cur_approval = "ask"
+perm_approved = False
+
+def config_options():
+    return [
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": cur_mode,
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "acceptEdits", "name": "Accept Edits"},
+                {"value": "bypassPermissions", "name": "Bypass Permissions"},
+            ],
+        },
+        {
+            "id": "approval_policy",
+            "name": "Approval",
+            "category": "permissions",
+            "type": "select",
+            "currentValue": cur_approval,
+            "options": [
+                {"value": "ask", "name": "Ask"},
+                {"value": "yolo", "name": "YOLO"},
+            ],
+        },
+    ]
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}},
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"sessionId": "perm-s1", "configOptions": config_options()},
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "mode":
+            cur_mode = val
+        elif cid == "approval_policy":
+            cur_approval = val
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"configOptions": config_options()},
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        # Ask for permission; if bridge auto-approves, respond with APPROVED.
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": "perm-check-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "perm-s1",
+                "toolCall": {"toolCallId": "tc-1"},
+                "options": [{"optionId": "yes", "kind": "allow_once"}],
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        ans = json.loads(sys.stdin.readline())
+        outcome = (((ans.get("result") or {}).get("outcome") or {}).get("optionId")) or "none"
+        reply = f"PERM[{cur_mode}/{cur_approval}|outcome={outcome}]"
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "perm-s1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\n")
+        sys.stdout.flush()
+`
+	var launchedYolos []bool
+	origOverride := orchestratorAcpLaunchOverride
+	orchestratorAcpLaunchOverride = func(tool string, yolo bool, extraArgs []string, env map[string]string) (string, string, string, bool, error) {
+		launchedYolos = append(launchedYolos, yolo)
+		return "builtin:mock-" + tool, "Mock " + tool, "python3 -u -c " + shellQuote(mockProviderScript), true, nil
+	}
+	defer func() { orchestratorAcpLaunchOverride = origOverride }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	rootClient := newOrchestratorClient(socket, "orch-perm-inherit", "", "")
+
+	// 1. Create a parent native ACP window explicitly in YOLO mode.
+	parentOut := rootClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "parent-yolo",
+		"yolo": true
+	}`))
+	if parentOut.IsError {
+		t.Fatalf("create parent YOLO ACP window failed: %s", parentOut.Text)
+	}
+	var parentResp struct {
+		Window struct {
+			ID  string `json:"id"`
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	if err := json.Unmarshal([]byte(parentOut.Text), &parentResp); err != nil {
+		t.Fatalf("unmarshal parent: %v (%s)", err, parentOut.Text)
+	}
+	if parentResp.Window.Acp == nil || parentResp.Window.Acp.Mode != "bypassPermissions" {
+		t.Fatalf("parent YOLO window did not switch to bypassPermissions: %s", parentOut.Text)
+	}
+	parentStatus, err := acpBridgeStatusContext(ctx, parentResp.Window.Acp.BridgeID)
+	if err != nil || parentStatus.PermissionPolicy != acpPermissionPolicyYolo {
+		t.Fatalf("parent bridge PermissionPolicy = %q (err=%v), want yolo", parentStatus.PermissionPolicy, err)
+	}
+
+	// 2. Call create_window(kind="acp") from the YOLO parent omitting `yolo`:
+	//    child must inherit yolo=true, switch to bypassPermissions + approval_policy=yolo,
+	//    and auto-approve its permission request!
+	parentClient := newOrchestratorClient(socket, "orch-perm-inherit", parentResp.Window.ID, "")
+	parentClient.bridgeID = parentResp.Window.Acp.BridgeID
+
+	childOut := parentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "codex",
+		"name": "child-inherited-yolo",
+		"prompt": "test auto approve"
+	}`))
+	if childOut.IsError {
+		t.Fatalf("child create_window(kind=acp) failed: %s", childOut.Text)
+	}
+	var childResp struct {
+		Window struct {
+			ID  string `json:"id"`
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	if err := json.Unmarshal([]byte(childOut.Text), &childResp); err != nil {
+		t.Fatalf("unmarshal child: %v (%s)", err, childOut.Text)
+	}
+	if childResp.Window.Acp == nil || childResp.Window.Acp.Mode != "bypassPermissions" {
+		t.Fatalf("child did not inherit bypassPermissions: %s", childOut.Text)
+	}
+	if len(launchedYolos) < 2 || !launchedYolos[1] {
+		t.Fatalf("expected child ACP launch override to receive yolo=true, got %v", launchedYolos)
+	}
+	waitOut := parentClient.callTool(ctx, "wait_for_windows", json.RawMessage(fmt.Sprintf(`{"windows":[%q],"condition":"idle","timeout_seconds":5}`, childResp.Window.ID)))
+	if waitOut.IsError {
+		t.Fatalf("wait child failed: %s", waitOut.Text)
+	}
+	readOut := parentClient.callTool(ctx, "read_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"pattern":"PERM"}`, childResp.Window.ID)))
+	if readOut.IsError || !strings.Contains(readOut.Text, "PERM[bypassPermissions/yolo|outcome=yes]") {
+		t.Fatalf("expected inherited YOLO child to auto-approve in bypassPermissions/yolo, got %s", readOut.Text)
+	}
+
+	// 3. Explicit `yolo: false` from a YOLO parent overrides inheritance back to Ask.
+	childAskOut := parentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "child-explicit-ask",
+		"yolo": false
+	}`))
+	if childAskOut.IsError {
+		t.Fatalf("child yolo=false create_window failed: %s", childAskOut.Text)
+	}
+	var childAskResp struct {
+		Window struct {
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(childAskOut.Text), &childAskResp)
+	if childAskResp.Window.Acp == nil || childAskResp.Window.Acp.Mode != "default" {
+		t.Fatalf("explicit yolo=false child expected mode=default, got %s", childAskOut.Text)
+	}
+	childAskStatus, err := acpBridgeStatusContext(ctx, childAskResp.Window.Acp.BridgeID)
+	if err != nil || childAskStatus.PermissionPolicy != acpPermissionPolicyAsk {
+		t.Fatalf("explicit yolo=false child PermissionPolicy = %q (err=%v), want ask", childAskStatus.PermissionPolicy, err)
+	}
+
+	// 4. Parent with `autoAcceptEdits` passes `autoAcceptEdits` (mode=acceptEdits, no hostAutoApprove) to child.
+	askBridgeID := childAskResp.Window.Acp.BridgeID
+	// Configure askBridge to acceptEdits (via configure_window) so its effective policy is autoAcceptEdits.
+	cfgOut := rootClient.callTool(ctx, "configure_window", json.RawMessage(fmt.Sprintf(`{"window":"child-explicit-ask","mode":"acceptEdits"}`)))
+	if cfgOut.IsError {
+		t.Fatalf("configure_window acceptEdits failed: %s", cfgOut.Text)
+	}
+	editsParentClient := newOrchestratorClient(socket, "orch-perm-inherit", "", "")
+	editsParentClient.bridgeID = askBridgeID
+	editsChildOut := editsParentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "child-inherited-edits"
+	}`))
+	if editsChildOut.IsError {
+		t.Fatalf("edits child create_window failed: %s", editsChildOut.Text)
+	}
+	var editsChildResp struct {
+		Window struct {
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(editsChildOut.Text), &editsChildResp)
+	if editsChildResp.Window.Acp == nil || editsChildResp.Window.Acp.Mode != "acceptEdits" {
+		t.Fatalf("expected child to inherit acceptEdits mode, got %s", editsChildOut.Text)
+	}
+	editsStatus, err := acpBridgeStatusContext(ctx, editsChildResp.Window.Acp.BridgeID)
+	if err != nil || editsStatus.PermissionPolicy != acpPermissionPolicyAutoAcceptEdits {
+		t.Fatalf("edits child PermissionPolicy = %q (err=%v), want autoAcceptEdits", editsStatus.PermissionPolicy, err)
+	}
+
+	// 5. Terminal parent window launched with YOLO propagates yolo=true to child ACP window when `yolo` is omitted.
+	termYoloWin, err := server.createWindow(createWindowOptions{
+		name:      "claude-yolo-term",
+		agentTool: "claude",
+		agentYolo: true,
+		args:      []string{"/bin/sh", "-c", "sleep 30"},
+	})
+	if err != nil {
+		t.Fatalf("createWindow termYoloWin: %v", err)
+	}
+	termParentClient := newOrchestratorClient(socket, "orch-perm-inherit", termYoloWin.id, termYoloWin.envToken)
+	termChildOut := termParentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "codex",
+		"name": "child-from-term-yolo"
+	}`))
+	if termChildOut.IsError {
+		t.Fatalf("child from terminal YOLO window failed: %s", termChildOut.Text)
+	}
+	var termChildResp struct {
+		Window struct {
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(termChildOut.Text), &termChildResp)
+	if termChildResp.Window.Acp == nil || termChildResp.Window.Acp.Mode != "bypassPermissions" {
+		t.Fatalf("child from terminal YOLO window did not inherit bypassPermissions: %s", termChildOut.Text)
+	}
+}

@@ -1,0 +1,811 @@
+package main
+
+import (
+	"strings"
+	"unicode"
+)
+
+const (
+	acpPermissionPolicyAsk             = "ask"
+	acpPermissionPolicyAutoAcceptEdits = "autoAcceptEdits"
+	acpPermissionPolicyYolo            = "yolo"
+)
+
+func normalizeAcpPermissionPolicy(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case acpPermissionPolicyAsk:
+		return acpPermissionPolicyAsk
+	case acpPermissionPolicyAutoAcceptEdits:
+		return acpPermissionPolicyAutoAcceptEdits
+	case acpPermissionPolicyYolo:
+		return acpPermissionPolicyYolo
+	default:
+		return ""
+	}
+}
+
+func validAcpPermissionPolicy(raw string) bool {
+	return strings.TrimSpace(raw) == "" || normalizeAcpPermissionPolicy(raw) != ""
+}
+
+func acpPermissionPolicyRank(policy string) int {
+	switch normalizeAcpPermissionPolicy(policy) {
+	case acpPermissionPolicyYolo:
+		return 2
+	case acpPermissionPolicyAutoAcceptEdits:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func normalizedAcpPermissionToken(value string) string {
+	var b strings.Builder
+	b.Grow(len(value))
+	for _, r := range strings.ToLower(strings.TrimSpace(value)) {
+		if r == '-' || r == '_' || unicode.IsSpace(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func acpPermissionWords(identity string) map[string]bool {
+	words := map[string]bool{}
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			words[cur.String()] = true
+			cur.Reset()
+		}
+	}
+	for _, r := range strings.ToLower(identity) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return words
+}
+
+var (
+	primaryYoloPermissionTokens = map[string]bool{
+		"yolo":                       true,
+		"bypass":                     true,
+		"bypasspermission":           true,
+		"bypasspermissions":          true,
+		"dangerouslyskippermissions": true,
+		"skippermissions":            true,
+		"fullaccess":                 true,
+		"dangerfullaccess":           true,
+		"fullauto":                   true,
+		"unrestricted":               true,
+		"autonomous":                 true,
+		"never":                      true,
+		"neverask":                   true,
+		"allowall":                   true,
+		"alwaysallow":                true,
+		"always":                     true,
+		"autoapprove":                true,
+		"autoapproveall":             true,
+		"approveall":                 true,
+		"allow":                      true,
+		"all":                        true,
+	}
+
+	secondaryYoloPermissionTokens = map[string]bool{
+		"dontask": true,
+		"noask":   true,
+	}
+
+	autoAcceptEditsPermissionTokens = map[string]bool{
+		"acceptedits":     true,
+		"autoacceptedits": true,
+		"autoedit":        true,
+		"autoedits":       true,
+		"editonly":        true,
+		"edits":           true,
+		"workspacewrite":  true,
+		"safewrite":       true,
+	}
+
+	interactiveAskPermissionOrder = []string{
+		"ask",
+		"default",
+		"onrequest",
+		"prompt",
+		"manual",
+		"confirm",
+		"untrusted",
+		"onfailure",
+		"normal",
+		"standard",
+		"safe",
+		"review",
+		"strict",
+		"none",
+		"false",
+		"off",
+		"disabled",
+	}
+
+	interactiveAskPermissionTokens = func() map[string]bool {
+		m := make(map[string]bool, len(interactiveAskPermissionOrder))
+		for _, token := range interactiveAskPermissionOrder {
+			m[token] = true
+		}
+		return m
+	}()
+
+	workflowReadOnlyPermissionTokens = map[string]bool{
+		"plan":     true,
+		"readonly": true,
+	}
+)
+
+type acpBooleanPermissionPolarity int
+
+const (
+	acpBoolPermissionUnknown acpBooleanPermissionPolarity = iota
+	acpBoolPermissionYolo
+	acpBoolPermissionAutoAcceptEdits
+	acpBoolPermissionInvertedAsk
+)
+
+func isHandoffPermissionConfigID(identity string) bool {
+	lower := strings.ToLower(strings.TrimSpace(identity))
+	return strings.Contains(lower, "permission") ||
+		strings.Contains(lower, "approval") ||
+		strings.Contains(lower, "auto-approve") ||
+		strings.Contains(lower, "yolo")
+}
+
+func isHandoffPermissionConfigOption(opt handoffConfigOption) bool {
+	cat := strings.ToLower(strings.TrimSpace(opt.category))
+	if cat == "permission" || cat == "permissions" {
+		return true
+	}
+	return isHandoffPermissionConfigID(opt.id + " " + opt.name)
+}
+
+func isHandoffEffortConfigOption(opt handoffConfigOption) bool {
+	cat := strings.ToLower(strings.TrimSpace(opt.category))
+	if cat == "thought_level" || cat == "thought" || cat == "thinking" {
+		return true
+	}
+	if cat == "speed" || cat == "model_config" {
+		return false
+	}
+	identity := strings.ToLower(opt.id + " " + opt.name)
+	return strings.Contains(identity, "effort") ||
+		strings.Contains(identity, "reasoning") ||
+		strings.Contains(identity, "thinking")
+}
+
+func isHandoffModeSelectOption(opt handoffConfigOption) bool {
+	if opt.kind != "select" || isHandoffEffortConfigOption(opt) {
+		return false
+	}
+	cat := strings.ToLower(strings.TrimSpace(opt.category))
+	if cat == "mode" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(opt.id), "mode")
+}
+
+func booleanPermissionPolarity(id, name string) acpBooleanPermissionPolarity {
+	identity := strings.TrimSpace(id + " " + name)
+	normalized := normalizedAcpPermissionToken(identity)
+	words := acpPermissionWords(identity)
+	hasPermissiveCue := words["yolo"] ||
+		words["auto"] ||
+		words["bypass"] ||
+		words["skip"] ||
+		words["unrestricted"] ||
+		strings.Contains(normalized, "autoapprove") ||
+		strings.Contains(normalized, "allowall") ||
+		strings.Contains(normalized, "alwaysallow") ||
+		strings.Contains(normalized, "bypasspermission") ||
+		strings.Contains(normalized, "skippermission")
+	hasInvertedCue := !hasPermissiveCue &&
+		(words["require"] ||
+			words["confirm"] ||
+			words["prompt"] ||
+			words["manual"] ||
+			words["ask"])
+	if hasInvertedCue {
+		return acpBoolPermissionInvertedAsk
+	}
+	if !hasPermissiveCue {
+		return acpBoolPermissionUnknown
+	}
+	targetsEditsOnly := (words["edit"] || words["edits"]) &&
+		!words["yolo"] &&
+		!words["all"] &&
+		!words["bypass"] &&
+		!words["skip"]
+	if targetsEditsOnly {
+		return acpBoolPermissionAutoAcceptEdits
+	}
+	return acpBoolPermissionYolo
+}
+
+func classifyAcpPermissionToken(token string, dedicated bool, hasExplicitYolo bool) string {
+	if token == "" {
+		return ""
+	}
+	if primaryYoloPermissionTokens[token] || secondaryYoloPermissionTokens[token] {
+		return acpPermissionPolicyYolo
+	}
+	if autoAcceptEditsPermissionTokens[token] {
+		return acpPermissionPolicyAutoAcceptEdits
+	}
+	if token == "auto" {
+		if hasExplicitYolo {
+			return acpPermissionPolicyAutoAcceptEdits
+		}
+		if dedicated {
+			return acpPermissionPolicyYolo
+		}
+		return ""
+	}
+	if interactiveAskPermissionTokens[token] || workflowReadOnlyPermissionTokens[token] {
+		return acpPermissionPolicyAsk
+	}
+	return ""
+}
+
+func choiceHasExplicitYoloToken(id, name string, dedicated bool) bool {
+	idToken := normalizedAcpPermissionToken(id)
+	if primaryYoloPermissionTokens[idToken] || secondaryYoloPermissionTokens[idToken] {
+		return true
+	}
+	if dedicated && strings.TrimSpace(name) != "" {
+		nameToken := normalizedAcpPermissionToken(name)
+		if primaryYoloPermissionTokens[nameToken] || secondaryYoloPermissionTokens[nameToken] {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyHandoffPermissionChoice(id, name string, dedicated bool, hasExplicitYolo bool) string {
+	if policy := classifyAcpPermissionToken(normalizedAcpPermissionToken(id), dedicated, hasExplicitYolo); policy != "" {
+		return policy
+	}
+	if dedicated && strings.TrimSpace(name) != "" {
+		return classifyAcpPermissionToken(normalizedAcpPermissionToken(name), true, hasExplicitYolo)
+	}
+	return ""
+}
+
+func choicesHaveExplicitYolo(choices []handoffModelOption, dedicated bool) bool {
+	for _, c := range choices {
+		if choiceHasExplicitYoloToken(c.id, c.name, dedicated) {
+			return true
+		}
+	}
+	return false
+}
+
+func choicesCarryPermissions(choices []handoffModelOption) bool {
+	if len(choices) == 0 {
+		return false
+	}
+	hasExplicitYolo := choicesHaveExplicitYolo(choices, false)
+	for _, c := range choices {
+		policy := classifyHandoffPermissionChoice(c.id, c.name, false, hasExplicitYolo)
+		if policy == acpPermissionPolicyYolo || policy == acpPermissionPolicyAutoAcceptEdits {
+			return true
+		}
+	}
+	return false
+}
+
+func isHandoffPermissionModeOption(opt handoffConfigOption) bool {
+	if isHandoffPermissionConfigOption(opt) || !isHandoffModeSelectOption(opt) {
+		return false
+	}
+	return choicesCarryPermissions(opt.options)
+}
+
+func isHandoffPermissionModeSpec(spec handoffSelectSpec) bool {
+	return choicesCarryPermissions(spec.options)
+}
+
+func inferHandoffPermissionPolicyFromOption(opt handoffConfigOption) string {
+	switch opt.kind {
+	case "boolean":
+		if !isHandoffPermissionConfigOption(opt) || !opt.hasBool {
+			return ""
+		}
+		switch booleanPermissionPolarity(opt.id, opt.name) {
+		case acpBoolPermissionYolo:
+			if opt.currentBool {
+				return acpPermissionPolicyYolo
+			}
+			return acpPermissionPolicyAsk
+		case acpBoolPermissionAutoAcceptEdits:
+			if opt.currentBool {
+				return acpPermissionPolicyAutoAcceptEdits
+			}
+			return acpPermissionPolicyAsk
+		case acpBoolPermissionInvertedAsk:
+			if opt.currentBool {
+				return acpPermissionPolicyAsk
+			}
+			return acpPermissionPolicyYolo
+		default:
+			return ""
+		}
+	case "select":
+		dedicated := isHandoffPermissionConfigOption(opt)
+		if !dedicated && !isHandoffPermissionModeOption(opt) {
+			return ""
+		}
+		hasExplicitYolo := choicesHaveExplicitYolo(opt.options, dedicated)
+		currentName := ""
+		for _, c := range opt.options {
+			if c.id == opt.currentStr {
+				currentName = c.name
+				break
+			}
+		}
+		return classifyHandoffPermissionChoice(opt.currentStr, currentName, dedicated, hasExplicitYolo)
+	default:
+		return ""
+	}
+}
+
+func inferHandoffPermissionPolicyFromModeSpec(spec handoffSelectSpec) string {
+	if !isHandoffPermissionModeSpec(spec) {
+		return ""
+	}
+	hasExplicitYolo := choicesHaveExplicitYolo(spec.options, false)
+	currentName := ""
+	for _, c := range spec.options {
+		if c.id == spec.current {
+			currentName = c.name
+			break
+		}
+	}
+	return classifyHandoffPermissionChoice(spec.current, currentName, false, hasExplicitYolo)
+}
+
+func classifyHandoffPermissionOptionValue(opt handoffConfigOption, value any) string {
+	switch opt.kind {
+	case "boolean":
+		if !isHandoffPermissionConfigOption(opt) {
+			return ""
+		}
+		bVal, ok := value.(bool)
+		if !ok {
+			return ""
+		}
+		temp := opt
+		temp.currentBool = bVal
+		temp.hasBool = true
+		return inferHandoffPermissionPolicyFromOption(temp)
+	case "select":
+		sVal, ok := value.(string)
+		if !ok {
+			return ""
+		}
+		dedicated := isHandoffPermissionConfigOption(opt)
+		if !dedicated && !isHandoffPermissionModeOption(opt) {
+			return ""
+		}
+		temp := opt
+		temp.currentStr = sVal
+		return inferHandoffPermissionPolicyFromOption(temp)
+	default:
+		return ""
+	}
+}
+
+func classifyHandoffPermissionModeValue(spec handoffSelectSpec, value string) string {
+	if !isHandoffPermissionModeSpec(spec) {
+		return ""
+	}
+	temp := spec
+	temp.current = value
+	return inferHandoffPermissionPolicyFromModeSpec(temp)
+}
+
+func pickHandoffPermissionChoice(
+	choices []handoffModelOption,
+	currentID string,
+	dedicated bool,
+	targetPolicy string,
+) (string, bool) {
+	if len(choices) == 0 {
+		return "", false
+	}
+	targetPolicy = normalizeAcpPermissionPolicy(targetPolicy)
+	if targetPolicy == "" {
+		return "", false
+	}
+	hasExplicitYolo := choicesHaveExplicitYolo(choices, dedicated)
+
+	findInteractiveAsk := func() (string, bool) {
+		for _, wanted := range interactiveAskPermissionOrder {
+			for _, c := range choices {
+				if normalizedAcpPermissionToken(c.id) == wanted {
+					return c.id, true
+				}
+			}
+			if dedicated {
+				for _, c := range choices {
+					if strings.TrimSpace(c.name) != "" && normalizedAcpPermissionToken(c.name) == wanted {
+						return c.id, true
+					}
+				}
+			}
+		}
+		return "", false
+	}
+
+	findAutoAcceptEdits := func() (string, bool) {
+		for _, c := range choices {
+			if autoAcceptEditsPermissionTokens[normalizedAcpPermissionToken(c.id)] {
+				return c.id, true
+			}
+		}
+		for _, c := range choices {
+			if classifyHandoffPermissionChoice(c.id, c.name, dedicated, hasExplicitYolo) == acpPermissionPolicyAutoAcceptEdits {
+				return c.id, true
+			}
+		}
+		return "", false
+	}
+
+	findYolo := func() (string, bool) {
+		for _, c := range choices {
+			if primaryYoloPermissionTokens[normalizedAcpPermissionToken(c.id)] {
+				return c.id, true
+			}
+		}
+		for _, c := range choices {
+			if secondaryYoloPermissionTokens[normalizedAcpPermissionToken(c.id)] {
+				return c.id, true
+			}
+		}
+		for _, c := range choices {
+			if classifyHandoffPermissionChoice(c.id, c.name, dedicated, hasExplicitYolo) == acpPermissionPolicyYolo {
+				return c.id, true
+			}
+		}
+		return "", false
+	}
+
+	findWorkflowReadOnly := func() (string, bool) {
+		for _, c := range choices {
+			if workflowReadOnlyPermissionTokens[normalizedAcpPermissionToken(c.id)] {
+				return c.id, true
+			}
+		}
+		if dedicated {
+			for _, c := range choices {
+				if strings.TrimSpace(c.name) != "" && workflowReadOnlyPermissionTokens[normalizedAcpPermissionToken(c.name)] {
+					return c.id, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	currentName := ""
+	for _, c := range choices {
+		if c.id == currentID {
+			currentName = c.name
+			break
+		}
+	}
+	currentPolicy := classifyHandoffPermissionChoice(currentID, currentName, dedicated, hasExplicitYolo)
+
+	switch targetPolicy {
+	case acpPermissionPolicyYolo:
+		if id, ok := findYolo(); ok {
+			return id, true
+		}
+		return findAutoAcceptEdits()
+	case acpPermissionPolicyAutoAcceptEdits:
+		if id, ok := findAutoAcceptEdits(); ok {
+			return id, true
+		}
+		if currentPolicy == acpPermissionPolicyYolo {
+			if id, ok := findInteractiveAsk(); ok {
+				return id, true
+			}
+			return findWorkflowReadOnly()
+		}
+		return "", false
+	case acpPermissionPolicyAsk:
+		if id, ok := findInteractiveAsk(); ok {
+			return id, true
+		}
+		if currentPolicy == acpPermissionPolicyYolo {
+			if id, ok := findAutoAcceptEdits(); ok {
+				return id, true
+			}
+			return findWorkflowReadOnly()
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+func selectHandoffPermissionOptionValue(opt handoffConfigOption, targetPolicy string) (any, bool) {
+	targetPolicy = normalizeAcpPermissionPolicy(targetPolicy)
+	if targetPolicy == "" {
+		return nil, false
+	}
+	switch opt.kind {
+	case "boolean":
+		if !isHandoffPermissionConfigOption(opt) {
+			return nil, false
+		}
+		switch booleanPermissionPolarity(opt.id, opt.name) {
+		case acpBoolPermissionYolo:
+			return targetPolicy == acpPermissionPolicyYolo, true
+		case acpBoolPermissionAutoAcceptEdits:
+			return targetPolicy == acpPermissionPolicyYolo || targetPolicy == acpPermissionPolicyAutoAcceptEdits, true
+		case acpBoolPermissionInvertedAsk:
+			return targetPolicy != acpPermissionPolicyYolo, true
+		default:
+			return nil, false
+		}
+	case "select":
+		dedicated := isHandoffPermissionConfigOption(opt)
+		if !dedicated && !isHandoffPermissionModeOption(opt) {
+			return nil, false
+		}
+		return pickHandoffPermissionChoice(opt.options, opt.currentStr, dedicated, targetPolicy)
+	default:
+		return nil, false
+	}
+}
+
+func selectHandoffPermissionModeValue(spec handoffSelectSpec, targetPolicy string) (string, bool) {
+	if !isHandoffPermissionModeSpec(spec) {
+		return "", false
+	}
+	return pickHandoffPermissionChoice(spec.options, spec.current, false, targetPolicy)
+}
+
+func orchestratorSnapshotToHandoffOptions(snap *orchestratorAcpOptionsSnapshot) handoffSessionOptions {
+	if snap == nil {
+		return handoffSessionOptions{}
+	}
+	var out handoffSessionOptions
+	for _, opt := range snap.ConfigOptions {
+		converted := handoffConfigOption{
+			id:       opt.ID,
+			name:     opt.Name,
+			category: strings.ToLower(strings.TrimSpace(opt.Category)),
+			kind:     strings.ToLower(strings.TrimSpace(opt.Kind)),
+		}
+		switch converted.kind {
+		case "boolean":
+			if bVal, ok := opt.CurrentValue.(bool); ok {
+				converted.currentBool = bVal
+				converted.hasBool = true
+			}
+		case "select":
+			if sVal, ok := opt.CurrentValue.(string); ok {
+				converted.currentStr = sVal
+			}
+			for _, choice := range opt.Options {
+				converted.options = append(converted.options, handoffModelOption{
+					id:        choice.ID,
+					name:      choice.Name,
+					groupName: choice.Group,
+				})
+			}
+		}
+		out.configOptions = append(out.configOptions, converted)
+	}
+	if snap.Mode != "" || len(snap.AvailableModes) > 0 {
+		out.hasLegacyModes = true
+		out.legacyMode = snap.Mode
+		for _, m := range snap.AvailableModes {
+			out.legacyModes = append(out.legacyModes, handoffModelOption{
+				id:        m.ID,
+				name:      m.Name,
+				groupName: m.Group,
+			})
+		}
+	}
+	return out
+}
+
+func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestratorAcpOptionsSnapshot) string {
+	local := normalizeAcpPermissionPolicy(bridgePolicy)
+	if local == "" {
+		local = acpPermissionPolicyAsk
+	}
+	if snap == nil {
+		return local
+	}
+	opts := orchestratorSnapshotToHandoffOptions(snap)
+	dedicated := ""
+	for _, opt := range opts.configOptions {
+		if opt.kind == "select" && isHandoffPermissionConfigOption(opt) {
+			if policy := inferHandoffPermissionPolicyFromOption(opt); policy != "" {
+				dedicated = policy
+				break
+			}
+		}
+	}
+	if dedicated == "" {
+		for _, opt := range opts.configOptions {
+			if opt.kind == "boolean" && isHandoffPermissionConfigOption(opt) {
+				if policy := inferHandoffPermissionPolicyFromOption(opt); policy != "" {
+					dedicated = policy
+					break
+				}
+			}
+		}
+	}
+	modePolicy := ""
+	for _, opt := range opts.configOptions {
+		if isHandoffPermissionModeOption(opt) {
+			modePolicy = inferHandoffPermissionPolicyFromOption(opt)
+			break
+		}
+	}
+	if modePolicy == "" && opts.hasLegacyModes {
+		modePolicy = inferHandoffPermissionPolicyFromModeSpec(handoffSelectSpec{
+			hasLegacy: true,
+			current:   opts.legacyMode,
+			options:   opts.legacyModes,
+		})
+	}
+	if dedicated != "" {
+		if acpPermissionPolicyRank(modePolicy) > acpPermissionPolicyRank(dedicated) {
+			return modePolicy
+		}
+		return dedicated
+	}
+	if acpPermissionPolicyRank(modePolicy) > acpPermissionPolicyRank(local) {
+		return modePolicy
+	}
+	return local
+}
+
+func shellWordsForYoloCheck(commandLine string) []string {
+	var words []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	escaped := false
+	flush := func() {
+		if cur.Len() > 0 {
+			words = append(words, cur.String())
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(commandLine); i++ {
+		ch := commandLine[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(ch)
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '\\' && i+1 < len(commandLine) {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			} else {
+				cur.WriteByte(ch)
+			}
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case ' ', '\t', '\r', '\n', ';':
+			flush()
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	flush()
+	return words
+}
+
+// isCommandLineYoloForAgent reports whether a terminal agent launch command,
+// live process argv, or environment enables YOLO / auto-approve permissions.
+func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, env []string) bool {
+	tool = strings.TrimSpace(tool)
+	if tool == "" {
+		return false
+	}
+	desc, ok := agentRegistry[tool]
+	if !ok {
+		return false
+	}
+	if envKey := desc.launch.yoloEnvKey; envKey != "" {
+		if val, found := envLookupValue(env, envKey); found && strings.Contains(strings.ToLower(val), "allow") {
+			return true
+		}
+		if commandLine != "" && strings.Contains(commandLine, envKey+"=") &&
+			strings.Contains(strings.ToLower(commandLine), "allow") {
+			return true
+		}
+	}
+
+	tokens := make([]string, 0, len(argv)+8)
+	tokens = append(tokens, argv...)
+	if strings.TrimSpace(commandLine) != "" {
+		tokens = append(tokens, shellWordsForYoloCheck(commandLine)...)
+	}
+	if len(tokens) == 0 {
+		return false
+	}
+
+	toolFlags := map[string]bool{
+		"--dangerously-skip-permissions":             true,
+		"--dangerously-bypass-approvals-and-sandbox": true,
+	}
+	if desc.launch.permissionFlags != "" {
+		for _, f := range strings.Fields(desc.launch.permissionFlags) {
+			toolFlags[strings.ToLower(f)] = true
+		}
+	}
+	if tool == "copilot" {
+		toolFlags["--allow-all"] = true
+		toolFlags["--allow-all-tools"] = true
+	}
+	if tool == "codex" || tool == "claude" || tool == "copilot" || tool == "muse" || tool == "hermes" || tool == "grok" || tool == "cursor-agent" {
+		toolFlags["--yolo"] = true
+	}
+
+	for i, raw := range tokens {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			continue
+		}
+		if toolFlags[tok] {
+			return true
+		}
+		// Claude `--permission-mode bypassPermissions` / `--permission-mode=bypassPermissions`
+		if tool == "claude" {
+			if tok == "--permission-mode" && i+1 < len(tokens) {
+				if normalizedAcpPermissionToken(tokens[i+1]) == "bypasspermissions" {
+					return true
+				}
+			} else if val, cut := strings.CutPrefix(tok, "--permission-mode="); cut {
+				if normalizedAcpPermissionToken(val) == "bypasspermissions" {
+					return true
+				}
+			}
+		}
+		// Inline env assignment such as OPENCODE_PERMISSION={"*":"allow"}
+		if envKey := desc.launch.yoloEnvKey; envKey != "" {
+			if val, cut := strings.CutPrefix(raw, envKey+"="); cut && strings.Contains(strings.ToLower(val), "allow") {
+				return true
+			}
+		}
+	}
+	return false
+}

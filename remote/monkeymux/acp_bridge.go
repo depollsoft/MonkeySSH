@@ -201,21 +201,22 @@ type acpBridgeInfo struct {
 	// the one the bridge was started to load, until it is, and those its
 	// clients show. HandoffChild marks the bridge of an agent another agent
 	// handed a task to. See acp_session_claim.go.
-	RecoveryPending bool     `json:"recoveryPending,omitempty"`
-	OpenSessionIDs  []string `json:"openSessionIds,omitempty"`
-	HandoffChild    bool     `json:"handoffChild,omitempty"`
-	SessionTitle    string   `json:"sessionTitle,omitempty"`
-	Cwd             string   `json:"cwd,omitempty"`
-	Provider        string   `json:"provider,omitempty"`
-	CommandHash     string   `json:"commandHash,omitempty"`
-	State           string   `json:"state"`
-	ClientCount     int      `json:"clientCount"`
-	PendingRequest  int      `json:"pendingRequestCount"`
-	InFlightTurn    int      `json:"inFlightTurnCount"`
-	ActiveChildren  int      `json:"activeSubagentCount,omitempty"` // child sessions still working
-	LastActivity    int64    `json:"lastActivityUnix"`
-	StartedAt       int64    `json:"startedAtUnix"`
-	NextSequence    uint64   `json:"nextSequence"`
+	RecoveryPending  bool     `json:"recoveryPending,omitempty"`
+	OpenSessionIDs   []string `json:"openSessionIds,omitempty"`
+	HandoffChild     bool     `json:"handoffChild,omitempty"`
+	SessionTitle     string   `json:"sessionTitle,omitempty"`
+	Cwd              string   `json:"cwd,omitempty"`
+	Provider         string   `json:"provider,omitempty"`
+	PermissionPolicy string   `json:"permissionPolicy,omitempty"`
+	CommandHash      string   `json:"commandHash,omitempty"`
+	State            string   `json:"state"`
+	ClientCount      int      `json:"clientCount"`
+	PendingRequest   int      `json:"pendingRequestCount"`
+	InFlightTurn     int      `json:"inFlightTurnCount"`
+	ActiveChildren   int      `json:"activeSubagentCount,omitempty"` // child sessions still working
+	LastActivity     int64    `json:"lastActivityUnix"`
+	StartedAt        int64    `json:"startedAtUnix"`
+	NextSequence     uint64   `json:"nextSequence"`
 	// InFlightSessionRefs names, by acpPushSessionIDRef, the sessions that
 	// InFlightTurn counts a request or a turn for, so a client showing one
 	// chat is not kept busy by another on the same bridge. It is null when
@@ -487,12 +488,14 @@ type acpBridge struct {
 	mcpUi                *mcpUiBridgeState
 	handoff              *handoffBridgeState
 	// Requests the bridge sent to the provider itself; see acp_bridge_host.go.
-	hostNextID               uint64
-	hostWaiters              map[string]chan acpEnvelope
-	hostTurns                map[string]*acpHostTurn
-	hostPromptLocks          map[string]chan struct{}
-	hostAutoApprove          bool
-	hostAutoApproveBySession map[string]bool
+	hostNextID                    uint64
+	hostWaiters                   map[string]chan acpEnvelope
+	hostTurns                     map[string]*acpHostTurn
+	hostPromptLocks               map[string]chan struct{}
+	hostAutoApprove               bool
+	hostAutoApproveBySession      map[string]bool
+	hostPermissionPolicy          string
+	hostPermissionPolicyBySession map[string]string
 	// hostRelay, on a bridge another bridge drives, is given each frame its
 	// provider wrote once this bridge has handled it.
 	hostRelay func(acpHostRelayFrame)
@@ -4976,26 +4979,27 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	b.settleHeldTurnsLocked(now)
 	b.releaseStaleRewindsLocked()
 	info := acpBridgeInfo{
-		ID:              b.id,
-		ProviderID:      b.providerID,
-		SessionID:       b.sessionID,
-		OpenSessionIDs:  b.openSessionIDsLocked(),
-		RecoveryPending: b.recoveredChat && b.resumeSessionID != "" && b.sessionID == "",
-		HandoffChild:    b.handoffParent != "",
-		SessionTitle:    b.sessionTitleLocked(),
-		Cwd:             b.cwd,
-		Provider:        b.provider,
-		CommandHash:     b.commandHash,
-		State:           b.state,
-		DrainingExit:    b.exitDrain != nil,
-		ClientCount:     len(b.clients),
-		PendingRequest:  len(b.pendingRequests),
-		InFlightTurn:    len(b.inFlightTurns) + len(b.push.activeTurns),
-		LastActivity:    b.lastActivity.Unix(),
-		StartedAt:       b.startedAt.Unix(),
-		NextSequence:    b.nextSequence,
-		Writer:          b.writerInfoLocked(now),
-		ActiveChildren:  b.activeSubagentCountLocked(now),
+		ID:               b.id,
+		ProviderID:       b.providerID,
+		SessionID:        b.sessionID,
+		OpenSessionIDs:   b.openSessionIDsLocked(),
+		RecoveryPending:  b.recoveredChat && b.resumeSessionID != "" && b.sessionID == "",
+		HandoffChild:     b.handoffParent != "",
+		SessionTitle:     b.sessionTitleLocked(),
+		Cwd:              b.cwd,
+		Provider:         b.provider,
+		PermissionPolicy: b.hostPermissionPolicyForSessionLocked(b.sessionID),
+		CommandHash:      b.commandHash,
+		State:            b.state,
+		DrainingExit:     b.exitDrain != nil,
+		ClientCount:      len(b.clients),
+		PendingRequest:   len(b.pendingRequests),
+		InFlightTurn:     len(b.inFlightTurns) + len(b.push.activeTurns),
+		LastActivity:     b.lastActivity.Unix(),
+		StartedAt:        b.startedAt.Unix(),
+		NextSequence:     b.nextSequence,
+		Writer:           b.writerInfoLocked(now),
+		ActiveChildren:   b.activeSubagentCountLocked(now),
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
 

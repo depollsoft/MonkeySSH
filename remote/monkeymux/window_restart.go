@@ -281,6 +281,7 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	}
 
 	options := createWindowOptionsForRestore(target, startInYoloMode)
+	options.agentYolo = options.agentYolo || startInYoloMode
 
 	s.attachMu.Lock()
 	s.mu.Lock()
@@ -333,6 +334,7 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	if err != nil && options.programResume != nil {
 		target.ProgramResume = nil
 		options = createWindowOptionsForRestore(target, startInYoloMode)
+		options.agentYolo = options.agentYolo || startInYoloMode
 		options.replaceOrder = oldOrder
 		options.activateOnlyIfNoActive = true
 		newWindow, err = s.createWindow(options)
@@ -605,6 +607,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode)
 				if disableChildOrchestrator {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}
@@ -699,6 +702,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode)
 				if disableChildOrchestrator {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}

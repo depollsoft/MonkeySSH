@@ -1217,7 +1217,7 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			},
 			"yolo": map[string]any{
 				"type":        "boolean",
-				"description": "When launching `agent`, include its auto-approve permission flags.",
+				"description": "When launching `agent`, enable or disable auto-approve permissions. Omit to inherit from your current session.",
 			},
 			"resume_session": map[string]any{
 				"type":        "string",
@@ -1373,7 +1373,7 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			},
 			"yolo": map[string]any{
 				"type":        "boolean",
-				"description": "When launching `agent`, pass its auto-approve permission flags when supported.",
+				"description": "When launching `agent`, enable or disable auto-approve permissions (CLI flags for terminal windows, and bridge/provider permissions for `kind: \"acp\"`). Omit to inherit from your current session.",
 			},
 			"resume_session": map[string]any{
 				"type":        "string",

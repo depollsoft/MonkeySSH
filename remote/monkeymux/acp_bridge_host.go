@@ -534,6 +534,34 @@ func (b *acpBridge) hostAutoApproveForSessionLocked(sessionID string) bool {
 	return b.hostAutoApprove
 }
 
+func (b *acpBridge) hostPermissionPolicyForSessionLocked(sessionID string) string {
+	seen := map[string]bool{}
+	for current := sessionID; current != "" && !seen[current]; {
+		seen[current] = true
+		if policy, ok := b.hostPermissionPolicyBySession[current]; ok && policy != "" {
+			return policy
+		}
+		if enabled, ok := b.hostAutoApproveBySession[current]; ok {
+			if enabled {
+				return acpPermissionPolicyYolo
+			}
+			return acpPermissionPolicyAsk
+		}
+		parent := b.childParentLocked(current)
+		if parent == "" {
+			parent = b.rootSessionIDLocked(current)
+		}
+		current = parent
+	}
+	if b.hostPermissionPolicy != "" {
+		return b.hostPermissionPolicy
+	}
+	if b.hostAutoApprove {
+		return acpPermissionPolicyYolo
+	}
+	return ""
+}
+
 // hostPrompt sends text to sessionID as a prompt once the session is idle,
 // and waits for the turn to end. Attached clients are told about the prompt.
 func (b *acpBridge) hostPrompt(ctx context.Context, sessionID string, text string) (acpHostTurnResult, error) {

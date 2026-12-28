@@ -542,12 +542,13 @@ func acpBridgeConfigure(
 // --- Native ACP session initialization (create_window kind="acp") ---
 
 type acpOrchestratorInitSessionRequest struct {
-	Cwd             string                     `json:"cwd,omitempty"`
-	ResumeSessionID string                     `json:"resumeSessionId,omitempty"`
-	Model           string                     `json:"model,omitempty"`
-	ThoughtLevel    string                     `json:"thoughtLevel,omitempty"`
-	Mode            string                     `json:"mode,omitempty"`
-	ConfigOptions   map[string]json.RawMessage `json:"configOptions,omitempty"`
+	Cwd              string                     `json:"cwd,omitempty"`
+	ResumeSessionID  string                     `json:"resumeSessionId,omitempty"`
+	Model            string                     `json:"model,omitempty"`
+	ThoughtLevel     string                     `json:"thoughtLevel,omitempty"`
+	Mode             string                     `json:"mode,omitempty"`
+	ConfigOptions    map[string]json.RawMessage `json:"configOptions,omitempty"`
+	PermissionPolicy string                     `json:"permissionPolicy,omitempty"`
 }
 
 type acpOrchestratorInitSessionResponse struct {
@@ -572,6 +573,14 @@ func (b *acpBridge) handleOrchestratorInitSessionCommand(conn net.Conn, message 
 			Version: acpBridgeProtocolVersion,
 			Type:    "error",
 			Error:   "invalid orchestrator init_session request",
+		})
+		return
+	}
+	if !validAcpPermissionPolicy(req.PermissionPolicy) {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "invalid permissionPolicy",
 		})
 		return
 	}
@@ -674,8 +683,36 @@ func (b *acpBridge) handleOrchestratorInitSessionCommand(conn net.Conn, message 
 		return
 	}
 
+	if policy := normalizeAcpPermissionPolicy(req.PermissionPolicy); policy != "" {
+		b.mu.Lock()
+		if b.hostPermissionPolicyBySession == nil {
+			b.hostPermissionPolicyBySession = map[string]string{}
+		}
+		if b.hostAutoApproveBySession == nil {
+			b.hostAutoApproveBySession = map[string]bool{}
+		}
+		b.hostPermissionPolicyBySession[sessionID] = policy
+		b.hostAutoApproveBySession[sessionID] = policy == acpPermissionPolicyYolo
+		if b.sessionID == "" || b.sessionID == sessionID {
+			b.hostPermissionPolicy = policy
+			b.hostAutoApprove = policy == acpPermissionPolicyYolo
+		}
+		b.mu.Unlock()
+	}
+
 	if opts.hasOptionSwitches() {
 		if err := b.applyOrchestratorSessionOptions(ctx, sessionID, opts); err != nil {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   err.Error(),
+			})
+			return
+		}
+	}
+
+	if policy := normalizeAcpPermissionPolicy(req.PermissionPolicy); policy != "" {
+		if err := b.applyOrchestratorInheritedPermissions(ctx, sessionID, policy, opts); err != nil {
 			_ = writeAcpWireFrame(conn, acpWireMessage{
 				Version: acpBridgeProtocolVersion,
 				Type:    "error",
@@ -702,6 +739,76 @@ func (b *acpBridge) handleOrchestratorInitSessionCommand(conn net.Conn, message 
 		Type:    acpOrchestratorInitSessionCommand,
 		Data:    data,
 	})
+}
+
+func (b *acpBridge) applyOrchestratorInheritedPermissions(
+	ctx context.Context,
+	sessionID string,
+	targetPolicy string,
+	explicitOpts handoffTurnOptions,
+) error {
+	b.mu.Lock()
+	liveOpts := b.sessionOptions[sessionID].clone()
+	b.mu.Unlock()
+
+	explicitConfigIDs := map[string]bool{}
+	for key := range explicitOpts.configOptions {
+		if opt, _ := liveOpts.findConfigOption(key); opt != nil {
+			explicitConfigIDs[opt.id] = true
+		} else {
+			explicitConfigIDs[key] = true
+		}
+	}
+	explicitMode := explicitOpts.mode != ""
+	targetRank := acpPermissionPolicyRank(targetPolicy)
+
+	for _, opt := range liveOpts.configOptions {
+		if explicitConfigIDs[opt.id] {
+			continue
+		}
+		if explicitMode && isHandoffPermissionModeOption(opt) {
+			continue
+		}
+		desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
+		if !ok {
+			continue
+		}
+		currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
+		isDowngrade := acpPermissionPolicyRank(currentPolicy) > targetRank
+		switch opt.kind {
+		case "boolean":
+			if opt.hasBool && opt.currentBool == desired.(bool) {
+				continue
+			}
+		case "select":
+			if opt.currentStr == desired.(string) {
+				continue
+			}
+		}
+		err := b.applyOrchestratorSessionOptions(ctx, sessionID, handoffTurnOptions{
+			configOptions: map[string]any{opt.id: desired},
+		})
+		if err != nil && (isDowngrade || ctx.Err() != nil) {
+			return err
+		}
+	}
+
+	b.mu.Lock()
+	modeSpec := b.sessionOptions[sessionID].modeSpec()
+	b.mu.Unlock()
+	if !explicitMode && modeSpec.optionID == "" && modeSpec.hasLegacy {
+		if desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy); ok && desiredMode != modeSpec.current {
+			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
+			isDowngrade := acpPermissionPolicyRank(currentPolicy) > targetRank
+			err := b.applyOrchestratorSessionOptions(ctx, sessionID, handoffTurnOptions{
+				mode: desiredMode,
+			})
+			if err != nil && (isDowngrade || ctx.Err() != nil) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func acpBridgeInitSession(
@@ -1551,12 +1658,8 @@ func resolveBuiltinAcpLaunch(
 
 	argv := make([]string, 0, 1+len(spec.args)+len(extraArgs)+2)
 	argv = append(argv, exePath)
-	if yolo {
-		if spec.yoloFlag != "" {
-			argv = append(argv, spec.yoloFlag)
-		} else if len(spec.yoloEnv) == 0 {
-			warnings = append(warnings, fmt.Sprintf("agent %q native ACP launch does not take CLI auto-approve flags; permissions remain human-approved", tool))
-		}
+	if yolo && spec.yoloFlag != "" {
+		argv = append(argv, spec.yoloFlag)
 	}
 	argv = append(argv, spec.args...)
 	for _, arg := range extraArgs {

@@ -596,7 +596,7 @@ func (s *handoffBridgeState) closeAll() {
 }
 
 // reapplyChildAskOverrides ensures any active downgraded handoff child keeps
-// hostAutoApproveBySession[task.shown] = false on parent bridge b.
+// hostAutoApproveBySession[task.shown] = false and Ask policy on parent bridge b.
 func (s *handoffBridgeState) reapplyChildAskOverrides(b *acpBridge) {
 	s.mu.Lock()
 	var askChildren []string
@@ -613,10 +613,78 @@ func (s *handoffBridgeState) reapplyChildAskOverrides(b *acpBridge) {
 	if b.hostAutoApproveBySession == nil {
 		b.hostAutoApproveBySession = map[string]bool{}
 	}
+	if b.hostPermissionPolicyBySession == nil {
+		b.hostPermissionPolicyBySession = map[string]string{}
+	}
 	for _, shown := range askChildren {
 		b.hostAutoApproveBySession[shown] = false
+		b.hostPermissionPolicyBySession[shown] = acpPermissionPolicyAsk
 	}
 	b.mu.Unlock()
+}
+
+// syncChildPermissions updates live child handoff tasks to follow the parent
+// session's current permission policy. Children with an explicit Ask override
+// stay in Ask. Children whose process or provider was granted broader
+// permissions than newPolicy are stopped so they cannot keep approving actions
+// or be reused by task_send.
+func (s *handoffBridgeState) syncChildPermissions(b *acpBridge, session string, newPolicy string) {
+	newPolicy = normalizeAcpPermissionPolicy(newPolicy)
+	if newPolicy == "" {
+		newPolicy = acpPermissionPolicyAsk
+	}
+	newRank := acpPermissionPolicyRank(newPolicy)
+	newAutoApprove := newPolicy == acpPermissionPolicyYolo
+
+	s.mu.Lock()
+	type childAction struct {
+		task     *handoffTask
+		stop     bool
+		stopText string
+	}
+	var actions []childAction
+	for _, task := range s.tasks {
+		if task.closed || (session != "" && task.session != session) {
+			continue
+		}
+		if task.requireApprovalOverride {
+			continue
+		}
+		appliedRank := max(acpPermissionPolicyRank(task.launchedPolicy), acpPermissionPolicyRank(task.maxAppliedPolicy))
+		if task.launchedAutoApprove && appliedRank < acpPermissionPolicyRank(acpPermissionPolicyYolo) {
+			appliedRank = acpPermissionPolicyRank(acpPermissionPolicyYolo)
+		}
+		if newRank < appliedRank {
+			cause := "The user lowered the permission level, which ends the agents that started with broader permissions."
+			if task.launchedAutoApprove || appliedRank >= acpPermissionPolicyRank(acpPermissionPolicyYolo) {
+				cause = "The user turned off automatic approval, which ends the agents that started with it."
+			}
+			task.permissionPolicy = newPolicy
+			actions = append(actions, childAction{task: task, stop: true, stopText: cause})
+		} else {
+			task.permissionPolicy = newPolicy
+			actions = append(actions, childAction{task: task})
+		}
+	}
+	s.mu.Unlock()
+
+	for _, action := range actions {
+		task := action.task
+		task.child.mu.Lock()
+		task.child.hostAutoApprove = !action.stop && newAutoApprove
+		task.child.hostAutoApproveBySession = nil
+		task.child.hostPermissionPolicy = newPolicy
+		task.child.hostPermissionPolicyBySession = nil
+		task.child.mu.Unlock()
+		if action.stop {
+			s.mu.Lock()
+			task.stopCause = action.stopText
+			s.mu.Unlock()
+			s.stopTask(b, task, false)
+			s.closeTask(task)
+		}
+	}
+	s.reapplyChildAskOverrides(b)
 }
 
 // downgradeSessionPermissions clears auto-approval on existing child bridges
@@ -624,28 +692,7 @@ func (s *handoffBridgeState) reapplyChildAskOverrides(b *acpBridge) {
 // whose process was launched with permissive CLI flags so it cannot keep
 // approving actions or be reused by task_send.
 func (s *handoffBridgeState) downgradeSessionPermissions(b *acpBridge, session string) {
-	s.mu.Lock()
-	var affected []*handoffTask
-	for _, task := range s.tasks {
-		if task.closed || (session != "" && task.session != session) {
-			continue
-		}
-		affected = append(affected, task)
-	}
-	s.mu.Unlock()
-	for _, task := range affected {
-		task.child.mu.Lock()
-		task.child.hostAutoApprove = false
-		task.child.hostAutoApproveBySession = nil
-		task.child.mu.Unlock()
-		if task.launchedAutoApprove {
-			s.mu.Lock()
-			task.stopCause = "The user turned off automatic approval, which ends the agents that started with it."
-			s.mu.Unlock()
-			s.stopTask(b, task, false)
-			s.closeTask(task)
-		}
-	}
+	s.syncChildPermissions(b, session, acpPermissionPolicyAsk)
 }
 
 // closeWhenIdle stops a task's agent if the turn that just ended is still

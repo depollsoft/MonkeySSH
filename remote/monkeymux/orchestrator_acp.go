@@ -39,6 +39,7 @@ type acpOrchestratorTranscriptRequest struct {
 	SinceSerial  uint64 `json:"sinceSerial,omitempty"`
 	HasSince     bool   `json:"hasSince,omitempty"`
 	MetadataOnly bool   `json:"metadataOnly,omitempty"`
+	SessionScope string `json:"sessionScope,omitempty"`
 }
 
 type acpOrchestratorTranscriptItem struct {
@@ -545,12 +546,22 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 	maxEntries int,
 	maxChars int,
 ) acpOrchestratorTranscriptResponse {
+	scopedSessionID := ""
+	if strings.TrimSpace(req.SessionScope) != "" {
+		if sid, ok := b.orchestratorScopeSessionID(req.SessionScope); ok && sid != "" {
+			scopedSessionID = sid
+		}
+	}
 	b.mu.Lock()
 	info := b.snapshotLocked()
+	targetSessionID := cmp.Or(scopedSessionID, info.SessionID)
+	if scopedSessionID != "" {
+		info.PermissionPolicy = b.hostPermissionPolicyForSessionLocked(scopedSessionID)
+	}
 	lastSeq := b.nextSequence
 	lastSerial := b.transcript.serial
 	pendingRequests := b.extractOrchestratorPendingRequestsLocked()
-	optionsSnap := b.snapshotOrchestratorOptionsLocked(info.SessionID)
+	optionsSnap := b.snapshotOrchestratorOptionsLocked(targetSessionID)
 	subagents := b.snapshotOrchestratorSubagentsLocked(b.clock())
 
 	type trackedItem struct {

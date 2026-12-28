@@ -208,6 +208,7 @@ func (s *muxServer) promoteWindowToAcp(
 		func(bridge *acpBridge) {
 			acpBridgeForChat(targetAcpSessionID)(bridge)
 			bridge.setOrchestratorContext(muxSession, muxSocket, "")
+			applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode)
 			if disableChildOrchestrator {
 				bridge.setDisableChildOrchestratorMcp(true)
 			}

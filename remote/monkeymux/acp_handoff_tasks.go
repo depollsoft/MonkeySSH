@@ -85,6 +85,10 @@ type handoffTask struct {
 	cwdOverride             bool
 	child                   *acpBridge
 	launchedAutoApprove     bool
+	launchedPolicy          string
+	permissionPolicy        string
+	maxAppliedPolicy        string
+	appliedProviderPolicy   string
 	requireApprovalOverride bool
 
 	// shown is the session clients see the agent under.
@@ -583,15 +587,17 @@ func (s *handoffBridgeState) delegate(
 	if utf8.RuneCountInString(instructions) > handoffMaxTaskRunes {
 		return handoffFailure("`task` is too long. Put the detail in a file and name the file.")
 	}
-	effectiveAutoApprove := config.AutoApprove
+	parentPolicy := config.effectivePermissionPolicy()
+	effectivePolicy := parentPolicy
 	if requestedAutoApprove != nil {
-		if *requestedAutoApprove && !config.AutoApprove {
+		if *requestedAutoApprove && parentPolicy != acpPermissionPolicyYolo {
 			return handoffFailure("Cannot enable `auto_approve` when the calling chat requires user approval.")
 		}
 		if !*requestedAutoApprove {
-			effectiveAutoApprove = false
+			effectivePolicy = acpPermissionPolicyAsk
 		}
 	}
+	effectiveAutoApprove := effectivePolicy == acpPermissionPolicyYolo
 	agent := matchHandoffAgent(config.Agents, agentName)
 	if agent == nil {
 		if len(config.Agents) == 0 {
@@ -711,12 +717,12 @@ func (s *handoffBridgeState) delegate(
 		s.syncBusy(b, scope.sessionID)
 		return handoffFailure("Stopped before the task started.")
 	}
-	if effectiveAutoApprove {
+	if effectiveRank := acpPermissionPolicyRank(effectivePolicy); effectiveRank > 0 {
 		current := s.sessionConfigs[scope.sessionID]
 		if current == nil {
 			current = s.config
 		}
-		if current == nil || !current.Enabled || !current.AutoApprove {
+		if current == nil || !current.Enabled || acpPermissionPolicyRank(current.effectivePermissionPolicy()) < effectiveRank {
 			s.mu.Unlock()
 			child.stop()
 			s.syncBusy(b, scope.sessionID)
@@ -736,6 +742,9 @@ func (s *handoffBridgeState) delegate(
 		cwdOverride:             cwdOverride,
 		child:                   child,
 		launchedAutoApprove:     effectiveAutoApprove,
+		launchedPolicy:          effectivePolicy,
+		permissionPolicy:        effectivePolicy,
+		maxAppliedPolicy:        effectivePolicy,
 		requireApprovalOverride: requireApprovalOverride,
 		requestedModel:          opts.model,
 		turn:                    1,
@@ -751,16 +760,23 @@ func (s *handoffBridgeState) delegate(
 		if b.hostAutoApproveBySession == nil {
 			b.hostAutoApproveBySession = map[string]bool{}
 		}
+		if b.hostPermissionPolicyBySession == nil {
+			b.hostPermissionPolicyBySession = map[string]string{}
+		}
 		b.hostAutoApproveBySession[task.shown] = false
+		b.hostPermissionPolicyBySession[task.shown] = acpPermissionPolicyAsk
 		b.mu.Unlock()
 	}
 	for _, old := range forgotten {
 		s.closeTask(old)
 		b.mu.Lock()
 		delete(b.hostAutoApproveBySession, old.shown)
+		delete(b.hostPermissionPolicyBySession, old.shown)
 		b.mu.Unlock()
 	}
 	child.mu.Lock()
+	child.hostPermissionPolicy = effectivePolicy
+	child.hostAutoApprove = effectiveAutoApprove
 	child.hostRelay = func(frame acpHostRelayFrame) { s.relay(b, task, frame) }
 	child.mu.Unlock()
 	s.syncBusy(b, scope.sessionID)
@@ -780,7 +796,7 @@ func (s *handoffBridgeState) delegate(
 	if opts.mode != "" {
 		tags = append(tags, "mode "+opts.mode)
 	}
-	if requestedAutoApprove != nil && !*requestedAutoApprove && config.AutoApprove {
+	if requestedAutoApprove != nil && !*requestedAutoApprove && parentPolicy != acpPermissionPolicyAsk {
 		tags = append(tags, "approval required")
 	}
 	if opts.timeoutSeconds > 0 {
@@ -1375,6 +1391,21 @@ func (s *handoffBridgeState) driveTurn(
 				return handoffTaskFailed, problem
 			}
 		}
+		if isStopped() {
+			return handoffTaskCancelled, "It was stopped before it started."
+		}
+		if isTimedOut() {
+			return handoffTaskFailed, timeoutMessage("")
+		}
+		if problem := s.applyHandoffInheritedPermissions(ctx, task, child, label, session, isV2, opts); problem != "" {
+			if isStopped() {
+				return handoffTaskCancelled, "It was stopped before it started."
+			}
+			if isTimedOut() {
+				return handoffTaskFailed, timeoutMessage("")
+			}
+			return handoffTaskFailed, problem
+		}
 		s.mu.Lock()
 		stopped = task.stopRequested
 		timedOut = task.timedOut
@@ -1395,67 +1426,79 @@ func (s *handoffBridgeState) driveTurn(
 		// Re-announce now that session/new and any option switches revealed
 		// the child's active model.
 		s.announceContext(turnCtx, b, task, false)
-	} else if opts.hasOptionSwitches() {
-		ctx, cancel := context.WithTimeout(turnCtx, handoffSetupTimeout)
+	} else {
 		s.mu.Lock()
-		stopped := task.stopRequested
-		timedOut := task.timedOut
-		if !stopped && !timedOut {
-			task.setupCancel = cancel
-		}
+		needsPermissionSync := !task.requireApprovalOverride &&
+			acpPermissionPolicyRank(task.effectivePermissionPolicyLocked()) > acpPermissionPolicyRank(task.appliedProviderPolicy)
 		s.mu.Unlock()
-		cleanup := func() {
+		if opts.hasOptionSwitches() || needsPermissionSync {
+			ctx, cancel := context.WithTimeout(turnCtx, handoffSetupTimeout)
 			s.mu.Lock()
-			task.setupCancel = nil
+			stopped := task.stopRequested
+			timedOut := task.timedOut
+			if !stopped && !timedOut {
+				task.setupCancel = cancel
+			}
 			s.mu.Unlock()
-			cancel()
-		}
-		if stopped {
-			cleanup()
-			return handoffTaskCancelled, "It was stopped before it started."
-		}
-		if timedOut || isTimedOut() {
-			cleanup()
-			child.stop()
-			return handoffTaskFailed, timeoutMessage("")
-		}
-		problem := s.applyHandoffTurnOptions(ctx, task, child, label, session, isV2, opts)
-		setupErr := ctx.Err()
-		cleanup()
-		if problem != "" {
-			if isStopped() {
-				if setupErr != nil {
-					// A cancelled option switch may still be running remotely;
-					// stop the child so a follow-up retry cannot overlap it.
-					child.stop()
-				}
+			cleanup := func() {
+				s.mu.Lock()
+				task.setupCancel = nil
+				s.mu.Unlock()
+				cancel()
+			}
+			if stopped {
+				cleanup()
 				return handoffTaskCancelled, "It was stopped before it started."
 			}
-			if isTimedOut() {
-				// Stop the child on an indeterminate option-switch timeout so a
-				// follow-up task_send cannot overlap unfinished switch work.
+			if timedOut || isTimedOut() {
+				cleanup()
 				child.stop()
 				return handoffTaskFailed, timeoutMessage("")
 			}
-			if setupErr != nil {
-				// Stop the child when the built-in setup timeout or bridge
-				// shutdown interrupted the switch while keeping ordinary
-				// validation or agent-reported errors reusable.
-				child.stop()
+			var problem string
+			if opts.hasOptionSwitches() {
+				problem = s.applyHandoffTurnOptions(ctx, task, child, label, session, isV2, opts)
 			}
-			return handoffTaskFailed, problem
+			if problem == "" && needsPermissionSync {
+				problem = s.applyHandoffInheritedPermissions(ctx, task, child, label, session, isV2, opts)
+			}
+			setupErr := ctx.Err()
+			cleanup()
+			if problem != "" {
+				if isStopped() {
+					if setupErr != nil {
+						// A cancelled option switch may still be running remotely;
+						// stop the child so a follow-up retry cannot overlap it.
+						child.stop()
+					}
+					return handoffTaskCancelled, "It was stopped before it started."
+				}
+				if isTimedOut() {
+					// Stop the child on an indeterminate option-switch timeout so a
+					// follow-up task_send cannot overlap unfinished switch work.
+					child.stop()
+					return handoffTaskFailed, timeoutMessage("")
+				}
+				if setupErr != nil {
+					// Stop the child when the built-in setup timeout or bridge
+					// shutdown interrupted the switch while keeping ordinary
+					// validation or agent-reported errors reusable.
+					child.stop()
+				}
+				return handoffTaskFailed, problem
+			}
+			if isStopped() {
+				return handoffTaskCancelled, "It was stopped before it started."
+			}
+			if isTimedOut() {
+				child.stop()
+				return handoffTaskFailed, timeoutMessage("")
+			}
+			s.mu.Lock()
+			task.requestedModel = ""
+			s.mu.Unlock()
+			s.announceContext(turnCtx, b, task, false)
 		}
-		if isStopped() {
-			return handoffTaskCancelled, "It was stopped before it started."
-		}
-		if isTimedOut() {
-			child.stop()
-			return handoffTaskFailed, timeoutMessage("")
-		}
-		s.mu.Lock()
-		task.requestedModel = ""
-		s.mu.Unlock()
-		s.announceContext(turnCtx, b, task, false)
 	}
 	if isStopped() {
 		return handoffTaskCancelled, "It was stopped before it started."

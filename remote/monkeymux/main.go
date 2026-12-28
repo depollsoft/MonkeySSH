@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.362"
+	monkeyMuxVersion                  = "0.1.363"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -772,10 +772,13 @@ type controlMessage struct {
 	FailedRevoke          *orchestratorMcpDeny `json:"orchestratorFailedRevoke,omitempty"`
 
 	// StartInYoloMode applies YOLO flags when restarting a terminal agent
-	// window (window-restart). ReplaceBridgeID swaps an existing native ACP
-	// bridge window in place without dropping the workspace window count.
-	StartInYoloMode bool   `json:"startInYoloMode,omitempty"`
-	ReplaceBridgeID string `json:"replaceBridgeId,omitempty"`
+	// window (window-restart). PermissionPolicy sets the initial ACP bridge
+	// permission policy ("ask", "autoAcceptEdits", or "yolo"). ReplaceBridgeID
+	// swaps an existing native ACP bridge window in place without dropping the
+	// workspace window count.
+	StartInYoloMode  bool   `json:"startInYoloMode,omitempty"`
+	PermissionPolicy string `json:"permissionPolicy,omitempty"`
+	ReplaceBridgeID  string `json:"replaceBridgeId,omitempty"`
 	// ResumeSessionID names the session a start_acp_bridge is for, so two
 	// clients do not each start an agent for it; see acp_session_claim.go.
 	ResumeSessionID string `json:"resumeSessionId,omitempty"`
@@ -848,6 +851,7 @@ type windowSnapshot struct {
 	PaneTitle                 string `json:"paneTitle,omitempty"`
 	AgentTool                 string `json:"agentTool,omitempty"`
 	AgentToolConfirmed        bool   `json:"agentToolConfirmed,omitempty"`
+	AgentYolo                 bool   `json:"agentYolo,omitempty"`
 	AgentModelProvider        string `json:"agentModelProvider,omitempty"`
 	AgentSessionID            string `json:"agentSessionId,omitempty"`
 	AgentSessionDir           string `json:"agentSessionDir,omitempty"`
@@ -1145,6 +1149,7 @@ type muxWindow struct {
 	restoreCommand            string
 	agentTool                 string
 	agentToolConfirmed        bool
+	agentYolo                 bool
 	agentModelProvider        string
 	agentSessionID            string
 	agentSessionDir           string
@@ -5893,6 +5898,7 @@ func createWindowOptionsForRestore(
 		paneTitle:                  firstNonEmptyString(state.PaneTitle, state.Name),
 		agentTool:                  agentTool,
 		agentToolConfirmed:         agentToolConfirmed,
+		agentYolo:                  startInYoloMode && agentTool != "",
 		agentSessionID:             state.AgentSessionID,
 		agentSessionDir:            state.AgentSessionDir,
 		agentSessionPath:           state.AgentSessionPath,
@@ -5942,6 +5948,7 @@ type createWindowOptions struct {
 	paneTitle                  string
 	agentTool                  string
 	agentToolConfirmed         bool
+	agentYolo                  bool
 	agentSessionID             string
 	agentSessionDir            string
 	agentSessionPath           string
@@ -6093,6 +6100,8 @@ func (s *muxServer) createWindowWithStarter(
 		name = firstShellWord(options.command)
 	}
 	agentTool, agentToolConfirmed := newWindowAgentTool(options, name)
+	agentYolo := options.agentYolo ||
+		(agentTool != "" && isCommandLineYoloForAgent(agentTool, options.command, options.args, options.env))
 	// Keep agent windows open when the agent exits abnormally right after
 	// launching, so a fast startup failure (for example a locked macOS login
 	// keychain that makes cursor-agent print an error and exit immediately)
@@ -6237,6 +6246,7 @@ func (s *muxServer) createWindowWithStarter(
 		restoreCommand:             options.restoreCommand,
 		agentTool:                  agentTool,
 		agentToolConfirmed:         agentToolConfirmed,
+		agentYolo:                  agentYolo,
 		agentSessionID:             options.agentSessionID,
 		agentSessionDir:            options.agentSessionDir,
 		agentSessionPath:           options.agentSessionPath,
@@ -10015,6 +10025,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			command:         request.Command,
 			args:            request.Args,
 			env:             request.Env,
+			agentYolo:       request.StartInYoloMode,
 			background:      request.Background,
 			orchestratorMcp: request.OrchestratorMcp,
 		}
@@ -10711,6 +10722,20 @@ func startAcpBridgeWithAbort(
 	return nil, errors.New("ACP bridge did not start")
 }
 
+func applyInitialAcpBridgePermissionPolicy(bridge *acpBridge, rawPolicy string, startInYoloMode bool) {
+	policy := normalizeAcpPermissionPolicy(rawPolicy)
+	if policy == "" && startInYoloMode {
+		policy = acpPermissionPolicyYolo
+	}
+	if policy == "" {
+		return
+	}
+	bridge.mu.Lock()
+	bridge.hostPermissionPolicy = policy
+	bridge.hostAutoApprove = policy == acpPermissionPolicyYolo
+	bridge.mu.Unlock()
+}
+
 // offerAgentHandoff lets a bridge's agent hand tasks to other agents. Each
 // gets a bridge of its own and no window: clients see it as a subagent of the
 // chat that started it, and it stops with that chat's bridge.
@@ -10726,6 +10751,11 @@ func offerAgentHandoff(bridge *acpBridge) {
 			func(child *acpBridge) {
 				child.handoffParent = parent.id
 				child.hostAutoApprove = autoApprove
+				if autoApprove {
+					child.hostPermissionPolicy = acpPermissionPolicyYolo
+				} else {
+					child.hostPermissionPolicy = acpPermissionPolicyAsk
+				}
 			})
 	}
 }
@@ -10789,6 +10819,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode)
 				if request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}
@@ -11250,6 +11281,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		PaneTitle:                  window.paneTitle,
 		AgentTool:                  window.agentToolLocked(),
 		AgentToolConfirmed:         window.agentToolConfirmedLocked(),
+		AgentYolo:                  window.agentYolo,
 		AgentModelProvider:         window.agentModelProvider,
 		AgentSessionID:             window.agentSessionID,
 		AgentSessionDir:            window.agentSessionDir,
@@ -19007,6 +19039,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		now.Sub(w.lastForegroundCommandRefresh) >= processCommandRecheckInterval
 	existingCommand := w.foregroundCommand
 	existingAgent := w.foregroundAgent
+	existingAgentYolo := w.agentYolo
 	s.mu.Unlock()
 
 	command := existingCommand
@@ -19024,6 +19057,12 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	tool := identity.agentTool
 	if bridgeID == "" && command != "" {
 		tool = firstNonEmptyString(agentToolFromCommandName(command), fallbackTool)
+	}
+	probedYolo := false
+	if bridgeID == "" && tool != "" && pgrp > 0 && needCommandLookup && !existingAgentYolo {
+		if argv := processCommandLineForRestore(pgrp); isCommandLineYoloForAgent(tool, "", argv, nil) {
+			probedYolo = true
+		}
 	}
 	versionTool := tool
 	if bridgeID == "" && command != "" &&
@@ -19125,6 +19164,12 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		}
 		w.noteForegroundCommandLocked(pgrp, command)
 		w.resetWheelGovernorIfInactiveLocked()
+		if bridgeID == "" && isShellCommandName(command) {
+			w.agentYolo = false
+		}
+	}
+	if bridgeID == "" && probedYolo {
+		w.agentYolo = true
 	}
 	if w.agentSessionPath == sessionPath && w.nativeAcpBridgeID == bridgeID &&
 		w.agentSessionID == boundSessionID && w.nativeAcpSessionID == knownNativeSessionID {

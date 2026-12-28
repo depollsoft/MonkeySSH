@@ -114,6 +114,10 @@ type handoffConfig struct {
 	// AutoApprove is whether the calling chat approves permission requests
 	// on its own. A handed-off chat gets the same and never more.
 	AutoApprove bool `json:"autoApprove"`
+	// PermissionPolicy carries the calling chat's granular permission policy
+	// ("ask", "autoAcceptEdits", or "yolo"). Older clients omit it and rely on
+	// AutoApprove.
+	PermissionPolicy string `json:"permissionPolicy,omitempty"`
 	// SessionID scopes this policy and agent list to one session when forks
 	// share a bridge. Empty applies as the bridge default.
 	SessionID string `json:"sessionId,omitempty"`
@@ -123,8 +127,23 @@ type handoffConfig struct {
 	Agents     []handoffAgent  `json:"agents"`
 }
 
+func (c *handoffConfig) effectivePermissionPolicy() string {
+	if c == nil {
+		return acpPermissionPolicyAsk
+	}
+	if policy := normalizeAcpPermissionPolicy(c.PermissionPolicy); policy != "" {
+		return policy
+	}
+	if c.AutoApprove {
+		return acpPermissionPolicyYolo
+	}
+	return acpPermissionPolicyAsk
+}
+
 func (c *handoffConfig) valid() bool {
-	if len(c.Agents) > handoffMaxAgents || (c.SessionID != "" && !validAcpSessionID(c.SessionID)) {
+	if len(c.Agents) > handoffMaxAgents ||
+		(c.SessionID != "" && !validAcpSessionID(c.SessionID)) ||
+		!validAcpPermissionPolicy(c.PermissionPolicy) {
 		return false
 	}
 	var initialize map[string]json.RawMessage
@@ -527,6 +546,15 @@ func (b *acpBridge) handleHandoffConnection(
 	}
 }
 
+func anyTrueBool(values map[string]bool) bool {
+	for _, v := range values {
+		if v {
+			return true
+		}
+	}
+	return false
+}
+
 // handleHandoffClientMessage takes the client's handoff messages, which are
 // for the bridge and never reach the provider.
 func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json.RawMessage) bool {
@@ -542,25 +570,62 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 	valid := message.Params.valid()
 	offers := b.offersHandoff()
 	accepted := offers && valid
-	if !offers && valid && !message.Params.AutoApprove {
-		// A delegated bridge does not offer handoff tools, but still honors
-		// permission downgrades so turning YOLO off stops auto-approval.
-		b.mu.Lock()
-		if message.Params.SessionID != "" {
-			if b.hostAutoApproveBySession == nil {
-				b.hostAutoApproveBySession = map[string]bool{}
+	if !offers && valid {
+		effectivePolicy := message.Params.effectivePermissionPolicy()
+		autoApprove := effectivePolicy == acpPermissionPolicyYolo
+		if !autoApprove {
+			// A delegated bridge does not offer handoff tools, but still honors
+			// permission downgrades so turning YOLO off stops auto-approval.
+			b.mu.Lock()
+			if message.Params.SessionID != "" {
+				if b.hostAutoApproveBySession == nil {
+					b.hostAutoApproveBySession = map[string]bool{}
+				}
+				if b.hostPermissionPolicyBySession == nil {
+					b.hostPermissionPolicyBySession = map[string]string{}
+				}
+				b.hostAutoApproveBySession[message.Params.SessionID] = false
+				b.hostPermissionPolicyBySession[message.Params.SessionID] = effectivePolicy
+				if !anyTrueBool(b.hostAutoApproveBySession) {
+					b.hostAutoApprove = false
+					if b.hostPermissionPolicy == acpPermissionPolicyYolo {
+						b.hostPermissionPolicy = effectivePolicy
+					}
+				}
+			} else {
+				b.hostAutoApprove = false
+				b.hostAutoApproveBySession = nil
+				b.hostPermissionPolicy = effectivePolicy
+				b.hostPermissionPolicyBySession = nil
 			}
-			b.hostAutoApproveBySession[message.Params.SessionID] = false
-		} else {
-			b.hostAutoApprove = false
-			b.hostAutoApproveBySession = nil
+			b.mu.Unlock()
+			accepted = true
+		} else if b.handoffParent == "" {
+			// A standalone bridge without a handoff launcher still tracks the
+			// parent chat's permission policy for detached auto-approval and
+			// orchestrator inheritance.
+			b.mu.Lock()
+			if message.Params.SessionID != "" {
+				if b.hostAutoApproveBySession == nil {
+					b.hostAutoApproveBySession = map[string]bool{}
+				}
+				if b.hostPermissionPolicyBySession == nil {
+					b.hostPermissionPolicyBySession = map[string]string{}
+				}
+				b.hostAutoApproveBySession[message.Params.SessionID] = true
+				b.hostPermissionPolicyBySession[message.Params.SessionID] = effectivePolicy
+			} else {
+				b.hostAutoApprove = true
+				b.hostPermissionPolicy = effectivePolicy
+			}
+			b.mu.Unlock()
+			accepted = true
 		}
-		b.mu.Unlock()
-		accepted = true
 	}
 	if offers && valid {
 		config := message.Params
-		autoApprove := config.Enabled && config.AutoApprove
+		effectivePolicy := config.effectivePermissionPolicy()
+		autoApprove := effectivePolicy == acpPermissionPolicyYolo
 		state := b.ensureHandoffState()
 		b.mu.Lock()
 		// The client approves this chat's permission requests on its own
@@ -570,9 +635,20 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 			if b.hostAutoApproveBySession == nil {
 				b.hostAutoApproveBySession = map[string]bool{}
 			}
+			if b.hostPermissionPolicyBySession == nil {
+				b.hostPermissionPolicyBySession = map[string]string{}
+			}
 			b.hostAutoApproveBySession[config.SessionID] = autoApprove
+			b.hostPermissionPolicyBySession[config.SessionID] = effectivePolicy
+			if !autoApprove && !anyTrueBool(b.hostAutoApproveBySession) {
+				b.hostAutoApprove = false
+				if b.hostPermissionPolicy == acpPermissionPolicyYolo {
+					b.hostPermissionPolicy = effectivePolicy
+				}
+			}
 		} else {
 			b.hostAutoApprove = autoApprove
+			b.hostPermissionPolicy = effectivePolicy
 		}
 		state.mu.Lock()
 		first := state.config == nil
@@ -582,7 +658,13 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 			}
 			state.sessionConfigs[config.SessionID] = &config
 			if first {
-				state.config = &config
+				// Never let the first session-scoped configure seed a
+				// bridge-wide permissive fallback for other forks.
+				fallback := config
+				fallback.SessionID = ""
+				fallback.AutoApprove = false
+				fallback.PermissionPolicy = acpPermissionPolicyAsk
+				state.config = &fallback
 			}
 		} else {
 			state.config = &config
@@ -592,13 +674,7 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 		}
 		state.mu.Unlock()
 		b.mu.Unlock()
-		if !autoApprove {
-			state.downgradeSessionPermissions(b, config.SessionID)
-		} else {
-			// Ensure downgraded child tasks keep their explicit Ask override
-			// even when the parent session enables auto-approval.
-			state.reapplyChildAskOverrides(b)
-		}
+		state.syncChildPermissions(b, config.SessionID, effectivePolicy)
 	}
 	if len(message.ID) > 0 && string(message.ID) != "null" {
 		result, _ := json.Marshal(map[string]bool{"accepted": accepted})
