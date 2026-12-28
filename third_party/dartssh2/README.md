@@ -66,6 +66,10 @@ patch; that would need backpressure on the transport's socket writes.
   forwarding up for the first request on a connection and refuses the rest,
   although every later session still gets `SSH_AUTH_SOCK`; waiting for that
   refusal failed each later session with `Failed to request agent forwarding`.
+- The upload loop yields to the event loop after 128 KiB or 4 ms of sending, as
+  the transport does for received packets. Upstream sends a whole window, and
+  on a fast link the next ones too, without a break. That blocks timers, input
+  and rendering for as long as compressing and encrypting it takes.
 
 `lib/src/ssh_client.dart`:
 
