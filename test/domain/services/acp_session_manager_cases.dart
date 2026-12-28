@@ -10776,6 +10776,43 @@ void registerDomainServicesAcpSessionManagerTests() {
         });
 
         test(
+          'project retry after a failed reattach rejects a workspace switch',
+          () async {
+            await manager.dispose();
+            connector = _FakeConnector(
+              serverFactory: (_, id) =>
+                  _FakeAcpServer(rejectInitialize: id == 'restored'),
+            )..availableBridges.add('restored');
+            manager = buildManager(owner: 22);
+            final result = await manager.reconnectSession(
+              hostId: 1,
+              connectionId: 22,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              bridgeId: 'restored',
+              acpSessionId: 'session',
+              cwd: '/repo',
+              restoredWindow: true,
+              onSessionPublished: (_) {},
+            );
+            final key = (result as AcpSessionLaunchFailed).key!;
+            expect(manager.setupFailure(key), isNotNull);
+            connector.availableBridges.clear();
+            activeWorkspace = 'other';
+            expect(
+              await manager.retrySetup(key),
+              isA<AcpSessionLaunchFailed>(),
+            );
+            expect(connector.startedBridges, isEmpty);
+            activeWorkspace = 'work';
+            expect(
+              await manager.retrySetup(key),
+              isA<AcpSessionLaunchStarted>(),
+            );
+            expect(connector.startConnectionIds, [22]);
+          },
+        );
+
+        test(
           'a retry on a cold restored bridge still checks the lock',
           () async {
             final custom = _FakeConnector(

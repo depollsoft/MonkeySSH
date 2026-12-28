@@ -330,6 +330,7 @@ class _RestartTestConnector
 
   final Map<String, _InMemoryBridge> bridges = <String, _InMemoryBridge>{};
   final List<String> stoppedBridges = <String>[];
+  void Function()? beforeStopDispatch;
   final List<bool> stopWaitFlags = <bool>[];
   final List<String> replacedBridges = <String>[];
   final List<List<String>> startedArgvs = <List<String>>[];
@@ -513,6 +514,8 @@ class _RestartTestConnector
     bool waitForExit = false,
     bool Function()? cancelled,
   }) async {
+    beforeStopDispatch?.call();
+    if (cancelled?.call() == true) throw StateError('cancelled before stop');
     events.add(waitForExit ? 'stopBridge:wait' : 'stopBridge');
     stoppedBridges.add(bridgeId);
     stopWaitFlags.add(waitForExit);
@@ -1834,9 +1837,9 @@ void main() {
       );
     });
 
-    for (final duringGuard in [false, true]) {
+    for (final phase in ['before', 'guard', 'stop', 'sign-in stop']) {
       test(
-        'project workspace switch refuses a legacy restart (duringGuard=$duringGuard)',
+        'project workspace switch refuses a legacy restart ($phase)',
         () async {
           var name = 'api';
           final connector = _RestartTestConnector(inPlaceSupported: false);
@@ -1859,7 +1862,9 @@ void main() {
             cwd: '/work',
           );
           final key = (started as AcpSessionLaunchStarted).key;
-          if (duringGuard) {
+          if (phase.endsWith('stop')) {
+            connector.beforeStopDispatch = () => name = 'docs';
+          } else if (phase == 'guard') {
             connector.onAcquireLegacyRestartWorkspaceGuard = (_, _) async {
               name = 'docs';
             };
@@ -1867,12 +1872,14 @@ void main() {
             name = 'docs';
           }
           expect(
-            await manager.restartSession(key),
+            phase == 'sign-in stop'
+                ? await manager.restartAfterSignIn(key)
+                : await manager.restartSession(key),
             isA<AcpSessionLaunchFailed>(),
           );
           expect(connector.stoppedBridges, isEmpty);
           expect(connector.startConnections, [22]);
-          if (!duringGuard) {
+          if (phase == 'before') {
             expect(connector.events, isNot(contains('acquireLegacyGuard')));
           }
         },

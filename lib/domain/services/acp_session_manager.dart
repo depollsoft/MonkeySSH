@@ -3115,8 +3115,7 @@ class AcpSessionManager {
               : controller.state.title?.trim();
           final carriedHandoff = controller.state.pendingHandoffContext;
           try {
-            _requireCurrentOrigin(restart.origin);
-            await _stopAll([key], waitForRemoteBridgeExit: true);
+            await _stopForLegacyRestart(key, restart.origin);
           } on Object catch (error) {
             controller._endReplacement();
             reservation.release();
@@ -3387,8 +3386,7 @@ class AcpSessionManager {
             // An older MonkeyMux server without in-place bridge replacement:
             // keep the workspace alive with the guard window while swapping.
             try {
-              _requireCurrentOrigin(launch.origin);
-              await _stopAll([key], waitForRemoteBridgeExit: true);
+              await _stopForLegacyRestart(key, launch.origin);
             } on Object catch (error) {
               controller._endReplacement();
               reservation.release();
@@ -3689,8 +3687,7 @@ class AcpSessionManager {
               !startFreshSession && !hasConfirmedHistory;
           final carriedHandoff = controller.state.pendingHandoffContext;
           try {
-            _requireCurrentOrigin(restart.origin);
-            await _stopAll([key], waitForRemoteBridgeExit: true);
+            await _stopForLegacyRestart(key, restart.origin);
           } on Object catch (error) {
             controller._endReplacement();
             reservation.release();
@@ -6072,23 +6069,37 @@ class AcpSessionManager {
                   required chooseAuthentication,
                   required replace,
                   required onSessionPublished,
-                }) => reconnectSession(
-                  connectionId: launch.origin?.connectionId,
-                  restoredWindow: restoredWindow,
-                  hostId: hostId,
-                  providerId: launch.providerId,
-                  bridgeId: bridgeId,
-                  acpSessionId: reattachedId!,
-                  cwd: cwd,
-                  chooseAuthentication: chooseAuthentication,
-                  providerLabelOverride: launch.label,
-                  autoApprovePermissions:
-                      permissionPolicy == AcpPermissionPolicy.yolo,
-                  permissionPolicy: permissionPolicy,
-                  replace: replace,
-                  workspace: workspace.options,
-                  onSessionPublished: onSessionPublished,
-                ),
+                }) async {
+                  // Retry may outlive the failed provisional controller.
+                  // Reconnect captures the connection synchronously, so
+                  // validate its original workspace right before that call.
+                  if (!_originCurrent(launch.origin)) {
+                    return const AcpSessionLaunchFailed(
+                      null,
+                      AcpSessionError(
+                        kind: AcpSessionErrorKind.bridgeUnavailable,
+                        message: 'Reopen this chat in its original workspace.',
+                      ),
+                    );
+                  }
+                  return reconnectSession(
+                    connectionId: launch.origin?.connectionId,
+                    restoredWindow: restoredWindow,
+                    hostId: hostId,
+                    providerId: launch.providerId,
+                    bridgeId: bridgeId,
+                    acpSessionId: reattachedId!,
+                    cwd: cwd,
+                    chooseAuthentication: chooseAuthentication,
+                    providerLabelOverride: launch.label,
+                    autoApprovePermissions:
+                        permissionPolicy == AcpPermissionPolicy.yolo,
+                    permissionPolicy: permissionPolicy,
+                    replace: replace,
+                    workspace: workspace.options,
+                    onSessionPublished: onSessionPublished,
+                  );
+                },
           existingSessionId: retrySessionId,
         );
       while (_setupFailures.length > _maxSetupFailures) {
@@ -6299,6 +6310,18 @@ class AcpSessionManager {
         fields: {'errorType': error.runtimeType},
       );
     }
+  }
+
+  Future<void> _stopForLegacyRestart(
+    AcpSessionKey key,
+    AcpWindowOrigin? origin,
+  ) {
+    _requireCurrentOrigin(origin);
+    return _stopAll(
+      [key],
+      waitForRemoteBridgeExit: true,
+      cancelled: origin == null ? null : () => !_originCurrent(origin),
+    );
   }
 
   Future<void> _stopAll(
