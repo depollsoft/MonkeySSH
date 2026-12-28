@@ -41,6 +41,15 @@ GO_EDITS = {
          'var memory = sync.OnceValue(func() *entropy.ScratchBuffer { return new(entropy.ScratchBuffer) })\n'),
         ('entropy.Seed(&memory)', 'entropy.Seed(memory())'),
     ),
+    # Go asks Windows for a notice when the PC wakes up, so that its timers catch
+    # up. Some versions of Windows take 75 ms to drop that request when a process
+    # ends, one process at a time. Ask after a second, so that quick commands
+    # never do. A PC that sleeps within that second makes a timer a second late.
+    'src/runtime/os_windows.go': (
+        ('\n\tmonitorSuspendResume()\n}\n',
+         '}\n\nfunc init() {\n\tgo func() {\n\t\ttimeSleep(1e9)\n'
+         '\t\tsystemstack(monitorSuspendResume)\n\t}()\n}\n'),
+    ),
 }
 
 
@@ -163,14 +172,16 @@ def verify(asset_dir, version):
 def write_go_overlay(goroot, work_dir):
     """Write ``overlay.json`` for ``go build -overlay``, which applies ``GO_EDITS``.
 
-    A file that this Go does not have in the expected form is left out. If the
-    helpers then still hold Go's buffer, ``pack`` rejects them.
+    A file that this Go does not have in the expected form is left out, and its
+    name returned. If the helpers then still hold Go's buffer, ``pack`` rejects them.
     """
     replace = {}
+    left_out = []
     for name, edits in GO_EDITS.items():
         source = goroot / name
         text = source.read_text(encoding='utf-8') if source.is_file() else ''
         if not all(old in text for old, _ in edits):
+            left_out.append(name)
             continue
         for old, new in edits:
             text = text.replace(old, new)
@@ -178,6 +189,7 @@ def write_go_overlay(goroot, work_dir):
         edited.write_text(text, encoding='utf-8', newline='\n')
         replace[str(source)] = str(edited)
     (work_dir / 'overlay.json').write_text(json.dumps({'Replace': replace}), encoding='utf-8')
+    return left_out
 
 
 def windows_zeroed_bytes(data):
@@ -207,7 +219,8 @@ if __name__ == '__main__':
         pack(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
         sys.exit()
     if sys.argv[1] == 'overlay':
-        write_go_overlay(Path(sys.argv[2]), Path(sys.argv[4]))
+        for left_out in write_go_overlay(Path(sys.argv[2]), Path(sys.argv[4])):
+            print(f'This Go has another {left_out}. Update or delete its edits in GO_EDITS.', file=sys.stderr)
         # The files of the module cache as a proxy, for the build that uses the overlay.
         print((Path(sys.argv[3]) / 'cache/download').as_uri(), end='')
         sys.exit()

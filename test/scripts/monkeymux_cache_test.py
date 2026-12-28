@@ -359,7 +359,7 @@ def windows_executable(zeroed):
     return data
 
 
-class GoBufferTest(unittest.TestCase):
+class GoEditsTest(unittest.TestCase):
     SOURCE = 'src/crypto/internal/fips140/drbg/entropy_fips140.go'
 
     def setUp(self):
@@ -396,6 +396,20 @@ class GoBufferTest(unittest.TestCase):
                 self.assertEqual(self.overlay(whole.replace(old, ''))[1], {})
         write_go_overlay(self.root / 'no-go', self.root)
         self.assertEqual(json.loads((self.root / 'overlay.json').read_text()), {'Replace': {}})
+
+    def test_wake_notices_are_requested_after_a_second(self):
+        name = 'src/runtime/os_windows.go'
+        source = self.root / 'go' / name
+        source.parent.mkdir(parents=True)
+        declared = 'func monitorSuspendResume() {\n\tregister()\n}\n'
+        source.write_text(declared + '\nfunc goenvs() {\n\tother()\n\n\tmonitorSuspendResume()\n}\n')
+        self.assertEqual(write_go_overlay(self.root / 'go', self.root), [self.SOURCE])
+        self.assertEqual(
+            (self.root / 'os_windows.go').read_text(),
+            declared + '\nfunc goenvs() {\n\tother()\n}\n\nfunc init() {\n\tgo func() {\n'
+            '\t\ttimeSleep(1e9)\n\t\tsystemstack(monitorSuspendResume)\n\t}()\n}\n')
+        source.write_text(declared)
+        self.assertEqual(write_go_overlay(self.root / 'go', self.root), [self.SOURCE, name])
 
     def test_a_windows_helper_with_the_buffer_is_not_packed(self):
         for platform in PLATFORMS:
