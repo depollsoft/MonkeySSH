@@ -1807,7 +1807,8 @@ class _HostRow extends ConsumerWidget {
           (position) => _showContextMenu(context, ref, position),
         ),
       ),
-      onSecondaryTapDown: (details) =>
+      // Wait for the gesture winner so a project can claim its own menu.
+      onSecondaryTapUp: (details) =>
           unawaited(_showContextMenu(context, ref, details.globalPosition)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -2309,28 +2310,99 @@ class _HostProjects extends ConsumerWidget {
   final List<HostProject> projects;
   final List<int> connectionIds;
 
+  String? _workspace(SshSession session, ActiveConnection? connection) {
+    if (session.isClosing ||
+        connection?.state != SshConnectionState.connected) {
+      return null;
+    }
+    return session.project?.resumeName(
+      hostBackend: backend,
+      projectBackend: session.projectBackend,
+      attachedBackend: connection?.remoteMuxBackend,
+      workspace: connection?.remoteMuxSessionName,
+    );
+  }
+
+  Future<void> _showProjectMenu(
+    BuildContext context,
+    WidgetRef ref,
+    Offset position,
+    HostProject project,
+    List<SshSession> matches,
+  ) async {
+    final overlay =
+        Overlay.of(context).context.findRenderObject()! as RenderBox;
+    final selected = await showMenu<SshSession>(
+      context: context,
+      semanticLabel: project.name,
+      position: RelativeRect.fromSize(
+        overlay.globalToLocal(position) & Size.zero,
+        overlay.size,
+      ),
+      items: [
+        PopupMenuItem(
+          enabled: false,
+          height: 32,
+          child: Text(
+            project.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.labelMedium?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+        const PopupMenuDivider(height: 8),
+        PopupMenuItem(
+          onTap: () {
+            if (context.mounted) _openProject(context, hostId, project.name);
+          },
+          child: ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.link),
+            title: Text(matches.isEmpty ? 'Connect' : 'Resume'),
+          ),
+        ),
+        for (final session in matches)
+          PopupMenuItem(
+            value: session,
+            child: ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.link_off_rounded),
+              title: Text(
+                matches.length == 1
+                    ? 'Disconnect project'
+                    : 'Disconnect #${session.connectionId}',
+              ),
+            ),
+          ),
+      ],
+    );
+    if (!context.mounted || selected == null) return;
+    // The workspace may have switched or reconnected while the menu was open.
+    final sessions = ref.read(activeSessionsProvider.notifier);
+    final id = selected.connectionId;
+    if (identical(sessions.getSession(id), selected) &&
+        _workspace(selected, sessions.getActiveConnection(id)) ==
+            project.name) {
+      await disconnectConnectionAndClearMuxCaches(ref, id);
+    }
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final sessions = ref.read(activeSessionsProvider.notifier);
     final clients = Set<Object>.identity();
-    final open = <String>{};
+    final open = <String, List<SshSession>>{};
     for (final id in connectionIds) {
-      final session = sessions.getSession(id);
-      if (session != null && !session.isClosing) clients.add(session.client);
       final assignment = ref.watch(connectionProjectProvider(id));
+      final session = sessions.getSession(id);
+      if (session == null || session.isClosing) continue;
+      clients.add(session.client);
       if (assignment == null) continue;
       final workspace = ref.watch(
-        activeConnectionProvider(id).select(
-          (connection) => connection?.state == SshConnectionState.connected
-              ? assignment.project.resumeName(
-                  hostBackend: backend,
-                  projectBackend: assignment.backend,
-                  attachedBackend: connection?.remoteMuxBackend,
-                  workspace: connection?.remoteMuxSessionName,
-                )
-              : null,
-        ),
+        activeConnectionProvider(id).select((c) => _workspace(session, c)),
       );
       if (workspace != null &&
           (backend != null ||
@@ -2339,9 +2411,21 @@ class _HostProjects extends ConsumerWidget {
                     entry.name == workspace &&
                     entry.directory == assignment.project.directory,
               ))) {
-        open.add(workspace);
+        (open[workspace] ??= []).add(session);
       }
     }
+    Widget tile(HostProject project) {
+      final matches = open[project.name] ?? const <SshSession>[];
+      return HostProjectTile(
+        project: project,
+        active: matches.isNotEmpty,
+        onTap: () => _openProject(context, hostId, project.name),
+        onShowMenu: (position) => unawaited(
+          _showProjectMenu(context, ref, position, project, matches),
+        ),
+      );
+    }
+
     final count = clients.length;
     return Padding(
       padding: const EdgeInsetsDirectional.fromSTEB(24, 14, 12, 0),
@@ -2369,12 +2453,7 @@ class _HostProjects extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: 4),
-          for (final project in projects)
-            HostProjectTile(
-              project: project,
-              active: open.contains(project.name),
-              onTap: () => _openProject(context, hostId, project.name),
-            ),
+          for (final project in projects) tile(project),
         ],
       ),
     );
@@ -5246,11 +5325,13 @@ class _HomeListRow extends StatelessWidget {
     required this.child,
     this.onLongPress,
     this.onSecondaryTapDown,
+    this.onSecondaryTapUp,
   });
 
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
   final GestureTapDownCallback? onSecondaryTapDown;
+  final GestureTapUpCallback? onSecondaryTapUp;
   final Widget child;
 
   @override
@@ -5260,6 +5341,7 @@ class _HomeListRow extends StatelessWidget {
       onTap: onTap,
       onLongPress: onLongPress,
       onSecondaryTapDown: onSecondaryTapDown,
+      onSecondaryTapUp: onSecondaryTapUp,
       child: Container(
         padding: const EdgeInsetsDirectional.fromSTEB(18, 10, 8, 10),
         decoration: BoxDecoration(
