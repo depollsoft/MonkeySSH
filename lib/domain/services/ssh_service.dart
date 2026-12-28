@@ -1332,6 +1332,7 @@ class SshConnectionResult {
     this.client,
     this.connectionId,
     this.restoredSiblings = const [],
+    this.promotedProjectIds = const [],
     this.reusedConnection = false,
     Future<void> Function()? releaseSession,
     this.cancelled = false,
@@ -1344,6 +1345,7 @@ class SshConnectionResult {
       client = null,
       connectionId = null,
       restoredSiblings = const [],
+      promotedProjectIds = const [],
       reusedConnection = false,
       _releaseSession = null,
       cancelled = true,
@@ -1368,6 +1370,9 @@ class SshConnectionResult {
 
   /// Other logical project sessions created by the same silent startup login.
   final List<int> restoredSiblings;
+
+  /// Existing sessions that adopted a matching project on the shared transport.
+  final List<int> promotedProjectIds;
 
   /// Whether an existing connection was reused.
   final bool reusedConnection;
@@ -1977,7 +1982,16 @@ class SshService {
       }
       final assigned = session.project;
       if (assigned == null) {
-        if (session.isUnclaimedRestore) sibling = session;
+        if (session.isUnclaimedRestore) {
+          sibling = session;
+        } else if (session._canShareWithProjects) {
+          if (host.projectBackend != null &&
+              session.remoteMuxBackend == host.projectBackend &&
+              session.remoteMuxSessionName == project.name) {
+            return (session: session, resume: true);
+          }
+          sibling ??= session;
+        }
         continue;
       }
       final name = assigned.resumeName(
@@ -2203,11 +2217,23 @@ class SshService {
           : _findProjectSession(host, project, connectedHostIdentity, config);
       final existing = match?.session;
       if (match != null && match.resume) {
+        final promoted = <int>[];
+        if (match.session.project == null &&
+            match.session._canShareWithProjects &&
+            project != null) {
+          match.session._adoptProject(
+            host,
+            project,
+            useHostThemeOverrides: useHostThemeOverrides,
+          );
+          promoted.add(match.session.connectionId);
+        }
         // The caller borrows the existing session and owns no client to close.
         return SshConnectionResult(
           success: true,
           connectionId: match.session.connectionId,
           reusedConnection: true,
+          promotedProjectIds: promoted,
         );
       }
       String? lightTheme(HostProject? entry) => useHostThemeOverrides
@@ -2231,8 +2257,16 @@ class SshService {
           releaseSession: () => disconnect(existing.connectionId),
         );
       }
-      // A project can be added after an unassigned recovery login opens.
-      final pool = project != null || cancellationToken?.isAutoRestore == true;
+      final canShareWithProjects =
+          project == null &&
+          !(cancellationToken?.deferAutomaticForwarding ?? false) &&
+          host.supportsProjects &&
+          host.projects.isEmpty;
+      // A project can be added after an unassigned recovery or host login opens.
+      final pool =
+          project != null ||
+          cancellationToken?.isAutoRestore == true ||
+          canShareWithProjects;
       final shared = existing?._projectTransport;
       final result =
           shared?.result ??
@@ -2259,6 +2293,38 @@ class SshService {
             (pool
                 ? _ProjectTransport(result, config, _nextConnectionId)
                 : null);
+        final promoted = <int>[];
+        if (shared != null && host.projectBackend != null) {
+          final takenNames = <String>{
+            if (project != null) project.name,
+            for (final session in _sessions.values)
+              if (identical(session._projectTransport, shared) &&
+                  session.project != null)
+                session.project!.name,
+          };
+          for (final session in _sessions.values) {
+            if (!identical(session._projectTransport, shared) ||
+                session.isClosing ||
+                session.project != null ||
+                !session._canShareWithProjects ||
+                session.remoteMuxBackend != host.projectBackend ||
+                session.remoteMuxSessionName == null ||
+                takenNames.contains(session.remoteMuxSessionName)) {
+              continue;
+            }
+            final matched = host.projects
+                .where((entry) => entry.name == session.remoteMuxSessionName)
+                .firstOrNull;
+            if (matched == null) continue;
+            session._adoptProject(
+              host,
+              matched,
+              useHostThemeOverrides: useHostThemeOverrides,
+            );
+            takenNames.add(matched.name);
+            promoted.add(session.connectionId);
+          }
+        }
         int register(HostProject? entry) {
           final id = _nextConnectionId++;
           if (transport != null) transport.owners++;
@@ -2274,6 +2340,7 @@ class SshService {
             project: entry,
             projectBackend: entry == null ? null : host.projectBackend,
             isAutoRestored: cancellationToken?.isAutoRestore ?? false,
+            canShareWithProjects: canShareWithProjects && entry == null,
           ).._projectTransport = transport;
           return id;
         }
@@ -2301,6 +2368,7 @@ class SshService {
           client: result.client,
           connectionId: connectionId,
           restoredSiblings: siblings,
+          promotedProjectIds: promoted,
           releaseSession: pool
               ? () async {
                   for (final id in [connectionId, ...siblings]) {
@@ -4698,11 +4766,13 @@ class SshSession {
     HostProject? project,
     RemoteMuxBackend? projectBackend,
     this.isAutoRestored = false,
+    bool canShareWithProjects = false,
     bool clipboardSharingEnabled = false,
     bool localClipboardReadEnabled = false,
     String? monkeyMuxClientId,
   }) : _project = project,
        _projectBackend = projectBackend,
+       _canShareWithProjects = canShareWithProjects,
        _clipboardSharingEnabled = clipboardSharingEnabled,
        _localClipboardReadEnabled = localClipboardReadEnabled,
        monkeyMuxClientId =
@@ -4762,6 +4832,9 @@ class SshSession {
   RemoteMuxBackend? get projectBackend => _projectBackend;
   RemoteMuxBackend? _projectBackend;
 
+  /// Opened as a normal host login before projects existed on this host.
+  final bool _canShareWithProjects;
+
   void _assignRestoredProject(
     Host host,
     HostProject entry, {
@@ -4776,6 +4849,25 @@ class SshSession {
     terminalThemeDarkId = useHostThemeOverrides
         ? entry.themes.dark ?? host.terminalThemeDarkId
         : null;
+    _notifyMetadataChanged();
+  }
+
+  void _adoptProject(
+    Host host,
+    HostProject entry, {
+    required bool useHostThemeOverrides,
+  }) {
+    assert(_project == null && _canShareWithProjects);
+    _project = entry;
+    _projectBackend = host.projectBackend;
+    if (useHostThemeOverrides) {
+      if (entry.themes.light != null) {
+        terminalThemeLightId = entry.themes.light;
+      }
+      if (entry.themes.dark != null) {
+        terminalThemeDarkId = entry.themes.dark;
+      }
+    }
     _notifyMetadataChanged();
   }
 
@@ -9283,6 +9375,70 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     return const SshConnectionResult.userCancelled();
   }
 
+  /// Assigns matching projects to live mux sessions opened before projects
+  /// existed on [host] so Hosts and Connections reflect them right away.
+  void syncHostProjects(
+    Host host, {
+    required bool useHostThemeOverrides,
+    int? preferredConnectionId,
+  }) {
+    final backend = host.projectBackend;
+    if (backend == null) return;
+    final projects = host.projects;
+    if (projects.isEmpty) return;
+    final identity = computeOpenHostRestoreIdentity(host);
+    final sessions = [
+      for (final id in state.keys)
+        if (getSession(id) case final session? when session.hostId == host.id)
+          session,
+    ];
+    if (sessions.isEmpty) return;
+    final takenNames = <String>{
+      for (final session in sessions)
+        if (!session.isClosing &&
+            session.connectedHostIdentity == identity &&
+            session.project != null)
+          session.project!.name,
+    };
+    final ordered = [
+      if (preferredConnectionId != null)
+        for (final session in sessions)
+          if (session.connectionId == preferredConnectionId) session,
+      for (final session in sessions)
+        if (session.connectionId != preferredConnectionId) session,
+    ];
+    final promoted = <int>[];
+    for (final session in ordered) {
+      final id = session.connectionId;
+      if (session.isClosing ||
+          state[id] != SshConnectionState.connected ||
+          session.project != null ||
+          !session._canShareWithProjects ||
+          session.connectedHostIdentity != identity ||
+          session.remoteMuxBackend != backend ||
+          session.remoteMuxSessionName == null ||
+          takenNames.contains(session.remoteMuxSessionName)) {
+        continue;
+      }
+      final matched = projects
+          .where((entry) => entry.name == session.remoteMuxSessionName)
+          .firstOrNull;
+      if (matched == null) continue;
+      session._adoptProject(
+        host,
+        matched,
+        useHostThemeOverrides: useHostThemeOverrides,
+      );
+      takenNames.add(matched.name);
+      promoted.add(id);
+    }
+    if (promoted.isEmpty) return;
+    state = {...state};
+    for (final id in promoted) {
+      _publishConnected(host.id, id);
+    }
+  }
+
   /// Assign a host-only restore after Continue verifies the bookmarked
   /// workspace. Publish the assignment to Connections and the next snapshot.
   bool claimRestoredProject(
@@ -9444,9 +9600,15 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     if (result.success && result.connectionId != null) {
       final connectionId = result.connectionId!;
       if (result.reusedConnection) {
-        // A previously unassigned recovery login now belongs to a project.
-        if (result.client != null && cancellationToken.projectName != null) {
-          _publishConnected(hostId, connectionId);
+        // A previously unassigned recovery or pre-project login now belongs
+        // to a project.
+        final published = <int>{
+          if (result.client != null && cancellationToken.projectName != null)
+            connectionId,
+          ...result.promotedProjectIds,
+        };
+        for (final id in published) {
+          _publishConnected(hostId, id);
         }
         markReused(connectionId);
         return result;
@@ -9465,7 +9627,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         ...state,
         for (final id in ids) id: SshConnectionState.connected,
       };
-      for (final id in ids) {
+      for (final id in {...ids, ...result.promotedProjectIds}) {
         _publishConnected(hostId, id);
       }
       final session = _sshService.getSession(connectionId);

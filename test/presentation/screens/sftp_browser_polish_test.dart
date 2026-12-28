@@ -16,6 +16,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/host_project.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_archive_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
@@ -578,6 +579,78 @@ void main() {
       expect(name, findsNothing);
     });
   }
+
+  testWidgets(
+    'SFTP adding the first project promotes the live pre-project mux session',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final hosts = HostRepository(db, SecretEncryptionService.forTesting());
+      final id = await hosts.insert(
+        HostsCompanion.insert(
+          label: 'Studio',
+          hostname: 'demo.example.com',
+          username: 'demo',
+          remoteMuxBackend: const Value('monkey_mux'),
+          tmuxSessionName: const Value('mobile-app'),
+          tmuxWorkingDirectory: const Value('/src'),
+        ),
+      );
+      final host = (await hosts.getById(id))!;
+      final sftp = _HostSftp(directories: {'$_home/Mobile app'});
+      final ssh = ClosableMockSshClient();
+      when(ssh.sftp).thenAnswer((_) async => sftp);
+      final session =
+          SshSession(
+              connectionId: 7,
+              hostId: id,
+              client: ssh,
+              config: const SshConnectionConfig(
+                hostname: 'demo.example.com',
+                port: 22,
+                username: 'demo',
+              ),
+              connectedHostIdentity: computeOpenHostRestoreIdentity(host),
+              canShareWithProjects: true,
+            )
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'mobile-app';
+      addTearDown(session.close);
+      final container = ProviderContainer(
+        overrides: [
+          activeSessionsProvider.overrideWith(
+            () => TestActiveSessionsNotifier(sessions: [session]),
+          ),
+          monetizationServiceProvider.overrideWithValue(
+            createMockMonetizationService(),
+          ),
+          monetizationStateProvider.overrideWith(
+            (ref) => Stream.value(freeMonetizationState),
+          ),
+          sftpBrowserViewStoreProvider.overrideWithValue(
+            MemorySftpBrowserViewStore(),
+          ),
+          hostRepositoryProvider.overrideWithValue(hosts),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await _pumpBrowser(tester, container, hostId: id);
+      expect(session.project, isNull);
+      await tester.longPress(find.text('Mobile app'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add as project'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+      await tester.pumpAndSettle();
+
+      expect(
+        session.project,
+        const HostProject(name: 'mobile-app', directory: '/src'),
+      );
+      expect(session.projectBackend, RemoteMuxBackend.monkeyMux);
+    },
+  );
 
   testWidgets('filter toggle removes the whole row and reclaims its height', (
     tester,
