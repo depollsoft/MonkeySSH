@@ -207,7 +207,9 @@ if __name__ == '__main__':
         pack(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
         sys.exit()
     if sys.argv[1] == 'overlay':
-        write_go_overlay(Path(sys.argv[2]), Path(sys.argv[3]))
+        write_go_overlay(Path(sys.argv[2]), Path(sys.argv[4]))
+        # The files of the module cache as a proxy, for the build that uses the overlay.
+        print((Path(sys.argv[3]) / 'cache/download').as_uri(), end='')
         sys.exit()
     try:
         checked, _ = verify(Path(sys.argv[1]), sys.argv[2])
