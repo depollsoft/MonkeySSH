@@ -4744,9 +4744,12 @@ void main() {
           extraFlags: any(named: 'extraFlags'),
         ),
       ).thenAnswer((_) async {});
-      when(
-        () => tmuxService.detectInstalledAgentTools(session),
-      ).thenAnswer((_) async => const <AgentLaunchTool>{AgentLaunchTool.codex});
+      when(() => tmuxService.detectInstalledAgentTools(session)).thenAnswer(
+        (_) async => const <AgentLaunchTool>{
+          AgentLaunchTool.codex,
+          AgentLaunchTool.pi,
+        },
+      );
       when(
         () => discoveryService.discoverSessionsStream(
           session,
@@ -4813,7 +4816,10 @@ void main() {
       expect(find.text('Claude Code'), findsNothing);
       await tester.drag(find.text('work · 1 window'), const Offset(0, -120));
       await tester.pump();
-      await tester.tap(find.text('Codex'));
+      await tester.tap(find.text('Pi'));
+      await tester.pumpAndSettle();
+      expect(find.text('Resume codex work'), findsNothing);
+      await tester.tap(find.widgetWithText(ChoiceChip, 'All agents'));
       await tester.pump();
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('Resume codex work'));
