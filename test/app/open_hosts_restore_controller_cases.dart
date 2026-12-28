@@ -156,12 +156,15 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
   void simulateManualAttemptSettled(
     int hostId, {
     bool cancelled = false,
+    bool refused = false,
     bool unreachable = false,
   }) {
     _inFlightHostIds.remove(hostId);
     _attempts[hostId] = ConnectionAttemptStatus(
       hostId: hostId,
-      state: SshConnectionState.error,
+      state: cancelled || refused || unreachable
+          ? SshConnectionState.error
+          : SshConnectionState.connected,
       latestMessage: 'Settled',
       logLines: const ['Settled'],
       cancelled: cancelled,
@@ -931,6 +934,24 @@ void registerOpenHostsRestoreControllerTests() {
         });
       }
 
+      test('gives up when the server refuses a login by hand', () async {
+        final host = await insertHost(label: 'A', hostname: 'a.local');
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        final id = await open(run, host, project: '1' * 64);
+        await open(run, host, project: '2' * 64);
+
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+        run.sessions.simulateDisconnect(host.id, id, explicit: false);
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+        run.sessions.simulateManualAttemptStarted(host.id);
+        run.controller.settleAfterReturn();
+        run.sessions.simulateManualAttemptSettled(host.id, refused: true);
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls, isEmpty);
+      });
+
       test(
         'forgets the lost projects of a host that the user closes',
         () async {
@@ -1160,6 +1181,7 @@ void registerOpenHostsRestoreControllerTests() {
                 ..simulateManualAttemptStarted(host.id)
                 ..simulateManualAttemptSettled(
                   host.id,
+                  refused: reachable,
                   unreachable: !reachable,
                 );
               async.elapse(const Duration(seconds: 15));

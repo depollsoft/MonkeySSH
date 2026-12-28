@@ -451,7 +451,7 @@ class OpenHostsRestoreController {
         // Leaving a terminal cancels its attempt, not the wish to reconnect.
         if ((attempt?.cancelled ?? false)
             ? lost.takenOverByTerminal
-            : _connectedConnectionsByHost.containsKey(hostId)) {
+            : attempt?.state != SshConnectionState.error) {
           _restoreLost(hostId);
         } else if (!(attempt?.unreachable ?? false)) {
           _forgetLost(hostId);
