@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.362"
+	monkeyMuxVersion                  = "0.1.363"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -5241,6 +5241,7 @@ func serveSession(
 	defer signal.Stop(signals)
 	go func() {
 		<-signals
+		acpBridgeHostInterrupted.Store(true)
 		server.close()
 	}()
 	server.startSocketRepublisher()
@@ -6019,7 +6020,20 @@ func newWindowAgentTool(
 }
 
 func (s *muxServer) createWindow(options createWindowOptions) (*muxWindow, error) {
-	return s.createWindowWithStarter(options, s.startWindowWithCellSize)
+	bridgeID := acpWaitWindowBridgeID(options)
+	if bridgeID == "" {
+		return s.createWindowWithStarter(options, s.startWindowWithCellSize)
+	}
+	wait := newAcpWaitWindow()
+	window, err := s.createWindowWithStarter(options, func(*exec.Cmd, int, int) (muxPty, muxProcess, error) {
+		return wait, wait, nil
+	})
+	if err == nil {
+		// Only now: a chat that has already ended closes its window at once,
+		// and clients must hear of the window before they hear it is gone.
+		go wait.run(bridgeID)
+	}
+	return window, err
 }
 
 // startWindowWithCellSize starts a window whose pty already reports the pixel
@@ -7462,6 +7476,12 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 		}
 		return
 	}
+	var replacement *muxWindow
+	if window.closing {
+		// closeWindow stops a native chat first, and the end of the chat can
+		// commit the close here before closeWindow does. Select the same window.
+		replacement = s.replacementWindowForClosedLocked(window)
+	}
 	s.retireWindowLocked(window)
 	if s.recovery != nil && len(s.windows) == 0 {
 		// A native bridge watcher can finish the last close before the
@@ -7489,7 +7509,11 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 				(s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0)
 		s.activeID = ""
 		s.pendingFocusRefreshConn = nil
-		if candidate := s.replacementWindowForClosedLocked(nil); candidate != nil {
+		candidate := replacement
+		if candidate == nil {
+			candidate = s.replacementWindowForClosedLocked(nil)
+		}
+		if candidate != nil {
 			s.activeID = candidate.id
 			s.clearVisibleTerminalAlertsLocked(candidate)
 			s.pendingResizeWidth = 0
@@ -18997,14 +19021,15 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	prevPersistedKey := w.agentSessionPersistedKey
 	prevPersisted := w.agentSessionPersisted
 	// Skip exec'ing `ps` when the foreground process group is unchanged and we
-	// already know its command, rechecking periodically for exec-in-place.
-	needCommandLookup := force ||
+	// already know its command, rechecking periodically for exec-in-place. A
+	// native chat window has no process to look up.
+	needCommandLookup := (bridgeID == "" || pgrp > 0) && (force ||
 		wasInitialRefresh ||
 		pgrp <= 0 ||
 		pgrp != w.foregroundCommandPid ||
 		w.foregroundCommand == "" ||
 		w.lastForegroundCommandRefresh.IsZero() ||
-		now.Sub(w.lastForegroundCommandRefresh) >= processCommandRecheckInterval
+		now.Sub(w.lastForegroundCommandRefresh) >= processCommandRecheckInterval)
 	existingCommand := w.foregroundCommand
 	existingAgent := w.foregroundAgent
 	s.mu.Unlock()

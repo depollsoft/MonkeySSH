@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"time"
 )
@@ -9,6 +10,9 @@ import (
 // be answered when the chat ends. The waiter then asks again, so a missed
 // change costs at most this long.
 const acpStatusHold = 5 * time.Minute
+
+// acpWaitPollInterval is the pause between two status requests of `acp wait`.
+const acpWaitPollInterval = 500 * time.Millisecond
 
 func acpStateEnded(state string) bool {
 	return state == "exited" || state == "stopped" || state == "protocol_error"
@@ -116,20 +120,22 @@ func (b *acpBridge) waitEnded(conn net.Conn, hold time.Duration) {
 // acpWaitStatus returns the status reader for `acp wait`. The first request is
 // answered at once, to introduce the window. Later ones ask the bridge to
 // answer when the chat ends. A bridge from an older helper ignores that and
-// answers at once, which leaves the caller polling it as before.
-func acpWaitStatus() func(string) (acpBridgeInfo, error) {
+// answers at once, which leaves the caller polling it as before. ctx ends a
+// request that is held.
+func acpWaitStatus(ctx context.Context) func(string) (acpBridgeInfo, error) {
 	introduced := false
 	return func(id string) (acpBridgeInfo, error) {
 		if !introduced {
-			info, err := acpBridgeStatus(id)
+			info, err := acpBridgeStatusContext(ctx, id)
 			introduced = err == nil
 			return info, err
 		}
-		conn, err := dialAcpBridge(id)
+		conn, err := dialAcpBridgeContext(ctx, id)
 		if err != nil {
 			return acpBridgeInfo{}, err
 		}
 		defer conn.Close()
+		defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
 		return acpBridgeRequestStatus(conn, acpStatusHold+acpRequestTimeout, true)
 	}
 }

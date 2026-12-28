@@ -771,9 +771,9 @@ func acpWaitCommand(args []string) {
 		acpUsageAndExit()
 	}
 	id := args[0]
-	ticker := time.NewTicker(500 * time.Millisecond)
+	ticker := time.NewTicker(acpWaitPollInterval)
 	defer ticker.Stop()
-	if err := waitForAcpBridge(id, acpWaitStatus(), ticker.C, os.Stdout); err != nil {
+	if err := waitForAcpBridge(id, acpWaitStatus(context.Background()), ticker.C, os.Stdout); err != nil {
 		fatal(err)
 	}
 }
@@ -1659,6 +1659,7 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 	go func() {
 		select {
 		case <-signals:
+			acpBridgeHostInterrupted.Store(true)
 			bridge.stop()
 		case <-bridge.done:
 		}
