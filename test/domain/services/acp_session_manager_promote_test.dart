@@ -100,7 +100,7 @@ class _FakePromoteConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     String? resumeSessionId,
     bool Function()? cancelled,
     MonkeyMuxInstallConfirmation? confirmInstall,

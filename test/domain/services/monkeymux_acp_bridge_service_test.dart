@@ -2182,6 +2182,46 @@ void main() {
     await control.remoteClose();
   });
 
+  test(
+    'project workspace switch during helper setup cancels the start',
+    () async {
+      final session = _sshSession(MockSshClient())
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'api';
+      final mux = _MockMonkeyMuxService();
+      final service = MonkeyMuxAcpBridgeService(
+        installer: _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: '/home/demo/.monkeyssh/monkeymux',
+            platform: 'darwin-arm64',
+            version: 'test',
+          ),
+          onEnsureInstalled: (session) async {
+            session.remoteMuxSessionName = 'docs';
+          },
+        ),
+        monkeyMuxService: mux,
+      );
+      await expectLater(
+        service.start(
+          session: session,
+          providerId: 'builtin:copilot-cli',
+          providerLabel: 'Copilot',
+          launchArgv: const ['copilot', '--acp'],
+          cwd: '/repo',
+        ),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (e) => e.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          ),
+        ),
+      );
+      verifyZeroInteractions(mux);
+    },
+  );
+
   test('maps Cursor keychain lock from active MonkeyMux server', () async {
     final client = MockSshClient();
     final session = _sshSession(client)

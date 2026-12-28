@@ -407,12 +407,12 @@ class _RestartTestConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
     bool Function()? cancelled,
   }) async {
-    startConnections.add(connectionId);
+    startConnections.add(origin?.connectionId);
     events.add('startBridge');
     if (failNextStartBridge) {
       failNextStartBridge = false;
@@ -430,9 +430,9 @@ class _RestartTestConnector
     required int hostId,
     required String providerId,
     required List<String> launchArgv,
-    int? connectionId,
+    AcpWindowOrigin? origin,
   }) async {
-    restartConnections.add(connectionId);
+    restartConnections.add(origin?.connectionId);
     events.add('resolveRestartLaunchArgv');
     resolvedRestartArgvs.add((
       hostId: hostId,
@@ -449,9 +449,9 @@ class _RestartTestConnector
   @override
   Future<bool> supportsInPlaceBridgeReplacement(
     int hostId, {
-    int? connectionId,
+    AcpWindowOrigin? origin,
   }) async {
-    restartConnections.add(connectionId);
+    restartConnections.add(origin?.connectionId);
     return inPlaceSupported;
   }
 
@@ -460,10 +460,10 @@ class _RestartTestConnector
   @override
   Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
     int hostId, {
-    int? connectionId,
+    AcpWindowOrigin? origin,
     String? cwd,
   }) async {
-    restartConnections.add(connectionId);
+    restartConnections.add(origin?.connectionId);
     if (!returnLegacyGuard) return null;
     events.add('acquireLegacyGuard');
     final hook = onAcquireLegacyRestartWorkspaceGuard;
@@ -484,12 +484,12 @@ class _RestartTestConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
     String? resumeSessionId,
   }) async {
-    restartConnections.add(connectionId);
+    restartConnections.add(origin?.connectionId);
     events.add('replaceBridge');
     replacedBridges.add(replaceBridgeId);
     replacedArgvs.add(List<String>.of(launchArgv));
@@ -1834,6 +1834,50 @@ void main() {
       );
     });
 
+    for (final duringGuard in [false, true]) {
+      test(
+        'project workspace switch refuses a legacy restart (duringGuard=$duringGuard)',
+        () async {
+          var name = 'api';
+          final connector = _RestartTestConnector(inPlaceSupported: false);
+          final manager = AcpSessionManager(
+            connector: connector,
+            windowOrigin: (id) => (
+              connectionId: id,
+              backend: RemoteMuxBackend.monkeyMux,
+              workspace: name,
+            ),
+            recentSessions: _MemoryRecentSessions(),
+            isProUnlocked: () => true,
+          );
+          addTearDown(manager.dispose);
+          final started = await manager.startNewSession(
+            hostId: 1,
+            connectionId: 22,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/work',
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+          if (duringGuard) {
+            connector.onAcquireLegacyRestartWorkspaceGuard = (_, _) async {
+              name = 'docs';
+            };
+          } else {
+            name = 'docs';
+          }
+          expect(
+            await manager.restartSession(key),
+            isA<AcpSessionLaunchFailed>(),
+          );
+          expect(connector.stoppedBridges, isEmpty);
+          expect(connector.startConnections, [22]);
+          if (!duringGuard) {
+            expect(connector.events, isNot(contains('acquireLegacyGuard')));
+          }
+        },
+      );
+    }
+
     for (final inPlace in [false, true]) {
       for (final afterSignIn in [false, true]) {
         test(
@@ -2494,7 +2538,7 @@ void main() {
       final releaseOnSuccess = await connector
           .acquireLegacyRestartWorkspaceGuard(
             7,
-            connectionId: 42,
+            origin: acpWindowOrigin(session),
             cwd: '/srv/app',
           );
       expect(releaseOnSuccess, isNotNull);

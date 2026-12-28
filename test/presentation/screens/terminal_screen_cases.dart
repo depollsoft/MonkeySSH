@@ -15809,6 +15809,10 @@ void registerTerminalScreenTests({
           expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
           expect(acpManager.reconnects, isNotEmpty);
           expect(acpManager.reconnects.single.bridgeId, bridgeId);
+          expect(
+            acpManager.reconnectConnectionIds.single,
+            session.connectionId,
+          );
 
           expect(
             session.activeNativeAcpPreviewSnapshot?.lines.single.text,

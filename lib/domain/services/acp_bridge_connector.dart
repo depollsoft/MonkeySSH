@@ -4,6 +4,7 @@ import '../models/acp_provider.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/host_agent_features.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import '../models/remote_multiplexer.dart';
 import '../models/terminal_chat_bridge.dart';
 import 'acp_client.dart';
 import 'acp_client_capability_service.dart';
@@ -279,13 +280,28 @@ final class AcpBridgeSession {
   Future<void> close() => _closeFuture ??= _onClose();
 }
 
+/// The logical connection and workspace a window was opened on. A terminal
+/// can switch workspaces without changing its connection ID.
+typedef AcpWindowOrigin = ({
+  int connectionId,
+  RemoteMuxBackend? backend,
+  String? workspace,
+});
+
+/// Captures the workspace at the time of a terminal action.
+AcpWindowOrigin acpWindowOrigin(SshSession session) => (
+  connectionId: session.connectionId,
+  backend: session.remoteMuxBackend,
+  workspace: session.remoteMuxSessionName,
+);
+
 /// Abstraction over remote bridge lifecycle and ACP client construction.
 ///
 /// The session manager depends only on this contract so it can be tested with
 /// in-memory fakes and never has to construct an [SshSession] directly.
 abstract interface class AcpBridgeConnector {
   /// Starts a new persistent provider bridge on [hostId] and returns its
-  /// opaque identifier. If [connectionId] is specified the new window must
+  /// opaque identifier. If [origin] is specified the new window must
   /// belong to that connection's workspace, even on a shared SSH transport.
   ///
   /// [resumeSessionId] names the session the agent is started to load. When
@@ -297,7 +313,7 @@ abstract interface class AcpBridgeConnector {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
     bool Function()? cancelled,
@@ -381,14 +397,14 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
     required int hostId,
     required String providerId,
     required List<String> launchArgv,
-    int? connectionId,
+    AcpWindowOrigin? origin,
   });
 
   /// Whether [hostId]'s active MonkeyMux workspace supports atomic in-place
   /// bridge replacement.
   Future<bool> supportsInPlaceBridgeReplacement(
     int hostId, {
-    int? connectionId,
+    AcpWindowOrigin? origin,
   });
 
   /// Keeps [hostId]'s active MonkeyMux workspace alive across a legacy
@@ -399,7 +415,7 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
   /// or `null` when no MonkeyMux workspace is attached for [hostId].
   Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
     int hostId, {
-    int? connectionId,
+    AcpWindowOrigin? origin,
     String? cwd,
   });
 
@@ -418,7 +434,7 @@ abstract interface class AcpInPlaceBridgeReplacementConnector {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
     String? resumeSessionId,
@@ -589,7 +605,12 @@ final class MonkeyMuxAcpBridgeConnector
     );
   }
 
-  Future<SshSession> _launchSession(int hostId, int? connectionId) async {
+  Future<SshSession> _launchSession(
+    int hostId, {
+    AcpWindowOrigin? origin,
+    int? promotionConnectionId,
+  }) async {
+    final connectionId = origin?.connectionId ?? promotionConnectionId;
     if (connectionId == null) return _sessionResolver(hostId);
     final session = _connectionSessionResolver == null
         ? await _sessionResolver(hostId)
@@ -602,7 +623,18 @@ final class MonkeyMuxAcpBridgeConnector
         'The originating MonkeyMux workspace connection is no longer active.',
       );
     }
+    _checkOrigin(session, origin);
     return session;
+  }
+
+  void _checkOrigin(SshSession session, AcpWindowOrigin? origin) {
+    if (origin != null &&
+        (session.isClosing || acpWindowOrigin(session) != origin)) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'The originating MonkeyMux workspace connection is no longer active.',
+      );
+    }
   }
 
   @override
@@ -612,12 +644,12 @@ final class MonkeyMuxAcpBridgeConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
     bool Function()? cancelled,
   }) async {
-    final session = await _launchSession(hostId, connectionId);
+    final session = await _launchSession(hostId, origin: origin);
     // Restoring an expired bridge can supply the default command without
     // going through the new-window executable picker.
     final builtin = acpBuiltinProviderForId(providerId);
@@ -634,6 +666,7 @@ final class MonkeyMuxAcpBridgeConnector
             ...launchArgv.skip(1),
           ]
         : launchArgv;
+    _checkOrigin(session, origin);
     return _bridgeService.start(
       session: session,
       providerId: providerId,
@@ -652,9 +685,9 @@ final class MonkeyMuxAcpBridgeConnector
     required int hostId,
     required String providerId,
     required List<String> launchArgv,
-    int? connectionId,
+    AcpWindowOrigin? origin,
   }) async {
-    final session = await _launchSession(hostId, connectionId);
+    final session = await _launchSession(hostId, origin: origin);
     final builtin = acpBuiltinProviderForId(providerId);
     if (builtin == null) {
       invalidateAcpRemoteExecutables(session);
@@ -671,12 +704,12 @@ final class MonkeyMuxAcpBridgeConnector
   @override
   Future<bool> supportsInPlaceBridgeReplacement(
     int hostId, {
-    int? connectionId,
+    AcpWindowOrigin? origin,
   }) async {
     final monkeyMux = _monkeyMux;
     if (monkeyMux == null) return false;
     try {
-      final session = await _launchSession(hostId, connectionId);
+      final session = await _launchSession(hostId, origin: origin);
       final sessionName = MonkeyMuxService.workspaceName(session);
       if (sessionName == null) return false;
       return monkeyMux.supportsWindowRestart(session, sessionName);
@@ -688,12 +721,12 @@ final class MonkeyMuxAcpBridgeConnector
   @override
   Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
     int hostId, {
-    int? connectionId,
+    AcpWindowOrigin? origin,
     String? cwd,
   }) async {
     final monkeyMux = _monkeyMux;
     if (monkeyMux == null) return null;
-    final session = await _launchSession(hostId, connectionId);
+    final session = await _launchSession(hostId, origin: origin);
     final sessionName = MonkeyMuxService.workspaceName(session);
     if (sessionName == null) return null;
     final keepAliveWindow = await monkeyMux.createTemporaryWindow(
@@ -710,7 +743,7 @@ final class MonkeyMuxAcpBridgeConnector
       if (released) return;
       released = true;
       try {
-        final currentSession = await _launchSession(hostId, connectionId);
+        final currentSession = await _launchSession(hostId, origin: origin);
         if (MonkeyMuxService.workspaceName(currentSession) != sessionName) {
           return;
         }
@@ -746,12 +779,12 @@ final class MonkeyMuxAcpBridgeConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
     String? resumeSessionId,
   }) async {
-    final session = await _launchSession(hostId, connectionId);
+    final session = await _launchSession(hostId, origin: origin);
     if (_monkeyMux == null || MonkeyMuxService.workspaceName(session) == null) {
       throw const MonkeyMuxAcpBridgeException(
         MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
@@ -768,6 +801,7 @@ final class MonkeyMuxAcpBridgeConnector
             monkeyMux: _monkeyMux,
           )
         : launchArgv;
+    _checkOrigin(session, origin);
     return _bridgeService.start(
       session: session,
       providerId: providerId,
@@ -792,7 +826,10 @@ final class MonkeyMuxAcpBridgeConnector
     int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
-    final session = await _launchSession(hostId, connectionId);
+    final session = await _launchSession(
+      hostId,
+      promotionConnectionId: connectionId,
+    );
     final builtin = acpBuiltinProviderForId(providerId);
     final command =
         builtin != null &&

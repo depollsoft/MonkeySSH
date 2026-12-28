@@ -368,7 +368,7 @@ final class _FakeConnector implements AcpBridgeConnector {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
     bool Function()? cancelled,

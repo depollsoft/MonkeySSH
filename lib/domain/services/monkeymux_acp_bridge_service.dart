@@ -1137,6 +1137,7 @@ final class MonkeyMuxAcpBridgeService {
     String? resumeSessionId,
     bool Function()? cancelled,
   }) async {
+    final workspace = MonkeyMuxService.workspaceName(session);
     final resumeSession = _resumeSessionArgument(resumeSessionId);
     _validateLaunch(providerId, providerLabel, cwd);
     if (replaceBridgeId != null) {
@@ -1192,6 +1193,14 @@ final class MonkeyMuxAcpBridgeService {
       final policy = orchestratorMcpHandshake != null && replaceBridgeId == null
           ? await acquirePolicy()
           : (enabled: orchestratorMcp, unverified: false);
+      // Installing the helper or acquiring policy can outlive an attachment.
+      // Never start a replacement on the workspace the terminal switched to.
+      if (MonkeyMuxService.workspaceName(session) != workspace) {
+        throw const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          'The active MonkeyMux workspace changed during setup.',
+        );
+      }
       final message = await _runStartHelper(
         session,
         installation,

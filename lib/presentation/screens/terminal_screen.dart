@@ -12613,6 +12613,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (sessionName == null) return;
     final manager = ref.read(acpSessionManagerProvider);
     if (tracked != null && tracked.isLive) {
+      manager.bindWindowConnection(tracked.key, sshSession.connectionId);
       if (tracked.status == AcpConnectionStatus.reconnecting) {
         manager.retryReconnect(tracked.key);
       }
@@ -12765,6 +12766,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       bool afterSignIn = false,
     }) => manager.reconnectSession(
       hostId: sshSession.hostId,
+      connectionId: sshSession.connectionId,
       providerId: providerId,
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,

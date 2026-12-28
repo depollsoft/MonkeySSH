@@ -173,7 +173,11 @@ void registerDomainServicesAcpBridgeConnectorTests() {
       await expectLater(
         connector.startBridge(
           hostId: 42,
-          connectionId: 22,
+          origin: (
+            connectionId: 22,
+            backend: RemoteMuxBackend.monkeyMux,
+            workspace: 'api',
+          ),
           providerId: AcpBuiltinProviderIds.copilotCli,
           providerLabel: 'Copilot',
           launchArgv: ['copilot', '--acp'],

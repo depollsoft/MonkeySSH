@@ -1016,6 +1016,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   /// Outcomes of deferred Continue handoffs in the test.
   final resumeDecisions = <bool>[];
+  final reconnectConnectionIds = <int?>[];
 
   @override
   Future<AcpSessionLaunchResult> reconnectSession({
@@ -1024,6 +1025,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     required String bridgeId,
     required String acpSessionId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -1041,6 +1043,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool Function()? stillWanted,
   }) async {
+    reconnectConnectionIds.add(connectionId);
     reconnectPermissionPolicies.add(
       permissionPolicy ??
           (autoApprovePermissions
