@@ -8,7 +8,6 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
@@ -363,8 +362,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   ({String path, Route<Object?> route})? _folderPreview;
   List<SftpName> _files = [];
 
-  /// A name as tall as any of [_files], or null when that isn't known.
-  String? _tallestName;
+  /// Names as tall as any folder's and any file's in [_files], null where that
+  /// isn't known.
+  ({String? folder, String? file}) _tallestNames = (folder: null, file: null);
+
+  /// Counts the times the user scrolled the list, which ends a search for the
+  /// highlighted file.
+  int _userScrolls = 0;
   bool _isLoading = true;
 
   /// A refresh of the directory on screen is in flight; its rows stay up.
@@ -863,7 +867,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         // according to `_viewSettings`, avoiding a redundant O(N log N) pass.
         _files = items
           ..removeWhere((e) => e.filename == '.' || e.filename == '..');
-        _tallestName = tallestSftpName(_files);
+        _tallestNames = (
+          folder: tallestSftpName(_files.where((e) => e.attr.isDirectory)),
+          file: tallestSftpName(_files.where((e) => !e.attr.isDirectory)),
+        );
         if (nextHistory != null) {
           _pathHistory
             ..clear()
@@ -1563,9 +1570,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     unawaited(_openFallbackDirectory(preferredPath: _currentPath));
   }
 
-  void _queueScrollHighlightedFileIntoView({int attempt = 0}) {
+  void _queueScrollHighlightedFileIntoView({int steps = 30}) {
+    final userScrolls = _userScrolls;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
+          userScrolls != _userScrolls ||
           _highlightedDirectoryPath != _currentPath ||
           _highlightedFileName == null ||
           !_fileListScrollController.hasClients) {
@@ -1593,13 +1602,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         maxScrollExtent: position.maxScrollExtent,
       );
       if (!row.exact) {
-        // Go where the row should be and look again from there, unless the
-        // user scrolls away. Each step leaves fewer rows to guess at.
-        if (attempt == 0 ||
-            attempt < 30 &&
-                position.userScrollDirection == ScrollDirection.idle) {
+        // Go where the row should be and look again from there. Each step
+        // leaves fewer rows to guess at.
+        if (steps > 0) {
           position.jumpTo(targetOffset);
-          _queueScrollHighlightedFileIntoView(attempt: attempt + 1);
+          _queueScrollHighlightedFileIntoView(steps: steps - 1);
           WidgetsBinding.instance.ensureVisualUpdate();
         }
         return;
@@ -2227,6 +2234,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       child: MeasuredRowList(
         key: _fileListKey,
         controller: _fileListScrollController,
+        onUserScroll: () => _userScrolls++,
         bottomPadding: _fileListBottomPadding,
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         runs: [
@@ -2310,7 +2318,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   /// A row as tall as the tallest of its kind in this folder. Rows only differ
   /// by the fonts of their names.
   Widget? _prototypeRow({required bool isDirectory}) {
-    final name = _tallestName;
+    final name = isDirectory ? _tallestNames.folder : _tallestNames.file;
     if (name == null) return null;
     return _FileListTile(
       file: SftpName(

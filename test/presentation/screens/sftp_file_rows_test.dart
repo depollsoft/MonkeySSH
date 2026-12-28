@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -71,6 +72,7 @@ Future<void> _open(
   bool showHidden = true,
   RemoteCommandRunner? runner,
   ThemeData? theme,
+  bool settle = true,
 }) async {
   _resize(tester, size, textScale: textScale);
   addTearDown(tester.view.reset);
@@ -120,7 +122,7 @@ Future<void> _open(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) await tester.pumpAndSettle();
 }
 
 /// The browser saves its filter a moment after the last change.
@@ -420,6 +422,44 @@ void main() {
         }
       });
     }
+
+    testWidgets('files a picker refuses, unless the user scrolls first', (
+      tester,
+    ) async {
+      await _open(
+        tester,
+        _host(files: 2000),
+        path: '$_home/${_fileName(1700)}',
+        constraints: RemoteFilePickerConstraints(
+          selectionAvailability: (file) =>
+              file.remotePath.compareTo('$_home/${_fileName(1000)}') < 0
+              ? null
+              : 'This file is too large to attach, so it is only listed here '
+                    'to say why it cannot be picked.',
+        ),
+        settle: false,
+      );
+      for (var i = 0; i < 100; i++) {
+        await tester.pump(const Duration(milliseconds: 10));
+        if (_list.evaluate().isNotEmpty && _position(tester).pixels > 0) break;
+      }
+      // The first guess falls short, and the next frame would go on.
+      expect(_position(tester).pixels, greaterThan(0));
+      expect(
+        _rows(tester).map((row) => row.name),
+        isNot(contains(_fileName(1700))),
+      );
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: tester.getCenter(_list),
+          scrollDelta: const Offset(0, -300),
+        ),
+      );
+      final place = _position(tester).pixels;
+      await tester.pumpAndSettle();
+      expect(_position(tester).pixels, place);
+      await _close(tester);
+    });
 
     testWidgets('names with too many characters to measure', (tester) async {
       final names = [
@@ -879,6 +919,46 @@ void main() {
       }
     });
 
+    // Without a line height, which hides the difference between these two
+    // fonts, though not between all.
+    final theme = FluttyTheme.dark.copyWith(
+      listTileTheme: FluttyTheme.dark.listTileTheme.copyWith(
+        titleTextStyle: const TextStyle(
+          inherit: false,
+          textBaseline: TextBaseline.alphabetic,
+          fontFamilyFallback: ['Taller Script'],
+        ),
+      ),
+    );
+    // So many characters that each row keeps a height of its own.
+    final many = String.fromCharCodes([
+      for (var i = 0; i < 300; i++) 0x4e00 + i,
+    ]);
+
+    testWidgets('a marked file is in view below folders of many heights', (
+      tester,
+    ) async {
+      final server = _host(folders: 0, files: 300, more: ['archive.zip']);
+      server.directories.addAll([
+        '$_home/$many',
+        for (var i = 0; i < 600; i++)
+          '$_home/${i < 300 ? 'a-plain' : 'b-∀'}-$i',
+      ]);
+      for (final file in [0, 200]) {
+        await _open(
+          tester,
+          server,
+          textScale: 3,
+          theme: theme,
+          path: '$_home/${_fileName(file)}',
+        );
+        await tester.tap(findTooltip('Close editor'));
+        await tester.pumpAndSettle();
+        _expectMarkedInView(tester, _fileName(file));
+        await _close(tester);
+      }
+    });
+
     testWidgets('every row is as tall as it wants to be', (tester) async {
       const latin = [
         'plain',
@@ -889,11 +969,6 @@ void main() {
       // Inter has the first, but not its neighbor in Unicode.
       const neighbors = ['a-∂', 'b-∀'];
       final heights = <double>{};
-      // So many that each row keeps a height of its own.
-      final many = String.fromCharCodes([
-        for (var i = 0; i < 300; i++) 0x4e00 + i,
-      ]);
-
       for (final (names, sameAsAlone) in [
         (latin, true),
         (latin + other, false),
@@ -909,17 +984,7 @@ void main() {
               server,
               size: Size(width, 3000),
               textScale: scale,
-              // Without a line height, which hides the difference between
-              // these two fonts, though not between all.
-              theme: FluttyTheme.dark.copyWith(
-                listTileTheme: FluttyTheme.dark.listTileTheme.copyWith(
-                  titleTextStyle: const TextStyle(
-                    inherit: false,
-                    textBaseline: TextBaseline.alphabetic,
-                    fontFamilyFallback: ['Taller Script'],
-                  ),
-                ),
-              ),
+              theme: theme,
             );
             for (final selecting in [false, true]) {
               if (selecting) await _startSelecting(tester);

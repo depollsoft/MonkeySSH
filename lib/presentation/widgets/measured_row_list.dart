@@ -22,6 +22,7 @@ class MeasuredRowList extends StatefulWidget {
     required this.controller,
     required this.runs,
     required this.itemBuilder,
+    this.onUserScroll,
     this.bottomPadding = 0,
     this.keyboardDismissBehavior,
     super.key,
@@ -36,6 +37,9 @@ class MeasuredRowList extends StatefulWidget {
 
   /// Builds the row at an index that counts through all [runs].
   final IndexedWidgetBuilder itemBuilder;
+
+  /// Called when the user, not the app, starts to scroll or turns around.
+  final VoidCallback? onUserScroll;
 
   /// Space below the last row.
   final double bottomPadding;
@@ -54,6 +58,7 @@ class MeasuredRowListState extends State<MeasuredRowList> {
   /// Where row [index] is, or null before the first layout.
   RowPlace? placeOf(int index) {
     var top = 0.0;
+    var exact = true;
     var row = index;
     for (final (i, run) in widget.runs.indexed) {
       final sliver = _slivers[i].currentContext?.findRenderObject();
@@ -61,24 +66,29 @@ class MeasuredRowListState extends State<MeasuredRowList> {
       if (row >= run.count) {
         row -= run.count;
         top += sliver.geometry!.scrollExtent;
+        if (sliver is RenderSliverMultiBoxAdaptor && run.count > 0) {
+          // Its extent is a guess until its last row is built.
+          final last = sliver.lastChild;
+          exact &= last != null && sliver.indexOf(last) == run.count - 1;
+        }
         continue;
       }
       if (sliver is _RenderSteadyRows) {
         final height = sliver.rowHeight;
         if (height == null) return null;
-        return (top: top + row * height, height: height, exact: true);
+        return (top: top + row * height, height: height, exact: exact);
       }
-      return _placeIn(sliver as RenderSliverMultiBoxAdaptor, run, row, top);
+      final place = _placeIn(sliver as RenderSliverMultiBoxAdaptor, run, row);
+      return (
+        top: top + place.top,
+        height: place.height,
+        exact: exact && place.exact,
+      );
     }
     return null;
   }
 
-  RowPlace _placeIn(
-    RenderSliverMultiBoxAdaptor rows,
-    RowRun run,
-    int row,
-    double top,
-  ) {
+  RowPlace _placeIn(RenderSliverMultiBoxAdaptor rows, RowRun run, int row) {
     // Count from the nearest row that is built, at the average height.
     final height = rows.geometry!.scrollExtent / run.count;
     var nearest = 0;
@@ -91,14 +101,12 @@ class MeasuredRowListState extends State<MeasuredRowList> {
       nearest = rows.indexOf(child);
       start = rows.childScrollOffset(child)!;
       if (nearest == row) {
-        // The rows above this run are all known once it is near the screen.
-        final exact = rows.geometry!.cacheExtent > 0;
-        return (top: top + start, height: child.size.height, exact: exact);
+        return (top: start, height: child.size.height, exact: true);
       }
       if (nearest > row) break;
     }
     return (
-      top: top + start + (row - nearest) * height,
+      top: start + (row - nearest) * height,
       height: height,
       exact: false,
     );
@@ -129,16 +137,24 @@ class MeasuredRowListState extends State<MeasuredRowList> {
       });
       count += run.count;
     }
-    return CustomScrollView(
-      controller: widget.controller,
-      keyboardDismissBehavior: widget.keyboardDismissBehavior,
-      semanticChildCount: count,
-      // A screen reader is told the first row on screen in this order.
-      paintOrder: SliverPaintOrder.lastIsTop,
-      slivers: [
-        ...slivers,
-        SliverPadding(padding: EdgeInsets.only(bottom: widget.bottomPadding)),
-      ],
+    return NotificationListener<UserScrollNotification>(
+      onNotification: (scroll) {
+        if (scroll.direction != ScrollDirection.idle) {
+          widget.onUserScroll?.call();
+        }
+        return false;
+      },
+      child: CustomScrollView(
+        controller: widget.controller,
+        keyboardDismissBehavior: widget.keyboardDismissBehavior,
+        semanticChildCount: count,
+        // A screen reader is told the first row on screen in this order.
+        paintOrder: SliverPaintOrder.lastIsTop,
+        slivers: [
+          ...slivers,
+          SliverPadding(padding: EdgeInsets.only(bottom: widget.bottomPadding)),
+        ],
+      ),
     );
   }
 }
