@@ -1568,6 +1568,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _wasBackgrounded = false;
   bool _connectionLostWhileBackgrounded = false;
 
+  /// The [_connectGeneration] that waits before it tries to reach the host
+  /// again.
+  int? _waitingConnectGeneration;
+
   /// Whether this screen's session ended through [_disconnect] rather than
   /// a dropped connection or an error.
   bool _sessionEndedCleanly = false;
@@ -4634,14 +4638,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted || connectGeneration != _connectGeneration) return;
 
       if (!result.success || result.connectionId == null) {
-        if (result.unreachable && pendingRetries.isNotEmpty) {
-          await Future<void>.delayed(pendingRetries.removeAt(0));
-          if (!isCurrentConnect()) return;
-          if (!_wasBackgrounded) continue;
-          // Nobody is waiting for it. Coming back starts over.
-          _connectionLostWhileBackgrounded = true;
-          setState(() => _isConnecting = false);
-          return;
+        if (result.unreachable && retryDelays.isNotEmpty) {
+          if (_wasBackgrounded) {
+            _reconnectOnReturn();
+            return;
+          }
+          if (pendingRetries.isNotEmpty) {
+            _waitingConnectGeneration = connectGeneration;
+            await Future<void>.delayed(pendingRetries.removeAt(0));
+            if (!isCurrentConnect()) return;
+            _waitingConnectGeneration = null;
+            continue;
+          }
         }
         setState(() {
           _isConnecting = false;
@@ -15042,6 +15050,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
+  /// Ends the attempts to reconnect, as nobody is waiting for them. Coming back
+  /// to the app starts over.
+  void _reconnectOnReturn() {
+    _connectGeneration++;
+    _connectionLostWhileBackgrounded = true;
+    setState(() => _isConnecting = false);
+  }
+
   /// Reconnects a terminal whose connection was lost while the app was away.
   void _reconnectAfterReturn() {
     if (widget.shareId == null || _shareHandoff?.isCurrent?.call() == true) {
@@ -15486,6 +15502,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _restoreKeyboardAfterAppResume =
           _restoreKeyboardAfterAppResume || shouldRestoreKeyboard;
       _wasBackgrounded = true;
+      if (_waitingConnectGeneration == _connectGeneration &&
+          !_connectionCancelled) {
+        _reconnectOnReturn();
+      }
       _monkeyMuxResizeRedrawFollowUpTimer?.cancel();
       _monkeyMuxResizeRedrawFollowUpTimer = null;
       _stopSharedClipboardSync(leavingApp: true);

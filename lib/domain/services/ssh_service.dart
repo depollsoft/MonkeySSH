@@ -1764,6 +1764,7 @@ class ConnectionAttemptStatus {
     required this.logLines,
     this.cancelRequested = false,
     this.cancelled = false,
+    this.unreachable = false,
   });
 
   /// The host currently being connected.
@@ -1783,6 +1784,9 @@ class ConnectionAttemptStatus {
 
   /// Whether the attempt finished because the user cancelled it.
   final bool cancelled;
+
+  /// Whether the attempt failed as [SshConnectionResult.unreachable] says.
+  final bool unreachable;
 
   /// Whether a cancellation request is still being wound down.
   bool get isCancelling => cancelRequested && !cancelled && isInProgress;
@@ -3373,7 +3377,8 @@ class SshService {
         unreachable:
             e is SocketException ||
             e is TimeoutException ||
-            e is SSHSocketError,
+            e is SSHSocketError ||
+            (e is SSHAuthAbortError && _isDroppedConnection(e)),
       );
     } finally {
       authGate?.forgetTypedPassword();
@@ -9757,6 +9762,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
           message: result.error ?? 'Connection failed',
         ),
         owner: cancellationToken,
+        unreachable: result.unreachable,
       );
       unawaited(
         telemetry.logConnectionFailed(
@@ -11054,6 +11060,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     bool resetLog = false,
     bool? cancelRequested,
     bool cancelled = false,
+    bool unreachable = false,
     SshConnectionCancellationToken? owner,
   }) {
     if (owner != null &&
@@ -11077,6 +11084,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       cancelRequested:
           cancelRequested ?? (existing?.cancelRequested ?? false) || cancelled,
       cancelled: cancelled,
+      unreachable: unreachable,
     );
     DiagnosticsLogService.instance.info(
       'ssh.active',

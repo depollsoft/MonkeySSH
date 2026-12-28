@@ -11322,6 +11322,43 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(sentPasswords, ['late-secret']);
     });
 
+    for (final (label, reason, unreachable) in [
+      ('the connection drops', null, true),
+      ('the socket fails', SSHSocketError('reset'), true),
+      (
+        'the server gives a reason',
+        SSHDisconnectError(2, 'Too many authentication failures'),
+        false,
+      ),
+      ('the host key is rejected', SSHHostkeyError('Mismatch'), false),
+    ]) {
+      test(
+        'while signing in, unreachable is $unreachable when $label',
+        () async {
+          Future<void> fail(
+            SSHPasswordRequestHandler? _,
+            SSHUserInfoRequestHandler? _,
+          ) => Future<void>.error(
+            SSHAuthAbortError(
+              'Connection closed before authentication',
+              reason,
+            ),
+          );
+          final fixture = await _ReconnectFixture.create(steps: [fail, fail]);
+          final result = await fixture.service.connect(
+            const SshConnectionConfig(
+              hostname: 'reconnect.example.com',
+              port: 22,
+              username: 'tester',
+              password: 'stored-pass',
+            ),
+          );
+          expect(result.success, isFalse);
+          expect(result.unreachable, unreachable);
+        },
+      );
+    }
+
     test('reconnects a host with a stored password', () async {
       final sentPasswords = <String?>[];
       final fixture = await _ReconnectFixture.create(

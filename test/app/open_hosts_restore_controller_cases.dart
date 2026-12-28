@@ -153,7 +153,11 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
     _emit(ActiveSessionAttemptStartedEvent(hostId: hostId, owner: owner));
   }
 
-  void simulateManualAttemptSettled(int hostId, {bool cancelled = false}) {
+  void simulateManualAttemptSettled(
+    int hostId, {
+    bool cancelled = false,
+    bool unreachable = false,
+  }) {
     _inFlightHostIds.remove(hostId);
     _attempts[hostId] = ConnectionAttemptStatus(
       hostId: hostId,
@@ -161,6 +165,7 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
       latestMessage: 'Settled',
       logLines: const ['Settled'],
       cancelled: cancelled,
+      unreachable: unreachable,
     );
     _emit(ActiveSessionAttemptSettledEvent(hostId: hostId));
   }
@@ -853,6 +858,57 @@ void registerOpenHostsRestoreControllerTests() {
         expect(run.sessions.connectCalls.map((call) => call.hostId), [host.id]);
       });
 
+      test('waits for the check of every return', () async {
+        final host = await insertHost(label: 'A', hostname: 'a.local');
+        final run = createHarness(initialAuth: AuthState.unlocked);
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        final id = await open(run, host);
+
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+        run.sessions.simulateDisconnect(host.id, id, explicit: false);
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+        run.auth.authState = AuthState.locked;
+        run.controller
+          ..settleAfterReturn()
+          ..handleLifecycleStateChanged(AppLifecycleState.paused)
+          ..handleLifecycleStateChanged(AppLifecycleState.resumed);
+        run.auth.authState = AuthState.unlocked;
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls, isEmpty);
+
+        run.controller.settleAfterReturn();
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls.map((call) => call.hostId), [host.id]);
+      });
+
+      test('reconnects although a login to the old address is left', () async {
+        final host = await insertHost(label: 'A', hostname: 'old.local');
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        await open(run, host);
+        final edited = host.copyWith(hostname: 'new.local');
+        await hostRepo.update(edited);
+        final id = await open(run, edited);
+
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+        run.sessions.simulateDisconnect(host.id, id, explicit: false);
+        run.controller
+          ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+          ..settleAfterReturn();
+        await run.controller.flushForTesting();
+        expect(
+          run
+              .sessions
+              .connectCalls
+              .single
+              .cancellationToken!
+              .expectedHostIdentity,
+          openHostRestoreIdentity(edited),
+        );
+      });
+
       test(
         'leaves a connection to its open terminal until that closes',
         () async {
@@ -1041,6 +1097,26 @@ void registerOpenHostsRestoreControllerTests() {
           expect(attempts, [0, 3, 13, 120, 123]);
         });
       });
+
+      for (final reachable in [true, false]) {
+        test(
+          'after a login by hand that ${reachable ? 'was refused, leaves it' : 'could not reach it, tries again'}',
+          () {
+            retrying((async, host, attempts, run) {
+              async.elapse(const Duration(seconds: 1));
+              expect(attempts, [0]);
+              run.sessions
+                ..simulateManualAttemptStarted(host.id)
+                ..simulateManualAttemptSettled(
+                  host.id,
+                  unreachable: !reachable,
+                );
+              async.elapse(const Duration(seconds: 15));
+              expect(attempts, reachable ? [0] : [0, 11]);
+            });
+          },
+        );
+      }
 
       test('does not repeat a failure that would happen again', () {
         retrying(

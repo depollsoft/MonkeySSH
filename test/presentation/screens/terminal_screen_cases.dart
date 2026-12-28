@@ -29510,6 +29510,53 @@ void registerTerminalScreenTests({
           expect(find.byType(MonkeyTerminalView), findsOneWidget);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+        testWidgets('a return during a pause starts over', (tester) async {
+          const unreachable = SshConnectionResult(
+            success: false,
+            unreachable: true,
+          );
+          final sessions = await comeBack(tester);
+          sessions.connectFailures.addAll([
+            for (var i = 0; i < 7; i++) unreachable,
+          ]);
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          for (final seconds in [0, 3, 10, 30]) {
+            await tester.pump(Duration(seconds: seconds));
+            await tester.pump();
+          }
+          expect(sessions.connectForceNewValues, hasLength(4));
+
+          void go(List<AppLifecycleState> states) =>
+              states.forEach(tester.binding.handleAppLifecycleStateChanged);
+          go([
+            AppLifecycleState.inactive,
+            AppLifecycleState.hidden,
+            AppLifecycleState.paused,
+          ]);
+          await tester.pump(const Duration(seconds: 2));
+          expect(sessions.connectForceNewValues, hasLength(4));
+          go([
+            AppLifecycleState.hidden,
+            AppLifecycleState.inactive,
+            AppLifecycleState.resumed,
+          ]);
+          await tester.pump();
+          await tester.pump();
+          expect(sessions.connectForceNewValues, hasLength(5));
+          for (final seconds in [3, 10, 30]) {
+            await tester.pump(Duration(seconds: seconds));
+            await tester.pump();
+          }
+          expect(sessions.connectForceNewValues, hasLength(8));
+          await _settle(tester);
+          expect(find.byType(MonkeyTerminalView), findsOneWidget);
+          await tester.pump(const Duration(minutes: 1));
+          expect(sessions.connectForceNewValues, hasLength(8));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
         testWidgets('Cancel ends the attempts and gives the connection up', (
           tester,
         ) async {

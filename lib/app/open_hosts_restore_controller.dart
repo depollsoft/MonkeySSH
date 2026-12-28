@@ -257,11 +257,13 @@ class OpenHostsRestoreController {
     }
   }
 
-  /// Nothing new starts off screen. Coming back begins a new round.
+  /// Nothing new starts off screen. Coming back begins a new round, once
+  /// [settleAfterReturn] says that the surviving connections were checked.
   void _pauseRetries() {
     _isOffScreen = true;
     for (final lost in _lost.values) {
       lost
+        ..ready = false
         ..retry?.cancel()
         ..retry = null
         ..failures = 0;
@@ -440,14 +442,14 @@ class OpenHostsRestoreController {
           return;
         }
         lost.takenOver = false;
-        final cancelled =
-            sessions.getConnectionAttempt(hostId)?.cancelled ?? false;
-        if (cancelled && !lost.takenOverByTerminal) {
-          _forgetLost(hostId);
-        } else if (cancelled ||
-            _connectedConnectionsByHost.containsKey(hostId)) {
-          // Leaving a terminal cancels its attempt, not the wish to reconnect.
+        final attempt = sessions.getConnectionAttempt(hostId);
+        // Leaving a terminal cancels its attempt, not the wish to reconnect.
+        if ((attempt?.cancelled ?? false)
+            ? lost.takenOverByTerminal
+            : _connectedConnectionsByHost.containsKey(hostId)) {
           _restoreLost(hostId);
+        } else if (!(attempt?.unreachable ?? false)) {
+          _forgetLost(hostId);
         } else if (!lost.connections.any(_isInOpenTerminal)) {
           _retryLater(hostId, lost);
         }
@@ -569,10 +571,13 @@ class OpenHostsRestoreController {
   bool _hasLiveCounterpart(int hostId, _TrackedConnection removed) {
     final live = _connectedConnectionsByHost[hostId];
     if (live == null) return false;
-    return removed.projectIdentity == null ||
-        live.values.any(
-          (connection) => connection.projectIdentity == removed.projectIdentity,
-        );
+    // One that was opened before the host was edited leads somewhere else.
+    return live.values.any(
+      (connection) =>
+          connection.identity == removed.identity &&
+          (removed.projectIdentity == null ||
+              connection.projectIdentity == removed.projectIdentity),
+    );
   }
 
   /// Fallback for test doubles that emit [ActiveSessionConnectedEvent] without
