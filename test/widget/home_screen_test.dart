@@ -427,6 +427,7 @@ ActiveConnection _buildActiveConnection({
   String? sessionTitle,
   String? windowTitle,
   String? iconName,
+  Uri? workingDirectory,
   RemoteMuxBackend? remoteMuxBackend,
   String? remoteMuxSessionName,
 }) => ActiveConnection(
@@ -447,6 +448,7 @@ ActiveConnection _buildActiveConnection({
   sessionTitle: sessionTitle,
   windowTitle: windowTitle,
   iconName: iconName,
+  workingDirectory: workingDirectory,
   remoteMuxBackend: remoteMuxBackend,
   remoteMuxSessionName: remoteMuxSessionName,
 );
@@ -1030,6 +1032,109 @@ void main() {
       await tester.tap(findTooltip('Connection actions').first);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Disconnect all projects'));
+      await tester.pumpAndSettle();
+      expect(sessions.disconnectedConnectionIds, [1, 3]);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'Connections groups a default shell sharing an SSH client with a project and scopes close actions',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(400, 1000);
+      addTearDown(tester.view.reset);
+      final shared = MockSshClient();
+      final standalone = MockSshClient();
+      final connections = [
+        for (final id in [1, 2, 3])
+          _buildActiveConnection(
+            connectionId: id,
+            hostId: 1,
+            preview: 'output $id',
+          ),
+      ];
+      final initialSessions = [
+        SshSession(
+          connectionId: 1,
+          hostId: 1,
+          client: shared,
+          config: connections[0].config,
+          canShareWithProjects: true,
+        ),
+        SshSession(
+          connectionId: 2,
+          hostId: 1,
+          client: standalone,
+          config: connections[1].config,
+        ),
+        SshSession(
+          connectionId: 3,
+          hostId: 1,
+          client: shared,
+          config: connections[2].config,
+          project: const HostProject(name: 'api', directory: '~/api'),
+        ),
+      ];
+      final tmux = MockTmuxService();
+      when(() => tmux.clearCache(any())).thenAnswer((_) async {});
+      for (final login in initialSessions) {
+        when(() => tmux.currentSessionName(login))
+            .thenAnswer((_) async => null);
+      }
+      final sessions = _MutableActiveSessionsNotifier(
+        initialConnections: connections,
+        initialSessions: initialSessions,
+      );
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          initialTab: HomeScreenTab.connections,
+          overrides: [
+            tmuxServiceProvider.overrideWithValue(tmux),
+            activeSessionsProvider.overrideWith(() => sessions),
+            allHostsProvider.overrideWith(
+              (ref) => Stream.value([
+                _buildHost(id: 1, label: 'Studio', sortOrder: 0),
+              ]),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('2 sessions'), findsOneWidget);
+      expect(find.text('Shell'), findsOneWidget);
+      expect(find.text('~'), findsOneWidget);
+      expect(find.text('api'), findsOneWidget);
+      expect(findTooltip('Close shell'), findsOneWidget);
+      expect(findTooltip('Close project'), findsOneWidget);
+      expect(find.text('#2'), findsOneWidget);
+      sessions.updatePreviewOnly(
+        _buildActiveConnection(
+          connectionId: 1,
+          hostId: 1,
+          preview: 'output 1',
+          workingDirectory: Uri.parse('file:///srv/app'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('connection-header-1')),
+          matching: find.text('/srv/app'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('connection-disconnect-1')));
+      await tester.pumpAndSettle();
+      expect(sessions.disconnectedConnectionIds, [1]);
+      sessions.disconnectedConnectionIds.clear();
+      await tester.tap(findTooltip('Connection actions').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Disconnect all'));
       await tester.pumpAndSettle();
       expect(sessions.disconnectedConnectionIds, [1, 3]);
       await tester.pumpWidget(const SizedBox());

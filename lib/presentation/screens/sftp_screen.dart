@@ -2546,7 +2546,23 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       );
       if (!mounted || result?.project == null) return;
       final project = result!.project!;
+      final sessions = ref.read(activeSessionsProvider.notifier);
+      final useHostThemeOverrides =
+          (ref.read(monetizationStateProvider).asData?.value ??
+                  ref.read(monetizationServiceProvider).currentState)
+              .allowsFeature(MonetizationFeature.hostSpecificThemes);
       final added = await hosts.addProject(host, project);
+      if (added) {
+        final updated = await hosts.getById(host.id);
+        if (updated != null) {
+          sessions.syncHostProjects(
+            updated,
+            useHostThemeOverrides: useHostThemeOverrides,
+            preferredConnectionId: id,
+          );
+        }
+      }
+      if (!mounted) return;
       _showMessage(
         added
             ? 'Added ${project.name} to ${host.label}'

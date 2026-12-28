@@ -2564,14 +2564,42 @@ class _ConnectionsPanel extends ConsumerWidget {
     final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
 
     // One saved host may also have independent logins. Keep the original
-    // connection order and only group projects on the very same SSH client.
-    final groups = Map<Object, List<int>>.identity();
-    final counts = <(int, String), int>{};
-    final projects = <int, String>{};
+    // connection order and group sessions sharing the very same SSH client.
+    final assignments =
+        <
+          int,
+          ({
+            int hostId,
+            Object client,
+            HostProject project,
+            RemoteMuxBackend? backend,
+          })?
+        >{};
+    final projectClients = Set<Object>.identity();
     for (final id in connectionIds) {
       final assignment = ref.watch(connectionProjectProvider(id));
+      assignments[id] = assignment;
+      if (assignment != null) projectClients.add(assignment.client);
+    }
+    final groups = Map<Object, List<int>>.identity();
+    final counts = <(int, String), int>{};
+    final projects = <int, (int, String)>{};
+    final groupedIds = <int>{};
+    final groupedClients = <int, Object>{};
+    final unprojectedGroupCounts = Map<Object, int>.identity();
+    for (final id in connectionIds) {
+      final assignment = assignments[id];
       if (assignment == null) {
-        groups[id] = [id];
+        final client = sessionsNotifier.getSession(id)?.client;
+        if (client != null && projectClients.contains(client)) {
+          groupedIds.add(id);
+          groupedClients[id] = client;
+          unprojectedGroupCounts[client] =
+              (unprojectedGroupCounts[client] ?? 0) + 1;
+          (groups[client] ??= []).add(id);
+        } else {
+          groups[id] = [id];
+        }
         continue;
       }
       // A terminal can switch between saved workspaces. Keep its header,
@@ -2587,8 +2615,9 @@ class _ConnectionsPanel extends ConsumerWidget {
             );
       final name = workspace ?? assignment.project.name;
       final key = (assignment.hostId, name);
-      projects[id] = name;
+      projects[id] = key;
       counts[key] = (counts[key] ?? 0) + 1;
+      groupedIds.add(id);
       (groups[assignment.client] ??= []).add(id);
     }
     final primaryCount = connectionIds.length - secondary.length;
@@ -2597,14 +2626,18 @@ class _ConnectionsPanel extends ConsumerWidget {
         (primaryCount == 2 && MediaQuery.sizeOf(context).width >= 900);
     Widget row(int id) {
       final project = projects[id];
+      final grouped = groupedIds.contains(id);
       final hostId = sessionsNotifier.getActiveConnection(id)?.hostId;
       return _ConnectionRow(
         key: ValueKey(id),
         connectionId: id,
-        showNumber: project == null
-            ? connectionIds.length > 1
-            : (counts[(hostId, project)] ?? 0) > 1,
-        groupedProject: project,
+        showNumber: project != null
+            ? counts[project]! > 1
+            : grouped
+            ? unprojectedGroupCounts[groupedClients[id]!]! > 1
+            : connectionIds.length > 1,
+        grouped: grouped,
+        groupedProject: project?.$2,
         secondaryAttachments: secondary,
         showWindows: showWindows,
         host: hostLookup[hostId],
@@ -2650,6 +2683,9 @@ class _ConnectionsPanel extends ConsumerWidget {
                             PinnedHeaderSliver(
                               child: _ProjectConnectionHeader(
                                 ids: group.value,
+                                allProjects: group.value.every(
+                                  projects.containsKey,
+                                ),
                                 host:
                                     hostLookup[sessionsNotifier
                                         .getActiveConnection(group.value.first)
@@ -2668,9 +2704,14 @@ class _ConnectionsPanel extends ConsumerWidget {
 }
 
 class _ProjectConnectionHeader extends ConsumerWidget {
-  const _ProjectConnectionHeader({required this.ids, required this.host});
+  const _ProjectConnectionHeader({
+    required this.ids,
+    required this.allProjects,
+    required this.host,
+  });
 
   final List<int> ids;
+  final bool allProjects;
   final Host? host;
 
   @override
@@ -2719,7 +2760,9 @@ class _ProjectConnectionHeader extends ConsumerWidget {
             ),
             const SizedBox(width: 10),
             Text(
-              ids.length == 1 ? '1 project' : '${ids.length} projects',
+              allProjects
+                  ? (ids.length == 1 ? '1 project' : '${ids.length} projects')
+                  : '${ids.length} sessions',
               style: theme.textTheme.labelMedium?.copyWith(
                 color: theme.colorScheme.onPrimaryContainer,
               ),
@@ -2738,7 +2781,11 @@ class _ProjectConnectionHeader extends ConsumerWidget {
             PopupMenuItem(
               value: 'disconnect',
               child: Text(
-                ids.length == 1 ? 'Disconnect' : 'Disconnect all projects',
+                ids.length == 1
+                    ? 'Disconnect'
+                    : allProjects
+                    ? 'Disconnect all projects'
+                    : 'Disconnect all',
               ),
             ),
           ],
@@ -2755,6 +2802,7 @@ class _ConnectionRow extends ConsumerWidget {
     required this.showWindows,
     required this.secondaryAttachments,
     required this.showNumber,
+    required this.grouped,
     required this.groupedProject,
     this.host,
     super.key,
@@ -2762,6 +2810,7 @@ class _ConnectionRow extends ConsumerWidget {
   final bool showWindows;
   final Set<int> secondaryAttachments;
   final bool showNumber;
+  final bool grouped;
   final String? groupedProject;
 
   final int connectionId;
@@ -2812,7 +2861,7 @@ class _ConnectionRow extends ConsumerWidget {
         connection.config.hostLabel ??
         'Host ${connection.hostId}';
     final assignment = ref.watch(connectionProjectProvider(connectionId));
-    final grouped = groupedProject != null;
+    final groupedShell = grouped && groupedProject == null;
     final workspace = groupedProject ?? connection.remoteMuxSessionName;
     final project = assignment != null && assignment.project.name == workspace
         ? assignment.project
@@ -2840,7 +2889,9 @@ class _ConnectionRow extends ConsumerWidget {
           child: Icon(
             state == SshConnectionState.connected
                 ? grouped
-                      ? Icons.folder_outlined
+                      ? groupedShell
+                            ? Icons.terminal_rounded
+                            : Icons.folder_outlined
                       : Icons.link_rounded
                 : Icons.link_off_rounded,
             color: state == SshConnectionState.connected
@@ -2854,7 +2905,9 @@ class _ConnectionRow extends ConsumerWidget {
               child: Semantics(
                 header: true,
                 child: Text(
-                  groupedProject ?? project?.name ?? name,
+                  groupedShell
+                      ? 'Shell'
+                      : groupedProject ?? project?.name ?? name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: FluttyTheme.itemTitle(
@@ -2878,7 +2931,25 @@ class _ConnectionRow extends ConsumerWidget {
             ],
           ],
         ),
-        subtitle: project == null
+        subtitle: groupedShell
+            ? _RouteVisibleValue<int>(
+                provider: connectionPreviewRevisionForProvider(connectionId),
+                builder: (context, ref, _) {
+                  final live = ref
+                      .read(activeSessionsProvider.notifier)
+                      .getActiveConnection(connectionId);
+                  return Text(
+                    formatTerminalWorkingDirectoryLabel(
+                          live?.workingDirectory,
+                        ) ??
+                        '~',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall,
+                  );
+                },
+              )
+            : project == null
             ? grouped
                   ? null
                   : _HomeEndpoint(user: user, address: address, compact: true)
@@ -2890,7 +2961,9 @@ class _ConnectionRow extends ConsumerWidget {
               ),
         trailing: IconButton(
           key: ValueKey('connection-disconnect-$connectionId'),
-          tooltip: grouped ? 'Close project' : 'Disconnect',
+          tooltip: grouped
+              ? (groupedShell ? 'Close shell' : 'Close project')
+              : 'Disconnect',
           visualDensity: VisualDensity.standard,
           constraints: const BoxConstraints.tightFor(width: 48, height: 48),
           color: colorScheme.onSurfaceVariant,
@@ -2901,7 +2974,9 @@ class _ConnectionRow extends ConsumerWidget {
               ? Icon(
                   Icons.close,
                   size: 22,
-                  semanticLabel: 'Close $groupedProject',
+                  semanticLabel: groupedShell
+                      ? 'Close shell, connection $connectionId'
+                      : 'Close $groupedProject',
                 )
               : DecoratedBox(
                   decoration: BoxDecoration(

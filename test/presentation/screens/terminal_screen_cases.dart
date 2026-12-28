@@ -8018,6 +8018,113 @@ void registerTerminalScreenTests({
         await tester.pumpWidget(const SizedBox.shrink());
       });
 
+      testWidgets(
+        'a promoted pre-project mux session keeps its project on reconnect',
+        (tester) async {
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'app',
+            remoteMuxBackend: RemoteMuxBackend.tmux,
+          );
+          session =
+              SshSession(
+                  connectionId: session.connectionId,
+                  hostId: host.id,
+                  client: sshClient,
+                  config: session.config,
+                  connectedHostIdentity: computeOpenHostRestoreIdentity(host),
+                  canShareWithProjects: true,
+                )
+                ..remoteMuxBackend = RemoteMuxBackend.tmux
+                ..remoteMuxSessionName = 'app';
+          final tmux = _MockTmuxService();
+          stubTmuxWindows(tmux, 'app', const []);
+          when(() => tmux.clearCache(any())).thenAnswer((_) async {});
+          final sessions = _TestActiveSessionsNotifier(
+            session,
+            connectCompleter: Completer<void>(),
+          );
+          await pumpScreen(tester, activeSessions: sessions, tmuxService: tmux);
+
+          host = host.copyWith(
+            projectDirectories: const Value(
+              '[{"name":"api","directory":"/api"}]',
+            ),
+          );
+          sessions.syncHostProjects(host, useHostThemeOverrides: true);
+          expect(session.project?.name, 'app');
+
+          await sessions.disconnect(session.connectionId);
+          await _settle(tester);
+          await tester.tap(find.text('Reconnect'));
+          await tester.pump();
+          expect(sessions.connectForceNewValues, [true]);
+          expect(sessions.projectNames, ['app']);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+
+      testWidgets(
+        'a notification-reopened pre-project mux session keeps its promoted project after confirmation',
+        (tester) async {
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'app',
+            remoteMuxBackend: RemoteMuxBackend.tmux,
+          );
+          session =
+              SshSession(
+                  connectionId: session.connectionId,
+                  hostId: host.id,
+                  client: sshClient,
+                  config: session.config,
+                  connectedHostIdentity: computeOpenHostRestoreIdentity(host),
+                  canShareWithProjects: true,
+                )
+                ..remoteMuxBackend = RemoteMuxBackend.tmux
+                ..remoteMuxSessionName = 'app';
+          final tmux = _MockTmuxService();
+          stubTmuxWindows(tmux, 'app', const [
+            TmuxWindow(index: 0, id: '@1', name: 'zsh', isActive: true),
+          ]);
+          when(
+            () => tmux.foregroundSessionNameOrThrow(
+              session,
+              extraFlags: any(named: 'extraFlags'),
+            ),
+          ).thenAnswer((_) async => 'app');
+          when(() => tmux.clearCache(any())).thenAnswer((_) async {});
+          final sessions = _TestActiveSessionsNotifier(
+            session,
+            connectCompleter: Completer<void>(),
+          );
+          await pumpScreen(
+            tester,
+            openedFromNotification: true,
+            activeSessions: sessions,
+            tmuxService: tmux,
+          );
+          await tester.pump(const Duration(seconds: 2));
+          await _settle(tester);
+
+          host = host.copyWith(
+            projectDirectories: const Value(
+              '[{"name":"api","directory":"/api"}]',
+            ),
+          );
+          sessions.syncHostProjects(host, useHostThemeOverrides: true);
+          expect(session.project?.name, 'app');
+
+          await sessions.disconnect(session.connectionId);
+          await _settle(tester);
+          await tester.tap(find.text('Reconnect'));
+          await tester.pump();
+          expect(sessions.connectForceNewValues, [true]);
+          expect(sessions.projectNames, ['app']);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+
       for (final (target, preset) in [
         (null, null),
         (null, 'local'),
