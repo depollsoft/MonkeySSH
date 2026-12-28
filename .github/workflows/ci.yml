@@ -1256,6 +1256,30 @@ jobs:
       - name: Wait for caches
         wait: [spm-cache, apple-cache]
 
+      # Linux test shards exercise only the Dart fallback.
+      - name: Verify PIN compatibility with CommonCrypto
+        if: github.event_name != 'push' && needs.changes.outputs.macos_native == 'true'
+        run: flutter test --no-pub test/unit/unit_bundle_test.dart --plain-name PBKDF2-HMAC-SHA256
+
+      # A release cache contains only public, signed executables. The test
+      # selects by unsigned digest and the installer enforces Developer ID.
+      - name: Restore signed MonkeyMux test fixture
+        id: signed-helper-fixture
+        if: github.event_name != 'push' && needs.changes.outputs.macos_native == 'true' && vars.MONKEYMUX_DEVELOPER_ID == 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/signed-monkeymux
+          key: monkeymux-developer-id-v1-${{ needs.changes.outputs.monkeymux_fingerprint }}-${{ hashFiles('scripts/sign_monkeymux_assets.py') }}
+          restore-keys: monkeymux-developer-id-v1-
+
+      - name: Test signed MonkeyMux install and reuse
+        if: github.event_name != 'push' && needs.changes.outputs.macos_native == 'true' && steps.signed-helper-fixture.outputs.cache-matched-key != ''
+        env:
+          MONKEYMUX_SIGNED_TEST_CACHE: ${{ runner.temp }}/signed-monkeymux
+        run: |
+          python3 test/scripts/monkeymux_cache_test.py SignedMacHelpersTest -v
+          flutter test --no-pub --reporter expanded test/domain/services/monkeymux_installer_service_test.dart --plain-name 'Developer ID helper'
+
       - name: Build macOS
         id: apple-build
         shell: bash

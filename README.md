@@ -17,6 +17,17 @@
 
 One connected native chat is free, and [MonkeySSH Pro](#monkeyssh-pro) adds more at once. [See screenshots and videos for iPhone, iPhone Duo, iPad, Android, and Mac](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets).
 
+## Save several projects on one host
+
+In **Edit Host → Launch after connect**, choose **Plain SSH**, **MonkeyMux** or **tmux**. Select **Add project** and enter a remote directory and a name. You can also open a folder's menu in **Files** and choose **Add as project**. Each project can use its own light and dark terminal themes with Pro.
+
+- **Plain SSH** starts a login shell in the selected directory. The first project is the default. A new login starts a fresh shell.
+- **MonkeyMux and tmux** use the project name as the workspace or session name. The directory applies when the workspace is created. Reopening it keeps the running windows and their current directories. The original workspace remains the default.
+
+Choose a project in **Hosts** to open it. **Connections** groups projects that share one SSH login. Close one project to leave its siblings running, or choose **Disconnect all projects** to close the group. The last close releases the shared login. **New connection** creates an independent login. Changes to credentials or the jump route can also require a new login.
+
+If you enable automatic recovery after an unexpected close, MonkeySSH reconnects the saved projects that were open. It waits for you to open a project before starting a shell. Nearby sync, encrypted host transfers and app backups include project settings. Files and running workspaces stay on the server.
+
 ## Give agents project instructions
 
 Open the terminal menu and choose **Custom instructions**. Select **Project** to edit `.agents/monkeymux.md` in the current folder or **User** to edit `~/.agents/monkeymux.md` on the host. The SFTP editor can create either file.
@@ -94,7 +105,7 @@ MonkeySSH Pro is a monthly or annual subscription. It unlocks:
 - auto-connect automation
 - encrypted host and key transfers
 - encrypted backups and [nearby device sync](docs/nearby-sync.md)
-- host-specific terminal themes
+- host and project terminal themes
 
 Core SSH, terminal, SFTP, the agent window mode choice, and one connected native chat with supported chat and tool controls stay available without Pro.
 

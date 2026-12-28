@@ -444,8 +444,12 @@ class ConnectionPreviewStack extends StatefulWidget {
     required this.entries,
     this.onTap,
     this.compact = false,
+    this.showTitle = true,
     super.key,
   });
+
+  /// Hide redundant connection numbers under a project header.
+  final bool showTitle;
 
   /// Show just the tail on short host lists. Connections retains the full preview.
   final bool compact;
@@ -472,6 +476,7 @@ class _ConnectionPreviewStackState extends State<ConnectionPreviewStack> {
     TextScaler textScaler,
     TextDirection textDirection,
     bool compact,
+    bool showTitle,
   })?
   _measuredContext;
   List<ConnectionPreviewStackEntry> _measuredEntries = const [];
@@ -481,6 +486,7 @@ class _ConnectionPreviewStackState extends State<ConnectionPreviewStack> {
     final entries = widget.entries;
     final layoutContext = (
       compact: widget.compact,
+      showTitle: widget.showTitle,
       cardWidth: cardWidth,
       textScaler: MediaQuery.textScalerOf(context),
       textDirection: Directionality.of(context),
@@ -496,6 +502,7 @@ class _ConnectionPreviewStackState extends State<ConnectionPreviewStack> {
           _measureStackPreviewCard(
             context: context,
             entry: entries[index],
+            showTitle: widget.showTitle,
             cardWidth: cardWidth,
             maxHeight:
                 (widget.compact ? 96.0 : _stackPreviewCardHeight) +
@@ -544,6 +551,7 @@ class _ConnectionPreviewStackState extends State<ConnectionPreviewStack> {
                   width: cardWidth,
                   child: _ConnectionPreviewStackCard(
                     entry: entries[index],
+                    showTitle: widget.showTitle,
                     height: cardLayouts[index].height,
                     styledMeasurement: cardLayouts[index].styledMeasurement,
                     opacity: index == entries.length - 1
@@ -575,6 +583,7 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
     required this.entry,
     required this.height,
     required this.styledMeasurement,
+    required this.showTitle,
     required this.opacity,
     this.onTap,
   });
@@ -583,6 +592,7 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
   final _StyledPreviewMeasurement? styledMeasurement;
   final double height;
   final double opacity;
+  final bool showTitle;
   final VoidCallback? onTap;
 
   @override
@@ -610,16 +620,18 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            entry.title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: textColor,
-              fontWeight: FontWeight.w500,
+          if (showTitle) ...[
+            Text(
+              entry.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: textColor,
+                fontWeight: FontWeight.w500,
+              ),
             ),
-          ),
-          const SizedBox(height: 3),
+            const SizedBox(height: 3),
+          ],
           if (entry.metadata != null) ...[
             Text(
               entry.metadata!,
@@ -834,6 +846,7 @@ Color _previewBorderColor(
 _StackCardLayout _measureStackPreviewCard({
   required BuildContext context,
   required ConnectionPreviewStackEntry entry,
+  required bool showTitle,
   required double cardWidth,
   required double maxHeight,
   required _StyledFitCache styledFits,
@@ -855,8 +868,7 @@ _StackCardLayout _measureStackPreviewCard({
         );
   final chromeHeight =
       _stackPreviewCardVerticalPadding +
-      titleHeight +
-      _stackPreviewTitleGap +
+      (showTitle ? titleHeight + _stackPreviewTitleGap : 0.0) +
       (entry.metadata == null
           ? 0.0
           : metadataHeight + _stackPreviewMetadataGap);

@@ -9,6 +9,7 @@ import '../../app/theme.dart';
 import '../../domain/services/auth_service.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/display_fold.dart';
+import '../widgets/pin_retry_button.dart';
 
 /// Lock screen for PIN/biometric authentication.
 class LockScreen extends ConsumerStatefulWidget {
@@ -97,6 +98,9 @@ class _LockScreenState extends ConsumerState<LockScreen> {
   }
 
   Future<void> _authenticateWithPin() async {
+    if (_isLoading || ref.read(authServiceProvider).pinRetry.secondsLeft > 0) {
+      return;
+    }
     if (_pinController.text.isEmpty) {
       setState(() => _error = 'Enter your PIN');
       return;
@@ -107,9 +111,20 @@ class _LockScreenState extends ConsumerState<LockScreen> {
       _error = null;
     });
 
-    final success = await ref
-        .read(authStateProvider.notifier)
-        .unlockWithPin(_pinController.text);
+    final bool success;
+    try {
+      success = await ref
+          .read(authStateProvider.notifier)
+          .unlockWithPin(_pinController.text);
+    } on Object {
+      if (!mounted) return;
+      _pinController.clear();
+      setState(() {
+        _isLoading = false;
+        _error = 'Could not check PIN. Try again.';
+      });
+      return;
+    }
     if (!mounted) return;
 
     setState(() {
@@ -248,15 +263,11 @@ class _LockScreenState extends ConsumerState<LockScreen> {
         const SizedBox(height: 24),
         SizedBox(
           width: double.infinity,
-          child: ElevatedButton(
+          child: PinRetryButton(
+            status: ref.watch(authServiceProvider).pinRetry,
+            elevated: true,
+            label: 'Unlock',
             onPressed: _isLoading ? null : _authenticateWithPin,
-            child: _isLoading
-                ? const SizedBox(
-                    height: 20,
-                    width: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Text('Unlock'),
           ),
         ),
       ],

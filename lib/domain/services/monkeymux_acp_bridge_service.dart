@@ -2856,7 +2856,7 @@ final class MonkeyMuxAcpTransport
       if (channel == null) {
         final ssh = session;
         channel = _SshAcpBridgeChannel(
-          await openNativeChatSshChannel(ssh.connectionId, () {
+          await ssh.openNativeChatChannel(() {
             if (_closed || _terminalFailure || generation != _generation) {
               throw const AcpTransportClosedException(
                 'The ACP attachment closed.',

@@ -39,7 +39,10 @@ class ClassificationTest(unittest.TestCase):
             'test/domain/services/monkeymux_windows_cleanup_test.dart',
         ]:
             with self.subTest(path=path):
-                result = self.assert_platforms([path], ['windows'])
+                mac_test = 'monkeymux_installer_service' in path
+                platforms = ['windows', 'macos'] if mac_test else ['windows']
+                result = self.assert_platforms([path], platforms)
+                self.assertEqual(result['macos_native'], mac_test)
                 self.assertTrue(result['run_check'])
                 self.assertFalse(result['go'])
                 # These live outside windows/, but they are the reason the
@@ -54,6 +57,24 @@ class ClassificationTest(unittest.TestCase):
                 # build-windows needs monkeymux-assets, which run_check enables.
                 self.assertTrue(result['run_check'])
                 self.assertFalse(result['windows_native'])
+
+    def test_signed_helper_inputs_run_the_mac_build_on_pull_requests(self):
+        for path in ('scripts/sign_monkeymux_assets.py', 'scripts/verify_monkeymux_assets.py',
+                     'test/scripts/monkeymux_cache_test.py'):
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file(), path)
+                result = self.assert_platforms([path], ['macos'])
+                self.assertTrue(result['macos_native'])
+                self.assertTrue(result['run_check'])
+                self.assertTrue(result['tooling'])
+
+    def test_native_pin_inputs_run_the_mac_build_on_pull_requests(self):
+        for path in ('lib/data/security/pbkdf2_sha256.dart',
+                     'test/data/security/pbkdf2_sha256_cases.dart'):
+            with self.subTest(path=path):
+                result = self.assert_platforms([path], ['macos'])
+                self.assertTrue(result['run_check'])
+                self.assertTrue(result['macos_native'])
 
     def test_ios_test_inputs_run_the_ios_build_on_pull_requests(self):
         for path in sorted(changes.IOS_TEST_INPUTS):
@@ -148,14 +169,14 @@ class ClassificationTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(changes.classify([path])['deps'])
 
-    def test_helper_inputs_run_go_tests_without_the_platform_builds(self):
-        # The payload ships as an opaque blob under assets/monkeymux/, so it
-        # cannot break a native toolchain: go-test and the monkeymux-assets
-        # build already validate it. It still needs the Dart checks.
+    def test_helper_inputs_run_go_and_dart_checks(self):
+        # The binary is opaque to the app. Only the verifier also participates
+        # in the Mac signing test, which checks the repacked executable.
         for path in [*changes.PAYLOAD_SCRIPTS, 'remote/monkeymux/go.mod',
                      'remote/monkeymux/conpty/ConPTY.dll', 'remote/monkeymux/main.go']:
             with self.subTest(path=path):
-                result = self.assert_platforms([path], [])
+                platforms = ['macos'] if path == 'scripts/verify_monkeymux_assets.py' else []
+                result = self.assert_platforms([path], platforms)
                 self.assertTrue(result['go'])
                 self.assertTrue(result['run_check'])
 
@@ -593,6 +614,23 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertNotIn('scripts/validate_store_screenshots.py', commands)
         self.assertIn('--require-screenshots', commands)
         self.assertIn('scripts/validate_store_demo_videos.py', commands)
+
+    def test_mac_build_exercises_the_native_pin_implementation(self):
+        steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
+        tests = [s for s in steps if 'PBKDF2-HMAC-SHA256' in s.get('run', '')]
+        self.assertEqual(len(tests), 1)
+        self.assertIn('flutter test --no-pub test/unit/unit_bundle_test.dart', tests[0]['run'])
+        self.assertIn("github.event_name != 'push'", tests[0]['if'])
+
+    def test_mac_installer_uses_only_existing_signed_builds(self):
+        steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
+        verify = next(step for step in steps if 'MONKEYMUX_SIGNED_TEST_CACHE' in step.get('env', {}))
+        self.assertIn('monkeymux_installer_service_test.dart', verify['run'])
+        self.assertIn('monkeymux_cache_test.py SignedMacHelpersTest', verify['run'])
+        self.assertIn("github.event_name != 'push'", verify['if'])
+        restore = next(step for step in steps if step.get('id') == 'signed-helper-fixture')
+        self.assertIn('actions/cache/restore@', restore['uses'])
+        self.assertEqual(restore['with']['path'], verify['env']['MONKEYMUX_SIGNED_TEST_CACHE'])
 
     def test_ios_notification_text_test_runs_in_build_ios(self):
         steps = self.workflows['ci.yml']['jobs']['build-ios']['steps']

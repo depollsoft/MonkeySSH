@@ -1453,6 +1453,17 @@ void registerDomainModelsTmuxStateTests() {
         );
       });
 
+      test('expands home but keeps project names and paths literal', () {
+        final command = buildTmuxCommand(
+          sessionName: 'app#1',
+          workingDirectory: '~/my project/#{name}',
+        );
+        expect(
+          command,
+          contains(r'''-s 'app##1' -c "$HOME"'/my project/##{name}' '''),
+        );
+      });
+
       test('includes working directory', () {
         expect(
           buildTmuxCommand(sessionName: 'dev', workingDirectory: '/home/user'),

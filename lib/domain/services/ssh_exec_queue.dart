@@ -29,13 +29,20 @@ enum SshExecPriority {
 /// SSH exec channels are single-use, so this does not reuse a channel. Instead,
 /// it bounds short-lived exec channels per connection, preserving room for the
 /// terminal, tmux watcher, SFTP, and other long-lived channels.
+/// A shared transport keeps one short-command slot for [isProjectCommand]
+/// jobs when sibling projects each hold a persistent native chat.
 Future<T> runQueuedSshExec<T>(
   int connectionId,
   Future<T> Function() operation, {
   SshExecPriority priority = SshExecPriority.normal,
+  bool isProjectCommand = false,
 }) {
   final queue = _queueFor(connectionId);
-  return queue.run(operation, priority: priority);
+  return queue.run(
+    operation,
+    priority: priority,
+    isProjectCommand: isProjectCommand,
+  );
 }
 
 _SshExecQueue _queueFor(int id) =>
@@ -269,8 +276,10 @@ class _SshExecQueue {
   Future<T> run<T>(
     Future<T> Function() operation, {
     required SshExecPriority priority,
+    bool isProjectCommand = false,
   }) {
     final job = _QueuedSshExecJob<T>(
+      isProjectCommand: isProjectCommand,
       id: _nextJobId++,
       priority: priority,
       enqueuedAt: DateTime.now(),
@@ -301,10 +310,16 @@ class _SshExecQueue {
 
   void _drain() {
     if (_heldNativeChats == _maxExecJobsPerConnection) {
-      // Every slot could stay occupied for hours. Give detach/reconnect a
-      // chance to release one, then fail waiting work before it reaches SSH.
+      // Two chat attachments can live for hours. Keep one command running
+      // across the whole project pool. A waiting third chat cannot use that
+      // slot or hold up short commands behind it.
+      _QueuedSshExecJob<dynamic>? command;
       for (final jobs in [_normalJobs, _lowJobs]) {
         for (final job in jobs) {
+          if (job.isProjectCommand) {
+            command ??= job;
+            continue;
+          }
           job.capacityTimer ??= Timer(_nativeChannelCapacityTimeout, () {
             job.capacityTimer = null;
             if (_heldNativeChats == _maxExecJobsPerConnection &&
@@ -318,6 +333,11 @@ class _SshExecQueue {
             }
           });
         }
+      }
+      if (_activeCount == 0 && command != null) {
+        (command.priority == SshExecPriority.normal ? _normalJobs : _lowJobs)
+            .remove(command);
+        _start(command);
       }
       return;
     }
@@ -402,11 +422,13 @@ class _QueuedSshExecJob<T> {
     required this.priority,
     required this.enqueuedAt,
     required this.operation,
+    required this.isProjectCommand,
   });
 
   final int id;
   final SshExecPriority priority;
   final DateTime enqueuedAt;
+  final bool isProjectCommand;
   final Future<T> Function() operation;
   final completer = Completer<T>();
 

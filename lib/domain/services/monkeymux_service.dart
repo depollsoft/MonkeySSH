@@ -774,7 +774,7 @@ String buildMonkeyMuxAttachCommand({
       '--command',
       _monkeyMuxQuoteArg(launchCommand.trim(), windows: windows),
     ],
-    _monkeyMuxQuoteArg(sessionName, windows: windows),
+    _monkeyMuxWorkspaceArg(sessionName, windows: windows),
   ];
   return _helperCommand(
     executablePath,
@@ -3560,7 +3560,7 @@ class MonkeyMuxService
         r'[ -x "$helper" ] || continue; '
         '$monkeyMuxCheckDiscoveredMacHelper'
         r'"$helper" control --json '
-        '${shellEscapePosix(sessionName)}'
+        '${_monkeyMuxWorkspaceArg(sessionName, windows: false)}'
         ' 2>/dev/null && exit 0; done; exit 1';
     try {
       final status = await session.runQueuedExec(
@@ -6214,6 +6214,14 @@ String _windowsQuoteArg(String value) {
   return buffer.toString();
 }
 
+// Shell quoting preserves a single argument, but Go's flag parser still
+// treats a leading hyphen as an option. End option parsing for those names
+// on both attach and control, including workspaces saved on older clients.
+String _monkeyMuxWorkspaceArg(String name, {required bool windows}) {
+  final quoted = _monkeyMuxQuoteArg(name, windows: windows);
+  return name.startsWith('-') ? '-- $quoted' : quoted;
+}
+
 /// Builds the `<helper> control --json <session>` command for an installation,
 /// quoting for the installed platform's shell.
 String _buildMonkeyMuxControlCommand(
@@ -6223,7 +6231,7 @@ String _buildMonkeyMuxControlCommand(
   final windows = installation.isWindows;
   return _helperCommand(
     installation.executablePath,
-    'control --json ${_monkeyMuxQuoteArg(sessionName, windows: windows)}',
+    'control --json ${_monkeyMuxWorkspaceArg(sessionName, windows: windows)}',
     windows: windows,
   );
 }

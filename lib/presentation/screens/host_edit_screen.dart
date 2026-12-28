@@ -13,11 +13,11 @@ import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/port_proxy_name.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
-import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
@@ -40,6 +40,7 @@ import '../widgets/host_agent_features_section.dart';
 import '../widgets/host_agent_forwarding_section.dart';
 import '../widgets/host_notifications_section.dart';
 import '../widgets/host_port_forward_editor_sheet.dart';
+import '../widgets/host_projects.dart';
 import '../widgets/port_forward_fields.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';
@@ -99,6 +100,8 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   late TextEditingController _autoConnectCommandController;
   late TextEditingController _tmuxSessionController;
   late TextEditingController _tmuxWorkingDirectoryController;
+  final _projects = <HostProject>[];
+  ProjectThemes _primaryThemes = inheritHostThemes;
   late TextEditingController _tmuxExtraFlagsController;
   late TextEditingController _agentWorkingDirectoryController;
   late TextEditingController _agentTmuxSessionController;
@@ -282,6 +285,11 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       _selectedFontFamily = host.terminalFontFamily;
       _tmuxSessionController.text = host.tmuxSessionName ?? '';
       _tmuxWorkingDirectoryController.text = host.tmuxWorkingDirectory ?? '';
+      final settings = decodeHostProjectSettings(host.projectDirectories);
+      _primaryThemes = settings.primary;
+      _projects
+        ..clear()
+        ..addAll(settings.entries);
       _tmuxExtraFlagsController.text = stripTmuxDisableStatusBarCommand(
         tmuxExtraFlags,
       );
@@ -383,6 +391,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     autoConnectCommand: _autoConnectCommandController.text,
     tmuxSession: _tmuxSessionController.text,
     tmuxWorkingDirectory: _tmuxWorkingDirectoryController.text,
+    projectDirectories: encodeHostProjects(_projects, primary: _primaryThemes),
     tmuxExtraFlags: _tmuxExtraFlagsController.text,
     agentWorkingDirectory: _agentWorkingDirectoryController.text,
     agentTmuxSession: _agentTmuxSessionController.text,
@@ -885,7 +894,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                               const SizedBox(height: 12),
                             ],
                             // Light mode theme
-                            _ThemeSelectionTile(
+                            ThemeSelectionTile(
                               label: 'Light Mode Theme',
                               themeId: _selectedLightThemeId,
                               themes: terminalThemes,
@@ -901,7 +910,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                             ),
                             const SizedBox(height: 8),
                             // Dark mode theme
-                            _ThemeSelectionTile(
+                            ThemeSelectionTile(
                               label: 'Dark Mode Theme',
                               themeId: _selectedDarkThemeId,
                               themes: terminalThemes,
@@ -1050,7 +1059,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
           ),
         ],
         switch (_selectedStartupMode) {
-          HostStartupMode.none => const SizedBox.shrink(),
+          HostStartupMode.none => _buildProjects(context),
           HostStartupMode.muxAuto ||
           HostStartupMode.monkeyMux ||
           HostStartupMode.tmux => _buildMuxStartupFields(context),
@@ -1093,18 +1102,85 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     );
   }
 
+  Widget _buildProjects(BuildContext context) {
+    final plain = _selectedStartupMode == HostStartupMode.none;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (!plain &&
+            (_projects.isNotEmpty || _primaryThemes != inheritHostThemes))
+          ProjectThemeFields(
+            label: 'Default project theme',
+            themes: _primaryThemes,
+            onChanged: (value) {
+              setState(() => _primaryThemes = value);
+              _updateDirtyState();
+            },
+          ),
+        if (_projects.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            plain ? 'Projects' : 'Additional projects',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 4),
+        ],
+        for (final (index, project) in _projects.indexed)
+          HostProjectTile(
+            project: project,
+            editing: true,
+            onTap: () => _editProject(index),
+          ),
+        TextButton.icon(
+          onPressed: _editProject,
+          icon: const Icon(Icons.create_new_folder_outlined),
+          label: const Text('Add project'),
+        ),
+        Text(
+          plain
+              ? 'Projects share one SSH connection. Each opens a fresh shell on reconnect. The first project is the default.'
+              : _selectedStartupMode == HostStartupMode.tmux
+              ? 'Projects share one SSH connection. Each has its own tmux session and windows.'
+              : 'Projects share one SSH connection. Each has its own workspace and windows.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 12),
+      ],
+    );
+  }
+
+  Future<void> _editProject([int? index]) async {
+    final result = await showHostProjectEditor(
+      context,
+      backend: _selectedStartupMode.remoteMuxBackend,
+      project: index == null ? null : _projects[index],
+      taken: [
+        if (_selectedStartupMode.usesRemoteMultiplexer)
+          _tmuxSessionController.text.trim(),
+        for (final (i, entry) in _projects.indexed)
+          if (i != index) entry.name,
+      ],
+    );
+    if (!mounted || result == null) return;
+    setState(() {
+      if (index != null) _projects.removeAt(index);
+      if (result.project case final entry?) {
+        _projects.insert(index ?? _projects.length, entry);
+      }
+    });
+    _updateDirtyState();
+  }
+
   Widget _buildMuxStartupFields(BuildContext context) {
     final isTmuxMode = _selectedStartupMode == HostStartupMode.tmux;
-    final isMonkeyMuxMode =
-        _selectedStartupMode == HostStartupMode.monkeyMux ||
-        _selectedStartupMode == HostStartupMode.muxAuto;
     final sessionLabel = isTmuxMode
         ? 'tmux session name'
         : 'MonkeyMux workspace name';
     final sessionHelperText = switch (_selectedStartupMode) {
       HostStartupMode.muxAuto =>
         'Legacy automatic mode. New edits use MonkeyMux or tmux explicitly.',
-      HostStartupMode.monkeyMux => 'Uses MonkeySSH\'s bundled helper to keep windows alive across reconnects and report window changes over a backchannel.',
+      HostStartupMode.monkeyMux =>
+        'Your default workspace keeps its windows across reconnects.',
       HostStartupMode.tmux => 'Uses tmux already installed on the remote host. Choose this when you want tmux-compatible sessions or shared tmux clients.',
       _ => '',
     };
@@ -1148,6 +1224,15 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                     ? 'Enter a tmux session name'
                     : 'Enter a MonkeyMux workspace name';
               }
+              if (_selectedStartupMode == HostStartupMode.monkeyMux ||
+                  (_selectedStartupMode == HostStartupMode.tmux &&
+                      _projects.isNotEmpty)) {
+                return validateProjectName(
+                  value.trim(),
+                  _projects.map((p) => p.name),
+                  backend: _selectedStartupMode.remoteMuxBackend,
+                );
+              }
               return null;
             },
           ),
@@ -1165,6 +1250,8 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
           onChanged: (_) => setState(() {}),
         ),
         const SizedBox(height: 12),
+        if (_selectedStartupMode != HostStartupMode.muxAuto)
+          _buildProjects(context),
         if (isTmuxMode) ...[
           TextFormField(
             key: const Key('host-tmux-extra-flags-field'),
@@ -1192,7 +1279,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               _updateDirtyState();
             },
           ),
-        ] else if (isMonkeyMuxMode) ...[
+        ] else if (_selectedStartupMode == HostStartupMode.muxAuto) ...[
           const SizedBox(height: 4),
           Text(
             'MonkeyMux passes the terminal stream through directly. Window names, activity, switching, and close events use the backchannel instead of extra SSH sessions.',
@@ -1511,7 +1598,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                   return null;
                 }
                 if (value == null || value.trim().isEmpty) {
-                  return 'Enter a command or choose "Do nothing"';
+                  return 'Enter a command or choose "Plain SSH"';
                 }
                 return null;
               },
@@ -1594,7 +1681,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                       return null;
                     }
                     if (value == null) {
-                      return 'Choose a snippet or select "Do nothing"';
+                      return 'Choose a snippet or select "Plain SSH"';
                     }
                     return null;
                   },
@@ -1973,11 +2060,13 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       label: _labelController.text,
       hostname: _hostnameController.text,
       taken: [
+        for (final project in _projects) project.name,
         for (final host in hosts)
           if (host.id != widget.hostId &&
               host.hostname.trim().toLowerCase() == hostname &&
               host.port == port) ...[
             ?host.tmuxSessionName,
+            for (final project in host.projects) project.name,
             ?_presetSessionNames[host.id],
           ],
       ],
@@ -2628,83 +2717,6 @@ class _EndpointFields extends StatelessWidget {
       );
     },
   );
-}
-
-class _ThemeSelectionTile extends StatelessWidget {
-  const _ThemeSelectionTile({
-    required this.label,
-    required this.themeId,
-    required this.themes,
-    required this.defaultLabel,
-    required this.onTap,
-    this.onClear,
-  });
-
-  final String label;
-  final String? themeId;
-  final Iterable<TerminalThemeData> themes;
-  final String defaultLabel;
-  final VoidCallback onTap;
-  final VoidCallback? onClear;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = themeId != null ? _findTheme(themes, themeId!) : null;
-    final colorScheme = Theme.of(context).colorScheme;
-
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      leading: Container(
-        width: 40,
-        height: 40,
-        decoration: BoxDecoration(
-          color: theme?.background ?? colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: colorScheme.outline),
-        ),
-        child: theme != null
-            ? Center(
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    ThemeColorDot(color: theme.red),
-                    ThemeColorDot(color: theme.green),
-                    ThemeColorDot(color: theme.blue),
-                  ],
-                ),
-              )
-            : Icon(
-                Icons.palette_outlined,
-                size: 20,
-                color: colorScheme.onSurfaceVariant,
-              ),
-      ),
-      title: Text(label),
-      subtitle: Text(theme?.name ?? defaultLabel),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (themeId != null)
-            IconButton(
-              icon: const Icon(Icons.clear, size: 18),
-              onPressed: onClear,
-              tooltip: 'Reset to default',
-            ),
-          const Icon(Icons.chevron_right),
-        ],
-      ),
-      onTap: onTap,
-    );
-  }
-
-  TerminalThemeData? _findTheme(Iterable<TerminalThemeData> themes, String id) {
-    for (final theme in themes) {
-      if (theme.id == id) {
-        return theme;
-      }
-    }
-    return TerminalThemes.getById(id);
-  }
 }
 
 class _FontSelectionTile extends StatelessWidget {

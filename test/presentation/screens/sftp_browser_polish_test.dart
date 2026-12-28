@@ -2,12 +2,20 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, kSecondaryMouseButton;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_archive_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
@@ -341,6 +349,7 @@ ProviderContainer _container(
   required MemorySftpBrowserViewStore store,
   RemoteFileService? files,
   RemoteCommandRunner? runner,
+  HostRepository? hosts,
 }) {
   final ssh = ClosableMockSshClient();
   when(ssh.sftp).thenAnswer((_) async => sftp);
@@ -367,6 +376,7 @@ ProviderContainer _container(
         (ref) => Stream.value(freeMonetizationState),
       ),
       sftpBrowserViewStoreProvider.overrideWithValue(store),
+      if (hosts != null) hostRepositoryProvider.overrideWithValue(hosts),
       if (files != null) remoteFileServiceProvider.overrideWithValue(files),
       if (runner != null)
         remoteCommandRunnerFactoryProvider.overrideWithValue((_) => runner),
@@ -489,6 +499,85 @@ void main() {
   setUpAll(() {
     registerFallbackValue(Uint8List(0));
   });
+
+  for (final mode in ['monkey_mux', 'tmux', null]) {
+    testWidgets('SFTP adds a folder as a $mode project on this host', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final hosts = HostRepository(db, SecretEncryptionService.forTesting());
+      final id = await hosts.insert(
+        HostsCompanion.insert(
+          label: 'Studio',
+          hostname: 'demo.example.com',
+          username: 'demo',
+          remoteMuxBackend: Value(mode),
+          tmuxSessionName: Value(mode == null ? null : 'mobile-app'),
+          tmuxWorkingDirectory: Value(mode == null ? null : '/src'),
+          projectDirectories: const Value(
+            '[{"name":"api","directory":"/api"}]',
+          ),
+        ),
+      );
+      final sftp = _HostSftp(
+        directories: {'$_home/Mobile app'},
+        files: {'$_home/README.md': 4},
+      );
+      await _pumpBrowser(
+        tester,
+        _container(sftp, store: MemorySftpBrowserViewStore(), hosts: hosts),
+        hostId: id,
+      );
+      await tester.longPress(find.text('README.md'));
+      await tester.pumpAndSettle();
+      expect(find.text('Add as project'), findsNothing);
+      await tester.tapAt(const Offset(8, 8));
+      await tester.pumpAndSettle();
+      if (mode == 'tmux') {
+        final click = await tester.startGesture(
+          tester.getCenter(find.text('Mobile app')),
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await click.up();
+      } else {
+        await tester.longPress(find.text('Mobile app'));
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add as project'));
+      await tester.pumpAndSettle();
+      expect(find.text('$_home/Mobile app'), findsOneWidget);
+      final name = find.byKey(const Key('project-workspace'));
+      expect(
+        tester.widget<TextFormField>(name).controller!.text,
+        mode == null ? 'mobile-app' : 'mobile-app-2',
+      );
+      await tester.enterText(name, 'mobile');
+      await tester.tap(find.widgetWithText(FilledButton, 'Add project'));
+      await tester.pumpAndSettle();
+      final host = (await hosts.getById(id))!;
+      expect(host.projects, [
+        if (mode != null)
+          const HostProject(name: 'mobile-app', directory: '/src'),
+        const HostProject(name: 'api', directory: '/api'),
+        const HostProject(name: 'mobile', directory: '$_home/Mobile app'),
+      ]);
+      expect(host.remoteMuxBackend, mode);
+      expect(find.text('Mobile app'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('More actions for Mobile app'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add as project'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('This folder is already a project on this host.'),
+        findsOneWidget,
+      );
+      expect(name, findsNothing);
+    });
+  }
 
   testWidgets('filter toggle removes the whole row and reclaims its height', (
     tester,

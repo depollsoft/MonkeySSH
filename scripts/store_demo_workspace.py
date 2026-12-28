@@ -11,7 +11,6 @@ from __future__ import annotations
 import base64
 import fcntl
 import getpass
-import gzip
 import hashlib
 import json
 import os
@@ -31,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from store_media import ROOT
+from verify_monkeymux_assets import read_helpers
 
 PROJECT_TEMPLATE = ROOT / 'tool/store_demo_project'
 # MonkeySSH shows the workspace name and the folder's, so both are the project's.
@@ -852,17 +852,9 @@ def extract_monkeymux(executable: Path) -> None:
     )
     manifest = json.loads((ROOT / 'assets/monkeymux/manifest.json').read_text())
     platform_key = _monkeymux_platform()
-    entry = next(
-        (entry for entry in manifest['entries'] if entry['platform'] == platform_key),
-        None,
-    )
-    if entry is None:
+    binary = read_helpers(ROOT / 'assets/monkeymux', manifest).get(platform_key)
+    if binary is None:
         raise RuntimeError(f'MonkeyMux is not bundled for {platform_key}.')
-    binary = (ROOT / entry['asset']).read_bytes()
-    if entry.get('encoding') == 'gzip':
-        binary = gzip.decompress(binary)
-    if hashlib.sha256(binary).hexdigest() != entry['sha256']:
-        raise RuntimeError(f'The bundled MonkeyMux for {platform_key} is damaged.')
     executable.write_bytes(binary)
     executable.chmod(0o700)
     # The app installs its helper in the home directory of the host and asks

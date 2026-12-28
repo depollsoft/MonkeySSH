@@ -100,6 +100,10 @@ class Hosts extends Table {
   /// Passed as `-c <dir>` to `tmux new-session`.
   TextColumn get tmuxWorkingDirectory => text().nullable()();
 
+  /// Named project directories, encoded as JSON.
+  TextColumn get projectDirectories =>
+      text().named('monkey_mux_projects').nullable()();
+
   /// Extra tmux flags appended to the generated `tmux new-session` command.
   TextColumn get tmuxExtraFlags => text().nullable()();
 
@@ -387,7 +391,7 @@ class AppDatabase extends _$AppDatabase {
   final AppleDatabaseFilePolicyApplier _appleDatabaseFilePolicyApplier;
 
   @override
-  int get schemaVersion => 13;
+  int get schemaVersion => 14;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -497,6 +501,12 @@ class AppDatabase extends _$AppDatabase {
         final hostColumnNames = await _readColumnNames('hosts');
         if (!hostColumnNames.contains(hosts.notificationsMutedUntilMs.$name)) {
           await m.addColumn(hosts, hosts.notificationsMutedUntilMs);
+        }
+      }
+      if (from < 14) {
+        final columns = await _readColumnNames('hosts');
+        if (!columns.contains(hosts.projectDirectories.$name)) {
+          await m.addColumn(hosts, hosts.projectDirectories);
         }
       }
     },

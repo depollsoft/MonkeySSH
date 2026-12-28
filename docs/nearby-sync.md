@@ -106,9 +106,18 @@ Already paired devices continue syncing normally.
 
 | Shared | Stays local |
 | --- | --- |
-| Hosts, folders, jump host links, passwords, SSH keys and saved key passphrases | Trusted SSH host fingerprints, agent forwarding grants, device security and app settings |
+| Hosts, project names and directories, folders, jump host links, passwords, SSH keys and saved key passphrases | Trusted SSH host fingerprints, agent forwarding grants, device security and app settings |
 | Snippets, folders, connection commands, saved forwarding rules | Command approvals, snippet usage and last connection times, automatic forwarding approvals |
 | Changes and deletions of those records | Sessions, agent chats and drafts, files, notification preferences, telemetry choices |
+
+Each host's projects sync in order with its startup settings, including the
+default project, light and dark theme selections, and the choice of Plain
+SSH, tmux or MonkeyMux. Encrypted host exports and full backups include
+the same list. Sync sends theme IDs, so a custom theme needs to be installed
+on the other device. The directories refer
+to paths on the remote host. Their files and running sessions stay there.
+Update all paired devices to the version that supports projects before
+syncing. Existing groups keep their pairing codes.
 
 A received auto-connect command needs local review. Received snippets have
 auto-execute off and received forwarding rules have auto-start off. If you

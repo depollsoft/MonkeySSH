@@ -45,6 +45,7 @@ import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/command_names.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/remote_multiplexer.dart';
@@ -827,6 +828,7 @@ class TerminalScreen extends ConsumerStatefulWidget {
     this.connectionId,
     this.connectionProcessGeneration,
     this.continueTarget,
+    this.initialProjectName,
     this.initialTmuxSessionName,
     this.initialNativeAcpSessionKey,
     this.initialRequest,
@@ -873,6 +875,9 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
   /// SHA-256 reference of the originating ACP session from a push tap.
   final String? initialNativeAcpSessionRef;
+
+  /// Named project selected on the host card.
+  final String? initialProjectName;
 
   /// Optional tmux session to focus after opening the terminal.
   final String? initialTmuxSessionName;
@@ -1137,7 +1142,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _reserveMuxChromeBeforeActivation = false;
   _InitialTmuxWindowTarget? _pendingInitialTmuxWindowTarget;
   late ContinueTarget? _continuationTarget = widget.continueTarget;
-  late final _continuationToken = SshConnectionCancellationToken();
+  late final _continuationToken = SshConnectionCancellationToken(
+    projectName: _host == null
+        ? null
+        : _continuationTarget?.projectFor(_host!)?.name,
+  );
   bool _leaveContinueWhenVisible = false;
   Object? _continuationChatLease;
   AcpResumeDecision? _finishContinueDispatch;
@@ -1485,7 +1494,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   // Theme state
   Host? _host;
-  AgentLaunchPreset? _autoConnectAgentPreset;
+  // Sync can replace host startup settings while leaving a device-local
+  // preset behind. It must not launch or override a project's directory.
+  AgentLaunchPreset? _savedAgentPreset;
+  AgentLaunchPreset? get _autoConnectAgentPreset =>
+      _selectedProject == null ? _savedAgentPreset : null;
   bool _hasUnsupportedAutoConnectAgentPreset = false;
   bool _startClisInYoloMode = false;
   TerminalThemeData? _currentTheme;
@@ -4121,7 +4134,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       widget.hostId,
     );
     if (!mounted) return;
-    _autoConnectAgentPreset = presetState.preset;
+    _savedAgentPreset = presetState.preset;
     _hasUnsupportedAutoConnectAgentPreset = presetState.isUnsupported;
     final cliLaunchPreferences = await cliPreferencesService
         .getPreferencesForHost(widget.hostId);
@@ -4189,7 +4202,26 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted) return;
     }
     var forceNew = false;
-    if (connectionId == null) {
+    if (connectionId == null &&
+        widget.connectionId == null &&
+        host != null &&
+        !widget.openedFromShare &&
+        !widget.openedFromLink &&
+        !widget.openedFromNotification &&
+        nativeTarget == null &&
+        _pendingInitialNativeAcpBridgeId == null) {
+      // Host.projects excludes hosts configured with commands or snippets.
+      final requested =
+          widget.initialProjectName ?? widget.initialTmuxSessionName;
+      final projects = host.projects;
+      _selectedProject = requested == null
+          ? projects.firstOrNull
+          : projects.where((p) => p.name == requested).firstOrNull;
+    }
+    // SshService resolves the current credentials and jump chain before
+    // choosing a terminal for a named project. Only explicit connection IDs
+    // may resume a session without rechecking that configuration.
+    if (_selectedProject == null && connectionId == null) {
       final choice = resolveMuxSessionConnection(
         hostId: widget.hostId,
         sessionName: _initialTmuxSessionName,
@@ -4346,6 +4378,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool showProgressDialog = false,
   }) async {
     if (!mounted || _connectionCancelled) return;
+    if (widget.initialProjectName != null && _selectedProject == null) {
+      setState(() {
+        _isConnecting = false;
+        _error = missingProjectMessage;
+      });
+      return;
+    }
     final connectGeneration = ++_connectGeneration;
     bool isCurrentConnect() =>
         mounted &&
@@ -4383,6 +4422,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     Future<bool> openReusedSession(SshSession reusedSession) async {
       _connectionId = reusedSession.connectionId;
+      // Routes from Connections carry only an ID. Preserve its workspace on
+      // reopen and reconnect even when it differs from the host default.
+      if (!widget.openedFromShare &&
+          !widget.openedFromLink &&
+          !widget.openedFromNotification &&
+          _continuationTarget == null) {
+        _selectedProject = _resumedProject(reusedSession);
+      }
       if (widget.openedFromNotification && !_retriedNotificationReconnect) {
         _unconfirmedNotificationReuseConnectionId = reusedSession.connectionId;
       }
@@ -4397,6 +4444,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         connectGeneration: connectGeneration,
       );
       if (opened) {
+        // Notification targets control the initial attachment. Once confirmed,
+        // a later reconnect should keep the project that owns that session.
+        if (widget.openedFromNotification) {
+          _selectedProject = _resumedProject(reusedSession);
+        }
         return true;
       }
       if (_connectionCancelled) {
@@ -4440,7 +4492,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return false;
     }
 
-    var shouldForceNew = forceNew;
+    var shouldForceNew = forceNew || _selectedProject != null;
     if (preferredConnectionId != null) {
       final existingSession = _sessionsNotifier!.getSessionForHost(
         preferredConnectionId,
@@ -4471,6 +4523,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ? SshConnectionCancellationToken.forLink()
           : SshConnectionCancellationToken(
               deferAutomaticForwarding: widget.openedFromShare,
+              projectName: _selectedProject?.name,
             );
       final SshConnectionResult result;
       try {
@@ -4539,7 +4592,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
 
-      if (result.reusedConnection && !shouldForceNew) {
+      if (result.reusedConnection &&
+          (!shouldForceNew || _selectedProject != null)) {
         if (await openReusedSession(session)) {
           return;
         }
@@ -4548,6 +4602,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
 
       _connectionId = result.connectionId;
+      // The project can move between the initial host lookup and a reconnect.
+      // Use the assignment actually resolved for this shell.
+      if (session.project != null) _selectedProject = session.project;
       final opened = await _openShell(
         session,
         connectGeneration: connectGeneration,
@@ -6632,7 +6689,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         .read(agentLaunchPresetServiceProvider)
         .getPresetStateForHost(host.id);
     if (!mounted || !identical(session, _activeSession())) return null;
-    _autoConnectAgentPreset = preset.preset;
+    _savedAgentPreset = session.project == null ? preset.preset : null;
     _hasUnsupportedAutoConnectAgentPreset = preset.isUnsupported;
     if ((!cached.autoConnectRequiresConfirmation &&
             host.autoConnectRequiresConfirmation) ||
@@ -6654,7 +6711,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<({_PreparedRemoteMuxCommand? command, bool handled})>
   _prepareNewShellInitialAutoConnect(SshSession session) async {
     var host = await _startupHost(session);
-    if (host == null) {
+    if (host == null || session.loginDirectory != null) {
       return (command: null, handled: true);
     }
     if (isAppReviewDemoHost(host)) {
@@ -7119,9 +7176,39 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
+  HostProject? _selectedProject;
+
+  // Plain shells belong to the directory they were opened in. A running mux
+  // workspace keeps its windows when the saved starting directory changes.
+  // Use its current settings without sending a directory change to the shell.
+  HostProject? _resumedProject(SshSession session) {
+    final assigned = session.project;
+    final host = _host;
+    if (assigned == null || host == null) return assigned;
+    final backend = session.remoteMuxBackend ?? session.projectBackend;
+    if (backend == null || backend != host.projectBackend) return assigned;
+    final workspace = session.remoteMuxSessionName ?? assigned.name;
+    return host.projects.where((p) => p.name == workspace).firstOrNull ??
+        assigned;
+  }
+
   String? get _initialTmuxSessionName {
     final sessionName = widget.initialTmuxSessionName?.trim();
-    return sessionName == null || sessionName.isEmpty ? null : sessionName;
+    if (sessionName != null && sessionName.isNotEmpty) return sessionName;
+    return _host?.projectBackend == null ? null : _selectedProject?.name;
+  }
+
+  String? get _projectDirectory =>
+      _host?.projectBackend == null && _selectedProject != null
+      ? _selectedProject!.directory
+      : _directoryForWorkspace(_tmuxSessionName ?? _initialTmuxSessionName);
+
+  String? _directoryForWorkspace(String? name) {
+    final project = _selectedProject;
+    if (project != null && project.name == name) {
+      return project.directory.isEmpty ? null : project.directory;
+    }
+    return _host?.directoryForWorkspace(name);
   }
 
   Future<_PreparedRemoteMuxCommand?> _prepareRemoteMuxAttachCommand(
@@ -7437,7 +7524,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           recovery: prepared.recovery,
           terminalColumns: viewportCellSize.columns,
           terminalRows: viewportCellSize.rows,
-          workingDirectory: host.tmuxWorkingDirectory,
+          workingDirectory: _directoryForWorkspace(sessionName),
           terminalThemeReports: terminalThemeReports,
           terminalCapabilityReports: buildTerminalCapabilityHintReports(),
           serverUpdatePolicy: prepared.updatePolicy,
@@ -7454,7 +7541,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return (
       command: buildTmuxCommand(
         sessionName: sessionName,
-        workingDirectory: host.tmuxWorkingDirectory,
+        workingDirectory: _directoryForWorkspace(sessionName),
         extraFlags: host.tmuxExtraFlags,
       ),
       backend: RemoteMuxBackend.tmux,
@@ -8538,7 +8625,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     agentPreset: _autoConnectAgentPreset,
     backend: backend,
     sessionName: sessionName,
-    hostWorkingDirectory: _host?.tmuxWorkingDirectory,
+    hostWorkingDirectory: _directoryForWorkspace(sessionName),
   );
 
   PushPageFocusNotifier? _pushFocus;
@@ -10811,7 +10898,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       connectionId: session.connectionId,
       windows: windows,
       fallbackWorkingDirectory:
-          _workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~',
+          _workingDirectoryPath ?? _projectDirectory ?? '~',
     );
   }
 
@@ -11192,7 +11279,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             workingDirectory: resolveNativeAcpNewWindowWorkingDirectory(
               connectionWorkingDirectory: _connectionOpenedWorkingDirectory,
               launchWorkingDirectory: _tmuxLaunchWorkingDirectory,
-              hostWorkingDirectory: _host?.tmuxWorkingDirectory,
+              hostWorkingDirectory: _projectDirectory,
             ),
           );
         case TmuxOpenAcpSessionAction(:final key):
@@ -11819,7 +11906,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final manager = ref.read(acpSessionManagerProvider);
     final cwd = workingDirectory?.trim().isNotEmpty ?? false
         ? workingDirectory!.trim()
-        : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+        : (_workingDirectoryPath ?? _projectDirectory ?? '~');
 
     // The chat replaces the starting view as soon as the bridge, and with it
     // the MonkeyMux window, exists. The agent then initializes behind a
@@ -12664,7 +12751,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ? recentCwd!
         : (workingDirectory?.trim().isNotEmpty ?? false)
         ? workingDirectory!.trim()
-        : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+        : (_workingDirectoryPath ?? _projectDirectory ?? '~');
     final provisionalKey = AcpSessionKey.of(
       hostId: sshSession.hostId,
       providerId: providerId,
@@ -13493,7 +13580,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final tool = eligibility.tool!;
     final cwd = window.currentPath?.trim().isNotEmpty ?? false
         ? window.currentPath!.trim()
-        : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
+        : (_workingDirectoryPath ?? _projectDirectory ?? '~');
 
     final requestedGeneration = _nativeAcpNavigationGeneration;
     bool stillHere() => _isOnNativeAcpLaunch(null, requestedGeneration);
@@ -17407,8 +17494,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       reason: 'theme_picker',
     );
 
-    // Show option to save to host
+    // Scope the saved appearance to this project, independent of siblings
+    // using the same SSH client.
     if (_host != null) {
+      final project = _selectedProject ?? _activeSession()?.project;
+      final destination = project == null ? 'Host' : 'Project';
       final scaffoldMessenger = ScaffoldMessenger.of(context);
 
       // Clear any existing snackbar first to prevent stacking
@@ -17423,10 +17513,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 FilledButton.tonal(
                   onPressed: () {
                     scaffoldMessenger.hideCurrentSnackBar();
-                    _saveThemeToHost(theme, isDark: isDark);
+                    _saveThemeToHost(theme, isDark: isDark, project: project);
                   },
                   child: Text(
-                    hasHostThemeAccess ? 'Save to Host' : 'Save to Host (Pro)',
+                    hasHostThemeAccess
+                        ? 'Save to $destination'
+                        : 'Save to $destination (Pro)',
                   ),
                 ),
               ],
@@ -17477,6 +17569,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<void> _saveThemeToHost(
     TerminalThemeData theme, {
     required bool isDark,
+    required HostProject? project,
   }) async {
     // The messenger can keep this snackbar alive after the terminal is closed.
     if (!mounted) return;
@@ -17486,15 +17579,37 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       context: context,
       ref: ref,
       feature: MonetizationFeature.hostSpecificThemes,
-      blockedAction: 'Save this theme to the host',
-      blockedOutcome:
-          'Unlock Pro to keep this host on the selected terminal theme.',
+      blockedAction: project == null
+          ? 'Save this theme to the host'
+          : 'Save this theme to the project',
+      blockedOutcome: project == null
+          ? 'Unlock Pro to keep this host on the selected terminal theme.'
+          : 'Unlock Pro to keep this project on the selected terminal theme.',
     );
     if (!hasAccess || !mounted) {
       return;
     }
 
     final hostRepo = ref.read(hostRepositoryProvider);
+    if (project != null) {
+      final saved = await hostRepo.saveProjectTheme(
+        host,
+        project,
+        theme.id,
+        isDark: isDark,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            saved
+                ? 'Theme saved to ${project.name}'
+                : 'The project changed. Reopen it to save the theme.',
+          ),
+        ),
+      );
+      return;
+    }
     final updatedHost = isDark
         ? host.copyWith(terminalThemeDarkId: drift.Value(theme.id))
         : host.copyWith(terminalThemeLightId: drift.Value(theme.id));
@@ -18280,7 +18395,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (muxPath != null && muxPath.isNotEmpty) return muxPath;
     final shellPath = _workingDirectoryPath?.trim();
     if (shellPath != null && shellPath.isNotEmpty) return shellPath;
-    final hostPath = _host?.tmuxWorkingDirectory?.trim();
+    final hostPath = _projectDirectory?.trim();
     if (hostPath != null && hostPath.isNotEmpty) return hostPath;
     return null;
   }

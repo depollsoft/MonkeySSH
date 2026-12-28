@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/models/host_project.dart';
 import '../../domain/models/port_proxy_name.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
@@ -478,6 +479,95 @@ class HostRepository {
         );
     return updatedRows > 0;
   }
+
+  /// Change just the project list on the latest row. A host edit or sync may
+  /// have arrived while the folder or terminal theme picker was open.
+  Future<bool> _editProjects(
+    Host original,
+    HostProjectSettings? Function(Host, HostProjectSettings) edit,
+  ) => _db.transaction(() async {
+    final host = await (_db.select(
+      _db.hosts,
+    )..where((h) => h.id.equals(original.id))).getSingleOrNull();
+    if (host == null ||
+        !host.supportsProjects ||
+        host.createdAt != original.createdAt ||
+        host.hostname != original.hostname ||
+        host.port != original.port ||
+        host.username != original.username ||
+        host.jumpHostId != original.jumpHostId ||
+        host.keyId != original.keyId ||
+        host.projectBackend != original.projectBackend ||
+        host.tmuxSessionName != original.tmuxSessionName) {
+      return false;
+    }
+    final updated = edit(
+      host,
+      decodeHostProjectSettings(host.projectDirectories),
+    );
+    if (updated == null) return false;
+    return updateFields(
+      host.id,
+      HostsCompanion(
+        projectDirectories: Value(
+          encodeHostProjects(updated.entries, primary: updated.primary),
+        ),
+        updatedAt: Value(DateTime.now()),
+      ),
+    );
+  });
+
+  /// Adds a folder unless its name or directory was taken in the meantime.
+  Future<bool> addProject(Host original, HostProject project) =>
+      _editProjects(original, (host, settings) {
+        final entries = settings.entries;
+        final taken = [
+          if (host.tmuxSessionName != null) host.tmuxSessionName!.trim(),
+          for (final entry in entries) entry.name,
+        ];
+        if (validateProjectName(
+                  project.name,
+                  taken,
+                  backend: host.projectBackend,
+                ) !=
+                null ||
+            validateProjectDirectory(project.directory) != null ||
+            host.tmuxWorkingDirectory?.trim() == project.directory ||
+            entries.any((entry) => entry.directory == project.directory)) {
+          return null;
+        }
+        return (entries: [...entries, project], primary: settings.primary);
+      });
+
+  /// Changes one appearance of an existing project without touching siblings.
+  Future<bool> saveProjectTheme(
+    Host original,
+    HostProject project,
+    String themeId, {
+    required bool isDark,
+  }) => _editProjects(original, (host, settings) {
+    ProjectThemes update(ProjectThemes current) => isDark
+        ? (light: current.light, dark: themeId)
+        : (light: themeId, dark: current.dark);
+    if (host.tmuxSessionName?.trim() == project.name) {
+      if ((host.tmuxWorkingDirectory?.trim() ?? '') != project.directory) {
+        return null;
+      }
+      return (entries: settings.entries, primary: update(settings.primary));
+    }
+    final entries = settings.entries;
+    final index = entries.indexWhere(
+      (entry) =>
+          entry.name == project.name && entry.directory == project.directory,
+    );
+    if (index < 0) return null;
+    entries[index] = HostProject(
+      name: project.name,
+      directory: project.directory,
+      themes: update(entries[index].themes),
+    );
+    return settings;
+  });
 
   /// Enable or disable automatic forwarding of newly opened remote ports.
   Future<bool> setAutoForwardPorts(int id, {required bool enabled}) =>

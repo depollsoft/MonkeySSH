@@ -40,10 +40,16 @@ final openHostsRestoreControllerProvider = Provider<OpenHostsRestoreController>(
   },
 );
 
-typedef _StoredOpenHost = ({int hostId, String identity});
+typedef _StoredOpenHost = ({int hostId, String identity, Set<String> projects});
 
 class _TrackedConnection {
-  _TrackedConnection({required this.forwardingHeld, this.identity});
+  _TrackedConnection({
+    required this.forwardingHeld,
+    this.identity,
+    this.projectIdentity,
+  });
+
+  final String? projectIdentity;
 
   String? identity;
   bool forwardingHeld;
@@ -85,7 +91,7 @@ class OpenHostsRestoreController {
         if (!next) {
           _startupRestoreGeneration++;
           _cancelInFlightRestores();
-          _backgroundLostHostIdentities.clear();
+          _backgroundLosses.clear();
           _trackedHostOrder.clear();
           unawaited(_clearPersistedHosts());
         } else if (!_isExplicitExit && _connectedConnectionsByHost.isNotEmpty) {
@@ -98,7 +104,7 @@ class OpenHostsRestoreController {
       settingsGenerationProvider,
       (_, _) {
         if (_connectedConnectionsByHost.isEmpty) {
-          _backgroundLostHostIdentities.clear();
+          _backgroundLosses.clear();
           _trackedHostOrder.clear();
         }
       },
@@ -118,9 +124,9 @@ class OpenHostsRestoreController {
   final Map<int, Map<int, _TrackedConnection>> _connectedConnectionsByHost = {};
   final List<int> _trackedHostOrder = [];
 
-  /// Hosts whose last eligible connection dropped unexpectedly while
-  /// backgrounded, paired with the identity digest of that connection.
-  final Map<int, String?> _backgroundLostHostIdentities = {};
+  /// Keep all projects when a shared transport drops in the background.
+  /// The disconnect callbacks arrive one logical session at a time.
+  final Map<int, List<_TrackedConnection>> _backgroundLosses = {};
   final Map<int, _InFlightRestore> _inFlightRestores = {};
 
   /// Hosts touched by a manual connect or explicit disconnect during startup
@@ -204,13 +210,11 @@ class OpenHostsRestoreController {
     if (_disposed ||
         _isBackgrounded ||
         _isExplicitExit ||
-        _backgroundLostHostIdentities.isEmpty) {
+        _backgroundLosses.isEmpty) {
       return;
     }
     var changed = false;
-    for (final hostId in _backgroundLostHostIdentities.keys.toList(
-      growable: false,
-    )) {
+    for (final hostId in _backgroundLosses.keys.toList(growable: false)) {
       if (_reconcileBackgroundLostHost(hostId)) {
         changed = true;
       }
@@ -221,16 +225,16 @@ class OpenHostsRestoreController {
   }
 
   bool _reconcileBackgroundLostHost(int hostId) {
-    if (!_backgroundLostHostIdentities.containsKey(hostId)) return false;
+    if (!_backgroundLosses.containsKey(hostId)) return false;
     if (_connectedConnectionsByHost.containsKey(hostId)) {
-      _backgroundLostHostIdentities.remove(hostId);
-      return false;
+      _backgroundLosses.remove(hostId);
+      return true;
     }
     final sessions = _ref.read(activeSessionsProvider.notifier);
     if (sessions.getConnectionAttempt(hostId)?.isInProgress == true) {
       return false;
     }
-    _backgroundLostHostIdentities.remove(hostId);
+    _backgroundLosses.remove(hostId);
     return _trackedHostOrder.remove(hostId);
   }
 
@@ -241,7 +245,7 @@ class OpenHostsRestoreController {
     _isExplicitExit = true;
     _startupRestoreGeneration++;
     _cancelInFlightRestores();
-    _backgroundLostHostIdentities.clear();
+    _backgroundLosses.clear();
     _trackedHostOrder.clear();
     DiagnosticsLogService.instance.info('session.restore', 'explicit_app_exit');
     await _clearPersistedHosts();
@@ -292,6 +296,7 @@ class OpenHostsRestoreController {
         :final connectionId,
         :final isDemo,
         :final hostIdentity,
+        :final projectIdentity,
         :final forwardingHeld,
       ):
         if (isDemo) return;
@@ -304,10 +309,11 @@ class OpenHostsRestoreController {
         );
         connections[connectionId] = _TrackedConnection(
           identity: hostIdentity,
+          projectIdentity: projectIdentity,
           forwardingHeld: forwardingHeld,
         );
         if (_isExplicitExit) return;
-        _backgroundLostHostIdentities.remove(hostId);
+        _backgroundLosses.remove(hostId);
         _trackedHostOrder
           ..remove(hostId)
           ..insert(0, hostId);
@@ -337,6 +343,13 @@ class OpenHostsRestoreController {
           _connectedConnectionsByHost.remove(hostId);
         }
         if (_isExplicitExit) return;
+        if (!explicit &&
+            _isBackgrounded &&
+            _trackedHostOrder.contains(hostId) &&
+            removed != null &&
+            !removed.forwardingHeld) {
+          (_backgroundLosses[hostId] ??= []).add(removed);
+        }
         if (_connectedConnectionsByHost.containsKey(hostId)) {
           // A surviving sibling connection may belong to an older identity or
           // carry a forwarding hold; re-evaluate and re-persist immediately.
@@ -344,16 +357,13 @@ class OpenHostsRestoreController {
           return;
         }
         if (!explicit && _isBackgrounded) {
-          if (_trackedHostOrder.contains(hostId) &&
-              removed != null &&
-              !removed.forwardingHeld) {
-            _backgroundLostHostIdentities[hostId] = removed.identity;
-          } else if (_trackedHostOrder.remove(hostId)) {
+          if (!_backgroundLosses.containsKey(hostId) &&
+              _trackedHostOrder.remove(hostId)) {
             _schedulePersist();
           }
           return;
         }
-        _backgroundLostHostIdentities.remove(hostId);
+        _backgroundLosses.remove(hostId);
         if (_trackedHostOrder.remove(hostId)) {
           _schedulePersist();
         }
@@ -362,7 +372,7 @@ class OpenHostsRestoreController {
         _startupRestoreGeneration++;
         _cancelInFlightRestores();
         _connectedConnectionsByHost.clear();
-        _backgroundLostHostIdentities.clear();
+        _backgroundLosses.clear();
         if (_trackedHostOrder.isNotEmpty) {
           _trackedHostOrder.clear();
           _schedulePersist();
@@ -393,9 +403,12 @@ class OpenHostsRestoreController {
               final tracked = current?[connectionId];
               if (tracked != null) {
                 tracked.identity = identity;
-              } else if (_backgroundLostHostIdentities.containsKey(hostId) &&
-                  _backgroundLostHostIdentities[hostId] == null) {
-                _backgroundLostHostIdentities[hostId] = identity;
+              } else {
+                for (final loss
+                    in _backgroundLosses[hostId] ??
+                        const <_TrackedConnection>[]) {
+                  loss.identity ??= identity;
+                }
               }
             }
           }
@@ -413,7 +426,20 @@ class OpenHostsRestoreController {
   List<_StoredOpenHost> _currentSnapshot() => <_StoredOpenHost>[
     for (final hostId in _trackedHostOrder)
       if (_establishedIdentityForHost(hostId) case final identity?)
-        (hostId: hostId, identity: identity),
+        (
+          hostId: hostId,
+          identity: identity,
+          projects: {
+            for (final connection in [
+              ...?_connectedConnectionsByHost[hostId]?.values,
+              ...?_backgroundLosses[hostId],
+            ])
+              if (!connection.forwardingHeld &&
+                  connection.identity == identity &&
+                  connection.projectIdentity != null)
+                connection.projectIdentity!,
+          },
+        ),
   ];
 
   String? _establishedIdentityForHost(int hostId) {
@@ -427,7 +453,7 @@ class OpenHostsRestoreController {
       }
       return null;
     }
-    return _backgroundLostHostIdentities[hostId];
+    return _backgroundLosses[hostId]?.lastOrNull?.identity;
   }
 
   void _restoreTrackedOrderFromConnected() {
@@ -531,7 +557,11 @@ class OpenHostsRestoreController {
           computeOpenHostRestoreIdentity(host) != item.identity) {
         continue;
       }
-      entries.add(<String, Object>{'id': host.id, 'identity': item.identity});
+      entries.add(<String, Object>{
+        'id': host.id,
+        'identity': item.identity,
+        if (item.projects.isNotEmpty) 'projects': item.projects.toList(),
+      });
     }
     if (_disposed || revision != _persistRevision || _isExplicitExit) return;
     if (entries.isEmpty) {
@@ -693,6 +723,7 @@ class OpenHostsRestoreController {
 
     final token = SshConnectionCancellationToken.forAutoRestore(
       expectedHostIdentity: entry.identity,
+      restoreProjects: entry.projects,
       pacer: pacer,
     );
     final restore = _InFlightRestore(token: token);
@@ -760,7 +791,16 @@ class OpenHostsRestoreController {
           !seen.add(id)) {
         continue;
       }
-      result.add((hostId: id, identity: identity));
+      final rawProjects = item['projects'];
+      final projects = <String>{};
+      if (rawProjects != null) {
+        if (rawProjects is! List) continue;
+        projects.addAll(
+          rawProjects.whereType<String>().where((s) => s.length == 64),
+        );
+        if (projects.isEmpty) continue;
+      }
+      result.add((hostId: id, identity: identity, projects: projects));
       if (result.length >= maxPersistedOpenHosts) break;
     }
     return result;

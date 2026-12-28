@@ -14,6 +14,29 @@ void main() {
     Map<String, String> choices = const {},
   ]) => mergeSyncLibraries(copies, writer: 'c', counter: 1, decisions: choices);
 
+  test('adding an empty project field preserves existing startup history', () {
+    const id = 'host:h';
+    const old = {'label': 'Studio', 'tmuxSessionName': 'main'};
+    final baseline = {
+      'v': {'a': 1},
+      'hash': syncRowHash(old),
+      'hashes': syncFieldHashes(id, old),
+    };
+    SyncRecord capture(String? projects) => SyncRecord.capture(
+      id: id,
+      value: {...old, 'projectDirectories': projects},
+      baseline: baseline,
+      writer: 'b',
+      counter: 2,
+    );
+    expect(capture(null).version, {'a': 1});
+    final edited = capture('[{"name":"api","directory":"/api"}]');
+    expect(edited.version, {'a': 1, 'b': 2});
+    expect(edited.fields, {
+      'label': {'a': 1},
+    });
+  });
+
   test('a stale device cannot undo an edit or resurrect a deletion', () {
     final result = merge([
       {'one': renamed, 'two': removed},

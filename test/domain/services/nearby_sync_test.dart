@@ -13,6 +13,7 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/repositories/nearby_sync_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/initial_sync.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -169,7 +170,7 @@ Future<void> _exchange(
   Clock? clientClock,
   NearbyProExchange? clientPro,
   NearbyProExchange? serverPro,
-  int schema = 1,
+  int schema = NearbyGroup.currentSchemaVersion,
   void Function(SyncLibrary)? preview,
 }) async {
   final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -1517,9 +1518,120 @@ void main() {
     },
   );
 
+  for (final mode in ['monkey_mux', 'tmux', null]) {
+    test(
+      'host projects travel through the group in order, including edits and removal ($mode)',
+      () async {
+        final id = await a.add('work');
+        const projects = [
+          HostProject(name: 'app', directory: '~/App code'),
+          HostProject(
+            name: 'api',
+            directory: '/src/api',
+            themes: (light: 'iterm2-github-light', dark: 'iterm2-dracula'),
+          ),
+        ];
+        await a.hosts.updateFields(
+          id,
+          HostsCompanion(
+            tmuxSessionName: Value(mode == null ? null : 'primary'),
+            tmuxWorkingDirectory: Value(mode == null ? null : '/main'),
+            remoteMuxBackend: Value(mode),
+            projectDirectories: Value(
+              encodeHostProjects(
+                projects,
+                primary: mode == null
+                    ? inheritHostThemes
+                    : (light: null, dark: 'iterm2-nord'),
+              ),
+            ),
+          ),
+        );
+        await _exchange(a, b);
+        final imported = (await b.hosts.getAll()).single;
+        expect(imported.projects, [
+          if (mode != null)
+            const HostProject(
+              name: 'primary',
+              directory: '/main',
+              themes: (light: null, dark: 'iterm2-nord'),
+            ),
+          ...projects,
+        ]);
+        expect(imported.remoteMuxBackend, mode);
+        await b.hosts.updateFields(
+          imported.id,
+          HostsCompanion(
+            hostname: const Value('moved.test'),
+            projectDirectories: Value(
+              encodeHostProjects(projects.reversed.toList()),
+            ),
+          ),
+        );
+        await _exchange(b, c);
+        await _exchange(a, c);
+        final updated = (await a.hosts.getById(id))!;
+        expect(updated.hostname, 'moved.test');
+        expect(
+          decodeHostProjects(updated.projectDirectories),
+          projects.reversed,
+        );
+        await a.hosts.updateFields(
+          id,
+          const HostsCompanion(projectDirectories: Value(null)),
+        );
+        await _exchange(a, b);
+        expect((await b.hosts.getAll()).single.projects, isEmpty);
+      },
+    );
+  }
+
+  test('project conflicts keep the matching backend, directory and primary session together', () async {
+    final id = await a.add('work');
+    await _exchange(a, b);
+    await a.hosts.updateFields(
+      id,
+      const HostsCompanion(
+        tmuxSessionName: Value('first'),
+        remoteMuxBackend: Value('tmux'),
+        projectDirectories: Value('[{"name":"ui","directory":"/app/ui"}]'),
+      ),
+    );
+    await b.hosts.updateFields(
+      (await b.hosts.getAll()).single.id,
+      const HostsCompanion(
+        label: Value('renamed'),
+        projectDirectories: Value('[{"name":"web","directory":"/app/site"}]'),
+      ),
+    );
+    final remote = await b.snapshot();
+    try {
+      await a.accept(remote);
+      fail('Expected a startup conflict');
+    } on SyncConflict catch (issue) {
+      expect(issue.id, endsWith('/startup'));
+      expect(issue.choices.values.first, contains('ui'));
+      expect(issue.choices.values.last, contains('/app/site'));
+      await a.sync.reconcile(
+        enrollment: a.link,
+        active: () => true,
+        remote: remote,
+        decisions: {issue.id: issue.choices.keys.first},
+      );
+    }
+    await _exchange(a, b);
+    final saved = (await b.hosts.getAll()).single;
+    expect(saved.label, 'renamed');
+    expect(saved.remoteMuxBackend, 'tmux');
+    expect(
+      saved.projects.last,
+      const HostProject(name: 'ui', directory: '/app/ui'),
+    );
+  });
+
   test('schema mismatches fail before either library is read', () async {
     await expectLater(
-      _exchange(a, b, schema: 2),
+      _exchange(a, b, schema: 1),
       throwsA(isA<SyncSchemaMismatch>()),
     );
     expect([a.reads, b.reads], [0, 0]);
@@ -1539,6 +1651,12 @@ void main() {
       throwsA(isA<SyncSchemaMismatch>()),
     );
     await expectLater(import({'port': 65536}), throwsFormatException);
+    for (final data in ['bad', '[{"name":"missing path"}]', 123]) {
+      await expectLater(
+        import({'projectDirectories': data}),
+        throwsFormatException,
+      );
+    }
     await expectLater(
       import({'password': await a.encryption.encryptRequired('secret')}),
       throwsFormatException,
@@ -2163,6 +2281,9 @@ void main() {
             hostname: 'target.test',
             username: 'user',
             jumpHostId: Value(jump),
+            projectDirectories: const Value(
+              '[{"name":"web","directory":"~/web"}]',
+            ),
             password: const Value('group value'),
           ),
         );
@@ -2176,6 +2297,10 @@ void main() {
           rows.singleWhere((host) => host.label == 'jump').id,
         );
         expect(target.password, 'group value');
+        expect(
+          target.projects.single,
+          const HostProject(name: 'web', directory: '~/web'),
+        );
         final raw = await a.db.select(a.db.hosts).get();
         expect(
           raw.singleWhere((h) => h.id == target.id).password,
@@ -2292,7 +2417,7 @@ void main() {
             accept: (_) async => fail('Preview wrote to a member'),
             active: () => connected,
             onPreviewFailure: repairs.add,
-            schemaVersion: port == 6003 ? 2 : 1,
+            schemaVersion: port == 6003 ? 1 : NearbyGroup.currentSchemaVersion,
           );
           exchanges.add(switch (port) {
             6002 => expectLater(exchange, throwsStateError),
