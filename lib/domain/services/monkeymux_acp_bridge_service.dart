@@ -1195,12 +1195,7 @@ final class MonkeyMuxAcpBridgeService {
           : (enabled: orchestratorMcp, unverified: false);
       // Installing the helper or acquiring policy can outlive an attachment.
       // Never start a replacement on the workspace the terminal switched to.
-      if (MonkeyMuxService.workspaceName(session) != workspace) {
-        throw const MonkeyMuxAcpBridgeException(
-          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
-          'The active MonkeyMux workspace changed during setup.',
-        );
-      }
+      _checkLaunchWorkspace(session, workspace);
       final message = await _runStartHelper(
         session,
         installation,
@@ -1316,6 +1311,7 @@ final class MonkeyMuxAcpBridgeService {
       }
     }
     try {
+      _checkLaunchWorkspace(session, sessionName);
       final result = await monkeyMux.promoteWindowToAcp(
         session,
         sessionName,
@@ -5273,6 +5269,16 @@ MonkeyMuxAcpProviderState _parseProviderState(Object? state) => switch (state) {
   'protocol_error' => MonkeyMuxAcpProviderState.protocolError,
   _ => MonkeyMuxAcpProviderState.unknown,
 };
+
+void _checkLaunchWorkspace(SshSession session, String? workspace) {
+  if (session.isClosing ||
+      MonkeyMuxService.workspaceName(session) != workspace) {
+    throw const MonkeyMuxAcpBridgeException(
+      MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+      'The active MonkeyMux workspace changed during setup.',
+    );
+  }
+}
 
 void _validateLaunch(String providerId, String providerLabel, String cwd) {
   if (providerId.trim().isEmpty ||

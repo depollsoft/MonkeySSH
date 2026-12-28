@@ -447,8 +447,8 @@ abstract interface class AcpTerminalWindowPromoteConnector {
   /// Gracefully stops the CLI agent running in [windowId] and starts a
   /// persistent native ACP bridge in the same `@N` window slot.
   ///
-  /// When [connectionId] is provided, promotion targets that exact SSH
-  /// connection/workspace instead of picking the first session on [hostId].
+  /// When [origin] is provided, promotion targets that exact SSH
+  /// connection and workspace on [hostId].
   Future<MonkeyMuxWindowPromoteResult> promoteTerminalWindow({
     required int hostId,
     required String windowId,
@@ -456,7 +456,7 @@ abstract interface class AcpTerminalWindowPromoteConnector {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
   });
 }
@@ -826,13 +826,10 @@ final class MonkeyMuxAcpBridgeConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
-    final session = await _launchSession(
-      hostId,
-      exactConnectionId: connectionId,
-    );
+    final session = await _launchSession(hostId, origin: origin);
     final builtin = acpBuiltinProviderForId(providerId);
     final command =
         builtin != null &&
@@ -847,6 +844,7 @@ final class MonkeyMuxAcpBridgeConnector
             ...launchArgv.skip(1),
           ]
         : launchArgv;
+    _checkOrigin(session, origin);
     return _bridgeService.promoteWindow(
       session: session,
       windowId: windowId,

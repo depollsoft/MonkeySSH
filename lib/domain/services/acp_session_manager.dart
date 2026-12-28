@@ -43,6 +43,7 @@ import '../models/acp_writer_lease.dart';
 import '../models/agent_outdated_restart.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import '../models/remote_multiplexer.dart';
 import '../models/utf16_prefix.dart';
 import 'acp_agent_config_store.dart';
 import 'acp_auth_browser_service.dart';
@@ -830,7 +831,6 @@ class AcpSessionManager {
 
     return _promoteResolved(
       hostId: hostId,
-      connectionId: connectionId,
       windowId: windowId,
       promoteConnector: promoteConnector,
       launch: resolved,
@@ -846,7 +846,6 @@ class AcpSessionManager {
 
   Future<AcpSessionLaunchResult> _promoteResolved({
     required int hostId,
-    required int? connectionId,
     required String windowId,
     required AcpTerminalWindowPromoteConnector promoteConnector,
     required _ResolvedLaunch launch,
@@ -859,7 +858,7 @@ class AcpSessionManager {
     required ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     try {
-      await _stopSessions(replace);
+      await _stopSessions(replace, launchOrigin: launch.origin);
     } on Object catch (error) {
       return AcpSessionLaunchFailed(null, _mapBridgeError(error));
     }
@@ -873,7 +872,6 @@ class AcpSessionManager {
             _reservationsChanged().then(
               (_) => _promoteResolved(
                 hostId: hostId,
-                connectionId: connectionId,
                 windowId: windowId,
                 promoteConnector: promoteConnector,
                 launch: launch,
@@ -896,7 +894,6 @@ class AcpSessionManager {
         return _Continue(
           _promoteBridgeAndAttach(
             hostId: hostId,
-            connectionId: connectionId,
             windowId: windowId,
             promoteConnector: promoteConnector,
             launch: launch,
@@ -915,7 +912,6 @@ class AcpSessionManager {
 
   Future<AcpSessionLaunchResult> _promoteBridgeAndAttach({
     required int hostId,
-    required int? connectionId,
     required String windowId,
     required AcpTerminalWindowPromoteConnector promoteConnector,
     required _ResolvedLaunch launch,
@@ -930,9 +926,10 @@ class AcpSessionManager {
     final startedAt = _clock();
     try {
       if (_disposed) throw const AcpConnectionClosedException();
+      _requireCurrentOrigin(launch.origin);
       final promoted = await promoteConnector.promoteTerminalWindow(
         hostId: hostId,
-        connectionId: connectionId,
+        origin: launch.origin,
         windowId: windowId,
         providerId: launch.providerId,
         providerLabel: launch.label,
@@ -1093,7 +1090,11 @@ class AcpSessionManager {
     AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
     try {
-      await _stopSessions(replace, cancelled: cancelled);
+      await _stopSessions(
+        replace,
+        launchOrigin: launch.origin,
+        cancelled: cancelled,
+      );
     } on Object catch (error) {
       return AcpSessionLaunchFailed(null, _mapBridgeError(error));
     }
@@ -1542,7 +1543,20 @@ class AcpSessionManager {
         restoredWindow ||
         (snapshot != null && snapshot.attachment.bridgeKey != key.bridge);
     final reopening = snapshot == null && closedAtStart;
+    // A provider can return a running bridge from another workspace on
+    // this host. Only a confirmed native window may claim that bridge.
+    bool wrongWorkspace() =>
+        origin?.backend == RemoteMuxBackend.monkeyMux &&
+        !_canBindWindow(origin, key);
+    AcpSessionLaunchFailed wrongWorkspaceFailure() => AcpSessionLaunchFailed(
+      key,
+      const AcpSessionError(
+        kind: AcpSessionErrorKind.bridgeUnavailable,
+        message: 'Open this chat from its own MonkeyMux workspace.',
+      ),
+    );
     bool cancelled() =>
+        !_originCurrent(origin) ||
         (selectOnSuccess && !reopening && isClosingMuxWindow(key.bridge)) ||
         (recoveredWindow && _appLocked) ||
         ((background?.userInitiated == true ||
@@ -1565,6 +1579,7 @@ class AcpSessionManager {
         }
         final existing = _controllers[key.value];
         if (existing != null && existing.state.isLive) {
+          if (wrongWorkspace()) return _Done(wrongWorkspaceFailure());
           if (_canBindWindow(origin, key)) existing._origin = origin;
           if (selectOnSuccess) _select(key.value);
           return _Done(AcpSessionLaunchStarted(key));
@@ -1737,7 +1752,12 @@ class AcpSessionManager {
       return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
     }
     try {
-      await _stopSessions(replace, cancelled: cancelled);
+      if (bridgeCanResume() && wrongWorkspace()) return wrongWorkspaceFailure();
+      await _stopSessions(
+        replace,
+        launchOrigin: reconnectOrigin,
+        cancelled: () => cancelled() || (bridgeCanResume() && wrongWorkspace()),
+      );
     } on Object catch (error) {
       return AcpSessionLaunchFailed(key, _mapBridgeError(error));
     }
@@ -1754,6 +1774,10 @@ class AcpSessionManager {
       }
       // Another operation may have opened or closed it meanwhile.
       final tracked = _controllers[key.value];
+      if ((tracked?.state.isLive == true || bridgeCanResume()) &&
+          wrongWorkspace()) {
+        return _Done(wrongWorkspaceFailure());
+      }
       if (tracked != null && tracked.state.isLive) {
         if (_canBindWindow(origin, key)) tracked._origin = origin;
         if (selectOnSuccess) _select(key.value);
@@ -6892,10 +6916,16 @@ class AcpSessionManager {
   Future<void> _stopSessions(
     Iterable<AcpSessionKey> keys, {
     bool stopRemoteBridges = true,
+    AcpWindowOrigin? launchOrigin,
     bool Function()? cancelled,
   }) {
     final requested = keys.toList(growable: false);
     if (requested.isEmpty) return Future<void>.value();
+    // Resolution and queued work can both outlive the launch workspace.
+    // Leave the user's current chat running if the replacement cannot start.
+    _requireCurrentOrigin(launchOrigin);
+    bool stopCancelled() =>
+        !_originCurrent(launchOrigin) || (cancelled?.call() ?? false);
     // Nothing queued is sent once a stop is asked for, even when a setup
     // finishes first; the stop hands it back to the composer.
     final held = _holdDispatch(requested);
@@ -6903,13 +6933,13 @@ class AcpSessionManager {
       final current = [for (final key in requested) _currentKey(key)];
       // The blocking bridge may have spent the rest of the share's
       // lifetime loading its history. Leave it alone if the user left.
-      if (cancelled?.call() == true) {
+      if (stopCancelled()) {
         return Future.value(const _Done<void>(null));
       }
       final stopping = _stopAll(
         current,
         stopRemoteBridges: stopRemoteBridges,
-        cancelled: cancelled,
+        cancelled: launchOrigin == null ? cancelled : stopCancelled,
       );
       for (final key in current) {
         _trackBridgeWork(key.bridge, stopping);

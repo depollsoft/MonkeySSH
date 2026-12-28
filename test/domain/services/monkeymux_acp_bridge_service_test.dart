@@ -2218,6 +2218,24 @@ void main() {
           ),
         ),
       );
+      session.remoteMuxSessionName = 'api';
+      await expectLater(
+        service.promoteWindow(
+          session: session,
+          windowId: '@3',
+          providerId: 'builtin:copilot-cli',
+          providerLabel: 'Copilot',
+          launchArgv: const ['copilot', '--acp'],
+          cwd: '/repo',
+        ),
+        throwsA(
+          isA<MonkeyMuxAcpBridgeException>().having(
+            (e) => e.kind,
+            'kind',
+            MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+          ),
+        ),
+      );
       verifyZeroInteractions(mux);
     },
   );

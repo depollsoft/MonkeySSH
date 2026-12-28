@@ -114,11 +114,11 @@ class _FakePromoteConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    int? connectionId,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
     promoteCalls++;
-    lastPromoteConnectionId = connectionId;
+    lastPromoteConnectionId = origin?.connectionId;
     return MonkeyMuxWindowPromoteResult(
       bridgeId: _allocBridgeId(),
       windowId: windowId,
@@ -226,12 +226,14 @@ void main() {
   AcpSessionManager createManager({
     required _FakePromoteConnector connector,
     required bool isPro,
+    AcpWindowOrigin? Function(int)? windowOrigin,
   }) {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);
     final recentSessions = AcpRecentSessionsService(SettingsService(db));
     final manager = AcpSessionManager(
       connector: connector,
+      windowOrigin: windowOrigin,
       recentSessions: recentSessions,
       isProUnlocked: () => isPro,
     );
@@ -240,6 +242,30 @@ void main() {
   }
 
   group('AcpSessionManager.promoteTerminalWindowToSession', () {
+    test(
+      'switching projects cancels terminal promotion before stopping the TUI',
+      () async {
+        final connector = _FakePromoteConnector();
+        var workspace = 'work';
+        final manager = createManager(
+          connector: connector,
+          isPro: true,
+          windowOrigin: (id) =>
+              (connectionId: id, backend: null, workspace: workspace),
+        );
+        final pending = manager.promoteTerminalWindowToSession(
+          hostId: 1,
+          connectionId: 42,
+          windowId: '@2',
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/repo',
+        );
+        workspace = 'other';
+        expect(await pending, isA<AcpSessionLaunchFailed>());
+        expect(connector.promoteCalls, 0);
+      },
+    );
+
     test(
       'allows Free user to promote when no other native chat is open',
       () async {
