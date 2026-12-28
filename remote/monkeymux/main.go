@@ -6207,19 +6207,17 @@ func (s *muxServer) createWindowWithStarter(
 	initialWorktreePaths := normalizeWorktreePaths(options.worktreePaths, "")
 	initialPersistedWorktreePaths := slices.Clone(initialWorktreePaths)
 	var initialWorktreeKey sessionMetadataKey
+	deferSyncPersistableWorktree := false
 	if options.nativeAcpBridgeID == "" {
 		if key, ok := makeWindowSessionKey(agentTool, options.agentSessionID); ok {
-			if len(initialWorktreePaths) == 0 {
-				initialWorktreeKey = key
-				if key.isPersistable() {
-					initialWorktreePaths, initialPersistedWorktreePaths = hydrateSessionWorktreesWithRaw(key)
-				}
-			} else if !key.isPersistable() {
+			if key.isPersistable() {
+				// Defer hydration/seeding for persistable sessions until after
+				// the window is registered in s.windows so concurrent updates
+				// from other windows never miss the newly created window.
+				deferSyncPersistableWorktree = true
+			} else {
 				initialWorktreeKey = key
 			}
-			// Leave persistable windows with carried worktree paths unbound so
-			// background sync (or the next incremental set_worktree) seeds or
-			// reconciles them against the session metadata store.
 		}
 	}
 
@@ -6346,7 +6344,6 @@ func (s *muxServer) createWindowWithStarter(
 		s.windows = append(s.windows, window)
 	}
 	s.normalizeWindowPartitionLocked()
-	s.scheduleWindowSessionWorktreeSyncLocked(window)
 	if s.recovery != nil {
 		// A new window here means this server is serving the workspace again.
 		s.recovery.handoff = nil
@@ -6447,6 +6444,9 @@ func (s *muxServer) createWindowWithStarter(
 			StateRevision: stateRevision,
 			Windows:       snapshots,
 		})
+	}
+	if deferSyncPersistableWorktree {
+		s.syncWindowSessionWorktree(window.id)
 	}
 	return window, nil
 }
@@ -11052,6 +11052,10 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 				if !ok || otherKey != key {
 					continue
 				}
+				if len(other.pendingWorktreeOps) > 0 {
+					s.scheduleWindowSessionWorktreeSyncLocked(other)
+					continue
+				}
 				if other.worktreeSessionKey == key && other.worktreeAppliedSeq > seq {
 					continue
 				}
@@ -11059,7 +11063,6 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 				other.worktreePersistedPaths = slices.Clone(rawPaths)
 				other.worktreeSessionKey = key
 				other.worktreeAppliedSeq = seq
-				other.pendingWorktreeOps = nil
 				other.lastBroadcast = time.Now()
 				siblingSnapshots = append(siblingSnapshots, s.snapshotLocked(other))
 			}

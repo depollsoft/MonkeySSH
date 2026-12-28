@@ -314,7 +314,7 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 			if err != nil {
 				return nil, windowSnapshot{}, "", 0, 0, err
 			}
-			s.refreshWindowsForSessionWorktrees(scopedKey, livePaths, rawPaths, seq, "")
+			s.refreshWindowsForSessionWorktrees(scopedKey, livePaths, rawPaths, seq, "", "")
 			return livePaths, updated, serverID, orderRevision, stateRevision, nil
 		} else if window.nativeAcpSessionID == "" {
 			window.nativeAcpSessionID = scopedSessionID
@@ -336,7 +336,7 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 		if err != nil {
 			return nil, windowSnapshot{}, "", 0, 0, err
 		}
-		updated, serverID, orderRevision, stateRevision, refreshErr := s.refreshWindowsForSessionWorktrees(key, livePaths, rawPaths, seq, windowID)
+		updated, serverID, orderRevision, stateRevision, refreshErr := s.refreshWindowsForSessionWorktrees(key, livePaths, rawPaths, seq, windowID, windowID)
 		if refreshErr != nil {
 			return nil, windowSnapshot{}, "", 0, 0, refreshErr
 		}
@@ -399,13 +399,16 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 
 // refreshWindowsForSessionWorktrees propagates a persisted session worktree
 // update to every live window currently bound to key, ignoring updates
-// superseded by a higher sequence number.
+// superseded by a higher sequence number. Only consumedWindowID has its
+// pendingWorktreeOps cleared; sibling windows with unconsumed pending queues
+// keep their ops and are scheduled to sync against the updated shared record.
 func (s *muxServer) refreshWindowsForSessionWorktrees(
 	key sessionMetadataKey,
 	livePaths []string,
 	rawPaths []string,
 	seq uint64,
 	targetWindowID string,
+	consumedWindowID string,
 ) (windowSnapshot, string, uint64, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -422,14 +425,22 @@ func (s *muxServer) refreshWindowsForSessionWorktrees(
 		if !ok || wKey != key {
 			continue
 		}
-		if w.worktreeSessionKey == key && w.worktreeAppliedSeq > seq {
+		if w.id != consumedWindowID && len(w.pendingWorktreeOps) > 0 {
+			s.scheduleWindowSessionWorktreeSyncLocked(w)
+			continue
+		}
+		if seq > 0 && w.worktreeSessionKey == key && w.worktreeAppliedSeq > seq {
 			continue
 		}
 		w.worktreePaths = slices.Clone(livePaths)
 		w.worktreePersistedPaths = slices.Clone(rawPaths)
 		w.worktreeSessionKey = key
-		w.worktreeAppliedSeq = seq
-		w.pendingWorktreeOps = nil
+		if seq > 0 {
+			w.worktreeAppliedSeq = seq
+		}
+		if w.id == consumedWindowID {
+			w.pendingWorktreeOps = nil
+		}
 		w.lastBroadcast = time.Now()
 		updatedSnapshots = append(updatedSnapshots, s.snapshotLocked(w))
 	}

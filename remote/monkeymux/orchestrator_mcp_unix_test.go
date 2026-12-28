@@ -4142,7 +4142,53 @@ func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T
 		t.Fatalf("concurrent bind+add lost worktree: persisted=%v want both %q and %q", persistedRace, wtA, wtB)
 	}
 
-	// 16. Failed persistence returns an error from set_worktree instead of
+	// 16. Two sibling windows with distinct pending ops that discover the same
+	// session ID preserve and replay both queues instead of clearing the
+	// sibling's unconsumed ops.
+	sibKey, _ := makeSessionMetadataKey("claude", "sess-sibling-pending")
+	sibWin1, err := server.createWindow(createWindowOptions{
+		name:                   "claude-sib-1",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create sibWin1: %v", err)
+	}
+	sibWin2, err := server.createWindow(createWindowOptions{
+		name:                   "claude-sib-2",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create sibWin2: %v", err)
+	}
+	sibClient1 := newOrchestratorClient(sock, "orch-wt-resume", sibWin1.id, sibWin1.envToken)
+	sibClient2 := newOrchestratorClient(sock, "orch-wt-resume", sibWin2.id, sibWin2.envToken)
+	callOrchestratorToolJSON(t, sibClient1, "set_worktree", map[string]any{"action": "add", "path": wtA})
+	callOrchestratorToolJSON(t, sibClient2, "set_worktree", map[string]any{"action": "add", "path": wtB})
+
+	server.mu.Lock()
+	sibWin1.agentSessionID = "sess-sibling-pending"
+	sibWin1.agentSessionIdentityExact = true
+	sibWin2.agentSessionID = "sess-sibling-pending"
+	sibWin2.agentSessionIdentityExact = true
+	server.mu.Unlock()
+
+	server.syncWindowSessionWorktree(sibWin1.id)
+	server.syncWindowSessionWorktree(sibWin2.id)
+
+	persistedSib := lookupSessionWorktrees(sibKey)
+	if !slices.Contains(persistedSib, wtA) || !slices.Contains(persistedSib, wtB) {
+		t.Fatalf("sibling pending sync dropped unconsumed ops: persisted=%v want both %q and %q", persistedSib, wtA, wtB)
+	}
+
+	// 17. Failed persistence returns an error from set_worktree instead of
 	// acknowledging a clear/update that did not save.
 	metaPath, err := sessionMetadataStatePath()
 	if err != nil {
