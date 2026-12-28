@@ -789,7 +789,7 @@ Future<SftpBatchReport> uploadSftpFiles({
     var wroteBytes = false;
     // Without a first byte, a refusal of an empty replacement can be the last
     // step as well.
-    var begun = found != null && totalBytes == 0;
+    var begun = found != null && (totalBytes ?? 0) == 0;
     try {
       await service.uploadStream(
         sftp: sftp,
@@ -887,7 +887,7 @@ Future<SftpBatchReport> uploadSftpFiles({
         cleanupFailed = true;
       }
       if (!progress.cancelRequested || (found == null && !publishing)) rethrow;
-      throw SftpBatchItemFailure(describeSftpBatchError(error));
+      throw SftpBatchItemFailure(describeSftpBatchError(error), cause: error);
     }
   }
 

@@ -651,6 +651,28 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(_results(moved), ['x: failed Failed. It may be moved already']);
     });
 
+    test('a server that breaks the protocol ends the batch', () {
+      fakeAsync((clock) {
+        final server = SftpFolderServer([]);
+        SftpBatchReport? report;
+        unawaited(
+          deleteSftpFiles(
+            sftp: server.sftp,
+            files: [for (final path in paths) _file(path)],
+            progress: SftpBatchProgress(verb: 'Deleting', total: paths.length),
+          ).then((value) => report = value),
+        );
+        clock.elapse(const Duration(minutes: 5));
+        expect(server.removes, sftpBatchWidth);
+        expect(report!.unanswered, isTrue);
+        expect(report!.results.map((result) => result.detail), [
+          for (var i = 0; i < sftpBatchWidth; i++)
+            'Connection lost. It may be deleted already',
+          for (var i = sftpBatchWidth; i < paths.length; i++) 'Not attempted',
+        ]);
+      });
+    });
+
     test('an earlier refusal does not hide a lost connection', () async {
       final host = InMemorySftpClient();
       for (final path in paths) {
@@ -1589,6 +1611,41 @@ void registerPresentationScreensSftpBatchPoolTests() {
         ]);
         expect(contentOf(host), {'/to/a.txt': 'a', '/to/b.txt': ?after});
       }
+    });
+
+    test('a refused replacement by an empty file is not tried again', () async {
+      final folder = await Directory.systemTemp.createTemp('sftp-batch-');
+      addTearDown(() => folder.delete(recursive: true));
+      final empty = await File('${folder.path}/a').create();
+      final host = emptyHost()
+        ..posixRename = false
+        ..writeFile('/to/a', 'old'.codeUnits);
+      var refusals = 0;
+      host.onRefusedRename = (_, _) => refusals++;
+      final report = await upload(DistantSftpClient(host), [
+        // Of unknown size, so nothing says beforehand that it is empty.
+        AppPlatformFile(name: 'a', path: empty.path, size: -1),
+        local('b', 'b'),
+      ]);
+      expect(_results(report).first, 'a: failed The server refused it');
+      expect(refusals, 1);
+      expect(contentOf(host)['/to/a'], 'old');
+    });
+
+    test('a connection lost after Cancel is still noticed', () async {
+      final host = emptyHost()..writeFile('/to/a', 'old'.codeUnits);
+      final sftp = DistantSftpClient(host);
+      final progress = SftpBatchProgress(verb: 'Uploading', total: 1);
+      host.afterWrite = (_) {
+        progress.cancel();
+        sftp.drop();
+      };
+      final report = await upload(sftp, [
+        local('a', 'ours'),
+      ], progress: progress);
+      expect(_results(report), ['a: failed Connection lost']);
+      expect(report.unanswered, isTrue);
+      expect(report.warning, contains('Temporary files may remain'));
     });
 
     test('a replaced link is not tried again', () async {

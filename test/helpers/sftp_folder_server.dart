@@ -114,6 +114,7 @@ class SftpFolderServer {
   final closed = <int>[];
   final requestIds = <int>[];
   int readdirs = 0;
+  int removes = 0;
   int mostAtOnce = 0;
   DateTime? lastReadReply;
 
@@ -154,6 +155,10 @@ class SftpFolderServer {
         final request = SftpClosePacket.decode(payload);
         closed.add(request.handle.single);
         _send(_status(request.requestId, SftpStatusCode.ok));
+      case SftpRemovePacket.packetType:
+        // Breaks the protocol, so the client ends the session.
+        removes++;
+        _send(SftpVersionPacket(3).encode());
       case SftpRealpathPacket.packetType:
         final id = SftpRealpathPacket.decode(payload).requestId;
         requestIds.add(id);
