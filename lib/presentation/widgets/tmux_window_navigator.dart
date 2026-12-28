@@ -1691,11 +1691,15 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final windows = _windows ?? const <TmuxWindow>[];
+    final sessions = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
+        ? _watchHostMuxSessions()
+        : const <AcpSessionState>[];
     _projection = MuxWindowProjection(
-      _windows ?? const [],
-      widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-          ? _watchHostMuxSessions()
-          : const [],
+      windows,
+      widget.session.project == null
+          ? sessions
+          : acpSessionsInWorkspace(sessions, windows),
       selectedChat: widget.activeNativeAcpSessionKey,
       liveOrphansOnly: true,
     );
@@ -1708,7 +1712,6 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       _tmuxNavigatorMaxHeightCap,
     );
 
-    final windows = _windows ?? const <TmuxWindow>[];
     final showArrangeAction =
         !_isLoadingWindows && (_arranging || _canArrangeWindows);
     final showShortcutButton =

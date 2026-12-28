@@ -3960,6 +3960,82 @@ void main() {
     },
   );
 
+  for (final restored in [true, false]) {
+    testWidgets(
+      'project windows in Connections use the assigned workspace (restored=$restored)',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final host =
+            _buildHost(
+              id: 1,
+              label: 'Studio',
+              sortOrder: 0,
+              tmuxSessionName: 'app',
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            ).copyWith(
+              projectDirectories: const Value(
+                '[{"name":"api","directory":"/api"}]',
+              ),
+            );
+        final connection = _buildActiveConnection(
+          connectionId: 7,
+          hostId: host.id,
+          remoteMuxBackend: restored ? null : host.projectBackend,
+          remoteMuxSessionName: restored ? null : 'api',
+        );
+        final session =
+            SshSession(
+                connectionId: 7,
+                hostId: host.id,
+                client: MockSshClient(),
+                config: connection.config,
+                project: host.projects.last,
+                projectBackend: host.projectBackend,
+                isAutoRestored: restored,
+              )
+              ..remoteMuxBackend = connection.remoteMuxBackend
+              ..remoteMuxSessionName = connection.remoteMuxSessionName;
+        final sessions = _MutableActiveSessionsNotifier(
+          initialConnections: [connection],
+          initialSessions: [session],
+        );
+        final manager = FakeAcpSessionManager(
+          sessions: [fakeAcpSession(title: 'Sibling task')],
+        );
+        addTearDown(manager.dispose);
+        final mux = _homeMonkeyMuxService();
+        when(() => mux.watchWindowChanges(session, any()))
+            .thenAnswer((_) => _idleWindowChanges());
+        for (final name in ['app', 'api']) {
+          when(() => mux.listWindows(session, name)).thenAnswer(
+            (_) async => [
+              TmuxWindow(index: 0, name: '$name shell', isActive: true),
+            ],
+          );
+        }
+        await tester.pumpWidget(
+          buildMobileHomeScreen(
+            db: db,
+            initialTab: HomeScreenTab.connections,
+            overrides: [
+              activeSessionsProvider.overrideWith(() => sessions),
+              allHostsProvider.overrideWith((ref) => Stream.value([host])),
+              monkeyMuxServiceProvider.overrideWithValue(mux),
+              acpSessionManagerProvider.overrideWithValue(manager),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+        verifyNever(() => mux.listWindows(session, 'app'));
+        expect(find.text('Sibling task'), findsNothing);
+        expect(find.text('api shell'), findsOneWidget);
+        expect(find.text('api · 1 window'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
   testWidgets(
     'connection badge includes native windows in MonkeyMux window list',
     (tester) async {

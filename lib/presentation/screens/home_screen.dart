@@ -55,7 +55,8 @@ import '../providers/continue_session.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/host_row_providers.dart';
 import '../view_models/mux_badge_controller.dart';
-import '../widgets/acp_session_presentation.dart' show acpWindowFolderLabels;
+import '../widgets/acp_session_presentation.dart'
+    show acpSessionsInWorkspace, acpWindowFolderLabels;
 import '../widgets/agent_tool_icon.dart';
 import '../widgets/agent_worktree_removal.dart';
 import '../widgets/ai_session_picker.dart';
@@ -2706,8 +2707,9 @@ class _ConnectionRow extends ConsumerWidget {
         host?.label ??
         connection.config.hostLabel ??
         'Host ${connection.hostId}';
+    final assignment = ref.watch(connectionProjectProvider(connectionId));
     final project =
-        ref.watch(connectionProjectProvider(connectionId))?.project ??
+        assignment?.project ??
         host?.projects
             .where((p) => p.name == connection.remoteMuxSessionName)
             .firstOrNull;
@@ -2879,7 +2881,7 @@ class _ConnectionRow extends ConsumerWidget {
                 ),
                 if ((!grouped ||
                         connection.remoteMuxBackend != null ||
-                        host?.projectBackend != null) &&
+                        assignment?.backend != null) &&
                     !secondaryAttachments.contains(connectionId) &&
                     state == SshConnectionState.connected)
                   _RestsWhileCovered(
@@ -2890,9 +2892,11 @@ class _ConnectionRow extends ConsumerWidget {
                       connectionId: connectionId,
                       preferredSessionName:
                           connection.remoteMuxSessionName ??
+                          assignment?.project.name ??
                           preferredTmuxSessionName,
                       configuredMuxBackend:
                           connection.remoteMuxBackend ??
+                          assignment?.backend ??
                           RemoteMuxBackendPresentation.fromStorageValue(
                             host?.remoteMuxBackend,
                           ) ??
@@ -4095,7 +4099,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       _allowsAgentSessions(ref.read(monetizationStateProvider));
 
   RemoteMuxBackend _resolveMuxBackend(SshSession session) {
-    final activeBackend = session.remoteMuxBackend;
+    final activeBackend = session.remoteMuxBackend ?? session.projectBackend;
     if (activeBackend != null) {
       return activeBackend;
     }
@@ -4122,6 +4126,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         activeSessionName.isNotEmpty &&
         session.remoteMuxBackend == backend) {
       return activeSessionName;
+    }
+    // A restored project already owns a workspace before its shell attaches.
+    final project = session.project;
+    if (project != null && session.projectBackend == backend) {
+      return project.name;
     }
     final preferredAgentSessionName = _preferredAgentSessionName;
     if (preferredAgentSessionName != null &&
@@ -4303,7 +4312,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       context,
       ref,
       windows: windows,
-      sessions: nativeAcpSessions,
+      sessions: activeSession?.project == null
+          ? nativeAcpSessions
+          : acpSessionsInWorkspace(nativeAcpSessions, windows),
       hostId: hostId,
       usesMonkeyMux: _badge.muxBackend == RemoteMuxBackend.monkeyMux,
       session: activeSession,
