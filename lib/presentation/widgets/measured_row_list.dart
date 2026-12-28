@@ -1,0 +1,184 @@
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart';
+
+/// Rows that follow each other in a [MeasuredRowList]. Each is as tall as
+/// [prototype], or as tall as it likes when that is null.
+typedef RowRun = ({int count, Widget? prototype});
+
+/// Where a row of a [MeasuredRowList] starts and how tall it is. A guess, not
+/// [exact], for a row without a prototype that isn't built.
+typedef RowPlace = ({double top, double height, bool exact});
+
+/// A scrolling list that measures one row of each kind instead of every row.
+///
+/// Without a known height, a jump down a list has to build and lay out all the
+/// rows it passes. With one, only those on screen are built, and
+/// [MeasuredRowListState.placeOf] says where any row is.
+class MeasuredRowList extends StatefulWidget {
+  /// Creates a [MeasuredRowList].
+  const MeasuredRowList({
+    required this.controller,
+    required this.runs,
+    required this.itemBuilder,
+    this.bottomPadding = 0,
+    this.keyboardDismissBehavior,
+    super.key,
+  });
+
+  /// Scrolls the list.
+  final ScrollController controller;
+
+  /// The kinds of rows, in order. Their number must stay the same; a kind
+  /// without rows has a count of zero.
+  final List<RowRun> runs;
+
+  /// Builds the row at an index that counts through all [runs].
+  final IndexedWidgetBuilder itemBuilder;
+
+  /// Space below the last row.
+  final double bottomPadding;
+
+  /// How scrolling hides the keyboard.
+  final ScrollViewKeyboardDismissBehavior? keyboardDismissBehavior;
+
+  @override
+  State<MeasuredRowList> createState() => MeasuredRowListState();
+}
+
+/// Finds the rows of a [MeasuredRowList].
+class MeasuredRowListState extends State<MeasuredRowList> {
+  late final _slivers = [for (final _ in widget.runs) GlobalKey()];
+
+  /// Where row [index] is, or null before the first layout.
+  RowPlace? placeOf(int index) {
+    var top = 0.0;
+    var row = index;
+    for (final (i, run) in widget.runs.indexed) {
+      final sliver = _slivers[i].currentContext?.findRenderObject();
+      if (sliver is! RenderSliver || sliver.geometry == null) return null;
+      if (row >= run.count) {
+        row -= run.count;
+        top += sliver.geometry!.scrollExtent;
+        continue;
+      }
+      if (sliver is _RenderSteadyRows) {
+        final height = sliver.rowHeight;
+        if (height == null) return null;
+        return (top: top + row * height, height: height, exact: true);
+      }
+      return _placeIn(sliver as RenderSliverMultiBoxAdaptor, row, top);
+    }
+    return null;
+  }
+
+  RowPlace? _placeIn(RenderSliverMultiBoxAdaptor rows, int row, double top) {
+    for (
+      var child = rows.firstChild;
+      child != null;
+      child = rows.childAfter(child)
+    ) {
+      final start = rows.childScrollOffset(child)!;
+      if (rows.indexOf(child) == row) {
+        return (top: top + start, height: child.size.height, exact: true);
+      }
+      if (child == rows.lastChild) {
+        // Go by the average height of the rows so far.
+        final height = (start + child.size.height) / (rows.indexOf(child) + 1);
+        return (top: top + row * height, height: height, exact: false);
+      }
+    }
+    return null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final slivers = <Widget>[];
+    var count = 0;
+    for (final (i, run) in widget.runs.indexed) {
+      final first = count;
+      final rows = SliverChildBuilderDelegate(
+        (context, row) => widget.itemBuilder(context, first + row),
+        childCount: run.count,
+        semanticIndexOffset: first,
+      );
+      slivers.add(switch (run.prototype) {
+        null => SliverList(key: _slivers[i], delegate: rows),
+        final prototype => _SteadyRows(
+          key: _slivers[i],
+          count: run.count,
+          child: SliverPrototypeExtentList(
+            delegate: rows,
+            // Nobody sees the prototype, so its buttons must not take focus.
+            prototypeItem: ExcludeFocus(child: prototype),
+          ),
+        ),
+      });
+      count += run.count;
+    }
+    return CustomScrollView(
+      controller: widget.controller,
+      keyboardDismissBehavior: widget.keyboardDismissBehavior,
+      semanticChildCount: count,
+      // A screen reader is told the first row on screen in this order.
+      paintOrder: SliverPaintOrder.lastIsTop,
+      slivers: [
+        ...slivers,
+        SliverPadding(padding: EdgeInsets.only(bottom: widget.bottomPadding)),
+      ],
+    );
+  }
+}
+
+/// Keeps the row at the top of the screen where it is when all rows change
+/// height, as they do when files are being selected or text grows.
+class _SteadyRows extends SingleChildRenderObjectWidget {
+  const _SteadyRows({
+    required this.count,
+    required SliverPrototypeExtentList super.child,
+    super.key,
+  });
+
+  final int count;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderSteadyRows(count);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderSteadyRows renderObject,
+  ) => renderObject.count = count;
+}
+
+class _RenderSteadyRows extends RenderProxySliver {
+  _RenderSteadyRows(this._count);
+
+  int get count => _count;
+  int _count;
+  set count(int value) {
+    if (value == _count) return;
+    _count = value;
+    // The list itself only notices new rows once it scrolls.
+    child?.markNeedsLayout();
+  }
+
+  /// The height of every row, once there were any.
+  double? rowHeight;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    if (_count == 0 || geometry!.scrollOffsetCorrection != null) return;
+    final before = rowHeight;
+    final now = rowHeight = geometry!.scrollExtent / _count;
+    if (before == null || (now - before).abs() < 0.01) return;
+    // This many rows are above the top of the screen, the last one in part.
+    final above = math.min(constraints.scrollOffset / before, _count);
+    if (above == 0) return;
+    // The viewport moves by this much and lays out again in the same frame.
+    geometry = SliverGeometry(scrollOffsetCorrection: above * (now - before));
+  }
+}

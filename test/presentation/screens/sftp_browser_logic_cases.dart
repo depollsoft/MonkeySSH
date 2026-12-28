@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cross_file/cross_file.dart';
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -101,9 +102,9 @@ void registerPresentationScreensSftpBrowserLogicTests() {
     test('scrolls upward when the highlighted file is above the viewport', () {
       expect(
         resolveSftpHighlightedFileScrollOffset(
-          highlightedIndex: 2,
+          rowTop: 128,
+          rowHeight: 64,
           currentOffset: 300,
-          itemExtentEstimate: 64,
           viewportExtent: 240,
           maxScrollExtent: 2000,
         ),
@@ -116,9 +117,9 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       () {
         expect(
           resolveSftpHighlightedFileScrollOffset(
-            highlightedIndex: 12,
+            rowTop: 768,
+            rowHeight: 64,
             currentOffset: 120,
-            itemExtentEstimate: 64,
             viewportExtent: 240,
             maxScrollExtent: 2000,
           ),
@@ -132,9 +133,9 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       () {
         expect(
           resolveSftpHighlightedFileScrollOffset(
-            highlightedIndex: 4,
+            rowTop: 256,
+            rowHeight: 64,
             currentOffset: 180,
-            itemExtentEstimate: 64,
             viewportExtent: 240,
             maxScrollExtent: 2000,
           ),
@@ -142,6 +143,34 @@ void registerPresentationScreensSftpBrowserLogicTests() {
         );
       },
     );
+
+    test('shows the start of a highlighted file taller than the viewport', () {
+      expect(
+        resolveSftpHighlightedFileScrollOffset(
+          rowTop: 1200,
+          rowHeight: 120,
+          currentOffset: 0,
+          viewportExtent: 80,
+          maxScrollExtent: 2000,
+        ),
+        1184,
+      );
+    });
+
+    test('samples one character of each script in file names', () {
+      SftpName file(String name) =>
+          SftpName(filename: name, longname: '', attr: SftpFileAttrs());
+      expect(sampleSftpNameScripts([file('plain.txt'), file('a b_c')]), '');
+      expect(
+        sampleSftpNameScripts([
+          file('été.txt'),
+          file('ภาษา ไทย'),
+          file('ทดสอบ'),
+          file('photo 😀.jpg'),
+        ]),
+        'éภไ😀',
+      );
+    });
 
     test('detects previewable image file names including svg', () {
       expect(isPreviewableImageFileName('screenshot.png'), isTrue);
