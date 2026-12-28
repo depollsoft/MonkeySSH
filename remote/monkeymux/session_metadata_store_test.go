@@ -214,14 +214,17 @@ func TestSessionMetadataStorePrunesExpiredCapsEntriesAndRespectsNewerSchema(t *t
 }
 
 func TestNormalizeWorktreePathsPreservesTrailingSpaces(t *testing.T) {
-	got := normalizeWorktreePaths([]string{"/repo/feature ", "/repo/feature", "/repo/feature /"}, "")
-	want := []string{"/repo/feature ", "/repo/feature"}
+	spacePath := filepath.FromSlash("/repo/feature ")
+	plainPath := filepath.FromSlash("/repo/feature")
+	trailingSep := spacePath + string(filepath.Separator)
+	got := normalizeWorktreePaths([]string{spacePath, plainPath, trailingSep}, "")
+	want := []string{spacePath, plainPath}
 	if !slices.Equal(got, want) {
 		t.Fatalf("normalizeWorktreePaths = %q, want %q", got, want)
 	}
-	gotLegacy := normalizeWorktreePaths(nil, "/repo/feature ")
-	if !slices.Equal(gotLegacy, []string{"/repo/feature "}) {
-		t.Fatalf("normalizeWorktreePaths(legacy) = %q, want [/repo/feature ]", gotLegacy)
+	gotLegacy := normalizeWorktreePaths(nil, spacePath)
+	if !slices.Equal(gotLegacy, []string{spacePath}) {
+		t.Fatalf("normalizeWorktreePaths(legacy) = %q, want %q", gotLegacy, []string{spacePath})
 	}
 }
 
