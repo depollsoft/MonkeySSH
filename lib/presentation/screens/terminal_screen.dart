@@ -1052,7 +1052,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       const <KeyboardToolbarSnippetFolder>[];
   bool _isNativeSelectionMode = false;
   bool _shellCompletionsEnabled = false;
-  int? _connectionId;
+  int? _currentConnectionId;
   int _connectGeneration = 0;
   double? _pinchBaseFontSize;
   double? _pinchFontSize;
@@ -1525,6 +1525,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   // Cache the notifier for use in dispose
   ActiveSessionsNotifier? _sessionsNotifier;
+  late final ConnectionViewers _openTerminals;
+  int? _claimedConnectionId;
+  VoidCallback? _releaseConnectionClaim;
   late final TmuxService _tmuxService;
   late final MonkeyMuxService _monkeyMuxService;
   late final MuxSessionEndHolds _muxSessionEndHolds;
@@ -2632,6 +2635,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _terminalAppThemeOverrideNotifier = ref.read(
       terminalAppThemeOverrideProvider.notifier,
     );
+    _openTerminals = ref.read(openTerminalsProvider);
     final terminalWakeLockService = ref.read(terminalWakeLockServiceProvider);
     _sessionController = TerminalSessionController(
       wakeLockService: terminalWakeLockService,
@@ -4447,6 +4451,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool Function()? initialShareCurrent,
     bool forceNew = false,
     bool showProgressDialog = false,
+    List<Duration> retryDelays = const [],
   }) async {
     if (!mounted || _connectionCancelled) return;
     if (widget.initialProjectName != null && _selectedProject == null) {
@@ -4583,6 +4588,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       shouldForceNew = true;
     }
 
+    final pendingRetries = [...retryDelays];
     while (true) {
       final monetizationState =
           ref.read(monetizationStateProvider).asData?.value ??
@@ -4628,6 +4634,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted || connectGeneration != _connectGeneration) return;
 
       if (!result.success || result.connectionId == null) {
+        if (result.unreachable && pendingRetries.isNotEmpty) {
+          await Future<void>.delayed(pendingRetries.removeAt(0));
+          if (!isCurrentConnect()) return;
+          if (!_wasBackgrounded) continue;
+          // Nobody is waiting for it. Coming back starts over.
+          _connectionLostWhileBackgrounded = true;
+          setState(() => _isConnecting = false);
+          return;
+        }
         setState(() {
           _isConnecting = false;
           _connectionCancelled = result.cancelled;
@@ -14955,6 +14970,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _connectionLostWhileBackgrounded = !suppressAutomaticReconnect;
       return;
     }
+    if (mounted &&
+        !_isConnecting &&
+        !suppressAutomaticReconnect &&
+        (_sessionsNotifier?.wasLostWhileAway(connectionId) ?? false)) {
+      _reconnectAfterReturn();
+      return;
+    }
     if (_unconfirmedNotificationReuseConnectionId == connectionId &&
         !suppressAutomaticReconnect) {
       _unconfirmedNotificationReuseConnectionId = null;
@@ -15020,6 +15042,34 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
+  /// Reconnects a terminal whose connection was lost while the app was away.
+  void _reconnectAfterReturn() {
+    if (widget.shareId == null || _shareHandoff?.isCurrent?.call() == true) {
+      _terminal.write('\r\n[reconnecting...]\r\n');
+    }
+    unawaited(_reconnect(showProgressDialog: false));
+  }
+
+  int? get _connectionId => _currentConnectionId;
+
+  /// Claims the connection for this screen. A lost one stays claimed while the
+  /// screen brings it back, so that it does not also come back without a shell.
+  set _connectionId(int? connectionId) {
+    _currentConnectionId = connectionId;
+    if (connectionId == null || connectionId == _claimedConnectionId) return;
+    final release = _releaseConnectionClaim;
+    _claimedConnectionId = connectionId;
+    _releaseConnectionClaim = _openTerminals.add(connectionId);
+    release?.call();
+  }
+
+  /// The user gave up on this terminal's connection, so it stays closed.
+  void _dismissLostConnection() {
+    if (_claimedConnectionId case final connectionId?) {
+      _sessionsNotifier?.dismissLostConnection(connectionId);
+    }
+  }
+
   void _prepareTerminalForLostConnection(SshSession? session) {
     _preserveNativeTargetForReconnect();
     _nativeAcpWindowRequestGeneration++;
@@ -15070,6 +15120,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         setState(() => _isConnecting = false);
       }
       _connectionLostWhileBackgrounded = true;
+    } else if (connectionId != null &&
+        !_isConnecting &&
+        (_sessionsNotifier?.isAway ?? false) &&
+        (previousSession?.isTransportClosed ?? false)) {
+      // The app is back, and the system had closed the socket meanwhile. The
+      // cleanup below reports the lost connection, which then reconnects.
     } else if (connectionId != null &&
         _unconfirmedNotificationReuseConnectionId == connectionId &&
         !_retriedNotificationReconnect) {
@@ -15146,6 +15202,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _disconnect() async {
     _connectGeneration++;
+    _dismissLostConnection();
     final connectionId = _connectionId;
     _connectionId = null;
     _unconfirmedNotificationReuseConnectionId = null;
@@ -15212,6 +15269,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     _connectionCancelled = true;
+    _dismissLostConnection();
     final token = _connectionAttempt;
     if (token != null) {
       token.cancel();
@@ -15287,6 +15345,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         showProgressDialog: showProgressDialog,
         shareConnect: handoff?.connect,
         initialShareCurrent: handoff?.isCurrent,
+        retryDelays: showProgressDialog || handoff != null
+            ? const []
+            : lostConnectionRetryDelays,
       );
     } finally {
       if (!mounted) {
@@ -15374,6 +15435,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // Invalidate any queued native window open so it cannot start later.
     _nativeAcpWindowRequestGeneration++;
     _cancelNativeAcpWindowOpen(abandon: true);
+    _releaseConnectionClaim?.call();
     _sessionController.dispose();
     _stopSharedClipboardSync();
     _stopTmuxForegroundVerification();
@@ -15467,11 +15529,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       if (_connectionLostWhileBackgrounded && mounted) {
         _connectionLostWhileBackgrounded = false;
-        if (widget.shareId == null ||
-            _shareHandoff?.isCurrent?.call() == true) {
-          _terminal.write('\r\n[reconnecting...]\r\n');
-        }
-        unawaited(_reconnect(showProgressDialog: false));
+        _reconnectAfterReturn();
       } else if (session != null &&
           _activeNativeAcpSessionKey == null &&
           _nativeAcpLaunchState == null) {

@@ -1238,6 +1238,10 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   onWaitForResumeLivenessProbe;
   final bool reuseExistingOnConnect;
   final disconnectedConnectionIds = <int>[];
+  final lostWhileAway = <int>{};
+
+  /// What the next attempts return before one succeeds.
+  final connectFailures = <SshConnectionResult>[];
   final connectForceNewValues = <bool>[];
   final projectNames = <String?>[];
   final automaticForwardHolds = <int>[];
@@ -1369,6 +1373,7 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
       resetLog: true,
     );
     await connectCompleter?.future;
+    if (connectFailures.isNotEmpty) return connectFailures.removeAt(0);
     disconnectedConnectionIds.remove(reconnectSession.connectionId);
     state = {
       ...state,
@@ -1421,7 +1426,14 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   Future<void> handleUnexpectedDisconnect(
     int connectionId, {
     required String message,
-  }) => disconnect(connectionId);
+  }) {
+    if (isAway) lostWhileAway.add(connectionId);
+    return disconnect(connectionId);
+  }
+
+  @override
+  bool wasLostWhileAway(int connectionId) =>
+      lostWhileAway.contains(connectionId);
 
   void dropSessionButKeepConnectedState(int connectionId) {
     if (!disconnectedConnectionIds.contains(connectionId)) {
@@ -29415,6 +29427,117 @@ void registerTerminalScreenTests({
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
+
+      group('a connection that turns out dead after the app is back', () {
+        /// Leaves the app and comes back, with the connection still listed.
+        Future<_TestActiveSessionsNotifier> comeBack(
+          WidgetTester tester,
+        ) async {
+          // One made in setUp belongs to the real clock, so completing it would
+          // not reach the session while the test pumps.
+          shellDoneCompleter = Completer<void>();
+          final sessions = _TestActiveSessionsNotifier(session);
+          await pumpScreen(tester, activeSessions: sessions);
+          await _settle(tester);
+          sessions
+            ..connectForceNewValues.clear()
+            ..isAway = true;
+          for (final state in [
+            AppLifecycleState.inactive,
+            AppLifecycleState.hidden,
+            AppLifecycleState.paused,
+            AppLifecycleState.hidden,
+            AppLifecycleState.inactive,
+            AppLifecycleState.resumed,
+          ]) {
+            tester.binding.handleAppLifecycleStateChanged(state);
+          }
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, isEmpty);
+          return sessions;
+        }
+
+        testWidgets('reconnects when the check drops it', (tester) async {
+          final sessions = await comeBack(tester);
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, [true]);
+          expect(find.text('Connection closed'), findsNothing);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('reconnects when its shell ends with it', (tester) async {
+          final sessions = await comeBack(tester);
+          when(() => sshClient.isClosed).thenReturn(true);
+          shellDoneCompleter.complete();
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, [true]);
+          expect(find.text('Connection closed'), findsNothing);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('stays closed when only its shell ended', (tester) async {
+          final sessions = await comeBack(tester);
+          when(() => sshClient.isClosed).thenReturn(false);
+          shellDoneCompleter.complete();
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, isEmpty);
+          expect(find.text('Connection closed'), findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('keeps trying until the network is there', (tester) async {
+          const unreachable = SshConnectionResult(
+            success: false,
+            error: 'Connection failed: Network is unreachable',
+            unreachable: true,
+          );
+          final sessions = await comeBack(tester);
+          sessions.connectFailures.addAll([unreachable, unreachable]);
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await tester.pump();
+          await tester.pump();
+          expect(sessions.connectForceNewValues, hasLength(1));
+          expect(find.text('Cancel'), findsOneWidget);
+          await tester.pump(const Duration(seconds: 3));
+          expect(sessions.connectForceNewValues, hasLength(2));
+          await tester.pump(const Duration(seconds: 10));
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, hasLength(3));
+          expect(find.byType(MonkeyTerminalView), findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('Cancel ends the attempts and gives the connection up', (
+          tester,
+        ) async {
+          final sessions = await comeBack(tester);
+          final dismissed = <int>[];
+          sessions
+            ..addLifecycleListener((event) {
+              if (event is ActiveSessionLossDismissedEvent) {
+                dismissed.add(event.connectionId);
+              }
+            })
+            ..connectFailures.addAll([
+              for (var i = 0; i < 9; i++)
+                const SshConnectionResult(success: false, unreachable: true),
+            ]);
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await tester.pump();
+          await tester.pump();
+          await tester.tap(find.text('Cancel'));
+          await tester.pump(const Duration(minutes: 2));
+          expect(sessions.connectForceNewValues, hasLength(1));
+          expect(dismissed, [session.connectionId]);
+          expect(find.text('Connection Cancelled'), findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+      });
 
       testWidgets('reloads the active native chat after reconnecting', (
         tester,
