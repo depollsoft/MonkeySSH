@@ -645,7 +645,7 @@ class SftpClient {
       final length = _buffer.byteData.getUint32(0);
       if (length > _kMaxPacketLength) {
         _closeError(
-          SftpAbortError(
+          SftpError(
             'Incoming SFTP packet is too large: $length bytes '
             '(maximum $_kMaxPacketLength bytes)',
           ),
@@ -684,7 +684,7 @@ class SftpClient {
 
   void _handleVersionPacket(Uint8List payload) {
     if (_handshake.isCompleted) {
-      _closeError(SftpAbortError('Unexpected version packet'));
+      _closeError(SftpError('Unexpected version packet'));
       return;
     }
 

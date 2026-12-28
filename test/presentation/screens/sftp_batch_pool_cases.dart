@@ -652,8 +652,8 @@ void registerPresentationScreensSftpBatchPoolTests() {
     });
 
     test('a server that breaks the protocol ends the batch', () {
-      fakeAsync((clock) {
-        final server = SftpFolderServer([]);
+      void check(Uint8List reply) => fakeAsync((clock) {
+        final server = SftpFolderServer([])..removeReply = reply;
         SftpBatchReport? report;
         unawaited(
           deleteSftpFiles(
@@ -667,10 +667,11 @@ void registerPresentationScreensSftpBatchPoolTests() {
         expect(report!.unanswered, isTrue);
         expect(report!.results.map((result) => result.detail), [
           for (var i = 0; i < sftpBatchWidth; i++)
-            'Connection lost. It may be deleted already',
+            'Failed. It may be deleted already',
           for (var i = sftpBatchWidth; i < paths.length; i++) 'Not attempted',
         ]);
       });
+      SftpFolderServer.nonsense.forEach(check);
     });
 
     test('an earlier refusal does not hide a lost connection', () async {

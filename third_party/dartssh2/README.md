@@ -20,10 +20,6 @@ version 1 of `hardlink@openssh.com`, `hardLink` publishes a completed file
 without replacing a destination created by another client. Its request
 payload lives in `sftp_packet_ext.dart`.
 
-In the same file, a session that the client closes after a broken packet fails its
-requests with `SftpAbortError`, like a closed channel, so that callers can tell it
-from an odd answer to one request.
-
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:
 
 - Input goes into a buffer that grows geometrically and is parsed at an

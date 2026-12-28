@@ -100,9 +100,9 @@ class SftpBatchItemFailure implements Exception {
   /// A request that changes the server failed with [cause]. Without an answer
   /// nobody knows whether it was carried out, so [mayBe] says what to expect.
   SftpBatchItemFailure.sent(Object this.cause, String mayBe)
-    : detail = _isUnconfirmed(cause)
-          ? '${describeSftpBatchError(cause)}. $mayBe'
-          : describeSftpBatchError(cause);
+    : detail = cause is SftpStatusError
+          ? describeSftpBatchError(cause)
+          : '${describeSftpBatchError(cause)}. $mayBe';
 
   /// Short, path-free reason shown for the item.
   final String detail;
@@ -303,13 +303,14 @@ bool _isUnconfirmed(Object error) =>
 ///
 /// A cancellation marks the interrupted and remaining items as skipped. With
 /// [stopOnFailure], the first failure skips the remaining items too, and a
-/// lost connection always does. Either way, items that are running come to
-/// their own end first.
+/// lost connection or a closed [sftp] always does. Either way, items that are
+/// running come to their own end first.
 Future<SftpBatchReport> runSftpBatch<T>({
   required List<T> items,
   required String Function(T item) nameOf,
   required Future<void> Function(T item, int index) run,
   required SftpBatchProgress progress,
+  SftpClient? sftp,
   bool stopOnFailure = false,
   String stoppedDetail = 'Not attempted',
   int width = 1,
@@ -369,7 +370,10 @@ Future<SftpBatchReport> runSftpBatch<T>({
       final cause = error is SftpBatchItemFailure
           ? error.cause ?? error
           : error;
-      unanswered |= _isUnanswered(cause);
+      // The client closes itself after a packet that makes no sense, and then
+      // fails with whatever error that packet caused.
+      final lost = _isConnectionLoss(cause) || (sftp?.isClosed ?? false);
+      unanswered |= lost || _isUnanswered(cause);
       if (isSftpBatchCancellation(error) ||
           (progress.cancelRequested &&
               error is! SftpBatchItemFailure &&
@@ -393,7 +397,7 @@ Future<SftpBatchReport> runSftpBatch<T>({
         record(SftpBatchOutcome.failed, detail: describeSftpBatchError(error));
         if (progress.cancelRequested) cancelled = true;
         // Nothing was asked of the server for the items that are left.
-        if (stopOnFailure || _isConnectionLoss(cause)) stopped = true;
+        if (stopOnFailure || lost) stopped = true;
       }
     }
   }
@@ -588,6 +592,7 @@ Future<(SftpBatchReport, List<SftpDownloadedFile>)> downloadSftpFiles({
     items: files,
     nameOf: nameOf,
     progress: progress,
+    sftp: sftp,
     width: width,
     retryRefused: true,
     sizeOf: (file, _) => file.sizeBytes,
@@ -641,6 +646,7 @@ Future<SftpBatchReport> deleteSftpFiles({
   items: files,
   nameOf: (file) => file.displayName,
   progress: progress,
+  sftp: sftp,
   width: width,
   run: (file, _) async {
     try {
@@ -687,6 +693,7 @@ Future<SftpBatchReport> moveSftpFiles({
     items: files,
     nameOf: (file) => file.displayName,
     progress: progress,
+    sftp: sftp,
     width: width,
     // Two files that get one name both find it free if they ask at the same
     // time, and one would replace the other.
@@ -883,7 +890,8 @@ Future<SftpBatchReport> uploadSftpFiles({
         throw const _NeedsToRunAlone();
       }
       // The hidden copy may exist even if creating it got no answer.
-      if (_isUnconfirmed(error) && (stagedPath != null || found != null)) {
+      if ((_isUnconfirmed(error) || sftp.isClosed) &&
+          (stagedPath != null || found != null)) {
         cleanupFailed = true;
       }
       if (!progress.cancelRequested || (found == null && !publishing)) rethrow;
@@ -895,6 +903,7 @@ Future<SftpBatchReport> uploadSftpFiles({
     items: files,
     nameOf: (file) => file.name,
     progress: progress,
+    sftp: sftp,
     stopOnFailure: true,
     stoppedDetail: 'Not uploaded',
     width: stage ? width : 1,
