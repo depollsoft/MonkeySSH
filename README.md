@@ -24,7 +24,7 @@ In **Edit Host → Launch after connect**, choose **Plain SSH**, **MonkeyMux** o
 - **Plain SSH** starts a login shell in the selected directory. The first project is the default. A new login starts a fresh shell.
 - **MonkeyMux and tmux** use the project name as the workspace or session name. The directory applies when the workspace is created. Reopening it keeps the running windows and their current directories. The original workspace remains the default.
 
-Choose a project in **Hosts** to open it. **Connections** groups projects that share one SSH login. Close one project to leave its siblings running, or choose **Disconnect all projects** to close the group. The last close releases the shared login. **New connection** creates an independent login. Changes to credentials or the jump route can also require a new login.
+In **Hosts**, tap the host to open its default project or tap a folder below it to open that project. **Connections** groups projects that share one SSH login. Close one project to leave its siblings running, or choose **Disconnect all projects** to close the group. The last close releases the shared login. **New connection** creates an independent login. Changes to credentials or the jump route can also require a new login.
 
 If you enable automatic recovery after an unexpected close, MonkeySSH reconnects the saved projects that were open. It waits for you to open a project before starting a shell. Nearby sync, encrypted host transfers and app backups include project settings. Files and running workspaces stay on the server.
 

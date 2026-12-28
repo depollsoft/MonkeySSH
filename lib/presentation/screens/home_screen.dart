@@ -1762,6 +1762,13 @@ class _HostRow extends ConsumerWidget {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
+    // The host opens its primary mux workspace. Plain SSH has only
+    // explicitly saved folders, including the first one.
+    final projects = host.projects;
+    final projectRows = host.projectBackend == null
+        ? projects
+        : projects.skip(1);
+
     // Single per-host watch, paused while another route covers Home.
     return _RouteVisibleValue<HostRowData>(
       provider: hostRowDataProvider((
@@ -1772,8 +1779,8 @@ class _HostRow extends ConsumerWidget {
       )),
       builder: (context, ref, rowData) => ConnectionPreviewViewer(
         connectionIds: rowData.connectionIds,
-        visible: reorderHandle == null && host.projects.isEmpty,
-        child: _buildRow(context, ref, theme, rowData),
+        visible: reorderHandle == null && projectRows.isEmpty,
+        child: _buildRow(context, ref, theme, rowData, projectRows),
       ),
     );
   }
@@ -1783,6 +1790,7 @@ class _HostRow extends ConsumerWidget {
     WidgetRef ref,
     ThemeData theme,
     HostRowData rowData,
+    Iterable<HostProject> projects,
   ) {
     final colorScheme = theme.colorScheme;
     final isConnected = rowData.isConnected;
@@ -1796,7 +1804,16 @@ class _HostRow extends ConsumerWidget {
       hostname: host.hostname,
       port: host.port,
     );
-    final projects = host.projects;
+    final status = projects.isNotEmpty && reorderHandle == null
+        ? _HostProjects.watchStatus(
+            ref,
+            backend: host.projectBackend,
+            projects: projects,
+            connectionIds: rowData.connectionIds,
+          )
+        : null;
+    final resumePrimary =
+        status?.open.contains(host.tmuxSessionName?.trim()) ?? false;
     void openHostConnection() => unawaited(_openHostConnection(context, ref));
 
     return _HomeListRow(
@@ -1899,6 +1916,15 @@ class _HostRow extends ConsumerWidget {
                   ],
                 ),
               ),
+              if (resumePrimary) ...[
+                const SizedBox(width: 8),
+                Text(
+                  'Resume',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: colorScheme.onPrimaryContainer,
+                  ),
+                ),
+              ],
               if (reorderHandle case final grip?)
                 grip
               else
@@ -1916,12 +1942,12 @@ class _HostRow extends ConsumerWidget {
                 ),
             ],
           ),
-          if (projects.isNotEmpty && reorderHandle == null)
+          if (status != null)
             _HostProjects(
               hostId: host.id,
-              backend: host.projectBackend,
               projects: projects,
-              connectionIds: rowData.connectionIds,
+              open: status.open,
+              count: status.count,
             )
           else if (previewEntries.any((entry) => entry.hasPreview) &&
               reorderHandle == null) ...[
@@ -2296,22 +2322,25 @@ void _openProject(BuildContext context, int hostId, String name) {
   );
 }
 
-class _HostProjects extends ConsumerWidget {
+class _HostProjects extends StatelessWidget {
   const _HostProjects({
     required this.hostId,
-    required this.backend,
     required this.projects,
-    required this.connectionIds,
+    required this.open,
+    required this.count,
   });
 
   final int hostId;
-  final RemoteMuxBackend? backend;
-  final List<HostProject> projects;
-  final List<int> connectionIds;
+  final Iterable<HostProject> projects;
+  final Set<String> open;
+  final int count;
 
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
+  static ({Set<String> open, int count}) watchStatus(
+    WidgetRef ref, {
+    required RemoteMuxBackend? backend,
+    required Iterable<HostProject> projects,
+    required List<int> connectionIds,
+  }) {
     final sessions = ref.read(activeSessionsProvider.notifier);
     final clients = Set<Object>.identity();
     final open = <String>{};
@@ -2342,7 +2371,12 @@ class _HostProjects extends ConsumerWidget {
         open.add(workspace);
       }
     }
-    final count = clients.length;
+    return (open: open, count: clients.length);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsetsDirectional.fromSTEB(24, 14, 12, 0),
       child: Column(
