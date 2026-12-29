@@ -333,6 +333,26 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if got := effectiveOrchestratorPermissionPolicy(scopedResp.Bridge.PermissionPolicy, scopedResp.Options); got != acpPermissionPolicyAsk {
 		t.Fatalf("scoped fork effective policy = %q, want ask", got)
 	}
+
+	// Final session option reconciliation validation catches unreconciled
+	// permissive controls while allowing Codex auto mode under ask.
+	if msg := validateHandoffSessionOptionsForPolicy("Claude", handoffSessionOptions{
+		configOptions: []handoffConfigOption{{
+			id:          "yolo",
+			name:        "YOLO",
+			category:    "permissions",
+			kind:        "boolean",
+			hasBool:     true,
+			currentBool: true,
+		}},
+	}, acpPermissionPolicyAsk); msg == "" {
+		t.Fatal("validateHandoffSessionOptionsForPolicy should fail when boolean yolo remains true under ask")
+	}
+	if msg := validateHandoffSessionOptionsForPolicy("Codex", handoffSessionOptions{
+		configOptions: []handoffConfigOption{codexMode},
+	}, acpPermissionPolicyAsk); msg != "" {
+		t.Fatalf("validateHandoffSessionOptionsForPolicy should allow Codex auto mode under ask, got %q", msg)
+	}
 }
 
 func TestIsCommandLineYoloForAgent(t *testing.T) {
@@ -373,6 +393,11 @@ func TestIsCommandLineYoloForAgent(t *testing.T) {
 		{tool: "claude", argv: []string{"claude", "-p", "--dangerously-skip-permissions", "fix"}, want: true},
 		{tool: "codex", argv: []string{"codex", "--model", "--yolo"}, want: false},
 		{tool: "codex", argv: []string{"codex", "-c", "--dangerously-bypass-approvals-and-sandbox"}, want: false},
+		{tool: "claude", cmd: "claude # --dangerously-skip-permissions", want: false},
+		{tool: "claude", cmd: "# claude --dangerously-skip-permissions", want: false},
+		{tool: "claude", cmd: "claude '#tag' --dangerously-skip-permissions", want: true},
+		{tool: "claude", cmd: "claude foo#bar --dangerously-skip-permissions", want: true},
+		{tool: "claude", cmd: `claude \#tag --dangerously-skip-permissions`, want: true},
 		{tool: "", cmd: "claude --dangerously-skip-permissions", want: false},
 	}
 	for _, tc := range cases {

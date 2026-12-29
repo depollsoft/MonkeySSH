@@ -18576,194 +18576,118 @@ class _SessionController {
         return;
       }
       const timeout = Duration(seconds: 10);
-      for (final option in _state.configOptions.toList(growable: false)) {
-        if (_disposed || !_holdsAttachment || cancelled?.call() == true) return;
-        final currentPolicy = inferAcpPermissionPolicyFromOption(option);
-        final desired = selectAcpPermissionOptionValue(option, targetPolicy);
-        if (desired == null) {
-          if (acpPermissionPolicyCannotRemainUnchanged(
-            currentPolicy: currentPolicy,
-            targetPolicy: targetPolicy,
-            dedicated: isAcpPermissionConfigOption(option),
-          )) {
-            throw _LaunchException(
-              _key,
-              const AcpSessionError(
-                kind: AcpSessionErrorKind.protocol,
-                message:
-                    'Target agent does not offer a selectable permission '
-                    'restriction for the requested policy.',
-              ),
-            );
+      const maxReconcilePasses = 4;
+      for (var pass = 0; pass < maxReconcilePasses; pass++) {
+        final optionIds = [for (final opt in _state.configOptions) opt.id];
+        var changed = false;
+        for (final optionId in optionIds) {
+          if (_disposed || !_holdsAttachment || cancelled?.call() == true) {
+            return;
           }
-          continue;
-        }
-        final alreadyApplied = switch (option) {
-          AcpSelectConfigOption(:final currentValue) => desired == currentValue,
-          AcpBooleanConfigOption(:final currentValue) =>
-            desired == currentValue,
-          AcpUnknownConfigOption() => true,
-        };
-        if (alreadyApplied) continue;
-        final isDowngrade =
-            targetPolicy == AcpPermissionPolicy.readOnly ||
-            (currentPolicy != null && currentPolicy.index > targetPolicy.index);
-        _sessionSetupChangeCount++;
-        final configSeqBefore = _configOptionUpdateCount;
-        try {
-          final updated = await attachment.client.setConfigOption(
-            sessionId: _key.acpSessionId,
-            configId: option.id,
-            value: desired,
-            timeout: timeout,
-          );
-          if (_disposed || !_holdsAttachment) return;
-          final List<AcpSessionConfigOption> validationOptions;
-          if (updated.isNotEmpty) {
-            final shown = _configOptionsToShow(
-              _bounded(updated, _maxSessionListEntries),
-            );
-            _update(
-              (s) => s.copyWith(
-                configOptions: shown,
-                deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
-              ),
-            );
-            validationOptions = updated;
-          } else {
-            _flushPendingSessionUpdates();
-            final hasAuthoritativeUpdate =
-                _configOptionUpdateCount > configSeqBefore;
-            if (hasAuthoritativeUpdate) {
-              validationOptions = _state.configOptions;
-            } else {
-              // The agent acknowledged setConfigOption with an empty payload
-              // and emitted no update; synthesize the acknowledged choice so
-              // downstream policy derivation (such as _configureHandoff) does
-              // not read a stale pre-downgrade YOLO value.
-              final synthesized = [
-                for (final existing in _state.configOptions)
-                  if (existing.id == option.id &&
-                      existing is AcpSelectConfigOption &&
-                      desired is String)
-                    existing.withCurrentValue(desired)
-                  else if (existing.id == option.id &&
-                      existing is AcpBooleanConfigOption &&
-                      desired is bool)
-                    existing.withCurrentValue(desired)
-                  else
-                    existing,
-              ];
-              _update(
-                (s) => s.copyWith(
-                  configOptions: synthesized,
-                  deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
-                ),
-              );
-              validationOptions = const <AcpSessionConfigOption>[];
-            }
-          }
-          if (isDowngrade && validationOptions.isNotEmpty) {
-            final reported = validationOptions
-                .where((item) => item.id == option.id)
-                .firstOrNull;
-            final keptUnchanged = switch (reported) {
-              AcpSelectConfigOption(:final currentValue) =>
-                currentValue != desired,
-              AcpBooleanConfigOption(:final currentValue) =>
-                currentValue != desired,
-              _ => false,
-            };
-            if (keptUnchanged) {
+          final option = _state.configOptions
+              .where((item) => item.id == optionId)
+              .firstOrNull;
+          if (option == null) continue;
+          final currentPolicy = inferAcpPermissionPolicyFromOption(option);
+          final isDowngrade =
+              targetPolicy == AcpPermissionPolicy.readOnly ||
+              (currentPolicy != null &&
+                  currentPolicy.index > targetPolicy.index);
+          if (pass > 0 && !isDowngrade) continue;
+          final desired = selectAcpPermissionOptionValue(option, targetPolicy);
+          if (desired == null) {
+            if (acpPermissionPolicyCannotRemainUnchanged(
+              currentPolicy: currentPolicy,
+              targetPolicy: targetPolicy,
+              dedicated: isAcpPermissionConfigOption(option),
+            )) {
               throw _LaunchException(
                 _key,
                 const AcpSessionError(
                   kind: AcpSessionErrorKind.protocol,
                   message:
-                      'Target agent did not apply the inherited permission '
-                      'restriction.',
-                  retryable: true,
+                      'Target agent does not offer a selectable permission '
+                      'restriction for the requested policy.',
                 ),
               );
             }
+            continue;
           }
-        } on AcpConnectionClosedException {
-          rethrow;
-        } on _LaunchException {
-          rethrow;
-        } on Object catch (error) {
-          _diagnostics.warning(
-            'acp.handoff',
-            'inherited_permission_option_failed',
-            fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
-          );
-          if (isDowngrade) {
-            throw _LaunchException(
-              _key,
-              const AcpSessionError(
-                kind: AcpSessionErrorKind.protocol,
-                message:
-                    'Could not apply inherited permission restrictions to '
-                    'the target agent.',
-                retryable: true,
-              ),
-            );
-          }
-        }
-      }
-      final modeState = _state.modeState;
-      final hasGenericPermissionMode = _state.configOptions
-          .whereType<AcpSelectConfigOption>()
-          .any(
-            (opt) =>
-                isAcpPermissionModeOption(opt) ||
-                (targetPolicy == AcpPermissionPolicy.readOnly &&
-                    isAcpReadOnlyCapableModeOption(opt)),
-          );
-      if (!_disposed &&
-          _holdsAttachment &&
-          cancelled?.call() != true &&
-          !hasGenericPermissionMode &&
-          modeState != null) {
-        final currentPolicy = inferAcpPermissionPolicyFromModeState(modeState);
-        final desiredMode = selectAcpPermissionModeId(modeState, targetPolicy);
-        if (desiredMode == null) {
-          if (acpPermissionPolicyCannotRemainUnchanged(
-            currentPolicy: currentPolicy,
-            targetPolicy: targetPolicy,
-          )) {
-            throw _LaunchException(
-              _key,
-              const AcpSessionError(
-                kind: AcpSessionErrorKind.protocol,
-                message:
-                    'Target agent does not offer a selectable mode '
-                    'restriction for the requested policy.',
-              ),
-            );
-          }
-        } else if (desiredMode != modeState.currentModeId) {
-          final isDowngrade =
-              targetPolicy == AcpPermissionPolicy.readOnly ||
-              (currentPolicy != null &&
-                  currentPolicy.index > targetPolicy.index);
+          final alreadyApplied = switch (option) {
+            AcpSelectConfigOption(:final currentValue) =>
+              desired == currentValue,
+            AcpBooleanConfigOption(:final currentValue) =>
+              desired == currentValue,
+            AcpUnknownConfigOption() => true,
+          };
+          if (alreadyApplied) continue;
           _sessionSetupChangeCount++;
-          final modeSeqBefore = _currentModeUpdateCount;
+          final configSeqBefore = _configOptionUpdateCount;
           try {
-            await attachment.client.setMode(
+            final updated = await attachment.client.setConfigOption(
               sessionId: _key.acpSessionId,
-              modeId: desiredMode,
+              configId: option.id,
+              value: desired,
               timeout: timeout,
             );
             if (_disposed || !_holdsAttachment) return;
-            _flushPendingSessionUpdates();
-            final latestModes = _state.modeState;
-            final hasAuthoritativeModeUpdate =
-                _currentModeUpdateCount > modeSeqBefore;
-            if (hasAuthoritativeModeUpdate) {
-              if (isDowngrade &&
-                  latestModes != null &&
-                  latestModes.currentModeId != desiredMode) {
+            final List<AcpSessionConfigOption> validationOptions;
+            if (updated.isNotEmpty) {
+              final shown = _configOptionsToShow(
+                _bounded(updated, _maxSessionListEntries),
+              );
+              _update(
+                (s) => s.copyWith(
+                  configOptions: shown,
+                  deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+                ),
+              );
+              validationOptions = updated;
+            } else {
+              _flushPendingSessionUpdates();
+              final hasAuthoritativeUpdate =
+                  _configOptionUpdateCount > configSeqBefore;
+              if (hasAuthoritativeUpdate) {
+                validationOptions = _state.configOptions;
+              } else {
+                // The agent acknowledged setConfigOption with an empty payload
+                // and emitted no update; synthesize the acknowledged choice so
+                // downstream policy derivation (such as _configureHandoff) does
+                // not read a stale pre-downgrade YOLO value.
+                final synthesized = [
+                  for (final existing in _state.configOptions)
+                    if (existing.id == option.id &&
+                        existing is AcpSelectConfigOption &&
+                        desired is String)
+                      existing.withCurrentValue(desired)
+                    else if (existing.id == option.id &&
+                        existing is AcpBooleanConfigOption &&
+                        desired is bool)
+                      existing.withCurrentValue(desired)
+                    else
+                      existing,
+                ];
+                _update(
+                  (s) => s.copyWith(
+                    configOptions: synthesized,
+                    deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+                  ),
+                );
+                validationOptions = const <AcpSessionConfigOption>[];
+              }
+            }
+            if (isDowngrade && validationOptions.isNotEmpty) {
+              final reported = validationOptions
+                  .where((item) => item.id == option.id)
+                  .firstOrNull;
+              final keptUnchanged = switch (reported) {
+                AcpSelectConfigOption(:final currentValue) =>
+                  currentValue != desired,
+                AcpBooleanConfigOption(:final currentValue) =>
+                  currentValue != desired,
+                _ => false,
+              };
+              if (keptUnchanged) {
                 throw _LaunchException(
                   _key,
                   const AcpSessionError(
@@ -18775,19 +18699,8 @@ class _SessionController {
                   ),
                 );
               }
-            } else if (latestModes != null &&
-                latestModes.currentModeId != desiredMode) {
-              _update(
-                (s) => s.copyWith(
-                  modeState: AcpSessionModeState(
-                    currentModeId: desiredMode,
-                    availableModes: latestModes.availableModes,
-                    meta: latestModes.meta,
-                    extensions: latestModes.extensions,
-                  ),
-                ),
-              );
             }
+            changed = true;
           } on AcpConnectionClosedException {
             rethrow;
           } on _LaunchException {
@@ -18795,7 +18708,7 @@ class _SessionController {
           } on Object catch (error) {
             _diagnostics.warning(
               'acp.handoff',
-              'inherited_permission_mode_failed',
+              'inherited_permission_option_failed',
               fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
             );
             if (isDowngrade) {
@@ -18810,6 +18723,216 @@ class _SessionController {
                 ),
               );
             }
+          }
+        }
+        final modeState = _state.modeState;
+        final hasGenericPermissionMode = _state.configOptions
+            .whereType<AcpSelectConfigOption>()
+            .any(
+              (opt) =>
+                  isAcpPermissionModeOption(opt) ||
+                  (targetPolicy == AcpPermissionPolicy.readOnly &&
+                      isAcpReadOnlyCapableModeOption(opt)),
+            );
+        if (!_disposed &&
+            _holdsAttachment &&
+            cancelled?.call() != true &&
+            !hasGenericPermissionMode &&
+            modeState != null) {
+          final currentPolicy = inferAcpPermissionPolicyFromModeState(
+            modeState,
+          );
+          final isDowngrade =
+              targetPolicy == AcpPermissionPolicy.readOnly ||
+              (currentPolicy != null &&
+                  currentPolicy.index > targetPolicy.index);
+          if (pass == 0 || isDowngrade) {
+            final desiredMode = selectAcpPermissionModeId(
+              modeState,
+              targetPolicy,
+            );
+            if (desiredMode == null) {
+              if (acpPermissionPolicyCannotRemainUnchanged(
+                currentPolicy: currentPolicy,
+                targetPolicy: targetPolicy,
+              )) {
+                throw _LaunchException(
+                  _key,
+                  const AcpSessionError(
+                    kind: AcpSessionErrorKind.protocol,
+                    message:
+                        'Target agent does not offer a selectable mode '
+                        'restriction for the requested policy.',
+                  ),
+                );
+              }
+            } else if (desiredMode != modeState.currentModeId) {
+              _sessionSetupChangeCount++;
+              final modeSeqBefore = _currentModeUpdateCount;
+              try {
+                await attachment.client.setMode(
+                  sessionId: _key.acpSessionId,
+                  modeId: desiredMode,
+                  timeout: timeout,
+                );
+                if (_disposed || !_holdsAttachment) return;
+                _flushPendingSessionUpdates();
+                final latestModes = _state.modeState;
+                final hasAuthoritativeModeUpdate =
+                    _currentModeUpdateCount > modeSeqBefore;
+                if (hasAuthoritativeModeUpdate) {
+                  if (isDowngrade &&
+                      latestModes != null &&
+                      latestModes.currentModeId != desiredMode) {
+                    throw _LaunchException(
+                      _key,
+                      const AcpSessionError(
+                        kind: AcpSessionErrorKind.protocol,
+                        message:
+                            'Target agent did not apply the inherited '
+                            'permission restriction.',
+                        retryable: true,
+                      ),
+                    );
+                  }
+                } else if (latestModes != null &&
+                    latestModes.currentModeId != desiredMode) {
+                  _update(
+                    (s) => s.copyWith(
+                      modeState: AcpSessionModeState(
+                        currentModeId: desiredMode,
+                        availableModes: latestModes.availableModes,
+                        meta: latestModes.meta,
+                        extensions: latestModes.extensions,
+                      ),
+                    ),
+                  );
+                }
+                changed = true;
+              } on AcpConnectionClosedException {
+                rethrow;
+              } on _LaunchException {
+                rethrow;
+              } on Object catch (error) {
+                _diagnostics.warning(
+                  'acp.handoff',
+                  'inherited_permission_mode_failed',
+                  fields: {
+                    'hostId': _key.hostId,
+                    'errorType': error.runtimeType,
+                  },
+                );
+                if (isDowngrade) {
+                  throw _LaunchException(
+                    _key,
+                    const AcpSessionError(
+                      kind: AcpSessionErrorKind.protocol,
+                      message:
+                          'Could not apply inherited permission restrictions '
+                          'to the target agent.',
+                      retryable: true,
+                    ),
+                  );
+                }
+              }
+            }
+          }
+        }
+        if (!changed) break;
+      }
+
+      if (_disposed || !_holdsAttachment || cancelled?.call() == true) return;
+      for (final option in _state.configOptions) {
+        final currentPolicy = inferAcpPermissionPolicyFromOption(option);
+        final desired = selectAcpPermissionOptionValue(option, targetPolicy);
+        if (desired == null) {
+          if (acpPermissionPolicyCannotRemainUnchanged(
+            currentPolicy: currentPolicy,
+            targetPolicy: targetPolicy,
+            dedicated: isAcpPermissionConfigOption(option),
+          )) {
+            throw _LaunchException(
+              _key,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.protocol,
+                message:
+                    'Target agent permission controls could not be reconciled '
+                    'with the requested policy.',
+              ),
+            );
+          }
+          continue;
+        }
+        final isDowngrade =
+            targetPolicy == AcpPermissionPolicy.readOnly ||
+            (currentPolicy != null && currentPolicy.index > targetPolicy.index);
+        final matches = switch (option) {
+          AcpSelectConfigOption(:final currentValue) => desired == currentValue,
+          AcpBooleanConfigOption(:final currentValue) =>
+            desired == currentValue,
+          AcpUnknownConfigOption() => true,
+        };
+        if (isDowngrade && !matches) {
+          throw _LaunchException(
+            _key,
+            const AcpSessionError(
+              kind: AcpSessionErrorKind.protocol,
+              message:
+                  'Target agent permission controls could not be reconciled '
+                  'with the requested policy.',
+              retryable: true,
+            ),
+          );
+        }
+      }
+      final finalModeState = _state.modeState;
+      final finalHasGenericPermissionMode = _state.configOptions
+          .whereType<AcpSelectConfigOption>()
+          .any(
+            (opt) =>
+                isAcpPermissionModeOption(opt) ||
+                (targetPolicy == AcpPermissionPolicy.readOnly &&
+                    isAcpReadOnlyCapableModeOption(opt)),
+          );
+      if (!finalHasGenericPermissionMode && finalModeState != null) {
+        final currentPolicy = inferAcpPermissionPolicyFromModeState(
+          finalModeState,
+        );
+        final desiredMode = selectAcpPermissionModeId(
+          finalModeState,
+          targetPolicy,
+        );
+        if (desiredMode == null) {
+          if (acpPermissionPolicyCannotRemainUnchanged(
+            currentPolicy: currentPolicy,
+            targetPolicy: targetPolicy,
+          )) {
+            throw _LaunchException(
+              _key,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.protocol,
+                message:
+                    'Target agent mode could not be reconciled with the '
+                    'requested policy.',
+              ),
+            );
+          }
+        } else {
+          final isDowngrade =
+              targetPolicy == AcpPermissionPolicy.readOnly ||
+              (currentPolicy != null &&
+                  currentPolicy.index > targetPolicy.index);
+          if (isDowngrade && desiredMode != finalModeState.currentModeId) {
+            throw _LaunchException(
+              _key,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.protocol,
+                message:
+                    'Target agent mode could not be reconciled with the '
+                    'requested policy.',
+                retryable: true,
+              ),
+            );
           }
         }
       }

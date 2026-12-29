@@ -856,60 +856,101 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 	}
 	explicitMode := explicitOpts.mode != ""
 	targetRank := acpPermissionPolicyRank(targetPolicy)
+	const maxReconcilePasses = 4
+	for pass := 0; pass < maxReconcilePasses; pass++ {
+		b.mu.Lock()
+		passOpts := b.sessionOptions[sessionID].clone()
+		b.mu.Unlock()
+		optionIDs := make([]string, 0, len(passOpts.configOptions))
+		for _, opt := range passOpts.configOptions {
+			optionIDs = append(optionIDs, opt.id)
+		}
 
-	for _, opt := range liveOpts.configOptions {
-		if explicitConfigIDs[opt.id] {
-			continue
-		}
-		if explicitMode && isHandoffModeSelectOption(opt) {
-			continue
-		}
-		currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
-		desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
-		if !ok {
-			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, isHandoffPermissionConfigOption(opt)) {
-				return fmt.Errorf("config option %q starts in a broader permission tier and offers no restrictive fallback", opt.id)
+		changed := false
+		for _, optID := range optionIDs {
+			b.mu.Lock()
+			optPtr, _ := b.sessionOptions[sessionID].findConfigOption(optID)
+			var opt handoffConfigOption
+			found := optPtr != nil
+			if found {
+				opt = *optPtr
 			}
-			continue
-		}
-		isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
-		switch opt.kind {
-		case "boolean":
-			if opt.hasBool && opt.currentBool == desired.(bool) {
+			b.mu.Unlock()
+			if !found {
 				continue
 			}
-		case "select":
-			if opt.currentStr == desired.(string) {
+			currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
+			if pass > 0 && !isDowngrade {
 				continue
 			}
+			if !isDowngrade {
+				if explicitConfigIDs[opt.id] {
+					continue
+				}
+				if explicitMode && isHandoffModeSelectOption(opt) {
+					continue
+				}
+			}
+			desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
+			if !ok {
+				if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, isHandoffPermissionConfigOption(opt)) {
+					return fmt.Errorf("config option %q starts in a broader permission tier and offers no restrictive fallback", opt.id)
+				}
+				continue
+			}
+			if handoffConfigOptionMatchesValue(opt, desired) {
+				continue
+			}
+			err := b.applyOrchestratorSessionOptions(ctx, sessionID, handoffTurnOptions{
+				configOptions: map[string]any{opt.id: desired},
+			})
+			if err != nil {
+				if isDowngrade || ctx.Err() != nil {
+					return err
+				}
+				continue
+			}
+			changed = true
 		}
-		err := b.applyOrchestratorSessionOptions(ctx, sessionID, handoffTurnOptions{
-			configOptions: map[string]any{opt.id: desired},
-		})
-		if err != nil && (isDowngrade || ctx.Err() != nil) {
-			return err
+
+		b.mu.Lock()
+		modeSpec := b.sessionOptions[sessionID].modeSpec()
+		b.mu.Unlock()
+		if modeSpec.optionID == "" && modeSpec.hasLegacy {
+			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
+			if (pass == 0 || isDowngrade) && (!explicitMode || isDowngrade) {
+				desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
+				if !ok {
+					if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, false) {
+						return fmt.Errorf("mode %q starts in a broader permission tier and offers no restrictive fallback", modeSpec.current)
+					}
+				} else if desiredMode != modeSpec.current {
+					err := b.applyOrchestratorSessionOptions(ctx, sessionID, handoffTurnOptions{
+						mode: desiredMode,
+					})
+					if err != nil {
+						if isDowngrade || ctx.Err() != nil {
+							return err
+						}
+					} else {
+						changed = true
+					}
+				}
+			}
+		}
+
+		if !changed {
+			break
 		}
 	}
 
 	b.mu.Lock()
-	modeSpec := b.sessionOptions[sessionID].modeSpec()
+	finalOpts := b.sessionOptions[sessionID].clone()
 	b.mu.Unlock()
-	if !explicitMode && modeSpec.optionID == "" && modeSpec.hasLegacy {
-		currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
-		desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
-		if !ok {
-			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, false) {
-				return fmt.Errorf("mode %q starts in a broader permission tier and offers no restrictive fallback", modeSpec.current)
-			}
-		} else if desiredMode != modeSpec.current {
-			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
-			err := b.applyOrchestratorSessionOptions(ctx, sessionID, handoffTurnOptions{
-				mode: desiredMode,
-			})
-			if err != nil && (isDowngrade || ctx.Err() != nil) {
-				return err
-			}
-		}
+	if problem := validateHandoffSessionOptionsForPolicy("", finalOpts, targetPolicy); problem != "" {
+		return errors.New(strings.TrimSuffix(problem, "."))
 	}
 	return nil
 }

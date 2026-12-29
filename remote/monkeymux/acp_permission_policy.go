@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"unicode"
 )
@@ -876,6 +877,68 @@ func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestrat
 	return local
 }
 
+func handoffConfigOptionMatchesValue(opt handoffConfigOption, desired any) bool {
+	switch opt.kind {
+	case "boolean":
+		bVal, ok := desired.(bool)
+		return ok && opt.hasBool && opt.currentBool == bVal
+	case "select":
+		sVal, ok := desired.(string)
+		return ok && opt.currentStr == sVal
+	default:
+		return true
+	}
+}
+
+// validateHandoffSessionOptionsForPolicy verifies that no live permission
+// control or legacy mode in opts remains in a tier broader than targetPolicy
+// (or violates a selectable readOnly restriction) after inheritance setup.
+func validateHandoffSessionOptionsForPolicy(label string, opts handoffSessionOptions, targetPolicy string) string {
+	targetPolicy = normalizeAcpPermissionPolicy(targetPolicy)
+	if targetPolicy == "" {
+		return ""
+	}
+	prefix := strings.TrimSpace(label)
+	if prefix != "" {
+		prefix += " "
+	}
+	targetRank := acpPermissionPolicyRank(targetPolicy)
+	for _, opt := range opts.configOptions {
+		currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
+		desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
+		if !ok {
+			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, isHandoffPermissionConfigOption(opt)) {
+				return fmt.Sprintf("%sconfig option %q remains in a broader permission tier and offers no restrictive fallback.",
+					prefix, handoffClip(opt.id, handoffMaxModelLabelClip))
+			}
+			continue
+		}
+		isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
+		if isDowngrade && !handoffConfigOptionMatchesValue(opt, desired) {
+			return fmt.Sprintf("%sconfig option %q could not be reconciled with permission policy %q.",
+				prefix, handoffClip(opt.id, handoffMaxModelLabelClip), targetPolicy)
+		}
+	}
+	modeSpec := opts.modeSpec()
+	if modeSpec.optionID == "" && modeSpec.hasLegacy {
+		currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
+		desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
+		if !ok {
+			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, false) {
+				return fmt.Sprintf("%smode %q remains in a broader permission tier and offers no restrictive fallback.",
+					prefix, handoffClip(modeSpec.current, handoffMaxModelLabelClip))
+			}
+		} else {
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
+			if isDowngrade && desiredMode != modeSpec.current {
+				return fmt.Sprintf("%smode %q could not be reconciled with permission policy %q.",
+					prefix, handoffClip(modeSpec.current, handoffMaxModelLabelClip), targetPolicy)
+			}
+		}
+	}
+	return ""
+}
+
 // shellSimpleCommandWordsForAgent parses a single simple shell command for
 // tool into its leading env assignments and argv words. It fails
 // conservatively (returns nil) on unclosed quotes, compound or pipeline shell
@@ -940,6 +1003,12 @@ func shellSimpleCommandWordsForAgent(tool string, commandLine string) []string {
 			flush()
 		case ';', '|', '&', '(', ')', '<', '>', '\r', '\n', '`':
 			return nil
+		case '#':
+			if !hasToken {
+				return nil
+			}
+			cur.WriteByte(ch)
+			hasToken = true
 		case '$':
 			if i+1 < len(commandLine) && commandLine[i+1] == '(' {
 				return nil
