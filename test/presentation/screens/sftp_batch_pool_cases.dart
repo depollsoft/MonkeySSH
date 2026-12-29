@@ -1139,6 +1139,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         final sftp = server(
           passwd: 'root:x:0:0::/root:/bin/sh\nu:x:1000:1234::/home/u:/bin/sh',
           group: 'docker:x:1000:other\nu:x:1234:u',
+          nsswitch: 'passwd:\tcompat\tsystemd\ngroup:\tfiles',
           to: folder(0x1FD, group: 1234),
         )..folders['/to/sub'] = folder(0x1ED, group: 1234);
         expect(await owner(sftp, '/to/sub'), 1000);
@@ -1166,6 +1167,10 @@ void registerPresentationScreensSftpBatchPoolTests() {
         'memberships also come from a directory service': server(
           nsswitch: 'passwd: files\ngroup: files\ninitgroups: files sss',
         ),
+        'systemd may know other members': server()
+          ..host.directories.add('/etc/userdb'),
+        'systemd manages home folders': server()
+          ..host.writeFile('/run/systemd/userdb/io.systemd.Home', const []),
         'a list includes another': server(passwd: '$u\n+::::::'),
         'there is no list of accounts': server(passwd: null),
         'there is no list of groups': server(group: null),

@@ -199,20 +199,33 @@ Future<bool> _isAloneInGroup(
     }
   }
 
-  final List<List<String>> accounts;
-  final List<List<String>> groups;
-  final List<List<String>> sources;
+  Future<List<List<String>>> find(String path) async => [
+    if (await RemoteFileService.exists(sftp, path)) [path],
+  ];
+
+  final List<List<List<String>>> lists;
   try {
-    [accounts, groups, sources] = await Future.wait([
-      read('/etc/passwd'),
-      read('/etc/group'),
-      read('/etc/nsswitch.conf'),
-    ]).timeout(_uploadReplyLimit);
+    lists = await SftpClient.withRequestTimeout(
+      _uploadReplyLimit,
+      () => Future.wait([
+        read('/etc/passwd'),
+        read('/etc/group'),
+        read('/etc/nsswitch.conf'),
+        // Where the source `systemd` can find more members. Few hosts use it.
+        find('/etc/userdb'),
+        find('/run/userdb'),
+        find('/run/host/userdb'),
+        find('/usr/lib/userdb'),
+        find('/run/systemd/userdb/io.systemd.Home'),
+      ]),
+    ).timeout(_uploadReplyLimit);
   } on SftpError {
     return false;
   } on TimeoutException {
     return false;
   }
+  final [accounts, groups, sources, ...more] = lists;
+  if (more.any((found) => found.isNotEmpty)) return false;
   // A directory service could put others in the group, and `+` includes one.
   final lookups = sources.where(
     (fields) =>
@@ -221,8 +234,10 @@ Future<bool> _isAloneInGroup(
   if (!{for (final fields in lookups) fields.first.trim()}
           .containsAll(const {'passwd', 'group'}) ||
       !lookups
-          .expand((fields) => fields.skip(1).join(':').trim().split(' '))
-          .every(const {'files', 'compat', 'systemd', ''}.contains) ||
+          .expand(
+            (fields) => fields.skip(1).join(':').trim().split(RegExp(r'\s+')),
+          )
+          .every(const {'files', 'compat', 'systemd'}.contains) ||
       accounts
           .followedBy(groups)
           .any((fields) => fields.length < 4 || fields.first.startsWith('+'))) {
