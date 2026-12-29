@@ -36,7 +36,8 @@ func withoutPictureCopies(frame json.RawMessage) json.RawMessage {
 	}
 	shown := map[string]bool{}
 	for _, item := range content {
-		if block := acpFields(item["content"]); string(block["type"]) == `"image"` {
+		block := acpFields(item["content"])
+		if string(item["type"]) == `"content"` && string(block["type"]) == `"image"` {
 			shown[string(block["data"])] = true
 		}
 	}

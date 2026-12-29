@@ -99,6 +99,8 @@ func TestWithoutPictureCopiesKeepsAnythingElse(t *testing.T) {
 			`{"type":"text","text":`+string(quoted)+`},{"type":"image","source":{"type":"base64","data":"QUJD"}}`),
 		"text in content": claudePictureUpdate(
 			fmt.Sprintf(`{"type":"content","content":{"type":"text","data":"%s","text":"%s"}}`, a, a), claudePictureOutput(a)),
+		"picture in a diff": claudePictureUpdate(
+			strings.Replace(claudePictureContent(a), `"type":"content"`, `"type":"diff","path":"/a","newText":""`, 1), claudePictureOutput(a)),
 		"a file": claudePictureUpdate(claudePictureContent(b),
 			fmt.Sprintf(`{"type":"document","source":{"type":"base64","data":"%s","media_type":"application/pdf"}}`, a)),
 		"a file with the same data": claudePictureUpdate(claudePictureContent(a),
