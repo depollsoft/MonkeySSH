@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
+import 'package:monkeyssh/presentation/models/acp_resumable_sessions.dart';
 import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
 
 Widget _wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
@@ -469,6 +470,98 @@ void registerWidgetAiSessionPickerTests() {
         await tester.pumpAndSettle();
         return () => picked;
       }
+
+      testWidgets(
+        'agent filter keeps search and combines newest sessions first',
+        (tester) async {
+          await tester.pumpWidget(
+            _wrap(
+              AiSessionPickerSheet.forAgents(
+                initialMaxSessions: 5,
+                agents: {
+                  for (final name in ['Codex', 'Pi'])
+                    name: AcpResumableSessionPickerConfig.resolve(
+                      toolName: name,
+                      discoverFallback: (limit) => Stream.value(
+                        DiscoveredSessionsResult(
+                          sessions: [
+                            for (var i = 0; i < 4; i++)
+                              ToolSessionInfo(
+                                toolName: name,
+                                sessionId: '$i',
+                                summary: '$name task $i',
+                                lastActive: DateTime(
+                                  2026,
+                                  12,
+                                  1,
+                                  10 - i,
+                                  name == 'Pi' ? 30 : 0,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                },
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            tester.getTopLeft(find.text('Pi task 0')).dy,
+            lessThan(tester.getTopLeft(find.text('Codex task 0')).dy),
+          );
+          expect(find.textContaining('Pi · '), findsWidgets);
+          await tester.enterText(find.byKey(filterKey), 'task 1');
+          await tester.pumpAndSettle();
+          expect(find.text('Show older sessions'), findsNothing);
+          expect(find.text('Codex task 1'), findsOneWidget);
+          expect(find.text('Pi task 1'), findsOneWidget);
+          await tester.tap(find.widgetWithText(ChoiceChip, 'Pi'));
+          await tester.pumpAndSettle();
+          expect(find.text('Codex task 1'), findsNothing);
+          expect(find.text('Pi task 0'), findsNothing);
+          expect(find.text('Pi task 1'), findsOneWidget);
+          await tester.tap(find.widgetWithText(ChoiceChip, 'All agents'));
+          await tester.pumpAndSettle();
+          expect(find.text('Codex task 1'), findsOneWidget);
+          expect(find.text('Pi task 1'), findsOneWidget);
+          expect(find.text('Codex task 0'), findsNothing);
+        },
+      );
+
+      testWidgets(
+        'one failed agent leaves other histories usable and pageable',
+        (tester) async {
+          await tester.pumpWidget(
+            _wrap(
+              AiSessionPickerSheet.forAgents(
+                initialMaxSessions: 2,
+                agents: {
+                  'Pi': AcpResumableSessionPickerConfig.resolve(
+                    toolName: 'Pi',
+                    discoverFallback: (_) =>
+                        Stream.error(StateError('unavailable')),
+                  ),
+                  'Codex': AcpResumableSessionPickerConfig.resolve(
+                    toolName: 'Codex',
+                    discoverFallback: (limit) =>
+                        Stream.value(result(numbered(3).take(limit).toList())),
+                  ),
+                },
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.text('Could not load Pi sessions.'), findsOneWidget);
+          expect(find.text('Session 0'), findsOneWidget);
+          expect(find.text('Session 2'), findsNothing);
+          await tester.tap(find.text('Show older sessions'));
+          await tester.pumpAndSettle();
+          expect(find.text('Session 2'), findsOneWidget);
+          expect(find.text('Show older sessions'), findsNothing);
+        },
+      );
 
       testWidgets('loads more sessions while scrolling', (tester) async {
         final requests = <int>[];

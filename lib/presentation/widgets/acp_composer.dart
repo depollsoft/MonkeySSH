@@ -174,8 +174,12 @@ class AcpComposerFocusController {
   /// Whether a composer is built and attached to this controller.
   bool get isAttached => _state != null;
 
-  /// Focuses the composer and opens the platform keyboard.
+  /// Requests focus without reopening a keyboard dismissed while focused.
   void requestFocus() => _state?._focusNode.requestFocus();
+
+  /// Opens the composer's keyboard even if it retained focus after Android
+  /// Back, or an inline terminal currently owns focus.
+  void showComposerKeyboard() => _state?._showKeyboard();
 
   /// Focuses the active input surface (a focused inline terminal or the
   /// composer) and opens the platform keyboard, also when focus stayed after
@@ -185,7 +189,7 @@ class AcpComposerFocusController {
       terminal.showKeyboard();
       return;
     }
-    _state?._showKeyboard();
+    showComposerKeyboard();
   }
 
   /// Hides the toolbar and handles without changing the selection or focus.
@@ -672,9 +676,7 @@ class _AcpComposerState extends State<AcpComposer>
     final previous = _controller.text;
     final next = _text.text;
     final selection = _text.selection;
-    final isShellDraft =
-        _controller.supportsShellCommands && next.startsWith('!');
-    final insertion = isShellDraft
+    final insertion = _controller.keepPasteInline(next)
         ? null
         : _largePastedInsertion(previous, next);
     // A paste that cannot become a chip (count or size limit) stays in the
@@ -853,7 +855,8 @@ class _AcpComposerState extends State<AcpComposer>
       LogicalKeyboardKey.escape => _SlashKey.dismiss,
       _ => null,
     };
-    if (slashKey != null && _handleSlashKey(slashKey)) {
+    if (slashKey != null &&
+        _handleSlashKey(slashKey, submitting: widget.enterSends && isEnter)) {
       return KeyEventResult.handled;
     }
     if (widget.enterSends && isEnter) {
@@ -875,7 +878,7 @@ class _AcpComposerState extends State<AcpComposer>
   /// Moves through, accepts or closes the open slash picker, and reports
   /// whether the picker took the key. The hardware keyboard and the terminal
   /// toolbar's keys both come through here.
-  bool _handleSlashKey(_SlashKey key) {
+  bool _handleSlashKey(_SlashKey key, {bool submitting = false}) {
     if (!_controller.isSlashActive) {
       return false;
     }
@@ -891,7 +894,15 @@ class _AcpComposerState extends State<AcpComposer>
               (_highlightedSlash - 1 + commands.length) % commands.length,
         );
       case _SlashKey.accept:
-        _selectSlash(commands[_highlightedSlash.clamp(0, commands.length - 1)]);
+        final command =
+            commands[_highlightedSlash.clamp(0, commands.length - 1)];
+        // A bare /ask is already complete. Let Enter open the empty sheet.
+        if (submitting &&
+            _controller.isSideChat &&
+            _controller.text.trim().toLowerCase() == '/${command.name}') {
+          return false;
+        }
+        _selectSlash(command);
       case _SlashKey.dismiss:
         _controller.dismissSlash();
     }
@@ -916,10 +927,8 @@ class _AcpComposerState extends State<AcpComposer>
         ? selection.end.clamp(start, _text.text.length)
         : start;
     final next = _text.text.replaceRange(start, end, text);
-    final isShellDraft =
-        _controller.supportsShellCommands && next.startsWith('!');
     if (collapseLargePaste &&
-        !isShellDraft &&
+        !_controller.keepPasteInline(next) &&
         shouldCollapseAcpComposerPaste(text) &&
         _controller.addPastedText(text)) {
       _focusNode.requestFocus();

@@ -43,6 +43,7 @@ import '../models/acp_writer_lease.dart';
 import '../models/agent_outdated_restart.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import '../models/remote_multiplexer.dart';
 import '../models/utf16_prefix.dart';
 import 'acp_agent_config_store.dart';
 import 'acp_auth_browser_service.dart';
@@ -271,6 +272,8 @@ class AcpSessionManager {
     required AcpBridgeConnector connector,
     required AcpRecentSessionsService recentSessions,
     required bool Function() isProUnlocked,
+    AcpWindowOrigin? Function(int connectionId)? windowOrigin,
+    bool Function(AcpWindowOrigin origin, AcpSessionKey key)? ownsWindow,
     AcpWorkspaceInstructionsStore? workspaceInstructions,
     AcpMcpServerService? mcpServerService,
     AcpCustomProviderLookup? customProviders,
@@ -293,6 +296,8 @@ class AcpSessionManager {
     int maxDetachedTimelineBytes = defaultMaxDetachedTimelineBytes,
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
+       _windowOrigin = windowOrigin,
+       _ownsWindow = ownsWindow,
        _recentSessions = recentSessions,
        _isProUnlocked = isProUnlocked,
        _workspaceInstructions = workspaceInstructions,
@@ -327,6 +332,50 @@ class AcpSessionManager {
   static const defaultMaxDetachedTimelineBytes = 48 * 1024 * 1024;
 
   final AcpBridgeConnector _connector;
+  final AcpWindowOrigin? Function(int connectionId)? _windowOrigin;
+  final bool Function(AcpWindowOrigin origin, AcpSessionKey key)? _ownsWindow;
+
+  AcpWindowOrigin? _captureOrigin(int? connectionId) {
+    if (connectionId == null) return null;
+    // Keep an explicit target even if it has gone away. A missing connection
+    // must fail validation instead of selecting the first login on the host.
+    return _windowOrigin?.call(connectionId) ??
+        (
+          connectionId: connectionId,
+          backend: null,
+          workspace: null,
+          projectIdentity: null,
+        );
+  }
+
+  bool _originCurrent(AcpWindowOrigin? origin) =>
+      origin == null ||
+      _windowOrigin == null ||
+      _windowOrigin(origin.connectionId) == origin;
+
+  void _requireCurrentOrigin(AcpWindowOrigin? origin) {
+    if (!_originCurrent(origin)) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        'Reopen the chat in its MonkeyMux workspace before restarting.',
+      );
+    }
+  }
+
+  bool _canBindWindow(AcpWindowOrigin? origin, AcpSessionKey key) =>
+      origin != null &&
+      _originCurrent(origin) &&
+      (_ownsWindow?.call(origin, key) ?? false);
+
+  /// Rebinds a tracked chat when a terminal opens its server-owned window on
+  /// a new connection, including a still-live chat that skips reconnect.
+  void bindWindowConnection(AcpSessionKey key, int connectionId) {
+    final controller = _controllerFor(key);
+    if (controller == null || controller._replacementSessionId != null) return;
+    final origin = _captureOrigin(connectionId);
+    if (_canBindWindow(origin, controller._key)) controller._origin = origin;
+  }
+
   final AcpRecentSessionsService _recentSessions;
   final bool Function() _isProUnlocked;
   final AcpWorkspaceInstructionsStore? _workspaceInstructions;
@@ -600,6 +649,8 @@ class AcpSessionManager {
   /// and a `terminal` choice returns at once so the out-of-band login runs
   /// after the launch has finished.
   ///
+  /// [connectionId] targets the originating terminal's MonkeyMux workspace.
+  ///
   /// [workspace] selects MCP servers and additional directories; when it is
   /// `null` (or its server list is), the default MCP servers are attached.
   ///
@@ -614,6 +665,7 @@ class AcpSessionManager {
     required int hostId,
     required String providerId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -626,6 +678,7 @@ class AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool Function()? stillWanted,
   }) async {
+    final origin = _captureOrigin(connectionId);
     final resolvedPolicy =
         permissionPolicy ??
         (autoApprovePermissions
@@ -633,6 +686,7 @@ class AcpSessionManager {
             : await _rememberedPermissionPolicy(hostId, providerId) ??
                   AcpPermissionPolicy.ask);
     return _launchProviderSession(
+      origin: origin,
       stillWanted: stillWanted,
       hostId: hostId,
       providerId: providerId,
@@ -681,6 +735,7 @@ class AcpSessionManager {
     required String providerId,
     required String acpSessionId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -693,6 +748,7 @@ class AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool Function()? stillWanted,
   }) => _launchProviderSession(
+    origin: _captureOrigin(connectionId),
     stillWanted: stillWanted,
     hostId: hostId,
     providerId: providerId,
@@ -750,6 +806,7 @@ class AcpSessionManager {
     _telemetry.featureOpened();
     final launch = await _resolveLaunch(
       providerId,
+      origin: _captureOrigin(connectionId),
       launchCommandOverride: launchCommandOverride,
     );
     if (launch is _LaunchError) {
@@ -779,7 +836,6 @@ class AcpSessionManager {
 
     return _promoteResolved(
       hostId: hostId,
-      connectionId: connectionId,
       windowId: windowId,
       promoteConnector: promoteConnector,
       launch: resolved,
@@ -795,7 +851,6 @@ class AcpSessionManager {
 
   Future<AcpSessionLaunchResult> _promoteResolved({
     required int hostId,
-    required int? connectionId,
     required String windowId,
     required AcpTerminalWindowPromoteConnector promoteConnector,
     required _ResolvedLaunch launch,
@@ -808,7 +863,7 @@ class AcpSessionManager {
     required ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     try {
-      await _stopSessions(replace);
+      await _stopSessions(replace, launchOrigin: launch.origin);
     } on Object catch (error) {
       return AcpSessionLaunchFailed(null, _mapBridgeError(error));
     }
@@ -822,7 +877,6 @@ class AcpSessionManager {
             _reservationsChanged().then(
               (_) => _promoteResolved(
                 hostId: hostId,
-                connectionId: connectionId,
                 windowId: windowId,
                 promoteConnector: promoteConnector,
                 launch: launch,
@@ -845,7 +899,6 @@ class AcpSessionManager {
         return _Continue(
           _promoteBridgeAndAttach(
             hostId: hostId,
-            connectionId: connectionId,
             windowId: windowId,
             promoteConnector: promoteConnector,
             launch: launch,
@@ -864,7 +917,6 @@ class AcpSessionManager {
 
   Future<AcpSessionLaunchResult> _promoteBridgeAndAttach({
     required int hostId,
-    required int? connectionId,
     required String windowId,
     required AcpTerminalWindowPromoteConnector promoteConnector,
     required _ResolvedLaunch launch,
@@ -879,9 +931,10 @@ class AcpSessionManager {
     final startedAt = _clock();
     try {
       if (_disposed) throw const AcpConnectionClosedException();
+      _requireCurrentOrigin(launch.origin);
       final promoted = await promoteConnector.promoteTerminalWindow(
         hostId: hostId,
-        connectionId: connectionId,
+        origin: launch.origin,
         windowId: windowId,
         providerId: launch.providerId,
         providerLabel: launch.label,
@@ -951,6 +1004,7 @@ class AcpSessionManager {
     required String cwd,
     required AcpPermissionPolicy permissionPolicy,
     required List<AcpSessionKey> replace,
+    AcpWindowOrigin? origin,
     bool preserveHostYoloPermissions = false,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
@@ -970,6 +1024,7 @@ class AcpSessionManager {
     // Resolving changes nothing here, so it happens outside the queue.
     final launch = await _resolveLaunch(
       providerId,
+      origin: origin,
       launchCommandOverride: launchCommandOverride,
     );
     if (launch is _LaunchError) {
@@ -1019,8 +1074,9 @@ class AcpSessionManager {
     );
   }
 
-  /// Starts a resolved launch on a fresh bridge: stops [replace], checks the
-  /// concurrency limit, and sets the session up outside the queue.
+  /// Reserves a slot and sets the session up outside the queue. For project
+  /// resumes, only the start result identifies the bridge that owns the chat.
+  /// Delay replacement stops until that result has been checked.
   Future<AcpSessionLaunchResult> _launchResolved({
     required int hostId,
     required _ResolvedLaunch launch,
@@ -1039,14 +1095,23 @@ class AcpSessionManager {
     bool hadConfirmedHistory = false,
     AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
+    final pendingStops = existingSessionId != null && launch.isProjectWorkspace
+        ? replace
+        : const <AcpSessionKey>[];
     try {
-      await _stopSessions(replace, cancelled: cancelled);
+      if (pendingStops.isEmpty) {
+        await _stopSessions(
+          replace,
+          launchOrigin: launch.origin,
+          cancelled: cancelled,
+        );
+      }
     } on Object catch (error) {
       return AcpSessionLaunchFailed(null, _mapBridgeError(error));
     }
 
     return _runOnBridges<AcpSessionLaunchResult>(
-      const <AcpBridgeKey>[],
+      [for (final candidate in pendingStops) candidate.bridge],
       () async {
         if (cancelled?.call() == true) {
           return const _Done(
@@ -1055,6 +1120,7 @@ class AcpSessionManager {
         }
         final decision = _evaluate(
           existingSessionId == null ? '\u0000new' : '\u0000resume',
+          replacing: pendingStops,
         );
         if (_blockedByStartingLaunch(decision)) {
           return _Continue(
@@ -1070,7 +1136,7 @@ class AcpSessionManager {
                 preserveHostYoloPermissions: preserveHostYoloPermissions,
                 confirmInstall: confirmInstall,
                 chooseAuthentication: chooseAuthentication,
-                replace: const <AcpSessionKey>[],
+                replace: pendingStops,
                 unarchiveFirst: unarchiveFirst,
                 fallbackToFreshSessionOnMissing:
                     fallbackToFreshSessionOnMissing,
@@ -1089,6 +1155,7 @@ class AcpSessionManager {
         // outside the queue, holding this slot until the session is tracked.
         return _Continue(
           _startBridgeAndSession(
+            pendingStops: pendingStops,
             cancelled: cancelled,
             hostId: hostId,
             launch: launch,
@@ -1152,6 +1219,7 @@ class AcpSessionManager {
     required String bridgeId,
     required String acpSessionId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -1179,6 +1247,7 @@ class AcpSessionManager {
           );
     if (background != null) _backgroundAttaches.add(background);
     final result = _reconnectSession(
+      origin: _captureOrigin(connectionId),
       restoredWindow: restoredWindow,
       hostId: hostId,
       providerId: providerId,
@@ -1443,6 +1512,7 @@ class AcpSessionManager {
   /// Body of [reconnectSession]. A [background] preload is one that does not
   /// select its session.
   Future<AcpSessionLaunchResult> _reconnectSession({
+    required AcpWindowOrigin? origin,
     required bool restoredWindow,
     required int hostId,
     required String providerId,
@@ -1486,7 +1556,39 @@ class AcpSessionManager {
         restoredWindow ||
         (snapshot != null && snapshot.attachment.bridgeKey != key.bridge);
     final reopening = snapshot == null && closedAtStart;
+    // A provider can return a running bridge from another workspace on
+    // this host. Only a confirmed native window may claim that bridge.
+    bool wrongWorkspace() =>
+        origin != null &&
+        origin.projectIdentity != null &&
+        origin.backend == RemoteMuxBackend.monkeyMux &&
+        !_canBindWindow(origin, key);
+    // Match a reopened project without relying on a now-removed connection.
+    // Mux terminals follow the attached workspace after a switch. Shells
+    // keep their saved folder identity. A running project bridge must still
+    // pass wrongWorkspace() before we attach or change its controller.
+    bool canRebind(AcpWindowOrigin? previous) {
+      if (origin == null || !_originCurrent(origin)) return false;
+      if (_canBindWindow(origin, key)) return true;
+      if (previous?.projectIdentity == null) return true;
+      if (origin.projectIdentity == null) return false;
+      if (origin.backend == RemoteMuxBackend.monkeyMux &&
+          previous!.backend == RemoteMuxBackend.monkeyMux) {
+        return origin.workspace != null &&
+            origin.workspace == previous.workspace;
+      }
+      return origin.projectIdentity == previous!.projectIdentity;
+    }
+
+    AcpSessionLaunchFailed wrongWorkspaceFailure() => AcpSessionLaunchFailed(
+      key,
+      const AcpSessionError(
+        kind: AcpSessionErrorKind.bridgeUnavailable,
+        message: 'Open this chat from its own MonkeyMux workspace.',
+      ),
+    );
     bool cancelled() =>
+        !_originCurrent(origin) ||
         (selectOnSuccess && !reopening && isClosingMuxWindow(key.bridge)) ||
         (recoveredWindow && _appLocked) ||
         ((background?.userInitiated == true ||
@@ -1509,11 +1611,14 @@ class AcpSessionManager {
         }
         final existing = _controllers[key.value];
         if (existing != null && existing.state.isLive) {
+          if (wrongWorkspace()) return _Done(wrongWorkspaceFailure());
+          if (canRebind(existing._origin)) existing._origin = origin;
           if (selectOnSuccess) _select(key.value);
           return _Done(AcpSessionLaunchStarted(key));
         }
         return _Continue(
           _reconnectSession(
+            origin: origin,
             restoredWindow: recoveredWindow,
             hostId: hostId,
             providerId: providerId,
@@ -1545,8 +1650,16 @@ class AcpSessionManager {
 
     // Resolving and looking up the bridge change nothing here, so they
     // happen outside the queue.
+    // A saved transcript can be tracked without a connection. If the bridge
+    // expired, recreate it on the requested connection. A running bridge
+    // still has to pass the ownership check after lookup.
+    final priorOrigin = snapshot?._origin;
+    final reconnectOrigin = priorOrigin == null || canRebind(priorOrigin)
+        ? origin
+        : priorOrigin;
     final launch = await _resolveLaunch(
       providerId,
+      origin: reconnectOrigin,
       launchCommandOverride: launchCommandOverride,
     );
     // Attaching to a custom agent's running bridge starts no process, so it
@@ -1561,6 +1674,7 @@ class AcpSessionManager {
     final resolvedLaunch = launch is _ResolvedLaunch
         ? _withProviderLabel(launch, providerLabelOverride)
         : _ResolvedLaunch(
+            origin: reconnectOrigin,
             providerId: providerId,
             label:
                 providerLabelOverride ??
@@ -1673,8 +1787,25 @@ class AcpSessionManager {
     if (cancelled()) {
       return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
     }
+    if (replace.isNotEmpty && lookupFailure != null) return lookupFailure;
+    if (bridgeCanResume() && wrongWorkspace()) return wrongWorkspaceFailure();
+    if (!bridgeCanResume() && origin != null && reconnectOrigin != origin) {
+      return wrongWorkspaceFailure();
+    }
+    // An expired bridge can also resolve to an agent already running under
+    // another bridge ID. Do not stop the chosen chats until we know which.
+    final pendingStops = !bridgeCanResume() && resolvedLaunch.isProjectWorkspace
+        ? replace
+        : const <AcpSessionKey>[];
     try {
-      await _stopSessions(replace, cancelled: cancelled);
+      if (pendingStops.isEmpty) {
+        await _stopSessions(
+          replace,
+          launchOrigin: reconnectOrigin,
+          cancelled: () =>
+              cancelled() || (bridgeCanResume() && wrongWorkspace()),
+        );
+      }
     } on Object catch (error) {
       return AcpSessionLaunchFailed(key, _mapBridgeError(error));
     }
@@ -1683,7 +1814,11 @@ class AcpSessionManager {
         ? read
         : await _readSavedChat(key);
 
-    return _runOnBridges([key.bridge], () async {
+    final bridges = [
+      key.bridge,
+      for (final candidate in pendingStops) candidate.bridge,
+    ];
+    return _runOnBridges(bridges, () async {
       if (cancelled()) {
         return _Done(
           AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred),
@@ -1691,7 +1826,12 @@ class AcpSessionManager {
       }
       // Another operation may have opened or closed it meanwhile.
       final tracked = _controllers[key.value];
+      if ((tracked?.state.isLive == true || bridgeCanResume()) &&
+          wrongWorkspace()) {
+        return _Done(wrongWorkspaceFailure());
+      }
       if (tracked != null && tracked.state.isLive) {
+        if (canRebind(tracked._origin)) tracked._origin = origin;
         if (selectOnSuccess) _select(key.value);
         return _Done(AcpSessionLaunchStarted(key));
       }
@@ -1702,6 +1842,7 @@ class AcpSessionManager {
           return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
         }
         return _reconnectSession(
+          origin: origin,
           restoredWindow: recoveredWindow,
           hostId: hostId,
           providerId: providerId,
@@ -1716,7 +1857,7 @@ class AcpSessionManager {
           preserveHostYoloPermissions: preserveHostYoloPermissions,
           selectOnSuccess: selectOnSuccess,
           knownRemoteBridge: null,
-          replace: const <AcpSessionKey>[],
+          replace: pendingStops,
           workspace: workspace,
           takeOver: takeOver,
           onSessionPublished: onSessionPublished,
@@ -1750,7 +1891,7 @@ class AcpSessionManager {
         }
       }
 
-      final decision = _evaluate(key.value);
+      final decision = _evaluate(key.value, replacing: pendingStops);
       if (_blockedByStartingLaunch(decision)) {
         return _Continue(_reservationsChanged().then((_) => again()));
       }
@@ -1760,7 +1901,10 @@ class AcpSessionManager {
 
       if (lookupFailure != null) return _Done(lookupFailure);
       if (!bridgeCanResume()) {
-        if (!selectOnSuccess) {
+        // Recreating this bridge holds its lifecycle queue. Never wait
+        // for a stop on that same bridge inside the recreation.
+        if (!selectOnSuccess ||
+            pendingStops.any((candidate) => candidate.bridge == key.bridge)) {
           return _Done(AcpSessionLaunchFailed(key, bridgeExpired));
         }
         if (deferredLaunchError != null) {
@@ -1789,6 +1933,7 @@ class AcpSessionManager {
           }
           // The old window can close while the helper starts its replacement.
           final restarted = await _startBridgeAndSession(
+            pendingStops: pendingStops,
             hostId: hostId,
             cancelled: cancelled,
             launch: resolvedLaunch,
@@ -1834,11 +1979,7 @@ class AcpSessionManager {
         // Show the label the running agent was started with.
         final bridgeLabel = liveBridge.provider.trim();
         if (providerLabelOverride == null && bridgeLabel.isNotEmpty) {
-          resolved = _ResolvedLaunch(
-            providerId: providerId,
-            label: bridgeLabel,
-            argv: const <String>[],
-          );
+          resolved = _withProviderLabel(resolvedLaunch, bridgeLabel);
         }
       }
 
@@ -1964,6 +2105,7 @@ class AcpSessionManager {
                   acpBackgroundReconnectCancelled,
                 );
               }
+              if (canRebind(existing._origin)) existing._origin = origin;
               // A session selected while this one reattached stays selected.
               if (selectOnSuccess &&
                   (_selectedKeyValue == selectedBefore ||
@@ -2829,13 +2971,12 @@ class AcpSessionManager {
       return failure;
     }
 
-    _ResolvedLaunch? launch = _ResolvedLaunch(
-      providerId: key.providerId,
-      label: controller._providerLabel,
-      argv: controller._launchArgv,
-    );
+    _ResolvedLaunch? launch = controller._currentLaunch;
     if (!isAcpAppDefinedProviderId(key.providerId)) {
-      final current = await _resolveLaunch(key.providerId);
+      final current = await _resolveLaunch(
+        key.providerId,
+        origin: controller._origin,
+      );
       switch (current) {
         case _ResolvedLaunch():
           launch = current;
@@ -2872,6 +3013,7 @@ class AcpSessionManager {
     final pending = () async {
       final replaceInPlace = await _supportsInPlaceBridgeReplacement(
         key.hostId,
+        controller._origin,
       );
       var restart = initialLaunch;
       var refreshedExecutable = false;
@@ -2879,11 +3021,13 @@ class AcpSessionManager {
         try {
           final refreshedArgv = await _resolveRestartLaunchArgv(
             hostId: key.hostId,
+            origin: initialLaunch.origin,
             providerId: key.providerId,
             launchArgv: initialLaunch.argv,
           );
           if (refreshedArgv != null) {
             restart = _ResolvedLaunch(
+              origin: initialLaunch.origin,
               providerId: initialLaunch.providerId,
               label: initialLaunch.label,
               argv: refreshedArgv,
@@ -2942,7 +3086,11 @@ class AcpSessionManager {
         } else {
           try {
             releaseLegacyWorkspaceGuard =
-                await _acquireLegacyRestartWorkspaceGuard(key.hostId, cwd: cwd);
+                await _acquireLegacyRestartWorkspaceGuard(
+                  key.hostId,
+                  origin: controller._origin,
+                  cwd: cwd,
+                );
           } on Object catch (error) {
             controller._endReplacement();
             reservation.release();
@@ -2967,7 +3115,7 @@ class AcpSessionManager {
               : controller.state.title?.trim();
           final carriedHandoff = controller.state.pendingHandoffContext;
           try {
-            await _stopAll([key], waitForRemoteBridgeExit: true);
+            await _stopForLegacyRestart(key, restart.origin);
           } on Object catch (error) {
             controller._endReplacement();
             reservation.release();
@@ -3058,6 +3206,7 @@ class AcpSessionManager {
                   AcpPermissionPolicy.ask);
     final launch = await _resolveLaunch(
       providerId,
+      origin: _controllerFor(key)?._origin,
       launchCommandOverride: launchCommandOverride,
     );
     if (launch is _LaunchError) {
@@ -3169,7 +3318,11 @@ class AcpSessionManager {
             !identical(other, controller) && other.bridgeKey == key.bridge,
       );
       final replaceInPlace =
-          !shared && await _supportsInPlaceBridgeReplacement(key.hostId);
+          !shared &&
+          await _supportsInPlaceBridgeReplacement(
+            key.hostId,
+            controller._origin,
+          );
       if (checkPreconditions() case final failure?) {
         controller._endReplacement();
         reservation.release();
@@ -3215,6 +3368,7 @@ class AcpSessionManager {
               releaseLegacyWorkspaceGuard =
                   await _acquireLegacyRestartWorkspaceGuard(
                     key.hostId,
+                    origin: controller._origin,
                     cwd: cwd,
                   );
             } on Object catch (error) {
@@ -3232,7 +3386,7 @@ class AcpSessionManager {
             // An older MonkeyMux server without in-place bridge replacement:
             // keep the workspace alive with the guard window while swapping.
             try {
-              await _stopAll([key], waitForRemoteBridgeExit: true);
+              await _stopForLegacyRestart(key, launch.origin);
             } on Object catch (error) {
               controller._endReplacement();
               reservation.release();
@@ -3319,15 +3473,22 @@ class AcpSessionManager {
 
   Future<AcpLegacyRestartWorkspaceRelease?> _acquireLegacyRestartWorkspaceGuard(
     int hostId, {
+    required AcpWindowOrigin? origin,
     String? cwd,
   }) async {
     final Object connector = _connector;
     if (connector is! AcpInPlaceBridgeReplacementConnector) return null;
-    return connector.acquireLegacyRestartWorkspaceGuard(hostId, cwd: cwd);
+    _requireCurrentOrigin(origin);
+    return connector.acquireLegacyRestartWorkspaceGuard(
+      hostId,
+      origin: origin,
+      cwd: cwd,
+    );
   }
 
   Future<List<String>?> _resolveRestartLaunchArgv({
     required int hostId,
+    required AcpWindowOrigin? origin,
     required String providerId,
     required List<String> launchArgv,
   }) async {
@@ -3335,15 +3496,19 @@ class AcpSessionManager {
     if (connector is! AcpInPlaceBridgeReplacementConnector) return null;
     return connector.resolveRestartLaunchArgv(
       hostId: hostId,
+      origin: origin,
       providerId: providerId,
       launchArgv: launchArgv,
     );
   }
 
-  Future<bool> _supportsInPlaceBridgeReplacement(int hostId) async {
+  Future<bool> _supportsInPlaceBridgeReplacement(
+    int hostId,
+    AcpWindowOrigin? origin,
+  ) async {
     final Object connector = _connector;
     if (connector is! AcpInPlaceBridgeReplacementConnector) return false;
-    return connector.supportsInPlaceBridgeReplacement(hostId);
+    return connector.supportsInPlaceBridgeReplacement(hostId, origin: origin);
   }
 
   /// Restarts [key]'s agent after a `terminal` sign-in finished outside the
@@ -3386,18 +3551,17 @@ class AcpSessionManager {
           entry.key,
     ]..sort();
     final shared = sharingKeys.isNotEmpty;
-    _ResolvedLaunch? launch = _ResolvedLaunch(
-      providerId: key.providerId,
-      label: controller._providerLabel,
-      argv: controller._launchArgv,
-    );
+    _ResolvedLaunch? launch = controller._currentLaunch;
     AcpSessionError? launchError;
     if (!isAcpAppDefinedProviderId(key.providerId)) {
       // A custom agent restarts only with the name and command approved
       // now; if its definition changed or went away, a completed sign-in
       // only marks the session signed in while a refresh preserves the
       // authentication failure.
-      final current = await _resolveLaunch(key.providerId);
+      final current = await _resolveLaunch(
+        key.providerId,
+        origin: controller._origin,
+      );
       if (current is _ResolvedLaunch) {
         launch = current;
       } else {
@@ -3451,6 +3615,7 @@ class AcpSessionManager {
     final pending = () async {
       final replaceInPlace = await _supportsInPlaceBridgeReplacement(
         key.hostId,
+        controller._origin,
       );
       if (_disposed || !identical(_controllers[key.value], controller)) {
         controller._endReplacement();
@@ -3493,7 +3658,11 @@ class AcpSessionManager {
         } else {
           try {
             releaseLegacyWorkspaceGuard =
-                await _acquireLegacyRestartWorkspaceGuard(key.hostId, cwd: cwd);
+                await _acquireLegacyRestartWorkspaceGuard(
+                  key.hostId,
+                  origin: controller._origin,
+                  cwd: cwd,
+                );
           } on Object catch (error) {
             controller._endReplacement();
             reservation.release();
@@ -3518,7 +3687,7 @@ class AcpSessionManager {
               !startFreshSession && !hasConfirmedHistory;
           final carriedHandoff = controller.state.pendingHandoffContext;
           try {
-            await _stopAll([key], waitForRemoteBridgeExit: true);
+            await _stopForLegacyRestart(key, restart.origin);
           } on Object catch (error) {
             controller._endReplacement();
             reservation.release();
@@ -4466,7 +4635,9 @@ class AcpSessionManager {
   ///
   /// The agent answers from its own store, so every id is one it can load.
   /// Sessions for [cwd] are preferred; when the agent knows none there, all
-  /// of its sessions are listed. Reads at most [max] sessions.
+  /// of its sessions are listed. Reads at most [max] sessions. If the page
+  /// limit stops the search before [max] with a pending continuation,
+  /// [onPageLimitReached] tells callers that the result is incomplete.
   ///
   /// Throws [AcpUnsupportedCapabilityException] when the agent does not list
   /// sessions, and [StateError] when the session is not attached.
@@ -4475,6 +4646,7 @@ class AcpSessionManager {
     required int max,
     String? cwd,
     AcpSessionArchiveFilter? archived,
+    void Function()? onPageLimitReached,
     Duration timeout = const Duration(seconds: 8),
   }) async {
     final controller = _controllerFor(key);
@@ -4495,6 +4667,7 @@ class AcpSessionManager {
     final effectiveArchived = supportsArchive ? archived : null;
     final client = controller.attachment.client;
     final pageCache = controller.attachment.sessionPageCache;
+    var hitPageLimit = false;
     Future<List<AcpSessionInfo>> read(String? scope) async {
       final sessions = <AcpSessionInfo>[];
       final seen = <String>{};
@@ -4515,8 +4688,12 @@ class AcpSessionManager {
           if (seen.add(session.sessionId)) sessions.add(session);
         }
         cursor = result.nextCursor;
-        if (cursor == null || cursor.isEmpty || sessions.length >= max) break;
+        if (cursor == null || cursor.isEmpty || sessions.length >= max) {
+          return sessions;
+        }
       }
+      hitPageLimit = true;
+      onPageLimitReached?.call();
       return sessions;
     }
 
@@ -4524,11 +4701,15 @@ class AcpSessionManager {
     var sessions = scope == null || scope.isEmpty
         ? const <AcpSessionInfo>[]
         : await read(scope);
-    if (sessions.isEmpty) sessions = await read(null);
+    if (sessions.isEmpty && !hitPageLimit) sessions = await read(null);
     return sessions.take(max).toList(growable: false);
   }
 
   static const _maxStoredSessionPages = 8;
+
+  /// Upper bound on rows in a bounded multi-page session listing.
+  static const maxStoredSessions =
+      _maxStoredSessionPages * kAcpMaxListedSessions;
 
   /// A live, ready session matching [matches] whose agent advertises the
   /// session capability [advertises], for read-only requests on its client.
@@ -4807,11 +4988,7 @@ class AcpSessionManager {
 
         result = await _attachAndOpen(
           hostId: key.hostId,
-          launch: _ResolvedLaunch(
-            providerId: key.providerId,
-            label: current._providerLabel,
-            argv: current._launchArgv,
-          ),
+          launch: current._currentLaunch,
           bridgeId: key.bridgeId,
           cwd: workingDirectory.value!,
           existingSessionId: acpSessionId,
@@ -5032,8 +5209,10 @@ class AcpSessionManager {
 
       MonkeyMuxAcpBridgeStartResult startResult;
       try {
+        _requireCurrentOrigin(launch.origin);
         startResult = await connector.replaceBridge(
           hostId: key.hostId,
+          origin: launch.origin,
           replaceBridgeId: key.bridgeId,
           providerId: launch.providerId,
           providerLabel: launch.label,
@@ -5294,6 +5473,7 @@ class AcpSessionManager {
     required String? existingSessionId,
     required AcpPermissionPolicy permissionPolicy,
     required _ResolvedWorkspace workspace,
+    List<AcpSessionKey> pendingStops = const [],
     bool preserveHostYoloPermissions = false,
     bool Function()? cancelled,
     bool unarchiveFirst = false,
@@ -5307,6 +5487,7 @@ class AcpSessionManager {
   }) async {
     try {
       return await _startBridgeAndOpen(
+        pendingStops: pendingStops,
         cancelled: cancelled,
         hostId: hostId,
         launch: launch,
@@ -5332,6 +5513,7 @@ class AcpSessionManager {
 
   Future<AcpSessionLaunchResult> _startBridgeAndOpen({
     required int hostId,
+    required List<AcpSessionKey> pendingStops,
     required _ResolvedLaunch launch,
     required String cwd,
     required MonkeyMuxInstallConfirmation? confirmInstall,
@@ -5372,8 +5554,10 @@ class AcpSessionManager {
           acpBackgroundReconnectDeferred,
         );
       }
+      _requireCurrentOrigin(launch.origin);
       startResult = await _connector.startBridge(
         cancelled: cancelled,
+        origin: launch.origin,
         hostId: hostId,
         providerId: launch.providerId,
         providerLabel: launch.label,
@@ -5413,6 +5597,7 @@ class AcpSessionManager {
     if (joined != null) {
       reservation?.release();
       return _joinRunningSession(
+        replace: pendingStops,
         cancelled: cancelled,
         hostId: hostId,
         launch: launch,
@@ -5425,6 +5610,28 @@ class AcpSessionManager {
         chooseAuthentication: chooseAuthentication,
         onSessionPublished: onSessionPublished,
       );
+    }
+    if (pendingStops.isNotEmpty) {
+      // A new bridge is reserved but not yet attached. If the old chat
+      // cannot be stopped, release only the bridge we just created.
+      try {
+        await _stopSessions(
+          pendingStops,
+          launchOrigin: launch.origin,
+          cancelled: cancelled,
+        );
+        _requireCurrentOrigin(launch.origin);
+        if (_disposed || cancelled?.call() == true) {
+          throw const AcpConnectionClosedException();
+        }
+      } on Object catch (error) {
+        await _maybeStopOrphanBridge(
+          startedBridge: !startResult.existing,
+          hostId: hostId,
+          bridgeId: startResult.bridgeId,
+        );
+        return AcpSessionLaunchFailed(null, _mapBridgeError(error));
+      }
     }
     return _attachAndOpen(
       cancelled: cancelled,
@@ -5468,6 +5675,7 @@ class AcpSessionManager {
     required MonkeyMuxInstallConfirmation? confirmInstall,
     required AcpAuthenticationChooser? chooseAuthentication,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
+    List<AcpSessionKey> replace = const [],
   }) {
     _diagnostics.info(
       'acp.manager',
@@ -5475,6 +5683,7 @@ class AcpSessionManager {
       fields: {'hostId': hostId, 'bridgeId': bridgeId},
     );
     final result = _reconnectSession(
+      origin: launch.origin,
       restoredWindow: false,
       hostId: hostId,
       providerId: launch.providerId,
@@ -5488,7 +5697,7 @@ class AcpSessionManager {
       permissionPolicy: permissionPolicy,
       selectOnSuccess: true,
       knownRemoteBridge: null,
-      replace: const <AcpSessionKey>[],
+      replace: replace,
       workspace: workspace.options,
       takeOver: false,
       onSessionPublished: onSessionPublished,
@@ -5575,6 +5784,7 @@ class AcpSessionManager {
             !replacing.canFallbackToFreshSessionOnMissing);
     final controller = _SessionController(
       manager: this,
+      origin: launch.origin ?? replacing?._origin,
       attachment: attachment,
       providerLabel: launch.label,
       launchArgv: launch.argv,
@@ -5851,6 +6061,7 @@ class AcpSessionManager {
                       )
                     : _launchProviderSession(
                         hostId: hostId,
+                        origin: launch.origin,
                         providerId: launch.providerId,
                         cwd: cwd,
                         permissionPolicy: permissionPolicy,
@@ -5870,22 +6081,37 @@ class AcpSessionManager {
                   required chooseAuthentication,
                   required replace,
                   required onSessionPublished,
-                }) => reconnectSession(
-                  restoredWindow: restoredWindow,
-                  hostId: hostId,
-                  providerId: launch.providerId,
-                  bridgeId: bridgeId,
-                  acpSessionId: reattachedId!,
-                  cwd: cwd,
-                  chooseAuthentication: chooseAuthentication,
-                  providerLabelOverride: launch.label,
-                  autoApprovePermissions:
-                      permissionPolicy == AcpPermissionPolicy.yolo,
-                  permissionPolicy: permissionPolicy,
-                  replace: replace,
-                  workspace: workspace.options,
-                  onSessionPublished: onSessionPublished,
-                ),
+                }) async {
+                  // Retry may outlive the failed provisional controller.
+                  // Reconnect captures the connection synchronously, so
+                  // validate its original workspace right before that call.
+                  if (!_originCurrent(launch.origin)) {
+                    return const AcpSessionLaunchFailed(
+                      null,
+                      AcpSessionError(
+                        kind: AcpSessionErrorKind.bridgeUnavailable,
+                        message: 'Reopen this chat in its original workspace.',
+                      ),
+                    );
+                  }
+                  return reconnectSession(
+                    connectionId: launch.origin?.connectionId,
+                    restoredWindow: restoredWindow,
+                    hostId: hostId,
+                    providerId: launch.providerId,
+                    bridgeId: bridgeId,
+                    acpSessionId: reattachedId!,
+                    cwd: cwd,
+                    chooseAuthentication: chooseAuthentication,
+                    providerLabelOverride: launch.label,
+                    autoApprovePermissions:
+                        permissionPolicy == AcpPermissionPolicy.yolo,
+                    permissionPolicy: permissionPolicy,
+                    replace: replace,
+                    workspace: workspace.options,
+                    onSessionPublished: onSessionPublished,
+                  );
+                },
           existingSessionId: retrySessionId,
         );
       while (_setupFailures.length > _maxSetupFailures) {
@@ -6098,6 +6324,18 @@ class AcpSessionManager {
     }
   }
 
+  Future<void> _stopForLegacyRestart(
+    AcpSessionKey key,
+    AcpWindowOrigin? origin,
+  ) {
+    _requireCurrentOrigin(origin);
+    return _stopAll(
+      [key],
+      waitForRemoteBridgeExit: true,
+      cancelled: origin == null ? null : () => !_originCurrent(origin),
+    );
+  }
+
   Future<void> _stopAll(
     List<AcpSessionKey> requested, {
     bool stopRemoteBridges = true,
@@ -6237,12 +6475,15 @@ class AcpSessionManager {
     return closed;
   }
 
-  AcpConcurrencyDecision _evaluate(String candidateKeyValue) =>
-      _policy.evaluate(
-        currentLiveSessionKeys: {...liveSessionKeyValues, ..._reservedSlots},
-        candidateSessionKey: candidateKeyValue,
-        isProUnlocked: _isProUnlocked(),
-      );
+  AcpConcurrencyDecision _evaluate(
+    String candidateKeyValue, {
+    List<AcpSessionKey> replacing = const [],
+  }) => _policy.evaluate(
+    currentLiveSessionKeys: {...liveSessionKeyValues, ..._reservedSlots}
+      ..removeAll(replacing.map((key) => _currentKey(key).value)),
+    candidateSessionKey: candidateKeyValue,
+    isProUnlocked: _isProUnlocked(),
+  );
 
   _ResolvedLaunch _withProviderLabel(
     _ResolvedLaunch launch,
@@ -6251,6 +6492,7 @@ class AcpSessionManager {
     final label = providerLabelOverride?.trim();
     if (label == null || label.isEmpty || label == launch.label) return launch;
     return _ResolvedLaunch(
+      origin: launch.origin,
       providerId: launch.providerId,
       label: label,
       argv: launch.argv,
@@ -6513,6 +6755,7 @@ class AcpSessionManager {
 
   Future<_LaunchOutcome> _resolveLaunch(
     String providerId, {
+    AcpWindowOrigin? origin,
     AcpLaunchCommand? launchCommandOverride,
   }) async {
     final builtin = acpBuiltinProviderForId(providerId);
@@ -6527,6 +6770,7 @@ class AcpSessionManager {
         );
       }
       return _ResolvedLaunch(
+        origin: origin,
         providerId: builtin.id,
         label: builtin.label,
         argv: (launchCommandOverride ?? builtin.launchCommand).argv,
@@ -6554,6 +6798,7 @@ class AcpSessionManager {
       );
     }
     return _ResolvedLaunch(
+      origin: origin,
       providerId: custom.id,
       label: custom.label,
       argv: custom.launchCommand.argv,
@@ -6792,10 +7037,16 @@ class AcpSessionManager {
   Future<void> _stopSessions(
     Iterable<AcpSessionKey> keys, {
     bool stopRemoteBridges = true,
+    AcpWindowOrigin? launchOrigin,
     bool Function()? cancelled,
   }) {
     final requested = keys.toList(growable: false);
     if (requested.isEmpty) return Future<void>.value();
+    // Resolution and queued work can both outlive the launch workspace.
+    // Leave the user's current chat running if the replacement cannot start.
+    _requireCurrentOrigin(launchOrigin);
+    bool stopCancelled() =>
+        !_originCurrent(launchOrigin) || (cancelled?.call() ?? false);
     // Nothing queued is sent once a stop is asked for, even when a setup
     // finishes first; the stop hands it back to the composer.
     final held = _holdDispatch(requested);
@@ -6803,13 +7054,13 @@ class AcpSessionManager {
       final current = [for (final key in requested) _currentKey(key)];
       // The blocking bridge may have spent the rest of the share's
       // lifetime loading its history. Leave it alone if the user left.
-      if (cancelled?.call() == true) {
+      if (stopCancelled()) {
         return Future.value(const _Done<void>(null));
       }
       final stopping = _stopAll(
         current,
         stopRemoteBridges: stopRemoteBridges,
-        cancelled: cancelled,
+        cancelled: launchOrigin == null ? cancelled : stopCancelled,
       );
       for (final key in current) {
         _trackBridgeWork(key.bridge, stopping);
@@ -8724,6 +8975,7 @@ class _SessionController {
     required AcpPermissionPolicy permissionPolicy,
     required bool freshBridge,
     required Duration detachedTurnPollInterval,
+    AcpWindowOrigin? origin,
     bool preserveHostYoloPermissions = false,
     bool unarchiveBeforeEstablish = false,
     bool fallbackToFreshSessionOnMissing = false,
@@ -8731,6 +8983,7 @@ class _SessionController {
     this.openedByUser = true,
     AcpPendingHandoffContext? initialPendingHandoffContext,
   }) : _manager = manager,
+       _origin = origin,
        _providerLabel = providerLabel,
        _launchArgv = List<String>.unmodifiable(launchArgv),
        _cwd = cwd,
@@ -9071,9 +9324,20 @@ class _SessionController {
 
   final String _providerLabel;
 
+  // Only meaningful in this process. Never persist a connection ID with a chat.
+  AcpWindowOrigin? _origin;
+
   /// Exact provider argv this session's agent was launched with. Reused, with
   /// a method's arguments appended, to rerun the agent for terminal sign-in.
   List<String> _launchArgv;
+
+  _ResolvedLaunch get _currentLaunch => _ResolvedLaunch(
+    origin: _origin,
+    providerId: _key.providerId,
+    label: _providerLabel,
+    argv: _launchArgv,
+  );
+
   String _cwd;
   _ResolvedWorkspace _workspace;
   // A child is registered synchronously on receipt, ahead of any capability
@@ -18361,6 +18625,7 @@ class _SessionController {
       }
       final forkController = _SessionController(
         manager: _manager,
+        origin: _origin,
         attachment: attachment,
         providerLabel: _providerLabel,
         launchArgv: _launchArgv,
@@ -20197,8 +20462,13 @@ final class _ResolvedLaunch extends _LaunchOutcome {
     required this.label,
     required this.argv,
     this.startsInHomeDirectory = false,
+    this.origin,
   });
 
+  final AcpWindowOrigin? origin;
+  bool get isProjectWorkspace =>
+      origin?.projectIdentity != null &&
+      origin?.backend == RemoteMuxBackend.monkeyMux;
   final String providerId;
   final String label;
   final List<String> argv;
@@ -20305,8 +20575,32 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
 /// Provider for the [AcpSessionManager].
 final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
   final sshService = ref.watch(sshServiceProvider);
+  final mux = ref.watch(monkeyMuxServiceProvider);
   final manager = AcpSessionManager(
     connector: ref.watch(acpBridgeConnectorProvider),
+    windowOrigin: (id) {
+      final session = sshService.getSession(id);
+      return session == null || session.isClosing
+          ? null
+          : acpWindowOrigin(session);
+    },
+    ownsWindow: (origin, key) {
+      final session = sshService.getSession(origin.connectionId);
+      if (session == null ||
+          session.hostId != key.hostId ||
+          session.isClosing) {
+        return false;
+      }
+      final workspace = MonkeyMuxService.workspaceName(session);
+      if (workspace == null || workspace != origin.workspace) return false;
+      final snapshot = mux.confirmedWindowSnapshot(session, workspace);
+      return snapshot != null &&
+          snapshot.windows.any(
+            (window) =>
+                window.nativeAcpBridgeId == key.bridgeId &&
+                window.nativeAcpProviderId == key.providerId,
+          );
+    },
     recentSessions: ref.watch(acpRecentSessionsServiceProvider),
     workspaceInstructions: ref.watch(acpWorkspaceInstructionsProvider),
     mcpServerService: ref.watch(acpMcpServerServiceProvider),

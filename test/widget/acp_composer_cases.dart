@@ -1116,6 +1116,133 @@ void registerWidgetAcpComposerTests() {
       },
     );
 
+    group('side chat during a turn', () {
+      late QueuedAcpSessionManager manager;
+      late AcpComposerController controller;
+      late List<String> questions;
+
+      setUp(() {
+        manager = QueuedAcpSessionManager();
+        addTearDown(manager.dispose);
+        questions = [];
+        controller = AcpComposerController(
+          manager: manager,
+          sessionKey: _key(),
+          initialSession: _session(
+            promptStatus: AcpPromptStatus.streaming,
+            supportsSteering: true,
+          ),
+          onSideChat: (question) async {
+            questions.add(question);
+            return true;
+          },
+        );
+        addTearDown(controller.dispose);
+      });
+
+      testWidgets('Enter submits a bare /ask in one press', (tester) async {
+        await _pump(tester, controller, enterSends: true);
+        await tester.enterText(find.byType(TextField), '/ask');
+        await tester.pump();
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+
+        expect(questions, ['']);
+        expect(manager.promptCount, 0);
+      });
+
+      testWidgets('/ask opens without replacing an existing queue entry', (
+        tester,
+      ) async {
+        controller.setText('Next task');
+        await controller.send();
+        final id = manager.queued.keys.single;
+        await _pump(tester, controller);
+        expect(controller.beginEditingQueuedPrompt(id), isTrue);
+        await tester.enterText(find.byType(TextField), '/ask Why?');
+        await tester.pump();
+
+        await tester.tap(findTooltip('Ask in side chat'));
+        await tester.pump();
+
+        expect(questions, ['Why?']);
+        expect(manager.queued.keys, [id]);
+        expect(manager.replacements, isEmpty);
+        expect(controller.editingQueuedMessageId, id);
+        expect(controller.text, '/ask Why?');
+      });
+
+      test(
+        'an unavailable side chat never falls back to the main queue',
+        () async {
+          final composer = AcpComposerController(
+            manager: manager,
+            sessionKey: _key(),
+            initialSession: _session(promptStatus: AcpPromptStatus.streaming),
+          )..setText('/ask Why?');
+          addTearDown(composer.dispose);
+
+          expect(await composer.send(), isFalse);
+          expect(composer.canSteerDraft, isFalse);
+          expect(manager.queued, isEmpty);
+          expect(composer.text, '/ask Why?');
+        },
+      );
+
+      testWidgets('/ask leaves staged files for the main chat', (tester) async {
+        await _pump(tester, controller);
+        final file = AcpAttachmentCandidate.memory(
+          name: 'notes.txt',
+          bytes: Uint8List.fromList([65]),
+          mimeType: 'text/plain',
+        );
+        controller.addAttachment(file);
+        await tester.enterText(find.byType(TextField), '/ask Why?');
+        await tester.pump();
+
+        await tester.tap(findTooltip('Ask in side chat'));
+        await tester.pump();
+
+        expect(questions, ['Why?']);
+        expect(manager.promptCount, 0);
+        expect(controller.text, isEmpty);
+        expect(controller.attachments.single.candidate, same(file));
+      });
+
+      testWidgets('a pasted /ask never joins the main queue', (tester) async {
+        await _pump(tester, controller);
+        final question = 'Why?\n${'line\n' * kAcpLargePasteThresholdLines}';
+        await tester.enterText(find.byType(TextField), '/ask $question');
+        await tester.pump();
+
+        expect(controller.canSteerDraft, isFalse);
+        expect(findTooltip('Queue message'), findsNothing);
+        await tester.tap(findTooltip('Ask in side chat'));
+        await tester.pump();
+
+        expect(manager.promptCount, 0);
+        expect(questions, [question.trim()]);
+      });
+
+      testWidgets('toolbar paste after /ask stays part of the question', (
+        tester,
+      ) async {
+        final focus = AcpComposerFocusController();
+        await _pump(tester, controller, focusController: focus);
+        await tester.enterText(find.byType(TextField), '/ask ');
+        final question = 'x' * kAcpLargePasteThresholdChars;
+        focus.pasteText(question);
+        await tester.pump();
+
+        await tester.tap(findTooltip('Ask in side chat'));
+        await tester.pump();
+
+        expect(questions, [question]);
+        expect(manager.promptCount, 0);
+      });
+    });
+
     testWidgets('large system paste becomes a removable text chip', (
       tester,
     ) async {
@@ -2196,7 +2323,7 @@ void registerWidgetAcpComposerTests() {
       controller
         ..setClientCommands(const [
           AcpAvailableCommand(name: 'resume', description: 'Resume'),
-        ], (_) {})
+        ], (_, _) {})
         ..setText('/resume');
       await tester.pump();
       expect(canOpenOptions(), isFalse);

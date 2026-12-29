@@ -37,6 +37,8 @@ import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/services/acp_agent_config_store.dart';
+import '../../domain/services/acp_bridge_connector.dart'
+    show AcpWindowOrigin, acpWindowOrigin;
 import '../../domain/services/acp_custom_provider_host_service.dart';
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_provider_service.dart';
@@ -69,9 +71,11 @@ export '../../domain/models/acp_provider.dart'
 
 /// Opens the staged new-session sheet, returning the launched session key when
 /// a session starts (so the caller can open its chat), or `null` otherwise.
+/// A terminal supplies [connectionId] to keep the launch on its workspace.
 Future<AcpNativeLaunch?> showAcpNewSessionSheet(
   BuildContext context, {
   int? initialHostId,
+  int? connectionId,
   String? initialProviderId,
   String? initialWorkingDirectory,
   bool lockHost = false,
@@ -84,6 +88,7 @@ Future<AcpNativeLaunch?> showAcpNewSessionSheet(
   register: registerShareRoute,
   builder: (context) => _NewSessionSheet(
     initialHostId: initialHostId,
+    connectionId: connectionId,
     initialProviderId: initialProviderId,
     initialWorkingDirectory: initialWorkingDirectory,
     lockHost: lockHost,
@@ -142,6 +147,7 @@ AcpSessionLaunchDefaults resolveAcpSessionLaunchDefaults({
   required Map<int, AgentLaunchPreset> presets,
   AcpSessionKey? lastSelected,
   int? initialHostId,
+  int? connectionId,
   String? initialProviderId,
   String? initialWorkingDirectory,
 }) {
@@ -227,6 +233,7 @@ AcpSessionLaunchDefaults resolveAcpSessionLaunchDefaults({
 class _NewSessionSheet extends ConsumerStatefulWidget {
   const _NewSessionSheet({
     this.initialHostId,
+    this.connectionId,
     this.initialProviderId,
     this.initialWorkingDirectory,
     this.lockHost = false,
@@ -236,6 +243,7 @@ class _NewSessionSheet extends ConsumerStatefulWidget {
   });
 
   final int? initialHostId;
+  final int? connectionId;
   final String? initialProviderId;
   final String? initialWorkingDirectory;
   final bool lockHost;
@@ -263,6 +271,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
 
   bool Function()? get _stillWanted => _fromShare ? _shareActive : null;
   int? _hostId;
+  AcpWindowOrigin? _origin;
   String? _providerId;
   final TextEditingController _cwd = TextEditingController();
   bool _cwdEdited = false;
@@ -324,6 +333,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     super.initState();
     _fromShare = AcpLaunchScope.maybeOf(context) != null;
     _hostId = widget.initialHostId;
+    if (widget.connectionId case final id?) {
+      final session = ref.read(sshServiceProvider).getSession(id);
+      if (session != null) _origin = acpWindowOrigin(session);
+    }
     _providerId = widget.initialProviderId;
     final initialWorkingDirectory = widget.initialWorkingDirectory?.trim();
     if (initialWorkingDirectory != null && initialWorkingDirectory.isNotEmpty) {
@@ -876,6 +889,43 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     )(request);
   }
 
+  int? _connectionFor(int hostId) =>
+      hostId == widget.initialHostId ? widget.connectionId : null;
+
+  bool _checkConnection(int hostId) {
+    final id = _connectionFor(hostId);
+    if (id == null) return true;
+    final session = ref.read(sshServiceProvider).getSession(id);
+    if (session != null &&
+        session.hostId == hostId &&
+        !session.isClosing &&
+        acpWindowOrigin(session) == _origin) {
+      return true;
+    }
+    setState(() => _error = 'Reopen the sheet from the active workspace.');
+    return false;
+  }
+
+  Future<SshConnectionResult> _ensureConnection(int hostId) async {
+    if (_connectionFor(hostId) case final id?) {
+      if (!_checkConnection(hostId)) {
+        return SshConnectionResult(success: false, error: _error);
+      }
+      return SshConnectionResult(
+        success: true,
+        connectionId: id,
+        reusedConnection: true,
+      );
+    }
+    final knownHost = ref
+        .read(allHostsProvider)
+        .asData
+        ?.value
+        .where((host) => host.id == hostId)
+        .firstOrNull;
+    return ensureAcpHostConnection(context, ref, hostId, knownHost: knownHost);
+  }
+
   Future<AcpSessionLaunchResult?> _launch({
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     bool reuseResolvedLaunch = false,
@@ -893,18 +943,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         .getPreferencesForHost(hostId);
     if (!mounted || _stillWanted?.call() == false) return null;
 
-    final knownHost = ref
-        .read(allHostsProvider)
-        .asData
-        ?.value
-        .where((host) => host.id == hostId)
-        .firstOrNull;
-    final connection = await ensureAcpHostConnection(
-      context,
-      ref,
-      hostId,
-      knownHost: knownHost,
-    );
+    final connection = await _ensureConnection(hostId);
     if (!mounted || _stillWanted?.call() == false) {
       return null;
     }
@@ -1000,9 +1039,12 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ? '~'
         : cwd;
     final agentSession = _selectedAgentSession;
+    if (!_checkConnection(hostId)) return null;
+    final connectionId = _connectionFor(hostId);
     if (customProvider != null && agentSession != null) {
       final sessionCwd = agentSession.cwd.trim();
       return manager.resumeProviderSession(
+        connectionId: connectionId,
         stillWanted: _stillWanted,
         hostId: hostId,
         providerId: providerId,
@@ -1033,6 +1075,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           _stillWanted?.call() == false) {
         return null;
       }
+      if (!_checkConnection(hostId)) return null;
       launchCwd = worktreeDirectory;
     }
     final providerLabelOverride = formatAcpProfileProviderLabel(
@@ -1041,6 +1084,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     );
     if (recent != null) {
       return manager.reconnectSession(
+        connectionId: _connectionFor(recent.hostId),
         stillWanted: _stillWanted,
         hostId: recent.hostId,
         providerId: recent.providerId,
@@ -1058,6 +1102,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       );
     }
     return manager.startNewSession(
+      connectionId: connectionId,
       stillWanted: _stillWanted,
       hostId: hostId,
       providerId: providerId,
@@ -1114,18 +1159,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         AcpCustomAgentSessionListStatus.notApproved,
       );
     }
-    final knownHost = ref
-        .read(allHostsProvider)
-        .asData
-        ?.value
-        .where((host) => host.id == hostId)
-        .firstOrNull;
-    final connection = await ensureAcpHostConnection(
-      context,
-      ref,
-      hostId,
-      knownHost: knownHost,
-    );
+    final connection = await _ensureConnection(hostId);
     final connectionId = connection.connectionId;
     if (!mounted ||
         !connection.success ||

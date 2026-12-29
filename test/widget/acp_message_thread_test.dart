@@ -2256,6 +2256,71 @@ void main() {
     },
   );
 
+  testWidgets('Run this only appears on completed agent Bash blocks', (
+    tester,
+  ) async {
+    final inserted = <String>[];
+    Future<void> show(AcpStreamStatus status, {bool readOnly = false}) async {
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpUserPromptEntry(
+                id: 'user',
+                parts: const [AcpTextPart('```bash\npwd\n```')],
+              ),
+              AcpAssistantMessageEntry(
+                id: 'answer',
+                markdown: '```text\nls\n```\n\n```bash\n  \n```\n\n```Bash\nls -l\n```',
+                status: status,
+              ),
+            ],
+            onInsertCommand: readOnly ? null : inserted.add,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await show(AcpStreamStatus.streaming);
+    expect(findTooltip('Run this'), findsNothing);
+    await show(AcpStreamStatus.complete);
+    expect(find.text('Run this'), findsNothing);
+    expect(findTooltip('Run this'), findsOneWidget);
+    expect(find.byIcon(Icons.terminal_rounded), findsOneWidget);
+    expect(findTooltip('Copy code'), findsNWidgets(4));
+    await tester.tap(findTooltip('Run this'));
+    expect(inserted, ['ls -l']);
+    await show(AcpStreamStatus.complete, readOnly: true);
+    expect(findTooltip('Run this'), findsNothing);
+  });
+
+  testWidgets('a split Bash fence stages every row from one header', (
+    tester,
+  ) async {
+    final code =
+        'echo start\n# ${'x' * kAcpMarkdownVirtualChunkChars}\necho end';
+    final inserted = <String>[];
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: [
+            AcpAssistantMessageEntry(
+              id: 'script',
+              markdown: '```bash\n$code\n```',
+            ),
+          ],
+          onInsertCommand: inserted.add,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(AcpCodeBlock), findsAtLeastNWidgets(2));
+    expect(findTooltip('Run this'), findsOneWidget);
+    await tester.tap(findTooltip('Run this'));
+    expect(inserted, [code]);
+  });
+
   testWidgets('one long Markdown fence has one header and copies every row', (
     tester,
   ) async {

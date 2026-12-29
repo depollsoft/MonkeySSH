@@ -214,6 +214,7 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
       await pumpEventQueue();
 
       expect(reconnectedBridges(), ['remembered']);
+      expect(manager.reconnectConnectionIds, [1]);
       expect(manager.reconnects.single.acpSessionId, 'recent-session');
       expect(manager.reconnects.single.cwd, '/recent');
     });

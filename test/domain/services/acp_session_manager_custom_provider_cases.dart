@@ -335,6 +335,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
 
         final result = await restarted.reconnectSession(
           hostId: key.hostId,
+          connectionId: 22,
           providerId: key.providerId,
           bridgeId: key.bridgeId,
           acpSessionId: key.acpSessionId,
@@ -345,6 +346,12 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
         expect(connector.started, hasLength(1), reason: 'no new process');
         // The label comes from the running bridge.
         expect(restarted.state.sessions.single.providerLabel, 'Goose');
+        lookup.definitions['goose'] = _goose().approve();
+        expect(
+          await restarted.restartAfterSignIn(key),
+          isA<AcpSessionLaunchStarted>(),
+        );
+        expect(connector.startOrigins.last?.connectionId, 22);
       });
 
       test('does not start a new process for an unapproved definition when '

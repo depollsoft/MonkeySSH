@@ -157,12 +157,13 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       target: SettingsControl.autoReconnectOpenHosts,
       title: 'Reconnect open hosts',
       subtitle:
-          'Reconnect hosts that were still open after an unexpected close',
+          'When the app comes back, reconnect the hosts that were still open',
       category: SettingsCategory.terminal,
       icon: Icons.sync_rounded,
       keywords: [
         'reconnect',
         'restore',
+        'resume',
         'launch',
         'startup',
         'crash',

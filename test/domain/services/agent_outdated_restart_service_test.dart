@@ -330,6 +330,7 @@ class _RestartTestConnector
 
   final Map<String, _InMemoryBridge> bridges = <String, _InMemoryBridge>{};
   final List<String> stoppedBridges = <String>[];
+  void Function()? beforeStopDispatch;
   final List<bool> stopWaitFlags = <bool>[];
   final List<String> replacedBridges = <String>[];
   final List<List<String>> startedArgvs = <List<String>>[];
@@ -343,6 +344,8 @@ class _RestartTestConnector
   /// names instead of starting a second one.
   _InMemoryBridge? restartedElsewhere;
   final List<String> events = <String>[];
+  final startConnections = <int?>[];
+  final restartConnections = <int?>[];
   final List<bool> legacyGuardReleaseFlags = <bool>[];
   bool failNextStartBridge = false;
   final List<({int hostId, String providerId, List<String> launchArgv})>
@@ -405,10 +408,12 @@ class _RestartTestConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
     bool Function()? cancelled,
   }) async {
+    startConnections.add(origin?.connectionId);
     events.add('startBridge');
     if (failNextStartBridge) {
       failNextStartBridge = false;
@@ -426,7 +431,9 @@ class _RestartTestConnector
     required int hostId,
     required String providerId,
     required List<String> launchArgv,
+    AcpWindowOrigin? origin,
   }) async {
+    restartConnections.add(origin?.connectionId);
     events.add('resolveRestartLaunchArgv');
     resolvedRestartArgvs.add((
       hostId: hostId,
@@ -441,16 +448,23 @@ class _RestartTestConnector
   }
 
   @override
-  Future<bool> supportsInPlaceBridgeReplacement(int hostId) async =>
-      inPlaceSupported;
+  Future<bool> supportsInPlaceBridgeReplacement(
+    int hostId, {
+    AcpWindowOrigin? origin,
+  }) async {
+    restartConnections.add(origin?.connectionId);
+    return inPlaceSupported;
+  }
 
   bool returnLegacyGuard = true;
 
   @override
   Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
     int hostId, {
+    AcpWindowOrigin? origin,
     String? cwd,
   }) async {
+    restartConnections.add(origin?.connectionId);
     if (!returnLegacyGuard) return null;
     events.add('acquireLegacyGuard');
     final hook = onAcquireLegacyRestartWorkspaceGuard;
@@ -471,10 +485,12 @@ class _RestartTestConnector
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
+    AcpWindowOrigin? origin,
     MonkeyMuxInstallConfirmation? confirmInstall,
     bool refreshExecutable = true,
     String? resumeSessionId,
   }) async {
+    restartConnections.add(origin?.connectionId);
     events.add('replaceBridge');
     replacedBridges.add(replaceBridgeId);
     replacedArgvs.add(List<String>.of(launchArgv));
@@ -498,6 +514,8 @@ class _RestartTestConnector
     bool waitForExit = false,
     bool Function()? cancelled,
   }) async {
+    beforeStopDispatch?.call();
+    if (cancelled?.call() == true) throw StateError('cancelled before stop');
     events.add(waitForExit ? 'stopBridge:wait' : 'stopBridge');
     stoppedBridges.add(bridgeId);
     stopWaitFlags.add(waitForExit);
@@ -1819,6 +1837,90 @@ void main() {
       );
     });
 
+    for (final phase in ['before', 'guard', 'stop', 'sign-in stop']) {
+      test(
+        'project workspace switch refuses a legacy restart ($phase)',
+        () async {
+          var name = 'api';
+          final connector = _RestartTestConnector(inPlaceSupported: false);
+          final manager = AcpSessionManager(
+            connector: connector,
+            windowOrigin: (id) => (
+              connectionId: id,
+              backend: RemoteMuxBackend.monkeyMux,
+              workspace: name,
+              projectIdentity: 'work-id',
+            ),
+            recentSessions: _MemoryRecentSessions(),
+            isProUnlocked: () => true,
+          );
+          addTearDown(manager.dispose);
+          final started = await manager.startNewSession(
+            hostId: 1,
+            connectionId: 22,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/work',
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+          if (phase.endsWith('stop')) {
+            connector.beforeStopDispatch = () => name = 'docs';
+          } else if (phase == 'guard') {
+            connector.onAcquireLegacyRestartWorkspaceGuard = (_, _) async {
+              name = 'docs';
+            };
+          } else {
+            name = 'docs';
+          }
+          expect(
+            phase == 'sign-in stop'
+                ? await manager.restartAfterSignIn(key)
+                : await manager.restartSession(key),
+            isA<AcpSessionLaunchFailed>(),
+          );
+          expect(connector.stoppedBridges, isEmpty);
+          expect(connector.startConnections, [22]);
+          if (phase == 'before') {
+            expect(connector.events, isNot(contains('acquireLegacyGuard')));
+          }
+        },
+      );
+    }
+
+    for (final inPlace in [false, true]) {
+      for (final afterSignIn in [false, true]) {
+        test(
+          'project restart preserves its connection (afterSignIn=$afterSignIn, inPlace=$inPlace)',
+          () async {
+            final connector = _RestartTestConnector(inPlaceSupported: inPlace);
+            final manager = AcpSessionManager(
+              connector: connector,
+              recentSessions: _MemoryRecentSessions(),
+              isProUnlocked: () => true,
+            );
+            addTearDown(manager.dispose);
+            final started = await manager.startNewSession(
+              hostId: 1,
+              connectionId: 22,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              cwd: '/work',
+            );
+            final key = (started as AcpSessionLaunchStarted).key;
+            final restarted = afterSignIn
+                ? await manager.restartAfterSignIn(key)
+                : await manager.restartSession(key);
+            expect(restarted, isA<AcpSessionLaunchStarted>());
+            expect(connector.startConnections, inPlace ? [22] : [22, 22]);
+            // Capability check, optional executable probe, then guard or replace.
+            expect(connector.restartConnections, [
+              22,
+              if (!afterSignIn) 22,
+              22,
+            ]);
+          },
+        );
+      }
+    }
+
     test(
       'legacy fallback holds workspace keep-alive guard across stop and start',
       () async {
@@ -2429,17 +2531,27 @@ void main() {
       when(() => monkeyMux.killWindow(session, 'work', 1, windowId: 'w-temp'))
           .thenAnswer((_) async {});
 
+      final resolved = <int>[];
       final connector = MonkeyMuxAcpBridgeConnector(
         bridgeService: bridgeService,
         monkeyMux: monkeyMux,
         sessionResolver: (_) async => session,
+        connectionSessionResolver: (id) async {
+          resolved.add(id);
+          return session;
+        },
       );
 
-      // 1) Success path closes the temporary window unconditionally.
+      // 1) Success path creates and cleans up on the same project connection.
       final releaseOnSuccess = await connector
-          .acquireLegacyRestartWorkspaceGuard(7, cwd: '/srv/app');
+          .acquireLegacyRestartWorkspaceGuard(
+            7,
+            origin: acpWindowOrigin(session),
+            cwd: '/srv/app',
+          );
       expect(releaseOnSuccess, isNotNull);
       await releaseOnSuccess!(replacementStarted: true);
+      expect(resolved, [42, 42]);
       verify(() => monkeyMux.killWindow(session, 'work', 1, windowId: 'w-temp'))
           .called(1);
       verifyNever(() => monkeyMux.refreshWindows(session, 'work'));
@@ -2456,6 +2568,39 @@ void main() {
       await releaseWithOther!(replacementStarted: false);
       verify(() => monkeyMux.killWindow(session, 'work', 1, windowId: 'w-temp'))
           .called(1);
+
+      // Switching while the guard is created must not leak the temporary
+      // shell or issue a close against the newly attached workspace.
+      when(
+        () => monkeyMux.createTemporaryWindow(
+          session,
+          'work',
+          workingDirectory: '/srv/app',
+        ),
+      ).thenAnswer((_) async {
+        session.remoteMuxSessionName = 'other';
+        return tempWindow;
+      });
+      final releaseSwitched = await connector
+          .acquireLegacyRestartWorkspaceGuard(
+            7,
+            origin: acpWindowOrigin(session),
+            cwd: '/srv/app',
+          );
+      await releaseSwitched!(replacementStarted: false);
+      verify(() => monkeyMux.killWindow(session, 'work', 1, windowId: 'w-temp'))
+          .called(1);
+      verifyNever(
+        () => monkeyMux.killWindow(session, 'other', 1, windowId: 'w-temp'),
+      );
+      session.remoteMuxSessionName = 'work';
+      when(
+        () => monkeyMux.createTemporaryWindow(
+          session,
+          'work',
+          workingDirectory: '/srv/app',
+        ),
+      ).thenAnswer((_) async => tempWindow);
 
       // 3) Failure path when temp window is the sole remaining window keeps
       // it open so the MonkeyMux workspace does not shut down.
@@ -4255,6 +4400,7 @@ void main() {
 
         final started = await manager.startNewSession(
           hostId: 1,
+          connectionId: 22,
           providerId: AcpBuiltinProviderIds.claudeAgent,
           cwd: '/work',
         );
@@ -4273,6 +4419,7 @@ void main() {
         expect(result, isA<AcpSessionLaunchStarted>());
         final nextKey = (result as AcpSessionLaunchStarted).key;
         expect(nextKey.providerId, AcpBuiltinProviderIds.codex);
+        expect(connector.startConnections, [22, 22]);
         expect(connector.replacedBridges, isEmpty);
         expect(connector.stoppedBridges, isEmpty);
         // Original sibling session stays live on the shared bridge.

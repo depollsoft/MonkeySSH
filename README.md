@@ -24,13 +24,13 @@ In **Edit Host → Launch after connect**, choose **Plain SSH**, **MonkeyMux** o
 - **Plain SSH** starts a login shell in the selected directory. The first project is the default. A new login starts a fresh shell.
 - **MonkeyMux and tmux** use the project name as the workspace or session name. The directory applies when the workspace is created. Reopening it keeps the running windows and their current directories. The original workspace remains the default.
 
-Choose a project in **Hosts** to open it. **Connections** groups projects that share one SSH login. Close one project to leave its siblings running, or choose **Disconnect all projects** to close the group. The last close releases the shared login. **New connection** creates an independent login. Changes to credentials or the jump route can also require a new login.
+In **Hosts**, tap the host to open its default project or tap a folder below it to open that project. **Connections** groups projects that share one SSH login. Close one project to leave its siblings running, or choose **Disconnect all projects** to close the group. The last close releases the shared login. **New connection** creates an independent login. Changes to credentials or the jump route can also require a new login.
 
-If you enable automatic recovery after an unexpected close, MonkeySSH reconnects the saved projects that were open. It waits for you to open a project before starting a shell. Nearby sync, encrypted host transfers and app backups include project settings. Files and running workspaces stay on the server.
+When the app comes back from the background or after an unexpected close, MonkeySSH reconnects the hosts and projects that were still open, a few at a time. It waits for you to open a project before starting a shell. To turn this off, use **Settings → Terminal & Input → Reconnect open hosts**. Nearby sync, encrypted host transfers and app backups include project settings. Files and running workspaces stay on the server.
 
 ## Give agents project instructions
 
-Open the terminal menu and choose **Custom instructions**. Select **Project** to edit `.agents/monkeymux.md` in the current folder or **User** to edit `~/.agents/monkeymux.md` on the host. The SFTP editor can create either file.
+Open the terminal menu and choose **Options**, then **Custom instructions**. Select **Project** to edit `.agents/monkeymux.md` in the current folder or **User** to edit `~/.agents/monkeymux.md` on the host. The SFTP editor can create either file.
 
 For example, put the test command in your project's file so you don't have to repeat it in every chat.
 
@@ -62,8 +62,10 @@ Native Codex chats use the host's `codex` executable so they can use the same mo
 ### Ask a side question
 
 In native chat, choose **+ → Side chat** or send `/ask Why did you choose that approach?`
-The aliases `/btw`, `/wtf`, and `/side` work the same way. Ask follow-ups in the
-sheet and close it to return to the main chat. The main task keeps running.
+Send `/ask` on its own to type your question in the sheet. It opens immediately,
+even while the main task is running. The aliases `/btw`, `/wtf`, and `/side` work
+the same way. Ask follow-ups in the sheet and close it to return to the main
+chat. Any files you attached stay in the main draft.
 
 Side chats use a second live session (Pro) on the same host with the same
 agent. MonkeySSH sends a snapshot of recent conversation context with the

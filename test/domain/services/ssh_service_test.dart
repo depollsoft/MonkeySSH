@@ -805,6 +805,23 @@ class _RecordingAutomaticForwardSession extends SshSession {
   }
 }
 
+class _FixedSessionsNotifier extends ActiveSessionsNotifier {
+  _FixedSessionsNotifier(List<SshSession> sessions)
+    : _sessions = {
+        for (final session in sessions) session.connectionId: session,
+      };
+
+  final Map<int, SshSession> _sessions;
+
+  @override
+  Map<int, SshConnectionState> build() => {
+    for (final id in _sessions.keys) id: SshConnectionState.connected,
+  };
+
+  @override
+  SshSession? getSession(int connectionId) => _sessions[connectionId];
+}
+
 class _OwnershipActiveSessionsNotifier extends ActiveSessionsNotifier {
   _OwnershipActiveSessionsNotifier({
     required this.sessions,
@@ -6743,6 +6760,139 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       verify(client.close).called(1);
     });
 
+    test(
+      'silent recovery adds the missing projects to the login of an open one',
+      () async {
+        final host = _automaticForwardHost(enabled: false).copyWith(
+          projectDirectories: const Value(
+            '[{"name":"app","directory":"/app"},{"name":"api","directory":"/api"}]',
+          ),
+        );
+        final hosts = MockHostRepository();
+        when(() => hosts.getById(host.id)).thenAnswer((_) async => host);
+        when(() => hosts.updateLastConnected(host.id))
+            .thenAnswer((_) async => true);
+        final service = _CapturingSshService(
+          hostRepository: hosts,
+          keyRepository: null,
+        );
+        final client = MockSshClient();
+        when(client.close).thenAnswer((_) async {});
+        when(() => client.isClosed).thenReturn(false);
+        when(() => client.done).thenAnswer((_) => Completer<void>().future);
+        service.result = SshConnectionResult(success: true, client: client);
+        final local = ProviderContainer.test(
+          overrides: [
+            sshServiceProvider.overrideWithValue(service),
+            telemetryServiceProvider.overrideWithValue(telemetry),
+            hostRepositoryProvider.overrideWithValue(hosts),
+            portForwardRepositoryProvider.overrideWithValue(
+              _emptyPortForwardRepository(),
+            ),
+            localNotificationServiceProvider.overrideWithValue(
+              notificationService,
+            ),
+            appReviewPromptServiceProvider.overrideWithValue(
+              _RecordingAppReviewPromptService(),
+            ),
+          ],
+        );
+        final notifier = local.read(activeSessionsProvider.notifier);
+        addTearDown(() async {
+          await notifier.disconnectAll();
+          await pumpEventQueue();
+        });
+        final opened = await notifier.connect(
+          host.id,
+          forceNew: true,
+          cancellationToken: SshConnectionCancellationToken(projectName: 'app'),
+        );
+        expect(opened.success, isTrue);
+        // A second login would fail.
+        service.result = const SshConnectionResult(success: false);
+
+        Future<SshConnectionResult> restore() => notifier.connect(
+          host.id,
+          cancellationToken: SshConnectionCancellationToken.forAutoRestore(
+            expectedHostIdentity: computeOpenHostRestoreIdentity(host),
+            restoreProjects: {
+              for (final project in host.projects)
+                projectRestoreIdentity(project, null),
+            },
+          ),
+        );
+        final restored = await restore();
+        expect(restored.success, isTrue);
+        final sessions = service.getSessionsForHost(host.id);
+        expect(sessions.map((s) => s.project!.name), ['app', 'api']);
+        expect(sessions.every((s) => s.client == client), isTrue);
+        expect(sessions.last.isUnopenedRestore, isTrue);
+
+        // With every project open there is nothing left to add.
+        final again = await restore();
+        expect(again.reusedConnection, isTrue);
+        expect(service.getSessionsForHost(host.id), hasLength(2));
+      },
+    );
+
+    test(
+      'silent recovery does not settle for a login to the old address',
+      () async {
+        var host = _automaticForwardHost(enabled: false);
+        final hosts = MockHostRepository();
+        when(() => hosts.getById(host.id)).thenAnswer((_) async => host);
+        when(() => hosts.updateLastConnected(host.id))
+            .thenAnswer((_) async => true);
+        final service = _CapturingSshService(
+          hostRepository: hosts,
+          keyRepository: null,
+        );
+        SshConnectionResult login() {
+          final client = MockSshClient();
+          when(client.close).thenAnswer((_) async {});
+          when(() => client.isClosed).thenReturn(false);
+          when(() => client.done).thenAnswer((_) => Completer<void>().future);
+          return SshConnectionResult(success: true, client: client);
+        }
+
+        service.result = login();
+        final local = ProviderContainer.test(
+          overrides: [
+            sshServiceProvider.overrideWithValue(service),
+            telemetryServiceProvider.overrideWithValue(telemetry),
+            hostRepositoryProvider.overrideWithValue(hosts),
+            portForwardRepositoryProvider.overrideWithValue(
+              _emptyPortForwardRepository(),
+            ),
+            localNotificationServiceProvider.overrideWithValue(
+              notificationService,
+            ),
+            appReviewPromptServiceProvider.overrideWithValue(
+              _RecordingAppReviewPromptService(),
+            ),
+          ],
+        );
+        final notifier = local.read(activeSessionsProvider.notifier);
+        addTearDown(() async {
+          await notifier.disconnectAll();
+          await pumpEventQueue();
+        });
+        final old = await notifier.connect(host.id);
+        host = host.copyWith(hostname: 'new.example.com');
+        service.result = login();
+        final restored = await notifier.connect(
+          host.id,
+          cancellationToken: SshConnectionCancellationToken.forAutoRestore(
+            expectedHostIdentity: computeOpenHostRestoreIdentity(host),
+          ),
+        );
+        expect(restored.success, isTrue);
+        expect(restored.reusedConnection, isFalse);
+        expect(restored.connectionId, isNot(old.connectionId));
+        expect(service.capturedConfig!.hostname, 'new.example.com');
+      },
+    );
+
     test('a cancelled share cannot overwrite the newer same-host connection progress', () async {
       final service = _CancellableConnectSshService(expectedAttempts: 2);
       final hosts = MockHostRepository();
@@ -8632,6 +8782,23 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       },
     );
 
+    test(
+      'remembers which connections dropped while the app was away',
+      () async {
+        final notifier = container.read(activeSessionsProvider.notifier);
+        final ids = [
+          for (final host in [41, 42, 43])
+            (await notifier.connect(host, forceNew: true)).connectionId!,
+        ];
+        await notifier.handleUnexpectedDisconnect(ids[0], message: 'Lost');
+        notifier.isAway = true;
+        await notifier.handleUnexpectedDisconnect(ids[1], message: 'Lost');
+        await notifier.disconnect(ids[2]);
+        notifier.isAway = false;
+        expect(ids.where(notifier.wasLostWhileAway), [ids[1]]);
+      },
+    );
+
     test('probeActiveSessionsOnResume disconnects unresponsive sessions, keeps live ones, and coalesces concurrent calls', () async {
       final notifier = container.read(activeSessionsProvider.notifier);
       final liveResult = await notifier.connect(41, forceNew: true);
@@ -9044,6 +9211,200 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       verifyNever(client.close);
       await app.closeAll();
       verify(client.close).called(1);
+    });
+
+    for (final mode in ['monkey_mux', 'tmux', null]) {
+      test(
+        '$mode projects added after connecting reuse the existing host SSH connection',
+        () async {
+          var host = _automaticForwardHost(enabled: false).copyWith(
+            remoteMuxBackend: Value(mode),
+            tmuxSessionName: Value(mode == null ? null : 'app'),
+          );
+          final repository = MockHostRepository();
+          when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+          when(() => repository.updateLastConnected(host.id))
+              .thenAnswer((_) async => true);
+          final service = _CapturingSshService(
+            hostRepository: repository,
+            keyRepository: null,
+          );
+          addTearDown(service.disconnectAll);
+          final client = MockSshClient();
+          when(client.close).thenAnswer((_) async {});
+          when(() => client.isClosed).thenReturn(false);
+          service.result = SshConnectionResult(success: true, client: client);
+
+          final initial = await service.connectToHost(host.id);
+          expect(initial.success, isTrue);
+          final firstSession = service.getSession(initial.connectionId!)!;
+          expect(firstSession.project, isNull);
+          if (mode != null) {
+            firstSession
+              ..remoteMuxBackend = host.projectBackend
+              ..remoteMuxSessionName = 'app';
+          }
+
+          // Add a project after connecting (e.g., via SFTP viewer).
+          host = host.copyWith(
+            projectDirectories: const Value(
+              '[{"name":"api","directory":"/src/api"}]',
+            ),
+          );
+          // Any second SSH handshake must fail.
+          service.result = const SshConnectionResult(
+            success: false,
+            error: 'unexpected second SSH connection',
+          );
+
+          final api = await service.connectToHost(
+            host.id,
+            cancellationToken: SshConnectionCancellationToken(
+              projectName: 'api',
+            ),
+          );
+          expect(api.success, isTrue);
+          expect(api.client, same(client));
+          expect(api.connectionId, isNot(initial.connectionId));
+          final apiSession = service.getSession(api.connectionId!)!;
+          expect(apiSession.client, same(client));
+          expect(apiSession.project?.name, 'api');
+          expect(apiSession.loginDirectory, mode == null ? '/src/api' : null);
+
+          if (mode != null) {
+            expect(firstSession.project?.name, 'app');
+            expect(api.promotedProjectIds, [initial.connectionId]);
+            final resumed = await service.connectToHost(
+              host.id,
+              cancellationToken: SshConnectionCancellationToken(
+                projectName: 'app',
+              ),
+            );
+            expect(resumed.success, isTrue);
+            expect(resumed.reusedConnection, isTrue);
+            expect(resumed.connectionId, initial.connectionId);
+          } else {
+            expect(firstSession.project, isNull);
+            expect(api.promotedProjectIds, isEmpty);
+          }
+
+          await api.closeAll();
+          verifyNever(client.close);
+          expect(service.getSession(initial.connectionId!), same(firstSession));
+          await initial.closeAll();
+          verify(client.close).called(1);
+        },
+      );
+    }
+
+    test('pre-project forwarding holds and changed credentials never share transports with later projects', () async {
+      var host = _automaticForwardHost(enabled: false).copyWith(
+        password: const Value('old'),
+        remoteMuxBackend: const Value('monkey_mux'),
+        tmuxSessionName: const Value('app'),
+      );
+      final repository = MockHostRepository();
+      when(() => repository.getById(host.id)).thenAnswer((_) async => host);
+      when(() => repository.updateLastConnected(host.id))
+          .thenAnswer((_) async => true);
+      final service = _CapturingSshService(
+        hostRepository: repository,
+        keyRepository: null,
+      );
+      addTearDown(service.disconnectAll);
+      Future<SshConnectionResult> open({
+        SshConnectionCancellationToken? token,
+      }) {
+        final client = MockSshClient();
+        when(client.close).thenAnswer((_) async {});
+        when(() => client.isClosed).thenReturn(false);
+        service.result = SshConnectionResult(success: true, client: client);
+        return service.connectToHost(host.id, cancellationToken: token);
+      }
+
+      // A link hold opened before projects existed must stay isolated.
+      final link = await open(token: SshConnectionCancellationToken.forLink());
+      expect(link.success, isTrue);
+      final normal = await open();
+      expect(normal.success, isTrue);
+      expect(normal.client, isNot(same(link.client)));
+
+      // Add a project and change credentials; neither pre-project login
+      // may be reused.
+      host = host.copyWith(
+        password: const Value('new'),
+        projectDirectories: const Value(
+          '[{"name":"api","directory":"/src/api"}]',
+        ),
+      );
+      final project = await open(
+        token: SshConnectionCancellationToken(projectName: 'api'),
+      );
+      expect(project.success, isTrue);
+      expect(project.client, isNot(same(link.client)));
+      expect(project.client, isNot(same(normal.client)));
+    });
+
+    test('syncHostProjects promotes pre-project mux sessions and ignores independent ones', () async {
+      final host = _automaticForwardHost(enabled: false).copyWith(
+        remoteMuxBackend: const Value('monkey_mux'),
+        tmuxSessionName: const Value('app'),
+        projectDirectories: const Value(
+          '[{"name":"api","directory":"/src/api"}]',
+        ),
+      );
+      final identity = computeOpenHostRestoreIdentity(host);
+      final preProject =
+          SshSession(
+              connectionId: 1,
+              hostId: host.id,
+              client: MockSshClient(),
+              config: const SshConnectionConfig(
+                hostname: 'example.com',
+                port: 22,
+                username: 'tester',
+              ),
+              connectedHostIdentity: identity,
+              canShareWithProjects: true,
+            )
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'app';
+      final independent =
+          SshSession(
+              connectionId: 2,
+              hostId: host.id,
+              client: MockSshClient(),
+              config: const SshConnectionConfig(
+                hostname: 'example.com',
+                port: 22,
+                username: 'tester',
+              ),
+              connectedHostIdentity: identity,
+            )
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'app';
+      final notifier = _FixedSessionsNotifier([preProject, independent]);
+      final container = ProviderContainer(
+        overrides: [activeSessionsProvider.overrideWith(() => notifier)],
+      );
+      addTearDown(container.dispose);
+      container.read(activeSessionsProvider);
+      final events = <ActiveSessionConnectedEvent>[];
+      notifier
+        ..addLifecycleListener((event) {
+          if (event is ActiveSessionConnectedEvent) events.add(event);
+        })
+        ..syncHostProjects(host, useHostThemeOverrides: true);
+
+      expect(preProject.project?.name, 'app');
+      expect(preProject.projectBackend, RemoteMuxBackend.monkeyMux);
+      expect(independent.project, isNull);
+      expect(events, hasLength(1));
+      expect(events.single.connectionId, 1);
+      expect(
+        events.single.projectIdentity,
+        projectRestoreIdentity(host.projects.first, host.projectBackend),
+      );
     });
 
     test(
@@ -11019,6 +11380,43 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(sentPasswords, ['late-secret']);
     });
 
+    for (final (label, reason, unreachable) in [
+      ('the connection drops', null, true),
+      ('the socket fails', SSHSocketError('reset'), true),
+      (
+        'the server gives a reason',
+        SSHDisconnectError(2, 'Too many authentication failures'),
+        false,
+      ),
+      ('the host key is rejected', SSHHostkeyError('Mismatch'), false),
+    ]) {
+      test(
+        'while signing in, unreachable is $unreachable when $label',
+        () async {
+          Future<void> fail(
+            SSHPasswordRequestHandler? _,
+            SSHUserInfoRequestHandler? _,
+          ) => Future<void>.error(
+            SSHAuthAbortError(
+              'Connection closed before authentication',
+              reason,
+            ),
+          );
+          final fixture = await _ReconnectFixture.create(steps: [fail, fail]);
+          final result = await fixture.service.connect(
+            const SshConnectionConfig(
+              hostname: 'reconnect.example.com',
+              port: 22,
+              username: 'tester',
+              password: 'stored-pass',
+            ),
+          );
+          expect(result.success, isFalse);
+          expect(result.unreachable, unreachable);
+        },
+      );
+    }
+
     test('reconnects a host with a stored password', () async {
       final sentPasswords = <String?>[];
       final fixture = await _ReconnectFixture.create(
@@ -12309,34 +12707,43 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(result.error, contains('changed between verification'));
     });
 
-    test('refused jump-host forward returns a failed connection through cancellation guard', () async {
-      final fixture = await _AuthenticationFixture.create(
-        hostname: 'jump.example.com',
-        keyBytes: [1, 2, 3],
-      );
-      when(() => fixture.client.forwardLocal('target.example.com', 22))
-          .thenAnswer(
-            (_) => Future<SSHForwardChannel>.error(
-              SSHChannelOpenError(1, 'administratively prohibited'),
-            ),
-          );
-      final result = await fixture.service.connect(
-        const SshConnectionConfig(
-          hostname: 'target.example.com',
-          port: 22,
-          username: 'tester',
-          jumpHost: SshConnectionConfig(
+    for (final (code, reason, unreachable) in [
+      (1, 'administratively prohibited', false),
+      (2, 'No route to host', true),
+    ]) {
+      test(
+        'refused jump-host forward ($reason) returns a failed connection through cancellation guard',
+        () async {
+          final fixture = await _AuthenticationFixture.create(
             hostname: 'jump.example.com',
-            port: 22,
-            username: 'tester',
-          ),
-        ),
-        cancellationToken: SshConnectionCancellationToken(),
+            keyBytes: [1, 2, 3],
+          );
+          when(() => fixture.client.forwardLocal('target.example.com', 22))
+              .thenAnswer(
+                (_) => Future<SSHForwardChannel>.error(
+                  SSHChannelOpenError(code, reason),
+                ),
+              );
+          final result = await fixture.service.connect(
+            const SshConnectionConfig(
+              hostname: 'target.example.com',
+              port: 22,
+              username: 'tester',
+              jumpHost: SshConnectionConfig(
+                hostname: 'jump.example.com',
+                port: 22,
+                username: 'tester',
+              ),
+            ),
+            cancellationToken: SshConnectionCancellationToken(),
+          );
+          expect(result.success, isFalse);
+          expect(result.error, contains('refused the tunnel'));
+          expect(result.unreachable, unreachable);
+          verify(fixture.client.close).called(1);
+        },
       );
-      expect(result.success, isFalse);
-      expect(result.error, contains('refused the tunnel'));
-      verify(fixture.client.close).called(1);
-    });
+    }
 
     test(
       'cancelled channel open consumes late refusal and teardown failure',

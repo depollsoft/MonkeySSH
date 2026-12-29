@@ -2143,13 +2143,17 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
 
   @override
   Widget build(BuildContext context) {
+    // Closing windows still own their native sessions until remote close
+    // succeeds. Filtering them here would create spurious orphan rows.
+    final windows = _windows ?? const <TmuxWindow>[];
+    final sessions = widget.activeMuxBackend == RemoteMuxBackend.monkeyMux
+        ? _nativeAcpSessions
+        : const <AcpSessionState>[];
     _projection = MuxWindowProjection(
-      // Closing windows still own their native sessions until remote close
-      // succeeds. Filtering them here would create spurious orphan rows.
-      _windows ?? const [],
-      widget.activeMuxBackend == RemoteMuxBackend.monkeyMux
-          ? _nativeAcpSessions
-          : const [],
+      windows,
+      widget.session.project == null
+          ? sessions
+          : acpSessionsInWorkspace(sessions, windows),
       selectedChat: widget.activeNativeAcpSessionKey,
     );
     if (_isSidebar) {

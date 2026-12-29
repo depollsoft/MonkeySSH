@@ -129,6 +129,13 @@ Use a real agent that has earlier sessions on the host (Claude Code or Codex).
 5. Start a turn, run `/resume` while it streams, and pick a session. A message
    says to stop the current turn first, and the chat is unchanged.
 6. Background and reopen the app. The window reopens on the resumed session.
+7. Send `/resume <session ID>`, then try `/resume Fix the parser` with the
+   full name of a recent session. Each should load directly in the same
+   window. Names ignore case and need no quotes. If two sessions have the
+   same name, only those sessions should appear in the picker.
+8. Try an unknown multiword name and the current session ID. The chat should
+   stay open and ready to send. A single word that matches no name is tried
+   as an ID, so IDs outside the recent list can still work.
 
 ## Editing a sent message
 

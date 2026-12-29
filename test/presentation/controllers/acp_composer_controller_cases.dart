@@ -857,7 +857,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
               const AcpAvailableCommand(name: 'resume', description: 'Agent'),
             ],
           ),
-        )..setClientCommands(const [resume], (_) {});
+        )..setClientCommands(const [resume], (_, _) {});
         addTearDown(controller.dispose);
 
         controller.setText('/');
@@ -873,10 +873,11 @@ void registerPresentationControllersAcpComposerControllerTests() {
         final manager = RecordingAcpSessionManager();
         final ran = <String>[];
         final controller = _controller(manager)
-          ..setClientCommands(const [
-            resume,
-          ], (command) => ran.add(command.name))
-          ..setText('/res');
+          ..setClientCommands(const [resume], (command, arguments) {
+            expect(arguments, isEmpty);
+            ran.add(command.name);
+          })
+          ..setText('/res Review', caret: '/res'.length);
         addTearDown(controller.dispose);
 
         controller.selectSlashCommand(controller.slashCommands.single);
@@ -895,13 +896,15 @@ void registerPresentationControllersAcpComposerControllerTests() {
           final controller = _controller(manager)
             ..setClientCommands(const [
               resume,
-            ], (command) => ran.add(command.name))
-            ..setText('/resume');
+            ], (command, arguments) => ran.add('${command.name} $arguments'))
+            ..setText('  /resume\t My session  ');
           addTearDown(controller.dispose);
 
+          expect(controller.keepPasteInline(controller.text), isTrue);
+          expect(controller.keepPasteInline('/resumeall later'), isFalse);
           expect(await controller.send(), isTrue);
 
-          expect(ran, ['resume']);
+          expect(ran, ['resume My session']);
           expect(controller.text, isEmpty);
           expect(manager.prompts, isEmpty);
         },
@@ -916,7 +919,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
               _controller(manager, session: _session(image: true))
                 ..setClientCommands(const [
                   resume,
-                ], (command) => ran.add(command.name))
+                ], (command, _) => ran.add(command.name))
                 ..setText('/resume')
                 ..addAttachment(
                   AcpAttachmentCandidate.memory(
@@ -1032,13 +1035,13 @@ void registerPresentationControllersAcpComposerControllerTests() {
           final controller = _controller(manager)
             ..setClientCommands(const [
               resume,
-            ], (command) => ran.add(command.name))
+            ], (command, _) => ran.add(command.name))
             ..setText('/resumeall now');
           addTearDown(controller.dispose);
 
           expect(await controller.send(), isTrue);
           controller
-            ..setClientCommands(const [], (command) => ran.add(command.name))
+            ..setClientCommands(const [], (command, _) => ran.add(command.name))
             ..setText('/resume');
           expect(controller.slashCommands, isEmpty);
           expect(await controller.send(), isTrue);
@@ -1096,7 +1099,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
               session: _session(commands: const [agentResume]),
             )..setClientCommands(const [
               resume,
-            ], (command) => ran.add(command.name));
+            ], (command, _) => ran.add(command.name));
         addTearDown(controller.dispose);
 
         // Leading whitespace still resolves to the client command.
@@ -2079,7 +2082,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
                   commands: const [review],
                 ),
               )
-              ..setClientCommands(const [resume], (_) => clientRan = true)
+              ..setClientCommands(const [resume], (_, _) => clientRan = true)
               ..setText('queued one');
         addTearDown(controller.dispose);
         expect(await controller.send(), isTrue);
