@@ -1136,6 +1136,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   int? _standInNavigationGeneration;
   _PendingMonkeyMuxServerReplacement? _pendingMonkeyMuxServerReplacement;
   MonkeyMuxForcedReloadRequest? _forcedMonkeyMuxReloadRequest;
+
+  /// Connection whose helper update starts once its shell is open.
+  int? _approvedMonkeyMuxUpdate;
   Future<void>? _monkeyMuxServerReplacementRecovery;
   Timer? _monkeyMuxServerReplacementRecoveryTimer;
   Completer<bool>? _monkeyMuxServerReplacementRecoveryDelay;
@@ -5021,6 +5024,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             'startupBackend': command.backend.storageValue,
         },
       );
+      unawaited(_startApprovedMonkeyMuxUpdate(session));
       final pendingReplacement = _pendingMonkeyMuxServerReplacement;
       if (startupCommand?.backend == RemoteMuxBackend.monkeyMux &&
           pendingReplacement != null &&
@@ -5055,6 +5059,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       if (!handledInitialAutoConnect) {
         await _runAutoConnectCommand(session);
+        unawaited(_startApprovedMonkeyMuxUpdate(session));
         if (!stillOwnsSession()) {
           _completePendingOrchestratorAttach(
             connectionId: session.connectionId,
@@ -7464,7 +7469,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               installation: installation,
             )
           : null;
-      if (updateInBackground) unawaited(_updateMonkeyMuxInBackground(session));
+      if (updateInBackground) {
+        _approvedMonkeyMuxUpdate = session.connectionId;
+      }
       return (
         installation: installation,
         updatePolicy: updatePolicy,
@@ -7657,9 +7664,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
-  /// Uploads the bundled helper while the workspace runs on the one it has.
-  /// The restart that puts it to use is offered by [_readyMonkeyMuxUpdate].
-  Future<void> _updateMonkeyMuxInBackground(SshSession session) async {
+  /// Uploads the bundled helper while the workspace runs on the one it has, if
+  /// the user agreed to that when this connection was made.
+  ///
+  /// Call this only once the shell is open: a host may allow a single channel,
+  /// and the terminal comes first. The restart that puts the update to use is
+  /// offered by [_readyMonkeyMuxUpdate].
+  Future<void> _startApprovedMonkeyMuxUpdate(SshSession session) async {
+    if (_approvedMonkeyMuxUpdate != session.connectionId) return;
+    _approvedMonkeyMuxUpdate = null;
     final updated = await _monkeyMuxInstallerService.updateInBackground(
       session,
     );

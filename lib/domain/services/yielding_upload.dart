@@ -9,8 +9,8 @@ import 'dart:typed_data';
 /// Everything on one SSH connection shares one queue. An ordinary upload keeps
 /// up to 2 MiB in it, and on a slow link a typed key then waits seconds for its
 /// turn. This one starts with a single piece in flight, adds more while replies
-/// stay prompt, and falls back as soon as they take [maxDelay] longer than the
-/// quickest reply seen.
+/// stay prompt, and falls back as soon as they take [maxDelay] longer than a
+/// piece that did not have to queue.
 class YieldingUpload {
   /// Prepares [bytes] for upload. [elapsed] is the clock, replaced in tests.
   YieldingUpload(this._bytes, {Duration Function()? elapsed})
@@ -27,7 +27,7 @@ class YieldingUpload {
 
   final Uint8List _bytes;
   final Duration Function() _elapsed;
-  final _inFlight = Queue<({int end, Duration sentAt})>();
+  final _inFlight = Queue<({int end, Duration sentAt, bool alone})>();
   late final _pieces = StreamController<Uint8List>(
     onListen: _send,
     onResume: _send,
@@ -50,14 +50,16 @@ class YieldingUpload {
     _received = max(_received, total);
     while (_inFlight.isNotEmpty && _inFlight.first.end <= total) {
       final piece = _inFlight.removeFirst();
-      _adjust(piece.end, now - piece.sentAt);
+      _adjust(piece.end, now - piece.sentAt, alone: piece.alone);
     }
     _send();
   }
 
-  void _adjust(int end, Duration reply) {
+  void _adjust(int end, Duration reply, {required bool alone}) {
+    // A piece with none before it measures the link as it is now. Without
+    // that, a link that became slower for good would look full for good.
     final quickest = _quickest;
-    if (quickest == null || reply < quickest) _quickest = reply;
+    if (alone || quickest == null || reply < quickest) _quickest = reply;
     if (reply - _quickest! <= maxDelay) {
       // Double per round trip until the first delay, then add one piece per
       // round trip.
@@ -86,7 +88,7 @@ class YieldingUpload {
       if (waiting > 0 && waiting + end - _sent > _window) return;
       _pieces.add(Uint8List.sublistView(_bytes, _sent, end));
       _sent = end;
-      _inFlight.add((end: end, sentAt: _elapsed()));
+      _inFlight.add((end: end, sentAt: _elapsed(), alone: waiting == 0));
     }
   }
 

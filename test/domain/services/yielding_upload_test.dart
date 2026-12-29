@@ -7,11 +7,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/yielding_upload.dart';
 
 /// Uploads [size] bytes over a simulated link that carries [rate] bytes a
-/// second and answers after [roundTrip].
+/// second and answers after [roundTrip], or [laterRoundTrip] from five seconds
+/// on.
 ({Duration took, Duration longestQueue, Uint8List written}) _upload({
   required int size,
   required int rate,
   required Duration roundTrip,
+  Duration? laterRoundTrip,
 }) {
   final random = Random(1);
   final bytes = Uint8List.fromList(
@@ -30,7 +32,10 @@ import 'package:monkeyssh/domain/services/yielding_upload.dart';
       linkFreeAt += Duration(microseconds: piece.length * 1000000 ~/ rate);
       final queue = linkFreeAt - async.elapsed;
       if (queue > longestQueue) longestQueue = queue;
-      Timer(queue + roundTrip, () {
+      final answer = async.elapsed < const Duration(seconds: 5)
+          ? roundTrip
+          : laterRoundTrip ?? roundTrip;
+      Timer(queue + answer, () {
         upload.received(total);
         if (total == size) took = async.elapsed;
       });
@@ -69,6 +74,19 @@ void main() {
 
     // One piece per round trip would take 4 minutes.
     expect(result.took, lessThan(const Duration(seconds: 15)));
+  });
+
+  test('keeps filling a link whose round trip grows for good', () {
+    final result = _upload(
+      size: 13 * 1024 * 1024,
+      rate: 300 * 1000,
+      roundTrip: const Duration(milliseconds: 50),
+      laterRoundTrip: const Duration(milliseconds: 400),
+    );
+
+    // One piece per round trip would take 6 minutes.
+    expect(result.took, lessThan(const Duration(seconds: 60)));
+    expect(result.longestQueue, lessThan(const Duration(milliseconds: 400)));
   });
 
   test('stops when the upload is cancelled', () async {

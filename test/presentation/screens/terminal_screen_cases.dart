@@ -31348,6 +31348,7 @@ void registerTerminalScreenTests({
               config: session.config,
             );
             final commands = <String>[];
+            final opened = Completer<void>();
             for (final (client, attached) in [
               (sshClient, session),
               (restartClient, restarted),
@@ -31356,6 +31357,7 @@ void registerTerminalScreenTests({
                 () => client.execute(any(), pty: _interactivePty()),
               ).thenAnswer((invocation) async {
                 commands.add(invocation.positionalArguments.single as String);
+                await opened.future;
                 return shellChannel;
               });
               when(() => mux.hasForegroundClientOrThrow(attached, sessionName))
@@ -31396,6 +31398,13 @@ void registerTerminalScreenTests({
             expect(find.text('Update and restore'), findsNothing);
             expect(find.text('Use 0.1.13 for now'), findsOneWidget);
             await tester.tap(find.text('Update in background'));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+
+            // A host may allow one channel only, so the terminal comes first.
+            expect(attaches(), hasLength(1));
+            expect(installer.updates, isEmpty);
+            opened.complete();
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 300));
 
