@@ -433,6 +433,49 @@ func TestAcpHeldLoadTellsOfAGap(t *testing.T) {
 	}
 }
 
+// The bridge retains only the end of a very long replay. A view that then has
+// to be sent it resumes, is told of the gap, and gets the end with all that
+// came with it. The transcript still has the whole conversation.
+func TestAcpHeldLoadTooLongToSendAll(t *testing.T) {
+	t.Parallel()
+	const messages = 60
+	h := newHeldLoadTest(t)
+	h.load(64)
+	for index := range messages {
+		publishTranscriptTest(t, h.bridge, historyTestText("agent_message_chunk", fmt.Sprintf("a%d", index),
+			strings.Repeat("x", acpReplayMaxBytes/50)))
+	}
+	if _, hold := h.view(); hold == nil {
+		t.Fatal("the hold ended by itself")
+	}
+	publishTranscriptTest(t, h.bridge, heldLoadQuestion)
+	h.until("the view is let go", func() bool {
+		client, _ := h.view()
+		return client == nil
+	})
+	if hello := h.attachAs("", 0); hello.ReplayMode != "" {
+		t.Fatalf("replay mode = %q", hello.ReplayMode)
+	}
+	gap := h.read()
+	if gap.Type != "overflow" || gap.RetainedFrom <= 1 || gap.RetainedFrom > messages/2 {
+		t.Fatalf("frame = %s %d, want an overflow", gap.Type, gap.RetainedFrom)
+	}
+	go h.answer()
+	frames := h.readReplay(gap.RetainedFrom)
+	if want := messages + 2 - int(gap.RetainedFrom); len(frames) != want ||
+		string(frames[want-1]) != heldLoadQuestion {
+		t.Fatalf("the view got %d frames, want %d", len(frames), want)
+	}
+	h.bridge.mu.Lock()
+	defer h.bridge.mu.Unlock()
+	if whole := h.bridge.wholeSessionsLocked(); !slices.Equal(whole, []string{"root"}) {
+		t.Fatalf("whole sessions = %q", whole)
+	}
+	if held := h.bridge.heldReplays.Load(); held != 0 {
+		t.Fatalf("%d bytes still count as held", held)
+	}
+}
+
 // An app that does not ask gets every load in full, however long.
 func TestAcpHeldLoadIsOnlyForAViewThatAsks(t *testing.T) {
 	t.Parallel()

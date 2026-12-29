@@ -547,7 +547,9 @@ wants all of the replay. Until the provider answers, the client is sent only
   (`request`, `other_output`), the load fails (`failed`), or the bridge's
   record of the conversation lacks a part (`left_out`). It also does so when
   the replays held at the same time by all bridges of the server take more than
-  48 MB (`memory`). Each bridge holds up to 40 MB.
+  48 MB (`memory`). Each bridge holds up to 40 MB. If it has to send a longer
+  replay after all, it closes the connection. The client then resumes, and is
+  told what is missing by an `overflow`, as after any lost connection.
 
 Notifications that are not part of the conversation wait on the host, up to
 256 KB, and come with the next attach. Loads of other clients are not affected.

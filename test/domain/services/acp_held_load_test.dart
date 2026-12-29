@@ -80,9 +80,17 @@ class _Channel {
 /// replays the chat when it is asked to load it. It does what the helper does
 /// in `acp_held_load.go`.
 class _Host {
-  _Host({int turns = 60, this.holdsLoads = true}) {
+  _Host({int turns = 60, this.holdsLoads = true, int outputLength = 0}) {
     for (var turn = 0; turn < turns; turn++) {
-      _updates.addAll(history.addTurn());
+      final updates = history.addTurn();
+      updates[1]['content'] = [
+        if (outputLength > 0)
+          {
+            'type': 'content',
+            'content': {'type': 'text', 'text': 'x' * outputLength},
+          },
+      ];
+      _updates.addAll(updates);
     }
     when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
     when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -148,6 +156,23 @@ class _Host {
 
   /// Drops all of the chat but the last update, for want of room.
   void forget() => _hasChat = false;
+
+  /// How many of the first messages of a held load the bridge has no room for.
+  int evicted = 0;
+
+  /// Has the agent ask for a permission.
+  void ask() => _publish({
+    'jsonrpc': '2.0',
+    'id': 'ask',
+    'method': 'session/request_permission',
+    'params': {
+      'sessionId': _sessionId,
+      'toolCall': {'toolCallId': 'asked', 'title': 'Asked'},
+      'options': [
+        {'optionId': 'yes', 'name': 'Yes', 'kind': 'allow_once'},
+      ],
+    },
+  });
 
   /// How many of the next attaches fail.
   int refusedAttaches = 0;
@@ -260,9 +285,13 @@ class _Host {
         channel.send({'type': 'overflow', 'retainedFrom': _published.length});
         return _send(_published.length);
       }
-      for (var next = last + 1; next <= _published.length; next++) {
+      if (evicted > 0) {
+        channel.send({'type': 'overflow', 'retainedFrom': last + evicted + 1});
+      }
+      for (var next = last + evicted + 1; next <= _published.length; next++) {
         _send(next);
       }
+      evicted = 0;
       return;
     }
     final tail = loaded
@@ -526,6 +555,46 @@ void main() {
     expectWhole(key);
     expect(host.attaches, [0]);
     expect(logged(), [('short', _limit)]);
+  });
+
+  group('a chat that the bridge has to send but no longer has all of', () {
+    /// Opens it, has the agent ask something, and answers the load.
+    Future<({Future<AcpSessionLaunchResult> opened, AcpSessionKey key})>
+    openAndAsk(_Host host) async {
+      final chat = await open(host);
+      host
+        ..evicted = 30
+        ..ask()
+        ..channel.drop();
+      await until(() => stateOf(chat.key).pendingPermissions.isNotEmpty);
+      host.answer();
+      return chat;
+    }
+
+    test('opens with its end if it is long', () async {
+      final host = _Host(outputLength: 60 * 1000);
+      final (:opened, :key) = await openAndAsk(host);
+      expect(await opened, isA<AcpSessionLaunchStarted>());
+      final state = stateOf(key);
+      expect(rows(state.timeline).take(30 * 3), turns(10, 60).take(30 * 3));
+      expect(state.earlierMessages, AcpEarlierMessages.onHost);
+      expect(state.status, AcpConnectionStatus.ready);
+      expect(state.pendingPermissions, hasLength(1));
+      expect(host.loads, hasLength(1));
+    });
+
+    test('is loaded again if it is short', () async {
+      final host = _Host();
+      final (:opened, :key) = await openAndAsk(host);
+      await until(() => host.loads.length == 2);
+      expect(host.loads, [_limit, null]);
+      host.answer();
+      expect(await opened, isA<AcpSessionLaunchStarted>());
+      await until(() => rows(stateOf(key).timeline).length >= 60 * 3);
+      expect(rows(stateOf(key).timeline).take(60 * 3), turns(0, 60));
+      expect(stateOf(key).earlierMessages, AcpEarlierMessages.none);
+      expect(stateOf(key).pendingPermissions, hasLength(1));
+    });
   });
 
   test('settings that change after the answer are kept', () async {
