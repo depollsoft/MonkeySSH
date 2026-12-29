@@ -23,9 +23,22 @@ Future<void> launchLinkedArtifactUrl(Uri uri) async {
   await launchUrl(uri, mode: LaunchMode.externalApplication);
 }
 
+/// Minimum interactive touch target for floating artifact controls, matching
+/// Apple HIG (44pt) and Material (48dp) guidelines.
+double _minFloatingTouchTargetFor(TargetPlatform platform) =>
+    switch (platform) {
+      TargetPlatform.iOS || TargetPlatform.macOS => 44.0,
+      _ => kMinInteractiveDimension,
+    };
+
 /// Top clearance reserved in scrollable chat transcripts while
 /// [LinkedArtifactFloatingBar] floats over the viewport top.
-const double kLinkedArtifactFloatingBarHeight = 46;
+const double kLinkedArtifactFloatingBarHeight = 54;
+
+/// Platform-aware top clearance reserved in scrollable chat transcripts while
+/// [LinkedArtifactFloatingBar] floats over the viewport top.
+double linkedArtifactFloatingBarHeightFor(TargetPlatform platform) =>
+    _minFloatingTouchTargetFor(platform) + 6;
 
 /// Maximum number of individual artifact pills shown before collapsing the
 /// remainder into a `+N` pill that opens the full sheet.
@@ -121,9 +134,9 @@ class LinkedArtifactFloatingBar extends StatelessWidget {
                   scrollDirection: Axis.horizontal,
                   padding: EdgeInsetsDirectional.fromSTEB(
                     horizontalPadding,
-                    2,
+                    0,
                     onToggleCollapsed != null ? 4 : horizontalPadding,
-                    6,
+                    4,
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -155,9 +168,9 @@ class LinkedArtifactFloatingBar extends StatelessWidget {
               Padding(
                 padding: EdgeInsetsDirectional.fromSTEB(
                   2,
-                  2,
+                  0,
                   horizontalPadding,
-                  6,
+                  4,
                 ),
                 child: _CollapseFloatingBarButton(onTap: onToggleCollapsed!),
               ),
@@ -346,6 +359,7 @@ class _LinkedArtifactFloatingChip extends StatelessWidget {
       ),
     );
 
+    final minTouchTarget = _minFloatingTouchTargetFor(theme.platform);
     return Semantics(
       container: true,
       button: true,
@@ -359,7 +373,10 @@ class _LinkedArtifactFloatingChip extends StatelessWidget {
           onLongPress: onOpenSheet,
           onSecondaryTap: onOpenSheet,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 40, minWidth: 44),
+            constraints: BoxConstraints(
+              minHeight: minTouchTarget,
+              minWidth: minTouchTarget,
+            ),
             child: Center(
               widthFactor: 1,
               heightFactor: 1,
@@ -418,6 +435,9 @@ class _OverflowFloatingChip extends StatelessWidget {
         ),
       ),
     );
+    final minTouchTarget = _minFloatingTouchTargetFor(
+      Theme.of(context).platform,
+    );
     return Semantics(
       container: true,
       button: true,
@@ -428,7 +448,10 @@ class _OverflowFloatingChip extends StatelessWidget {
           behavior: HitTestBehavior.opaque,
           onTap: onTap,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 40, minWidth: 44),
+            constraints: BoxConstraints(
+              minHeight: minTouchTarget,
+              minWidth: minTouchTarget,
+            ),
             child: Center(
               widthFactor: 1,
               heightFactor: 1,
@@ -465,6 +488,9 @@ class _CollapseFloatingBarButton extends StatelessWidget {
         ),
       ),
     );
+    final minTouchTarget = _minFloatingTouchTargetFor(
+      Theme.of(context).platform,
+    );
     return Semantics(
       container: true,
       button: true,
@@ -475,7 +501,10 @@ class _CollapseFloatingBarButton extends StatelessWidget {
           behavior: HitTestBehavior.opaque,
           onTap: onTap,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 40, minWidth: 40),
+            constraints: BoxConstraints(
+              minHeight: minTouchTarget,
+              minWidth: minTouchTarget,
+            ),
             child: Center(
               widthFactor: 1,
               heightFactor: 1,
@@ -540,6 +569,9 @@ class _CollapsedFloatingArtifactToggle extends StatelessWidget {
         ),
       ),
     );
+    final minTouchTarget = _minFloatingTouchTargetFor(
+      Theme.of(context).platform,
+    );
     return Semantics(
       container: true,
       button: true,
@@ -556,7 +588,10 @@ class _CollapsedFloatingArtifactToggle extends StatelessWidget {
           onLongPress: onLongPress,
           onSecondaryTap: onLongPress,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 40, minWidth: 44),
+            constraints: BoxConstraints(
+              minHeight: minTouchTarget,
+              minWidth: minTouchTarget,
+            ),
             child: Center(
               widthFactor: 1,
               heightFactor: 1,

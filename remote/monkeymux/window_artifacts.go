@@ -125,8 +125,20 @@ func normalizeArtifactURL(raw string) (normalized string, canonicalKey string, p
 			u.Host = host
 		}
 	}
-	if len(u.Path) > 1 {
-		u.Path = strings.TrimRight(u.Path, "/")
+	escaped := u.EscapedPath()
+	if len(escaped) > 1 && strings.HasSuffix(escaped, "/") {
+		trimmedEscaped := strings.TrimRight(escaped, "/")
+		if trimmedEscaped == "" {
+			trimmedEscaped = "/"
+		}
+		if decoded, decodeErr := url.PathUnescape(trimmedEscaped); decodeErr == nil {
+			u.Path = decoded
+			if u.RawPath != "" || trimmedEscaped != u.EscapedPath() {
+				u.RawPath = trimmedEscaped
+			} else {
+				u.RawPath = ""
+			}
+		}
 	}
 	normalized = u.String()
 	keyURL := *u
@@ -167,21 +179,35 @@ func cleanWindowsPath(p string) string {
 	return drive + strings.ReplaceAll(cleaned, `/`, `\`)
 }
 
-func normalizeArtifactPath(raw string, cwd string) (normalized string, canonicalKey string, err error) {
+func validateArtifactPathShape(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", "", errors.New("path is required for file artifacts")
+		return "", errors.New("path is required for file artifacts")
 	}
 	if len(trimmed) > maxArtifactPathBytes {
-		return "", "", fmt.Errorf("path exceeds %d bytes", maxArtifactPathBytes)
+		return "", fmt.Errorf("path exceeds %d bytes", maxArtifactPathBytes)
 	}
 	for i := 0; i < len(trimmed); i++ {
 		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
-			return "", "", errors.New("path must not contain control characters")
+			return "", errors.New("path must not contain control characters")
 		}
 	}
 	if strings.Contains(trimmed, "://") {
-		return "", "", errors.New("file path must be a filesystem path, not a URL")
+		return "", errors.New("file path must be a filesystem path, not a URL")
+	}
+	if trimmed == "/" || trimmed == "~" || trimmed == "." || trimmed == ".." {
+		return "", errors.New("path must point to a file")
+	}
+	if len(trimmed) == 3 && isWindowsDrivePath(trimmed) {
+		return "", errors.New("path must point to a file")
+	}
+	return trimmed, nil
+}
+
+func normalizeArtifactPath(raw string, cwd string) (normalized string, canonicalKey string, err error) {
+	trimmed, err := validateArtifactPathShape(raw)
+	if err != nil {
+		return "", "", err
 	}
 
 	cwd = strings.TrimSpace(cwd)
@@ -578,6 +604,9 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		merged := window.linkedArtifacts[matchedIdx]
 		if incoming.Kind != merged.Kind {
 			merged.Kind = incoming.Kind
+			if merged.Status != "" && !slices.Contains(validArtifactStatusesByKind[incoming.Kind], merged.Status) {
+				merged.Status = ""
+			}
 			changed = true
 		}
 		if incoming.URL != merged.URL {
@@ -852,20 +881,51 @@ func (c *orchestratorClient) toolReportArtifact(ctx context.Context, rawArgs jso
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
-	// Pre-validate shape before round-tripping; relative file paths are
-	// resolved against the owning window's cwd on the server.
-	artifact, _, err := normalizeWindowLinkedArtifact(windowLinkedArtifact{
-		Kind:   args.Kind,
-		URL:    args.URL,
-		Path:   args.Path,
-		Title:  args.Title,
-		Repo:   args.Repo,
-		Number: args.Number,
-		Ref:    args.Ref,
-		Status: args.Status,
-	}, "")
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	// Pre-validate shape before round-tripping; keep raw file paths intact
+	// so the server normalizes relative paths with the owning window's cwd
+	// and OS path style (POSIX vs Windows).
+	kind := strings.ToLower(strings.TrimSpace(args.Kind))
+	if !isValidArtifactKind(kind) {
+		return orchestratorErrorOutcome("kind must be pull_request, issue, or file")
+	}
+	var artifact windowLinkedArtifact
+	if kind == "file" {
+		if strings.TrimSpace(args.URL) != "" {
+			return orchestratorErrorOutcome("file artifacts use path, not url")
+		}
+		validatedPath, err := validateArtifactPathShape(args.Path)
+		if err != nil {
+			return orchestratorErrorOutcome("%v", err)
+		}
+		if args.Number < 0 {
+			return orchestratorErrorOutcome("number must be a positive integer")
+		}
+		status := strings.ToLower(strings.TrimSpace(args.Status))
+		if status != "" && !slices.Contains(validArtifactStatusesByKind[kind], status) {
+			return orchestratorErrorOutcome("invalid status %q for %s (allowed: %s)", status, kind, strings.Join(validArtifactStatusesByKind[kind], ", "))
+		}
+		artifact = windowLinkedArtifact{
+			Kind:   kind,
+			Path:   validatedPath,
+			Title:  cleanBoundedArtifactText(args.Title, maxArtifactTitleBytes),
+			Ref:    cleanBoundedArtifactText(args.Ref, maxArtifactRefBytes),
+			Status: status,
+		}
+	} else {
+		var err error
+		artifact, _, err = normalizeWindowLinkedArtifact(windowLinkedArtifact{
+			Kind:   args.Kind,
+			URL:    args.URL,
+			Path:   args.Path,
+			Title:  args.Title,
+			Repo:   args.Repo,
+			Number: args.Number,
+			Ref:    args.Ref,
+			Status: args.Status,
+		}, "")
+		if err != nil {
+			return orchestratorErrorOutcome("%v", err)
+		}
 	}
 	bridgeID, windowToken, sessionID, err := c.resolveCallerArtifactScope(ctx)
 	if err != nil {
@@ -911,10 +971,10 @@ func (c *orchestratorClient) toolRemoveArtifact(ctx context.Context, rawArgs jso
 	if rawURL != "" && rawPath != "" {
 		return orchestratorErrorOutcome("specify either url or path, not both")
 	}
-	var normalizedURL, normalizedPath string
+	var normalizedURL, validatedPath string
 	if rawPath != "" {
 		var err error
-		normalizedPath, _, err = normalizeArtifactPath(rawPath, "")
+		validatedPath, err = validateArtifactPathShape(rawPath)
 		if err != nil {
 			return orchestratorErrorOutcome("%v", err)
 		}
@@ -935,7 +995,7 @@ func (c *orchestratorClient) toolRemoveArtifact(ctx context.Context, rawArgs jso
 		WindowToken:    windowToken,
 		AgentSessionID: sessionID,
 		ArtifactURL:    normalizedURL,
-		ArtifactPath:   normalizedPath,
+		ArtifactPath:   validatedPath,
 	})
 	if err != nil {
 		return orchestratorErrorOutcome("failed to remove artifact: %v", err)
@@ -952,8 +1012,8 @@ func (c *orchestratorClient) toolRemoveArtifact(ctx context.Context, rawArgs jso
 		"removed":       resp.ArtifactRemoved,
 		"artifactCount": count,
 	}
-	if normalizedPath != "" {
-		out["path"] = normalizedPath
+	if validatedPath != "" {
+		out["path"] = validatedPath
 	} else {
 		out["url"] = normalizedURL
 	}

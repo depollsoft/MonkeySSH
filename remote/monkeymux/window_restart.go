@@ -657,7 +657,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			hasOldWindow = true
 			oldOrder = s.windowOrderLocked(current)
 			oldPinned = current.pinned
-			if !crossProvider {
+			if !crossProvider && strings.TrimSpace(current.nativeAcpSessionID) == sessionID {
 				oldLinkedArtifacts = copyWindowLinkedArtifacts(current.linkedArtifacts)
 			}
 			oldOrchestratorMcpDisable = current.orchestratorMcpDisabled

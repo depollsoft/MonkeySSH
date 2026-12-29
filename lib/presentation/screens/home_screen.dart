@@ -5396,6 +5396,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                             'cwd': ?cwd,
                             if (activeSession != null)
                               'connectionId': '${activeSession.connectionId}',
+                            'literal': '1',
                           },
                         ).toString();
                         final error = await router.push<String>(location);
@@ -5415,6 +5416,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         muxSessionName,
                         windowId: windowId,
                         artifact: artifact,
+                        agentSessionId:
+                            artifact.sessionId ??
+                            window?.nativeAcpSessionId?.trim(),
                       )
                     : null,
                 onRestore:
@@ -5427,6 +5431,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         muxSessionName,
                         windowId: windowId,
                         artifact: artifact,
+                        agentSessionId:
+                            artifact.sessionId ??
+                            window?.nativeAcpSessionId?.trim(),
                       )
                     : null,
               ),

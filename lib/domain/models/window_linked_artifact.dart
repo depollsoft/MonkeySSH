@@ -104,6 +104,7 @@ class WindowLinkedArtifact {
     this.rawStatus,
     this.createdAtEpochSeconds,
     this.updatedAtEpochSeconds,
+    this.sessionId,
   }) : _rawKind = rawKind;
 
   /// Parses an artifact snapshot from MonkeyMux JSON, returning `null` if the
@@ -125,6 +126,7 @@ class WindowLinkedArtifact {
     final updatedAt = rawUpdatedAt is num && rawUpdatedAt.toInt() > 0
         ? rawUpdatedAt.toInt()
         : null;
+    final sessionId = _trimmedOrNull(value['sessionId']);
 
     if (kind == LinkedArtifactKind.file) {
       final rawPath = value['path'];
@@ -141,6 +143,7 @@ class WindowLinkedArtifact {
         rawStatus: rawStatus,
         createdAtEpochSeconds: createdAt,
         updatedAtEpochSeconds: updatedAt,
+        sessionId: sessionId,
       );
     }
 
@@ -160,6 +163,7 @@ class WindowLinkedArtifact {
       rawStatus: rawStatus,
       createdAtEpochSeconds: createdAt,
       updatedAtEpochSeconds: updatedAt,
+      sessionId: sessionId,
     );
   }
 
@@ -219,6 +223,10 @@ class WindowLinkedArtifact {
 
   /// Unix epoch seconds when the artifact was last updated.
   final int? updatedAtEpochSeconds;
+
+  /// Originating ACP session ID for native-chat artifacts, used to guard Hide
+  /// and Undo against stale session switches on a reused bridge.
+  final String? sessionId;
 
   /// Whether this artifact points to a local file on the remote host to be
   /// opened via SFTP.
@@ -434,20 +442,24 @@ class WindowLinkedArtifact {
   }
 
   /// Encodes this artifact for MonkeyMux control commands (such as Undo).
-  Map<String, Object?> toJson() => <String, Object?>{
-    'kind': rawKind,
-    if (url != null && url!.isNotEmpty) 'url': url,
-    if (path != null && path!.isNotEmpty) 'path': path,
-    if (title != null && title!.isNotEmpty) 'title': title,
-    if (repo != null && repo!.isNotEmpty) 'repo': repo,
-    if (number != null && number! > 0) 'number': number,
-    if (ref != null && ref!.isNotEmpty) 'ref': ref,
-    if (rawStatus != null && rawStatus!.isNotEmpty) 'status': rawStatus,
-    if (createdAtEpochSeconds != null && createdAtEpochSeconds! > 0)
-      'createdAt': createdAtEpochSeconds,
-    if (updatedAtEpochSeconds != null && updatedAtEpochSeconds! > 0)
-      'updatedAt': updatedAtEpochSeconds,
-  };
+  Map<String, Object?> toJson() {
+    final wireStatus = rawStatus ?? status?.wireValue;
+    return <String, Object?>{
+      'kind': rawKind,
+      if (url != null && url!.isNotEmpty) 'url': url,
+      if (path != null && path!.isNotEmpty) 'path': path,
+      if (title != null && title!.isNotEmpty) 'title': title,
+      if (repo != null && repo!.isNotEmpty) 'repo': repo,
+      if (number != null && number! > 0) 'number': number,
+      if (ref != null && ref!.isNotEmpty) 'ref': ref,
+      if (wireStatus != null && wireStatus.isNotEmpty) 'status': wireStatus,
+      if (createdAtEpochSeconds != null && createdAtEpochSeconds! > 0)
+        'createdAt': createdAtEpochSeconds,
+      if (updatedAtEpochSeconds != null && updatedAtEpochSeconds! > 0)
+        'updatedAt': updatedAtEpochSeconds,
+      if (sessionId != null && sessionId!.isNotEmpty) 'sessionId': sessionId,
+    };
+  }
 
   @override
   bool operator ==(Object other) =>
@@ -464,7 +476,8 @@ class WindowLinkedArtifact {
           status == other.status &&
           rawStatus == other.rawStatus &&
           createdAtEpochSeconds == other.createdAtEpochSeconds &&
-          updatedAtEpochSeconds == other.updatedAtEpochSeconds;
+          updatedAtEpochSeconds == other.updatedAtEpochSeconds &&
+          sessionId == other.sessionId;
 
   @override
   int get hashCode => Object.hash(
@@ -480,6 +493,7 @@ class WindowLinkedArtifact {
     rawStatus,
     createdAtEpochSeconds,
     updatedAtEpochSeconds,
+    sessionId,
   );
 
   static String? _trimmedOrNull(Object? raw) {
@@ -541,18 +555,35 @@ String? normalizeSafeHttpsArtifactUrl(String raw) {
   final uri = parseSafeHttpsArtifactUri(raw);
   if (uri == null) return null;
   final normalizedHost = uri.host.toLowerCase();
-  final normalizedPath = uri.path.length > 1 && uri.path.endsWith('/')
-      ? uri.path.replaceFirst(RegExp(r'/+$'), '')
-      : uri.path;
-  final normalized = uri.replace(
+  final normalizedBase = uri.replace(
     scheme: 'https',
     host: normalizedHost,
     port: uri.hasPort && uri.port == 443
         ? null
         : (uri.hasPort ? uri.port : null),
-    path: normalizedPath.isEmpty && uri.path.isNotEmpty ? '/' : normalizedPath,
   );
-  return normalized.toString();
+  final rawNormalized = normalizedBase.toString();
+  final encodedPath = normalizedBase.path;
+  if (encodedPath.length <= 1 || !encodedPath.endsWith('/')) {
+    return rawNormalized;
+  }
+  final trimmedPath = encodedPath.replaceFirst(RegExp(r'/+$'), '');
+  final effectivePath = trimmedPath.isEmpty ? '/' : trimmedPath;
+  if (effectivePath == encodedPath) {
+    return rawNormalized;
+  }
+  // Replace only the path slice of the already-normalized URI string so
+  // percent-encoded characters such as `%2F` are never re-encoded.
+  final authorityEnd = rawNormalized.indexOf('/', 'https://'.length);
+  if (authorityEnd < 0) return rawNormalized;
+  var pathEnd = rawNormalized.length;
+  final queryIndex = rawNormalized.indexOf('?', authorityEnd);
+  if (queryIndex >= 0 && queryIndex < pathEnd) pathEnd = queryIndex;
+  final fragmentIndex = rawNormalized.indexOf('#', authorityEnd);
+  if (fragmentIndex >= 0 && fragmentIndex < pathEnd) pathEnd = fragmentIndex;
+  return '${rawNormalized.substring(0, authorityEnd)}'
+      '$effectivePath'
+      '${rawNormalized.substring(pathEnd)}';
 }
 
 int _artifactPriorityGroup(WindowLinkedArtifact artifact) {

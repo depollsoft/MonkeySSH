@@ -1,6 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/models/window_linked_artifact.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/remote_file_service.dart';
 
 void main() {
   group('WindowLinkedArtifact URL & path validation', () {
@@ -10,6 +12,14 @@ void main() {
           'HTTPS://GitHub.com:443/depollsoft/MonkeySSH/pull/482/',
         ),
         'https://github.com/depollsoft/MonkeySSH/pull/482',
+      );
+      expect(
+        normalizeSafeHttpsArtifactUrl('https://example.com/a%2Fb/'),
+        'https://example.com/a%2Fb',
+      );
+      expect(
+        normalizeSafeHttpsArtifactUrl('https://example.com/a%2F'),
+        'https://example.com/a%2F',
       );
       expect(
         normalizeSafeHttpsArtifactUrl('http://github.com/a/b/pull/1'),
@@ -274,5 +284,89 @@ void main() {
       expect(window.linkedArtifacts[2].kind, LinkedArtifactKind.link);
       expect(window.linkedArtifacts[2].rawKind, 'future_kind');
     });
+
+    test('serializes enum-only status and sessionId in toJson', () {
+      const artifact = WindowLinkedArtifact(
+        kind: LinkedArtifactKind.pullRequest,
+        url: 'https://github.com/depollsoft/MonkeySSH/pull/482',
+        status: LinkedArtifactStatus.draft,
+        sessionId: 'sess-123',
+      );
+      final encoded = artifact.toJson();
+      expect(encoded['status'], 'draft');
+      expect(encoded['sessionId'], 'sess-123');
+      final decoded = WindowLinkedArtifact.fromJson(encoded);
+      expect(decoded, isNotNull);
+      expect(decoded!.kind, LinkedArtifactKind.pullRequest);
+      expect(decoded.url, artifact.url);
+      expect(decoded.status, LinkedArtifactStatus.draft);
+      expect(decoded.rawStatus, 'draft');
+      expect(decoded.sessionId, 'sess-123');
+    });
+
+    test('windowOwnsAcpSession scopes bridge ownership to acpSessionId', () {
+      const window = TmuxWindow(
+        id: '@2',
+        index: 1,
+        name: 'Codex',
+        isActive: true,
+        nativeAcpBridgeId: 'bridge-new',
+        nativeAcpPreviousBridgeIds: ['bridge-old'],
+        nativeAcpSessionId: 'sess-a',
+      );
+      expect(
+        MonkeyMuxService.windowOwnsAcpSession(
+          window,
+          bridgeId: 'bridge-new',
+          acpSessionId: 'sess-a',
+        ),
+        isTrue,
+      );
+      expect(
+        MonkeyMuxService.windowOwnsAcpSession(
+          window,
+          bridgeId: 'bridge-old',
+          acpSessionId: 'sess-a',
+          includePrevious: true,
+        ),
+        isTrue,
+      );
+      expect(
+        MonkeyMuxService.windowOwnsAcpSession(
+          window,
+          bridgeId: 'bridge-new',
+          acpSessionId: 'sess-fork',
+        ),
+        isFalse,
+      );
+      expect(
+        MonkeyMuxService.windowOwnsAcpSession(
+          window,
+          bridgeId: 'bridge-old',
+          acpSessionId: 'sess-a',
+        ),
+        isFalse,
+      );
+    });
+
+    test(
+      'resolveRequestedSftpPath preserves POSIX backslashes when literal',
+      () {
+        expect(
+          resolveRequestedSftpPath(
+            r'/tmp/report\2026.md',
+            preservePosixBackslashes: true,
+          ),
+          r'/tmp/report\2026.md',
+        );
+        expect(
+          resolveRequestedSftpPath(
+            r'C:\Users\dev\report.md',
+            preservePosixBackslashes: true,
+          ),
+          'C:/Users/dev/report.md',
+        );
+      },
+    );
   });
 }

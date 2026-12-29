@@ -35,6 +35,30 @@ func TestNormalizeWindowLinkedArtifactValidationAndInference(t *testing.T) {
 		}
 	})
 
+	t.Run("preserves percent-encoded slashes when trimming trailing slash", func(t *testing.T) {
+		got, key, err := normalizeWindowLinkedArtifact(windowLinkedArtifact{
+			Kind: "issue",
+			URL:  "https://example.com/objects/a%2Fb/",
+		}, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got.URL != "https://example.com/objects/a%2Fb" || key != "https://example.com/objects/a%2Fb" {
+			t.Fatalf("escaped slash corrupted: url=%q key=%q", got.URL, key)
+		}
+
+		trailingEscaped, _, err := normalizeWindowLinkedArtifact(windowLinkedArtifact{
+			Kind: "issue",
+			URL:  "https://example.com/objects/a%2F",
+		}, "")
+		if err != nil {
+			t.Fatalf("unexpected error for trailing %%2F: %v", err)
+		}
+		if trailingEscaped.URL != "https://example.com/objects/a%2F" {
+			t.Fatalf("trailing %%2F stripped: url=%q", trailingEscaped.URL)
+		}
+	})
+
 	t.Run("infers GitLab, Bitbucket, Codeberg, and Azure DevOps PRs and issues", func(t *testing.T) {
 		cases := []struct {
 			kind   string
@@ -97,6 +121,23 @@ func TestNormalizeWindowLinkedArtifactValidationAndInference(t *testing.T) {
 		}
 		if win.Path != `C:\Users\dev\MonkeySSH\reports\summary.md` || winKey != `file:c:\users\dev\monkeyssh\reports\summary.md` {
 			t.Fatalf("unexpected windows normalization: path=%q key=%q", win.Path, winKey)
+		}
+
+		// Shape validation preserves raw Windows relative paths so server-side
+		// normalization resolves `..` using Windows separators rather than POSIX.
+		shaped, err := validateArtifactPathShape(`reports\draft/../final.md`)
+		if err != nil {
+			t.Fatalf("validateArtifactPathShape failed: %v", err)
+		}
+		if shaped != `reports\draft/../final.md` {
+			t.Fatalf("shape validation rewrote path: %q", shaped)
+		}
+		winMixed, _, err := normalizeArtifactPath(shaped, `C:\work`)
+		if err != nil {
+			t.Fatalf("normalizeArtifactPath failed: %v", err)
+		}
+		if winMixed != `C:\work\reports\final.md` {
+			t.Fatalf("expected C:\\work\\reports\\final.md, got %q", winMixed)
 		}
 	})
 
@@ -222,6 +263,25 @@ func TestWindowArtifactsUpsertRemoveEvictAndSessionScoping(t *testing.T) {
 	}
 	if len(snap.LinkedArtifacts) != 1 {
 		t.Fatalf("expected 1 artifact after upsert, got %d", len(snap.LinkedArtifacts))
+	}
+
+	// Changing kind clears an incompatible inherited status (merged is invalid for issue).
+	_, changedKindArt, changed, err := srv.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-term-1",
+		Artifact: &windowLinkedArtifact{
+			Kind: "issue",
+			URL:  "https://github.com/depollsoft/MonkeySSH/pull/482",
+		},
+	})
+	if err != nil || !changed {
+		t.Fatalf("kind change failed: changed=%v err=%v", changed, err)
+	}
+	if changedKindArt.Kind != "issue" || changedKindArt.Status != "" {
+		t.Fatalf("expected incompatible status cleared on kind change, got %+v", changedKindArt)
+	}
+	if sanitized := sanitizeRestoredLinkedArtifacts([]windowLinkedArtifact{changedKindArt}); len(sanitized) != 1 {
+		t.Fatalf("kind-changed artifact should survive restore sanitization, got %+v", sanitized)
 	}
 
 	// Native ACP window rejects report from a different session ID.

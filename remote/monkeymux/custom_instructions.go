@@ -63,8 +63,7 @@ func (b customInstructionsBundle) withLinkedArtifacts(env []string) customInstru
 	if !customInstructionsEnabled(env) || strings.Contains(b.Combined, linkedArtifactGuidance) {
 		return b
 	}
-	b.Combined = strings.TrimSpace("# MonkeyMux linked artifacts\n\n" + linkedArtifactGuidance + "\n\n" + b.Combined)
-	return b
+	return b.withBuiltinInstruction("# MonkeyMux linked artifacts\n\n" + linkedArtifactGuidance)
 }
 
 // Only a terminal launched with a MonkeyMux window token can report artifacts

@@ -1018,6 +1018,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   final _nativeChatActions = AcpChatActionsController(parentHandlesBack: true);
   final _activeLinkedArtifactsNotifier =
       ValueNotifier<List<WindowLinkedArtifact>>(const <WindowLinkedArtifact>[]);
+  final _muxWindowsRevision = ValueNotifier<int>(0);
+  StreamSubscription<TmuxWindowChangeEvent>? _hiddenMuxBarArtifactsWatch;
+  int? _hiddenMuxBarArtifactsConnectionId;
+  String? _hiddenMuxBarArtifactsSessionName;
   List<TmuxWindow> _latestMuxWindows = const <TmuxWindow>[];
   List<WindowLinkedArtifact> _activeWindowLinkedArtifacts =
       const <WindowLinkedArtifact>[];
@@ -8932,11 +8936,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   void _clearTmuxState() {
+    _cancelHiddenMuxBarArtifactsWatch();
     _automaticPortForwardRootSyncGeneration++;
     _latestMuxWindows = const <TmuxWindow>[];
     _activeArtifactsWindowId = null;
     _activeWindowLinkedArtifacts = const <WindowLinkedArtifact>[];
     _activeLinkedArtifactsNotifier.value = const <WindowLinkedArtifact>[];
+    _muxWindowsRevision.value++;
     final session = _observedSession ?? _activeSession();
     _clearPublishedMuxWindowSnapshot(session);
     if (session != null) {
@@ -9542,6 +9548,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             detectionGeneration: detectionGeneration,
           ),
         );
+        _syncHiddenMuxBarArtifactsWatch();
         session
           ..remoteMuxBackend = muxBackend
           ..remoteMuxSessionName = sessionName;
@@ -10408,9 +10415,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               final outdatedOffer = strip == null && !_creatingWorktree.value
                   ? _currentTerminalOutdatedRestartOffer()
                   : null;
-              final verticalBarEdge = SystemVerticalBarScope.maybeOf(
-                context,
-              )?.edge;
+              final verticalBarEdge = SystemVerticalBarScope.maybeOf(context)
+                  ?.edge;
               final disableAnimations =
                   MediaQuery.maybeDisableAnimationsOf(context) ?? false;
               return AnimatedSwitcher(
@@ -10675,8 +10681,52 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return null;
   }
 
+  void _cancelHiddenMuxBarArtifactsWatch() {
+    unawaited(_hiddenMuxBarArtifactsWatch?.cancel());
+    _hiddenMuxBarArtifactsWatch = null;
+    _hiddenMuxBarArtifactsConnectionId = null;
+    _hiddenMuxBarArtifactsSessionName = null;
+  }
+
+  /// Keeps MonkeyMux window/artifact updates flowing on the shared control
+  /// channel when the user hides the mux bar, without enabling periodic
+  /// process discovery.
+  void _syncHiddenMuxBarArtifactsWatch({bool? shouldWatchOverride}) {
+    final session = _activeSession();
+    final sessionName = _tmuxSessionName;
+    final shouldWatch =
+        mounted &&
+        (shouldWatchOverride ?? !_showTmuxBar) &&
+        _isTmuxActive &&
+        _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        session != null &&
+        sessionName != null &&
+        sessionName.isNotEmpty;
+    if (!shouldWatch) {
+      _cancelHiddenMuxBarArtifactsWatch();
+      return;
+    }
+    if (_hiddenMuxBarArtifactsWatch != null &&
+        _hiddenMuxBarArtifactsConnectionId == session.connectionId &&
+        _hiddenMuxBarArtifactsSessionName == sessionName) {
+      return;
+    }
+    _cancelHiddenMuxBarArtifactsWatch();
+    _hiddenMuxBarArtifactsConnectionId = session.connectionId;
+    _hiddenMuxBarArtifactsSessionName = sessionName;
+    _hiddenMuxBarArtifactsWatch = _monkeyMuxService
+        .watchWindowStatusChanges(session, sessionName)
+        .listen((event) {
+          if (!mounted || _showTmuxBar) return;
+          if (event is TmuxWindowListEvent) {
+            _syncActiveWindowLinkedArtifacts(event.windows);
+          }
+        });
+  }
+
   void _syncActiveWindowLinkedArtifacts(List<TmuxWindow> windows) {
     _latestMuxWindows = windows;
+    _muxWindowsRevision.value++;
     final active = _resolveActiveWindowForArtifacts(windows);
     final nextArtifacts =
         active?.linkedArtifacts ?? const <WindowLinkedArtifact>[];
@@ -10700,10 +10750,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final activeNativeKey = _activeNativeAcpSessionKey;
     if (activeNativeKey != null) {
       for (final window in windows) {
-        if (window.hasNativeAcpBridge(activeNativeKey.bridgeId)) {
+        if (MonkeyMuxService.windowOwnsAcpSession(
+          window,
+          bridgeId: activeNativeKey.bridgeId,
+          acpSessionId: activeNativeKey.acpSessionId,
+          includePrevious: true,
+        )) {
           return window;
         }
       }
+      return null;
     }
     return activeTmuxWindow(windows);
   }
@@ -10712,45 +10768,138 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_activeWindowLinkedArtifacts.isEmpty || !mounted) return;
     final session = _activeSession();
     final sessionName = _tmuxSessionName ?? session?.remoteMuxSessionName;
-    final windowId = _activeArtifactsWindowId;
+    final ownerNativeKey = _activeNativeAcpSessionKey;
+    final ownerWindow = _resolveActiveWindowForArtifacts(_latestMuxWindows);
+    final ownerWindowId = ownerWindow?.id?.trim() ?? _activeArtifactsWindowId;
+    final ownerAcpSessionId = ownerWindow?.nativeAcpSessionId?.trim();
     final canMutate =
         _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
         session != null &&
         sessionName != null &&
         sessionName.isNotEmpty &&
-        windowId != null &&
-        windowId.isNotEmpty;
+        ownerWindowId != null &&
+        ownerWindowId.isNotEmpty;
     final muxService = canMutate ? ref.read(monkeyMuxServiceProvider) : null;
-    await showLinkedArtifactsSheet(
-      context: context,
-      artifacts: _activeWindowLinkedArtifacts,
-      artifactsListenable: _activeLinkedArtifactsNotifier,
-      onOpenFile: _openLinkedArtifactFile,
-      onRemove:
-          muxService != null &&
-              session != null &&
-              sessionName != null &&
-              windowId != null
-          ? (artifact) => muxService.removeWindowArtifact(
-              session,
-              sessionName,
-              windowId: windowId,
-              artifact: artifact,
-            )
-          : null,
-      onRestore:
-          muxService != null &&
-              session != null &&
-              sessionName != null &&
-              windowId != null
-          ? (artifact) => muxService.reportWindowArtifact(
-              session,
-              sessionName,
-              windowId: windowId,
-              artifact: artifact,
-            )
-          : null,
+
+    TmuxWindow? resolveOwnerWindow() {
+      if (ownerNativeKey != null) {
+        for (final window in _latestMuxWindows) {
+          if (MonkeyMuxService.windowOwnsAcpSession(
+            window,
+            bridgeId: ownerNativeKey.bridgeId,
+            acpSessionId: ownerNativeKey.acpSessionId,
+            includePrevious: true,
+          )) {
+            return window;
+          }
+        }
+        return null;
+      }
+      if (ownerWindowId == null || ownerWindowId.isEmpty) return null;
+      for (final window in _latestMuxWindows) {
+        if (window.id?.trim() == ownerWindowId) {
+          return window;
+        }
+      }
+      return null;
+    }
+
+    final sheetArtifacts = ValueNotifier<List<WindowLinkedArtifact>>(
+      _activeWindowLinkedArtifacts,
     );
+    void syncSheetArtifacts() {
+      final liveOwner = resolveOwnerWindow();
+      final next = liveOwner?.linkedArtifacts ?? const <WindowLinkedArtifact>[];
+      if (!listEquals(sheetArtifacts.value, next)) {
+        sheetArtifacts.value = next;
+      }
+    }
+
+    _muxWindowsRevision.addListener(syncSheetArtifacts);
+
+    Future<bool> mutateOwner(
+      Future<bool> Function(
+        SshSession activeSession,
+        String muxSessionName,
+        String targetWindowId,
+        String? agentSessionId,
+      )
+      action,
+      WindowLinkedArtifact artifact,
+    ) async {
+      if (muxService == null || !mounted) return false;
+      final liveSession = _activeSession();
+      final liveSessionName =
+          _tmuxSessionName ?? liveSession?.remoteMuxSessionName;
+      if (liveSession == null ||
+          liveSessionName == null ||
+          liveSessionName.isEmpty) {
+        return false;
+      }
+      final liveOwner = resolveOwnerWindow();
+      final targetWindowId = liveOwner?.id?.trim();
+      if (targetWindowId == null || targetWindowId.isEmpty) {
+        return false;
+      }
+      final expectedSessionId = ownerNativeKey?.acpSessionId.trim() ?? '';
+      final agentSessionId =
+          artifact.sessionId ??
+          liveOwner?.nativeAcpSessionId?.trim() ??
+          ownerAcpSessionId ??
+          (expectedSessionId.isEmpty ? null : expectedSessionId);
+      return action(
+        liveSession,
+        liveSessionName,
+        targetWindowId,
+        agentSessionId,
+      );
+    }
+
+    try {
+      await showLinkedArtifactsSheet(
+        context: context,
+        artifacts: sheetArtifacts.value,
+        artifactsListenable: sheetArtifacts,
+        onOpenFile: _openLinkedArtifactFile,
+        onRemove: muxService != null
+            ? (artifact) => mutateOwner(
+                (
+                  activeSession,
+                  muxSessionName,
+                  targetWindowId,
+                  agentSessionId,
+                ) => muxService.removeWindowArtifact(
+                  activeSession,
+                  muxSessionName,
+                  windowId: targetWindowId,
+                  artifact: artifact,
+                  agentSessionId: agentSessionId,
+                ),
+                artifact,
+              )
+            : null,
+        onRestore: muxService != null
+            ? (artifact) => mutateOwner(
+                (
+                  activeSession,
+                  muxSessionName,
+                  targetWindowId,
+                  agentSessionId,
+                ) => muxService.reportWindowArtifact(
+                  activeSession,
+                  muxSessionName,
+                  windowId: targetWindowId,
+                  artifact: artifact,
+                  agentSessionId: agentSessionId,
+                ),
+                artifact,
+              )
+            : null,
+      );
+    } finally {
+      _muxWindowsRevision.removeListener(syncSheetArtifacts);
+      sheetArtifacts.dispose();
+    }
   }
 
   Future<void> _openLinkedArtifactFile(WindowLinkedArtifact artifact) async {
@@ -10773,6 +10922,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               connectionId: connectionId,
               initialPath: path,
               workingDirectory: cwd,
+              literalPath: true,
             ),
           );
           if (error != null && mounted) {
@@ -15711,7 +15861,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _terminalTextInputController
       ..removeListener(_handleTerminalKeyboardVisibilityChanged)
       ..dispose();
+    _cancelHiddenMuxBarArtifactsWatch();
     _deviceDebugController?.removeListener(_handleDeviceDebugStateChanged);
+    _muxWindowsRevision.dispose();
     _activeLinkedArtifactsNotifier.dispose();
     _nativeChatActions.dispose();
     _titleChanges.dispose();
@@ -18714,6 +18866,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? tmuxPaneDirectory,
     bool openInEditor = false,
     bool createIfMissing = false,
+    bool literalPath = false,
   }) {
     final queryParameters = <String, String>{};
 
@@ -18734,6 +18887,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     if (createIfMissing) {
       queryParameters['create'] = '1';
+    }
+    if (literalPath) {
+      queryParameters['literal'] = '1';
     }
 
     return queryParameters;
@@ -19955,6 +20111,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         final shouldShowTmuxBar = !_showTmuxBar;
         if (!shouldShowTmuxBar) {
           _collapseTmuxBarIfExpanded();
+          _syncHiddenMuxBarArtifactsWatch(shouldWatchOverride: true);
         }
         setState(() {
           _showTmuxBar = shouldShowTmuxBar;
@@ -19962,6 +20119,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             _isTmuxSidebarExpanded = _stickySidebarExpanded;
           }
         });
+        if (shouldShowTmuxBar) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              _syncHiddenMuxBarArtifactsWatch();
+            }
+          });
+        }
         break;
       case 'toggle_linked_artifact_pills':
         final notifier = ref.read(

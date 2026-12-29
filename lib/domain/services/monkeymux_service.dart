@@ -972,17 +972,43 @@ class MonkeyMuxService
     }
   }
 
+  /// Returns whether [window] owns the native ACP conversation identified by
+  /// [bridgeId] and optional [acpSessionId].
+  ///
+  /// Forked ACP sessions share a bridge ID, so when [acpSessionId] is non-empty
+  /// the window must also match that session ID before exposing or mutating its
+  /// linked artifacts.
+  static bool windowOwnsAcpSession(
+    TmuxWindow window, {
+    required String bridgeId,
+    String? acpSessionId,
+    bool includePrevious = false,
+  }) {
+    final matchesBridge =
+        window.nativeAcpBridgeId == bridgeId ||
+        (includePrevious &&
+            window.nativeAcpPreviousBridgeIds.contains(bridgeId));
+    if (!matchesBridge) return false;
+    final expectedSession = acpSessionId?.trim() ?? '';
+    if (expectedSession.isEmpty) return true;
+    final windowSession = window.nativeAcpSessionId?.trim() ?? '';
+    return windowSession.isNotEmpty && windowSession == expectedSession;
+  }
+
   /// Returns the cached MonkeyMux window and its linked artifacts for
-  /// [bridgeId] on any of [connectionIds], or `null` when not cached.
+  /// [bridgeId] (and optional [acpSessionId]) on any of [connectionIds], or
+  /// `null` when no owning window is cached.
   static ({
     int connectionId,
     String sessionName,
     String windowId,
+    String? acpSessionId,
     List<WindowLinkedArtifact> artifacts,
   })?
   cachedArtifactsForAcpBridge(
     Iterable<int> connectionIds,
     String bridgeId, {
+    String? acpSessionId,
     bool includePrevious = false,
   }) {
     final allowed = connectionIds.toSet();
@@ -992,15 +1018,19 @@ class MonkeyMuxService
       final windows = value.windows;
       if (windows == null) continue;
       for (final window in windows) {
-        if (window.nativeAcpBridgeId == bridgeId ||
-            (includePrevious &&
-                window.nativeAcpPreviousBridgeIds.contains(bridgeId))) {
+        if (windowOwnsAcpSession(
+          window,
+          bridgeId: bridgeId,
+          acpSessionId: acpSessionId,
+          includePrevious: includePrevious,
+        )) {
           final id = window.id?.trim();
           if (id != null && id.isNotEmpty) {
             return (
               connectionId: key.connectionId,
               sessionName: key.sessionName,
               windowId: id,
+              acpSessionId: window.nativeAcpSessionId?.trim(),
               artifacts: window.linkedArtifacts,
             );
           }
@@ -1584,10 +1614,12 @@ class MonkeyMuxService
     String sessionName, {
     required String windowId,
     required WindowLinkedArtifact artifact,
+    String? agentSessionId,
   }) async {
     final trimmedId = windowId.trim();
     if (trimmedId.isEmpty) return false;
     if (isAppReviewDemoSession(session)) return false;
+    final effectiveSessionId = (agentSessionId ?? artifact.sessionId)?.trim();
     final Map<String, Object?> payload;
     if (artifact.isLocalFile) {
       final normalizedPath = normalizeSafeRemoteArtifactPath(
@@ -1598,6 +1630,8 @@ class MonkeyMuxService
         'type': 'remove_artifact',
         'windowId': trimmedId,
         'artifactPath': normalizedPath,
+        if (effectiveSessionId != null && effectiveSessionId.isNotEmpty)
+          'agentSessionId': effectiveSessionId,
       };
     } else {
       final normalizedUrl = normalizeSafeHttpsArtifactUrl(artifact.url ?? '');
@@ -1606,6 +1640,8 @@ class MonkeyMuxService
         'type': 'remove_artifact',
         'windowId': trimmedId,
         'artifactUrl': normalizedUrl,
+        if (effectiveSessionId != null && effectiveSessionId.isNotEmpty)
+          'agentSessionId': effectiveSessionId,
       };
     }
     final response = await _runControlCommand(session, sessionName, payload);
@@ -1614,7 +1650,7 @@ class MonkeyMuxService
       'remove_completed',
       fields: {
         'connectionId': session.connectionId,
-        'kind': artifact.rawKind,
+        'kind': artifact.kind.wireValue,
         'removed': response.status == 'ok',
       },
     );
@@ -1628,13 +1664,17 @@ class MonkeyMuxService
     String sessionName, {
     required String windowId,
     required WindowLinkedArtifact artifact,
+    String? agentSessionId,
   }) async {
     final trimmedId = windowId.trim();
     if (trimmedId.isEmpty) return false;
     if (isAppReviewDemoSession(session)) return false;
+    final effectiveSessionId = (agentSessionId ?? artifact.sessionId)?.trim();
     final response = await _runControlCommand(session, sessionName, {
       'type': 'report_artifact',
       'windowId': trimmedId,
+      if (effectiveSessionId != null && effectiveSessionId.isNotEmpty)
+        'agentSessionId': effectiveSessionId,
       'artifact': artifact.toJson(),
     });
     DiagnosticsLogService.instance.info(

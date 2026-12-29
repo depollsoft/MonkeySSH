@@ -146,7 +146,12 @@ class _LinkedArtifactsSheetState extends State<LinkedArtifactsSheet> {
     if (onRemove == null) return;
     final key = artifact.canonicalKey;
     setState(() => _optimisticallyRemoved.add(key));
-    final removed = await onRemove(artifact);
+    bool removed;
+    try {
+      removed = await onRemove(artifact);
+    } on Object {
+      removed = false;
+    }
     if (!mounted) return;
     if (!removed) {
       setState(() => _optimisticallyRemoved.remove(key));
@@ -165,16 +170,22 @@ class _LinkedArtifactsSheetState extends State<LinkedArtifactsSheet> {
     if (artifact == null || onRestore == null) return;
     final key = artifact.canonicalKey;
     _feedbackTimer?.cancel();
+    bool restored;
+    try {
+      restored = await onRestore(artifact);
+    } on Object {
+      restored = false;
+    }
+    if (!mounted) return;
+    if (!restored) {
+      _showFeedback('Could not restore artifact', undoArtifact: artifact);
+      return;
+    }
     setState(() {
       _optimisticallyRemoved.remove(key);
       _feedbackMessage = null;
       _undoArtifact = null;
     });
-    final restored = await onRestore(artifact);
-    if (!mounted) return;
-    if (!restored) {
-      _showFeedback('Could not restore artifact');
-    }
   }
 
   Widget _buildBody(

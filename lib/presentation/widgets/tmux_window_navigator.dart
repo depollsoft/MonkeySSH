@@ -2128,6 +2128,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                       'path': path,
                       'cwd': ?cwd,
                       'connectionId': '${widget.session.connectionId}',
+                      'literal': '1',
                     },
                   ).toString();
                   final error = await router.push<String>(location);
@@ -2141,6 +2142,9 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                         widget.tmuxSessionName,
                         windowId: window.id!,
                         artifact: artifact,
+                        agentSessionId:
+                            artifact.sessionId ??
+                            window.nativeAcpSessionId?.trim(),
                       )
                     : null,
                 onRestore: muxService != null && window.id != null
@@ -2149,6 +2153,9 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                         widget.tmuxSessionName,
                         windowId: window.id!,
                         artifact: artifact,
+                        agentSessionId:
+                            artifact.sessionId ??
+                            window.nativeAcpSessionId?.trim(),
                       )
                     : null,
               ),

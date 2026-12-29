@@ -529,7 +529,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       ValueNotifier<List<WindowLinkedArtifact>>(const <WindowLinkedArtifact>[]);
   List<WindowLinkedArtifact> _standaloneLinkedArtifacts =
       const <WindowLinkedArtifact>[];
-  ({int connectionId, String sessionName, String windowId})?
+  ({
+    int connectionId,
+    String sessionName,
+    String windowId,
+    String? acpSessionId,
+  })?
   _standaloneArtifactsWindow;
   Timer? _previewPublishTimer;
   (int?, AcpSessionKey)? _previewTarget;
@@ -992,9 +997,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _key = next;
     _attachHistory();
     if (!widget.embedded) {
-      MonkeyMuxService.windowArtifactsRevision.addListener(
-        _syncStandaloneLinkedArtifacts,
-      );
       _syncStandaloneLinkedArtifacts();
     }
     _syncProviderChatAdapter();
@@ -2433,7 +2435,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     ),
   );
 
-  Future<void> _openRemotePath(String path, {String? cwd}) async {
+  Future<void> _openRemotePath(
+    String path, {
+    String? cwd,
+    bool literal = false,
+  }) async {
     final session = ref
         .read(acpSessionManagerProvider)
         .state
@@ -2445,6 +2451,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         'path': path,
         'cwd': ?(cwd ?? session?.cwd),
         if (connectionId != null) 'connectionId': '$connectionId',
+        if (literal) 'literal': '1',
       },
     ).toString();
     // The browser closes with a message when the path cannot be opened.
@@ -3826,7 +3833,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
     final path = artifact.path?.trim();
     if (path == null || path.isEmpty) return;
-    await _openRemotePath(path);
+    await _openRemotePath(path, literal: true);
   }
 
   Widget _buildTranscript(
@@ -3850,6 +3857,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         showTopFloatingArtifacts &&
         linkedArtifacts.isNotEmpty &&
         !_search.isOpen;
+    final floatingBarHeight = linkedArtifactFloatingBarHeightFor(
+      Theme.of(context).platform,
+    );
     final disableAnimations =
         MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final floatingBarTop = _stickyPromptVisible
@@ -3867,9 +3877,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         else if (entries.every((entry) => entry is ui.AcpUsageEntry))
           Padding(
             padding: EdgeInsets.only(
-              top: showsFloatingArtifacts
-                  ? kLinkedArtifactFloatingBarHeight
-                  : 0,
+              top: showsFloatingArtifacts ? floatingBarHeight : 0,
               bottom: bottomInset,
             ),
             child: _AcpEmptyConversation(
@@ -3896,9 +3904,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                   entries: entries,
                   padding: showsFloatingArtifacts
                       ? kAcpMessageThreadPadding.copyWith(
-                          top:
-                              kAcpMessageThreadPadding.top +
-                              kLinkedArtifactFloatingBarHeight,
+                          top: kAcpMessageThreadPadding.top + floatingBarHeight,
                         )
                       : kAcpMessageThreadPadding,
                   // Kept while a steer is in flight, so queued headers keep their
@@ -4021,7 +4027,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             curve: Curves.easeOutCubic,
             top:
                 floatingBarTop +
-                (showsFloatingArtifacts ? kLinkedArtifactFloatingBarHeight : 0),
+                (showsFloatingArtifacts ? floatingBarHeight : 0),
             // The transcript runs on behind the floating dock; the pill's room
             // ends at the dock's top.
             bottom: bottomInset + 4,
@@ -5534,6 +5540,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final cached = MonkeyMuxService.cachedArtifactsForAcpBridge(
       connectionIds,
       _key.bridgeId,
+      acpSessionId: _key.acpSessionId,
       includePrevious: true,
     );
     final nextArtifacts = cached?.artifacts ?? const <WindowLinkedArtifact>[];
@@ -5543,6 +5550,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             connectionId: cached.connectionId,
             sessionName: cached.sessionName,
             windowId: cached.windowId,
+            acpSessionId: cached.acpSessionId,
           );
     if (listEquals(_standaloneLinkedArtifacts, nextArtifacts) &&
         _standaloneArtifactsWindow == nextWindow) {
@@ -5558,32 +5566,72 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   Future<void> _openStandaloneLinkedArtifactsSheet() async {
     if (_standaloneLinkedArtifacts.isEmpty || !mounted) return;
-    final owner = _standaloneArtifactsWindow;
-    final sshSession = owner == null
+    final initialOwner = _standaloneArtifactsWindow;
+    final initialSession = initialOwner == null
         ? null
-        : ref.read(sshServiceProvider).getSession(owner.connectionId);
-    final muxService = owner != null && sshSession != null
+        : ref.read(sshServiceProvider).getSession(initialOwner.connectionId);
+    final muxService = initialOwner != null && initialSession != null
         ? ref.read(monkeyMuxServiceProvider)
         : null;
+    Future<bool> mutateLiveOwner(
+      Future<bool> Function(
+        SshSession sshSession,
+        String sessionName,
+        String windowId,
+        String? agentSessionId,
+      )
+      action,
+      WindowLinkedArtifact artifact,
+    ) async {
+      if (muxService == null || !mounted) return false;
+      final liveOwner = _standaloneArtifactsWindow;
+      if (liveOwner == null) return false;
+      final liveSession = ref
+          .read(sshServiceProvider)
+          .getSession(liveOwner.connectionId);
+      if (liveSession == null) return false;
+      final expectedSessionId = _key.acpSessionId.trim();
+      final agentSessionId =
+          artifact.sessionId ??
+          liveOwner.acpSessionId ??
+          (expectedSessionId.isEmpty ? null : expectedSessionId);
+      return action(
+        liveSession,
+        liveOwner.sessionName,
+        liveOwner.windowId,
+        agentSessionId,
+      );
+    }
+
     await showLinkedArtifactsSheet(
       context: context,
       artifacts: _standaloneLinkedArtifacts,
       artifactsListenable: _standaloneLinkedArtifactsNotifier,
       onOpenFile: _openEffectiveLinkedArtifactFile,
-      onRemove: muxService != null && owner != null && sshSession != null
-          ? (artifact) => muxService.removeWindowArtifact(
-              sshSession,
-              owner.sessionName,
-              windowId: owner.windowId,
-              artifact: artifact,
+      onRemove: muxService != null
+          ? (artifact) => mutateLiveOwner(
+              (sshSession, sessionName, windowId, agentSessionId) =>
+                  muxService.removeWindowArtifact(
+                    sshSession,
+                    sessionName,
+                    windowId: windowId,
+                    artifact: artifact,
+                    agentSessionId: agentSessionId,
+                  ),
+              artifact,
             )
           : null,
-      onRestore: muxService != null && owner != null && sshSession != null
-          ? (artifact) => muxService.reportWindowArtifact(
-              sshSession,
-              owner.sessionName,
-              windowId: owner.windowId,
-              artifact: artifact,
+      onRestore: muxService != null
+          ? (artifact) => mutateLiveOwner(
+              (sshSession, sessionName, windowId, agentSessionId) =>
+                  muxService.reportWindowArtifact(
+                    sshSession,
+                    sessionName,
+                    windowId: windowId,
+                    artifact: artifact,
+                    agentSessionId: agentSessionId,
+                  ),
+              artifact,
             )
           : null,
     );

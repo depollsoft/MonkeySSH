@@ -32,7 +32,6 @@ const (
 )
 
 type acpCustomInstructionsState struct {
-	linkedArtifacts bool
 	mode            acpCustomInstructionsMode
 	cwd             string
 	text            string
@@ -321,7 +320,6 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 	method string,
 	requestID string,
 ) json.RawMessage {
-	linkedArtifacts := b.offersOrchestratorMcp()
 	b.mu.Lock()
 	deliveredViaEnv := b.customInstructions != nil && b.customInstructions.deliveredViaEnv
 	initResult := b.initializeResult
@@ -384,9 +382,8 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 				ci.pendingSetup = make(map[string]acpCustomInstructionsState)
 			}
 			ci.pendingSetup[requestID] = acpCustomInstructionsState{
-				linkedArtifacts: linkedArtifacts,
-				mode:            acpCustomInstructionsPromptPending,
-				cwd:             cwd,
+				mode: acpCustomInstructionsPromptPending,
+				cwd:  cwd,
 			}
 			b.mu.Unlock()
 		}
@@ -462,9 +459,8 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 				ci.pendingSetup = make(map[string]acpCustomInstructionsState)
 			}
 			ci.pendingSetup[requestID] = acpCustomInstructionsState{
-				linkedArtifacts: linkedArtifacts,
-				mode:            acpCustomInstructionsPromptPending,
-				cwd:             cwd,
+				mode: acpCustomInstructionsPromptPending,
+				cwd:  cwd,
 			}
 			b.mu.Unlock()
 		}

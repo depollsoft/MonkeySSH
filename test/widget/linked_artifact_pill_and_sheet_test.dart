@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/models/window_linked_artifact.dart';
@@ -116,6 +117,9 @@ class _FakeSshSession extends Fake implements SshSession {
 
   @override
   int get hostId => 1;
+
+  @override
+  HostProject? get project => null;
 
   @override
   String? get remoteMuxSessionName => 'MonkeySSH';
@@ -399,6 +403,78 @@ void main() {
         expect(backgroundTapped, 1);
       },
     );
+
+    testWidgets(
+      'meets platform minimum touch targets on Android (48dp) and iOS (44pt)',
+      (tester) async {
+        for (final (platform, expectedMin) in [
+          (TargetPlatform.android, 48.0),
+          (TargetPlatform.iOS, 44.0),
+        ]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: FluttyTheme.dark.copyWith(platform: platform),
+              home: Scaffold(
+                body: Center(
+                  child: SizedBox(
+                    width: 800,
+                    child: LinkedArtifactFloatingBar(
+                      artifacts: const [
+                        _openPr,
+                        _draftPr,
+                        _openIssue,
+                        _localSpecFile,
+                        _localUntitledFile,
+                      ],
+                      onToggleCollapsed: () {},
+                      onOpenSheet: () {},
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          final pillTarget = tester.getSize(
+            find
+                .ancestor(
+                  of: find.byKey(
+                    const ValueKey('linked-artifact-floating-pill-0'),
+                  ),
+                  matching: find.byType(GestureDetector),
+                )
+                .first,
+          );
+          final moreTarget = tester.getSize(
+            find
+                .ancestor(
+                  of: find.byKey(
+                    const ValueKey('linked-artifact-floating-more'),
+                  ),
+                  matching: find.byType(GestureDetector),
+                )
+                .first,
+          );
+          final collapseTarget = tester.getSize(
+            find
+                .ancestor(
+                  of: find.byKey(
+                    const ValueKey('linked-artifact-floating-collapse'),
+                  ),
+                  matching: find.byType(GestureDetector),
+                )
+                .first,
+          );
+
+          expect(pillTarget.height, greaterThanOrEqualTo(expectedMin));
+          expect(pillTarget.width, greaterThanOrEqualTo(expectedMin));
+          expect(moreTarget.height, greaterThanOrEqualTo(expectedMin));
+          expect(moreTarget.width, greaterThanOrEqualTo(expectedMin));
+          expect(collapseTarget.height, greaterThanOrEqualTo(expectedMin));
+          expect(collapseTarget.width, greaterThanOrEqualTo(expectedMin));
+        }
+      },
+    );
   });
 
   group('LinkedArtifactsSheet', () {
@@ -494,6 +570,66 @@ void main() {
         await tester.pumpAndSettle();
         expect(restoredKeys, [_localSpecFile.canonicalKey]);
         expect(find.text('Reconnect spec'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'rolls back hide on thrown error and retains Undo when restore fails',
+      (tester) async {
+        var failRemove = true;
+        var restoreAttempts = 0;
+
+        await tester.pumpWidget(
+          _wrap(
+            LinkedArtifactsSheet(
+              artifacts: const [_openPr],
+              onOpenUrl: (_) async {},
+              onRemove: (_) async {
+                if (failRemove) {
+                  throw StateError('network down');
+                }
+                return true;
+              },
+              onRestore: (_) async {
+                restoreAttempts++;
+                if (restoreAttempts == 1) {
+                  throw StateError('temporary failure');
+                }
+                return true;
+              },
+            ),
+          ),
+        );
+
+        await tester.tap(
+          find.byKey(ValueKey('linked-artifact-hide-${_openPr.canonicalKey}')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Fix reconnect after sleep'), findsOneWidget);
+        expect(find.text('Could not hide artifact'), findsOneWidget);
+
+        failRemove = false;
+        await tester.tap(
+          find.byKey(ValueKey('linked-artifact-hide-${_openPr.canonicalKey}')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Fix reconnect after sleep'), findsNothing);
+        expect(find.text('Hidden from this chat'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('linked-artifacts-undo')));
+        await tester.pumpAndSettle();
+        expect(restoreAttempts, 1);
+        expect(find.text('Fix reconnect after sleep'), findsNothing);
+        expect(find.text('Could not restore artifact'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('linked-artifacts-undo')),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byKey(const ValueKey('linked-artifacts-undo')));
+        await tester.pumpAndSettle();
+        expect(restoreAttempts, 2);
+        expect(find.text('Fix reconnect after sleep'), findsOneWidget);
       },
     );
   });

@@ -2357,6 +2357,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
               'path': path,
               'cwd': ?window.currentPath,
               'connectionId': '${widget.session.connectionId}',
+              'literal': '1',
             },
           ).toString();
           final error = await context.push<String>(location);
@@ -2371,6 +2372,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                 widget.tmuxSessionName,
                 windowId: windowId,
                 artifact: artifact,
+                agentSessionId:
+                    artifact.sessionId ?? window.nativeAcpSessionId?.trim(),
               )
             : null,
         onRestore: canMutate
@@ -2379,6 +2382,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                 widget.tmuxSessionName,
                 windowId: windowId,
                 artifact: artifact,
+                agentSessionId:
+                    artifact.sessionId ?? window.nativeAcpSessionId?.trim(),
               )
             : null,
       ),
