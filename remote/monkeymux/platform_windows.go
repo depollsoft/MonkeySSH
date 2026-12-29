@@ -1110,11 +1110,20 @@ func holdAgentWindowCommand(shell string, command string) string {
 	return command
 }
 
-// readProcessTable enumerates running processes via the Toolhelp snapshot API.
-// Windows has no process groups, so pgid is approximated with the parent pid so
-// that direct children of a window's shell can be correlated. Full argument
-// lists are unavailable through Toolhelp, so args mirrors the executable name.
+// readProcessTable enumerates running processes. Windows has no process groups,
+// so pgid is approximated with the parent pid so that direct children of a
+// window's shell can be correlated. Neither source has argument lists, so args
+// mirrors the executable name.
 func readProcessTable() map[int]processInfo {
+	if processes := readBasicProcessTable(); processes != nil {
+		return processes
+	}
+	return toolhelpProcessTable()
+}
+
+// readToolhelpProcessTable enumerates running processes via the Toolhelp
+// snapshot API, which every version of Windows has.
+func readToolhelpProcessTable() map[int]processInfo {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil
