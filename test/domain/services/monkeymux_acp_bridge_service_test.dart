@@ -5,7 +5,9 @@ import 'dart:typed_data';
 
 // ignore_for_file: public_member_api_docs
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart'
     show AsyncData, AsyncError;
 import 'package:flutter_test/flutter_test.dart';
@@ -269,8 +271,333 @@ Future<void> _waitUntil(
   }
 }
 
+/// A bridge whose every connection [play]s its part after the hello, on
+/// [_TestChannel]s that a test can cut off.
+final class _HistoryBridge {
+  _HistoryBridge({
+    required this.nextSequence,
+    required this.play,
+    int lastAcknowledgedSequence = 0,
+    bool listen = true,
+  }) {
+    final client = MockSshClient();
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async {
+          late _TestChannel channel;
+          channel = _TestChannel(
+            onWrite: (value) {
+              final message = _decodeFrame(utf8.encode(value));
+              if (message['type'] != 'hello') return;
+              final fresh = message['lastAck'] == 0;
+              channel.addText(
+                _frame({
+                  'version': 1,
+                  'type': 'hello',
+                  'bridgeId': _bridgeId,
+                  'clientId': _otherBridgeId,
+                  'canSend': true,
+                  if (fresh) 'replayMode': 'pending',
+                  'bridge': _metadata(
+                    nextSequence: nextSequence,
+                    pendingRequestCount: 0,
+                  ),
+                }),
+              );
+              play(this, channel, message['lastAck']! as int);
+            },
+          );
+          channels.add(channel);
+          openedAt.add(clock.now());
+          return channel.session;
+        });
+    transport = _bridgeService().connect(
+      sessionProvider: () async => _sshSession(client),
+      bridgeId: _bridgeId,
+      providerId: 'pi',
+      lastAcknowledgedSequence: lastAcknowledgedSequence,
+    );
+    transport.states.listen((state) => statuses.add(state.status));
+    if (listen) {
+      transport.incomingFrames.listen((frame) => delivered.add(frame.message));
+    }
+  }
+
+  final int nextSequence;
+  final void Function(_HistoryBridge bridge, _TestChannel channel, int lastAck)
+  play;
+  late final MonkeyMuxAcpTransport transport;
+  final channels = <_TestChannel>[];
+  final openedAt = <DateTime>[];
+  final statuses = <MonkeyMuxAcpTransportStatus>[];
+  final delivered = <Map<String, Object?>>[];
+
+  /// The pauses between the connections, in milliseconds.
+  List<int> get pauses => [
+    for (var i = 1; i < openedAt.length; i++)
+      openedAt[i].difference(openedAt[i - 1]).inMilliseconds,
+  ];
+
+  void addHistory(_TestChannel channel) => channel.addText(
+    _frame({
+      'version': 1,
+      'type': 'pending',
+      'bridgeId': _bridgeId,
+      'data': {'jsonrpc': '2.0', 'method': 'history'},
+    }),
+  );
+
+  void endHistory(_TestChannel channel) => channel.addText(
+    _frame({
+      'version': 1,
+      'type': 'replay_end',
+      'bridgeId': _bridgeId,
+      'replayMode': 'pending',
+    }),
+  );
+
+  void close(FakeAsync async) {
+    unawaited(transport.close());
+    async.flushTimers();
+  }
+}
+
 void main() {
   tearDown(resetQueuedSshExecsForTesting);
+
+  group('history over a slow link', () {
+    test('a bridge that cuts the history off is asked less and less often, but '
+        'always again', () {
+      fakeAsync((async) {
+        final bridge = _HistoryBridge(
+          nextSequence: 5,
+          play: (bridge, channel, _) {
+            bridge.addHistory(channel);
+            unawaited(channel.remoteClose());
+          },
+        );
+        async.elapse(const Duration(minutes: 1));
+
+        expect(bridge.pauses.take(8), [
+          200,
+          500,
+          1000,
+          2000,
+          4000,
+          4000,
+          4000,
+          4000,
+        ]);
+        expect(bridge.pauses.length, inInclusiveRange(15, 20));
+        expect(
+          bridge.statuses,
+          isNot(contains(MonkeyMuxAcpTransportStatus.failed)),
+        );
+        bridge.close(async);
+      });
+    });
+
+    test('a catch-up that gets further with every connection goes on without '
+        'longer pauses', () {
+      fakeAsync((async) {
+        final bridge = _HistoryBridge(
+          nextSequence: 30,
+          lastAcknowledgedSequence: 1,
+          play: (bridge, channel, lastAck) {
+            channel.addText(
+              _historyOutput(lastAck + 1, {
+                'jsonrpc': '2.0',
+                'method': 'event/${lastAck + 1}',
+              }),
+            );
+            if (lastAck < 29) unawaited(channel.remoteClose());
+          },
+        );
+        async.elapse(const Duration(seconds: 10));
+
+        expect(bridge.delivered, hasLength(29));
+        expect(bridge.pauses, everyElement(200));
+        bridge.close(async);
+      });
+    });
+
+    test(
+      'a connection that lasted counts as good, one that did not does not',
+      () {
+        for (final (lifetime, pauses) in [
+          (const Duration(seconds: 10), [200, 200, 200, 200]),
+          (const Duration(seconds: 9), [200, 500, 1000, 2000]),
+        ]) {
+          fakeAsync((async) {
+            final bridge = _HistoryBridge(
+              nextSequence: 1,
+              lastAcknowledgedSequence: 1,
+              play: (bridge, channel, _) =>
+                  Timer(lifetime, () => unawaited(channel.remoteClose())),
+            );
+            async.elapse(const Duration(minutes: 1));
+            expect([
+              for (final pause in bridge.pauses.take(4))
+                pause - lifetime.inMilliseconds,
+            ], pauses);
+            bridge.close(async);
+          });
+        }
+      },
+    );
+
+    /// Sends a request at once and returns when, and how, it ended.
+    (Duration?, Object?) requestOutcome(
+      FakeAsync async,
+      _HistoryBridge bridge,
+      Duration limit,
+    ) {
+      final connection = AcpJsonRpcConnection(
+        transport: bridge.transport,
+        defaultRequestTimeout: const Duration(seconds: 60),
+      );
+      Duration? endedAfter;
+      Object? failure;
+      unawaited(
+        connection
+            .request('initialize')
+            .then<void>((_) {}, onError: (Object error) => failure = error)
+            .whenComplete(() => endedAfter = async.elapsed),
+      );
+      async.elapse(limit);
+      return (endedAfter, failure);
+    }
+
+    test('a request waits for history that keeps arriving, and no longer than '
+        '30 s once that stands still', () {
+      fakeAsync((async) {
+        final bridge = _HistoryBridge(
+          nextSequence: 5,
+          listen: false,
+          play: (bridge, channel, _) {
+            for (var second = 20; second <= 100; second += 20) {
+              Timer(
+                Duration(seconds: second),
+                () => bridge.addHistory(channel),
+              );
+            }
+          },
+        );
+        final (endedAfter, failure) = requestOutcome(
+          async,
+          bridge,
+          const Duration(minutes: 5),
+        );
+        expect(failure, isA<AcpRequestTimeoutException>());
+        expect(endedAfter!.inSeconds, 130);
+        bridge.close(async);
+      });
+    });
+
+    test('history that only ever starts over does not hold a request', () {
+      fakeAsync((async) {
+        final bridge = _HistoryBridge(
+          nextSequence: 5,
+          listen: false,
+          play: (bridge, channel, _) {
+            bridge.addHistory(channel);
+            Timer(const Duration(seconds: 12), () {
+              bridge.addHistory(channel);
+              unawaited(channel.remoteClose());
+            });
+          },
+        );
+        final (endedAfter, failure) = requestOutcome(
+          async,
+          bridge,
+          const Duration(minutes: 5),
+        );
+        expect(bridge.openedAt.length, greaterThan(4));
+        expect(failure, isA<AcpRequestTimeoutException>());
+        expect(endedAfter!.inSeconds, 60);
+        bridge.close(async);
+      });
+    });
+
+    test('an agent that never answers times out as ever once the history is '
+        'complete, or 30 s after that', () {
+      for (final (complete, ended) in [(20, 60), (50, 80)]) {
+        fakeAsync((async) {
+          final bridge = _HistoryBridge(
+            nextSequence: 5,
+            listen: false,
+            play: (bridge, channel, _) {
+              bridge.addHistory(channel);
+              Timer(Duration(seconds: complete), () {
+                bridge.endHistory(channel);
+                // What the agent says next is not history.
+                for (var sequence = 6; sequence < 100; sequence++) {
+                  Timer(Duration(seconds: sequence), () {
+                    channel.addText(
+                      _historyOutput(sequence, {
+                        'jsonrpc': '2.0',
+                        'method': 'event/$sequence',
+                      }),
+                    );
+                  });
+                }
+              });
+            },
+          );
+          final (endedAfter, failure) = requestOutcome(
+            async,
+            bridge,
+            const Duration(minutes: 2),
+          );
+          expect(failure, isA<AcpRequestTimeoutException>());
+          expect(endedAfter!.inSeconds, ended);
+          bridge.close(async);
+        });
+      }
+    });
+
+    test('a status that waits behind history arrives, and fails 30 s after the '
+        'history stood still', () {
+      for (final silent in [false, true]) {
+        fakeAsync((async) {
+          final bridge = _HistoryBridge(
+            nextSequence: 5,
+            play: (bridge, channel, _) {
+              for (final second in [25, 50, 75]) {
+                Timer(
+                  Duration(seconds: second),
+                  () => bridge.addHistory(channel),
+                );
+              }
+              if (silent) return;
+              Timer(const Duration(seconds: 80), () {
+                bridge.endHistory(channel);
+                channel.addText(
+                  _frame({
+                    'version': 1,
+                    'type': 'status',
+                    'bridgeId': _bridgeId,
+                    'bridge': _metadata(nextSequence: 5),
+                  }),
+                );
+              });
+            },
+          );
+          Duration? endedAfter;
+          Object? failure;
+          unawaited(
+            bridge.transport
+                .readStatus()
+                .then<void>((_) {}, onError: (Object error) => failure = error)
+                .whenComplete(() => endedAfter = async.elapsed),
+          );
+          async.elapse(const Duration(minutes: 3));
+          expect(endedAfter!.inSeconds, silent ? 105 : 80);
+          expect(failure, silent ? isA<TimeoutException>() : isNull);
+          bridge.close(async);
+        });
+      }
+    });
+  });
 
   testWidgets('standalone start allows time for a session claim and launch', (
     tester,
