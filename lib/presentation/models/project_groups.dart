@@ -182,9 +182,13 @@ bool hostMatchesQuery(Host host, String query) => [
   ?host.tags,
 ].any((text) => text.toLowerCase().contains(query));
 
-/// Narrows [overview] to [query]. A matching project keeps all its hosts, and
-/// a matching host or directory keeps only its own entries.
-ProjectOverview filterProjects(ProjectOverview overview, String query) {
+/// Narrows [overview] of [hosts] to [query]. A matching project keeps all its
+/// hosts, and a matching host or directory keeps only its own entries.
+ProjectOverview filterProjects(
+  ProjectOverview overview,
+  String query, {
+  required List<Host> hosts,
+}) {
   if (query.isEmpty) return overview;
   List<ProjectGroup> filter(List<ProjectGroup> groups) => [
     for (final group in groups)
@@ -202,6 +206,13 @@ ProjectOverview filterProjects(ProjectOverview overview, String query) {
     open: filter(overview.open),
     saved: filter(overview.saved),
     hosts: [...overview.hosts.where((host) => hostMatchesQuery(host, query))],
-    connections: const [],
+    connections: [
+      ...overview.connections.where(
+        (connection) => hosts.any(
+          (host) =>
+              host.id == connection.hostId && hostMatchesQuery(host, query),
+        ),
+      ),
+    ],
   );
 }

@@ -30,7 +30,8 @@ class _ProjectsView extends ConsumerWidget {
     final overview = groupByProject(
       hosts: hosts,
       connections: [
-        for (final id in ref.watch(connectionIdsProvider))
+        // The provider lists the newest first, entries the oldest.
+        for (final id in ref.watch(connectionIdsProvider).reversed)
           if (sessions.getActiveConnection(id)?.hostId case final hostId?)
             (
               id: id,
@@ -39,7 +40,7 @@ class _ProjectsView extends ConsumerWidget {
             ),
       ],
     );
-    final visible = filterProjects(overview, query);
+    final visible = filterProjects(overview, query, hosts: hosts);
     final hostById = {for (final host in hosts) host.id: host};
     final hasProjects = visible.open.isNotEmpty || visible.saved.isNotEmpty;
     final hasOthers =
@@ -275,76 +276,102 @@ class _ProjectHostSection extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final secondary = ref.watch(secondaryMuxAttachmentsProvider);
-    final lead = ref.watch(
-      activeSessionsProvider.select(
-        (states) => _leadConnection(entry.connectionIds, states, secondary),
-      ),
-    );
+    final ids = entry.connectionIds;
+    // Plain shells have no window list, so each connection is a window, even
+    // once the user starts tmux inside one of them.
+    final shells = <int>[];
+    // Attachments of one login show the same windows. An edited host can
+    // still have its old login open, with windows of its own.
+    final lists = <String, ({int id, RemoteMuxBackend? backend})>{};
+    for (final id in ids) {
+      final assignment = ref.watch(connectionProjectProvider(id));
+      final live = ref.watch(
+        activeConnectionProvider(id).select(
+          (c) => c == null
+              ? null
+              : (
+                  connected: c.state == SshConnectionState.connected,
+                  backend: c.remoteMuxBackend,
+                  endpoint: c.endpointKey,
+                ),
+        ),
+      );
+      if (live == null) continue;
+      if (ids.length > 1 && assignment != null && assignment.backend == null) {
+        shells.add(id);
+        continue;
+      }
+      final backend = live.backend ?? assignment?.backend;
+      if (live.connected &&
+          !secondary.contains(id) &&
+          (backend != null || assignment == null)) {
+        lists[live.endpoint] = (id: id, backend: backend);
+      }
+    }
     final row = _ProjectHostRow(entry: entry);
-    if (lead == null) return row;
-    final connected = ref.watch(
-      activeSessionsProvider.select(
-        (states) => states[lead] == SshConnectionState.connected,
-      ),
-    );
-    final assignment = ref.watch(connectionProjectProvider(lead));
-    final backend =
-        ref.watch(
-          activeConnectionProvider(lead).select((c) => c?.remoteMuxBackend),
-        ) ??
-        assignment?.backend;
-    // Plain shells have no window list, so each connection is a window.
-    final shells =
-        backend == null && assignment != null && entry.connectionIds.length > 1;
-    void open() => _openProjectConnection(context, entry.hostId, lead);
+    if (shells.isEmpty && lists.isEmpty) return row;
+    final sessions = ref.read(activeSessionsProvider.notifier);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         row,
-        if (connected && (backend != null || assignment == null) || shells)
-          Padding(
-            padding: const EdgeInsetsDirectional.only(
-              start: _projectSpine,
-              bottom: 8,
-            ),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                border: BorderDirectional(
-                  start: BorderSide(
-                    color: Theme.of(context).colorScheme.outline,
-                  ),
-                ),
+        Padding(
+          padding: const EdgeInsetsDirectional.only(
+            start: _projectSpine,
+            bottom: 8,
+          ),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              border: BorderDirectional(
+                start: BorderSide(color: Theme.of(context).colorScheme.outline),
               ),
-              child: shells
-                  ? Column(
-                      children: [
-                        for (final id in entry.connectionIds)
-                          _ProjectShellRow(
-                            hostId: entry.hostId,
-                            connectionId: id,
-                          ),
-                      ],
-                    )
-                  : _RestsWhileCovered(
-                      key: ValueKey('project-windows-$lead'),
-                      child: _TmuxConnectionBadge(
-                        windowsOnly: true,
-                        initiallyExpanded: false,
-                        secondaryAttachments: secondary,
-                        connectionId: lead,
-                        preferredSessionName: entry.project.name,
-                        configuredMuxBackend:
-                            backend ??
-                            RemoteMuxBackendPresentation.fromStorageValue(
-                              entry.host?.remoteMuxBackend,
-                            ) ??
-                            RemoteMuxBackend.tmux,
-                        tmuxExtraFlags: entry.host?.tmuxExtraFlags,
-                        onTap: open,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final id in shells)
+                  _ProjectShellRow(hostId: entry.hostId, connectionId: id),
+                for (final (:id, :backend) in lists.values) ...[
+                  if (lists.length > 1)
+                    if (sessions.getActiveConnection(id)?.config
+                        case final config?)
+                      Padding(
+                        padding: const EdgeInsetsDirectional.fromSTEB(
+                          20,
+                          8,
+                          16,
+                          4,
+                        ),
+                        child: _HomeEndpoint(
+                          user: config.username,
+                          address: '${config.hostname}:${config.port}',
+                          compact: true,
+                        ),
                       ),
+                  _RestsWhileCovered(
+                    key: ValueKey('project-windows-$id'),
+                    child: _TmuxConnectionBadge(
+                      windowsOnly: true,
+                      initiallyExpanded: false,
+                      secondaryAttachments: secondary,
+                      connectionId: id,
+                      preferredSessionName: entry.project.name,
+                      configuredMuxBackend:
+                          backend ??
+                          RemoteMuxBackendPresentation.fromStorageValue(
+                            entry.host?.remoteMuxBackend,
+                          ) ??
+                          RemoteMuxBackend.tmux,
+                      tmuxExtraFlags: entry.host?.tmuxExtraFlags,
+                      onTap: () =>
+                          _openProjectConnection(context, entry.hostId, id),
                     ),
+                  ),
+                ],
+              ],
             ),
           ),
+        ),
       ],
     );
   }
@@ -373,7 +400,9 @@ void _openProjectEntry(
   if (host.projects.any((project) => project.name == entry.project.name)) {
     _openProject(context, host.id, entry.project.name);
   } else {
-    unawaited(_HostRow._openHostConnection(context, ref, host));
+    // Only a host's default workspace gets here. Its connections may have
+    // moved on to other workspaces, so run the host's own startup again.
+    unawaited(_HostRow._openNewConnection(context, ref, host));
   }
 }
 

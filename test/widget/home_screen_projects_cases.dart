@@ -11,6 +11,8 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -54,7 +56,31 @@ HostProject project(String name, [String? directory]) =>
     HostProject(name: name, directory: directory ?? '~/$name');
 
 /// One live connection, the workspace it shows and that workspace's windows.
-typedef LiveProject = ({int hostId, String name, List<TmuxWindow> windows});
+class LiveProject {
+  const LiveProject(
+    this.hostId,
+    this.name,
+    this.windows, {
+    this.assigned = RemoteMuxBackend.monkeyMux,
+    this.attached = RemoteMuxBackend.monkeyMux,
+    this.isAssigned = true,
+    this.username = 'dev',
+  });
+
+  final int hostId;
+  final String name;
+  final List<TmuxWindow> windows;
+
+  /// Backend the project was opened with, or null for a plain shell.
+  final RemoteMuxBackend? assigned;
+
+  /// Multiplexer the terminal is attached to now.
+  final RemoteMuxBackend? attached;
+
+  /// Whether the connection was opened for a project.
+  final bool isAssigned;
+  final String username;
+}
 
 class ProjectSessions extends ActiveSessionsNotifier {
   ProjectSessions(this.live, this.hosts);
@@ -73,13 +99,13 @@ class ProjectSessions extends ActiveSessionsNotifier {
               config: SshConnectionConfig(
                 hostname: 'host${entry.hostId}.example.com',
                 port: 22,
-                username: 'dev',
+                username: entry.username,
               ),
-              project: project(entry.name),
-              projectBackend: RemoteMuxBackend.monkeyMux,
+              project: entry.isAssigned ? project(entry.name) : null,
+              projectBackend: entry.isAssigned ? entry.assigned : null,
             )
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = entry.name,
+            ..remoteMuxBackend = entry.attached
+            ..remoteMuxSessionName = entry.attached == null ? null : entry.name,
   };
 
   @override
@@ -104,7 +130,7 @@ class ProjectSessions extends ActiveSessionsNotifier {
       connectionId: connectionId,
       hostId: session.hostId,
       state: state[connectionId]!,
-      createdAt: DateTime(2026),
+      createdAt: DateTime(2026, 1, connectionId),
       config: session.config,
       remoteMuxBackend: session.remoteMuxBackend,
       remoteMuxSessionName: session.remoteMuxSessionName,
@@ -114,10 +140,25 @@ class ProjectSessions extends ActiveSessionsNotifier {
   @override
   SshSession? getSession(int connectionId) => sessions[connectionId];
 
+  // Newest first, as in production.
   @override
   List<ActiveConnection> getActiveConnections() => [
-    for (final id in state.keys) ?getActiveConnection(id),
+    for (final id in state.keys.toList().reversed) ?getActiveConnection(id),
   ];
+
+  /// Hosts asked for a connection of their own.
+  final connected = <int>[];
+
+  @override
+  Future<SshConnectionResult> connect(
+    int hostId, {
+    SshConnectionCancellationToken? cancellationToken,
+    bool forceNew = false,
+    bool useHostThemeOverrides = true,
+  }) async {
+    if (forceNew) connected.add(hostId);
+    return const SshConnectionResult.userCancelled();
+  }
 
   @override
   void updateConnectionSessionTitle(int connectionId, String? sessionTitle) {}
@@ -137,6 +178,7 @@ Widget projectsHome({
   List<String>? routes,
   ThemeData? theme,
   HomeScreenTab tab = HomeScreenTab.hosts,
+  List<AcpSessionState> chats = const [],
 }) {
   final mux = MockMonkeyMuxService();
   final tmux = MockTmuxService();
@@ -158,7 +200,7 @@ Widget projectsHome({
   });
   when(() => mux.clearCache(any())).thenAnswer((_) async {});
   when(() => tmux.clearCache(any())).thenAnswer((_) async {});
-  final manager = FakeAcpSessionManager();
+  final manager = FakeAcpSessionManager(sessions: chats);
   addTearDown(manager.dispose);
   final router = GoRouter(
     routes: [
@@ -284,16 +326,17 @@ void registerHomeProjectsCases() {
     });
 
     test('search keeps a matching project whole and narrows by host', () {
+      final hosts = [
+        projectHost(1, 'Studio', projects: [project('api', '~/src/server')]),
+        projectHost(2, 'Linux', projects: [project('api')]),
+        projectHost(3, 'Router'),
+      ];
       final overview = groupByProject(
-        hosts: [
-          projectHost(1, 'Studio', projects: [project('api', '~/src/server')]),
-          projectHost(2, 'Linux', projects: [project('api')]),
-          projectHost(3, 'Router'),
-        ],
-        connections: const [],
+        hosts: hosts,
+        connections: [(id: 4, hostId: 2, project: null)],
       );
       Map<String, List<String>> saved(String query) =>
-          _shape(filterProjects(overview, query).saved);
+          _shape(filterProjects(overview, query, hosts: hosts).saved);
       expect(saved('api'), {
         'api': ['Studio', 'Linux'],
       });
@@ -303,13 +346,18 @@ void registerHomeProjectsCases() {
       expect(saved('src/server'), {
         'api': ['Studio'],
       });
-      expect(filterProjects(overview, 'router').hosts.single.label, 'Router');
-      expect(filterProjects(overview, 'api').hosts, isEmpty);
+      ProjectOverview search(String query) =>
+          filterProjects(overview, query, hosts: hosts);
+      expect(search('router').hosts.single.label, 'Router');
+      expect(search('api').hosts, isEmpty);
+      expect(search('api').connections, isEmpty);
+      // An unassigned shell stays with its matching host.
+      expect(search('linux').connections.map((c) => c.id), [4]);
     });
   });
 
   group('projects view', () {
-    final hosts = [
+    final defaultHosts = [
       projectHost(1, 'Studio', workspace: 'app', projects: [project('docs')]),
       projectHost(2, 'Linux', projects: [project('app', '/srv/app')]),
       projectHost(3, 'Router'),
@@ -319,9 +367,13 @@ void registerHomeProjectsCases() {
     pump(
       WidgetTester tester, {
       int windows = 2,
+      List<Host>? hosts,
+      List<LiveProject>? live,
+      List<AcpSessionState> chats = const [],
       bool byProject = true,
       Size size = const Size(390, 844),
     }) async {
+      hosts ??= defaultHosts;
       tester.view
         ..devicePixelRatio = 1
         ..physicalSize = size;
@@ -332,16 +384,24 @@ void registerHomeProjectsCases() {
         await SettingsService(db)
             .setBool(SettingKeys.homeGroupsByProject, value: true);
       }
-      final sessions = ProjectSessions([
-        (
-          hostId: 1,
-          name: 'app',
-          windows: [for (var i = 0; i < windows; i++) _window(i, 'window $i')],
-        ),
-      ], hosts);
+      final sessions = ProjectSessions(
+        live ??
+            [
+              LiveProject(1, 'app', [
+                for (var i = 0; i < windows; i++) _window(i, 'window $i'),
+              ]),
+            ],
+        hosts,
+      );
       final routes = <String>[];
       await tester.pumpWidget(
-        projectsHome(db: db, hosts: hosts, sessions: sessions, routes: routes),
+        projectsHome(
+          db: db,
+          hosts: hosts,
+          sessions: sessions,
+          routes: routes,
+          chats: chats,
+        ),
       );
       await tester.pumpAndSettle();
       return (sessions: sessions, routes: routes, db: db);
@@ -433,6 +493,111 @@ void registerHomeProjectsCases() {
       expect(home.sessions.disconnected, [1]);
       expect(find.text('open'), findsNothing);
       expect(find.text('window 0'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('Resume and the windows follow the newest attachment', (
+      tester,
+    ) async {
+      final home = await pump(
+        tester,
+        hosts: [
+          projectHost(2, 'Linux', projects: [project('app')]),
+        ],
+        live: const [
+          LiveProject(2, 'app', [], assigned: null, attached: null),
+          LiveProject(2, 'app', [], assigned: null, attached: null),
+        ],
+      );
+      await tester.tap(find.text('Linux'));
+      await tester.pumpAndSettle();
+      expect(home.routes.last, '/terminal/2?connectionId=2');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final order in [
+      [RemoteMuxBackend.monkeyMux, null],
+      [null, RemoteMuxBackend.monkeyMux],
+    ]) {
+      testWidgets('a plain shell in a multiplexer keeps its sibling ($order)', (
+        tester,
+      ) async {
+        final home = await pump(
+          tester,
+          live: [
+            for (final attached in order)
+              LiveProject(
+                2,
+                'app',
+                [_window(0, 'inner')],
+                assigned: null,
+                attached: attached,
+              ),
+          ],
+        );
+        expect(find.text('Shell #1'), findsOneWidget);
+        expect(find.text('Shell #2'), findsOneWidget);
+        expect(find.text('inner'), findsNothing);
+        await tester.tap(find.text('Shell #1'));
+        await tester.pumpAndSettle();
+        expect(home.routes.last, '/terminal/2?connectionId=1');
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('an edited host shows the windows of both logins', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        live: [
+          LiveProject(1, 'app', [_window(0, 'before')], username: 'old'),
+          LiveProject(1, 'app', [_window(0, 'after')]),
+        ],
+      );
+      expect(find.text('before'), findsOneWidget);
+      expect(find.text('after'), findsOneWidget);
+      expect(find.text('old@'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a default workspace never resumes the one switched to', (
+      tester,
+    ) async {
+      final home = await pump(
+        tester,
+        hosts: [projectHost(1, 'Studio', workspace: 'app')],
+        live: [
+          LiveProject(1, 'scratch', [_window(0, 'busy')], isAssigned: false),
+        ],
+      );
+      await tester.tap(find.text('app'));
+      await tester.pumpAndSettle();
+      expect(home.sessions.connected, [1]);
+      expect(home.routes, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('leaves out chats of sibling workspaces', (tester) async {
+      await pump(
+        tester,
+        live: [
+          LiveProject(1, 'app', [_window(0, 'shell')], isAssigned: false),
+        ],
+        chats: [
+          fakeAcpSession(
+            key: AcpSessionKey.of(
+              hostId: 1,
+              providerId: 'builtin:claude-code',
+              bridgeId: 'bridge-other',
+              acpSessionId: 'session-other',
+            ),
+            title: 'Sibling chat',
+          ),
+        ],
+      );
+      expect(find.text('shell'), findsOneWidget);
+      expect(find.text('Sibling chat'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 

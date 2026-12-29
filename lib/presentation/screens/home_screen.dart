@@ -4544,7 +4544,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       context,
       ref,
       windows: windows,
-      sessions: activeSession?.project == null
+      // A project never lists the chats of sibling workspaces.
+      sessions: activeSession?.project == null && !widget.windowsOnly
           ? nativeAcpSessions
           : acpSessionsInWorkspace(nativeAcpSessions, windows),
       hostId: hostId,
