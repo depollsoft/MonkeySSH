@@ -1614,6 +1614,43 @@ void registerOpenHostsRestoreControllerTests() {
         expect(calls(run.sessions), [host.id]);
       });
 
+      test('connect after an attempt from before the reopening ends', () async {
+        final host = await insertHost(
+          label: 'A',
+          hostname: 'a.local',
+          connectOnLaunch: true,
+        );
+        final attempts = <Completer<SshConnectionResult>>[];
+        final run = createHarness(
+          onConnect: (_, _) {
+            final attempt = Completer<SshConnectionResult>();
+            attempts.add(attempt);
+            return attempt.future;
+          },
+        );
+        addTearDown(run.container.dispose);
+        await pumpEventQueue();
+        expect(attempts, hasLength(1));
+
+        await run.controller.handleExplicitAppExit();
+        run.controller
+          ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+          ..settleAfterReturn();
+        await pumpEventQueue();
+        expect(attempts, hasLength(1));
+
+        attempts.first.complete(
+          const SshConnectionResult(success: false, cancelled: true),
+        );
+        await pumpEventQueue();
+        expect(calls(run.sessions), [host.id, host.id]);
+        attempts.last.complete(
+          const SshConnectionResult(success: true, connectionId: 7),
+        );
+        await run.controller.flushForTesting();
+        expect(calls(run.sessions), hasLength(2));
+      });
+
       for (final reconnectOpenHosts in [true, false]) {
         test('stop when turned off before a retry, with Reconnect open hosts '
             '${reconnectOpenHosts ? 'on' : 'off'}', () async {

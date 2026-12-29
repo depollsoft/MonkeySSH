@@ -865,8 +865,16 @@ class OpenHostsRestoreController {
     if (!_isStartupActive(generation)) return;
 
     final sessions = _ref.read(activeSessionsProvider.notifier);
-    bool isTaken(int hostId) =>
-        _touchedHostIds.contains(hostId) || sessions.isHostRouteInUse(hostId);
+    bool isTaken(int hostId) {
+      if (_touchedHostIds.contains(hostId)) return true;
+      // An attempt from before the app was closed can still be ending. The
+      // host waits for that.
+      if (_inFlightRestores[hostId]?.interrupted ?? false) {
+        return _connectedConnectionsByHost.containsKey(hostId);
+      }
+      return sessions.isHostRouteInUse(hostId);
+    }
+
     // The setting can have been turned off since the hosts were read.
     if (_ref.read(autoReconnectOpenHostsNotifierProvider)) {
       for (final entry in stored) {
@@ -1035,7 +1043,11 @@ class OpenHostsRestoreController {
         identical(sessions.connectionProgressOwner(hostId), restore.owner)) {
       sessions.clearConnectionAttempt(hostId);
     }
-    if (!identical(_lost[hostId], lost)) return;
+    if (!identical(_lost[hostId], lost)) {
+      // The app can have opened again while this attempt was ending.
+      _restoreLost(hostId);
+      return;
+    }
     if (success) {
       _removeLost(hostId, wanted.contains);
       _restoreLost(hostId);
