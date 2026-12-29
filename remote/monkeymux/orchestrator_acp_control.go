@@ -1354,6 +1354,71 @@ func acpBridgeWatch(
 	return resp, nil
 }
 
+type acpOrchestratorResolveScopeRequest struct {
+	SessionScope string `json:"sessionScope"`
+}
+
+type acpOrchestratorResolveScopeResponse struct {
+	SessionID string `json:"sessionId,omitempty"`
+}
+
+func (b *acpBridge) handleOrchestratorResolveScopeCommand(conn net.Conn, message acpWireMessage) {
+	if err := b.orchestratorAccess(); err != nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   err.Error(),
+		})
+		return
+	}
+	var req acpOrchestratorResolveScopeRequest
+	if len(message.Data) == 0 || json.Unmarshal(message.Data, &req) != nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "invalid orchestrator resolve scope request",
+		})
+		return
+	}
+	sid, ok := b.orchestratorScopeSessionID(req.SessionScope)
+	if !ok {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   "unknown ACP session scope",
+		})
+		return
+	}
+	data, _ := json.Marshal(acpOrchestratorResolveScopeResponse{SessionID: sid})
+	_ = writeAcpWireFrame(conn, acpWireMessage{
+		Version: acpBridgeProtocolVersion,
+		Type:    acpOrchestratorResolveScopeCommand,
+		Data:    data,
+	})
+}
+
+func acpBridgeResolveSessionScope(
+	ctx context.Context,
+	bridgeID string,
+	sessionScope string,
+) (string, error) {
+	raw, err := acpBridgeOrchestratorCall(
+		ctx,
+		bridgeID,
+		acpOrchestratorResolveScopeCommand,
+		acpOrchestratorResolveScopeRequest{SessionScope: strings.TrimSpace(sessionScope)},
+		5*time.Second,
+	)
+	if err != nil {
+		return "", err
+	}
+	var resp acpOrchestratorResolveScopeResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(resp.SessionID), nil
+}
+
 // --- Built-in native ACP launch specs (matches lib/domain/models/acp_provider.dart) ---
 
 type orchestratorBuiltinAcpSpec struct {

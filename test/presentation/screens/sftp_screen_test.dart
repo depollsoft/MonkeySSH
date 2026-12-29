@@ -2415,9 +2415,15 @@ void main() {
           final failedClosed = Completer<void>();
           when(failedFile.close)
               .thenAnswer((_) async => failedClosed.complete());
-          final message = hasEarlierSuccess
-              ? 'Uploaded 1 of 3 files. Upload failed. Check the connection and try again.'
-              : 'Upload failed. Check the connection and try again.';
+          const leftovers =
+              'Temporary files may remain. '
+              'Check for hidden names that start with .monkeyssh-.';
+          final message = [
+            if (hasEarlierSuccess) 'Uploaded 1 of 3 files.',
+            'Upload failed. Check the connection and try again.',
+            // Without an answer, the hidden copy may still be there.
+            if (failure is SSHStateError) leftovers,
+          ].join(' ');
           await tester.tap(findTooltip('Add to folder'));
           await tester.pumpAndSettle();
           await tester.tap(find.text('Upload files'));
@@ -2457,7 +2463,7 @@ void main() {
           }
           verifyNever(() => sftp.setStat(any(), any()));
           verify(() => sftp.listdir('/home/demo'))
-              .called(hasEarlierSuccess ? 2 : 1);
+              .called(hasEarlierSuccess || failure is SSHStateError ? 2 : 1);
           expect(tester.takeException(), isNull);
           // The messenger can carry the snackbar to the next route.
           final details = tester.widget<SnackBarAction>(
@@ -2949,6 +2955,7 @@ void main() {
               createOnly: true,
               staging: (owner: 1000),
               beforeWrite: any(named: 'beforeWrite'),
+              onCleanupFailed: any(named: 'onCleanupFailed'),
               onProgress: any(named: 'onProgress'),
             ),
           ).thenAnswer((invocation) async {
