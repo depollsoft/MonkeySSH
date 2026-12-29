@@ -1001,7 +1001,7 @@ func buildOrchestratorAgentLaunchWithReadOnly(
 				readOnlyArgs = []string{"--sandbox", "read-only"}
 			}
 		default:
-			warnings = append(warnings, fmt.Sprintf("agent %q has no terminal CLI read-only flag; launched without auto-approve (use kind=\"acp\" for enforced read-only permissions)", tool))
+			return "", nil, "", nil, fmt.Errorf("agent %q does not support enforced read-only permissions in terminal mode; use kind=\"acp\" for read-only launches", tool)
 		}
 	}
 	if (orchestratorMCP == nil || *orchestratorMCP) && !desc.launch.wrappedLaunch {

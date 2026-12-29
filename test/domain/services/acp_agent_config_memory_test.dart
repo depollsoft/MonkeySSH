@@ -3207,6 +3207,63 @@ void main() {
       final handoffResult = await handoffFuture;
       expect(handoffResult, isA<AcpSessionLaunchFailed>());
       expect(handoffTransportsCreated, 1);
+
+      // 12. User setConfigOption downgrade from YOLO to Ask when the provider
+      //     acknowledges with {} and emits no config_option_update synthesizes
+      //     the new value and reconciles session policy to Ask.
+      final userEmptyAckConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'user-ack-empty-1',
+                'configOptions': [
+                  {
+                    'id': 'approval_policy',
+                    'name': 'Approval',
+                    'category': 'permissions',
+                    'type': 'select',
+                    'currentValue': 'yolo',
+                    'options': [
+                      {'value': 'ask', 'name': 'Ask'},
+                      {'value': 'yolo', 'name': 'YOLO'},
+                    ],
+                  },
+                ],
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              transport.reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final userEmptyAckManager = buildManager(userEmptyAckConnector);
+      final userEmptyLaunch = await userEmptyAckManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      expect(userEmptyLaunch, isA<AcpSessionLaunchStarted>());
+      final userEmptyKey = (userEmptyLaunch as AcpSessionLaunchStarted).key;
+      await userEmptyAckManager.setConfigOption(
+        userEmptyKey,
+        configId: 'approval_policy',
+        value: 'ask',
+      );
+      final userEmptyState = userEmptyAckManager.state.byKeyValue(
+        userEmptyKey.value,
+      )!;
+      expect(userEmptyState.permissionPolicy, AcpPermissionPolicy.ask);
+      final userEmptyOpt =
+          userEmptyState.configOptions.single as AcpSelectConfigOption;
+      expect(userEmptyOpt.currentValue, 'ask');
     });
   });
 }

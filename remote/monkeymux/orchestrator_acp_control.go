@@ -157,6 +157,15 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 	sessionID string,
 	opts handoffTurnOptions,
 ) error {
+	return b.applyOrchestratorSessionOptionsWithGuard(ctx, sessionID, opts, true)
+}
+
+func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
+	ctx context.Context,
+	sessionID string,
+	opts handoffTurnOptions,
+	enforceLivePolicy bool,
+) error {
 	b.mu.Lock()
 	label := cmp.Or(strings.TrimSpace(b.provider), "agent")
 	isV2 := b.isAcpV2Locked()
@@ -282,14 +291,38 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 		}
 	}
 
+	reconcileIfDowngradedToReadOnly := func(exceedsReadOnly bool) error {
+		if !enforceLivePolicy || !exceedsReadOnly {
+			return nil
+		}
+		b.mu.Lock()
+		livePolicy := b.hostPermissionPolicyForSessionLocked(sessionID)
+		b.mu.Unlock()
+		if livePolicy != acpPermissionPolicyReadOnly {
+			return nil
+		}
+		reconcileCtx, cancel := context.WithTimeout(context.Background(), orchestratorAcpConfigureTimeout)
+		defer cancel()
+		if err := b.applyOrchestratorInheritedPermissions(reconcileCtx, sessionID, acpPermissionPolicyReadOnly, handoffTurnOptions{}); err != nil {
+			b.stop()
+			return fmt.Errorf("session downgraded to read-only while applying option; stopped provider after reconciliation failed: %w", err)
+		}
+		return errors.New("session downgraded to read-only while applying permission option")
+	}
+
 	if opts.mode != "" {
 		b.mu.Lock()
 		spec := b.sessionOptions[sessionID].modeSpec()
 		beforeSeq := b.optionsSeq
+		livePolicy := b.hostPermissionPolicyForSessionLocked(sessionID)
 		b.mu.Unlock()
 		targetID, problem := resolveHandoffSelectOption(label, "mode", "modes", spec.options, opts.mode)
 		if problem != "" {
 			return errors.New(problem)
+		}
+		exceedsReadOnly := handoffModeValueExceedsPolicy(spec, targetID, acpPermissionPolicyReadOnly)
+		if enforceLivePolicy && livePolicy == acpPermissionPolicyReadOnly && exceedsReadOnly {
+			return fmt.Errorf("mode %q exceeds the read-only permission limit", targetID)
 		}
 		if targetID != spec.current {
 			if spec.optionID != "" {
@@ -327,6 +360,9 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 				b.sessionOptions[sessionID] = cur
 				b.mu.Unlock()
 			}
+			if err := reconcileIfDowngradedToReadOnly(exceedsReadOnly); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -342,6 +378,7 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 			curOpts := b.sessionOptions[sessionID]
 			opt, ambiguous := curOpts.findConfigOption(key)
 			beforeSeq := b.optionsSeq
+			livePolicy := b.hostPermissionPolicyForSessionLocked(sessionID)
 			b.mu.Unlock()
 			if len(ambiguous) > 1 {
 				names := make([]string, 0, len(ambiguous))
@@ -358,6 +395,10 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 				boolVal, ok := val.(bool)
 				if !ok {
 					return fmt.Errorf("config option %q expects a boolean", opt.id)
+				}
+				exceedsReadOnly := handoffConfigOptionValueExceedsPolicy(*opt, boolVal, acpPermissionPolicyReadOnly)
+				if enforceLivePolicy && livePolicy == acpPermissionPolicyReadOnly && exceedsReadOnly {
+					return fmt.Errorf("config option %q=%t exceeds the read-only permission limit", opt.id, boolVal)
 				}
 				if opt.hasBool && opt.currentBool == boolVal {
 					continue
@@ -407,6 +448,9 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 				cur.setBoolCurrent(opt.id, boolVal)
 				b.sessionOptions[sessionID] = cur
 				b.mu.Unlock()
+				if err := reconcileIfDowngradedToReadOnly(exceedsReadOnly); err != nil {
+					return err
+				}
 			default:
 				strVal, ok := val.(string)
 				if !ok {
@@ -417,10 +461,17 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 				if problem != "" {
 					return errors.New(problem)
 				}
+				exceedsReadOnly := handoffConfigOptionValueExceedsPolicy(*opt, targetID, acpPermissionPolicyReadOnly)
+				if enforceLivePolicy && livePolicy == acpPermissionPolicyReadOnly && exceedsReadOnly {
+					return fmt.Errorf("config option %q=%q exceeds the read-only permission limit", opt.id, targetID)
+				}
 				if targetID == spec.current {
 					continue
 				}
 				if err := applySelectConfig(opt.id, spec, targetID, beforeSeq); err != nil {
+					return err
+				}
+				if err := reconcileIfDowngradedToReadOnly(exceedsReadOnly); err != nil {
 					return err
 				}
 			}
@@ -428,6 +479,126 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 	}
 
 	return nil
+}
+
+// reconcileOrchestratorHostPermissionPolicy aligns the bridge's host
+// permission policy and live handoff children after configure_window changes a
+// permission-bearing provider option or mode, preserving explicit readOnly caps.
+func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
+	sessionID string,
+	prevSnap *orchestratorAcpOptionsSnapshot,
+	opts handoffTurnOptions,
+) {
+	b.mu.Lock()
+	currentHostPolicy := b.hostPermissionPolicyForSessionLocked(sessionID)
+	if currentHostPolicy == acpPermissionPolicyReadOnly {
+		b.mu.Unlock()
+		return
+	}
+	afterSnap := b.snapshotOrchestratorOptionsLocked(sessionID)
+	if afterSnap == nil {
+		b.mu.Unlock()
+		return
+	}
+	afterOpts := orchestratorSnapshotToHandoffOptions(afterSnap)
+	prevOpts := orchestratorSnapshotToHandoffOptions(prevSnap)
+	touchedPermissionControl := opts.mode != ""
+	if !touchedPermissionControl {
+		for key := range opts.configOptions {
+			if opt, _ := afterOpts.findConfigOption(key); opt != nil &&
+				(isHandoffPermissionConfigOption(*opt) || isHandoffPermissionModeOption(*opt)) {
+				touchedPermissionControl = true
+				break
+			}
+			if opt, _ := prevOpts.findConfigOption(key); opt != nil &&
+				(isHandoffPermissionConfigOption(*opt) || isHandoffPermissionModeOption(*opt)) {
+				touchedPermissionControl = true
+				break
+			}
+		}
+	}
+	if !touchedPermissionControl {
+		b.mu.Unlock()
+		return
+	}
+
+	afterDedicated, afterMode := inferOrchestratorSnapshotPolicies(afterSnap)
+	_, prevMode := inferOrchestratorSnapshotPolicies(prevSnap)
+	reconciled := currentHostPolicy
+	if afterDedicated != "" {
+		reconciled = afterDedicated
+		if acpPermissionPolicyRank(afterMode) > acpPermissionPolicyRank(reconciled) {
+			reconciled = afterMode
+		}
+	} else if afterMode != "" {
+		if acpPermissionPolicyRank(afterMode) > acpPermissionPolicyRank(reconciled) {
+			reconciled = afterMode
+		} else if acpPermissionPolicyRank(afterMode) < acpPermissionPolicyRank(reconciled) &&
+			(prevMode == "" || acpPermissionPolicyRank(afterMode) < acpPermissionPolicyRank(prevMode)) {
+			if afterMode == acpPermissionPolicyReadOnly {
+				reconciled = acpPermissionPolicyAsk
+			} else {
+				reconciled = afterMode
+			}
+		}
+	}
+	if reconciled == "" || reconciled == currentHostPolicy {
+		b.mu.Unlock()
+		return
+	}
+
+	isYolo := reconciled == acpPermissionPolicyYolo
+	scoped := b.hostSessionScopedPolicy || (b.sessionID != "" && sessionID != b.sessionID)
+	if scoped {
+		if b.hostPermissionPolicyBySession == nil {
+			b.hostPermissionPolicyBySession = map[string]string{}
+		}
+		if b.hostAutoApproveBySession == nil {
+			b.hostAutoApproveBySession = map[string]bool{}
+		}
+		b.hostPermissionPolicyBySession[sessionID] = reconciled
+		b.hostAutoApproveBySession[sessionID] = isYolo
+	} else {
+		b.hostPermissionPolicy = reconciled
+		b.hostAutoApprove = isYolo
+		if b.hostPermissionPolicyBySession != nil {
+			delete(b.hostPermissionPolicyBySession, sessionID)
+		}
+		if b.hostAutoApproveBySession != nil {
+			delete(b.hostAutoApproveBySession, sessionID)
+		}
+	}
+	denials, resolvedIDs := b.denyProhibitedPendingPermissionsLocked()
+	handoff := b.handoff
+	syncSession := ""
+	if scoped {
+		syncSession = sessionID
+	}
+	b.mu.Unlock()
+
+	b.flushHostPermissionDenials(denials, resolvedIDs)
+	if handoff != nil {
+		handoff.policySyncMu.Lock()
+		handoff.mu.Lock()
+		handoff.policyGen++
+		gen := handoff.policyGen
+		if syncSession != "" {
+			if cfg := handoff.sessionConfigs[syncSession]; cfg != nil {
+				updated := *cfg
+				updated.PermissionPolicy = reconciled
+				updated.AutoApprove = isYolo
+				handoff.sessionConfigs[syncSession] = &updated
+			}
+		} else if handoff.config != nil {
+			updated := *handoff.config
+			updated.PermissionPolicy = reconciled
+			updated.AutoApprove = isYolo
+			handoff.config = &updated
+		}
+		handoff.mu.Unlock()
+		handoff.syncChildPermissionsAtGen(b, syncSession, reconciled, gen)
+		handoff.policySyncMu.Unlock()
+	}
 }
 
 func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message acpWireMessage) {
@@ -501,6 +672,10 @@ func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message ac
 		}
 	}
 
+	b.mu.Lock()
+	prevSnap := b.snapshotOrchestratorOptionsLocked(sessionID)
+	b.mu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), orchestratorAcpConfigureTimeout)
 	defer cancel()
 	if err := b.applyOrchestratorSessionOptions(ctx, sessionID, opts); err != nil {
@@ -511,6 +686,7 @@ func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message ac
 		})
 		return
 	}
+	b.reconcileOrchestratorHostPermissionPolicy(sessionID, prevSnap, opts)
 	b.mu.Lock()
 	snap := b.snapshotOrchestratorOptionsLocked(sessionID)
 	b.mu.Unlock()
@@ -902,9 +1078,9 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 			if handoffConfigOptionMatchesValue(opt, desired) {
 				continue
 			}
-			err := b.applyOrchestratorSessionOptions(ctx, sessionID, handoffTurnOptions{
+			err := b.applyOrchestratorSessionOptionsWithGuard(ctx, sessionID, handoffTurnOptions{
 				configOptions: map[string]any{opt.id: desired},
-			})
+			}, false)
 			if err != nil {
 				if isDowngrade || ctx.Err() != nil {
 					return err
@@ -927,9 +1103,9 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 						return fmt.Errorf("mode %q starts in a broader permission tier and offers no restrictive fallback", modeSpec.current)
 					}
 				} else if desiredMode != modeSpec.current {
-					err := b.applyOrchestratorSessionOptions(ctx, sessionID, handoffTurnOptions{
+					err := b.applyOrchestratorSessionOptionsWithGuard(ctx, sessionID, handoffTurnOptions{
 						mode: desiredMode,
-					})
+					}, false)
 					if err != nil {
 						if isDowngrade || ctx.Err() != nil {
 							return err

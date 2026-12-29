@@ -18117,7 +18117,7 @@ class _SessionController {
     required Object value,
   }) async {
     _sessionSetupChangeCount++;
-    final setupSeqBefore = _sessionSetupChangeCount;
+    final configSeqBefore = _configOptionUpdateCount;
     final previousTargetOption = _state.configOptions
         .where((o) => o.id == configId)
         .firstOrNull;
@@ -18154,11 +18154,38 @@ class _SessionController {
       validationOptions = options;
     } else {
       _flushPendingSessionUpdates();
-      // If an authoritative config_option_update arrived during the call,
-      // validate against it so a refused change is not remembered.
-      validationOptions = _sessionSetupChangeCount > setupSeqBefore
-          ? _state.configOptions
-          : const <AcpSessionConfigOption>[];
+      final hasAuthoritativeUpdate = _configOptionUpdateCount > configSeqBefore;
+      if (hasAuthoritativeUpdate) {
+        // Validate against the authoritative config_option_update so a refused
+        // change is not remembered.
+        validationOptions = _state.configOptions;
+      } else {
+        // The provider acknowledged setConfigOption with an empty payload and
+        // emitted no config_option_update; synthesize the acknowledged value
+        // so permission reconciliation, bridge auto-approval, and subsequent
+        // handoffs reflect the new policy.
+        final synthesized = [
+          for (final existing in _state.configOptions)
+            if (existing.id == configId &&
+                existing is AcpSelectConfigOption &&
+                value is String)
+              existing.withCurrentValue(value)
+            else if (existing.id == configId &&
+                existing is AcpBooleanConfigOption &&
+                value is bool)
+              existing.withCurrentValue(value)
+            else
+              existing,
+        ];
+        _update(
+          (s) => s.copyWith(
+            activeModel: s.activeModel ?? preChangeActiveModel,
+            configOptions: synthesized,
+            deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+          ),
+        );
+        validationOptions = const <AcpSessionConfigOption>[];
+      }
     }
     final targetOption =
         _state.configOptions.where((o) => o.id == configId).firstOrNull ??

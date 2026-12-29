@@ -830,19 +830,11 @@ func orchestratorSnapshotToHandoffOptions(snap *orchestratorAcpOptionsSnapshot) 
 	return out
 }
 
-func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestratorAcpOptionsSnapshot) string {
-	local := normalizeAcpPermissionPolicy(bridgePolicy)
-	if local == "" {
-		local = acpPermissionPolicyAsk
-	}
-	if local == acpPermissionPolicyReadOnly {
-		return acpPermissionPolicyReadOnly
-	}
+func inferOrchestratorSnapshotPolicies(snap *orchestratorAcpOptionsSnapshot) (dedicated string, modePolicy string) {
 	if snap == nil {
-		return local
+		return "", ""
 	}
 	opts := orchestratorSnapshotToHandoffOptions(snap)
-	dedicated := ""
 	for _, opt := range opts.configOptions {
 		if (opt.kind == "select" || opt.kind == "boolean") && isHandoffPermissionConfigOption(opt) {
 			if policy := inferHandoffPermissionPolicyFromOption(opt); acpPermissionPolicyRank(policy) > acpPermissionPolicyRank(dedicated) {
@@ -850,7 +842,6 @@ func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestrat
 			}
 		}
 	}
-	modePolicy := ""
 	for _, opt := range opts.configOptions {
 		if isHandoffPermissionModeOption(opt) {
 			if policy := inferHandoffPermissionPolicyFromOption(opt); acpPermissionPolicyRank(policy) > acpPermissionPolicyRank(modePolicy) {
@@ -865,6 +856,21 @@ func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestrat
 			options:   opts.legacyModes,
 		})
 	}
+	return dedicated, modePolicy
+}
+
+func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestratorAcpOptionsSnapshot) string {
+	local := normalizeAcpPermissionPolicy(bridgePolicy)
+	if local == "" {
+		local = acpPermissionPolicyAsk
+	}
+	if local == acpPermissionPolicyReadOnly {
+		return acpPermissionPolicyReadOnly
+	}
+	if snap == nil {
+		return local
+	}
+	dedicated, modePolicy := inferOrchestratorSnapshotPolicies(snap)
 	if dedicated != "" {
 		if acpPermissionPolicyRank(modePolicy) > acpPermissionPolicyRank(dedicated) {
 			return modePolicy
