@@ -3264,6 +3264,72 @@ void main() {
       final userEmptyOpt =
           userEmptyState.configOptions.single as AcpSelectConfigOption;
       expect(userEmptyOpt.currentValue, 'ask');
+
+      // 13. Choosing Ask in the local permission selector when a provider
+      //     exposes a permission-bearing mode (bypassPermissions) downgrades
+      //     that provider mode so handoffs and effective policy become Ask.
+      final modeDowngradeCalls = <String>[];
+      final modeDowngradeConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          var current = <Map<String, Object?>>[
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'bypassPermissions',
+              'options': [
+                {'value': 'default', 'name': 'Default'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ];
+          return FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'mode-down-1',
+                  'configOptions': current,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                final cid = params['configId']! as String;
+                final val = params['value']!;
+                modeDowngradeCalls.add('$cid=$val');
+                current = _applyOptionChange(current, cid, val);
+                transport.reply(id, {'configOptions': current});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final modeDowngradeManager = buildManager(modeDowngradeConnector);
+      final modeDowngradeLaunch = await modeDowngradeManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      expect(modeDowngradeLaunch, isA<AcpSessionLaunchStarted>());
+      final modeDowngradeKey =
+          (modeDowngradeLaunch as AcpSessionLaunchStarted).key;
+      await modeDowngradeManager.setPermissionPolicy(
+        modeDowngradeKey,
+        AcpPermissionPolicy.ask,
+      );
+      expect(modeDowngradeCalls, ['mode=default']);
+      final modeDowngradeState = modeDowngradeManager.state.byKeyValue(
+        modeDowngradeKey.value,
+      )!;
+      expect(modeDowngradeState.permissionPolicy, AcpPermissionPolicy.ask);
+      final downgradedMode =
+          modeDowngradeState.configOptions.single as AcpSelectConfigOption;
+      expect(downgradedMode.currentValue, 'default');
     });
   });
 }

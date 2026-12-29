@@ -484,11 +484,17 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 // reconcileOrchestratorHostPermissionPolicy aligns the bridge's host
 // permission policy and live handoff children after configure_window changes a
 // permission-bearing provider option or mode, preserving explicit readOnly caps.
+// Acquires policySyncMu before deriving and committing host policy, matching
+// handleHandoffClientMessage's lock order (policySyncMu -> b.mu -> handoff.mu).
 func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 	sessionID string,
 	prevSnap *orchestratorAcpOptionsSnapshot,
 	opts handoffTurnOptions,
 ) {
+	handoff := b.ensureHandoffState()
+	handoff.policySyncMu.Lock()
+	defer handoff.policySyncMu.Unlock()
+
 	b.mu.Lock()
 	currentHostPolicy := b.hostPermissionPolicyForSessionLocked(sessionID)
 	if currentHostPolicy == acpPermissionPolicyReadOnly {
@@ -568,37 +574,32 @@ func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 			delete(b.hostAutoApproveBySession, sessionID)
 		}
 	}
-	denials, resolvedIDs := b.denyProhibitedPendingPermissionsLocked()
-	handoff := b.handoff
 	syncSession := ""
 	if scoped {
 		syncSession = sessionID
 	}
+	handoff.mu.Lock()
+	handoff.policyGen++
+	gen := handoff.policyGen
+	if syncSession != "" {
+		if cfg := handoff.sessionConfigs[syncSession]; cfg != nil {
+			updated := *cfg
+			updated.PermissionPolicy = reconciled
+			updated.AutoApprove = isYolo
+			handoff.sessionConfigs[syncSession] = &updated
+		}
+	} else if handoff.config != nil {
+		updated := *handoff.config
+		updated.PermissionPolicy = reconciled
+		updated.AutoApprove = isYolo
+		handoff.config = &updated
+	}
+	handoff.mu.Unlock()
+	denials, resolvedIDs := b.denyProhibitedPendingPermissionsLocked()
 	b.mu.Unlock()
 
 	b.flushHostPermissionDenials(denials, resolvedIDs)
-	if handoff != nil {
-		handoff.policySyncMu.Lock()
-		handoff.mu.Lock()
-		handoff.policyGen++
-		gen := handoff.policyGen
-		if syncSession != "" {
-			if cfg := handoff.sessionConfigs[syncSession]; cfg != nil {
-				updated := *cfg
-				updated.PermissionPolicy = reconciled
-				updated.AutoApprove = isYolo
-				handoff.sessionConfigs[syncSession] = &updated
-			}
-		} else if handoff.config != nil {
-			updated := *handoff.config
-			updated.PermissionPolicy = reconciled
-			updated.AutoApprove = isYolo
-			handoff.config = &updated
-		}
-		handoff.mu.Unlock()
-		handoff.syncChildPermissionsAtGen(b, syncSession, reconciled, gen)
-		handoff.policySyncMu.Unlock()
-	}
+	handoff.syncChildPermissionsAtGen(b, syncSession, reconciled, gen)
 }
 
 func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message acpWireMessage) {

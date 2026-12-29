@@ -1365,11 +1365,63 @@ func isCommandLineReadOnlyForAgent(tool string, commandLine string, argv []strin
 	return false
 }
 
+// isOpenCodePermissionReadOnlyConflict reports whether an OPENCODE_PERMISSION
+// value could auto-allow any mutating tool inside OpenCode under readOnly.
+// Fails closed on malformed JSON, unknown rule shapes, or any "allow" grant
+// for a wildcard or non-read tool.
+func isOpenCodePermissionReadOnlyConflict(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	var rules map[string]any
+	if json.Unmarshal([]byte(trimmed), &rules) != nil {
+		return true
+	}
+	if len(rules) == 0 {
+		return false
+	}
+	var checkValue func(toolKey string, val any) bool
+	checkValue = func(toolKey string, val any) bool {
+		switch v := val.(type) {
+		case string:
+			if strings.EqualFold(strings.TrimSpace(v), "allow") {
+				return !isAcpReadToolKind(toolKey)
+			}
+			return false
+		case map[string]any:
+			for subKey, subVal := range v {
+				effectiveKey := toolKey
+				if effectiveKey == "" || effectiveKey == "*" {
+					effectiveKey = subKey
+				}
+				if checkValue(effectiveKey, subVal) {
+					return true
+				}
+			}
+			return false
+		default:
+			return true
+		}
+	}
+	for key, val := range rules {
+		if checkValue(key, val) {
+			return true
+		}
+	}
+	return false
+}
+
 // hasReadOnlyLaunchConflict reports whether caller-supplied CLI flags or env
 // vars would escalate or weaken a read_only: true terminal or ACP launch.
 func hasReadOnlyLaunchConflict(tool string, agentArgs []string, env []string) bool {
 	if isCommandLineYoloForAgent(tool, "", agentArgs, env) {
 		return true
+	}
+	if desc, ok := agentRegistry[strings.TrimSpace(tool)]; ok && desc.launch.yoloEnvKey == "OPENCODE_PERMISSION" {
+		if val, found := envLookupValue(env, desc.launch.yoloEnvKey); found && isOpenCodePermissionReadOnlyConflict(val) {
+			return true
+		}
 	}
 	for i := 0; i < len(agentArgs); i++ {
 		tok := strings.ToLower(strings.TrimSpace(agentArgs[i]))

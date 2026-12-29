@@ -437,6 +437,24 @@ func TestIsCommandLineReadOnlyForAgent(t *testing.T) {
 	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"allow"}`}) {
 		t.Fatal("expected OPENCODE_PERMISSION allow-all conflict under read_only")
 	}
+	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"ask","edit":"allow"}`}) {
+		t.Fatal("expected OPENCODE_PERMISSION per-tool edit allow conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"allow","bash":"ask"}`}) {
+		t.Fatal("expected OPENCODE_PERMISSION wildcard allow with bash ask conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"bash":{"rm *":"allow"}}`}) {
+		t.Fatal("expected OPENCODE_PERMISSION nested bash allow conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION=not-json`}) {
+		t.Fatal("expected unparseable OPENCODE_PERMISSION to fail closed under read_only")
+	}
+	if hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"ask","read":"allow"}`}) {
+		t.Fatal("read-only OPENCODE_PERMISSION should not conflict with read_only")
+	}
+	if hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"deny"}`}) {
+		t.Fatal("deny-all OPENCODE_PERMISSION should not conflict with read_only")
+	}
 	if hasReadOnlyLaunchConflict("codex", []string{"--sandbox", "read-only"}, nil) {
 		t.Fatal("read-only sandbox must not conflict with read_only")
 	}

@@ -18086,15 +18086,95 @@ class _SessionController {
     AcpPermissionPolicy policy, {
     bool remember = true,
   }) async {
-    if (_permissionPolicy == policy) return;
+    final alreadyAligned =
+        _permissionPolicy == policy &&
+        _effectivePermissionPolicy.index <= policy.index;
+    if (alreadyAligned) return;
     _permissionPolicy = policy;
-    // A handed-off chat approves on its own only when this one does.
-    unawaited(_configureHandoff());
-    // A new session still being set up gets the choice once it is named.
     _syncPermissionPolicies();
     _update((state) => state.copyWith(permissionPolicy: policy));
-    if (remember) {
+    if (_holdsAttachment && !_disposed && _key.acpSessionId.isNotEmpty) {
+      await _downgradeProviderControlsForPolicy(policy);
+    }
+    if (_disposed) return;
+    // Keep the displayed policy aligned with the live effective tier if the
+    // provider rejected a downgrade and remains in a broader mode.
+    final effective = _effectivePermissionPolicy;
+    if (effective != _permissionPolicy &&
+        policy != AcpPermissionPolicy.readOnly &&
+        effective.index > policy.index) {
+      _permissionPolicy = effective;
+      _syncPermissionPolicies();
+      _update((state) => state.copyWith(permissionPolicy: effective));
+    }
+    // A handed-off chat approves on its own only when this one does.
+    unawaited(_configureHandoff());
+    if (remember && _permissionPolicy == policy) {
       await _rememberPermissionPolicy(policy);
+    }
+  }
+
+  Future<void> _downgradeProviderControlsForPolicy(
+    AcpPermissionPolicy targetPolicy,
+  ) async {
+    for (final option in _state.configOptions.toList(growable: false)) {
+      if (_disposed || !_holdsAttachment) return;
+      final currentPolicy = inferAcpPermissionPolicyFromOption(option);
+      final needsDowngrade =
+          targetPolicy == AcpPermissionPolicy.readOnly ||
+          (currentPolicy != null && currentPolicy.index > targetPolicy.index);
+      if (!needsDowngrade) continue;
+      final desired = selectAcpPermissionOptionValue(option, targetPolicy);
+      if (desired == null) continue;
+      final alreadyApplied = switch (option) {
+        AcpSelectConfigOption(:final currentValue) => desired == currentValue,
+        AcpBooleanConfigOption(:final currentValue) => desired == currentValue,
+        AcpUnknownConfigOption() => true,
+      };
+      if (alreadyApplied) continue;
+      try {
+        await setConfigOption(
+          configId: option.id,
+          value: desired,
+          remember: false,
+        );
+      } on Object catch (error) {
+        _diagnostics.warning(
+          'acp.permissions',
+          'provider_option_downgrade_failed',
+          fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
+        );
+      }
+    }
+    if (_disposed || !_holdsAttachment) return;
+    final modeState = _state.modeState;
+    final hasGenericPermissionMode = _state.configOptions
+        .whereType<AcpSelectConfigOption>()
+        .any(
+          (opt) =>
+              isAcpPermissionModeOption(opt) ||
+              (targetPolicy == AcpPermissionPolicy.readOnly &&
+                  isAcpReadOnlyCapableModeOption(opt)),
+        );
+    if (!hasGenericPermissionMode && modeState != null) {
+      final currentPolicy = inferAcpPermissionPolicyFromModeState(modeState);
+      final needsDowngrade =
+          targetPolicy == AcpPermissionPolicy.readOnly ||
+          (currentPolicy != null && currentPolicy.index > targetPolicy.index);
+      if (needsDowngrade) {
+        final desiredMode = selectAcpPermissionModeId(modeState, targetPolicy);
+        if (desiredMode != null && desiredMode != modeState.currentModeId) {
+          try {
+            await setMode(desiredMode, remember: false);
+          } on Object catch (error) {
+            _diagnostics.warning(
+              'acp.permissions',
+              'provider_mode_downgrade_failed',
+              fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
+            );
+          }
+        }
+      }
     }
   }
 
@@ -18115,6 +18195,7 @@ class _SessionController {
   Future<void> setConfigOption({
     required String configId,
     required Object value,
+    bool remember = true,
   }) async {
     _sessionSetupChangeCount++;
     final configSeqBefore = _configOptionUpdateCount;
@@ -18206,7 +18287,8 @@ class _SessionController {
       isExplicitOrLiveChange: true,
       fromUserAction: changedPermissionControl,
     );
-    if (_shouldRememberConfigOption(configId, value, validationOptions)) {
+    if (remember &&
+        _shouldRememberConfigOption(configId, value, validationOptions)) {
       await _rememberConfigOption(
         configId: configId,
         value: value,
@@ -19140,8 +19222,9 @@ class _SessionController {
     }
   }
 
-  Future<void> setMode(String modeId) async {
+  Future<void> setMode(String modeId, {bool remember = true}) async {
     _sessionSetupChangeCount++;
+    final modeSeqBefore = _currentModeUpdateCount;
     final previousModePolicy = inferAcpModePermissionPolicy(
       _state.configOptions,
       _state.modeState,
@@ -19150,8 +19233,10 @@ class _SessionController {
       sessionId: _key.acpSessionId,
       modeId: modeId,
     );
+    _flushPendingSessionUpdates();
     final modes = _state.modeState;
-    if (modes != null) {
+    final hasAuthoritativeModeUpdate = _currentModeUpdateCount > modeSeqBefore;
+    if (!hasAuthoritativeModeUpdate && modes != null) {
       _update(
         (s) => s.copyWith(
           modeState: AcpSessionModeState(
@@ -19174,7 +19259,11 @@ class _SessionController {
       isExplicitOrLiveChange: true,
       fromUserAction: changedPermissionMode,
     );
-    await _rememberLegacyMode(modeId);
+    if (remember &&
+        (!hasAuthoritativeModeUpdate ||
+            _state.modeState?.currentModeId == modeId)) {
+      await _rememberLegacyMode(modeId);
+    }
   }
 
   Future<void> setModel(String modelId) async {
