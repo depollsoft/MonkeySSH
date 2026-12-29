@@ -199,7 +199,7 @@ func acpUnkeptUpdateSession(envelope acpEnvelope) string {
 		return ""
 	}
 	switch params.Update.Kind {
-	case "", "state_update", "replay_complete", "notice", "prompt_suggestions_update", "subagent_update":
+	case "", "state_update", "replay_complete", "notice", "prompt_suggestions_update", "subagent_update", "token_usage":
 		// What the agent does now, not what was said.
 		return ""
 	}
