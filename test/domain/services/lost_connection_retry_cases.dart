@@ -1,0 +1,155 @@
+// ignore_for_file: public_member_api_docs
+
+import 'dart:io';
+
+import 'package:fake_async/fake_async.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/services/lost_connection_retry.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
+
+import '../../helpers/fake_networks.dart';
+
+void registerDomainServicesLostConnectionRetryTests() {
+  group('lost_connection_retry', () {
+    const wifi = {'en0': '192.168.1.20'};
+    const vpn = {'utun4': '100.64.0.7'};
+
+    /// Fails every attempt at once. Collects the seconds of the attempts, and
+    /// ends the list with -1 when there are no more.
+    ({List<int> attempts, LostConnectionRetry retry}) failing(
+      FakeAsync async,
+      FakeNetworks networks,
+    ) {
+      final attempts = <int>[];
+      final retry = LostConnectionRetry(networks.list);
+      void attempt() {
+        attempts.add(async.elapsed.inSeconds);
+        if (!retry.schedule(attempt)) attempts.add(-1);
+      }
+
+      attempt();
+      return (attempts: attempts, retry: retry);
+    }
+
+    test('gives up on a host that stays away while there is a network', () {
+      fakeAsync((async) {
+        final networks = FakeNetworks(wifi);
+        final run = failing(async, networks);
+        async.elapse(const Duration(hours: 1));
+        expect(run.attempts, [0, 3, 13, 43, 103, -1]);
+        expect(run.retry.isWaiting, isFalse);
+        expect(async.pendingTimers, isEmpty);
+      });
+    });
+
+    test('tries as soon as there is a network again and starts over', () {
+      fakeAsync((async) {
+        final networks = FakeNetworks();
+        final run = failing(async, networks);
+        async.elapse(const Duration(seconds: 60));
+        networks.addresses = wifi;
+        async.elapse(const Duration(minutes: 10));
+        expect(run.attempts, [0, 3, 13, 43, 61, 64, 74, 104, 164, -1]);
+      });
+    });
+
+    test('tries as soon as the device moves to another network', () {
+      fakeAsync((async) {
+        final networks = FakeNetworks(wifi);
+        final run = failing(async, networks);
+        async.elapse(const Duration(seconds: 20));
+        networks.addresses = {'pdp_ip0': '10.20.30.40'};
+        async.elapse(const Duration(seconds: 2));
+        expect(run.attempts, [0, 3, 13, 21]);
+      });
+    });
+
+    test('notices a network that came back during an attempt', () {
+      fakeAsync((async) {
+        final networks = FakeNetworks();
+        final attempts = <int>[];
+        final retry = LostConnectionRetry(networks.list);
+        void attempt() => attempts.add(async.elapsed.inSeconds);
+        retry.schedule(attempt);
+        async.elapse(const Duration(seconds: 3));
+        networks.addresses = wifi;
+        async.elapse(const Duration(seconds: 15));
+        retry.schedule(attempt);
+        async.elapse(const Duration(seconds: 2));
+        expect(attempts, [3, 20]);
+      });
+    });
+
+    test('an hour without a network costs an attempt a minute', () {
+      fakeAsync((async) {
+        // A VPN keeps its address, and is no network by itself.
+        final networks = FakeNetworks(vpn);
+        final run = failing(async, networks);
+        async.elapse(const Duration(hours: 1));
+        expect(run.attempts, isNot(contains(-1)));
+        expect(run.attempts.skip(3).take(4), [43, 103, 163, 223]);
+        expect(run.attempts, hasLength(lessThan(65)));
+        expect(networks.reads, inInclusiveRange(1700, 1801));
+
+        networks.addresses = {...vpn, ...wifi};
+        async.elapse(const Duration(seconds: 2));
+        expect(run.attempts.last, inInclusiveRange(3600, 3602));
+      });
+    });
+
+    test('a pause that was ended does not go on', () {
+      fakeAsync((async) {
+        final networks = FakeNetworks();
+        final run = failing(async, networks);
+        async.elapse(const Duration(seconds: 20));
+        run.retry.reset();
+        expect(async.pendingTimers, isEmpty);
+        final reads = networks.reads;
+        networks.addresses = wifi;
+        async.elapse(const Duration(minutes: 5));
+        expect(run.attempts, [0, 3, 13]);
+        expect(networks.reads, reads);
+      });
+    });
+
+    test('keeps the pauses when the networks cannot be read', () {
+      fakeAsync((async) {
+        final attempts = <int>[];
+        final retry = LostConnectionRetry(
+          () async => throw const SocketException('Failed listing interfaces'),
+        );
+        void attempt() {
+          attempts.add(async.elapsed.inSeconds);
+          if (!retry.schedule(attempt)) attempts.add(-1);
+        }
+
+        attempt();
+        async.elapse(const Duration(hours: 1));
+        expect(attempts, [0, 3, 13, 43, 103, -1]);
+      });
+    });
+
+    test('does not look for a network off screen', () {
+      final monitor = UserEngagementMonitor.instance;
+      final binding = TestWidgetsFlutterBinding.ensureInitialized();
+      addTearDown(() {
+        monitor.stop();
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      });
+      fakeAsync((async) {
+        monitor.start();
+        final networks = FakeNetworks();
+        failing(async, networks);
+        async.elapse(const Duration(seconds: 13));
+        final reads = networks.reads;
+        expect(reads, greaterThan(4));
+        binding
+          ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
+          ..handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        async.elapse(const Duration(seconds: 25));
+        expect(networks.reads, reads);
+      });
+    });
+  });
+}

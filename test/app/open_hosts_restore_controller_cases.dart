@@ -23,10 +23,12 @@ import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/app_review_demo_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/host_key_verification.dart';
+import 'package:monkeyssh/domain/services/lost_connection_retry.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../helpers/fake_networks.dart';
 import '../helpers/mocks.dart';
 
 class _TestAuthStateNotifier extends AuthStateNotifier {
@@ -535,6 +537,7 @@ void registerOpenHostsRestoreControllerTests() {
         SshConnectionCancellationToken? token,
       )?
       onConnect,
+      FakeNetworks? networks,
     }) {
       late _FakeActiveSessionsNotifier sessions;
       late _TestAuthStateNotifier auth;
@@ -552,6 +555,8 @@ void registerOpenHostsRestoreControllerTests() {
           activeSessionsProvider.overrideWith(
             () => sessions = _FakeActiveSessionsNotifier(onConnect: onConnect),
           ),
+          if (networks != null)
+            networkInterfacesProvider.overrideWithValue(networks.list),
         ],
       );
       final controller = container.read(openHostsRestoreControllerProvider);
@@ -1120,6 +1125,7 @@ void registerOpenHostsRestoreControllerTests() {
         )
         body, {
         SshConnectionResult result = unreachable,
+        FakeNetworks? networks,
       }) {
         fakeAsync((async) {
           final lab = _RestoreLab(async, db, hostRepo);
@@ -1130,6 +1136,7 @@ void registerOpenHostsRestoreControllerTests() {
               attempts.add(async.elapsed.inSeconds);
               return result;
             },
+            networks: networks,
           );
           async.elapse(Duration.zero);
           final id = run.sessions.simulateConnect(
@@ -1171,6 +1178,20 @@ void registerOpenHostsRestoreControllerTests() {
             isNull,
           );
         });
+      });
+
+      test('tries at once when there is a network again', () {
+        final networks = FakeNetworks();
+        retrying((async, host, attempts, run) {
+          async.elapse(const Duration(minutes: 5));
+          expect(attempts, [0, 3, 13, 43, 103, 163, 223, 283]);
+          networks.addresses = {'en0': '192.168.1.20'};
+          async.elapse(const Duration(seconds: 2));
+          expect(attempts, hasLength(9));
+          // Without a network it had not given up on the host. Now it does.
+          async.elapse(const Duration(minutes: 10));
+          expect(attempts, hasLength(13));
+        }, networks: networks);
       });
 
       test('pauses off screen and starts over on return', () {

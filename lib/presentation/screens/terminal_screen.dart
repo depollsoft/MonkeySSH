@@ -84,6 +84,7 @@ import '../../domain/services/host_notification_prefs_reader.dart';
 import '../../domain/services/kitty_clipboard_service.dart';
 import '../../domain/services/last_viewed_window_store.dart';
 import '../../domain/services/local_notification_service.dart';
+import '../../domain/services/lost_connection_retry.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart'
     show OrchestratorMcpHandshakeLease;
@@ -4504,7 +4505,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool Function()? initialShareCurrent,
     bool forceNew = false,
     bool showProgressDialog = false,
-    List<Duration> retryDelays = const [],
+    bool retryUnreachable = false,
   }) async {
     if (!mounted || _connectionCancelled) return;
     if (widget.initialProjectName != null && _selectedProject == null) {
@@ -4641,7 +4642,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       shouldForceNew = true;
     }
 
-    final pendingRetries = [...retryDelays];
+    final retry = retryUnreachable
+        ? LostConnectionRetry(ref.read(networkInterfacesProvider))
+        : null;
     while (true) {
       final monetizationState =
           ref.read(monetizationStateProvider).asData?.value ??
@@ -4687,14 +4690,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted || connectGeneration != _connectGeneration) return;
 
       if (!result.success || result.connectionId == null) {
-        if (result.unreachable && retryDelays.isNotEmpty) {
+        if (result.unreachable && retry != null) {
           if (_wasBackgrounded) {
             _reconnectOnReturn();
             return;
           }
-          if (pendingRetries.isNotEmpty) {
+          final isDue = Completer<void>();
+          if (retry.schedule(isDue.complete)) {
             _waitingConnectGeneration = connectGeneration;
-            await Future<void>.delayed(pendingRetries.removeAt(0));
+            await isDue.future;
             if (!isCurrentConnect()) return;
             _waitingConnectGeneration = null;
             continue;
@@ -15748,9 +15752,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         showProgressDialog: showProgressDialog,
         shareConnect: handoff?.connect,
         initialShareCurrent: handoff?.isCurrent,
-        retryDelays: showProgressDialog || handoff != null
-            ? const []
-            : lostConnectionRetryDelays,
+        retryUnreachable: !showProgressDialog && handoff == null,
       );
     } finally {
       if (!mounted) {

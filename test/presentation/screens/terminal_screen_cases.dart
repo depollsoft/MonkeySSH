@@ -79,6 +79,7 @@ import 'package:monkeyssh/domain/services/kitty_clipboard_protocol.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
 import 'package:monkeyssh/domain/services/last_viewed_window_store.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
+import 'package:monkeyssh/domain/services/lost_connection_retry.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
@@ -135,6 +136,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 import 'package:xterm/xterm.dart';
 
+import '../../helpers/fake_networks.dart';
 import '../../helpers/fake_wakelock_plus_platform.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart' show MockSSHSession;
@@ -29434,13 +29436,18 @@ void registerTerminalScreenTests({
       group('a connection that turns out dead after the app is back', () {
         /// Leaves the app and comes back, with the connection still listed.
         Future<_TestActiveSessionsNotifier> comeBack(
-          WidgetTester tester,
-        ) async {
+          WidgetTester tester, {
+          List<Override> overrides = const [],
+        }) async {
           // One made in setUp belongs to the real clock, so completing it would
           // not reach the session while the test pumps.
           shellDoneCompleter = Completer<void>();
           final sessions = _TestActiveSessionsNotifier(session);
-          await pumpScreen(tester, activeSessions: sessions);
+          await pumpScreen(
+            tester,
+            activeSessions: sessions,
+            overrides: overrides,
+          );
           await _settle(tester);
           sessions
             ..connectForceNewValues.clear()
@@ -29511,6 +29518,42 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(sessions.connectForceNewValues, hasLength(3));
           expect(find.byType(MonkeyTerminalView), findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('waits for a network and then tries at once', (
+          tester,
+        ) async {
+          final networks = FakeNetworks();
+          final sessions = await comeBack(
+            tester,
+            overrides: [
+              networkInterfacesProvider.overrideWithValue(networks.list),
+            ],
+          );
+          sessions.connectFailures.addAll([
+            for (var i = 0; i < 7; i++)
+              const SshConnectionResult(success: false, unreachable: true),
+          ]);
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          // Longer than the attempts go on where there is a network.
+          for (final seconds in [0, 3, 10, 30, 60, 60, 60]) {
+            await tester.pump(Duration(seconds: seconds));
+            await tester.pump();
+          }
+          expect(sessions.connectForceNewValues, hasLength(7));
+          expect(find.text('Cancel'), findsOneWidget);
+
+          networks.addresses = {'en0': '192.168.1.20'};
+          await tester.pump(const Duration(seconds: 2));
+          expect(sessions.connectForceNewValues, hasLength(8));
+          await _settle(tester);
+          expect(find.byType(MonkeyTerminalView), findsOneWidget);
+          final reads = networks.reads;
+          await tester.pump(const Duration(minutes: 1));
+          expect(networks.reads, reads);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
         testWidgets('a return during a pause starts over', (tester) async {

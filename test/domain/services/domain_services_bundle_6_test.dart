@@ -11,6 +11,7 @@ import 'agent_usage_parser_cases.dart';
 import 'background_ssh_service_cases.dart';
 import 'codex_active_session_metadata_cases.dart';
 import 'host_cli_launch_preferences_service_cases.dart';
+import 'lost_connection_retry_cases.dart';
 import 'monkeymux_login_shell_command_cases.dart';
 import 'official_agent_installers_cases.dart';
 import 'shell_completion_service_cases.dart';
@@ -31,6 +32,7 @@ void main() {
   registerDomainServicesBackgroundSshServiceTests();
   registerDomainServicesCodexActiveSessionMetadataTests();
   registerDomainServicesHostCliLaunchPreferencesServiceTests();
+  registerDomainServicesLostConnectionRetryTests();
   registerDomainServicesMonkeymuxLoginShellCommandTests();
   registerDomainServicesOfficialAgentInstallersTests();
   registerDomainServicesShellCompletionServiceTests();
