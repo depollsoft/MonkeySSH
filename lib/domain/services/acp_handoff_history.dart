@@ -23,7 +23,8 @@ const _maxEntries = 2000;
 /// note says that messages are missing.
 ///
 /// [current] is the chat as it is now. If the user starts over or goes back
-/// while the host is asked, the note is built from that.
+/// while the host is asked, the note is built from that, in what is left of
+/// [timeLimit].
 Future<AcpPendingHandoffContext?> loadAcpHandoffContext(
   AcpSessionState session, {
   required Future<String> Function(AcpJsonMap request)? request,
@@ -37,6 +38,7 @@ Future<AcpPendingHandoffContext?> loadAcpHandoffContext(
       (session.earlierMessages != AcpEarlierMessages.none ||
           session.timeline.overflowed)) {
     history.missingBefore = first;
+    final spent = Stopwatch()..start();
     if (request != null) {
       try {
         await history.load(request).timeout(timeLimit);
@@ -63,11 +65,12 @@ Future<AcpPendingHandoffContext?> loadAcpHandoffContext(
         (_startedOver(now) != startedOver ||
             now.timeline.source != session.timeline.source ||
             now.timeline.rewinds != session.timeline.rewinds)) {
+      final left = timeLimit - spent.elapsed;
       return loadAcpHandoffContext(
         now,
-        request: request,
+        request: left > Duration.zero ? request : null,
         current: current,
-        timeLimit: timeLimit,
+        timeLimit: left,
       );
     }
   }

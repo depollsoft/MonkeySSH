@@ -269,6 +269,25 @@ void main() {
     expect(itemsOf(note).last, 'Answer 34');
   });
 
+  test('gives a slow host no more time after that', () async {
+    final host = FakeHistoryHost(hasCursors: true);
+    final live = host.live(turns: 10);
+    var requests = 0;
+    final note = await loadAcpHandoffContext(
+      FakeHistoryHost.session(live.snapshot()),
+      request: (_) {
+        requests++;
+        FakeHistoryHost.apply(live, host.rewind(turns: 35));
+        return Completer<String>().future;
+      },
+      current: () => FakeHistoryHost.session(live.snapshot()),
+      timeLimit: const Duration(milliseconds: 100),
+    );
+    expect(requests, 1);
+    expect(itemsOf(note).take(2), ['Missing messages', 'Prompt 30']);
+    expect(itemsOf(note).last, 'Answer 34');
+  });
+
   test('has a command that ended after its page once', () async {
     final host = FakeHistoryHost();
     Map<String, Object?> command(String status) => {
