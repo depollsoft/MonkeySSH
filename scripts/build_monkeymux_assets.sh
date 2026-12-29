@@ -210,12 +210,15 @@ mkdir -p "$ASSET_DIR/bin"
 # see GO_EDITS in verify_monkeymux_assets.py. Go takes no overlay for files in
 # its module cache, where a downloaded toolchain lives. So these builds call that
 # toolchain directly and fill a module cache of their own from the usual one.
-go_env="$(cd "$REMOTE_DIR" && env GOENV=off GOTOOLCHAIN="$GO_TOOLCHAIN" go env GOROOT GOMODCACHE GOPROXY)"
+go_env="$(cd "$REMOTE_DIR" && env GOENV=off GOTOOLCHAIN="$GO_TOOLCHAIN" go env GOHOSTOS GOROOT GOMODCACHE GOPROXY)"
+# Elsewhere a backslash can be part of a name.
+[[ "$go_env" != windows* ]] || go_env="${go_env//\\//}"
 {
+  read -r _
   read -r go_root
   read -r go_mod_cache
   read -r go_proxy
-} <<<"${go_env//\\//}"
+} <<<"$go_env"
 go_files="$(python3 "$ROOT_DIR/scripts/verify_monkeymux_assets.py" overlay "$go_root" "$go_mod_cache" "$TMP_DIR")"
 
 build_target() {
