@@ -99,6 +99,9 @@ abstract final class SettingKeys {
   /// Show Pro account-usage rings on the active MonkeyMux agent icon.
   static const showUsageRings = 'show_usage_rings';
 
+  /// Float linked PR, issue, and file pills at the top of chats and terminals.
+  static const showLinkedArtifactPills = 'show_linked_artifact_pills';
+
   /// Auto-lock timeout in minutes.
   static const autoLockTimeout = 'auto_lock_timeout';
 
@@ -1117,6 +1120,13 @@ final portForwardBrowserLinksNotifierProvider = _booleanSettingsProvider(
 /// Provider for terminal shell completion popups with write capability.
 final shellCompletionsNotifierProvider = _booleanSettingsProvider(
   SettingKeys.shellCompletions,
+  defaultValue: true,
+);
+
+/// Provider controlling whether floating linked-artifact pills are displayed
+/// at the top of chats and terminals.
+final showLinkedArtifactPillsNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.showLinkedArtifactPills,
   defaultValue: true,
 );
 

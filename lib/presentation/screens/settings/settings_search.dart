@@ -280,6 +280,25 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       icon: Icons.system_update_alt_rounded,
       keywords: ['pro', 'updates', 'cli', 'version'],
     ),
+    const SettingsSearchEntry(
+      target: SettingsControl.linkedArtifactPills,
+      title: 'Linked artifact pills',
+      subtitle:
+          'Float PR, issue, and file pills at the top of chats and terminals',
+      category: SettingsCategory.agents,
+      icon: Icons.link_rounded,
+      keywords: [
+        'pr',
+        'pull request',
+        'issue',
+        'file',
+        'sftp',
+        'pills',
+        'floating',
+        'display',
+        'monkeymux',
+      ],
+    ),
     if (supportsChatEnterSends(defaultTargetPlatform))
       const SettingsSearchEntry(
         target: SettingsControl.chatEnterSends,

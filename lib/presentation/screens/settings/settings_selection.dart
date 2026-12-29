@@ -69,6 +69,9 @@ enum SettingsControl {
   /// Agent update indicators.
   agentUpdates,
 
+  /// Floating linked artifact pills.
+  linkedArtifactPills,
+
   /// Enter sends message.
   chatEnterSends,
 

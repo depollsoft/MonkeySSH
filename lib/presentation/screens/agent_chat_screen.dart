@@ -3793,7 +3793,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     bool showTopFloatingArtifacts = true,
   }) {
     final linkedArtifacts = _effectiveLinkedArtifacts;
+    final showArtifactPills = ref.watch(
+      showLinkedArtifactPillsNotifierProvider,
+    );
     final showsFloatingArtifacts =
+        showArtifactPills &&
         showTopFloatingArtifacts &&
         linkedArtifacts.isNotEmpty &&
         !_search.isOpen;

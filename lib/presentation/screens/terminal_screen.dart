@@ -2307,8 +2307,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: _showTmuxBar ? 'Hide tmux bar' : 'Show tmux bar',
           action: 'toggle_tmux_bar',
         ),
-      if (_isTmuxActive && _activeMuxBackend == RemoteMuxBackend.monkeyMux)
+      if (_isTmuxActive && _activeMuxBackend == RemoteMuxBackend.monkeyMux) ...[
+        _terminalOverflowCheckboxMenuItem(
+          context: context,
+          label: 'Linked artifact pills',
+          checked: ref.read(showLinkedArtifactPillsNotifierProvider),
+          action: 'toggle_linked_artifact_pills',
+        ),
         const AgentUsageRingsMenuItem(),
+      ],
       if (inputItems.isNotEmpty) ...[
         _terminalOverflowMenuDivider(context),
         TerminalMenuStyles.sectionHeader(context, 'input'),
@@ -10197,7 +10204,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     Widget terminalView, {
     required bool applyBottomSafeArea,
   }) {
+    final showArtifactPills = ref.watch(
+      showLinkedArtifactPillsNotifierProvider,
+    );
     final showsTerminalFloatingArtifacts =
+        showArtifactPills &&
         _activeNativeAcpSessionKey == null &&
         _nativeAcpLaunchState == null &&
         _activeWindowLinkedArtifacts.isNotEmpty &&
@@ -19722,6 +19733,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             _isTmuxSidebarExpanded = _stickySidebarExpanded;
           }
         });
+        break;
+      case 'toggle_linked_artifact_pills':
+        final notifier = ref.read(
+          showLinkedArtifactPillsNotifierProvider.notifier,
+        );
+        await notifier.setEnabled(
+          enabled: !ref.read(showLinkedArtifactPillsNotifierProvider),
+        );
         break;
       case 'toggle_tap_keyboard':
         final notifier = ref.read(tapToShowKeyboardNotifierProvider.notifier);
