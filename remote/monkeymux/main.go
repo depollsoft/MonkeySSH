@@ -10982,6 +10982,23 @@ func (s *muxServer) updateNativeAcpSessionID(windowID, bridgeID, sessionID strin
 	s.setNativeAcpSessionID(windowID, bridgeID, sessionID, true)
 }
 
+// setNativeAcpSessionIDLocked transitions w.nativeAcpSessionID under s.mu.
+// Switching away from an already-bound session clears session-scoped linked
+// artifacts so the previous conversation's links never leak into the new
+// session regardless of whether onSessionChange or a metadata refresh observes
+// the transition first.
+func (w *muxWindow) setNativeAcpSessionIDLocked(sessionID string) bool {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || w.nativeAcpSessionID == sessionID {
+		return false
+	}
+	if w.nativeAcpSessionID != "" {
+		w.linkedArtifacts = nil
+	}
+	w.nativeAcpSessionID = sessionID
+	return true
+}
+
 func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, overwrite bool) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" || windowID == "" || bridgeID == "" {
@@ -11002,9 +11019,8 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 	}
 	if window.nativeAcpSessionID != "" {
 		window.agentSessionTitle = ""
-		window.linkedArtifacts = nil
 	}
-	window.nativeAcpSessionID = sessionID
+	window.setNativeAcpSessionIDLocked(sessionID)
 	key, hasKey := makeWindowSessionKey(window.nativeAcpProviderID, sessionID)
 	if hasKey && window.worktreeOwnerKey != (sessionMetadataKey{}) && window.worktreeOwnerKey != key {
 		// Clear the previous session's live worktrees immediately before
@@ -19263,7 +19279,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		w.agentSessionID == boundSessionID && w.nativeAcpSessionID == knownNativeSessionID {
 		w.agentSessionTitle = sessionTitle
 		if nativeSessionID != "" {
-			w.nativeAcpSessionID = nativeSessionID
+			w.setNativeAcpSessionIDLocked(nativeSessionID)
 		}
 	}
 	if w.agentSessionID == "" && sessionID != "" && s.allowAgentSessionFallbackLocked(w, tool, sessionID) {
@@ -20968,8 +20984,7 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 			window.agentSessionTitle = title
 			changed = true
 		}
-		if nativeSessionID != "" && window.nativeAcpSessionID != nativeSessionID {
-			window.nativeAcpSessionID = nativeSessionID
+		if nativeSessionID != "" && window.setNativeAcpSessionIDLocked(nativeSessionID) {
 			changed = true
 		}
 		if !changed {

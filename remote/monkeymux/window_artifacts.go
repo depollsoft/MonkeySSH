@@ -577,6 +577,16 @@ func (s *muxServer) resolveArtifactTargetWindowLocked(
 	return w, nil
 }
 
+func artifactSessionMatchesWindowLocked(window *muxWindow, sessionID string) bool {
+	if sessionID == "" {
+		return true
+	}
+	if window.nativeAcpBridgeID != "" {
+		return window.nativeAcpSessionID == "" || window.nativeAcpSessionID == sessionID
+	}
+	return strings.TrimSpace(window.agentSessionID) == sessionID
+}
+
 func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot, windowLinkedArtifact, bool, error) {
 	if request.Artifact == nil {
 		return windowSnapshot{}, windowLinkedArtifact{}, false, errors.New("artifact payload is required")
@@ -606,11 +616,11 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		s.mu.Unlock()
 		return windowSnapshot{}, windowLinkedArtifact{}, false, err
 	}
+	if !artifactSessionMatchesWindowLocked(window, sessionID) {
+		s.mu.Unlock()
+		return windowSnapshot{}, windowLinkedArtifact{}, false, errors.New("artifact report does not match the window's active session")
+	}
 	if window.nativeAcpBridgeID != "" {
-		if sessionID != "" && window.nativeAcpSessionID != "" && window.nativeAcpSessionID != sessionID {
-			s.mu.Unlock()
-			return windowSnapshot{}, windowLinkedArtifact{}, false, errors.New("artifact report does not match the window's active session")
-		}
 		incoming.SessionID = firstNonEmptyString(sessionID, window.nativeAcpSessionID)
 	} else {
 		incoming.SessionID = ""
@@ -761,7 +771,7 @@ func (s *muxServer) removeWindowArtifact(request controlMessage) (windowSnapshot
 		s.mu.Unlock()
 		return windowSnapshot{}, false, err
 	}
-	if window.nativeAcpBridgeID != "" && sessionID != "" && window.nativeAcpSessionID != "" && window.nativeAcpSessionID != sessionID {
+	if !artifactSessionMatchesWindowLocked(window, sessionID) {
 		s.mu.Unlock()
 		return windowSnapshot{}, false, errors.New("artifact removal does not match the window's active session")
 	}

@@ -606,3 +606,99 @@ func TestReportArtifactPreservesExplicitRepoOnStatusOnlyUpdate(t *testing.T) {
 		t.Fatalf("unchanged repeat should be no-op: changed=%v err=%v", changed, err)
 	}
 }
+
+func TestNativeSessionTransitionClearsLinkedArtifacts(t *testing.T) {
+	w := &muxWindow{
+		id:                "@1",
+		nativeAcpBridgeID: "bridge-1",
+		linkedArtifacts: []windowLinkedArtifact{{
+			Kind: "pull_request",
+			URL:  "https://github.com/depollsoft/MonkeySSH/pull/482",
+		}},
+	}
+
+	// First-time binding (empty -> sess-a) preserves artifacts reported before
+	// the session ID arrived.
+	if !w.setNativeAcpSessionIDLocked("sess-a") {
+		t.Fatal("expected initial session binding to report change")
+	}
+	if len(w.linkedArtifacts) != 1 || w.nativeAcpSessionID != "sess-a" {
+		t.Fatalf("initial bind should keep artifacts: session=%q artifacts=%+v", w.nativeAcpSessionID, w.linkedArtifacts)
+	}
+
+	// Same-session update is a no-op.
+	if w.setNativeAcpSessionIDLocked("sess-a") {
+		t.Fatal("expected identical session binding to be a no-op")
+	}
+	if len(w.linkedArtifacts) != 1 {
+		t.Fatalf("same-session bind dropped artifacts: %+v", w.linkedArtifacts)
+	}
+
+	// Switching to a different session clears prior artifacts regardless of
+	// which refresh path observes the change first.
+	if !w.setNativeAcpSessionIDLocked("sess-b") {
+		t.Fatal("expected session transition to report change")
+	}
+	if w.nativeAcpSessionID != "sess-b" || len(w.linkedArtifacts) != 0 {
+		t.Fatalf("session switch leaked artifacts: session=%q artifacts=%+v", w.nativeAcpSessionID, w.linkedArtifacts)
+	}
+}
+
+func TestTerminalArtifactMutationsRejectMismatchedSessionID(t *testing.T) {
+	parentPR := windowLinkedArtifact{
+		Kind:   "pull_request",
+		URL:    "https://github.com/depollsoft/MonkeySSH/pull/482",
+		Status: "open",
+	}
+	s := &muxServer{
+		session: "work",
+		windows: []*muxWindow{{
+			id:              "@1",
+			index:           0,
+			agentSessionID:  "sess-parent",
+			linkedArtifacts: []windowLinkedArtifact{parentPR},
+		}},
+	}
+
+	// Stale Undo from a demoted fork's sheet must not attach artifacts to the
+	// parent's terminal.
+	if _, _, _, err := s.reportWindowArtifact(controlMessage{
+		WindowID:       "@1",
+		AgentSessionID: "sess-fork",
+		Artifact: &windowLinkedArtifact{
+			Kind:   "pull_request",
+			URL:    "https://github.com/depollsoft/MonkeySSH/pull/999",
+			Status: "open",
+		},
+	}); err == nil {
+		t.Fatal("expected terminal reportWindowArtifact to reject mismatched AgentSessionID")
+	}
+
+	// Stale Hide from a demoted fork's sheet must not remove the parent's artifact.
+	if _, _, err := s.removeWindowArtifact(controlMessage{
+		WindowID:       "@1",
+		AgentSessionID: "sess-fork",
+		ArtifactURL:    parentPR.URL,
+	}); err == nil {
+		t.Fatal("expected terminal removeWindowArtifact to reject mismatched AgentSessionID")
+	}
+	if len(s.windows[0].linkedArtifacts) != 1 {
+		t.Fatalf("parent artifact was modified by mismatched session: %+v", s.windows[0].linkedArtifacts)
+	}
+
+	// Matching session ID (e.g., sheet opened before same-session demotion) succeeds.
+	if _, removed, err := s.removeWindowArtifact(controlMessage{
+		WindowID:       "@1",
+		AgentSessionID: "sess-parent",
+		ArtifactURL:    parentPR.URL,
+	}); err != nil || !removed {
+		t.Fatalf("matching terminal AgentSessionID failed: removed=%v err=%v", removed, err)
+	}
+	if _, _, changed, err := s.reportWindowArtifact(controlMessage{
+		WindowID:       "@1",
+		AgentSessionID: "sess-parent",
+		Artifact:       &parentPR,
+	}); err != nil || !changed {
+		t.Fatalf("matching terminal restore failed: changed=%v err=%v", changed, err)
+	}
+}
