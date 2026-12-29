@@ -252,6 +252,23 @@ void main() {
     });
   });
 
+  test('leaves out what the user takes back while the host is asked', () async {
+    final host = FakeHistoryHost(hasCursors: true);
+    final live = host.live(turns: 10);
+    final note = await loadAcpHandoffContext(
+      FakeHistoryHost.session(live.snapshot()),
+      request: (request) {
+        if (host.pageRequests.length == 1 && request['op'] == 'page') {
+          FakeHistoryHost.apply(live, host.rewind(turns: 35));
+        }
+        return host.request(request);
+      },
+      current: () => FakeHistoryHost.session(live.snapshot()),
+    );
+    expect(note!.note, whole(host)!.note);
+    expect(itemsOf(note).last, 'Answer 34');
+  });
+
   test('has a command that ended after its page once', () async {
     final host = FakeHistoryHost();
     Map<String, Object?> command(String status) => {

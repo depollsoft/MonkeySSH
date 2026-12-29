@@ -22,8 +22,8 @@ const _maxEntries = 2000;
 /// Without [request], or when the host does not answer within [timeLimit], the
 /// note says that messages are missing.
 ///
-/// [current] is the chat as it is now. If the user starts over while the host
-/// is asked, the note is built from that.
+/// [current] is the chat as it is now. If the user starts over or goes back
+/// while the host is asked, the note is built from that.
 Future<AcpPendingHandoffContext?> loadAcpHandoffContext(
   AcpSessionState session, {
   required Future<String> Function(AcpJsonMap request)? request,
@@ -59,7 +59,10 @@ Future<AcpPendingHandoffContext?> loadAcpHandoffContext(
       },
     );
     final now = current?.call();
-    if (now != null && _startedOver(now) != startedOver) {
+    if (now != null &&
+        (_startedOver(now) != startedOver ||
+            now.timeline.source != session.timeline.source ||
+            now.timeline.rewinds != session.timeline.rewinds)) {
       return loadAcpHandoffContext(
         now,
         request: request,
