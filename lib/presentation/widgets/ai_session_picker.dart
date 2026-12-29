@@ -595,12 +595,6 @@ String _aiSessionWhenLabel(ToolSessionInfo session, {DateTime? now}) {
       : '$month ${local.day}, ${local.year}';
 }
 
-/// The session's title on one line, or null when the agent recorded none.
-String? _aiSessionTitle(ToolSessionInfo session) {
-  final collapsed = session.summary?.replaceAll(RegExp(r'\s+'), ' ').trim();
-  return collapsed == null || collapsed.isEmpty ? null : collapsed;
-}
-
 String _aiSessionShortId(ToolSessionInfo session) =>
     session.sessionId.length <= 8
     ? session.sessionId
@@ -619,7 +613,8 @@ String aiSessionSubtitle(ToolSessionInfo session) {
       acpCwdSummary(session.workingDirectory),
     _aiSessionWhenLabel(session),
   ].where((part) => part.isNotEmpty).toList();
-  if (_aiSessionTitle(session) == null && session.sessionId.isNotEmpty) {
+  if (singleLineSessionTitle(session.summary) == null &&
+      session.sessionId.isNotEmpty) {
     if (parts.isEmpty) return _aiSessionShortId(session);
     parts.add(_aiSessionShortId(session));
   }
@@ -1799,7 +1794,8 @@ class _AiSessionRow extends StatelessWidget {
       title,
       if (showTool) session.toolName,
       // The short id is all that tells two untitled sessions apart.
-      if (_aiSessionTitle(session) == null) _aiSessionShortId(session),
+      if (singleLineSessionTitle(session.summary) == null)
+        _aiSessionShortId(session),
       if (folder != null) 'in $folder',
       if (when.isNotEmpty) when,
       if (showArchiveBadge) 'archived',
@@ -1812,7 +1808,7 @@ class _AiSessionRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final sessionTitle = _aiSessionTitle(session);
+    final sessionTitle = singleLineSessionTitle(session.summary);
     final title = sessionTitle ?? 'Untitled session';
     final muted = colorScheme.onSurfaceVariant;
     final titleStyle = (theme.textTheme.bodyMedium ?? const TextStyle())

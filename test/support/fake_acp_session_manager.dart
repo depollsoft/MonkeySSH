@@ -872,6 +872,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     required int max,
     String? cwd,
     AcpSessionArchiveFilter? archived,
+    void Function()? onPageLimitReached,
     Duration timeout = const Duration(seconds: 8),
   }) async {
     storedSessionLists.add((max: max, cwd: cwd));

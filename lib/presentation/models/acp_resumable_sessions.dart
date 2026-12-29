@@ -9,6 +9,12 @@ import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 
+/// The full title as shown in the session picker, or null for untitled rows.
+String? singleLineSessionTitle(String? title) {
+  final collapsed = title?.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return collapsed == null || collapsed.isEmpty ? null : collapsed;
+}
+
 /// Whether an agent with [capabilities] can load one of its stored sessions
 /// into a running chat.
 bool acpAgentResumesStoredSessions(AcpAgentCapabilities capabilities) =>
@@ -547,6 +553,29 @@ final class AcpResumableSessionPickerConfig {
   /// Default session loader used when archive filtering is unavailable.
   final Stream<DiscoveredSessionsResult> Function(int maxSessions) loadSessions;
 
+  /// Looks beyond the picker's first screen for an exact ID or full title.
+  /// Wait for the final discovery snapshot before deciding a title is unique.
+  Future<List<ToolSessionInfo>> findResumeTargets(String target) async {
+    // Ask for an extra row so a capped file listing is detectable too.
+    const limit = AcpSessionManager.maxStoredSessions + 1;
+    final result = await loadSessions(limit).last;
+    final name = singleLineSessionTitle(target)?.toLowerCase();
+    final matches = <ToolSessionInfo>[];
+    for (final session in result.sessions) {
+      if (session.sessionId == target) return [session];
+      if (name != null &&
+          singleLineSessionTitle(session.summary)?.toLowerCase() == name) {
+        matches.add(session);
+      }
+    }
+    if (result.hasFailures ||
+        result.isIncomplete ||
+        result.sessions.length >= limit) {
+      throw StateError('Could not check all session names.');
+    }
+    return matches;
+  }
+
   /// Archive-aware session loader used when [supportsArchive] is true.
   final Stream<DiscoveredSessionsResult> Function(
     int maxSessions,
@@ -586,17 +615,19 @@ _loadResumableAcpSessionsWithSource({
       fallback != null &&
       (archived == null || archived == AcpSessionArchiveFilter.exclude);
   List<AcpSessionInfo>? listed;
+  var hitPageLimit = false;
   try {
     listed = await manager.listStoredSessions(
       key,
       max: max,
       cwd: cwd,
       archived: archived,
+      onPageLimitReached: () => hitPageLimit = true,
     );
   } on Object {
     if (!allowFallback) rethrow;
   }
-  if (listed != null && (listed.isNotEmpty || !allowFallback)) {
+  if (listed != null && (listed.isNotEmpty || hitPageLimit || !allowFallback)) {
     yield (
       result: DiscoveredSessionsResult(
         sessions: resumableSessionsFromAcp(
@@ -605,6 +636,7 @@ _loadResumableAcpSessionsWithSource({
           defaultArchived: archived == AcpSessionArchiveFilter.only,
         ),
         attemptedTools: [toolName],
+        incompleteTools: [if (hitPageLimit) toolName],
       ),
       fromAcp: true,
     );

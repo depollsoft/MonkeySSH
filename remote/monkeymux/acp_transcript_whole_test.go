@@ -196,11 +196,15 @@ func TestAcpWholeTranscriptKeepsThroughWhatIsNotConversation(t *testing.T) {
 		`{"sessionUpdate":"notice","title":"Heads up"}`,
 		`{"sessionUpdate":"prompt_suggestions_update","suggestions":[]}`,
 		`{"sessionUpdate":"usage_update","used":1,"size":2}`,
+		`{"sessionUpdate":"token_usage","model":"m","usage":{"totalTokens":3,"inputTokens":2,"outputTokens":1}}`,
 	} {
 		publishTranscriptTest(t, bridge, fmt.Sprintf(
 			`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":%s}}`, update))
 	}
 	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","method":"github.com/copilot/sessionEvent","params":{"sessionId":"root","type":"assistant.message_delta","data":{}}}`)
+	// A subagent's usage arrives on its own session.
+	publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
+	publishTranscriptTest(t, bridge, strings.Replace(sessionChunk("child", "3"), "agent_message_chunk", "token_usage", 1))
 	// Another session's loss is its own.
 	publishTranscriptTest(t, bridge, sessionChunk("other", strings.Repeat("x", acpTranscriptEntryMaxBytes)))
 	assertWhole(t, bridge, true)

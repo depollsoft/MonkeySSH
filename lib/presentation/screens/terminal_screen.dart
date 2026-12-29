@@ -1052,7 +1052,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       const <KeyboardToolbarSnippetFolder>[];
   bool _isNativeSelectionMode = false;
   bool _shellCompletionsEnabled = false;
-  int? _connectionId;
+  int? _currentConnectionId;
   int _connectGeneration = 0;
   double? _pinchBaseFontSize;
   double? _pinchFontSize;
@@ -1525,6 +1525,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   // Cache the notifier for use in dispose
   ActiveSessionsNotifier? _sessionsNotifier;
+  late final ConnectionViewers _openTerminals;
+  int? _claimedConnectionId;
+  VoidCallback? _releaseConnectionClaim;
   late final TmuxService _tmuxService;
   late final MonkeyMuxService _monkeyMuxService;
   late final MuxSessionEndHolds _muxSessionEndHolds;
@@ -1564,6 +1567,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   // when it resumes if the OS killed the socket.
   bool _wasBackgrounded = false;
   bool _connectionLostWhileBackgrounded = false;
+
+  /// The [_connectGeneration] that waits before it tries to reach the host
+  /// again.
+  int? _waitingConnectGeneration;
 
   /// Whether this screen's session ended through [_disconnect] rather than
   /// a dropped connection or an error.
@@ -2037,6 +2044,66 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ),
   ];
 
+  /// Rows for past commands and what they printed. They share a submenu unless
+  /// exporting is all there is.
+  List<Widget> _terminalOutputMenuItems({
+    required BuildContext context,
+    required bool isMobile,
+    required int commandMarkCount,
+  }) {
+    final hasDirectory = _workingDirectoryPath != null;
+    final items = <Widget>[
+      if (commandMarkCount > 0) ...[
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.terminal_rounded,
+          label: 'Last command',
+          action: 'last_command',
+        ),
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.view_list_rounded,
+          label: commandMarkCount == 1
+              ? 'Command blocks'
+              : 'Command blocks ($commandMarkCount)',
+          action: 'command_blocks',
+        ),
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.history_rounded,
+          label: commandMarkCount == 1
+              ? 'Previous command'
+              : 'Previous command ($commandMarkCount)',
+          action: 'previous_command',
+        ),
+        _terminalOverflowMenuDivider(context),
+      ],
+      if (hasDirectory)
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.folder_copy_outlined,
+          label: 'Copy current directory',
+          action: 'copy_working_directory',
+        ),
+      _terminalOverflowMenuItem(
+        context: context,
+        icon: terminalScrollbackExportIcon(defaultTargetPlatform),
+        label: 'Export scrollback',
+        action: 'export_scrollback',
+      ),
+    ];
+    if (commandMarkCount == 0 && !hasDirectory) return items;
+    return [
+      _terminalOverflowSubmenuButton(
+        context: context,
+        isMobile: isMobile,
+        icon: Icons.history_rounded,
+        label: 'History',
+        menuChildren: items,
+      ),
+    ];
+  }
+
   TmuxWindow? get _activeNativeAcpMuxWindow {
     final bridgeId = _activeNativeAcpSessionKey?.bridgeId.trim();
     if (bridgeId == null || bridgeId.isEmpty) return null;
@@ -2139,6 +2206,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Fork session',
           action: 'fork_chat',
         ),
+      _terminalOverflowMenuItem(
+        context: context,
+        icon: Icons.adaptive.share,
+        label: 'Export chat',
+        action: 'export_chat',
+      ),
     ];
     final sessionNeedsSignIn =
         sessionState != null &&
@@ -2213,12 +2286,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Model providers',
           action: 'model_providers_chat',
         ),
-      _terminalOverflowMenuItem(
-        context: context,
-        icon: Icons.adaptive.share,
-        label: 'Export chat',
-        action: 'export_chat',
-      ),
       if (totalLifecycleCount >= 2)
         _terminalOverflowSubmenuButton(
           context: context,
@@ -2247,6 +2314,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required bool hasTerminalInfo,
     required bool isMobile,
     required bool nativeAgentActive,
+    required bool isConnected,
   }) {
     final inputItems = <Widget>[
       if (!nativeAgentActive && isMobile)
@@ -2299,6 +2367,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         TerminalMenuStyles.sectionHeader(context, 'input'),
         ...inputItems,
       ],
+      _terminalOverflowMenuDivider(context),
+      TerminalMenuStyles.sectionHeader(context, 'agents'),
+      _terminalOverflowMenuItem(
+        context: context,
+        icon: Icons.edit_note_rounded,
+        label: 'Custom instructions',
+        action: 'custom_instructions',
+        enabled: isConnected,
+      ),
       if (reloadState.visible) ...[
         _terminalOverflowMenuDivider(context),
         TerminalMenuStyles.sectionHeader(context, 'recovery'),
@@ -2562,6 +2639,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _terminalAppThemeOverrideNotifier = ref.read(
       terminalAppThemeOverrideProvider.notifier,
     );
+    _openTerminals = ref.read(openTerminalsProvider);
     final terminalWakeLockService = ref.read(terminalWakeLockServiceProvider);
     _sessionController = TerminalSessionController(
       wakeLockService: terminalWakeLockService,
@@ -4377,6 +4455,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool Function()? initialShareCurrent,
     bool forceNew = false,
     bool showProgressDialog = false,
+    List<Duration> retryDelays = const [],
   }) async {
     if (!mounted || _connectionCancelled) return;
     if (widget.initialProjectName != null && _selectedProject == null) {
@@ -4513,6 +4592,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       shouldForceNew = true;
     }
 
+    final pendingRetries = [...retryDelays];
     while (true) {
       final monetizationState =
           ref.read(monetizationStateProvider).asData?.value ??
@@ -4558,6 +4638,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted || connectGeneration != _connectGeneration) return;
 
       if (!result.success || result.connectionId == null) {
+        if (result.unreachable && retryDelays.isNotEmpty) {
+          if (_wasBackgrounded) {
+            _reconnectOnReturn();
+            return;
+          }
+          if (pendingRetries.isNotEmpty) {
+            _waitingConnectGeneration = connectGeneration;
+            await Future<void>.delayed(pendingRetries.removeAt(0));
+            if (!isCurrentConnect()) return;
+            _waitingConnectGeneration = null;
+            continue;
+          }
+        }
         setState(() {
           _isConnecting = false;
           _connectionCancelled = result.cancelled;
@@ -14885,6 +14978,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _connectionLostWhileBackgrounded = !suppressAutomaticReconnect;
       return;
     }
+    if (mounted &&
+        !_isConnecting &&
+        !suppressAutomaticReconnect &&
+        (_sessionsNotifier?.wasLostWhileAway(connectionId) ?? false)) {
+      _reconnectAfterReturn();
+      return;
+    }
     if (_unconfirmedNotificationReuseConnectionId == connectionId &&
         !suppressAutomaticReconnect) {
       _unconfirmedNotificationReuseConnectionId = null;
@@ -14950,6 +15050,42 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
+  /// Ends the attempts to reconnect, as nobody is waiting for them. Coming back
+  /// to the app starts over.
+  void _reconnectOnReturn() {
+    _connectGeneration++;
+    _connectionLostWhileBackgrounded = true;
+    setState(() => _isConnecting = false);
+  }
+
+  /// Reconnects a terminal whose connection was lost while the app was away.
+  void _reconnectAfterReturn() {
+    if (widget.shareId == null || _shareHandoff?.isCurrent?.call() == true) {
+      _terminal.write('\r\n[reconnecting...]\r\n');
+    }
+    unawaited(_reconnect(showProgressDialog: false));
+  }
+
+  int? get _connectionId => _currentConnectionId;
+
+  /// Claims the connection for this screen. A lost one stays claimed while the
+  /// screen brings it back, so that it does not also come back without a shell.
+  set _connectionId(int? connectionId) {
+    _currentConnectionId = connectionId;
+    if (connectionId == null || connectionId == _claimedConnectionId) return;
+    final release = _releaseConnectionClaim;
+    _claimedConnectionId = connectionId;
+    _releaseConnectionClaim = _openTerminals.add(connectionId);
+    release?.call();
+  }
+
+  /// The user gave up on this terminal's connection, so it stays closed.
+  void _dismissLostConnection() {
+    if (_claimedConnectionId case final connectionId?) {
+      _sessionsNotifier?.dismissLostConnection(connectionId);
+    }
+  }
+
   void _prepareTerminalForLostConnection(SshSession? session) {
     _preserveNativeTargetForReconnect();
     _nativeAcpWindowRequestGeneration++;
@@ -15000,6 +15136,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         setState(() => _isConnecting = false);
       }
       _connectionLostWhileBackgrounded = true;
+    } else if (connectionId != null &&
+        !_isConnecting &&
+        (_sessionsNotifier?.isAway ?? false) &&
+        (previousSession?.isTransportClosed ?? false)) {
+      // The app is back, and the system had closed the socket meanwhile. The
+      // cleanup below reports the lost connection, which then reconnects.
     } else if (connectionId != null &&
         _unconfirmedNotificationReuseConnectionId == connectionId &&
         !_retriedNotificationReconnect) {
@@ -15076,6 +15218,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _disconnect() async {
     _connectGeneration++;
+    _dismissLostConnection();
     final connectionId = _connectionId;
     _connectionId = null;
     _unconfirmedNotificationReuseConnectionId = null;
@@ -15142,6 +15285,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     _connectionCancelled = true;
+    _dismissLostConnection();
     final token = _connectionAttempt;
     if (token != null) {
       token.cancel();
@@ -15217,6 +15361,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         showProgressDialog: showProgressDialog,
         shareConnect: handoff?.connect,
         initialShareCurrent: handoff?.isCurrent,
+        retryDelays: showProgressDialog || handoff != null
+            ? const []
+            : lostConnectionRetryDelays,
       );
     } finally {
       if (!mounted) {
@@ -15304,6 +15451,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // Invalidate any queued native window open so it cannot start later.
     _nativeAcpWindowRequestGeneration++;
     _cancelNativeAcpWindowOpen(abandon: true);
+    _releaseConnectionClaim?.call();
     _sessionController.dispose();
     _stopSharedClipboardSync();
     _stopTmuxForegroundVerification();
@@ -15354,6 +15502,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _restoreKeyboardAfterAppResume =
           _restoreKeyboardAfterAppResume || shouldRestoreKeyboard;
       _wasBackgrounded = true;
+      if (_waitingConnectGeneration == _connectGeneration &&
+          !_connectionCancelled) {
+        _reconnectOnReturn();
+      }
       _monkeyMuxResizeRedrawFollowUpTimer?.cancel();
       _monkeyMuxResizeRedrawFollowUpTimer = null;
       _stopSharedClipboardSync(leavingApp: true);
@@ -15397,11 +15549,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       if (_connectionLostWhileBackgrounded && mounted) {
         _connectionLostWhileBackgrounded = false;
-        if (widget.shareId == null ||
-            _shareHandoff?.isCurrent?.call() == true) {
-          _terminal.write('\r\n[reconnecting...]\r\n');
-        }
-        unawaited(_reconnect(showProgressDialog: false));
+        _reconnectAfterReturn();
       } else if (session != null &&
           _activeNativeAcpSessionKey == null &&
           _nativeAcpLaunchState == null) {
@@ -15837,30 +15985,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Find',
           action: 'find_in_scrollback',
         ),
-        if (commandMarkCount > 0) ...[
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.terminal_rounded,
-            label: 'Last command',
-            action: 'last_command',
-          ),
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.view_list_rounded,
-            label: commandMarkCount == 1
-                ? 'Command blocks'
-                : 'Command blocks ($commandMarkCount)',
-            action: 'command_blocks',
-          ),
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.history_rounded,
-            label: commandMarkCount == 1
-                ? 'Previous command'
-                : 'Previous command ($commandMarkCount)',
-            action: 'previous_command',
-          ),
-        ],
         _terminalOverflowMenuItem(
           context: context,
           icon: Icons.code_rounded,
@@ -15898,18 +16022,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 : 'Native selection',
             action: 'native_select',
           ),
-        if (_workingDirectoryPath != null)
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.folder_copy_outlined,
-            label: 'Copy current directory',
-            action: 'copy_working_directory',
-          ),
-        _terminalOverflowMenuItem(
+        ..._terminalOutputMenuItems(
           context: context,
-          icon: terminalScrollbackExportIcon(defaultTargetPlatform),
-          label: 'Export scrollback',
-          action: 'export_scrollback',
+          isMobile: isMobile,
+          commandMarkCount: commandMarkCount,
         ),
         _terminalOverflowMenuDivider(context),
       ],
@@ -15939,53 +16055,52 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             _connectionId != null &&
             connectionState == SshConnectionState.connected,
       ),
-      _terminalOverflowMenuItem(
+      _terminalOverflowSubmenuButton(
         context: context,
-        icon: Icons.edit_note_rounded,
-        label: 'Custom instructions',
-        action: 'custom_instructions',
-        enabled:
-            _connectionId != null &&
-            connectionState == SshConnectionState.connected,
+        isMobile: isMobile,
+        icon: Icons.lan_outlined,
+        label: 'Connection',
+        menuChildren: [
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.alt_route_rounded,
+            label: 'Port forwards',
+            action: 'port_forwards',
+            enabled:
+                _connectionId != null &&
+                connectionState == SshConnectionState.connected,
+          ),
+          if (isPortForwardBrowserSupported())
+            _terminalOverflowMenuItem(
+              context: context,
+              icon: Icons.open_in_browser_outlined,
+              label: 'Open forwarded browser',
+              action: 'open_port_forward_browser',
+            ),
+          if (_host == null || !isAppReviewDemoHost(_host!))
+            _terminalOverflowMenuItem(
+              context: context,
+              icon: Icons.key_outlined,
+              label: 'Install authorized key',
+              action: 'install_authorized_key',
+              enabled:
+                  _connectionId != null &&
+                  connectionState == SshConnectionState.connected,
+            ),
+          if (showsDeviceDebugAction)
+            _terminalOverflowSwitchMenuItem(
+              context: context,
+              icon: Icons.bug_report_outlined,
+              label: 'Device debugging',
+              value: deviceDebugController?.state.isActive ?? false,
+              loading: deviceDebugController?.state.isBusy ?? false,
+              action: 'toggle_device_debug',
+              enabled:
+                  deviceDebugController != null &&
+                  connectionState == SshConnectionState.connected,
+            ),
+        ],
       ),
-      _terminalOverflowMenuItem(
-        context: context,
-        icon: Icons.alt_route_rounded,
-        label: 'Port forwards',
-        action: 'port_forwards',
-        enabled:
-            _connectionId != null &&
-            connectionState == SshConnectionState.connected,
-      ),
-      if (isPortForwardBrowserSupported())
-        _terminalOverflowMenuItem(
-          context: context,
-          icon: Icons.open_in_browser_outlined,
-          label: 'Open forwarded browser',
-          action: 'open_port_forward_browser',
-        ),
-      if (_host == null || !isAppReviewDemoHost(_host!))
-        _terminalOverflowMenuItem(
-          context: context,
-          icon: Icons.key_outlined,
-          label: 'Install authorized key',
-          action: 'install_authorized_key',
-          enabled:
-              _connectionId != null &&
-              connectionState == SshConnectionState.connected,
-        ),
-      if (showsDeviceDebugAction)
-        _terminalOverflowSwitchMenuItem(
-          context: context,
-          icon: Icons.bug_report_outlined,
-          label: 'Device debugging',
-          value: deviceDebugController?.state.isActive ?? false,
-          loading: deviceDebugController?.state.isBusy ?? false,
-          action: 'toggle_device_debug',
-          enabled:
-              deviceDebugController != null &&
-              connectionState == SshConnectionState.connected,
-        ),
       _terminalOverflowMenuDivider(context),
       _terminalOverflowSubmenuButton(
         context: context,
@@ -15997,6 +16112,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           hasTerminalInfo: statusChips.isNotEmpty,
           isMobile: isMobile,
           nativeAgentActive: showsNativeAgent,
+          isConnected:
+              _connectionId != null &&
+              connectionState == SshConnectionState.connected,
         ),
       ),
       _terminalOverflowMenuDivider(context),

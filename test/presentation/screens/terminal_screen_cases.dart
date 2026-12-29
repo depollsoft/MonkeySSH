@@ -1238,6 +1238,10 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   onWaitForResumeLivenessProbe;
   final bool reuseExistingOnConnect;
   final disconnectedConnectionIds = <int>[];
+  final lostWhileAway = <int>{};
+
+  /// What the next attempts return before one succeeds.
+  final connectFailures = <SshConnectionResult>[];
   final connectForceNewValues = <bool>[];
   final projectNames = <String?>[];
   final automaticForwardHolds = <int>[];
@@ -1369,6 +1373,7 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
       resetLog: true,
     );
     await connectCompleter?.future;
+    if (connectFailures.isNotEmpty) return connectFailures.removeAt(0);
     disconnectedConnectionIds.remove(reconnectSession.connectionId);
     state = {
       ...state,
@@ -1421,7 +1426,14 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   Future<void> handleUnexpectedDisconnect(
     int connectionId, {
     required String message,
-  }) => disconnect(connectionId);
+  }) {
+    if (isAway) lostWhileAway.add(connectionId);
+    return disconnect(connectionId);
+  }
+
+  @override
+  bool wasLostWhileAway(int connectionId) =>
+      lostWhileAway.contains(connectionId);
 
   void dropSessionButKeepConnectedState(int connectionId) {
     if (!disconnectedConnectionIds.contains(connectionId)) {
@@ -4655,12 +4667,12 @@ void registerTerminalScreenTests({
           scrollController.jumpTo(scrollController.position.maxScrollExtent);
           await tester.pump();
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'History');
           await tester.tap(terminalMenuItemButton('Previous command (3)'));
           await _settle(tester);
           final firstOffset = scrollController.offset;
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'History');
           await tester.tap(terminalMenuItemButton('Previous command (3)'));
           await _settle(tester);
           final secondOffset = scrollController.offset;
@@ -5434,7 +5446,7 @@ void registerTerminalScreenTests({
           session.terminal!.write('\u001b]7;file://demo/workspace/app\u0007');
           await _settle(tester);
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Options');
           expect(terminalMenuItemButton('Custom instructions'), findsOneWidget);
 
           await tester.tap(terminalMenuItemButton('Custom instructions'));
@@ -5468,7 +5480,7 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(find.text('Saved "monkeymux.md"'), findsOneWidget);
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Options');
           await tester.tap(terminalMenuItemButton('Custom instructions'));
           await _settle(tester);
           await tester.tap(
@@ -5606,14 +5618,11 @@ void registerTerminalScreenTests({
           final changesTop = tester
               .getTopLeft(terminalMenuItemButton('Working tree changes'))
               .dy;
-          final forwardsTop = tester
-              .getTopLeft(terminalMenuItemButton('Port forwards'))
+          final agentsTop = tester
+              .getTopLeft(terminalMenuItemButton('Agent management'))
               .dy;
-          final browserTop = tester
-              .getTopLeft(terminalMenuItemButton('Open forwarded browser'))
-              .dy;
-          final keyInstallTop = tester
-              .getTopLeft(terminalMenuItemButton('Install authorized key'))
+          final connectionTop = tester
+              .getTopLeft(terminalSubmenuButton('Connection'))
               .dy;
           final optionsTop = tester
               .getTopLeft(terminalSubmenuButton('Options'))
@@ -5624,10 +5633,9 @@ void registerTerminalScreenTests({
 
           expect(findTop, lessThan(snippetsTop));
           expect(snippetsTop, lessThan(changesTop));
-          expect(changesTop, lessThan(forwardsTop));
-          expect(forwardsTop, lessThan(browserTop));
-          expect(browserTop, lessThan(keyInstallTop));
-          expect(keyInstallTop, lessThan(optionsTop));
+          expect(changesTop, lessThan(agentsTop));
+          expect(agentsTop, lessThan(connectionTop));
+          expect(connectionTop, lessThan(optionsTop));
           expect(optionsTop, lessThan(disconnectTop));
 
           // Disconnect uses the theme's destructive error foreground.
@@ -5646,6 +5654,29 @@ void registerTerminalScreenTests({
             theme.colorScheme.error,
           );
 
+          // Host tools wait in their submenus until one opens.
+          for (final (submenu, actions) in [
+            (
+              'Connection',
+              [
+                'Port forwards',
+                'Open forwarded browser',
+                'Install authorized key',
+              ],
+            ),
+          ]) {
+            for (final action in actions) {
+              expect(terminalMenuItemButton(action), findsNothing);
+            }
+            await tester.ensureVisible(terminalSubmenuButton(submenu));
+            await tester.pump();
+            await tester.tap(terminalSubmenuButton(submenu));
+            await _settle(tester);
+            for (final action in actions) {
+              expect(terminalMenuItemButton(action), findsOneWidget);
+            }
+          }
+
           // Options hosts display preferences including Change theme.
           await tester.ensureVisible(terminalSubmenuButton('Options'));
           await tester.pump();
@@ -5653,8 +5684,41 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(find.text('display'), findsOneWidget);
           expect(terminalMenuItemButton('Change theme'), findsOneWidget);
+          expect(terminalMenuItemButton('Custom instructions'), findsOneWidget);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets(
+        'terminal overflow groups history once there is more than export',
+        (tester) async {
+          await pumpScreen(tester);
+
+          await openTerminalOverflowMenu(tester);
+          expect(terminalSubmenuButton('History'), findsNothing);
+          expect(terminalMenuItemButton('Export scrollback'), findsOneWidget);
+          await openTerminalOverflowMenu(tester);
+          await _settle(tester);
+
+          session.terminal!.write('output\r\n');
+          session.debugHandlePrivateOsc('133', const ['C']);
+          session.terminal!.write('\u001b]7;file://demo/workspace\u0007');
+          await _settle(tester);
+
+          await openTerminalOverflowMenu(tester);
+          expect(terminalMenuItemButton('Export scrollback'), findsNothing);
+          await tester.tap(terminalSubmenuButton('History'));
+          await _settle(tester);
+          for (final action in [
+            'Last command',
+            'Command blocks',
+            'Previous command',
+            'Copy current directory',
+            'Export scrollback',
+          ]) {
+            expect(terminalMenuItemButton(action), findsOneWidget);
+          }
+        },
       );
 
       testWidgets('terminal overflow menu folds out paste actions', (
@@ -5683,7 +5747,7 @@ void registerTerminalScreenTests({
       ) async {
         await pumpScreen(tester);
 
-        await openTerminalOverflowMenu(tester);
+        await openTerminalOverflowSubmenu(tester, 'Connection');
         expect(terminalMenuItemButton('Port forwards'), findsOneWidget);
 
         await tester.tap(terminalMenuItemButton('Port forwards'));
@@ -5730,7 +5794,7 @@ void registerTerminalScreenTests({
             ],
           );
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Connection');
           final installItem = terminalMenuItemButton('Install authorized key');
           expect(installItem, findsOneWidget);
           await tester.ensureVisible(installItem);
@@ -5771,7 +5835,7 @@ void registerTerminalScreenTests({
         (tester) async {
           await pumpScreen(tester);
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Connection');
 
           final item = terminalMenuItemButton('Device debugging');
           expect(item, findsOneWidget);
@@ -5788,7 +5852,7 @@ void registerTerminalScreenTests({
       ) async {
         await pumpScreen(tester);
 
-        await openTerminalOverflowMenu(tester);
+        await openTerminalOverflowSubmenu(tester, 'Connection');
 
         expect(terminalMenuItemButton('Device debugging'), findsNothing);
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
@@ -5802,7 +5866,7 @@ void registerTerminalScreenTests({
           remoteAdbCommandRunner: _FakeRemoteAdbCommandRunner(),
         );
 
-        await openTerminalOverflowMenu(tester);
+        await openTerminalOverflowSubmenu(tester, 'Connection');
         await tester.tap(terminalMenuItemButton('Device debugging'));
         await _settle(tester);
 
@@ -5913,9 +5977,8 @@ void registerTerminalScreenTests({
           await tester.pump();
           await tester.pump();
 
-          await tester.tap(find.byIcon(Icons.more_vert));
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 300));
+          await openTerminalOverflowSubmenu(tester, 'Connection');
+          await _settle(tester);
           final browserItem = terminalMenuItemButton('Open forwarded browser');
           expect(browserItem, findsOneWidget);
 
@@ -29365,6 +29428,164 @@ void registerTerminalScreenTests({
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      group('a connection that turns out dead after the app is back', () {
+        /// Leaves the app and comes back, with the connection still listed.
+        Future<_TestActiveSessionsNotifier> comeBack(
+          WidgetTester tester,
+        ) async {
+          // One made in setUp belongs to the real clock, so completing it would
+          // not reach the session while the test pumps.
+          shellDoneCompleter = Completer<void>();
+          final sessions = _TestActiveSessionsNotifier(session);
+          await pumpScreen(tester, activeSessions: sessions);
+          await _settle(tester);
+          sessions
+            ..connectForceNewValues.clear()
+            ..isAway = true;
+          for (final state in [
+            AppLifecycleState.inactive,
+            AppLifecycleState.hidden,
+            AppLifecycleState.paused,
+            AppLifecycleState.hidden,
+            AppLifecycleState.inactive,
+            AppLifecycleState.resumed,
+          ]) {
+            tester.binding.handleAppLifecycleStateChanged(state);
+          }
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, isEmpty);
+          return sessions;
+        }
+
+        testWidgets('reconnects when the check drops it', (tester) async {
+          final sessions = await comeBack(tester);
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, [true]);
+          expect(find.text('Connection closed'), findsNothing);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('reconnects when its shell ends with it', (tester) async {
+          final sessions = await comeBack(tester);
+          when(() => sshClient.isClosed).thenReturn(true);
+          shellDoneCompleter.complete();
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, [true]);
+          expect(find.text('Connection closed'), findsNothing);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('stays closed when only its shell ended', (tester) async {
+          final sessions = await comeBack(tester);
+          when(() => sshClient.isClosed).thenReturn(false);
+          shellDoneCompleter.complete();
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, isEmpty);
+          expect(find.text('Connection closed'), findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('keeps trying until the network is there', (tester) async {
+          const unreachable = SshConnectionResult(
+            success: false,
+            error: 'Connection failed: Network is unreachable',
+            unreachable: true,
+          );
+          final sessions = await comeBack(tester);
+          sessions.connectFailures.addAll([unreachable, unreachable]);
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await tester.pump();
+          await tester.pump();
+          expect(sessions.connectForceNewValues, hasLength(1));
+          expect(find.text('Cancel'), findsOneWidget);
+          await tester.pump(const Duration(seconds: 3));
+          expect(sessions.connectForceNewValues, hasLength(2));
+          await tester.pump(const Duration(seconds: 10));
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, hasLength(3));
+          expect(find.byType(MonkeyTerminalView), findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('a return during a pause starts over', (tester) async {
+          const unreachable = SshConnectionResult(
+            success: false,
+            unreachable: true,
+          );
+          final sessions = await comeBack(tester);
+          sessions.connectFailures.addAll([
+            for (var i = 0; i < 7; i++) unreachable,
+          ]);
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          for (final seconds in [0, 3, 10, 30]) {
+            await tester.pump(Duration(seconds: seconds));
+            await tester.pump();
+          }
+          expect(sessions.connectForceNewValues, hasLength(4));
+
+          void go(List<AppLifecycleState> states) =>
+              states.forEach(tester.binding.handleAppLifecycleStateChanged);
+          go([
+            AppLifecycleState.inactive,
+            AppLifecycleState.hidden,
+            AppLifecycleState.paused,
+          ]);
+          await tester.pump(const Duration(seconds: 2));
+          expect(sessions.connectForceNewValues, hasLength(4));
+          go([
+            AppLifecycleState.hidden,
+            AppLifecycleState.inactive,
+            AppLifecycleState.resumed,
+          ]);
+          await tester.pump();
+          await tester.pump();
+          expect(sessions.connectForceNewValues, hasLength(5));
+          for (final seconds in [3, 10, 30]) {
+            await tester.pump(Duration(seconds: seconds));
+            await tester.pump();
+          }
+          expect(sessions.connectForceNewValues, hasLength(8));
+          await _settle(tester);
+          expect(find.byType(MonkeyTerminalView), findsOneWidget);
+          await tester.pump(const Duration(minutes: 1));
+          expect(sessions.connectForceNewValues, hasLength(8));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('Cancel ends the attempts and gives the connection up', (
+          tester,
+        ) async {
+          final sessions = await comeBack(tester);
+          final dismissed = <int>[];
+          sessions
+            ..addLifecycleListener((event) {
+              if (event is ActiveSessionLossDismissedEvent) {
+                dismissed.add(event.connectionId);
+              }
+            })
+            ..connectFailures.addAll([
+              for (var i = 0; i < 9; i++)
+                const SshConnectionResult(success: false, unreachable: true),
+            ]);
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await tester.pump();
+          await tester.pump();
+          await tester.tap(find.text('Cancel'));
+          await tester.pump(const Duration(minutes: 2));
+          expect(sessions.connectForceNewValues, hasLength(1));
+          expect(dismissed, [session.connectionId]);
+          expect(find.text('Connection Cancelled'), findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+      });
+
       testWidgets('reloads the active native chat after reconnecting', (
         tester,
       ) async {
@@ -30224,7 +30445,7 @@ void registerTerminalScreenTests({
             await tester.pump(const Duration(milliseconds: 300));
             expect(sessions.automaticForwardHolds, [host.id]);
             if (viaSheet) {
-              await openTerminalOverflowMenu(tester);
+              await openTerminalOverflowSubmenu(tester, 'Connection');
               await tester.tap(terminalMenuItemButton('Port forwards'));
               await _settle(tester);
               await tester.tap(
@@ -30288,7 +30509,7 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(milliseconds: 300));
           expect(activeSessions.automaticForwardHolds, [host.id]);
 
-          await openTerminalOverflowMenu(tester);
+          await openTerminalOverflowSubmenu(tester, 'Connection');
           await tester.tap(terminalMenuItemButton('Port forwards'));
           await _settle(tester);
           await tester.tap(
