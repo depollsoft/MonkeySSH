@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -83,6 +84,8 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		Name:                       window.name,
 		Pinned:                     window.pinned,
 		Cwd:                        window.cwd,
+		WorktreePath:               primaryWorktreePath(window.worktreePaths),
+		WorktreePaths:              slices.Clone(window.worktreePaths),
 		CurrentCommand:             window.currentCommandLocked(),
 		LaunchCommand:              window.launchCommand,
 		RestoreCommand:             window.restoreCommand,

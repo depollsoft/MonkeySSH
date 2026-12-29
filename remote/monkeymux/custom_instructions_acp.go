@@ -299,16 +299,14 @@ func (b *acpBridge) recordCustomInstructionsSessionLocked(sessionID string, stat
 	ci.sessions[sessionID] = state
 }
 
-// Environment-based providers read user/project files at subprocess startup,
-// before the bridge knows whether this session will receive MonkeyMux MCP.
-// Deliver only the built-in rule at setup or on the first prompt in that case.
-func acpSessionInstructions(cwd string, deliveredViaEnv, linkedArtifacts bool) customInstructionsBundle {
+func (b *acpBridge) resolveInstructionsBundle(cwd string, deliveredViaEnv bool) customInstructionsBundle {
 	env := osEnvironSlice()
 	var bundle customInstructionsBundle
 	if !deliveredViaEnv {
 		bundle = resolveCustomInstructions(cwd, env)
 	}
-	if linkedArtifacts {
+	if b.offersOrchestratorMcp() {
+		bundle = bundle.withBuiltinInstruction(orchestratorWorktreeSystemPrompt)
 		bundle = bundle.withLinkedArtifacts(env)
 	}
 	return bundle
@@ -329,7 +327,7 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 	initResult := b.initializeResult
 	bridgeCwd := b.cwd
 	b.mu.Unlock()
-	if deliveredViaEnv && !linkedArtifacts {
+	if deliveredViaEnv && !b.offersOrchestratorMcp() {
 		return raw
 	}
 
@@ -373,7 +371,7 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 	supportsSystemPrompt := acpInitializeSupportsSystemPrompt(initResult)
 	supportsAntigravity := !supportsSystemPrompt && acpInitializeSupportsAntigravitySystemPrompt(initResult)
 
-	bundle := acpSessionInstructions(cwd, deliveredViaEnv, linkedArtifacts)
+	bundle := b.resolveInstructionsBundle(cwd, deliveredViaEnv)
 	if !bundle.HasInstructions() {
 		// Even when no file exists right now, arm Tier 3 fallback on new/cold
 		// sessions for providers without systemPrompt capability so creating a
@@ -546,6 +544,9 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 	deliveredViaEnv := b.customInstructions.deliveredViaEnv
 	state, ok := b.customInstructions.sessions[sessionID]
 	b.mu.Unlock()
+	if deliveredViaEnv && !b.offersOrchestratorMcp() {
+		return raw
+	}
 	if !ok || (state.mode != acpCustomInstructionsPromptPending && state.mode != acpCustomInstructionsPromptDelivered) {
 		return raw
 	}
@@ -580,7 +581,7 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 		return raw
 	}
 
-	bundle := acpSessionInstructions(state.cwd, deliveredViaEnv, state.linkedArtifacts && b.offersOrchestratorMcp())
+	bundle := b.resolveInstructionsBundle(state.cwd, deliveredViaEnv)
 	if !bundle.HasInstructions() {
 		b.mu.Lock()
 		if cur, exists := b.customInstructions.sessions[sessionID]; exists && cur.mode == acpCustomInstructionsPromptPending {

@@ -1,3 +1,6 @@
+import 'package:async/async.dart';
+import 'package:collection/collection.dart';
+
 import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
@@ -5,6 +8,12 @@ import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
+
+/// The full title as shown in the session picker, or null for untitled rows.
+String? singleLineSessionTitle(String? title) {
+  final collapsed = title?.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return collapsed == null || collapsed.isEmpty ? null : collapsed;
+}
 
 /// Whether an agent with [capabilities] can load one of its stored sessions
 /// into a running chat.
@@ -181,6 +190,70 @@ DiscoveredSessionsResult mergeLiveAcpSessionsIntoDiscoveredResult(
     attemptedTools: <String>{...result.attemptedTools, ...liveTools},
     incompleteTools: result.incompleteTools,
   );
+}
+
+/// Streams each agent's latest snapshot as one recent-first list. A slow
+/// or unavailable agent must not hold up the others or erase their rows.
+Stream<DiscoveredSessionsResult> loadAgentSessions(
+  Map<String, AcpResumableSessionPickerConfig> agents, {
+  required String? toolName,
+  required int maxPerTool,
+  required AcpSessionArchiveFilter archiveFilter,
+}) {
+  Stream<DiscoveredSessionsResult> load(AcpResumableSessionPickerConfig agent) {
+    final loadFiltered = agent.loadSessionsWithArchiveFilter;
+    if (agent.supportsArchive && loadFiltered != null) {
+      return loadFiltered(maxPerTool, archiveFilter);
+    }
+    return agent.loadSessions(maxPerTool);
+  }
+
+  if (toolName != null) return load(agents[toolName]!);
+
+  final latest = <String, DiscoveredSessionsResult>{};
+  Stream<DiscoveredSessionsResult> snapshots(
+    String name,
+    AcpResumableSessionPickerConfig agent,
+  ) async* {
+    try {
+      await for (final result in load(agent)) {
+        yield result;
+      }
+    } on Object {
+      yield DiscoveredSessionsResult(
+        sessions: latest[name]?.sessions ?? const [],
+        attemptedTools: [name],
+        failedTools: [name],
+      );
+    }
+  }
+
+  return StreamGroup.merge([
+    for (final MapEntry(:key, :value) in agents.entries)
+      if (archiveFilter != AcpSessionArchiveFilter.only ||
+          value.supportsArchive)
+        snapshots(key, value).map((result) => (key, result)),
+  ]).map((update) {
+    latest[update.$1] = update.$2;
+    final results = latest.values;
+    // Stable sort preserves the agent's order for undated sessions.
+    final sessions = results.expand((result) => result.sessions).toList();
+    mergeSort(
+      sessions,
+      compare: (a, b) {
+        final aTime = a.lastActive;
+        final bTime = b.lastActive;
+        if (aTime == null) return bTime == null ? 0 : 1;
+        return bTime == null ? -1 : bTime.compareTo(aTime);
+      },
+    );
+    return DiscoveredSessionsResult(
+      sessions: sessions,
+      attemptedTools: results.expand((result) => result.attemptedTools),
+      failedTools: results.expand((result) => result.failedTools),
+      incompleteTools: results.expand((result) => result.incompleteTools),
+    );
+  });
 }
 
 /// Resolved data loaders and ACP actions for the recent-session picker sheet.
@@ -480,6 +553,29 @@ final class AcpResumableSessionPickerConfig {
   /// Default session loader used when archive filtering is unavailable.
   final Stream<DiscoveredSessionsResult> Function(int maxSessions) loadSessions;
 
+  /// Looks beyond the picker's first screen for an exact ID or full title.
+  /// Wait for the final discovery snapshot before deciding a title is unique.
+  Future<List<ToolSessionInfo>> findResumeTargets(String target) async {
+    // Ask for an extra row so a capped file listing is detectable too.
+    const limit = AcpSessionManager.maxStoredSessions + 1;
+    final result = await loadSessions(limit).last;
+    final name = singleLineSessionTitle(target)?.toLowerCase();
+    final matches = <ToolSessionInfo>[];
+    for (final session in result.sessions) {
+      if (session.sessionId == target) return [session];
+      if (name != null &&
+          singleLineSessionTitle(session.summary)?.toLowerCase() == name) {
+        matches.add(session);
+      }
+    }
+    if (result.hasFailures ||
+        result.isIncomplete ||
+        result.sessions.length >= limit) {
+      throw StateError('Could not check all session names.');
+    }
+    return matches;
+  }
+
   /// Archive-aware session loader used when [supportsArchive] is true.
   final Stream<DiscoveredSessionsResult> Function(
     int maxSessions,
@@ -519,17 +615,19 @@ _loadResumableAcpSessionsWithSource({
       fallback != null &&
       (archived == null || archived == AcpSessionArchiveFilter.exclude);
   List<AcpSessionInfo>? listed;
+  var hitPageLimit = false;
   try {
     listed = await manager.listStoredSessions(
       key,
       max: max,
       cwd: cwd,
       archived: archived,
+      onPageLimitReached: () => hitPageLimit = true,
     );
   } on Object {
     if (!allowFallback) rethrow;
   }
-  if (listed != null && (listed.isNotEmpty || !allowFallback)) {
+  if (listed != null && (listed.isNotEmpty || hitPageLimit || !allowFallback)) {
     yield (
       result: DiscoveredSessionsResult(
         sessions: resumableSessionsFromAcp(
@@ -538,6 +636,7 @@ _loadResumableAcpSessionsWithSource({
           defaultArchived: archived == AcpSessionArchiveFilter.only,
         ),
         attemptedTools: [toolName],
+        incompleteTools: [if (hitPageLimit) toolName],
       ),
       fromAcp: true,
     );

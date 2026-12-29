@@ -3929,6 +3929,8 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		b.handleOrchestratorWatchCommand(conn, message)
 	case acpOrchestratorSessionScopeCommand:
 		b.handleOrchestratorSessionScopeCommand(conn, message)
+	case acpOrchestratorResolveScopeCommand:
+		b.handleOrchestratorResolveScopeCommand(conn, message)
 	case orchestratorSetPolicyCommand, orchestratorReloadPolicyCommand:
 		b.handleOrchestratorSetPolicyCommand(conn, message)
 	case acpExpectClientCommand:

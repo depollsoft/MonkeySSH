@@ -11,6 +11,7 @@ import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_session_status_lookup.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
+import '../models/acp_resumable_sessions.dart';
 import 'acp_session_presentation.dart';
 import 'acp_session_status_badge.dart';
 import 'agent_tool_icon.dart';
@@ -28,7 +29,20 @@ class AiSessionProviderEntry {
     required this.hasFailure,
     required this.isLoading,
     this.tool,
-  });
+  }) : allAgents = false;
+
+  /// Shortcut to the combined list, independent of individual probe results.
+  const AiSessionProviderEntry.allAgents()
+    : allAgents = true,
+      toolName = 'All agents',
+      tool = null,
+      hasSessions = false,
+      wasAttempted = false,
+      hasFailure = false,
+      isLoading = false;
+
+  /// Whether tapping the row should open the picker without an agent filter.
+  final bool allAgents;
 
   /// Provider display name.
   final String toolName;
@@ -55,6 +69,7 @@ class AiSessionProviderEntry {
 
   /// Full status text for roomy list tiles.
   String get statusLabel {
+    if (allAgents) return 'Browse sessions by most recent activity';
     if (hasFailure) return 'Could not load recent sessions';
     if (hasSessions) return 'Recent sessions available';
     if (isLoading) return 'Loading recent sessions…';
@@ -118,6 +133,7 @@ class AiSessionProviderTile extends StatelessWidget {
       horizontalTitleGap: 12,
       minLeadingWidth: minLeadingWidth,
       leading: AgentToolIcon(
+        fallbackIcon: Icons.history,
         tool: provider.resolvedTool,
         toolName: provider.toolName,
         size: iconSize,
@@ -194,6 +210,7 @@ class AiSessionProviderList extends StatefulWidget {
     this.orderedTools,
     this.tools,
     this.initialMaxSessions = 6,
+    this.includeAllAgents = false,
     super.key,
   }) : assert(
          orderedTools != null || tools != null,
@@ -211,6 +228,9 @@ class AiSessionProviderList extends StatefulWidget {
 
   /// Builds each provider row.
   final AiSessionProviderEntryBuilder itemBuilder;
+
+  /// Offer a combined list when more than one agent is available.
+  final bool includeAllAgents;
 
   /// Initial number of sessions to request per provider row.
   final int initialMaxSessions;
@@ -485,6 +505,8 @@ class _AiSessionProviderListState extends State<AiSessionProviderList> {
   Widget build(BuildContext context) => Column(
     mainAxisSize: MainAxisSize.min,
     children: [
+      if (widget.includeAllAgents && _orderedTools.length > 1)
+        widget.itemBuilder(context, const AiSessionProviderEntry.allAgents()),
       for (final toolName in _orderedTools)
         RepaintBoundary(
           child: ValueListenableBuilder<AiSessionProviderEntry>(
@@ -506,7 +528,7 @@ class _AiSessionProviderListState extends State<AiSessionProviderList> {
 /// the session already open and cannot be picked. [longPressHint] is a short
 /// line telling the user what holding a row does; it only shows together with
 /// [onSessionLongPress]. With [querySessionStatus], rows the agent holds open
-/// are marked; see [AiSessionPickerSheet.querySessionStatus].
+/// are marked as open.
 Future<ToolSessionInfo?> showAiSessionPickerDialog({
   required BuildContext context,
   required String toolName,
@@ -525,30 +547,23 @@ Future<ToolSessionInfo?> showAiSessionPickerDialog({
   Future<AcpSessionError?> Function(ToolSessionInfo session)?
   onUnarchiveSession,
   bool Function(ToolSessionInfo session)? canArchiveSession,
-}) => showModalBottomSheet<ToolSessionInfo>(
-  context: context,
-  isScrollControlled: true,
-  showDragHandle: true,
-  useSafeArea: true,
-  requestFocus: terminalOverlayRouteRequestFocus(context),
-  builder: (context) => AiSessionPickerSheet(
-    toolName: toolName,
-    tool: tool,
-    loadSessions: loadSessions,
-    initialMaxSessions: initialMaxSessions,
-    sessionFetchStep: sessionFetchStep,
-    onSessionLongPress: onSessionLongPress,
-    longPressHint: longPressHint,
-    currentSessionId: currentSessionId,
-    title: title,
-    querySessionStatus: querySessionStatus,
-    supportsArchive: supportsArchive,
-    loadSessionsWithArchiveFilter: loadSessionsWithArchiveFilter,
-    onArchiveSession: onArchiveSession,
-    onUnarchiveSession: onUnarchiveSession,
-    canArchiveSession: canArchiveSession,
-  ),
-);
+}) => AiSessionPickerSheet(
+  toolName: toolName,
+  tool: tool,
+  loadSessions: loadSessions,
+  initialMaxSessions: initialMaxSessions,
+  sessionFetchStep: sessionFetchStep,
+  onSessionLongPress: onSessionLongPress,
+  longPressHint: longPressHint,
+  currentSessionId: currentSessionId,
+  title: title,
+  querySessionStatus: querySessionStatus,
+  supportsArchive: supportsArchive,
+  loadSessionsWithArchiveFilter: loadSessionsWithArchiveFilter,
+  onArchiveSession: onArchiveSession,
+  onUnarchiveSession: onUnarchiveSession,
+  canArchiveSession: canArchiveSession,
+).show(context);
 
 const _monthAbbreviations = <String>[
   'Jan',
@@ -580,12 +595,6 @@ String _aiSessionWhenLabel(ToolSessionInfo session, {DateTime? now}) {
       : '$month ${local.day}, ${local.year}';
 }
 
-/// The session's title on one line, or null when the agent recorded none.
-String? _aiSessionTitle(ToolSessionInfo session) {
-  final collapsed = session.summary?.replaceAll(RegExp(r'\s+'), ' ').trim();
-  return collapsed == null || collapsed.isEmpty ? null : collapsed;
-}
-
 String _aiSessionShortId(ToolSessionInfo session) =>
     session.sessionId.length <= 8
     ? session.sessionId
@@ -604,7 +613,8 @@ String aiSessionSubtitle(ToolSessionInfo session) {
       acpCwdSummary(session.workingDirectory),
     _aiSessionWhenLabel(session),
   ].where((part) => part.isNotEmpty).toList();
-  if (_aiSessionTitle(session) == null && session.sessionId.isNotEmpty) {
+  if (singleLineSessionTitle(session.summary) == null &&
+      session.sessionId.isNotEmpty) {
     if (parts.isEmpty) return _aiSessionShortId(session);
     parts.add(_aiSessionShortId(session));
   }
@@ -621,7 +631,8 @@ String _aiSessionRowKey(ToolSessionInfo session) =>
 /// the user is about to tap. Sessions the sheet has not shown yet are placed
 /// below every shown row that precedes them in [incoming]. Rows missing from
 /// [incoming] stay unless [prune] is set, because a partial emission can list
-/// fewer sessions than the one before it.
+/// fewer sessions than the one before it. Agents in [retain] did not finish
+/// their refresh, so keep their earlier rows even when pruning.
 ///
 /// `shifted` reports whether a row already on screen moved, meaning one was
 /// inserted above it or removed.
@@ -630,6 +641,7 @@ String _aiSessionRowKey(ToolSessionInfo session) =>
   List<ToolSessionInfo> shown,
   List<ToolSessionInfo> incoming, {
   required bool prune,
+  Set<String> retain = const {},
 }) {
   final incomingByKey = <String, ToolSessionInfo>{
     for (final session in incoming) _aiSessionRowKey(session): session,
@@ -640,7 +652,7 @@ String _aiSessionRowKey(ToolSessionInfo session) =>
     final fresh = incomingByKey[_aiSessionRowKey(session)];
     if (fresh != null) {
       rows.add(fresh);
-    } else if (prune) {
+    } else if (prune && !retain.contains(session.toolName)) {
       shifted = true;
     } else {
       rows.add(session);
@@ -668,36 +680,78 @@ String _aiSessionRowKey(ToolSessionInfo session) =>
   return (rows: rows, shifted: shifted && shown.isNotEmpty);
 }
 
-/// Sheet content for picking one of a provider's recent sessions.
+/// Sheet content for picking a recent session.
 class AiSessionPickerSheet extends StatefulWidget {
-  /// Creates a new [AiSessionPickerSheet].
-  const AiSessionPickerSheet({
-    required this.toolName,
-    required this.loadSessions,
+  /// Creates a picker confined to one agent, e.g. for in-place resume.
+  AiSessionPickerSheet({
+    required String toolName,
+    required AiSessionLoader loadSessions,
+    AgentLaunchTool? tool,
+    int initialMaxSessions = 12,
+    int sessionFetchStep = 12,
+    ValueChanged<ToolSessionInfo>? onSessionLongPress,
+    String? longPressHint,
+    String? currentSessionId,
+    String? title,
+    Future<AcpSessionStatus?> Function(String sessionId)? querySessionStatus,
+    bool supportsArchive = false,
+    AiSessionArchiveLoader? loadSessionsWithArchiveFilter,
+    Future<AcpSessionError?> Function(ToolSessionInfo session)?
+    onArchiveSession,
+    Future<AcpSessionError?> Function(ToolSessionInfo session)?
+    onUnarchiveSession,
+    bool Function(ToolSessionInfo session)? canArchiveSession,
+    Key? key,
+  }) : this.forAgents(
+         agents: {
+           toolName: AcpResumableSessionPickerConfig(
+             acpSession: null,
+             supportsArchive: supportsArchive,
+             querySessionStatus: querySessionStatus,
+             loadSessions: loadSessions,
+             loadSessionsWithArchiveFilter: loadSessionsWithArchiveFilter,
+             onArchiveSession: onArchiveSession,
+             onUnarchiveSession: onUnarchiveSession,
+             canArchiveSession: canArchiveSession,
+           ),
+         },
+         tool: tool,
+         initialMaxSessions: initialMaxSessions,
+         sessionFetchStep: sessionFetchStep,
+         onSessionLongPress: onSessionLongPress,
+         longPressHint: longPressHint,
+         currentToolName: toolName,
+         currentSessionId: currentSessionId,
+         title: title,
+         key: key,
+       );
+
+  /// Creates a picker with a filter for the available agents.
+  const AiSessionPickerSheet.forAgents({
+    required this.agents,
+    this.initialToolName,
     this.tool,
     this.initialMaxSessions = 12,
     this.sessionFetchStep = 12,
     this.onSessionLongPress,
     this.longPressHint,
+    this.currentToolName,
     this.currentSessionId,
     this.title,
-    this.querySessionStatus,
-    this.supportsArchive = false,
-    this.loadSessionsWithArchiveFilter,
-    this.onArchiveSession,
-    this.onUnarchiveSession,
-    this.canArchiveSession,
     super.key,
   });
 
-  /// Provider display name.
-  final String toolName;
+  /// Loaders and actions keyed by the tool name on each session.
+  final Map<String, AcpResumableSessionPickerConfig> agents;
 
-  /// Canonical agent tool for this provider, if known.
+  /// Agent shortcut used to enter the picker. Null shows all agents.
+  final String? initialToolName;
+
+  /// Agent owning [currentSessionId], which is only unique within an agent.
+  final String? currentToolName;
+
+  /// Canonical tool for a single-agent picker.
   final AgentLaunchTool? tool;
-
-  /// Loads recent sessions for the selected provider.
-  final AiSessionLoader loadSessions;
 
   /// Initial number of sessions to request.
   final int initialMaxSessions;
@@ -717,31 +771,16 @@ class AiSessionPickerSheet extends StatefulWidget {
   /// Header text. Defaults to "Resume" plus the tool name and "session".
   final String? title;
 
-  /// Asks the agent whether it holds a session open (unstable
-  /// `session/status`). Asked once per row that appears while the sheet is
-  /// open, a few at a time; rows answered `open` are marked.
-  final Future<AcpSessionStatus?> Function(String sessionId)?
-  querySessionStatus;
-
-  /// Whether the agent supports ACP session archiving (`session/archive`,
-  /// `session/unarchive`, and the `archived` filter on `session/list`).
-  final bool supportsArchive;
-
-  /// Loads sessions using the selected [AcpSessionArchiveFilter] when
-  /// [supportsArchive] is `true`.
-  final AiSessionArchiveLoader? loadSessionsWithArchiveFilter;
-
-  /// Archives a listed session when [supportsArchive] is `true`.
-  final Future<AcpSessionError?> Function(ToolSessionInfo session)?
-  onArchiveSession;
-
-  /// Unarchives a listed session when [supportsArchive] is `true`.
-  final Future<AcpSessionError?> Function(ToolSessionInfo session)?
-  onUnarchiveSession;
-
-  /// Optional predicate restricting which unarchived rows expose an archive
-  /// button (for example, hiding archive on the session backing this sheet).
-  final bool Function(ToolSessionInfo session)? canArchiveSession;
+  /// Presents this picker as a bottom sheet above the terminal keyboard.
+  Future<ToolSessionInfo?> show(BuildContext context) =>
+      showModalBottomSheet<ToolSessionInfo>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        useSafeArea: true,
+        requestFocus: terminalOverlayRouteRequestFocus(context),
+        builder: (_) => this,
+      );
 
   @override
   State<AiSessionPickerSheet> createState() => _AiSessionPickerSheetState();
@@ -766,13 +805,13 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
   StreamSubscription<DiscoveredSessionsResult>? _subscription;
   Timer? _shiftGuardTimer;
   List<ToolSessionInfo> _rows = const <ToolSessionInfo>[];
-  List<ToolSessionInfo>? _latest;
+  DiscoveredSessionsResult? _latest;
   String? _error;
   String? _actionError;
   var _incomplete = false;
   String _query = '';
   AcpSessionArchiveFilter _archiveFilter = AcpSessionArchiveFilter.exclude;
-  final Set<String> _busyArchiveSessionIds = <String>{};
+  final Set<String> _busyArchiveRows = <String>{};
   final Map<String, int> _pendingArchiveRefreshGenerations = <String, int>{};
   late int _maxSessions;
   int _loadGeneration = 0;
@@ -780,13 +819,23 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
   bool _canLoadMore = false;
   bool _showFilter = false;
   bool _rowsAwaitLayout = false;
-  AcpSessionStatusLookup? _statusLookup;
+  final _statusLookups = <String, AcpSessionStatusLookup>{};
+  String? _toolName;
+
+  bool get _supportsArchive => _toolName == null
+      ? widget.agents.values.any((agent) => agent.supportsArchive)
+      : widget.agents[_toolName]!.supportsArchive;
 
   @override
   void initState() {
     super.initState();
-    if (widget.querySessionStatus case final query?) {
-      _statusLookup = AcpSessionStatusLookup(query);
+    _toolName = widget.agents.length == 1
+        ? widget.agents.keys.single
+        : widget.initialToolName;
+    for (final agent in widget.agents.entries) {
+      if (agent.value.querySessionStatus case final query?) {
+        _statusLookups[agent.key] = AcpSessionStatusLookup(query);
+      }
     }
     _maxSessions = widget.initialMaxSessions;
     _scrollController.addListener(_maybeLoadMoreForScrollPosition);
@@ -799,19 +848,26 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
     _shiftGuardTimer?.cancel();
     _scrollController.dispose();
     _filterController.dispose();
-    _statusLookup?.dispose();
+    for (final lookup in _statusLookups.values) {
+      lookup.dispose();
+    }
     final previous = _subscription;
     _subscription = null;
     unawaited(previous?.cancel());
     super.dispose();
   }
 
-  Future<void> _loadSessions() async {
+  Future<void> _loadSessions({bool switchingAgent = false}) async {
     final loadGeneration = ++_loadGeneration;
     final previous = _subscription;
     _subscription = null;
-    await previous?.cancel();
-    if (!mounted || loadGeneration != _loadGeneration) return;
+    if (switchingAgent) {
+      // Switching agents should not wait for an unrelated remote list RPC.
+      unawaited(previous?.cancel());
+    } else {
+      await previous?.cancel();
+      if (!mounted || loadGeneration != _loadGeneration) return;
+    }
 
     setState(() {
       _isLoading = true;
@@ -821,15 +877,17 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
       _latest = null;
     });
 
-    final stream =
-        widget.supportsArchive && widget.loadSessionsWithArchiveFilter != null
-        ? widget.loadSessionsWithArchiveFilter!(_maxSessions, _archiveFilter)
-        : widget.loadSessions(_maxSessions);
+    final stream = loadAgentSessions(
+      widget.agents,
+      toolName: _toolName,
+      maxPerTool: _maxSessions,
+      archiveFilter: _archiveFilter,
+    );
     _subscription = stream.listen(
       (result) {
         if (!mounted || loadGeneration != _loadGeneration) return;
         setState(() {
-          _latest = result.sessions;
+          _latest = result;
           _error = result.failureMessage;
           _incomplete = result.isIncomplete;
           _applyRows(result.sessions, prune: false);
@@ -853,15 +911,15 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
         setState(() {
           // A failed refresh keeps what was already listed, and so does
           // one the host cut short: neither shows a session is gone.
-          if (latest != null && _error == null && !_incomplete) {
-            _applyRows(latest, prune: true);
+          if (latest != null) {
+            final retain = {...latest.failedTools, ...latest.incompleteTools};
+            _applyRows(latest.sessions, prune: true, retain: retain);
           }
           _pendingArchiveRefreshGenerations.removeWhere(
             (_, gen) => gen <= loadGeneration,
           );
           _isLoading = false;
-          _canLoadMore =
-              _error == null && (latest?.length ?? 0) >= _maxSessions;
+          _canLoadMore = latest != null && _hasFullPage(latest);
         });
         _subscription = null;
         // Until the new rows are laid out the scroll extent still
@@ -876,8 +934,29 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
     );
   }
 
-  void _applyRows(List<ToolSessionInfo> incoming, {required bool prune}) {
-    final merged = mergeAiSessionRows(_rows, incoming, prune: prune);
+  // Limits apply per agent. Two short histories do not make a full page.
+  bool _hasFullPage(DiscoveredSessionsResult result) {
+    final counts = <String, int>{};
+    for (final session in result.sessions) {
+      if (result.failedTools.contains(session.toolName)) continue;
+      final count = (counts[session.toolName] ?? 0) + 1;
+      if (count >= _maxSessions) return true;
+      counts[session.toolName] = count;
+    }
+    return false;
+  }
+
+  void _applyRows(
+    List<ToolSessionInfo> incoming, {
+    required bool prune,
+    Set<String> retain = const {},
+  }) {
+    final merged = mergeAiSessionRows(
+      _rows,
+      incoming,
+      prune: prune,
+      retain: retain,
+    );
     final hadRows = _rows.isNotEmpty;
     final shownBefore = [
       for (final session in _filteredRows()) _aiSessionRowKey(session),
@@ -950,14 +1029,27 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
     _setQuery('');
   }
 
-  bool _isArchiveMutationBusy(String sessionId) =>
-      _busyArchiveSessionIds.contains(sessionId) ||
-      _pendingArchiveRefreshGenerations.containsKey(sessionId);
+  bool _isArchiveMutationBusy(ToolSessionInfo session) =>
+      _busyArchiveRows.contains(_aiSessionRowKey(session)) ||
+      _pendingArchiveRefreshGenerations.containsKey(_aiSessionRowKey(session));
+
+  void _setAgent(String? toolName) {
+    if (toolName == _toolName) return;
+    _toolName = toolName;
+    if (!_supportsArchive) _archiveFilter = AcpSessionArchiveFilter.exclude;
+    _reloadFilter(switchingAgent: true);
+  }
 
   void _setArchiveFilter(AcpSessionArchiveFilter filter) {
     if (filter == _archiveFilter) return;
+    _archiveFilter = filter;
+    _reloadFilter();
+  }
+
+  void _reloadFilter({bool switchingAgent = false}) {
+    _shiftGuardTimer?.cancel();
+    _shiftGuardTimer = null;
     setState(() {
-      _archiveFilter = filter;
       _maxSessions = widget.initialMaxSessions;
       _rows = const <ToolSessionInfo>[];
       _latest = null;
@@ -967,18 +1059,20 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
       _canLoadMore = false;
       _pendingArchiveRefreshGenerations.clear();
     });
-    unawaited(_loadSessions());
+    unawaited(_loadSessions(switchingAgent: switchingAgent));
   }
 
   Future<void> _toggleArchive(ToolSessionInfo session) async {
     if (_shiftGuardTimer != null) return;
-    if (_isArchiveMutationBusy(session.sessionId)) return;
+    if (_isArchiveMutationBusy(session)) return;
+    final agent = widget.agents[session.toolName]!;
     final action = session.archived
-        ? widget.onUnarchiveSession
-        : widget.onArchiveSession;
+        ? agent.onUnarchiveSession
+        : agent.onArchiveSession;
+    final targetKey = _aiSessionRowKey(session);
     if (action == null) return;
     setState(() {
-      _busyArchiveSessionIds.add(session.sessionId);
+      _busyArchiveRows.add(targetKey);
       _actionError = null;
     });
     AcpSessionError? error;
@@ -995,13 +1089,16 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
     if (!mounted) return;
     if (error == null) {
       final nextArchived = !session.archived;
-      _statusLookup?.invalidate(session.sessionId);
+      _statusLookups[session.toolName]?.invalidate(session.sessionId);
+      if (_toolName != null && _toolName != session.toolName) {
+        setState(() => _busyArchiveRows.remove(targetKey));
+        return;
+      }
       final removedByFilter =
           (_archiveFilter == AcpSessionArchiveFilter.exclude && nextArchived) ||
           (_archiveFilter == AcpSessionArchiveFilter.only && !nextArchived);
       // Apply the confirmed mutation locally right away so even a failed
       // follow-up refresh cannot re-enable a row with stale archive state.
-      final targetKey = _aiSessionRowKey(session);
       var removedIndex = -1;
       final nextRows = <ToolSessionInfo>[];
       for (var i = 0; i < _rows.length; i++) {
@@ -1025,34 +1122,33 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
       unawaited(_loadSessions());
       setState(() {
         _rows = nextRows;
-        _busyArchiveSessionIds.remove(session.sessionId);
+        _busyArchiveRows.remove(targetKey);
         if (!removedByFilter) {
-          _pendingArchiveRefreshGenerations[session.sessionId] =
-              _loadGeneration;
+          _pendingArchiveRefreshGenerations[targetKey] = _loadGeneration;
         }
         _actionError = null;
       });
     } else {
       setState(() {
-        _busyArchiveSessionIds.remove(session.sessionId);
+        _busyArchiveRows.remove(targetKey);
         _actionError = error!.message;
       });
     }
   }
 
   bool _isCurrent(ToolSessionInfo session) =>
-      widget.currentSessionId != null &&
+      session.toolName == widget.currentToolName &&
       session.sessionId == widget.currentSessionId;
 
   void _pick(ToolSessionInfo session) {
-    if (_shiftGuardTimer != null || _isArchiveMutationBusy(session.sessionId)) {
+    if (_shiftGuardTimer != null || _isArchiveMutationBusy(session)) {
       return;
     }
     Navigator.of(context).pop(session);
   }
 
   void _hold(ToolSessionInfo session) {
-    if (_shiftGuardTimer != null || _isArchiveMutationBusy(session.sessionId)) {
+    if (_shiftGuardTimer != null || _isArchiveMutationBusy(session)) {
       return;
     }
     widget.onSessionLongPress!(session);
@@ -1153,7 +1249,8 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
                         ),
                         child: _buildHeader(theme),
                       ),
-                      if (widget.supportsArchive)
+                      if (widget.agents.length > 1) _buildAgentFilter(),
+                      if (_supportsArchive)
                         Padding(
                           padding: const EdgeInsets.fromLTRB(
                             FluttyTheme.spacingMd,
@@ -1212,7 +1309,9 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
             theme,
             safeBottom,
             refreshFailed
-                ? 'Couldn’t refresh. This list may be out of date.'
+                ? _toolName == null
+                      ? _error!
+                      : 'Couldn’t refresh. This list may be out of date.'
                 : 'The host answered slowly. Some sessions may be missing.',
             failed: refreshFailed,
           ),
@@ -1287,15 +1386,17 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
       );
     }
     final archivedOnly =
-        widget.supportsArchive &&
-        _archiveFilter == AcpSessionArchiveFilter.only;
+        _supportsArchive && _archiveFilter == AcpSessionArchiveFilter.only;
     return _buildFilling(
       bottomInset,
       BrandEmptyState(
         title: archivedOnly ? 'no archived sessions' : 'no sessions yet',
-        message: archivedOnly
-            ? '${widget.toolName} has no archived sessions here.'
-            : '${widget.toolName} has nothing to pick up here.',
+        message: switch ((_toolName, archivedOnly)) {
+          (null, true) => 'No agents have archived sessions here.',
+          (null, false) => 'No agents have sessions here yet.',
+          (final name?, true) => '$name has no archived sessions here.',
+          (final name?, false) => '$name has nothing to pick up here.',
+        },
         secondaryActions: [
           BrandEmptyAction(
             icon: Icons.refresh,
@@ -1357,20 +1458,22 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
           final session = rows[index];
           final isCurrent = _isCurrent(session);
           final rowKey = ValueKey<String>(_aiSessionRowKey(session));
+          final agent = widget.agents[session.toolName]!;
           final canToggleArchive =
-              widget.supportsArchive &&
+              agent.supportsArchive &&
               !isCurrent &&
               (session.archived
-                  ? widget.onUnarchiveSession != null
-                  : widget.onArchiveSession != null &&
-                        (widget.canArchiveSession?.call(session) ?? true));
-          final archiveBusy = _isArchiveMutationBusy(session.sessionId);
+                  ? agent.onUnarchiveSession != null
+                  : agent.onArchiveSession != null &&
+                        (agent.canArchiveSession?.call(session) ?? true));
+          final archiveBusy = _isArchiveMutationBusy(session);
           Widget row({required bool open, Key? key}) => _AiSessionRow(
             key: key,
             session: session,
             isCurrent: isCurrent,
             isOpen: open,
-            showArchiveBadge: widget.supportsArchive && session.archived,
+            showTool: _toolName == null,
+            showArchiveBadge: agent.supportsArchive && session.archived,
             archiveActionBusy: archiveBusy,
             onToggleArchive: canToggleArchive
                 ? () => unawaited(_toggleArchive(session))
@@ -1382,7 +1485,7 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
                 ? null
                 : () => hold(session),
           );
-          final lookup = _statusLookup;
+          final lookup = _statusLookups[session.toolName];
           // The open session is the current one; archived sessions are closed
           // by spec (`session/archive`) and must never display an open marker.
           if (lookup == null || isCurrent || session.archived) {
@@ -1398,6 +1501,23 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
       ),
     );
   }
+
+  Widget _buildAgentFilter() => SingleChildScrollView(
+    scrollDirection: Axis.horizontal,
+    padding: const EdgeInsets.symmetric(horizontal: FluttyTheme.spacingMd),
+    child: Row(
+      spacing: FluttyTheme.spacingSm,
+      children: [
+        for (final name in <String?>[null, ...widget.agents.keys])
+          ChoiceChip(
+            label: Text(name ?? 'All agents'),
+            labelPadding: const EdgeInsets.symmetric(horizontal: 4),
+            selected: name == _toolName,
+            onSelected: (_) => _setAgent(name),
+          ),
+      ],
+    ),
+  );
 
   Widget _buildArchiveFilter(ThemeData theme) =>
       SegmentedButton<AcpSessionArchiveFilter>(
@@ -1471,17 +1591,22 @@ class _AiSessionPickerSheetState extends State<AiSessionPickerSheet> {
     final colorScheme = theme.colorScheme;
     return Row(
       children: [
-        AgentToolIcon(
-          tool: widget.tool,
-          toolName: widget.toolName,
-          color: colorScheme.onSurfaceVariant,
-        ),
-        const SizedBox(width: 10),
+        if (widget.agents.length == 1) ...[
+          AgentToolIcon(
+            tool: widget.tool,
+            toolName: _toolName,
+            color: colorScheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 10),
+        ],
         Expanded(
           child: Semantics(
             header: true,
             child: Text(
-              widget.title ?? 'Resume ${widget.toolName} session',
+              widget.title ??
+                  (widget.agents.length == 1
+                      ? 'Resume $_toolName session'
+                      : 'Resume session'),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: FluttyTheme.displayMono(
@@ -1627,6 +1752,7 @@ class _AiSessionRow extends StatelessWidget {
     required this.titleLines,
     required this.onTap,
     required this.onLongPress,
+    this.showTool = false,
     this.isOpen = false,
     this.showArchiveBadge = false,
     this.archiveActionBusy = false,
@@ -1639,6 +1765,7 @@ class _AiSessionRow extends StatelessWidget {
 
   final ToolSessionInfo session;
   final bool isCurrent;
+  final bool showTool;
 
   /// Whether the agent holds this session open.
   final bool isOpen;
@@ -1665,8 +1792,10 @@ class _AiSessionRow extends StatelessWidget {
     final when = _aiSessionWhenLabel(session);
     return [
       title,
+      if (showTool) session.toolName,
       // The short id is all that tells two untitled sessions apart.
-      if (_aiSessionTitle(session) == null) _aiSessionShortId(session),
+      if (singleLineSessionTitle(session.summary) == null)
+        _aiSessionShortId(session),
       if (folder != null) 'in $folder',
       if (when.isNotEmpty) when,
       if (showArchiveBadge) 'archived',
@@ -1679,7 +1808,7 @@ class _AiSessionRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final sessionTitle = _aiSessionTitle(session);
+    final sessionTitle = singleLineSessionTitle(session.summary);
     final title = sessionTitle ?? 'Untitled session';
     final muted = colorScheme.onSurfaceVariant;
     final titleStyle = (theme.textTheme.bodyMedium ?? const TextStyle())
@@ -1700,10 +1829,12 @@ class _AiSessionRow extends StatelessWidget {
     // Large text leaves no room for a label beside the title.
     final trailingMarker = textScaler.scale(12) <= 16;
     final hasArchiveAction = onToggleArchive != null || archiveActionBusy;
+    final subtitle = aiSessionSubtitle(session);
     final subtitleParts = <String>[
+      if (showTool && subtitle != session.toolName) session.toolName,
       if (isCurrent && !trailingMarker) 'current',
       if (showArchiveBadge && !trailingMarker) 'archived',
-      aiSessionSubtitle(session),
+      subtitle,
     ];
 
     final content = Semantics(
@@ -1732,6 +1863,10 @@ class _AiSessionRow extends StatelessWidget {
               ),
               child: Row(
                 children: [
+                  if (showTool) ...[
+                    AgentToolIcon(tool: session.tool, color: muted),
+                    const SizedBox(width: 12),
+                  ],
                   Expanded(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,

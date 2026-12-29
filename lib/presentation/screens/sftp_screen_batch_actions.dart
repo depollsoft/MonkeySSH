@@ -323,21 +323,11 @@ extension _SftpScreenBatchActions on _SftpScreenState {
     _beginBatch(progress);
     final SftpBatchReport report;
     try {
-      report = await runSftpBatch<RemoteFileSelection>(
-        items: files,
-        nameOf: (file) => file.displayName,
+      report = await deleteSftpFiles(
+        sftp: sftp,
+        files: files,
         progress: progress,
-        width: sftpBatchWidth,
-        run: (file, _) async {
-          try {
-            await sftp.remove(file.remotePath);
-          } on Object catch (error) {
-            // Cancel cannot retract a request already sent to the server.
-            // Keep its error visible instead of marking it as unattempted.
-            if (!progress.cancelRequested) rethrow;
-            throw SftpBatchItemFailure(describeSftpBatchError(error));
-          }
-        },
+        width: _batchWidth,
       );
     } finally {
       _endBatch(progress);
@@ -386,6 +376,7 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         files: files,
         destination: destination,
         progress: progress,
+        width: _batchWidth,
       );
     } finally {
       _endBatch(progress);
@@ -458,6 +449,7 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         nameOf: resultNameOf,
         folder: stagingFolder,
         progress: activeProgress!,
+        width: _batchWidth,
       );
       if (report.firstError case final error?) {
         unawaited(
@@ -727,7 +719,14 @@ extension _SftpScreenBatchActions on _SftpScreenState {
     }
   }
 
+  /// Asks less of a server at once after it stopped answering. It may be the
+  /// kind that breaks off when it has too many files open.
+  void _adjustBatchWidth(SftpBatchReport report) {
+    if (report.unanswered) _batchWidth = math.max(1, _batchWidth ~/ 2);
+  }
+
   void _logBatch(String action, SftpBatchReport report) {
+    _adjustBatchWidth(report);
     DiagnosticsLogService.instance.info(
       'sftp.batch',
       action,

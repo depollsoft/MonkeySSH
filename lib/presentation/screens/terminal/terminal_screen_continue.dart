@@ -236,6 +236,7 @@ extension _TerminalContinuation on _TerminalScreenState {
         ref,
         launch: (replace) => manager.reconnectSession(
           hostId: key.hostId,
+          connectionId: session.connectionId,
           providerId: key.providerId,
           bridgeId: key.bridgeId,
           acpSessionId: key.acpSessionId,
@@ -285,9 +286,15 @@ extension _TerminalContinuation on _TerminalScreenState {
       return false;
     }
     _continuationChatLease = lease;
-    return _continuationCurrent &&
-        ref.read(lastSessionProvider) == target &&
-        _ownsChatLease(key);
+    if (!_continuationCurrent ||
+        ref.read(lastSessionProvider) != target ||
+        !_ownsChatLease(key)) {
+      return false;
+    }
+    if (target.window != null) {
+      manager.bindWindowConnection(key, session.connectionId);
+    }
+    return true;
   }
 
   bool _ownsChatLease(AcpSessionKey key) =>

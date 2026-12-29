@@ -123,6 +123,63 @@ void registerDomainServicesSftpListingTests() {
       }
     });
 
+    test('has the names behind a wrong end', () {
+      fakeAsync((async) {
+        final server = SftpFolderServer(
+          sftpFolder(10000),
+          habit: SftpServerHabit.endsWhenBusy,
+        );
+        expect(_list(async, server).names, hasLength(10002));
+        server.expectNothingLeft(async);
+      });
+    });
+
+    for (final parallel in [null, true, false]) {
+      test('has the names behind an empty batch (parallel: $parallel)', () {
+        fakeAsync((async) {
+          final server = SftpFolderServer(
+            sftpFolder(10000),
+            habit: SftpServerHabit.emptyBatch,
+            connection: SftpServerTraits()..parallelReaddir = parallel,
+          );
+          final names = _list(async, server).names;
+          expect(names, hasLength(10002 - 100));
+          expect(names, _oneByOne(async, server));
+          server.expectNothingLeft(async);
+        });
+      });
+    }
+
+    test('has the names behind an empty batch that overtakes the others', () {
+      fakeAsync((async) {
+        var replies = 0;
+        final server =
+            SftpFolderServer(
+                sftpFolder(10000),
+                habit: SftpServerHabit.emptyBatch,
+                detour: () => _roundTrip * (++replies == 8 ? 0 : 1),
+              )
+              // The last of the first eight requests.
+              ..emptyBatch = 7;
+        expect(_list(async, server).names, hasLength(10002 - 100));
+        server.expectNothingLeft(async);
+      });
+    });
+
+    for (final parallel in [null, false]) {
+      test('reports an error behind an empty batch (parallel: $parallel)', () {
+        fakeAsync((async) {
+          final server = SftpFolderServer(
+            sftpFolder(1000),
+            habit: SftpServerHabit.failsBehindEmptyBatch,
+            connection: SftpServerTraits()..parallelReaddir = parallel,
+          );
+          expect(_list(async, server).error, isA<SftpStatusError>());
+          server.expectNothingLeft(async);
+        });
+      });
+    }
+
     test('tells names apart that differ in bytes that are not UTF-8', () {
       fakeAsync((async) {
         final server = SftpFolderServer([
@@ -143,7 +200,9 @@ void registerDomainServicesSftpListingTests() {
     ]) {
       test('asks one by one for good when the server ${habit.name}', () {
         fakeAsync((async) {
-          final connection = SftpServerTraits();
+          final connection = SftpServerTraits(
+            ping: SftpFolderServer.answerPing,
+          );
           final server = SftpFolderServer(
             sftpFolder(1000),
             habit: habit,
@@ -259,9 +318,53 @@ void registerDomainServicesSftpListingTests() {
       });
     });
 
+    test('asks ahead again after a lost link', () {
+      fakeAsync((async) {
+        final server = SftpFolderServer(sftpFolder(1000));
+        Timer(const Duration(milliseconds: 1150), () => server.linkLost = true);
+        Timer(const Duration(seconds: 30), () => server.linkLost = false);
+        expect(_list(async, server).error, isA<TimeoutException>());
+        expect(_list(async, server).took, _roundTrip * 3);
+      });
+    });
+
+    test('asks ahead again when EOF overtakes a lost page', () {
+      fakeAsync((async) {
+        final server = SftpFolderServer(sftpFolder(300));
+        server.detour = () =>
+            server.readdirs == 1 ? _roundTrip * 5 : Duration.zero;
+        // EOF arrives after the handshake and two trips. Lose the first page
+        // and the probes, then recover before the one-by-one retry.
+        Timer(const Duration(milliseconds: 1250), () => server.linkLost = true);
+        Timer(const Duration(seconds: 4), () => server.linkLost = false);
+        expect(_list(async, server).names, hasLength(302));
+        expect(server.opened, 2);
+        server.mostAtOnce = 0;
+        expect(_list(async, server).names, hasLength(302));
+        expect(server.mostAtOnce, greaterThan(1));
+        server.expectNothingLeft(async);
+      });
+    });
+
+    test('asks ahead again after a slow link was lost', () {
+      fakeAsync((async) {
+        final server = SftpFolderServer(
+          sftpFolder(1000),
+          // Slow enough for a ping between two replies.
+          pageCost: const Duration(milliseconds: 1200),
+        );
+        Timer(const Duration(milliseconds: 3700), () => server.linkLost = true);
+        Timer(const Duration(seconds: 60), () => server.linkLost = false);
+        expect(_list(async, server).error, isA<TimeoutException>());
+        server.mostAtOnce = 0;
+        expect(_list(async, server).names, hasLength(1002));
+        expect(server.mostAtOnce, greaterThan(1));
+      });
+    });
+
     test('recovers from a server that hangs when asked ahead', () {
       fakeAsync((async) {
-        final connection = SftpServerTraits();
+        final connection = SftpServerTraits(ping: SftpFolderServer.answerPing);
         SftpFolderServer server() => SftpFolderServer(
           sftpFolder(1000),
           habit: SftpServerHabit.hangs,
@@ -390,6 +493,28 @@ void registerDomainServicesSftpListingTests() {
         });
       });
     }
+
+    test(
+      'does not ask again after an empty batch when the folder was left',
+      () {
+        fakeAsync((async) {
+          final server = SftpFolderServer(
+            sftpFolder(1000),
+            habit: SftpServerHabit.emptyBatch,
+            connection: SftpServerTraits()..parallelReaddir = false,
+          );
+          final left = clock.now().add(const Duration(milliseconds: 1250));
+          final outcome = _list(
+            async,
+            server,
+            stillWanted: () => clock.now().isBefore(left),
+          );
+          expect(outcome.error, isA<SftpAbortError>());
+          expect(server.readdirs, 2);
+          server.expectNothingLeft(async);
+        });
+      },
+    );
 
     test('fails once when the connection closes, and leaves no late error', () {
       fakeAsync((async) {

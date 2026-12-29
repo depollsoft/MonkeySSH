@@ -125,6 +125,7 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
     required int hostId,
     required String providerId,
     required String cwd,
+    int? connectionId,
     MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     AcpLaunchCommand? launchCommandOverride,
@@ -139,6 +140,7 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
   }) async {
     await startGate?.future;
     return super.startNewSession(
+      connectionId: connectionId,
       stillWanted: stillWanted,
       hostId: hostId,
       providerId: providerId,
@@ -181,6 +183,7 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
   AgentLaunchPreset? preset,
   Error? presetError,
   int? initialHostId = 1,
+  int? connectionId,
   String? initialProviderId = AcpBuiltinProviderIds.copilotCli,
   String? initialWorkingDirectory,
   bool lockHost = false,
@@ -259,6 +262,7 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
                             returned = (await showAcpNewSessionSheet(
                               context,
                               initialHostId: initialHostId,
+                              connectionId: connectionId,
                               initialProviderId: initialProviderId,
                               initialWorkingDirectory: initialWorkingDirectory,
                               lockHost: lockHost,
@@ -287,6 +291,7 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
                       returned = (await showAcpNewSessionSheet(
                         context,
                         initialHostId: initialHostId,
+                        connectionId: connectionId,
                         initialProviderId: initialProviderId,
                         initialWorkingDirectory: initialWorkingDirectory,
                         lockHost: lockHost,
@@ -603,6 +608,49 @@ void main() {
       '/Users/demo/.local/bin/cursor-agent',
     );
     expect(manager.startLaunchOverrides.single?.arguments, ['acp']);
+  });
+
+  testWidgets('terminal picker launches on the originating connection', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager();
+    final session = _cursorSession();
+    await _pumpAndLaunch(
+      tester,
+      manager,
+      initialProviderId: AcpBuiltinProviderIds.cursorAgent,
+      activeSession: session,
+      connectionId: session.connectionId,
+      lockHost: true,
+    );
+    expect(manager.startConnectionIds, [session.connectionId]);
+  });
+
+  testWidgets('terminal picker cancels if the workspace changed', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager();
+    final session = _cursorSession()..remoteMuxSessionName = 'work';
+    await _pumpAndLaunch(
+      tester,
+      manager,
+      initialProviderId: AcpBuiltinProviderIds.cursorAgent,
+      activeSession: session,
+      connectionId: session.connectionId,
+      lockHost: true,
+      startSession: false,
+    );
+    session.remoteMuxSessionName = 'other';
+    final start = find.widgetWithText(FilledButton, 'Start session');
+    await tester.ensureVisible(start);
+    await tester.pumpAndSettle();
+    await tester.tap(start);
+    await tester.pumpAndSettle();
+    expect(manager.starts, isEmpty);
+    expect(
+      find.text('Reopen the sheet from the active workspace.'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('MonkeyMux launch locks host/provider and inherits window cwd', (

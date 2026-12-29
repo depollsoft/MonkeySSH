@@ -1549,6 +1549,8 @@ class MonkeyMuxService
       return TmuxPaneContext(
         currentPath: active.currentPath,
         currentCommand: active.currentCommand,
+        worktreePath: active.worktreePath,
+        worktreePaths: active.worktreePaths,
       );
     }
     final response = await _runControlCommand(session, sessionName, {
@@ -1557,6 +1559,8 @@ class MonkeyMuxService
     return TmuxPaneContext(
       currentPath: trimmedOrNull(response.currentPath),
       currentCommand: trimmedOrNull(response.currentCommand),
+      worktreePath: _nonBlankPath(response.worktreePath),
+      worktreePaths: response.worktreePaths,
     );
   }
 
@@ -2687,6 +2691,47 @@ class MonkeyMuxService
       }
     }
     return null;
+  }
+
+  /// The connection among [sessions], all to one host, that should carry
+  /// native chat traffic, or `null` when there are none.
+  ///
+  /// Any workspace server on the host can relay any of its bridges, while a
+  /// connection without one needs an SSH channel per chat and runs out after
+  /// two. One whose helper install awaits approval cannot reach a bridge.
+  static SshSession? nativeChatSession(
+    Iterable<SshSession> sessions, {
+    String? bridgeId,
+  }) {
+    int rank(SshSession session) {
+      final id = session.connectionId;
+      final helperReady = MonkeyMuxInstallerService.helperReady(id);
+      if (session.isClosing || helperReady == false) return -1;
+      final workspace = bridgeId == null
+          ? workspaceName(session)
+          : acpStreamWorkspaceName(session, bridgeId);
+      final observer = workspace == null
+          ? null
+          : _states[_MonkeyMuxWatchKey(id, workspace)]?.observer;
+      final relays =
+          observer != null &&
+          observer.isControlChannelReady &&
+          (observer.connectionStatus?.supportsAcpStreams ?? false);
+      return (relays ? 4 : 0) +
+          (workspace != null ? 2 : 0) +
+          (helperReady ?? false ? 1 : 0);
+    }
+
+    SshSession? best;
+    var bestRank = 0;
+    for (final session in sessions) {
+      final sessionRank = rank(session);
+      if (best == null || sessionRank > bestRank) {
+        best = session;
+        bestRank = sessionRank;
+      }
+    }
+    return best;
   }
 
   /// Whether native chats on [session] attach over its workspace control
@@ -4639,6 +4684,7 @@ const _windowEdits = {
   'close_window',
   'kill_window',
   'rename_window',
+  'set_window_worktree',
   'inject_input',
   'replay_active_window',
   'pin_window',
@@ -5850,6 +5896,8 @@ class _MonkeyMuxControlResponse {
     this.appliedRequestId,
     this.alreadyReconciled = false,
     this.currentPath,
+    this.worktreePath,
+    this.worktreePaths = const [],
     this.currentCommand,
     this.data,
     this.exitCode,
@@ -5897,6 +5945,8 @@ class _MonkeyMuxControlResponse {
         },
         appliedRequestId: trimmedOrNull(json['appliedRequestId'] as String?),
         currentPath: json['currentPath'] as String?,
+        worktreePath: json['worktreePath'] as String?,
+        worktreePaths: _worktreePathsFromJson(json['worktreePaths']),
         currentCommand: json['currentCommand'] as String?,
         data: json['data'] as String?,
         exitCode: json['exitCode'] as int?,
@@ -5969,6 +6019,8 @@ class _MonkeyMuxControlResponse {
   final String? appliedRequestId;
   final bool alreadyReconciled;
   final String? currentPath;
+  final String? worktreePath;
+  final List<String> worktreePaths;
   final String? currentCommand;
   final String? data;
   final int? exitCode;
@@ -6010,6 +6062,8 @@ class _MonkeyMuxControlResponse {
     appliedRequestId: appliedRequestId,
     alreadyReconciled: alreadyReconciled ?? this.alreadyReconciled,
     currentPath: currentPath,
+    worktreePath: worktreePath,
+    worktreePaths: worktreePaths,
     currentCommand: currentCommand,
     data: data,
     exitCode: exitCode,
@@ -6053,6 +6107,17 @@ class _MonkeyMuxWatchKey {
 _AppReviewDemoMonkeyMuxState _appReviewDemoMuxState(_MonkeyMuxWatchKey key) =>
     MonkeyMuxService._stateFor(key).appReviewDemo ??=
         _AppReviewDemoMonkeyMuxState();
+
+String? _nonBlankPath(Object? value) =>
+    value is String && value.trim().isNotEmpty ? value : null;
+
+List<String> _worktreePathsFromJson(Object? value) => switch (value) {
+  final List<Object?> items => [
+    for (final item in items)
+      if (item is String && item.trim().isNotEmpty) item,
+  ],
+  _ => const <String>[],
+};
 
 TmuxWindow? _windowFromJson(Object? value) {
   if (value is! Map<String, Object?>) return null;
@@ -6100,6 +6165,8 @@ TmuxWindow? _windowFromJson(Object? value) {
     isPinned: value['pinned'] == true,
     currentCommand: trimmedOrNull(value['currentCommand'] as String?),
     currentPath: trimmedOrNull(value['currentPath'] as String?),
+    worktreePath: _nonBlankPath(value['worktreePath']),
+    worktreePaths: _worktreePathsFromJson(value['worktreePaths']),
     panePid: value['panePid'] as int?,
     flags: trimmedOrNull(value['flags'] as String?),
     bellSequence: value['bellSeq'] is int ? value['bellSeq'] as int? : null,

@@ -7,6 +7,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart' show SystemChannels;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -52,6 +53,7 @@ import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_side_chat.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
+import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
@@ -77,6 +79,7 @@ import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_floating_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
+import 'package:monkeyssh/presentation/widgets/acp_inline_terminal.dart';
 import 'package:monkeyssh/presentation/widgets/acp_live_tool_ticker.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
@@ -2446,6 +2449,153 @@ void registerAgentChatScreenTests({required int slice}) {
       }
       await tester.pumpAndSettle();
     }
+  });
+
+  testWidgets(
+    'Run this stages the whole Bash block without running or sending',
+    (tester) async {
+      const code = 'git status -sb\n  git diff --stat HEAD';
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(timeline: fakeAcpTimeline('```bash\n$code\n```')),
+        ],
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+      await tester.pumpAndSettle();
+
+      await tester.tap(findTooltip('Run this'));
+      await tester.pumpAndSettle();
+
+      final field = tester.widget<TextField>(
+        find.byKey(const ValueKey('acp-composer-field')),
+      );
+      expect(field.focusNode!.hasFocus, isTrue);
+      expect(field.controller!.text, '!$code');
+      expect(
+        field.controller!.selection,
+        const TextSelection.collapsed(offset: code.length + 1),
+      );
+      expect(findTooltip('Run command'), findsOneWidget);
+      expect(find.text('Send output to agent'), findsOneWidget);
+      expect(find.byType(AcpInlineTerminalCard), findsNothing);
+      expect(manager.sentPrompts, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'Run this reopens the keyboard when Back left the field focused',
+    (tester) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(timeline: fakeAcpTimeline('```bash\npwd\n```')),
+        ],
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+      await tester.pumpAndSettle();
+      await _openComposer(tester);
+      expect(tester.testTextInput.isVisible, isTrue);
+      await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+      expect(tester.testTextInput.isVisible, isFalse);
+      final field = tester.widget<TextField>(
+        find.byKey(const ValueKey('acp-composer-field')),
+      );
+      expect(field.focusNode!.hasFocus, isTrue);
+
+      await tester.tap(findTooltip('Run this'));
+      await tester.pumpAndSettle();
+      expect(field.controller!.text, '!pwd');
+      expect(tester.testTextInput.isVisible, isTrue);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets('Run this preserves the draft if another device takes over', (
+    tester,
+  ) async {
+    final session = fakeAcpSession(
+      timeline: fakeAcpTimeline('```bash\npwd\n```'),
+    );
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+    final composer =
+        tester.widget<AcpComposer>(find.byType(AcpComposer)).controller
+          ..setText('Keep this note');
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Run this'));
+    await tester.pumpAndSettle();
+
+    final held = session.copyWith(
+      attached: false,
+      status: AcpConnectionStatus.detached,
+      transportState: MonkeyMuxAcpTransportState(
+        status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+        bridgeId: session.key.bridgeId,
+        lastDeliveredSequence: 0,
+        writer: MonkeyMuxAcpRemoteWriter(
+          label: 'iPad',
+          lastActiveAt: DateTime(2026),
+          leaseLost: false,
+        ),
+      ),
+    );
+    manager.emit(AcpSessionManagerState(sessions: [held]));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Replace text'));
+    await tester.pumpAndSettle();
+
+    expect(composer.text, 'Keep this note');
+    expect(findTooltip('Copy code'), findsOneWidget);
+    expect(findTooltip('Run this'), findsNothing);
+    // A takeover after staging should also leave the script unsent.
+    manager.emit(AcpSessionManagerState(sessions: [session]));
+    composer.setText('');
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Run this'));
+    await tester.pumpAndSettle();
+    expect(composer.canSend, isTrue);
+    manager.emit(AcpSessionManagerState(sessions: [held]));
+    await tester.pumpAndSettle();
+    expect(composer.canSend, isFalse);
+    expect(await composer.send(), isFalse);
+    expect(composer.text, '!pwd');
+    expect(find.byType(AcpInlineTerminalCard), findsNothing);
+  });
+
+  testWidgets('Run this protects drafts and keeps a Bash negation separate', (
+    tester,
+  ) async {
+    const code = '! test -f build.log';
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(timeline: fakeAcpTimeline('```bash\n$code\n```')),
+      ],
+    );
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+    final composer =
+        tester.widget<AcpComposer>(find.byType(AcpComposer)).controller
+          ..setText('Keep this note');
+    await tester.pumpAndSettle();
+
+    await tester.tap(findTooltip('Run this'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(composer.text, 'Keep this note');
+
+    await tester.tap(findTooltip('Run this'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Replace text'));
+    await tester.pumpAndSettle();
+    expect(composer.sendsShellOutput, isTrue);
+    expect(composer.shellCommandText, code);
+    expect(find.byType(AcpInlineTerminalCard), findsNothing);
+    expect(manager.sentPrompts, isEmpty);
   });
 
   for (final (markdown, path) in [
@@ -6115,6 +6265,14 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pumpAndSettle();
     }
 
+    Future<void> dismissNotice(WidgetTester tester) async {
+      // The notice covers Send until it goes away.
+      tester
+          .state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger).first)
+          .removeCurrentSnackBar();
+      await tester.pumpAndSettle();
+    }
+
     testWidgets('/resume picks a stored session and loads it into this chat', (
       tester,
     ) async {
@@ -6175,6 +6333,147 @@ void registerAgentChatScreenTests({required int slice}) {
       expect(find.textContaining('loading '), findsNothing);
       expect(changed.single.bridgeId, key.bridgeId);
       expect(changed.single.acpSessionId, 'stored-1');
+    });
+
+    for (final target in ['stored-1', 'fix the FLAKY parser test']) {
+      testWidgets('/resume $target loads the matching session directly', (
+        tester,
+      ) async {
+        final manager =
+            FakeAcpSessionManager(
+                sessions: [fakeAcpSession(capabilities: loadCapabilities)],
+              )
+              ..storedSessions = const [
+                AcpSessionInfo(sessionId: 'other', cwd: '/', title: 'stored-1'),
+                AcpSessionInfo(
+                  sessionId: 'stored-1',
+                  cwd: '/repo',
+                  title: 'Fix the flaky parser test',
+                  additionalDirectories: ['/shared'],
+                ),
+              ];
+        final changed = <AcpSessionKey>[];
+        await tester.pumpWidget(
+          _wrap(manager, embedded: true, onSessionChanged: changed.add),
+        );
+        await tester.pumpAndSettle();
+
+        await sendDraft(tester, '  /resume\t $target  ');
+
+        expect(manager.sentPrompts, isEmpty);
+        expect(changed.single.acpSessionId, 'stored-1');
+        final request = manager.resumesInPlace.single;
+        expect(request.cwd, '/repo');
+        expect(request.additionalDirectories, ['/shared']);
+        expect(request.title, 'Fix the flaky parser test');
+        expect(find.text('Fix the flaky parser test'), findsNothing);
+      });
+    }
+
+    testWidgets('/resume accepts an ID when the agent cannot list sessions', (
+      tester,
+    ) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(capabilities: loadCapabilities)],
+      );
+      await tester.pumpWidget(_wrap(manager, embedded: true));
+      await tester.pumpAndSettle();
+
+      await sendDraft(tester, '/resume opaque-123');
+
+      expect(manager.resumesInPlace.single.acpSessionId, 'opaque-123');
+      expect(manager.resumesInPlace.single.additionalDirectories, isEmpty);
+      expect(manager.sentPrompts, isEmpty);
+    });
+
+    testWidgets('/resume can still load IDs when file discovery fails', (
+      tester,
+    ) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(capabilities: loadCapabilities)],
+      );
+      final discovery = MockAgentSessionDiscoveryService();
+      registerFallbackValue(MockSshSession());
+      when(
+        () => discovery.discoverSessionsStream(
+          any(),
+          workingDirectory: any(named: 'workingDirectory'),
+          maxPerTool: any(named: 'maxPerTool'),
+          toolName: any(named: 'toolName'),
+        ),
+      ).thenAnswer(
+        (_) => Stream.value(
+          DiscoveredSessionsResult(
+            sessions: const [],
+            failedTools: const ['Copilot CLI'],
+          ),
+        ),
+      );
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          embedded: true,
+          hasActiveSshSession: true,
+          overrides: [
+            agentSessionDiscoveryServiceProvider.overrideWithValue(discovery),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      await sendDraft(tester, '/resume Some name');
+      expect(find.textContaining('Couldn’t load sessions'), findsOneWidget);
+      expect(manager.resumesInPlace, isEmpty);
+      await dismissNotice(tester);
+
+      await sendDraft(tester, '/resume opaque-123');
+      expect(manager.storedSessionLists, hasLength(2));
+      expect(manager.resumesInPlace.single.acpSessionId, 'opaque-123');
+      expect(manager.sentPrompts, isEmpty);
+    });
+
+    testWidgets('/resume asks which of two sessions with the same name', (
+      tester,
+    ) async {
+      final manager =
+          FakeAcpSessionManager(
+              sessions: [fakeAcpSession(capabilities: loadCapabilities)],
+            )
+            ..storedSessions = const [
+              AcpSessionInfo(sessionId: 'a', cwd: '/one', title: 'Review'),
+              AcpSessionInfo(sessionId: 'b', cwd: '/two', title: 'Review'),
+              AcpSessionInfo(sessionId: 'c', cwd: '/three', title: 'Other'),
+            ];
+      await tester.pumpWidget(_wrap(manager, embedded: true));
+      await tester.pumpAndSettle();
+
+      await sendDraft(tester, '/resume review');
+
+      expect(manager.resumesInPlace, isEmpty);
+      expect(find.text('Review'), findsNWidgets(2));
+      expect(find.text('Other'), findsNothing);
+      await tester.tap(find.text('Review').last);
+      await tester.pumpAndSettle();
+      expect(manager.resumesInPlace.single.acpSessionId, 'b');
+    });
+
+    testWidgets('/resume stays in this chat for a missing or current name', (
+      tester,
+    ) async {
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(capabilities: loadCapabilities)],
+      )..storedSessions = stored;
+      await tester.pumpWidget(_wrap(manager, embedded: true));
+      await tester.pumpAndSettle();
+
+      await sendDraft(tester, '/resume no such session');
+      expect(find.textContaining('No matching session'), findsOneWidget);
+      await dismissNotice(tester);
+      await sendDraft(tester, '/resume The open conversation');
+
+      expect(find.text('This session is already open.'), findsOneWidget);
+      expect(manager.sentPrompts, isEmpty);
+      expect(manager.resumesInPlace, isEmpty);
+      expect(find.text('Fix the flaky parser test'), findsNothing);
     });
 
     testWidgets('the open session cannot be picked again', (tester) async {
@@ -10588,6 +10887,7 @@ class _ArchiveAwareSessionManager extends FakeAcpSessionManager {
     required int max,
     String? cwd,
     AcpSessionArchiveFilter? archived,
+    void Function()? onPageLimitReached,
     Duration timeout = const Duration(seconds: 8),
   }) async {
     storedSessionLists.add((max: max, cwd: cwd));
