@@ -29531,7 +29531,7 @@ void registerTerminalScreenTests({
             ],
           );
           sessions.connectFailures.addAll([
-            for (var i = 0; i < 7; i++)
+            for (var i = 0; i < 6; i++)
               const SshConnectionResult(success: false, unreachable: true),
           ]);
           await sessions.handleUnexpectedDisconnect(
@@ -29539,16 +29539,16 @@ void registerTerminalScreenTests({
             message: 'Connection became unresponsive. Reconnect to continue.',
           );
           // Longer than the attempts go on where there is a network.
-          for (final seconds in [0, 3, 10, 30, 60, 60, 60]) {
+          for (final seconds in [0, 3, 10, 30, 60, 300]) {
             await tester.pump(Duration(seconds: seconds));
             await tester.pump();
           }
-          expect(sessions.connectForceNewValues, hasLength(7));
+          expect(sessions.connectForceNewValues, hasLength(6));
           expect(find.text('Cancel'), findsOneWidget);
 
           networks.addresses = {'en0': '192.168.1.20'};
           await tester.pump(const Duration(seconds: 2));
-          expect(sessions.connectForceNewValues, hasLength(8));
+          expect(sessions.connectForceNewValues, hasLength(7));
           await _settle(tester);
           expect(find.byType(MonkeyTerminalView), findsOneWidget);
           final reads = networks.reads;

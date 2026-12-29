@@ -23,6 +23,7 @@ void registerDomainServicesLostConnectionRetryTests() {
     ) {
       final attempts = <int>[];
       final retry = LostConnectionRetry(networks.list);
+      addTearDown(retry.cancel);
       void attempt() {
         attempts.add(async.elapsed.inSeconds);
         if (!retry.schedule(attempt)) attempts.add(-1);
@@ -65,6 +66,43 @@ void registerDomainServicesLostConnectionRetryTests() {
       });
     });
 
+    test('tries at once when Wi-Fi goes and mobile data stays', () {
+      fakeAsync((async) {
+        const mobile = {'pdp_ip0': '10.20.30.40'};
+        final networks = FakeNetworks({...wifi, ...mobile});
+        final run = failing(async, networks);
+        async.elapse(const Duration(seconds: 20));
+        networks.addresses = mobile;
+        async.elapse(const Duration(seconds: 2));
+        expect(run.attempts, [0, 3, 13, 21]);
+      });
+    });
+
+    test('takes a new address in the same IPv6 network for the same', () {
+      fakeAsync((async) {
+        final networks = FakeNetworks({
+          'en0': '192.168.1.20 2001:db8:1:2:a1:b2:c3:d4',
+        });
+        final run = failing(async, networks);
+        async.elapse(const Duration(seconds: 20));
+        networks.addresses = {
+          'en0':
+              '192.168.1.20 2001:db8:1:2:a1:b2:c3:d4 2001:db8:1:2:55:66:77:88',
+        };
+        async.elapse(const Duration(minutes: 1));
+        networks.addresses = {'en0': '192.168.1.20 2001:db8:1:2:55:66:77:88'};
+        async.elapse(const Duration(hours: 1));
+        expect(run.attempts, [0, 3, 13, 43, 103, -1]);
+
+        final other = failing(async, networks);
+        final start = other.attempts.single;
+        async.elapse(const Duration(seconds: 20));
+        networks.addresses = {'en0': '192.168.1.20 2001:db8:1:3:55:66:77:88'};
+        async.elapse(const Duration(seconds: 2));
+        expect(other.attempts.map((attempt) => attempt - start), hasLength(4));
+      });
+    });
+
     test('notices a network that came back during an attempt', () {
       fakeAsync((async) {
         final networks = FakeNetworks();
@@ -81,15 +119,15 @@ void registerDomainServicesLostConnectionRetryTests() {
       });
     });
 
-    test('an hour without a network costs an attempt a minute', () {
+    test('an hour without a network costs few attempts', () {
       fakeAsync((async) {
         // A VPN keeps its address, and is no network by itself.
         final networks = FakeNetworks(vpn);
         final run = failing(async, networks);
         async.elapse(const Duration(hours: 1));
         expect(run.attempts, isNot(contains(-1)));
-        expect(run.attempts.skip(3).take(4), [43, 103, 163, 223]);
-        expect(run.attempts, hasLength(lessThan(65)));
+        expect(run.attempts.take(7), [0, 3, 13, 43, 103, 403, 703]);
+        expect(run.attempts, hasLength(16));
         expect(networks.reads, inInclusiveRange(1700, 1801));
 
         networks.addresses = {...vpn, ...wifi};
@@ -114,19 +152,34 @@ void registerDomainServicesLostConnectionRetryTests() {
     });
 
     test('keeps the pauses when the networks cannot be read', () {
-      fakeAsync((async) {
-        final attempts = <int>[];
-        final retry = LostConnectionRetry(
-          () async => throw const SocketException('Failed listing interfaces'),
-        );
-        void attempt() {
-          attempts.add(async.elapsed.inSeconds);
-          if (!retry.schedule(attempt)) attempts.add(-1);
-        }
+      for (final list in <Future<List<NetworkInterface>> Function()>[
+        () async => throw const SocketException('Failed listing interfaces'),
+        () async => const [],
+      ]) {
+        fakeAsync((async) {
+          final attempts = <int>[];
+          final retry = LostConnectionRetry(list);
+          void attempt() {
+            attempts.add(async.elapsed.inSeconds);
+            if (!retry.schedule(attempt)) attempts.add(-1);
+          }
 
-        attempt();
-        async.elapse(const Duration(hours: 1));
-        expect(attempts, [0, 3, 13, 43, 103, -1]);
+          attempt();
+          async.elapse(const Duration(hours: 1));
+          expect(attempts, [0, 3, 13, 43, 103, -1]);
+        });
+      }
+    });
+
+    test('gives up when the networks can no longer be read', () {
+      fakeAsync((async) {
+        final networks = FakeNetworks();
+        final run = failing(async, networks);
+        async.elapse(const Duration(minutes: 5));
+        expect(run.attempts, isNot(contains(-1)));
+        networks.isReadable = false;
+        async.elapse(const Duration(minutes: 5));
+        expect(run.attempts.last, -1);
       });
     });
 
