@@ -624,6 +624,7 @@ type acpPendingPermissionMeta struct {
 	rawID     json.RawMessage
 	sessionID string
 	params    json.RawMessage
+	rawData   json.RawMessage
 }
 
 type acpHostTrackedToolCall struct {
@@ -1395,8 +1396,17 @@ func (b *acpBridge) hostApprovePermission(request acpEnvelope) {
 		}
 	default:
 		// Policy downgraded away from YOLO before the scheduled approval ran;
-		// leave the request pending for the user.
+		// leave the request pending for the user and re-relay it to any parent
+		// host relay that skipped the original frame while approving was true.
+		reRelay := b.hostRelay
+		reRelayData := slices.Clone(meta.rawData)
 		b.mu.Unlock()
+		if reRelay != nil && len(reRelayData) > 0 {
+			reRelay(acpHostRelayFrame{
+				envelope: parseAcpEnvelope(reRelayData),
+				data:     reRelayData,
+			})
+		}
 	}
 }
 

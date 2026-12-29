@@ -11725,6 +11725,15 @@ class _SessionController {
         // Push the session-scoped handoff configuration now that the session
         // id and any saved/inherited permission options have settled.
         unawaited(_configureHandoff());
+      } else if (_permissionPolicy == AcpPermissionPolicy.readOnly &&
+          !reattachingActiveTurn &&
+          !_detachedTurnInFlight) {
+        _applyInheritedPermissions = true;
+        await _applyInheritedPermissionPolicy(cancelled: cancelled);
+        if (cancelled?.call() == true || _disposed || !_holdsAttachment) {
+          throw _LaunchException(_key, acpBackgroundReconnectCancelled);
+        }
+        unawaited(_configureHandoff());
       } else {
         _applyInheritedPermissions = false;
       }

@@ -2414,6 +2414,99 @@ func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
 			t.Fatalf("expected queued approval to be replaced with reject_once denial, got: %s", all)
 		}
 	})
+
+	t.Run("aborted queued hostApprovePermission re-relays read permission to parent hostRelay", func(t *testing.T) {
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var mu sync.Mutex
+		var written []string
+		blockingStdin := &blockedTestWriteCloser{
+			onWrite: func(chunk string) {
+				mu.Lock()
+				first := len(written) == 0
+				written = append(written, chunk)
+				mu.Unlock()
+				if first {
+					close(firstEntered)
+					<-releaseFirst
+				}
+			},
+		}
+		b := newTestAcpBridge()
+		b.stdin = blockingStdin
+		b.mu.Lock()
+		b.hostPermissionPolicy = acpPermissionPolicyReadOnly
+		b.hostReadOnlyAutoApproveReads = true
+		var relayed []acpHostRelayFrame
+		var relayMu sync.Mutex
+		b.hostRelay = func(frame acpHostRelayFrame) {
+			relayMu.Lock()
+			relayed = append(relayed, frame)
+			relayMu.Unlock()
+		}
+		b.mu.Unlock()
+
+		// Block writeProviderInput on an earlier frame.
+		if err := b.queueProviderInput(json.RawMessage(`{"jsonrpc":"2.0","id":"blocker-2","method":"ping"}`), nil); err != nil {
+			t.Fatalf("queue blocker failed: %v", err)
+		}
+		<-firstEntered
+
+		// Publish a clean read permission request while readOnlyAutoApproveReads is true.
+		// Initial hostRelay sees approving=true and skips relaying.
+		reqRaw := `{"jsonrpc":"2.0","id":"q-read-1","method":"session/request_permission","params":{"sessionId":"child-1","toolCall":{"toolCallId":"tc-r1","kind":"read"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`
+		if !b.publish("output", json.RawMessage(reqRaw), "", nil) {
+			t.Fatal("publish reqRaw failed")
+		}
+		// Wait until hostApprovePermission queues its auto-approval behind the blocked write.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			b.mu.Lock()
+			queued := len(b.providerInput)
+			b.mu.Unlock()
+			if queued > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Parent switches from YOLO -> Ask: disable read auto-approval while queued.
+		b.mu.Lock()
+		b.hostReadOnlyAutoApproveReads = false
+		b.mu.Unlock()
+
+		// Release the blocked write: writeProviderInput aborts the stale auto-approval,
+		// restores pending state, and re-relays the original request with approving=false.
+		close(releaseFirst)
+		deadline = time.Now().Add(2 * time.Second)
+		var reRelayed bool
+		for time.Now().Before(deadline) {
+			relayMu.Lock()
+			for _, f := range relayed {
+				if !f.approving && acpRequestKey(f.envelope.ID) == `"q-read-1"` {
+					reRelayed = true
+					break
+				}
+			}
+			relayMu.Unlock()
+			if reRelayed {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !reRelayed {
+			t.Fatalf("expected aborted queued hostApprovePermission to re-relay q-read-1 with approving=false")
+		}
+		mu.Lock()
+		all := strings.Join(written, "")
+		mu.Unlock()
+		if strings.Contains(all, `"q-read-1"`) {
+			t.Fatalf("aborted auto-approval should not have been written to stdin: %s", all)
+		}
+		if snap := b.snapshot(); snap.PendingRequest != 1 {
+			t.Fatalf("pendingRequest after re-relay = %d, want 1", snap.PendingRequest)
+		}
+	})
 }
 
 type blockedTestWriteCloser struct {

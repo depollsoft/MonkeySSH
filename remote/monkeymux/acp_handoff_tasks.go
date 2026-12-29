@@ -708,10 +708,15 @@ func (s *handoffBridgeState) delegate(
 	launchCtx, cancel := context.WithDeadline(s.ctx, launchDeadline)
 	child, err := b.handoffLauncher(launchCtx, b, launchAgent, cwd, effectiveAutoApprove)
 	cancel()
+	// Serialize task publication and initial child policy configuration with
+	// parent policy synchronization so a concurrent YOLO->Ask downgrade cannot
+	// be overwritten by stale captured readOnlyAutoApproveReads.
+	s.policySyncMu.Lock()
 	s.mu.Lock()
 	s.launching[scope.sessionID]--
 	if err != nil {
 		s.mu.Unlock()
+		s.policySyncMu.Unlock()
 		s.syncBusy(b, scope.sessionID)
 		if !opts.deadline.IsZero() && errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(opts.deadline) {
 			return handoffFailure(fmt.Sprintf("%s timed out after %ds while starting.", agent.Label, opts.timeoutSeconds))
@@ -720,12 +725,14 @@ func (s *handoffBridgeState) delegate(
 	}
 	if !opts.deadline.IsZero() && !time.Now().Before(opts.deadline) {
 		s.mu.Unlock()
+		s.policySyncMu.Unlock()
 		child.stop()
 		s.syncBusy(b, scope.sessionID)
 		return handoffFailure(fmt.Sprintf("%s timed out after %ds while starting.", agent.Label, opts.timeoutSeconds))
 	}
 	if s.closed || s.stopGen[scope.sessionID] != stopGen {
 		s.mu.Unlock()
+		s.policySyncMu.Unlock()
 		child.stop()
 		s.syncBusy(b, scope.sessionID)
 		return handoffFailure("Stopped before the task started.")
@@ -737,6 +744,7 @@ func (s *handoffBridgeState) delegate(
 		}
 		if current == nil || !current.Enabled || acpPermissionPolicyRank(current.effectivePermissionPolicy()) < effectiveRank {
 			s.mu.Unlock()
+			s.policySyncMu.Unlock()
 			child.stop()
 			s.syncBusy(b, scope.sessionID)
 			return handoffFailure("Permission settings changed while the agent was starting.")
@@ -794,6 +802,13 @@ func (s *handoffBridgeState) delegate(
 		}
 		b.mu.Unlock()
 	}
+	child.mu.Lock()
+	child.hostPermissionPolicy = effectivePolicy
+	child.hostAutoApprove = effectiveAutoApprove
+	child.hostReadOnlyAutoApproveReads = readOnlyAutoApproveReads
+	child.hostRelay = func(frame acpHostRelayFrame) { s.relay(b, task, frame) }
+	child.mu.Unlock()
+	s.policySyncMu.Unlock()
 	for _, old := range forgotten {
 		s.closeTask(old)
 		b.mu.Lock()
@@ -801,12 +816,6 @@ func (s *handoffBridgeState) delegate(
 		delete(b.hostPermissionPolicyBySession, old.shown)
 		b.mu.Unlock()
 	}
-	child.mu.Lock()
-	child.hostPermissionPolicy = effectivePolicy
-	child.hostAutoApprove = effectiveAutoApprove
-	child.hostReadOnlyAutoApproveReads = readOnlyAutoApproveReads
-	child.hostRelay = func(frame acpHostRelayFrame) { s.relay(b, task, frame) }
-	child.mu.Unlock()
 	s.syncBusy(b, scope.sessionID)
 	go s.runTurn(b, task, 1, handoffFirstPromptWithPolicy(b.provider, instructions, effectivePolicy), instructions, config.Initialize, opts)
 

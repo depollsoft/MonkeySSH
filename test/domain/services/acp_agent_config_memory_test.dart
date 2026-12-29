@@ -2813,6 +2813,60 @@ void main() {
           ),
           isFalse,
         );
+
+        // 6. Reopening an idle readOnly session via session/load enforces
+        //    provider-side read-only restrictions before becoming ready.
+        final reloadSetCalls = <String>[];
+        final reloadConnector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) {
+            var current = <Map<String, Object?>>[
+              {
+                'id': 'mode',
+                'name': 'Mode',
+                'category': 'mode',
+                'type': 'select',
+                'currentValue': 'bypassPermissions',
+                'options': [
+                  {'value': 'plan', 'name': 'Plan'},
+                  {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+                ],
+              },
+            ];
+            return FakeAcpTransport(
+              onRequest: (transport, id, method, params) {
+                if (method == 'session/load') {
+                  transport.reply(id, {
+                    'sessionId': 'loaded-ro-1',
+                    'configOptions': current,
+                  });
+                  return true;
+                }
+                if (method == 'session/set_config_option') {
+                  final cid = params['configId']! as String;
+                  final val = params['value']!;
+                  reloadSetCalls.add('$cid=$val');
+                  current = _applyOptionChange(current, cid, val);
+                  transport.reply(id, {'configOptions': current});
+                  return true;
+                }
+                return false;
+              },
+            );
+          },
+        );
+        final reloadManager = buildManager(reloadConnector);
+        final reloadResult = await reloadManager.reconnectSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          bridgeId: 'b-ro-reload',
+          acpSessionId: 'loaded-ro-1',
+          cwd: '/home/test',
+          permissionPolicy: AcpPermissionPolicy.readOnly,
+        );
+        expect(reloadResult, isA<AcpSessionLaunchStarted>());
+        expect(reloadSetCalls, ['mode=plan']);
       },
     );
   });

@@ -3472,6 +3472,7 @@ func (b *acpBridge) publishRouted(
 				rawID:     slices.Clone(envelope.ID),
 				sessionID: acpSessionID(envelope.Params),
 				params:    slices.Clone(envelope.Params),
+				rawData:   slices.Clone(data),
 			}
 			if b.hostPermissionDecisionForSessionLocked(acpSessionID(envelope.Params), envelope.Params) == acpHostPermissionApprove {
 				hostApprove = true
@@ -5101,6 +5102,8 @@ func (b *acpBridge) writeProviderInput() {
 		b.providerInputBytes -= len(frame.data) + 1
 		stdin := b.stdin
 		var resolvedNoticeID json.RawMessage
+		var reRelay func(acpHostRelayFrame)
+		var reRelayData json.RawMessage
 		abortedHostApprove := false
 		if frame.permMeta != nil {
 			decision := b.hostPermissionDecisionForSessionLocked(frame.permMeta.sessionID, frame.permMeta.params)
@@ -5122,7 +5125,9 @@ func (b *acpBridge) writeProviderInput() {
 				}
 			} else if frame.isHostApprove && decision != acpHostPermissionApprove {
 				// Policy downgraded from YOLO while this host auto-approval sat
-				// queued. Restore the request to pending for the user instead.
+				// queued. Restore the request to pending for the user and
+				// re-relay to any parent host relay that skipped it while
+				// approving was true.
 				delete(b.claimedRequests, frame.permKey)
 				if _, cancelled := b.cancelledRequests[frame.permKey]; !cancelled && b.state == "running" {
 					b.pendingRequests[frame.permKey] = struct{}{}
@@ -5130,6 +5135,8 @@ func (b *acpBridge) writeProviderInput() {
 						b.pendingPermissions = map[string]acpPendingPermissionMeta{}
 					}
 					b.pendingPermissions[frame.permKey] = *frame.permMeta
+					reRelay = b.hostRelay
+					reRelayData = slices.Clone(frame.permMeta.rawData)
 				}
 				abortedHostApprove = true
 				frame.data = nil
@@ -5138,6 +5145,12 @@ func (b *acpBridge) writeProviderInput() {
 		b.mu.Unlock()
 		if resolvedNoticeID != nil {
 			b.publishNotice(acpRequestResolvedNotice(resolvedNoticeID), acpEventRoute{})
+		}
+		if reRelay != nil && len(reRelayData) > 0 {
+			reRelay(acpHostRelayFrame{
+				envelope: parseAcpEnvelope(reRelayData),
+				data:     reRelayData,
+			})
 		}
 		var err error
 		switch {
