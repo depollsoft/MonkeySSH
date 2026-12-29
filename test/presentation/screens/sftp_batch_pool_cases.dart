@@ -651,6 +651,32 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(_results(moved), ['x: failed Failed. It may be moved already']);
     });
 
+    test('the next item stays untouched if cleanup closes the client', () {
+      fakeAsync((clock) {
+        final server = SftpFolderServer([]);
+        clock.elapse(const Duration(seconds: 1));
+        final started = <String>[];
+        SftpBatchReport? report;
+        unawaited(
+          runSftpBatch<String>(
+            items: ['a', 'b'],
+            nameOf: (item) => item,
+            progress: SftpBatchProgress(verb: 'Uploading', total: 2),
+            sftp: server.sftp,
+            run: (item, _) async {
+              started.add(item);
+              server.sftp.close().ignore();
+            },
+          ).then((value) => report = value),
+        );
+        clock.elapse(const Duration(seconds: 1));
+        expect(started, ['a']);
+        expect(_results(report!), ['a: done', 'b: skipped Not attempted']);
+        expect(report!.firstError, isA<SftpAbortError>());
+        expect(report!.unanswered, isTrue);
+      });
+    });
+
     test('a server that breaks the protocol ends the batch', () {
       void check(Uint8List reply) => fakeAsync((clock) {
         final server = SftpFolderServer([])..removeReply = reply;
@@ -1758,6 +1784,23 @@ void registerPresentationScreensSftpBatchPoolTests() {
           DistantSftpClient(host)..refusesTemporaryNames = true,
           [local('a', 'ours'), local('b', 'b')],
         );
+        expect(report.doneCount, 0);
+        expect(report.firstError, isA<SftpStatusError>());
+        expect(report.results.first.detail, 'Permission denied');
+        expect(host.files, isEmpty);
+      },
+    );
+
+    test(
+      'a second refusal reports the server error after a serial retry',
+      () async {
+        final host = emptyHost();
+        final report = await upload(DistantSftpClient(host)..maxOpenFiles = 0, [
+          local('a', 'ours'),
+          local('b', 'b'),
+        ]);
+        expect(report.firstError, isA<SftpStatusError>());
+        expect(report.results.first.detail, 'The server refused it');
         expect(report.doneCount, 0);
         expect(host.files, isEmpty);
       },

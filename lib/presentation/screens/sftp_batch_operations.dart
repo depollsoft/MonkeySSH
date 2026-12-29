@@ -275,7 +275,10 @@ class SftpBatchProgress extends ChangeNotifier {
 // Nothing has changed under the file's own name. Drain the pool before trying
 // it once more, as what it was: a new file never becomes a replacement.
 class _NeedsToRunAlone implements Exception {
-  const _NeedsToRunAlone();
+  const _NeedsToRunAlone(this.cause);
+
+  // A second refusal must report the server's error, not the retry signal.
+  final Object cause;
 }
 
 bool _isConnectionLoss(Object error) =>
@@ -366,7 +369,8 @@ Future<SftpBatchReport> runSftpBatch<T>({
       record(SftpBatchOutcome.done);
     } on SftpBatchItemSkipped catch (skip) {
       record(SftpBatchOutcome.skipped, detail: skip.detail);
-    } on Object catch (error) {
+    } on Object catch (thrown) {
+      final error = thrown is _NeedsToRunAlone ? thrown.cause : thrown;
       final cause = error is SftpBatchItemFailure
           ? error.cause ?? error
           : error;
@@ -384,8 +388,9 @@ Future<SftpBatchReport> runSftpBatch<T>({
           detail: 'Cancelled',
           interrupted: true,
         );
-      } else if (!retry &&
-          (error is _NeedsToRunAlone ||
+      } else if (!lost &&
+          !retry &&
+          (thrown is _NeedsToRunAlone ||
               (retryRefused &&
                   (hadPeer || next > index + 1) &&
                   error is SftpStatusError &&
@@ -404,7 +409,14 @@ Future<SftpBatchReport> runSftpBatch<T>({
 
   for (;;) {
     if (!stopped && !cancelled && !progress.cancelRequested) {
-      if (refused.isEmpty) {
+      // Cleanup can lose the channel after the item itself succeeded. Do
+      // not start a retry or attribute a failure to an untouched file.
+      if ((next < items.length || refused.isNotEmpty) &&
+          (sftp?.isClosed ?? false)) {
+        stopped = true;
+        unanswered = true;
+        firstError ??= SftpAbortError('SFTP channel closed');
+      } else if (refused.isEmpty) {
         if (next < items.length && fits(next)) {
           final index = next++;
           running[index] = attempt(index).whenComplete(() {
@@ -859,7 +871,7 @@ Future<SftpBatchReport> uploadSftpFiles({
               error.code == SftpStatusCode.permissionDenied) {
             stage = false;
             createOnly.add(index);
-            throw const _NeedsToRunAlone();
+            throw _NeedsToRunAlone(error);
           }
           rethrow;
         } finally {
@@ -870,13 +882,13 @@ Future<SftpBatchReport> uploadSftpFiles({
           }
         }
       }
-    } on RemoteStagingOwnerMismatch {
+    } on RemoteStagingOwnerMismatch catch (error) {
       // Nothing was written. Leave the untrusted name alone. All pending
       // files must drain before trying a new, exclusive destination.
       stage = false;
       cleanupFailed = true;
       createOnly.add(index);
-      throw const _NeedsToRunAlone();
+      throw _NeedsToRunAlone(error);
     } on RemoteUploadUnconfirmed {
       unconfirmed = true;
       rethrow;
@@ -894,7 +906,7 @@ Future<SftpBatchReport> uploadSftpFiles({
         // Refused before its first byte, as by a server that has too many
         // files open. Nothing was published or replaced.
         found == null ? createOnly.add(index) : replacing[index] = found;
-        throw const _NeedsToRunAlone();
+        throw _NeedsToRunAlone(error);
       }
       // The hidden copy may exist even if creating it got no answer.
       if ((_isUnconfirmed(error) || sftp.isClosed) &&
