@@ -2282,6 +2282,13 @@ class SSHTransport {
     return completer.future;
   }
 
+  /// MonkeySSH patch: completes once a packet given to [sendPacket] would go
+  /// straight out, or null if it would now. During a key exchange packets wait
+  /// here, and otherwise in the socket.
+  Future<void>? get drained => _kexInProgress && !isClosed
+      ? _waitForNewKeys().catchError((_) {})
+      : SSHPacedSink.drained(socket.sink);
+
   /// Fails a [rekey] future that will never see its NEW_KEYS because the
   /// connection ended first.
   void _failPendingRekey(Object error, StackTrace stackTrace) {

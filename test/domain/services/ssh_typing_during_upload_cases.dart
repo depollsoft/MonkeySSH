@@ -68,7 +68,7 @@ class _Link {
 /// A channel whose packets go to [sent] instead of a connection.
 SSHChannelController _channel(
   void Function(SSHMessage message) sent, {
-  Future<void>? Function()? socketDrained,
+  Future<void>? Function()? transportDrained,
   int window = _upload,
   int id = 1,
 }) => SSHChannelController(
@@ -79,7 +79,7 @@ SSHChannelController _channel(
   remoteInitialWindowSize: window,
   remoteMaximumPacketSize: _packet,
   sendMessage: sent,
-  socketDrained: socketDrained,
+  transportDrained: transportDrained,
 );
 
 SSHClient _client(SSHSocket socket) {
@@ -161,7 +161,8 @@ void registerDomainServicesSshTypingDuringUploadTests() {
     test('nor does it wait for the upload through a jump host', () async {
       final link = await _Link.open();
       final jump = _client(SSHNativeSocket(link.near));
-      final client = _client(SSHForwardChannel(_open(jump, 9)));
+      final tunnel = SSHForwardChannel(_open(jump, 9));
+      final client = _client(tunnel);
       _open(client, 1).addData(_bytes);
       await _pause();
       _open(client, 2).addData(Uint8List.fromList([1, 2, 3]));
@@ -172,12 +173,12 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       while (sent.pendingOutputBytes > 0) {
         await _pause(10);
       }
-      await _pause();
+      await SSHPacedSink.drained(tunnel.sink);
       await jump.close();
 
-      final tunnel = _channelData(await received);
-      expect(tunnel.every((packet) => packet.$1 == 9), isTrue);
-      final data = _channelData(_join(tunnel.map((packet) => packet.$2)));
+      final outer = _channelData(await received);
+      expect(outer.every((packet) => packet.$1 == 9), isTrue);
+      final data = _channelData(_join(outer.map((packet) => packet.$2)));
       final key = data.indexWhere((packet) => packet.$1 == 2);
       expect(data[key].$2, [1, 2, 3]);
       final before = data.take(key).fold(0, (sum, p) => sum + p.$2.length);
@@ -189,6 +190,40 @@ void registerDomainServicesSshTypingDuringUploadTests() {
         ]),
         _bytes,
       );
+    });
+
+    test('nor for the upload of a tunnel that has ended', () async {
+      final link = await _Link.open();
+      final tunnel = SSHForwardChannel(
+        _open(_client(SSHNativeSocket(link.near)), 9),
+      );
+      tunnel.sink.add(_bytes);
+      await _pause();
+      final drained = SSHPacedSink.drained(tunnel.sink);
+      expect(drained, isNotNull);
+      tunnel.destroy();
+      await drained;
+      expect(SSHPacedSink.drained(tunnel.sink), isNull);
+    });
+
+    test('an upload stays behind during a key exchange', () async {
+      final uncaught = await collectUncaughtErrors(() async {
+        final link = await _Link.open();
+        final client = _client(SSHNativeSocket(link.near));
+        final transport = clientTestHooks(client).transport;
+        final hooks = transportTestHooks(transport)..kexInProgress = true;
+        final upload = _open(client, 1)..addData(_bytes);
+        await _pause();
+        _open(client, 2).addData(Uint8List.fromList([1, 2, 3]));
+        await _pause();
+        expect(hooks.rekeyPendingPackets, hasLength(2));
+        // The connection is lost before the exchange is over.
+        transport.closeWithError(SSHSocketError('lost'));
+        await upload.done;
+        await _pause();
+        expect(hooks.rekeyPendingPackets, hasLength(2));
+      });
+      expect(uncaught, isEmpty);
     });
 
     test(
@@ -245,7 +280,7 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       final waits = <Completer<void>>[];
       final channel = _channel(
         sent.add,
-        socketDrained: () => (waits..add(Completer<void>())).last.future,
+        transportDrained: () => (waits..add(Completer<void>())).last.future,
       ).channel;
       final data = Uint8List.sublistView(_bytes, 0, 5 * _packet + 100);
       channel.addData(data);
@@ -269,7 +304,7 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       var keys = 0;
       final channel = _channel(
         (message) => keys++,
-        socketDrained: () => Completer<void>().future,
+        transportDrained: () => Completer<void>().future,
       ).channel;
       for (var i = 0; i < 1000; i++) {
         channel.addData(Uint8List(4));
@@ -288,7 +323,7 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       final wait = Completer<void>();
       final channel = _channel(
         sent.add,
-        socketDrained: () => wait.future,
+        transportDrained: () => wait.future,
       ).channel..addData(Uint8List.sublistView(_bytes, 0, 4 * _packet));
       await _pause(1);
       channel.destroy();
@@ -308,7 +343,7 @@ void registerDomainServicesSshTypingDuringUploadTests() {
         _channel(
           (_) => sent.add(id),
           id: id,
-          socketDrained: () => drained.future,
+          transportDrained: () => drained.future,
         ).channel.addData(Uint8List.sublistView(_bytes, 0, 20 * _packet));
       }
       for (var turn = 1; turn <= 10; turn++) {
@@ -377,9 +412,13 @@ void registerDomainServicesSshTypingDuringUploadTests() {
         link
           ..send([1])
           ..hangUp();
+        await expectLater(socket.flush(), throwsA(isA<SocketException>()));
         await drained;
+        await expectLater(socket.flush(), throwsA(isA<SocketException>()));
         await expectLater(socket.done, throwsA(isA<SocketException>()));
+        await expectLater(socket.sink.done, throwsA(isA<SocketException>()));
         await expectLater(socket.close(), throwsA(isA<SocketException>()));
+        await expectLater(socket.sink.close(), throwsA(isA<SocketException>()));
         expect(SSHPacedSink.drained(socket.sink), isNull);
 
         // Nobody listens to this one.

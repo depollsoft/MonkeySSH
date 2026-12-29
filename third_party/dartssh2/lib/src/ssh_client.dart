@@ -2454,7 +2454,7 @@ class SSHClient {
       remoteMaximumPacketSize: remoteMaximumPacketSize,
       sendMessage: _sendMessage,
       onFlush: flush,
-      socketDrained: () => SSHPacedSink.drained(socket.sink),
+      transportDrained: () => _transport.drained,
       printDebug: printDebug,
     );
 

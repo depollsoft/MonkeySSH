@@ -67,11 +67,12 @@ channel waits for the socket (see `SSHPacedSink` below).
   although every later session still gets `SSH_AUTH_SOCK`; waiting for that
   refusal failed each later session with `Failed to request agent forwarding`.
 
-`lib/src/socket/`, `lib/src/ssh_channel.dart`, `lib/src/forward/ssh_forward.dart`:
+`lib/src/socket/`, `lib/src/ssh_channel.dart`, `lib/src/ssh_transport.dart`,
+`lib/src/forward/ssh_forward.dart`:
 
-- A channel that has sent 4 KiB waits until the socket has taken everything
-  before it sends the next packet (`SSHPacedSink`,
-  `SSHChannelController.socketDrained`). Upstream encrypts and queues a whole
+- A channel that has sent 4 KiB waits until the socket has taken everything,
+  and until a running key exchange is over, before it sends the next packet
+  (`SSHPacedSink`, `SSHTransport.drained`). Upstream encrypts and queues a whole
   window at once, up to 2 MiB, and nothing can overtake it: at 1 Mbit/s a key
   typed during an upload waited up to 17 seconds. Order within a channel is
   unchanged.
