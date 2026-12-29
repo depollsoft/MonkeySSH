@@ -2280,8 +2280,8 @@ class MonkeyMuxService
   /// The server then sends that title, and the window's activity with it, only
   /// every five seconds. A window looks idle after 15 seconds, and a working
   /// agent must never do so, or it could be restarted. So the title is hidden
-  /// only once some activity has read as recent (`activityReadRecent`), which
-  /// bounds how far the host's clock can be behind this device's.
+  /// only while its activity reads as recent (`activityReadRecent`), which bounds
+  /// how far the host's clock can be behind this device's.
   static String? _activeWindowWithHiddenTitle(_MonkeyMuxSessionState state) {
     final windows = state.windows;
     if (windows == null || !state.activityReadRecent) return null;
@@ -4202,24 +4202,28 @@ class _MonkeyMuxSessionState {
   bool clientVisibilityLatestFailed = false;
   int clientVisibilitySerial = 0;
 
-  /// Whether the current control connection reported some window's activity at
-  /// most [_recentActivitySeconds] ago by this device's clock.
+  /// Whether the active window's activity, as the current control connection
+  /// reported it, reads as recent by this device's clock.
   bool activityReadRecent = false;
-  static const _recentActivitySeconds = 5;
 
   /// Takes note of the activity in [received], which must come from the server.
   /// Windows cached from an earlier connection say nothing about its clock now.
+  ///
+  /// The clock can also go back later. While a title is hidden, an update can
+  /// be five seconds old if the agent paused, so one that reads as up to seven
+  /// is still fine. With a clock that far behind, the activity gets at most 13
+  /// seconds old before the next update, which leaves two for the network.
   void readActivity(Iterable<TmuxWindow> received) {
-    if (activityReadRecent ||
-        !received.any(
-          (window) =>
-              (window.idleSeconds ?? _recentActivitySeconds + 1) <=
-              _recentActivitySeconds,
-        )) {
+    for (final window in received) {
+      final age = window.idleSeconds;
+      if (!window.isActive || age == null) continue;
+      final recent = age <= (activityReadRecent ? 7 : 5);
+      if (recent != activityReadRecent) {
+        activityReadRecent = recent;
+        layoutController.onWindows?.call();
+      }
       return;
     }
-    activityReadRecent = true;
-    layoutController.onWindows?.call();
   }
 
   /// Consecutive failed sends, and the timer that retries the last one.

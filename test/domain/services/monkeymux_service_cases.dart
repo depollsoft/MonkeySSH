@@ -2664,6 +2664,111 @@ exit 17
           expect(server.titleHidden, [null, '@1', null, '@1']);
         });
 
+        /// Fails if an agent that keeps working could count as idle after an
+        /// update that read as [secondsOld]. While its title is hidden, the next
+        /// one can take five seconds, and one more on the way.
+        void expectNeverIdle(_FakeVisibilityServer server, int secondsOld) {
+          final wait = server.titleHidden.last == null ? 0 : 6;
+          expect(
+            isTerminalWindowIdleForRestart(
+              TmuxWindow(
+                index: 0,
+                id: '@1',
+                name: 'codex',
+                isActive: true,
+                currentCommand: 'codex',
+                agentSessionTitle: 'Refactor the store',
+                lastActivityEpochSeconds: epoch(behind: secondsOld + wait),
+              ),
+            ),
+            isFalse,
+            reason: 'activity read as $secondsOld s old',
+          );
+        }
+
+        test('is shown again once the host clock goes back', () async {
+          final viewers = ConnectionViewers();
+          addTearDown(viewers.dispose);
+          final (:service, session: _, :server) = await start(
+            capabilities: ['client-visibility', 'output-pace-v1'],
+            connectionId: 964,
+            titleViewers: viewers,
+          );
+          viewers.addListener(service.syncWhatIsShown);
+          for (var back = 1; back <= 14; back++) {
+            server.sendWindows([codex(), claude()]);
+            await pumpEventQueue();
+            expect(server.titleHidden.last, '@1');
+            // Another agent's window says nothing about this one.
+            server
+              ..sendWindow(codex(title: 'store', behind: back))
+              ..sendWindow(claude());
+            await pumpEventQueue();
+            expectNeverIdle(server, back);
+          }
+          expect(server.titleHidden.last, isNull);
+          final told = server.titleHidden.length;
+          server.sendWindow(codex(behind: 14));
+          await pumpEventQueue();
+          expect(server.titleHidden, hasLength(told));
+        });
+
+        test('is shown again if a reconnection first lists activity from '
+            'before the host clock went back', () async {
+          final viewers = ConnectionViewers();
+          addTearDown(viewers.dispose);
+          final (:service, session: _, :server) = await start(
+            capabilities: ['client-visibility', 'output-pace-v1'],
+            connectionId: 965,
+            titleViewers: viewers,
+          );
+          viewers.addListener(service.syncWhatIsShown);
+          server
+            ..sendWindows([codex()])
+            ..dropConnection();
+          final deadline = DateTime.now().add(const Duration(seconds: 5));
+          while (server.connections.length < 2 &&
+              DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+          await pumpEventQueue();
+          expect(server.requests.last, (1, false));
+          server.sendWindows([codex(behind: 2)]);
+          await pumpEventQueue();
+          server.sendWindow(codex(title: 'store', behind: 14));
+          await pumpEventQueue();
+          expect(server.titleHidden.last, isNull);
+          expectNeverIdle(server, 14);
+        });
+
+        test('costs one message when an idle window changes', () async {
+          final viewers = ConnectionViewers();
+          addTearDown(viewers.dispose);
+          final (:service, session: _, :server) = await start(
+            capabilities: ['client-visibility', 'output-pace-v1'],
+            connectionId: 966,
+            titleViewers: viewers,
+          );
+          viewers.addListener(service.syncWhatIsShown);
+          server.sendWindows([codex(), claude()]);
+          await pumpEventQueue();
+          expect(server.titleHidden, [null, '@1']);
+          for (var i = 0; i < 5; i++) {
+            final idle = codex(sessionTitle: 'Name $i', behind: 600);
+            server.sendWindow(idle);
+            await pumpEventQueue();
+            // The other agent works.
+            server.sendWindows([idle, claude()]);
+            await pumpEventQueue();
+          }
+          expect(server.titleHidden, [null, '@1', null]);
+          server
+            ..sendWindow(codex())
+            ..sendWindow(codex(title: 'store'));
+          await pumpEventQueue();
+          expect(server.titleHidden, [null, '@1', null, '@1']);
+        });
+
         // The server sends a hidden title, and the window's activity with it,
         // only every five seconds. A host whose clock is behind makes that
         // activity look older still.
