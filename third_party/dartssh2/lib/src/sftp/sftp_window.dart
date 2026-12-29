@@ -3,9 +3,9 @@ part of 'sftp_client.dart';
 /// A read or write of file data that waits for its turn in a
 /// [_TransferWindow].
 class _Transfer {
-  _Transfer(this.window, this.file, this.bytes);
+  _Transfer(this.id, this.file, this.bytes);
 
-  final _TransferWindow window;
+  final int id;
 
   final SftpFile file;
 
@@ -58,6 +58,9 @@ class _TransferWindow {
 
   /// The files whose data waits, the one whose turn is next in front.
   final _waiting = <SftpFile, Queue<_Transfer>>{};
+
+  Iterable<int> get waitingIds =>
+      _waiting.values.expand((transfers) => transfers).map((t) => t.id);
 
   Duration? _quickest;
 

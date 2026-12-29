@@ -137,6 +137,64 @@ void registerDomainServicesSftpTransferWindowTests() {
       });
     });
 
+    test('does not count as in front of a request while it waits', () {
+      fakeAsync((async) {
+        const limit = Duration(seconds: 10);
+        final server = _Server(async, bytesPerSecond: 64 * _kib);
+        server.upload(4 * _mib).ignore();
+        async.elapse(const Duration(seconds: 25));
+        server.forgets = (type) => type == SftpStatPacket.packetType;
+        Object? result;
+        SftpClient.withRequestTimeout(
+          limit,
+          () => server.client.stat('/home/demo'),
+        ).then<void>((_) {}, onError: (Object error) => result = error);
+        async.elapse(const Duration(seconds: 5) + limit);
+        expect(result, isA<TimeoutException>());
+      });
+    });
+
+    test('may wait for the turns of many other files', () {
+      fakeAsync((async) {
+        final server = _Server(async, bytesPerSecond: 32 * _kib);
+        // The last twelve files don't fit into the first window. Each chunk
+        // takes the link a second, so a turn takes longer than the limit.
+        const count = 16;
+        var done = 0;
+        Object? failure;
+        for (var i = 0; i < count; i++) {
+          SftpClient.withRequestTimeout(const Duration(seconds: 10), () async {
+            final file = await server.client.createPrivateFile('/home/demo/$i');
+            await file.writeBytes(Uint8List(256 * _kib));
+          }).then<void>((_) => done++, onError: (Object e) => failure = e);
+        }
+        async.elapse(const Duration(minutes: 4));
+        expect(failure, isNull);
+        expect(done, count);
+      });
+    });
+
+    test('ignores an answer to data that was not sent yet', () {
+      fakeAsync((async) {
+        final server = _Server(async, bytesPerSecond: 64 * _kib);
+        Object? result;
+        server
+            .upload(4 * _mib)
+            .then<void>(
+              (_) => result = 'done',
+              onError: (Object error) => result = error,
+            );
+        async.elapse(const Duration(seconds: 1));
+        // The first window takes some 32 of the 64 chunks that are offered.
+        for (var id = 50; id < 60; id++) {
+          server.confirm(id);
+        }
+        async.elapse(const Duration(minutes: 2));
+        expect(result, 'done');
+        expect(server.disk.host.files['/home/demo/new'], hasLength(4 * _mib));
+      });
+    });
+
     test('is not sent for a file that was closed meanwhile', () {
       fakeAsync((async) {
         final server = _Server(async, bytesPerSecond: 64 * _kib);

@@ -59,6 +59,9 @@ class SlowSftpServer {
   /// Whether the reply to a request that was carried out gets lost.
   bool Function(int packetType)? forgets;
 
+  /// Sends a success for request [id], whether it has arrived or not.
+  void confirm(int id) => _reply(_status(id, SftpStatusCode.ok));
+
   /// When the client last heard from the server.
   DateTime? lastReply;
 

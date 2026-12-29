@@ -154,8 +154,14 @@ class SftpClient {
   final _clock = clock.stopwatch()..start();
 
   /// When each request with a limit was sent, or the server last answered one
-  /// in front of it.
+  /// in front of it. File data that waits for its turn is here as well.
   final _movedUpAt = <int, Duration>{};
+
+  /// The order in which the unanswered requests were sent. It is not the order
+  /// of their IDs, as file data gets one before it waits for its turn.
+  final _places = <int, int>{};
+
+  var _sent = 0;
 
   late final _replyWaiters = PendingRequests<int, SftpResponsePacket>(
     terminalState: _terminalState,
@@ -462,6 +468,7 @@ class SftpClient {
     final writer = SSHMessageWriter();
     writer.writeUint32(data.length);
     writer.writeBytes(data);
+    if (packet is SftpRequestPacket) _places[packet.requestId] = _sent++;
     _channel.addData(writer.takeBytes());
   }
 
@@ -490,19 +497,21 @@ class SftpClient {
 
   /// Sends the [request] for [transfer] when it is its turn.
   ///
-  /// It counts as sent while it waits, so the same limit applies as if it were
-  /// under way.
+  /// The limit on its reply already runs while it waits, and starts again with
+  /// each answer that moves the window on.
   Future<SftpResponsePacket> _sendInTurn(
     SftpRequestPacket request,
-    _Transfer transfer,
+    _TransferWindow window,
+    SftpFile file,
+    int bytes,
   ) async {
     final timeout = Zone.current[_requestTimeoutKey] as Duration?;
     await _handshakeWithin(timeout);
     final id = request.requestId;
     final reply = _waitReply(id);
-    final window = transfer.window;
+    final transfer = _Transfer(id, file, bytes);
     window.add(transfer, () {
-      if (transfer.file.isClosed) {
+      if (file.isClosed) {
         // The server may have given the handle to another file by now.
         _replyWaiters.fail(id, SftpError('File is closed'));
       } else {
@@ -514,6 +523,10 @@ class SftpClient {
           ? reply
           : _replyWithin(timeout, id, reply));
       window.answered(transfer);
+      final now = _clock.elapsed;
+      for (final id in window.waitingIds) {
+        if (_movedUpAt.containsKey(id)) _movedUpAt[id] = now;
+      }
       return answer;
     } finally {
       window.remove(transfer);
@@ -591,7 +604,7 @@ class SftpClient {
       offset: offset,
       length: length,
     );
-    return await _sendInTurn(request, _Transfer(_downloads, file, length));
+    return await _sendInTurn(request, _downloads, file, length);
   }
 
   Future<SftpResponsePacket> _sendWrite(
@@ -605,7 +618,7 @@ class SftpClient {
       offset: offset,
       data: data,
     );
-    return await _sendInTurn(request, _Transfer(_uploads, file, data.length));
+    return await _sendInTurn(request, _uploads, file, data.length);
   }
 
   Future<SftpResponsePacket> _sendLStat(String path) async {
@@ -705,8 +718,11 @@ class SftpClient {
   }
 
   bool _dispatchReply(SftpResponsePacket packet) {
+    final place = _places.remove(packet.requestId);
+    // The server can't know a request that was not sent.
+    if (place == null) return false;
     final now = _clock.elapsed;
-    _movedUpAt.updateAll((id, at) => id > packet.requestId ? now : at);
+    _movedUpAt.updateAll((id, at) => (_places[id] ?? 0) > place ? now : at);
     return _replyWaiters.complete(packet.requestId, packet);
   }
 
