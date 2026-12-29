@@ -384,16 +384,15 @@ abstract final class AcpPermissionPolicyEvaluator {
 
   /// Synchronously evaluates a `session/request_permission` request under
   /// [AcpPermissionPolicy.readOnly], failing closed on non-read kinds,
-  /// command/other subjects, and mutation content while leaving `interaction_*`
-  /// questions and verified read-only requests for the user.
+  /// command/other subjects, ambiguous/conflicting v1/v2 shapes, and mutation
+  /// content while leaving clean `interaction_*` questions and verified
+  /// read-only requests for the user.
   static AcpPermissionPolicyDecision evaluateReadOnlyPermissionRequest({
     required AcpPermissionRequest request,
     AcpTrackedToolCallState? tracked,
   }) {
-    if (isAcpInteractionToolCallId(request.toolCall.toolCallId)) {
-      return const AcpPermissionPolicyDecision.ask();
-    }
-    if (request.subject is AcpCommandPermissionSubject ||
+    if (request.hasAmbiguousOrUnsafeShape ||
+        request.subject is AcpCommandPermissionSubject ||
         request.subject is AcpOtherPermissionSubject) {
       return AcpPermissionPolicyDecision.deny(
         selectRejectOption(request.options),
@@ -408,8 +407,16 @@ abstract final class AcpPermissionPolicyEvaluator {
     final hasMutation =
         contentHasMutation(request.toolCall.content) ||
         (tracked?.hasMutationContent ?? false);
+    if (hasNonRead || hasMutation) {
+      return AcpPermissionPolicyDecision.deny(
+        selectRejectOption(request.options),
+      );
+    }
+    if (isAcpInteractionToolCallId(request.toolCall.toolCallId)) {
+      return const AcpPermissionPolicyDecision.ask();
+    }
     final resolvedKind = requestKind ?? trackedKind;
-    if (!hasNonRead && !hasMutation && isReadKind(resolvedKind)) {
+    if (isReadKind(resolvedKind)) {
       return const AcpPermissionPolicyDecision.ask();
     }
     return AcpPermissionPolicyDecision.deny(
@@ -433,16 +440,16 @@ abstract final class AcpPermissionPolicyEvaluator {
       return const AcpPermissionPolicyDecision.ask();
     }
 
-    // Never auto-approve or auto-deny `interaction_*` user-input questions.
-    if (isAcpInteractionToolCallId(request.toolCall.toolCallId)) {
-      return const AcpPermissionPolicyDecision.ask();
-    }
-
     if (policy == AcpPermissionPolicy.readOnly) {
       return evaluateReadOnlyPermissionRequest(
         request: request,
         tracked: tracked,
       );
+    }
+
+    // Never auto-approve `interaction_*` user-input questions.
+    if (isAcpInteractionToolCallId(request.toolCall.toolCallId)) {
+      return const AcpPermissionPolicyDecision.ask();
     }
 
     final option = selectAutoApproveOption(request.options);
@@ -455,8 +462,9 @@ abstract final class AcpPermissionPolicyEvaluator {
     }
 
     // AcpPermissionPolicy.autoAcceptEdits:
-    // Command subjects never qualify as workspace edits.
-    if (request.subject is AcpCommandPermissionSubject ||
+    // Ambiguous shapes and command subjects never qualify as workspace edits.
+    if (request.hasAmbiguousOrUnsafeShape ||
+        request.subject is AcpCommandPermissionSubject ||
         request.subject is AcpOtherPermissionSubject) {
       return const AcpPermissionPolicyDecision.ask();
     }

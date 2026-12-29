@@ -2572,6 +2572,21 @@ func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
 		if got := b.hostPermissionDecisionForSessionLocked("s1", conflictingInteraction); got != acpHostPermissionDeny {
 			t.Fatalf("conflicting interaction under readOnly = %v, want acpHostPermissionDeny", got)
 		}
+		commandInteraction := json.RawMessage(`{"sessionId":"s1","title":"Run","subject":{"type":"command","toolCallId":"interaction_cmd","command":"rm -rf /tmp/x"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", commandInteraction); got != acpHostPermissionDeny {
+			t.Fatalf("command subject with interaction_cmd under readOnly = %v, want acpHostPermissionDeny", got)
+		}
+		editInteraction := json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"interaction_edit","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", editInteraction); got != acpHostPermissionDeny {
+			t.Fatalf("edit toolCall with interaction_edit under readOnly = %v, want acpHostPermissionDeny", got)
+		}
+		b.hostToolCalls = map[string]acpHostTrackedToolCall{
+			"s1\x00interaction_tracked": {kind: "edit", hasNonReadKind: true},
+		}
+		trackedMutInteraction := json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"interaction_tracked","title":"Choose"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", trackedMutInteraction); got != acpHostPermissionDeny {
+			t.Fatalf("tracked mutation with interaction_tracked under readOnly = %v, want acpHostPermissionDeny", got)
+		}
 		cleanInteraction := json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"interaction_q1","title":"Choose"},"options":[{"optionId":"a","kind":"allow_once"}]}`)
 		if got := b.hostPermissionDecisionForSessionLocked("s1", cleanInteraction); got != acpHostPermissionRelay {
 			t.Fatalf("clean interaction under readOnly = %v, want acpHostPermissionRelay", got)

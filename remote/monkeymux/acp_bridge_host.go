@@ -855,13 +855,75 @@ func (b *acpBridge) acpIsReadOnlyPermissionRequestLocked(sessionID string, reque
 	return isAcpReadToolKind(resolvedKind)
 }
 
+func (b *acpBridge) acpIsSafeReadOnlyInteractionQuestionLocked(sessionID string, requestParams json.RawMessage) bool {
+	ids := parseAcpPermissionIdentifiers(requestParams)
+	if !ids.anyInteraction || ids.conflicting || ids.canonicalID == "" {
+		return false
+	}
+	var params struct {
+		ToolCall *struct {
+			Kind    string          `json:"kind"`
+			Content json.RawMessage `json:"content"`
+		} `json:"toolCall"`
+		Subject *struct {
+			Type     string `json:"type"`
+			ToolCall *struct {
+				Kind    string          `json:"kind"`
+				Content json.RawMessage `json:"content"`
+			} `json:"toolCall"`
+		} `json:"subject"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil {
+		return false
+	}
+	if params.Subject != nil {
+		subjectType := strings.ToLower(strings.TrimSpace(params.Subject.Type))
+		if subjectType != "" && subjectType != "tool_call" {
+			return false
+		}
+	}
+	if params.ToolCall != nil {
+		if k := strings.TrimSpace(params.ToolCall.Kind); k != "" && !isAcpReadToolKind(k) {
+			return false
+		}
+		if acpContentContainsMutation(params.ToolCall.Content) {
+			return false
+		}
+	}
+	if params.Subject != nil && params.Subject.ToolCall != nil {
+		if k := strings.TrimSpace(params.Subject.ToolCall.Kind); k != "" && !isAcpReadToolKind(k) {
+			return false
+		}
+		if acpContentContainsMutation(params.Subject.ToolCall.Content) {
+			return false
+		}
+	}
+	if b.hostEvictedToolCallsOverflow || (sessionID != "" && b.hostEvictedOverflowSessions[sessionID]) {
+		return false
+	}
+	if sessionID != "" {
+		key := sessionID + "\x00" + ids.canonicalID
+		if _, evictedUnsafe := b.hostEvictedToolCalls[key]; evictedUnsafe {
+			return false
+		}
+		if b.hostToolCalls != nil {
+			tracked := b.hostToolCalls[key]
+			if tracked.hasNonReadKind || tracked.hasMutationContent ||
+				(tracked.kind != "" && !isAcpReadToolKind(tracked.kind)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (b *acpBridge) hostPermissionDecisionForSessionLocked(sessionID string, requestParams json.RawMessage) acpHostPermissionDecision {
 	policy := stricterAcpPermissionPolicy(
 		b.hostPermissionPolicyForSessionLocked(sessionID),
 		parseAcpRequestPermissionPolicy(requestParams),
 	)
 	if policy == acpPermissionPolicyReadOnly {
-		if acpIsUserInteractionQuestion(requestParams) {
+		if b.acpIsSafeReadOnlyInteractionQuestionLocked(sessionID, requestParams) {
 			return acpHostPermissionRelay
 		}
 		if b.acpIsReadOnlyPermissionRequestLocked(sessionID, requestParams) {

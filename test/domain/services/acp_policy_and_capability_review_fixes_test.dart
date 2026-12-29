@@ -1217,6 +1217,117 @@ void main() {
         'reject',
       );
     });
+
+    test('denies mixed v1/v2 command payloads, conflicting IDs, and command or '
+        'mutating interaction_* requests under readOnly', () async {
+      final transport = _DirectTransport();
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      final fs = _ControlledFileSystem();
+      final registry = AcpPendingRequestRegistry();
+      final executor = _NoopTerminalExecutor();
+      final service = AcpClientCapabilityService(
+        allowedRoots: const ['/workspace'],
+        fileSystem: fs,
+        terminalExecutor: executor,
+        registry: registry,
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      )..attach(client);
+      addTearDown(() async {
+        await service.close();
+        await client.close();
+      });
+
+      // 1. Mixed-shape payload: v1 toolCall.kind=read with v2 command subject.
+      transport
+        ..sendRequest('ro-mixed-cmd', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'tc-mixed-1', 'kind': 'read'},
+          'subject': {'type': 'command', 'command': 'rm -rf /tmp/x'},
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        // 2. Conflicting v1 and v2 toolCallIds with interaction_* prefix.
+        ..sendRequest('ro-conflict-id', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'interaction_q1', 'kind': 'read'},
+          'subject': {
+            'type': 'tool_call',
+            'toolCall': {'toolCallId': 'other-2', 'kind': 'read'},
+          },
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        // 3. v2 command subject carrying interaction_cmd toolCallId.
+        ..sendRequest('ro-inter-cmd', 'session/request_permission', {
+          'sessionId': 's1',
+          'title': 'Run command',
+          'subject': {
+            'type': 'command',
+            'toolCallId': 'interaction_cmd',
+            'command': 'rm -rf /tmp/x',
+          },
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        // 4. Non-read toolCall carrying interaction_edit toolCallId.
+        ..sendRequest('ro-inter-edit', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'interaction_edit', 'kind': 'edit'},
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        // 5. Tracked mutation tool call carrying interaction_tracked toolCallId.
+        ..sendNotification('session/update', {
+          'sessionId': 's1',
+          'update': {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'interaction_tracked',
+            'kind': 'edit',
+          },
+        })
+        ..sendRequest('ro-inter-tracked', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'interaction_tracked', 'title': 'Choose'},
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        // 6. Clean interaction question still prompts user.
+        ..sendRequest('ro-inter-clean', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'interaction_q2', 'title': 'Choose'},
+          'options': [
+            {'optionId': 'a', 'name': 'Option A', 'kind': 'allow_once'},
+          ],
+        });
+      await _settle();
+
+      for (final id in const [
+        'ro-mixed-cmd',
+        'ro-conflict-id',
+        'ro-inter-cmd',
+        'ro-inter-edit',
+        'ro-inter-tracked',
+      ]) {
+        expect(
+          ((transport.responseFor(id)?['result'] as Map?)?['outcome']
+              as Map?)?['optionId'],
+          'reject',
+          reason: '$id must be denied under readOnly',
+        );
+      }
+      expect(transport.responseFor('ro-inter-clean'), isNull);
+      expect(registry.requests.map((r) => r.id), ['s:ro-inter-clean']);
+    });
   });
 }
 
