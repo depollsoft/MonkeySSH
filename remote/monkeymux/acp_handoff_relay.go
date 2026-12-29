@@ -663,8 +663,33 @@ func (s *handoffBridgeState) syncChildPermissionsAtGen(b *acpBridge, session str
 	if newPolicy == "" {
 		newPolicy = acpPermissionPolicyAsk
 	}
-	newRank := acpPermissionPolicyRank(newPolicy)
-	newAutoApprove := newPolicy == acpPermissionPolicyYolo
+
+	// For bridge-wide updates (session == ""), preserve any stricter
+	// per-session host policy on b so scoped forks (e.g. an Ask fork) are
+	// never upgraded by a bridge-wide YOLO configure.
+	var scopedHostPolicies map[string]string
+	if session == "" && b != nil {
+		b.mu.Lock()
+		if len(b.hostPermissionPolicyBySession) > 0 || len(b.hostAutoApproveBySession) > 0 {
+			scopedHostPolicies = make(map[string]string, len(b.hostPermissionPolicyBySession)+len(b.hostAutoApproveBySession))
+			for sid, policy := range b.hostPermissionPolicyBySession {
+				if p := normalizeAcpPermissionPolicy(policy); p != "" {
+					scopedHostPolicies[sid] = p
+				}
+			}
+			for sid, auto := range b.hostAutoApproveBySession {
+				if _, ok := scopedHostPolicies[sid]; ok {
+					continue
+				}
+				if auto {
+					scopedHostPolicies[sid] = acpPermissionPolicyYolo
+				} else {
+					scopedHostPolicies[sid] = acpPermissionPolicyAsk
+				}
+			}
+		}
+		b.mu.Unlock()
+	}
 
 	s.mu.Lock()
 	if gen > 0 && s.policyGen != gen {
@@ -685,21 +710,33 @@ func (s *handoffBridgeState) syncChildPermissionsAtGen(b *acpBridge, session str
 		if task.closed || (session != "" && task.session != session) {
 			continue
 		}
+		taskPolicy := newPolicy
+		if session == "" {
+			if cfg := s.sessionConfigs[task.session]; cfg != nil {
+				taskPolicy = stricterAcpPermissionPolicy(taskPolicy, cfg.effectivePermissionPolicy())
+			}
+			if scopedPolicy := scopedHostPolicies[task.session]; scopedPolicy != "" {
+				taskPolicy = stricterAcpPermissionPolicy(taskPolicy, scopedPolicy)
+			}
+		}
+		taskRank := acpPermissionPolicyRank(taskPolicy)
+		taskAutoApprove := taskPolicy == acpPermissionPolicyYolo
+
 		if task.readOnlyOverride {
 			actions = append(actions, childAction{
 				task:                    task,
 				policy:                  acpPermissionPolicyReadOnly,
 				autoApprove:             false,
-				readOnlyAutoApproveRead: newAutoApprove && !task.requireApprovalOverride,
+				readOnlyAutoApproveRead: taskAutoApprove && !task.requireApprovalOverride,
 			})
 			continue
 		}
 		if task.requireApprovalOverride {
-			if newRank < acpPermissionPolicyRank(acpPermissionPolicyAsk) {
-				task.permissionPolicy = newPolicy
+			if taskRank < acpPermissionPolicyRank(acpPermissionPolicyAsk) {
+				task.permissionPolicy = taskPolicy
 				actions = append(actions, childAction{
 					task:     task,
-					policy:   newPolicy,
+					policy:   taskPolicy,
 					stop:     true,
 					stopText: "The user lowered the permission level, which ends the agents that started with broader permissions.",
 				})
@@ -710,21 +747,21 @@ func (s *handoffBridgeState) syncChildPermissionsAtGen(b *acpBridge, session str
 		if task.launchedAutoApprove && appliedRank < acpPermissionPolicyRank(acpPermissionPolicyYolo) {
 			appliedRank = acpPermissionPolicyRank(acpPermissionPolicyYolo)
 		}
-		if newRank < appliedRank {
+		if taskRank < appliedRank {
 			cause := "The user lowered the permission level, which ends the agents that started with broader permissions."
 			if task.launchedAutoApprove || appliedRank >= acpPermissionPolicyRank(acpPermissionPolicyYolo) {
 				cause = "The user turned off automatic approval, which ends the agents that started with it."
 			}
-			task.permissionPolicy = newPolicy
-			actions = append(actions, childAction{task: task, policy: newPolicy, stop: true, stopText: cause})
+			task.permissionPolicy = taskPolicy
+			actions = append(actions, childAction{task: task, policy: taskPolicy, stop: true, stopText: cause})
 		} else {
-			task.permissionPolicy = newPolicy
+			task.permissionPolicy = taskPolicy
 			actions = append(actions, childAction{
 				task:                    task,
-				policy:                  newPolicy,
-				autoApprove:             newAutoApprove,
+				policy:                  taskPolicy,
+				autoApprove:             taskAutoApprove,
 				readOnlyAutoApproveRead: false,
-				clearParentOverride:     newPolicy != acpPermissionPolicyReadOnly,
+				clearParentOverride:     taskPolicy != acpPermissionPolicyReadOnly,
 			})
 		}
 	}

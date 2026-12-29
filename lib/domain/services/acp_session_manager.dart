@@ -3305,6 +3305,14 @@ class AcpSessionManager {
           'Stop the current turn before handing off.',
         );
       }
+      controller._flushPendingSessionUpdates();
+      if (controller._effectivePermissionPolicy.index <
+          permissionPolicy.index) {
+        return refuse(
+          AcpSessionErrorKind.unknown,
+          'Permission settings changed while starting the handoff. Try again.',
+        );
+      }
       return null;
     }
 

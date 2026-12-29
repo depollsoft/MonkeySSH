@@ -3112,6 +3112,101 @@ void main() {
         permissionPolicy: AcpPermissionPolicy.readOnly,
       );
       expect(oscillatingResult, isA<AcpSessionLaunchFailed>());
+
+      // 11. If the parent session's effective policy decreases while
+      //     handOffSession is awaiting async launch/cwd setup, the handoff
+      //     aborts instead of launching a replacement with stale YOLO flags.
+      final handoffCwdGate = Completer<void>();
+      final handoffCwdStarted = Completer<void>();
+      var handoffTransportsCreated = 0;
+      late FakeAcpTransport parentTransport;
+      final raceConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async {
+          if (handoffTransportsCreated > 0 && !handoffCwdStarted.isCompleted) {
+            handoffCwdStarted.complete();
+            await handoffCwdGate.future;
+          }
+          return '/home/test';
+        },
+        transportFactory: (_, _, _, {required takeOver}) {
+          handoffTransportsCreated++;
+          final t = FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'parent-race-1',
+                  'configOptions': [
+                    {
+                      'id': 'mode',
+                      'name': 'Mode',
+                      'category': 'mode',
+                      'type': 'select',
+                      'currentValue': 'bypassPermissions',
+                      'options': [
+                        {'value': 'default', 'name': 'Default'},
+                        {
+                          'value': 'bypassPermissions',
+                          'name': 'Bypass Permissions',
+                        },
+                      ],
+                    },
+                  ],
+                });
+                return true;
+              }
+              return false;
+            },
+          );
+          if (handoffTransportsCreated == 1) {
+            parentTransport = t;
+          }
+          return t;
+        },
+      );
+      final raceManager = buildManager(raceConnector);
+      final parentLaunch = await raceManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      expect(parentLaunch, isA<AcpSessionLaunchStarted>());
+      final parentKey = (parentLaunch as AcpSessionLaunchStarted).key;
+
+      final handoffFuture = raceManager.handOffSession(
+        parentKey,
+        providerId: AcpBuiltinProviderIds.codex,
+        cwd: '/home/test',
+      );
+      await handoffCwdStarted.future;
+
+      // Simulate another device or user downgrading the parent to Ask during
+      // async handoff setup.
+      await raceManager.setPermissionPolicy(parentKey, AcpPermissionPolicy.ask);
+      parentTransport.notify('session/update', {
+        'sessionId': 'parent-race-1',
+        'update': {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': [
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'default',
+              'options': [
+                {'value': 'default', 'name': 'Default'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ],
+        },
+      });
+      handoffCwdGate.complete();
+
+      final handoffResult = await handoffFuture;
+      expect(handoffResult, isA<AcpSessionLaunchFailed>());
+      expect(handoffTransportsCreated, 1);
     });
   });
 }

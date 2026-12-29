@@ -2314,6 +2314,55 @@ func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
 		}
 	})
 
+	t.Run("bridge-wide YOLO configure preserves stricter scoped Ask parent policy on child", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "ok")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Work","summary":"Work","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "ok") {
+			t.Fatalf("delegate_task = %q (err=%v)", text, isErr)
+		}
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		if len(state.tasks) != 1 {
+			state.mu.Unlock()
+			t.Fatalf("expected 1 task, got %d", len(state.tasks))
+		}
+		parentSession := state.tasks[0].session
+		if state.sessionConfigs == nil {
+			state.sessionConfigs = map[string]*handoffConfig{}
+		}
+		state.sessionConfigs[parentSession] = &handoffConfig{
+			Enabled:          true,
+			SessionID:        parentSession,
+			PermissionPolicy: acpPermissionPolicyAsk,
+		}
+		state.mu.Unlock()
+		rig.parent.mu.Lock()
+		rig.parent.hostPermissionPolicyBySession = map[string]string{
+			parentSession: acpPermissionPolicyAsk,
+		}
+		rig.parent.hostAutoApproveBySession = map[string]bool{
+			parentSession: false,
+		}
+		rig.parent.mu.Unlock()
+
+		// A bridge-wide YOLO configure (session == "") must not upgrade the
+		// child whose parent session is scoped to Ask.
+		state.syncChildPermissions(rig.parent, "", acpPermissionPolicyYolo)
+
+		state.mu.Lock()
+		gotTaskPolicy := state.tasks[0].permissionPolicy
+		state.mu.Unlock()
+		child.bridge.mu.Lock()
+		gotChildPolicy := child.bridge.hostPermissionPolicy
+		gotChildAuto := child.bridge.hostAutoApprove
+		child.bridge.mu.Unlock()
+		if gotTaskPolicy != acpPermissionPolicyAsk || gotChildPolicy != acpPermissionPolicyAsk || gotChildAuto {
+			t.Fatalf("after bridge-wide YOLO configure on Ask fork: task=%q child=%q auto=%v, want ask/ask/false",
+				gotTaskPolicy, gotChildPolicy, gotChildAuto)
+		}
+	})
+
 	t.Run("broader provider option with no restrictive fallback fails closed in handoff and orchestrator", func(t *testing.T) {
 		// Handoff child starting in bypassPermissions with no restrictive option fails closed.
 		child := newHandoffTestAgent(t, "should not run")
