@@ -438,13 +438,24 @@ void registerDomainServicesAgentListCommandChannelTests() {
       Future<void> onSh(
         Future<void> Function(AgentListCommandChannel channel) body, {
         bool ownProcessGroup = true,
+        Map<String, String> programs = const {},
       }) async {
         final temporary = Directory('${folder.path}/tmp')..createSync();
+        final bin = Directory('${folder.path}/bin')..createSync();
+        for (final MapEntry(key: name, value: body) in programs.entries) {
+          final program = File('${bin.path}/$name')
+            ..writeAsStringSync('#!/bin/sh\n$body\n');
+          await Process.run('chmod', ['+x', program.path]);
+        }
         await _onRealHost(
           // OpenSSH gives each command a process group of its own.
           'perl',
           ['-e', '${ownProcessGroup ? 'setpgrp; ' : ''}exec @ARGV', 'sh', '-c'],
-          {'TMPDIR': temporary.path, 'SHELL': '/bin/sh'},
+          {
+            'TMPDIR': temporary.path,
+            'SHELL': '/bin/sh',
+            'PATH': '${bin.path}:${Platform.environment['PATH']}',
+          },
           body,
         );
         expect(temporary.listSync(), isEmpty);
@@ -505,6 +516,51 @@ void registerDomainServicesAgentListCommandChannelTests() {
           final slow = channel.run('sleep 1; echo slow');
           expect((await channel.run('echo ok'))?.output, 'ok\n');
           _realHost.write(utf8.encode('__flutty_send 1 +\n__flutty_end\n'));
+          expect((await slow)?.output, 'slow\n');
+        });
+      });
+
+      test('a command that comes in two halves stays whole', () async {
+        // Only busybox loses the first half when a child ends in between.
+        const busybox =
+            r'command -v busybox && exec busybox sh "$@"; exec /bin/sh "$@"';
+        await onSh(programs: {'sh': busybox}, (channel) async {
+          final slow = channel.run('sleep 0.5; echo slow');
+          // Keeps the channel open.
+          final last = channel.run('sleep 1.5; echo last');
+          expect((await channel.run('echo ok'))?.output, 'ok\n');
+          _realHost.write(utf8.encode('export HALF=first; '));
+          expect((await slow)?.output, 'slow\n');
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          expect((await channel.run(r'echo "$HALF"'))?.output, 'first\n');
+          expect((await last)?.output, 'last\n');
+        });
+      });
+
+      for (final (name, programs) in [
+        ('without mktemp', {'mktemp': 'exit 127'}),
+        ('without mkfifo', {'mkfifo': 'exit 127'}),
+        (
+          'with a full disk',
+          {'df': 'echo; echo "/dev/a 99999 99979 20 99% /"'},
+        ),
+      ]) {
+        test('a host $name runs each command on its own', () async {
+          await onSh(programs: programs, (channel) async {
+            expect(
+              await Future.wait([channel.run('echo 1'), channel.run('echo 2')]),
+              [null, null],
+            );
+            expect(await channel.run('echo 3'), isNull);
+          });
+        });
+      }
+
+      test('a command whose file is lost runs on its own', () async {
+        await onSh((channel) async {
+          final slow = channel.run('sleep 1; echo slow');
+          expect((await channel.run('echo ok'))?.output, 'ok\n');
+          expect(await channel.run(r'rm "$TMPDIR"/*/2; echo lost'), isNull);
           expect((await slow)?.output, 'slow\n');
         });
       });

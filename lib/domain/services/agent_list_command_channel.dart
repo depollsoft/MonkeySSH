@@ -36,10 +36,14 @@ const _maxCommandLineLength = 8000;
 /// at once, and then what it reads from stdin up to each `__flutty_end`.
 ///
 /// A command runs in the login shell, as it does in a channel of its own, and
-/// writes to a file, because others run beside it. The first pipe holds a line
-/// for each command that may still start, the second one for the right to send
-/// an answer. `__flutty_send 3 +` sends what command 3 wrote so far, or nothing
-/// when its answer was sent before.
+/// writes to a file, because others run beside it. A full disk would cut that
+/// file unnoticed, so there have to be 16 MB free, more than four answers take.
+/// The first pipe holds a line for each command that may still start, the
+/// second one for the right to send an answer. `__flutty_send 3 +` sends what
+/// command 3 wrote so far, or nothing when its answer was sent before.
+///
+/// `__flutty_next` reads stdin in a `$(...)`, a process without children: the
+/// `read` of busybox drops half a line when a child ends before the rest comes.
 ///
 /// When stdin ends, the folder goes, and with it every `__flutty_run` that waits
 /// for a pipe: a line in each pipe wakes them one after another. Commands that
@@ -57,6 +61,8 @@ echo >&5
 [ "\$1" = "\$__flutty_dir/[0-9]*" ] || kill -s KILL -- "-\$\$"
 ' EXIT
 trap exit HUP TERM PIPE
+set -- \$(df -Pk "\$__flutty_dir" | tail -n 1)
+[ "\$4" -gt 16384 ] || exit 1
 mkfifo "\$__flutty_dir/turns" "\$__flutty_dir/output" || exit 1
 exec 4<>"\$__flutty_dir/turns" 5<>"\$__flutty_dir/output"
 __flutty_take() {
@@ -71,11 +77,13 @@ __flutty_send() {
     [ "\$__flutty_size" = 0 ] ||
       dd if="\$__flutty_dir/\$1" bs="\$__flutty_size" count=1
     [ "\$2" ] || rm "\$__flutty_dir/\$1"
+  elif [ ! "\$2" ]; then
+    echo "\$1 -"
   fi
   echo >&5
 }
 __flutty_run() {
-  : >"\$__flutty_dir/\$1"
+  true >"\$__flutty_dir/\$1"
   __flutty_take 4
   "\${SHELL:-sh}" -c "\$2" >"\$__flutty_dir/\$1" </dev/null 4>&- 5>&-
   __flutty_send "\$1"
@@ -84,15 +92,15 @@ __flutty_run() {
 printf '${r'\n' * _parallelCommands}' >&4
 echo >&5
 printf '\\n%s\\n' $_readyMarker
-${first}__flutty_text=
-while IFS= read -r __flutty_line; do
-  if [ "\$__flutty_line" = __flutty_end ]; then
-    eval "\$__flutty_text"
-    __flutty_text=
-  else
-    __flutty_text="\$__flutty_text\$__flutty_line
-"
-  fi
+${first}__flutty_next() {
+  while IFS= read -r __flutty_line; do
+    [ "\$__flutty_line" != __flutty_end ] || return 0
+    printf '%s\\n' "\$__flutty_line"
+  done
+  return 1
+}
+while __flutty_text=\$(__flutty_next); do
+  eval "\$__flutty_text"
 done
 ''')}';
 
