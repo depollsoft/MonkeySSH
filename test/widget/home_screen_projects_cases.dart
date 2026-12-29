@@ -146,6 +146,14 @@ class ProjectSessions extends ActiveSessionsNotifier {
     for (final id in state.keys.toList().reversed) ?getActiveConnection(id),
   ];
 
+  /// Leaves the workspace for a plain shell on the same connection.
+  void detach(int connectionId) {
+    sessions[connectionId]!
+      ..remoteMuxBackend = null
+      ..remoteMuxSessionName = null;
+    state = {...state};
+  }
+
   /// Hosts asked for a connection of their own.
   final connected = <int>[];
 
@@ -195,6 +203,11 @@ Widget projectsHome({
       .thenAnswer((_) => idle());
   when(() => mux.watchWindowChanges(any(), any())).thenAnswer((_) => idle());
   when(() => mux.listWindows(any(), any())).thenAnswer((call) async {
+    final session = call.positionalArguments.first as SshSession;
+    return sessions.live[session.connectionId - 1].windows;
+  });
+  when(() => tmux.watchWindowChanges(any(), any())).thenAnswer((_) => idle());
+  when(() => tmux.listWindows(any(), any())).thenAnswer((call) async {
     final session = call.positionalArguments.first as SshSession;
     return sessions.live[session.connectionId - 1].windows;
   });
@@ -558,6 +571,86 @@ void registerHomeProjectsCases() {
       expect(find.text('before'), findsOneWidget);
       expect(find.text('after'), findsOneWidget);
       expect(find.text('old@'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a host moved to tmux keeps its MonkeyMux windows', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        live: [
+          LiveProject(1, 'app', [_window(0, 'before')]),
+          LiveProject(
+            1,
+            'app',
+            [_window(0, 'after')],
+            assigned: RemoteMuxBackend.tmux,
+            attached: RemoteMuxBackend.tmux,
+          ),
+        ],
+      );
+      expect(find.text('before'), findsOneWidget);
+      expect(find.text('after'), findsOneWidget);
+      expect(find.text('host1.example.com:22 · tmux'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('the menu spares a terminal that has left the project', (
+      tester,
+    ) async {
+      final home = await pump(
+        tester,
+        hosts: [projectHost(1, 'Studio', workspace: 'app')],
+        live: [
+          LiveProject(1, 'app', [_window(0, 'shell')], isAssigned: false),
+        ],
+      );
+      await tester.longPress(find.text('Studio'));
+      await tester.pumpAndSettle();
+      home.sessions.detach(1);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Disconnect project'));
+      await tester.pumpAndSettle();
+      expect(home.sessions.disconnected, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('live projects outlast the last saved host', (tester) async {
+      await pump(tester, hosts: const []);
+      expect(find.text('app'), findsOneWidget);
+      expect(find.text('window 0'), findsOneWidget);
+      await tester.tap(find.text('hosts'));
+      await tester.pumpAndSettle();
+      expect(find.text('no hosts yet'), findsOneWidget);
+      await tester.tap(find.text('projects'));
+      await tester.pumpAndSettle();
+      expect(find.text('app'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('large header titles keep their size and tap targets', (
+      tester,
+    ) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2.5;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await pump(tester, size: const Size(320, 700));
+      for (final title in ['hosts', 'projects']) {
+        final text = find.textContaining(title, findRichText: true).first;
+        // A scaled ancestor would draw it smaller than it was laid out.
+        expect(
+          tester.getRect(text).height,
+          moreOrLessEquals(tester.renderObject<RenderBox>(text).size.height),
+        );
+        expect(
+          tester
+              .getRect(
+                find.ancestor(of: text, matching: find.byType(InkWell)).first,
+              )
+              .height,
+          greaterThanOrEqualTo(48),
+        );
+      }
       await tester.pumpWidget(const SizedBox());
     });
 

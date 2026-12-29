@@ -54,7 +54,7 @@ class PanelHeader extends StatelessWidget {
               : _PanelViewSwitch(views);
           final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
           if (actions.isNotEmpty &&
-              constraints.maxWidth < (views == null ? 235 : 325) * scale) {
+              constraints.maxWidth < (views == null ? 235 : 330) * scale) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -80,55 +80,48 @@ class PanelHeader extends StatelessWidget {
 }
 
 /// Panel titles side by side. The current one carries the cursor. Both use the
-/// 20px default so they share a phone's width with the panel's actions.
+/// 20px default so they share a phone's width with the panel's actions. Enlarged
+/// titles that don't fit take a line each.
 class _PanelViewSwitch extends StatelessWidget {
   const _PanelViewSwitch(this.views);
 
   final PanelViews views;
 
   @override
-  Widget build(BuildContext context) => FittedBox(
-    fit: BoxFit.scaleDown,
-    alignment: AlignmentDirectional.centerStart,
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        for (final (index, name) in views.names.indexed)
-          Semantics(
-            header: index == views.selected,
-            button: true,
-            selected: index == views.selected,
-            child: InkWell(
-              onTap: index == views.selected
-                  ? null
-                  : () => views.onSelected(index),
-              borderRadius: BorderRadius.circular(8),
-              child: Container(
-                constraints: const BoxConstraints(minHeight: 48),
-                padding: EdgeInsetsDirectional.only(
-                  start: index == 0 ? 0 : 7,
-                  end: 7,
-                ),
-                child: Align(
-                  widthFactor: 1,
-                  alignment: AlignmentDirectional.centerStart,
-                  child: index == views.selected
-                      ? MonoHeaderTitle(name)
-                      : Text(
-                          name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: FluttyTheme.displayMono(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSurfaceVariant,
-                          ),
+  Widget build(BuildContext context) => Wrap(
+    children: [
+      for (final (index, name) in views.names.indexed)
+        Semantics(
+          header: index == views.selected,
+          button: true,
+          selected: index == views.selected,
+          child: InkWell(
+            onTap: index == views.selected
+                ? null
+                : () => views.onSelected(index),
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 48),
+              padding: EdgeInsetsDirectional.only(
+                end: index == views.names.length - 1 ? 0 : 14,
+              ),
+              child: Align(
+                widthFactor: 1,
+                alignment: AlignmentDirectional.centerStart,
+                child: index == views.selected
+                    ? MonoHeaderTitle(name)
+                    : Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FluttyTheme.displayMono(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
                         ),
-                ),
+                      ),
               ),
             ),
           ),
-      ],
-    ),
+        ),
+    ],
   );
 }

@@ -1335,10 +1335,16 @@ class HostsPanel extends ConsumerWidget {
     final hostsAsync = ref.watch(allHostsProvider);
     final empty = hostsAsync.asData?.value.isEmpty ?? false;
     final bar = SystemVerticalBarScope.maybeOf(context);
-    final byProject = !empty && ref.watch(homeGroupsByProjectNotifierProvider);
+    // Connections outlive their deleted host, and only the project view
+    // lists them here.
+    final hasProjectView =
+        !empty ||
+        ref.watch(connectionIdsProvider.select((ids) => ids.isNotEmpty));
+    final byProject =
+        hasProjectView && ref.watch(homeGroupsByProjectNotifierProvider);
     return LibraryPanel(
       title: byProject ? 'projects' : 'hosts',
-      views: empty
+      views: !hasProjectView
           ? null
           : (
               names: const ['hosts', 'projects'],
@@ -1352,10 +1358,10 @@ class HostsPanel extends ConsumerWidget {
       count: hostsAsync.asData?.value.length ?? 0,
       // Projects are sorted by name.
       canArrange: !byProject,
-      add: showsAddButton && (!empty || bar != null)
+      add: showsAddButton && (!empty || byProject || bar != null)
           ? (icon: Icons.add, label: 'Add Host', run: () => _addHost(context))
           : null,
-      secondary: empty
+      secondary: empty && !byProject
           ? null
           : (
               icon: Icons.upload_file_outlined,
@@ -1370,7 +1376,6 @@ class HostsPanel extends ConsumerWidget {
           onRetry: () => ref.invalidate(allHostsProvider),
         ),
         data: (hosts) {
-          if (hosts.isEmpty) return _buildEmptyState(context);
           if (byProject) {
             return _ProjectsView(
               hosts: hosts,
@@ -1378,6 +1383,7 @@ class HostsPanel extends ConsumerWidget {
               header: _buildListHeader(context),
             );
           }
+          if (hosts.isEmpty) return _buildEmptyState(context);
           final visible = query.isEmpty
               ? hosts
               : hosts
