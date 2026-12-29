@@ -181,6 +181,8 @@ Future<bool> _isAloneInGroup(
   required int uid,
   required int gid,
 }) async {
+  // The group of `nobody`, whom systemd knows without any list.
+  if (gid == 65534) return false;
   const maxBytes = 256 * 1024;
   Future<List<List<String>>> read(String path) async {
     final file = await sftp.open(path);
@@ -236,6 +238,7 @@ Future<bool> _isAloneInGroup(
         find('/etc/userdb'),
         find('/run/userdb'),
         find('/run/host/userdb'),
+        find('/usr/local/lib/userdb'),
         find('/usr/lib/userdb'),
         findServices('/run/systemd/userdb'),
       ]),
@@ -258,7 +261,7 @@ Future<bool> _isAloneInGroup(
           .expand(
             (fields) => fields.skip(1).join(':').trim().split(RegExp(r'\s+')),
           )
-          .every(const {'files', 'compat', 'systemd'}.contains) ||
+          .every(const {'files', 'systemd'}.contains) ||
       accounts
           .followedBy(groups)
           .any((fields) => fields.length < 4 || fields.first.startsWith('+'))) {

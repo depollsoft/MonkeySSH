@@ -1139,7 +1139,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         final sftp = server(
           passwd: 'root:x:0:0::/root:/bin/sh\nu:x:1000:1234::/home/u:/bin/sh',
           group: 'docker:x:1000:other\nu:x:1234:u',
-          nsswitch: 'passwd:\tcompat\tsystemd\ngroup:\tfiles',
+          nsswitch: 'passwd:\tfiles\tsystemd\ngroup:\tfiles',
           to: folder(0x1FD, group: 1234),
         )..folders['/to/sub'] = folder(0x1ED, group: 1234);
         // Every host that systemd runs has this one.
@@ -1187,6 +1187,16 @@ void registerPresentationScreensSftpBatchPoolTests() {
         'two names differ only in bytes that are no text': server(
           passwd: 'u\xff:x:1000:1000::/:/bin/sh\nu\xfe:x:1001:1000::/:/bin/sh',
         ),
+        'the lists may include others': server(
+          nsswitch: 'passwd: compat\ngroup: compat',
+        ),
+        'it is the group of nobody': server(
+          passwd: 'u:x:1000:65534::/:/bin/sh',
+          group: 'u:x:65534:',
+          to: folder(0x1FD, group: 65534),
+        ),
+        'systemd may know other members from the administrator': server()
+          ..host.directories.add('/usr/local/lib/userdb'),
         'a list includes another': server(passwd: '$u\n+::::::'),
         'there is no list of accounts': server(passwd: null),
         'there is no list of groups': server(group: null),
