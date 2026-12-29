@@ -336,6 +336,7 @@ class MonkeyMuxInstallerService {
   static final _uploadProgress =
       ValueNotifier<Map<int, MonkeyMuxInstallProgress>>(const {});
   static final _updates = <int, Object>{};
+  static final _updateGate = KeyedTaskGate<SSHClient>();
   static final _readyUpdates = ValueNotifier<Map<int, String>>(const {});
   static final _failedUpdateHosts = <int>{};
 
@@ -370,15 +371,20 @@ class MonkeyMuxInstallerService {
     final update = _updates[connectionId] = Object();
     bool isCurrent() => identical(_updates[connectionId], update);
     try {
-      final installation = await _ensureInstalled(
-        session,
-        priority: SshExecPriority.low,
-        confirmInstall: (request) async {
-          request.bindApproval?.call(isCurrent);
-          return true;
-        },
-        reuseInstallation: null,
-        inBackground: true,
+      // Workspaces of one host can share a login. The second to ask waits and
+      // then finds the helper that the first one installed.
+      final installation = await _updateGate.run(
+        session.client,
+        () => _ensureInstalled(
+          session,
+          priority: SshExecPriority.low,
+          confirmInstall: (request) async {
+            request.bindApproval?.call(isCurrent);
+            return true;
+          },
+          reuseInstallation: null,
+          inBackground: true,
+        ),
       );
       if (isCurrent()) {
         _setReadyUpdate(connectionId, installation.version);
@@ -899,7 +905,8 @@ class MonkeyMuxInstallerService {
             installedDuringCall: !reused,
           );
       // The workspace still runs the old helper. The connection that restarts
-      // it points the launcher at the new one.
+      // it points the launcher at the new one. On a signed Mac the launcher
+      // follows the newest install, whichever device made it.
       if (inBackground) {
         if (!reused) {
           unawaited(_removeAbandonedUploads(session, installDirectory));

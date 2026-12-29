@@ -870,6 +870,35 @@ void main() {
     },
   );
 
+  test('workspaces on one login upload an update once', () async {
+    final harness = _InstallHarness(binaryBytes: Uint8List(300 * 1024));
+    await _connectWithOldHelper(harness);
+    final first = harness.session;
+    final second = SshSession(
+      connectionId: _InstallHarness._nextConnectionId++,
+      hostId: first.hostId,
+      client: first.client,
+      config: first.config,
+    );
+    addTearDown(() => harness.installer.clearCache(second.connectionId));
+    final paused = Completer<void>();
+    harness.remote.midUploadPause = paused.future;
+
+    final updates = [
+      harness.installer.updateInBackground(first),
+      harness.installer.updateInBackground(second),
+    ];
+    await _waitUntil(() => harness.installer.uploadProgress.value.isNotEmpty);
+    paused.complete();
+
+    expect(await Future.wait(updates), [true, true]);
+    expect(harness.remote.uploadCount, 1);
+    expect(harness.installer.readyUpdates.value.keys, [
+      first.connectionId,
+      second.connectionId,
+    ]);
+  });
+
   test('a lost connection ends a background update quietly', () async {
     final harness = _InstallHarness(binaryBytes: Uint8List(300 * 1024));
     await _connectWithOldHelper(harness);
