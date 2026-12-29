@@ -216,12 +216,12 @@ void registerDomainServicesSshTypingDuringUploadTests() {
         await _pause();
         _open(client, 2).addData(Uint8List.fromList([1, 2, 3]));
         await _pause();
-        expect(hooks.rekeyPendingPackets, hasLength(2));
+        expect(hooks.rekeyPendingPackets.length, 2);
         // The connection is lost before the exchange is over.
         transport.closeWithError(SSHSocketError('lost'));
         await upload.done;
         await _pause();
-        expect(hooks.rekeyPendingPackets, hasLength(2));
+        expect(hooks.rekeyPendingPackets.length, 2);
       });
       expect(uncaught, isEmpty);
     });
