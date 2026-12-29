@@ -170,7 +170,8 @@ final connectionProjectProvider = Provider.autoDispose
       );
     });
 
-/// The project or workspace a connection has open, or null while unknown.
+/// The project or workspace a connection has open, or null while unknown or
+/// once it has left its multiplexer.
 ///
 /// A terminal can switch between saved workspaces, so the one it is attached
 /// to wins over the project it was opened for, even in another multiplexer.
@@ -186,9 +187,13 @@ final connectionWorkspaceProvider = Provider.autoDispose.family<String?, int>((
   );
   final name = attached.$2 == null || attached.$2!.isEmpty ? null : attached.$2;
   if (assignment == null) return name;
-  return assignment.backend != null && attached.$1 != null
-      ? name ?? assignment.project.name
-      : assignment.project.name;
+  if (assignment.backend == null) return assignment.project.name;
+  // Leaving a multiplexer clears the attachment watched above.
+  final session = ref.read(activeSessionsProvider.notifier).getSession(id);
+  if (session?.hasLeftMux ?? false) return null;
+  return attached.$1 == null
+      ? assignment.project.name
+      : name ?? assignment.project.name;
 });
 
 /// Attachments whose workspace is already visible on a newer connection.

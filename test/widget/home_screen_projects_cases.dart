@@ -200,6 +200,8 @@ Widget projectsHome({
   ThemeData? theme,
   HomeScreenTab tab = HomeScreenTab.hosts,
   List<AcpSessionState> chats = const [],
+  Map<String, AgentLaunchPreset> presets = const {},
+  void Function(String workspace)? onListWindows,
 }) {
   final mux = MockMonkeyMuxService();
   final tmux = MockTmuxService();
@@ -216,6 +218,7 @@ Widget projectsHome({
       .thenAnswer((_) => idle());
   when(() => mux.watchWindowChanges(any(), any())).thenAnswer((_) => idle());
   when(() => mux.listWindows(any(), any())).thenAnswer((call) async {
+    onListWindows?.call(call.positionalArguments[1] as String);
     final session = call.positionalArguments.first as SshSession;
     return sessions.live[session.connectionId - 1].windows;
   });
@@ -248,9 +251,7 @@ Widget projectsHome({
   return ProviderScope(
     overrides: [
       databaseProvider.overrideWithValue(db),
-      agentLaunchPresetMapProvider.overrideWith(
-        (ref) => Stream.value(const <String, AgentLaunchPreset>{}),
-      ),
+      agentLaunchPresetMapProvider.overrideWith((ref) => Stream.value(presets)),
       transferIntentServiceProvider.overrideWith(
         (ref) => NoopTransferIntentService(),
       ),
@@ -396,6 +397,8 @@ void registerHomeProjectsCases() {
       List<Host>? hosts,
       List<LiveProject>? live,
       List<AcpSessionState> chats = const [],
+      Map<String, AgentLaunchPreset> presets = const {},
+      void Function(String workspace)? onListWindows,
       bool byProject = true,
       Size size = const Size(390, 844),
     }) async {
@@ -427,6 +430,8 @@ void registerHomeProjectsCases() {
           sessions: sessions,
           routes: routes,
           chats: chats,
+          presets: presets,
+          onListWindows: onListWindows,
         ),
       );
       await tester.pumpAndSettle();
@@ -671,6 +676,49 @@ void registerHomeProjectsCases() {
       await tester.pumpAndSettle();
       expect(home.sessions.connected, [1]);
       expect(home.routes, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a detached terminal leaves its saved project', (tester) async {
+      final home = await pump(tester);
+      await tester.longPress(find.text('Studio'));
+      await tester.pumpAndSettle();
+      home.sessions.detach(1);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Disconnect project'));
+      await tester.pumpAndSettle();
+      expect(home.sessions.disconnected, isEmpty);
+      expect(find.text('open'), findsNothing);
+      expect(find.text('window 0'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('an agent preset never replaces the windows of a project', (
+      tester,
+    ) async {
+      final listed = <String>[];
+      await pump(
+        tester,
+        hosts: [projectHost(1, 'Studio', workspace: 'app')],
+        live: [
+          LiveProject(
+            1,
+            'app',
+            [_window(0, 'shell')],
+            isAssigned: false,
+            attached: null,
+          ),
+        ],
+        presets: const {
+          '1': AgentLaunchPreset(
+            tool: AgentLaunchTool.claudeCode,
+            tmuxSessionName: 'scratch',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          ),
+        },
+        onListWindows: listed.add,
+      );
+      expect(listed.toSet(), {'app'});
       await tester.pumpWidget(const SizedBox());
     });
 

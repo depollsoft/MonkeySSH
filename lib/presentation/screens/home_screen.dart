@@ -4471,7 +4471,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       activeConnectionProvider(widget.connectionId)
           .select((connection) => connection?.hostId),
     );
-    final preferences = hostId == null
+    // A project's own workspace wins over the host's agent preset, which can
+    // name another one.
+    final preferences = hostId == null || widget.windowsOnly
         ? null
         : ref.watch(hostAgentBadgePreferencesProvider(hostId));
     final preferred = preferences?.asData?.value;
