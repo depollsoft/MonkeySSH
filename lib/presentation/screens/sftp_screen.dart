@@ -406,6 +406,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   bool _isBatchSelecting = false;
   List<RemoteFileSelection>? _movingFiles;
   SftpBatchProgress? _batchProgress;
+  int _batchWidth = sftpBatchWidth;
   final _markdownImageCache = _MarkdownImageCache();
   int _openEditorCount = 0;
   // Rendered documents and Markdown editor previews open right now; the
@@ -3440,11 +3441,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               ),
             )
             ? 1
-            : sftpBatchWidth,
+            : _batchWidth,
       );
     } finally {
       _endBatch(progress);
     }
+    _adjustBatchWidth(report);
     final uploadedFileCount = report.doneCount;
     final warning = report.warning;
     if (report.cancelled || report.firstError != null) {
@@ -3482,15 +3484,20 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         'upload_failed',
         fields: {'errorType': error.runtimeType},
       );
+      final failure = error is RemoteFileRefusedException
+          ? error.message
+          : uploadedFileCount == 0
+          ? 'Upload failed. Check the connection and try again.'
+          : 'Uploaded $uploadedFileCount of ${selectedFiles.length} files. '
+                'Upload failed. Check the connection and try again.';
       _showUploadFailure(
         report,
-        warning ??
-            (error is RemoteFileRefusedException
-                ? error.message
-                : uploadedFileCount == 0
-                ? 'Upload failed. Check the connection and try again.'
-                : 'Uploaded $uploadedFileCount of ${selectedFiles.length} files. '
-                      'Upload failed. Check the connection and try again.'),
+        warning == null
+            ? failure
+            // Trying again is not the advice for a file that may be there.
+            : report.unconfirmed
+            ? warning
+            : '$failure $warning',
       );
       return;
     }
