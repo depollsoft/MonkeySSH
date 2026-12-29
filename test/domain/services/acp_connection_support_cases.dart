@@ -1174,7 +1174,10 @@ void registerAcpConnectionSupportTests() {
             when(() => channel.stdout).thenAnswer(
               (_) => Stream<Uint8List>.value(
                 Uint8List.fromList(
-                  utf8.encode('opencode\u001f/usr/local/bin/opencode\n'),
+                  utf8.encode(
+                    'opencode\u001f/usr/local/bin/opencode\n'
+                    '$acpExecutableProbeCompleteMarker\n',
+                  ),
                 ),
               ),
             );
