@@ -67,6 +67,10 @@ class _LostHost {
   /// surviving connections have been checked.
   bool ready = false;
 
+  /// Whether the host is set to connect when the app opens. That holds even
+  /// when the app does not reconnect open hosts.
+  bool onLaunch = false;
+
   /// Whether a reconnect waits for its turn.
   bool queued = false;
 
@@ -109,6 +113,9 @@ String openHostRestoreIdentity(Host host) =>
 /// reboot) those are the hosts that were open. When the app returns from the
 /// background, they are the connections that dropped in the meantime, except
 /// those of open terminals, which reconnect themselves.
+///
+/// Opening the app also connects the hosts that are set to do so, whether or
+/// not they were open.
 class OpenHostsRestoreController {
   /// Creates an [OpenHostsRestoreController] bound to [ref].
   OpenHostsRestoreController(this._ref) {
@@ -129,9 +136,8 @@ class OpenHostsRestoreController {
       (previous, next) {
         if (previous == next) return;
         if (!next) {
-          _startupRestoreGeneration++;
-          _cancelInFlightRestores();
-          _forgetAllLost();
+          // The saved value also arrives here, during the startup restore.
+          _forgetLostUnlessOnLaunch();
           _trackedHostOrder.clear();
           unawaited(_clearPersistedHosts());
         } else if (!_isExplicitExit && _connectedConnectionsByHost.isNotEmpty) {
@@ -189,6 +195,10 @@ class OpenHostsRestoreController {
   bool _isOffScreen = false;
   bool _isExplicitExit = false;
   bool _startupRestoreTriggered = false;
+
+  /// Whether the app was closed and opened again within one process, as
+  /// Android does. Hosts that connect on launch are due again then.
+  bool _isReopening = false;
   bool _disposed = false;
   Future<void>? _startupRestoreFuture;
 
@@ -234,6 +244,7 @@ class OpenHostsRestoreController {
         _isOffScreen = false;
         if (_isExplicitExit) {
           _isExplicitExit = false;
+          _isReopening = true;
           if (_connectedConnectionsByHost.isNotEmpty) {
             _restoreTrackedOrderFromConnected();
             _schedulePersist();
@@ -282,10 +293,16 @@ class OpenHostsRestoreController {
   void settleAfterReturn() {
     if (_disposed || _isOffScreen) return;
     _ref.read(activeSessionsProvider.notifier).isAway = false;
-    if (_isExplicitExit || _lost.isEmpty) return;
+    if (_isExplicitExit) return;
+    if (_isReopening) {
+      _isReopening = false;
+      _touchedHostIds.clear();
+      _startupRestoreTriggered = false;
+      _scheduleStartupRestoreIfReady();
+    }
+    if (_lost.isEmpty) return;
     if (!_ref.read(autoReconnectOpenHostsNotifierProvider)) {
-      _lost.keys.toList(growable: false).forEach(_forgetLost);
-      return;
+      _forgetLostUnlessOnLaunch();
     }
     for (final lost in _lost.values) {
       lost.ready = true;
@@ -319,6 +336,15 @@ class OpenHostsRestoreController {
       lost.retry?.cancel();
     }
     _lost.clear();
+  }
+
+  /// Stops bringing back hosts, except those that connect on launch.
+  void _forgetLostUnlessOnLaunch() {
+    for (final hostId in _lost.keys.toList(growable: false)) {
+      if (_lost[hostId]!.onLaunch) continue;
+      _inFlightRestores[hostId]?.interrupt();
+      _forgetLost(hostId);
+    }
   }
 
   /// Drops the lost connections of [hostId] that match [test].
@@ -382,7 +408,7 @@ class OpenHostsRestoreController {
         lost.takenOver ||
         !identical(_lost[hostId], lost) ||
         !canContinue(_ref.read(authStateProvider)) ||
-        !_ref.read(autoReconnectOpenHostsNotifierProvider)) {
+        !(lost.onLaunch || _ref.read(autoReconnectOpenHostsNotifierProvider))) {
       return false;
     }
     if (_ref.read(activeSessionsProvider.notifier).isConnecting(hostId)) {
@@ -812,77 +838,100 @@ class OpenHostsRestoreController {
     unawaited(future);
   }
 
-  bool _isStartupRestoreActive(int generation) =>
+  bool _isStartupActive(int generation) =>
       !_disposed &&
       !_isExplicitExit &&
       generation == _startupRestoreGeneration &&
-      canContinue(_ref.read(authStateProvider)) &&
+      canContinue(_ref.read(authStateProvider));
+
+  bool _isStartupRestoreActive(int generation) =>
+      _isStartupActive(generation) &&
       _ref.read(autoReconnectOpenHostsNotifierProvider);
 
   Future<void> _runStartupRestore(int generation) async {
-    if (_disposed ||
-        _isExplicitExit ||
-        generation != _startupRestoreGeneration) {
-      return;
-    }
-    if (!canContinue(_ref.read(authStateProvider))) return;
+    if (!_isStartupActive(generation)) return;
 
-    final enabled = await _ref
-        .read(autoReconnectOpenHostsNotifierProvider.notifier)
-        .initializedValue();
-    if (_disposed ||
-        _isExplicitExit ||
-        generation != _startupRestoreGeneration) {
-      return;
-    }
-    if (!enabled) {
-      await _clearPersistedHosts();
-      return;
-    }
-
-    final settings = _ref.read(settingsServiceProvider);
-    final raw = await settings.getJson(SettingKeys.openHostsRestore);
-    if (!_isStartupRestoreActive(generation)) return;
-    final stored = _decodeStoredHosts(raw);
-    if (stored.isEmpty) {
-      if (raw != null && _trackedHostOrder.isEmpty) {
-        await _clearPersistedHosts();
-      }
-      return;
-    }
-
-    // Consume the snapshot durably before starting reconnects so a crash or
-    // unreachable host never loops across launches. Any host that connects is
-    // written back automatically through ActiveSessionConnectedEvent.
-    final consumed = await _consumeStartupSnapshot(generation);
-    if (!consumed || !_isStartupRestoreActive(generation)) return;
+    final stored = await _takeStoredHosts(generation);
+    if (!_isStartupActive(generation)) return;
+    final onLaunch = await _ref
+        .read(hostRepositoryProvider)
+        .getConnectOnLaunchHosts();
+    if (!_isStartupActive(generation)) return;
 
     final sessions = _ref.read(activeSessionsProvider.notifier);
-    for (final entry in stored) {
-      if (_touchedHostIds.contains(entry.hostId) ||
-          sessions.isHostRouteInUse(entry.hostId)) {
-        continue;
+    bool isTaken(int hostId) =>
+        _touchedHostIds.contains(hostId) || sessions.isHostRouteInUse(hostId);
+    // The setting can have been turned off since the hosts were read.
+    if (_ref.read(autoReconnectOpenHostsNotifierProvider)) {
+      for (final entry in stored) {
+        if (isTaken(entry.hostId)) continue;
+        _lost[entry.hostId] = _LostHost()
+          ..ready = true
+          ..connections.addAll([
+            for (final String? project
+                in entry.projects.isEmpty ? const [null] : entry.projects)
+              _TrackedConnection(
+                identity: entry.identity,
+                projectIdentity: project,
+                forwardingHeld: false,
+              ),
+          ]);
       }
-      _lost[entry.hostId] = _LostHost()
+    }
+    for (final host in onLaunch) {
+      if (isTaken(host.id) || isAppReviewDemoHost(host)) continue;
+      final identity = computeOpenHostRestoreIdentity(host);
+      final lost = (_lost[host.id] ??= _LostHost())
         ..ready = true
-        ..connections.addAll([
-          for (final String? project
-              in entry.projects.isEmpty ? const [null] : entry.projects)
-            _TrackedConnection(
-              identity: entry.identity,
-              projectIdentity: project,
-              forwardingHeld: false,
-            ),
-        ]);
+        ..onLaunch = true
+        // What was open before the host was edited leads somewhere else.
+        ..connections.removeWhere(
+          (connection) => connection.identity != identity,
+        );
+      if (lost.connections.isEmpty) {
+        lost.connections.add(
+          _TrackedConnection(identity: identity, forwardingHeld: false),
+        );
+      }
     }
     if (_lost.isEmpty) return;
 
     DiagnosticsLogService.instance.info(
       'session.restore',
       'startup_restore_start',
-      fields: {'hostCount': _lost.length},
+      fields: {'hostCount': _lost.length, 'onLaunchCount': onLaunch.length},
     );
     _restoreAllLost();
+  }
+
+  /// Reads the hosts that were open when the app closed unexpectedly, and
+  /// removes them from storage.
+  Future<List<_StoredOpenHost>> _takeStoredHosts(int generation) async {
+    final enabled = await _ref
+        .read(autoReconnectOpenHostsNotifierProvider.notifier)
+        .initializedValue();
+    if (!_isStartupActive(generation)) return const [];
+    if (!enabled) {
+      await _clearPersistedHosts();
+      return const [];
+    }
+
+    final settings = _ref.read(settingsServiceProvider);
+    final raw = await settings.getJson(SettingKeys.openHostsRestore);
+    if (!_isStartupRestoreActive(generation)) return const [];
+    final stored = _decodeStoredHosts(raw);
+    if (stored.isEmpty) {
+      if (raw != null && _trackedHostOrder.isEmpty) {
+        await _clearPersistedHosts();
+      }
+      return const [];
+    }
+
+    // Consume the snapshot durably before starting reconnects so a crash or
+    // unreachable host never loops across launches. Any host that connects is
+    // written back automatically through ActiveSessionConnectedEvent.
+    final consumed = await _consumeStartupSnapshot(generation);
+    return consumed ? stored : const [];
   }
 
   Future<void> _reconnectHost(

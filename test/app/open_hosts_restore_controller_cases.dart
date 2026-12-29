@@ -483,6 +483,7 @@ void registerOpenHostsRestoreControllerTests() {
       String username = 'alice',
       int port = 22,
       String? tags,
+      bool connectOnLaunch = false,
     }) async {
       final id = await hostRepo.insert(
         HostsCompanion.insert(
@@ -491,6 +492,7 @@ void registerOpenHostsRestoreControllerTests() {
           username: username,
           port: Value(port),
           tags: Value(tags),
+          connectOnLaunch: Value(connectOnLaunch),
         ),
       );
       return (await hostRepo.getById(id))!;
@@ -1420,6 +1422,159 @@ void registerOpenHostsRestoreControllerTests() {
           .setEnabled(enabled: false);
       await run.controller.flushForTesting();
       expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+    });
+
+    group('hosts that connect on launch', () {
+      List<int> calls(_FakeActiveSessionsNotifier sessions) => [
+        for (final call in sessions.connectCalls) call.hostId,
+      ];
+
+      test('connect though they were closed, without prompts', () async {
+        await insertHost(label: 'A', hostname: 'a.local');
+        final host = await insertHost(
+          label: 'B',
+          hostname: 'b.local',
+          connectOnLaunch: true,
+        );
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        expect(calls(run.sessions), [host.id]);
+        expect(
+          run.sessions.connectCalls.single.allowInteractivePrompts,
+          isFalse,
+        );
+
+        // Closing it is respected until the app opens again.
+        run.sessions.simulateDisconnect(
+          host.id,
+          run.sessions.state.keys.single,
+          explicit: true,
+        );
+        run.controller
+          ..handleLifecycleStateChanged(AppLifecycleState.paused)
+          ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+          ..settleAfterReturn();
+        await run.controller.flushForTesting();
+        expect(calls(run.sessions), [host.id]);
+      });
+
+      test('connect when Reconnect open hosts is off', () async {
+        final open = await insertHost(label: 'A', hostname: 'a.local');
+        final host = await insertHost(
+          label: 'B',
+          hostname: 'b.local',
+          connectOnLaunch: true,
+        );
+        await settings.setBool(
+          SettingKeys.autoReconnectOpenHosts,
+          value: false,
+        );
+        await settings.setJson(SettingKeys.openHostsRestore, {
+          'v': 1,
+          'hosts': [
+            {'id': open.id, 'identity': openHostRestoreIdentity(open)},
+          ],
+        });
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        expect(calls(run.sessions), [host.id]);
+        expect(await settings.getString(SettingKeys.openHostsRestore), isNull);
+      });
+
+      test('connect once when they were also open', () async {
+        final host = await insertHost(
+          label: 'A',
+          hostname: 'a.local',
+          connectOnLaunch: true,
+        );
+        await settings.setJson(SettingKeys.openHostsRestore, {
+          'v': 1,
+          'hosts': [
+            {'id': host.id, 'identity': openHostRestoreIdentity(host)},
+          ],
+        });
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        expect(calls(run.sessions), [host.id]);
+      });
+
+      test('connect at the new address when edited since', () async {
+        final host = await insertHost(
+          label: 'A',
+          hostname: 'new.local',
+          connectOnLaunch: true,
+        );
+        await settings.setJson(SettingKeys.openHostsRestore, {
+          'v': 1,
+          'hosts': [
+            {'id': host.id, 'identity': 'a' * 64},
+          ],
+        });
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        expect(calls(run.sessions), [host.id]);
+        expect(
+          run
+              .sessions
+              .connectCalls
+              .single
+              .cancellationToken!
+              .expectedHostIdentity,
+          openHostRestoreIdentity(host),
+        );
+      });
+
+      test('wait until the app is unlocked', () async {
+        final host = await insertHost(
+          label: 'A',
+          hostname: 'a.local',
+          connectOnLaunch: true,
+        );
+        final run = createHarness(initialAuth: AuthState.locked);
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        expect(calls(run.sessions), isEmpty);
+        run.auth.authState = AuthState.unlocked;
+        await run.controller.flushForTesting();
+        expect(calls(run.sessions), [host.id]);
+      });
+
+      test(
+        'connect again when a closed app opens in the same process',
+        () async {
+          final host = await insertHost(
+            label: 'A',
+            hostname: 'a.local',
+            connectOnLaunch: true,
+          );
+          final run = createHarness();
+          addTearDown(run.container.dispose);
+          await run.controller.flushForTesting();
+          run.sessions.simulateDisconnect(
+            host.id,
+            run.sessions.state.keys.single,
+            explicit: true,
+          );
+          await run.controller.handleExplicitAppExit();
+          run.controller
+            ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+            ..settleAfterReturn();
+          await run.controller.flushForTesting();
+          expect(calls(run.sessions), [host.id, host.id]);
+
+          // One that is still connected is left alone.
+          await run.controller.handleExplicitAppExit();
+          run.controller
+            ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+            ..settleAfterReturn();
+          await run.controller.flushForTesting();
+          expect(calls(run.sessions), hasLength(2));
+        },
+      );
     });
 
     test('editing a connected host omits it instead of overwriting its persisted digest', () async {

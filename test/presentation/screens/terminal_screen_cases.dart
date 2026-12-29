@@ -1530,6 +1530,7 @@ Host _buildHost({
   pushWhenClosed: true,
   agentHandoff: agentHandoff,
   agentOrchestrator: agentOrchestrator,
+  connectOnLaunch: false,
 );
 
 const _proMonetizationState = MonetizationState(

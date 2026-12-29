@@ -741,6 +741,7 @@ void main() {
           agentHandoff: const Value(true),
           agentOrchestrator: const Value(true),
           autoForwardPorts: const Value(true),
+          connectOnLaunch: const Value(true),
         ),
       );
       await a.db
@@ -777,7 +778,8 @@ void main() {
       expect(
         imported.agentHandoff ||
             imported.agentOrchestrator ||
-            imported.autoForwardPorts,
+            imported.autoForwardPorts ||
+            imported.connectOnLaunch,
         isFalse,
       );
       expect(imported.password, 'saved value');
