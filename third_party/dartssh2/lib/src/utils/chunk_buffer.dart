@@ -1,17 +1,19 @@
+import 'dart:math';
 import 'dart:typed_data';
 
 /// A buffer that queues chunks of data (typically produced by a socket) and
 /// lets callers consume parts or all of it as more becomes available.
 ///
-/// [add] is amortised O(1): incoming chunks are copied into a single
-/// growable backing array with a write cursor, which is only reallocated
-/// (doubling in size, and compacting away already-consumed bytes in the
-/// process) when its trailing free space runs out -- not on every call, as
-/// concatenating into a brand new array on every `add()` would do. Growth
-/// always allocates a *new* array rather than shifting bytes within the
-/// existing one, so nothing this buffer does ever mutates memory that has
-/// already been handed out through [view], [consume] or [consumeView]. The
-/// backing array is released as soon as the buffer is fully drained, so
+/// [add] is amortised O(1): incoming chunks are copied into a single growable
+/// backing array with a write cursor, which is only reallocated (at up to twice
+/// the size, and compacting away already-consumed bytes in the process) when
+/// its trailing free space runs out -- not on every call, as concatenating into
+/// a brand new array on every `add()` would do. The new size follows the
+/// unconsumed bytes, because a steady stream may never drain the buffer
+/// completely. Growth always allocates a *new* array rather than shifting bytes
+/// within the existing one, so nothing this buffer does ever mutates memory
+/// that has already been handed out through [view], [consume] or [consumeView].
+/// The backing array is released as soon as the buffer is fully drained, so
 /// memory does not accumulate across a long-lived connection.
 ///
 /// Two families of read accessor are exposed, and their names say which is
@@ -47,10 +49,10 @@ class ChunkBuffer {
   /// Appends [chunk] to the buffer.
   ///
   /// Amortised O(1): reuses trailing free space in the backing array when
-  /// there is enough of it, and otherwise reallocates geometrically
-  /// (doubling), copying across only the bytes still unconsumed -- so the
-  /// cost of growing is amortised over the data added since the last
-  /// growth rather than the buffer's entire lifetime. This is what keeps
+  /// there is enough of it, and otherwise reallocates to at least twice the
+  /// bytes still unconsumed, copying across only those -- so the cost of
+  /// copying is amortised over the data added since the last reallocation
+  /// rather than the buffer's entire lifetime. This is what keeps
   /// repeated `add()` calls (e.g. while streaming a large SFTP transfer)
   /// from degrading to O(n^2) overall.
   void add(Uint8List chunk) {
@@ -71,8 +73,12 @@ class ChunkBuffer {
     // [view]/[consumeView] remains valid.
     final liveLength = length;
     final needed = liveLength + chunk.length;
-    var newCapacity = _storage.isEmpty ? _minCapacity : _storage.length * 2;
-    while (newCapacity < needed) {
+    // Twice the unconsumed bytes, not twice the old array: that one may be
+    // full of consumed bytes, and doubling it each time let a download grow
+    // the buffer to the size of the file.
+    final wanted = max(needed, liveLength * 2);
+    var newCapacity = _minCapacity;
+    while (newCapacity < wanted) {
       newCapacity *= 2;
     }
 
