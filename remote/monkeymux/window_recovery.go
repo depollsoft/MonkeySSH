@@ -38,6 +38,7 @@ type recoveryWindow struct {
 	Active                     bool     `json:"active,omitempty"`
 	OrchestratorMcpDisabled    bool     `json:"orchestratorMcpDisabled,omitempty"`
 	AgentTool                  string   `json:"agentTool,omitempty"`
+	AgentReadOnly              bool     `json:"agentReadOnly,omitempty"`
 	AgentSessionID             string   `json:"agentSessionId,omitempty"`
 	AgentSessionPath           string   `json:"agentSessionPath,omitempty"`
 	NativeAcpBridgeID          string   `json:"nativeAcpBridgeId,omitempty"`
@@ -106,6 +107,7 @@ func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
 			}
 		} else if tool := w.liveAgentToolForRestartLocked(); w.agentToolConfirmedLocked() && agentToolRelaunchable(tool) {
 			window.AgentTool = tool
+			window.AgentReadOnly = w.agentReadOnly
 			if w.agentSessionIdentityExact && agentSessionIDValid(tool, w.agentSessionID) {
 				window.AgentSessionID = w.agentSessionID
 				if tool == "pi" {
@@ -180,7 +182,7 @@ func (s *muxServer) keepUnrestoredWindow(state restoreWindowState, preceding []s
 		WorktreePaths:           normalizeWorktreePaths(state.WorktreePaths, state.WorktreePath),
 		Pinned:                  state.Pinned,
 		OrchestratorMcpDisabled: state.OrchestratorMcpDisabled,
-		AgentTool:               state.AgentTool, AgentSessionID: state.AgentSessionID, AgentSessionPath: state.AgentSessionPath,
+		AgentTool:               state.AgentTool, AgentReadOnly: state.AgentReadOnly, AgentSessionID: state.AgentSessionID, AgentSessionPath: state.AgentSessionPath,
 		NativeAcpBridgeID: state.NativeAcpBridgeID, NativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
 		NativeAcpProviderID: state.NativeAcpProviderID, NativeAcpSessionID: state.NativeAcpSessionID,
 		Unrestored: true, Preceding: slices.Clone(preceding),
@@ -235,6 +237,7 @@ func (r windowRecovery) restore() *serverRestore {
 			state.NativeAcpDefaultStore = true
 		} else if tool := saved.AgentTool; agentToolRelaunchable(tool) {
 			state.AgentTool = tool
+			state.AgentReadOnly = saved.AgentReadOnly
 			if agentToolResumable(tool) && agentSessionIDValid(tool, saved.AgentSessionID) {
 				state.AgentSessionID = saved.AgentSessionID
 				state.AgentSessionIdentityExact = true

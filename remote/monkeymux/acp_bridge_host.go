@@ -861,7 +861,7 @@ func (b *acpBridge) hostPermissionDecisionForSessionLocked(sessionID string, req
 		parseAcpRequestPermissionPolicy(requestParams),
 	)
 	if policy == acpPermissionPolicyReadOnly {
-		if acpIsInteractionPermission(requestParams) {
+		if acpIsUserInteractionQuestion(requestParams) {
 			return acpHostPermissionRelay
 		}
 		if b.acpIsReadOnlyPermissionRequestLocked(sessionID, requestParams) {
@@ -1202,6 +1202,15 @@ func acpPermissionToolCallID(requestParams json.RawMessage) string {
 func acpIsInteractionPermission(requestParams json.RawMessage) bool {
 	ids := parseAcpPermissionIdentifiers(requestParams)
 	return ids.anyInteraction || ids.conflicting
+}
+
+// acpIsUserInteractionQuestion reports whether a permission request is a
+// well-formed, non-conflicting interaction_* user-input question exempt from
+// automatic readOnly denial. Conflicting or malformed identifiers fail closed
+// under readOnly.
+func acpIsUserInteractionQuestion(requestParams json.RawMessage) bool {
+	ids := parseAcpPermissionIdentifiers(requestParams)
+	return ids.anyInteraction && !ids.conflicting
 }
 
 // acpAllowOnceOption returns the allow-once option of a permission request,

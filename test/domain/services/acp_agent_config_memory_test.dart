@@ -2813,6 +2813,41 @@ void main() {
           ),
           isFalse,
         );
+        const dedicatedYoloEditsPlan = AcpSelectConfigOption(
+          id: 'approval_policy',
+          name: 'Approval',
+          category: 'permissions',
+          currentValue: 'yolo',
+          options: [
+            AcpConfigValue(value: 'yolo', name: 'YOLO'),
+            AcpConfigValue(value: 'acceptEdits', name: 'Accept Edits'),
+            AcpConfigValue(value: 'plan', name: 'Plan'),
+          ],
+        );
+        expect(
+          selectAcpPermissionOptionValue(
+            dedicatedYoloEditsPlan,
+            AcpPermissionPolicy.ask,
+          ),
+          'plan',
+        );
+        const dedicatedYoloEditsOnly = AcpSelectConfigOption(
+          id: 'approval_policy',
+          name: 'Approval',
+          category: 'permissions',
+          currentValue: 'yolo',
+          options: [
+            AcpConfigValue(value: 'yolo', name: 'YOLO'),
+            AcpConfigValue(value: 'acceptEdits', name: 'Accept Edits'),
+          ],
+        );
+        expect(
+          selectAcpPermissionOptionValue(
+            dedicatedYoloEditsOnly,
+            AcpPermissionPolicy.ask,
+          ),
+          isNull,
+        );
 
         // 6. Reopening an idle readOnly session via session/load enforces
         //    provider-side read-only restrictions before becoming ready.

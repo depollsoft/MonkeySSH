@@ -77,6 +77,35 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if got, ok := selectHandoffPermissionOptionValue(dontAskOnly, acpPermissionPolicyAsk); !ok || got != "default" {
 		t.Fatalf("dontAskOnly ask = (%v, %v), want default", got, ok)
 	}
+	dedicatedYoloEditsPlan := handoffConfigOption{
+		id:         "approval_policy",
+		name:       "Approval",
+		category:   "permissions",
+		kind:       "select",
+		currentStr: "yolo",
+		options: []handoffModelOption{
+			{id: "yolo", name: "YOLO"},
+			{id: "acceptEdits", name: "Accept Edits"},
+			{id: "plan", name: "Plan"},
+		},
+	}
+	if got, ok := selectHandoffPermissionOptionValue(dedicatedYoloEditsPlan, acpPermissionPolicyAsk); !ok || got != "plan" {
+		t.Fatalf("dedicated yolo/acceptEdits/plan ask = (%v, %v), want plan", got, ok)
+	}
+	dedicatedYoloEditsOnly := handoffConfigOption{
+		id:         "approval_policy",
+		name:       "Approval",
+		category:   "permissions",
+		kind:       "select",
+		currentStr: "yolo",
+		options: []handoffModelOption{
+			{id: "yolo", name: "YOLO"},
+			{id: "acceptEdits", name: "Accept Edits"},
+		},
+	}
+	if got, ok := selectHandoffPermissionOptionValue(dedicatedYoloEditsOnly, acpPermissionPolicyAsk); ok {
+		t.Fatalf("dedicated yolo/acceptEdits ask must not fall back to acceptEdits, got %v", got)
+	}
 
 	codexMode := handoffConfigOption{
 		id:         "mode",
@@ -497,5 +526,30 @@ func TestCreateWindowOptionsForRestorePreservesReadOnly(t *testing.T) {
 	}
 	if strings.Contains(opencodeOpts.command, "OPENCODE_PERMISSION") || len(opencodeOpts.env) > 0 {
 		t.Fatalf("opencode readOnly restore should not set YOLO env: cmd=%q env=%v", opencodeOpts.command, opencodeOpts.env)
+	}
+
+	// Reboot recovery preserves AgentReadOnly across recoveryWindowsLocked,
+	// keepUnrestoredWindow, and windowRecovery.restore().
+	s := &muxServer{
+		windows: []*muxWindow{{
+			id:                 "@1",
+			name:               "claude",
+			cwd:                "/tmp",
+			agentTool:          "claude",
+			agentToolConfirmed: true,
+			agentReadOnly:      true,
+		}},
+	}
+	recWindows := s.recoveryWindowsLocked()
+	if len(recWindows) != 1 || !recWindows[0].AgentReadOnly {
+		t.Fatalf("recoveryWindowsLocked = %+v, want AgentReadOnly=true", recWindows)
+	}
+	restored := (&windowRecovery{Windows: recWindows}).restore()
+	if len(restored.Windows) != 1 || !restored.Windows[0].AgentReadOnly {
+		t.Fatalf("windowRecovery.restore = %+v, want AgentReadOnly=true", restored.Windows)
+	}
+	s.keepUnrestoredWindow(restored.Windows[0], nil)
+	if len(s.unrestored) != 1 || !s.unrestored[0].AgentReadOnly {
+		t.Fatalf("keepUnrestoredWindow = %+v, want AgentReadOnly=true", s.unrestored)
 	}
 }

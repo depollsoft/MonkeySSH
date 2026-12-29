@@ -609,8 +609,10 @@ func pickHandoffPermissionChoice(
 			return id, true
 		}
 		if currentPolicy == acpPermissionPolicyYolo {
-			if id, ok := findAutoAcceptEdits(); ok {
-				return id, true
+			if !dedicated {
+				if id, ok := findAutoAcceptEdits(); ok {
+					return id, true
+				}
 			}
 			return findWorkflowReadOnly()
 		}

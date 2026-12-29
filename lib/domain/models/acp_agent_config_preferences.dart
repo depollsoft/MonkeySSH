@@ -925,11 +925,15 @@ String? _pickPermissionChoice(
       return null;
     case AcpPermissionPolicy.ask:
       if (findInteractiveAsk() case final askChoice?) return askChoice;
-      // For modes like Codex's [read-only, auto, full-access], step down from
-      // full-access to interactive auto instead of trapping in read-only,
-      // falling back to read-only only if no safer interactive choice exists.
+      // For non-dedicated modes like Codex's [read-only, auto, full-access],
+      // step down from full-access to interactive auto instead of trapping in
+      // read-only. Dedicated permission controls must not downgrade YOLO to
+      // automatic edits; fall back to read-only/plan or fail closed instead.
       if (currentPolicy == AcpPermissionPolicy.yolo) {
-        return findAutoAcceptEdits() ?? findWorkflowReadOnly();
+        if (!dedicatedPermissionOption) {
+          if (findAutoAcceptEdits() case final editChoice?) return editChoice;
+        }
+        return findWorkflowReadOnly();
       }
       return null;
     case AcpPermissionPolicy.readOnly:

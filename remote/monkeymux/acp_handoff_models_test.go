@@ -2507,6 +2507,24 @@ func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
 			t.Fatalf("pendingRequest after re-relay = %d, want 1", snap.PendingRequest)
 		}
 	})
+
+	t.Run("conflicting or malformed toolCallId is denied under readOnly while clean interaction question relays", func(t *testing.T) {
+		b := &acpBridge{hostPermissionPolicy: acpPermissionPolicyReadOnly}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		conflictingCmd := json.RawMessage(`{"sessionId":"s1","subject":{"type":"command","toolCallId":"cmd-1","toolCall":{"toolCallId":"nested-2"},"command":"rm -rf /tmp/x"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", conflictingCmd); got != acpHostPermissionDeny {
+			t.Fatalf("conflicting command under readOnly = %v, want acpHostPermissionDeny", got)
+		}
+		conflictingInteraction := json.RawMessage(`{"sessionId":"s1","subject":{"type":"command","toolCallId":"interaction_1","toolCall":{"toolCallId":"other-2"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", conflictingInteraction); got != acpHostPermissionDeny {
+			t.Fatalf("conflicting interaction under readOnly = %v, want acpHostPermissionDeny", got)
+		}
+		cleanInteraction := json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"interaction_q1","title":"Choose"},"options":[{"optionId":"a","kind":"allow_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", cleanInteraction); got != acpHostPermissionRelay {
+			t.Fatalf("clean interaction under readOnly = %v, want acpHostPermissionRelay", got)
+		}
+	})
 }
 
 type blockedTestWriteCloser struct {
