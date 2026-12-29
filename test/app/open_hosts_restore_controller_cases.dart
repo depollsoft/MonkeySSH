@@ -1944,6 +1944,26 @@ void registerOpenHostsRestoreControllerTests() {
         );
       });
 
+      test('gives up on a tunnel that does not open and tries again', () {
+        restoring(
+          (lab) => [
+            lab.addHost(
+              'behind',
+              server: _silentServer,
+              jumpHostId: lab.addHost('jump').id,
+            ),
+          ],
+          (lab, hosts, run) {
+            lab.async.elapse(const Duration(seconds: 31));
+            expect(run.sessions.clearedAttempts, {hosts.single.id});
+
+            lab._servers[hosts.single.hostname] = _reachableServer;
+            lab.async.elapse(const Duration(seconds: 4));
+            expect(lab.connected, contains(hosts.single.hostname));
+          },
+        );
+      });
+
       test('signs in at most eight times at once to the same server', () {
         const outer = 'outer.example.com';
         const inner = 'inner1.example.com';

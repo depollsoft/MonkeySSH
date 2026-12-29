@@ -43,6 +43,7 @@ const (
 	orchestratorMcpMaxLineBytes = 4 * 1024 * 1024
 	orchestratorMaxReadLines    = 1000
 	orchestratorDefaultLines    = 120
+	maxWorktreePathBytes        = 4096
 )
 
 var (
@@ -178,6 +179,261 @@ func (s *muxServer) renameWindow(windowID, rawName string) (windowSnapshot, erro
 		Windows: snapshots,
 	})
 	return updated, nil
+}
+
+func resolveWorktreePath(rawPath, fallbackCwd string, mustExist bool) (string, error) {
+	if strings.TrimSpace(rawPath) == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(rawPath, 0) {
+		return "", errors.New("worktree path contains NUL byte")
+	}
+	expanded, err := expandHomePath(rawPath)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(expanded) {
+		base := fallbackCwd
+		if base == "" {
+			base, _ = os.Getwd()
+		}
+		if base != "" {
+			expanded = filepath.Join(base, expanded)
+		}
+	}
+	cleaned := filepath.Clean(expanded)
+	if mustExist && !directoryExists(cleaned) {
+		return "", fmt.Errorf("working directory %q does not exist", cleaned)
+	}
+	return cleaned, nil
+}
+
+func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope string) ([]string, windowSnapshot, string, uint64, uint64, error) {
+	if strings.ContainsRune(rawPath, 0) {
+		return nil, windowSnapshot{}, "", 0, 0, errors.New("worktree path contains NUL byte")
+	}
+	if len(rawPath) > maxWorktreePathBytes {
+		return nil, windowSnapshot{}, "", 0, 0, errors.New("worktree path is too long")
+	}
+	isBlankPath := strings.TrimSpace(rawPath) == ""
+	normalizedAction := strings.ToLower(strings.TrimSpace(action))
+	switch normalizedAction {
+	case "":
+		if isBlankPath {
+			normalizedAction = "clear"
+		} else {
+			normalizedAction = "add"
+		}
+	case "add", "replace", "remove", "clear":
+	default:
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("invalid worktree action %q", action)
+	}
+	if normalizedAction != "clear" && isBlankPath {
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("worktree path is required for action %q", normalizedAction)
+	}
+	sessionScope = strings.TrimSpace(sessionScope)
+
+	s.mu.Lock()
+	window := s.windowByIDLocked(windowID)
+	if window == nil || window.closed {
+		s.mu.Unlock()
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", windowID)
+	}
+	windowCwd := window.cwd
+	bridgeID := window.nativeAcpBridgeID
+	needNativeSessionID := bridgeID != "" && sessionScope == "" && strings.TrimSpace(window.nativeAcpSessionID) == ""
+	needTerminalSessionID := bridgeID == "" && strings.TrimSpace(window.agentSessionID) == ""
+	s.mu.Unlock()
+
+	resolvedPath := ""
+	if normalizedAction != "clear" {
+		var err error
+		resolvedPath, err = resolveWorktreePath(rawPath, windowCwd, normalizedAction != "remove")
+		if err != nil {
+			return nil, windowSnapshot{}, "", 0, 0, err
+		}
+	}
+
+	var scopedSessionID string
+	hasSessionScope := sessionScope != "" && bridgeID != ""
+	if hasSessionScope {
+		var err error
+		scopedSessionID, err = acpBridgeResolveSessionScope(context.Background(), bridgeID, sessionScope)
+		if err != nil {
+			return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("resolve ACP session scope: %w", err)
+		}
+	}
+
+	var discoveredNativeSessionID string
+	if needNativeSessionID {
+		if info, err := acpBridgeStatusForMetadata(bridgeID); err == nil {
+			discoveredNativeSessionID = strings.TrimSpace(info.SessionID)
+		}
+	} else if needTerminalSessionID {
+		s.refreshProcessMetadata(windowID)
+	}
+
+	s.mu.Lock()
+	window = s.windowByIDLocked(windowID)
+	if window == nil || window.closed {
+		s.mu.Unlock()
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", windowID)
+	}
+	if hasSessionScope {
+		if window.nativeAcpBridgeID != bridgeID {
+			s.mu.Unlock()
+			return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q ACP bridge changed", windowID)
+		}
+		if scopedSessionID == "" {
+			if window.nativeAcpSessionID != "" {
+				s.mu.Unlock()
+				return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("ACP session scope is not bound to the displayed session")
+			}
+		} else if window.nativeAcpSessionID != "" && window.nativeAcpSessionID != scopedSessionID {
+			// Originating forked/parent session is not displayed on this
+			// bridge window: update only that session's persisted metadata
+			// (and any other live windows displaying that session).
+			scopedKey, hasScopedKey := makeSessionMetadataKey(window.nativeAcpProviderID, scopedSessionID)
+			updated := s.snapshotLocked(window)
+			serverID := s.serverIDLocked()
+			orderRevision := s.orderRevisionLocked()
+			stateRevision := s.stateRevisionLocked()
+			s.mu.Unlock()
+			if !hasScopedKey {
+				return nil, updated, serverID, orderRevision, stateRevision, nil
+			}
+			livePaths, rev, err := mutateSessionWorktrees(scopedKey, nil, normalizedAction, resolvedPath)
+			if err != nil {
+				return nil, windowSnapshot{}, "", 0, 0, err
+			}
+			_, _, _, _, _ = s.applySessionWorktrees(scopedKey, livePaths, rev, "")
+			return livePaths, updated, serverID, orderRevision, stateRevision, nil
+		} else if window.nativeAcpSessionID == "" {
+			window.nativeAcpSessionID = scopedSessionID
+		}
+	} else if discoveredNativeSessionID != "" && window.nativeAcpBridgeID == bridgeID && window.nativeAcpSessionID == "" {
+		window.nativeAcpSessionID = discoveredNativeSessionID
+	}
+
+	key, hasKey := window.windowSessionKeyLocked()
+	if hasKey && key.isPersistable() {
+		var seedPaths []string
+		if window.worktreeOwnerKey == (sessionMetadataKey{}) && len(window.worktreePaths) > 0 {
+			seedPaths = slices.Clone(window.worktreePaths)
+		}
+		s.mu.Unlock()
+
+		livePaths, rev, err := mutateSessionWorktrees(key, seedPaths, normalizedAction, resolvedPath)
+		if err != nil {
+			return nil, windowSnapshot{}, "", 0, 0, err
+		}
+		updated, serverID, orderRevision, stateRevision, refreshErr := s.applySessionWorktrees(key, livePaths, rev, windowID)
+		if refreshErr != nil {
+			return nil, windowSnapshot{}, "", 0, 0, refreshErr
+		}
+		return slices.Clone(livePaths), updated, serverID, orderRevision, stateRevision, nil
+	}
+
+	// Unbound or profile-scoped (Hermes/OpenClaw) window: update in memory.
+	if hasKey && window.worktreeOwnerKey != (sessionMetadataKey{}) && window.worktreeOwnerKey != key {
+		window.worktreePaths = nil
+	}
+	window.worktreePaths = applyWindowWorktreeChange(window.worktreePaths, normalizedAction, resolvedPath)
+	window.worktreeOwnerKey = key
+	window.worktreeRev = 0
+	reportedPaths := slices.Clone(window.worktreePaths)
+	updated := s.snapshotLocked(window)
+	snapshots := s.snapshotsLocked()
+	serverID := s.serverIDLocked()
+	orderRevision := s.orderRevisionLocked()
+	stateRevision := s.bumpStateRevisionLocked()
+	s.broadcastLocked(controlResponse{
+		Type:          "window_updated",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Window:        ptrWindowSnapshot(updated),
+	})
+	s.broadcastLocked(controlResponse{
+		Type:          "window_list",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Windows:       snapshots,
+	})
+	s.mu.Unlock()
+	return reportedPaths, updated, serverID, orderRevision, stateRevision, nil
+}
+
+// applySessionWorktrees updates every live window bound to key whose cached
+// revision is no newer than rev, broadcasting window_updated and window_list.
+func (s *muxServer) applySessionWorktrees(
+	key sessionMetadataKey,
+	livePaths []string,
+	rev uint64,
+	targetWindowID string,
+) (windowSnapshot, string, uint64, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return windowSnapshot{}, "", 0, 0, errServerClosed
+	}
+
+	var updatedSnapshots []windowSnapshot
+	for _, w := range s.windows {
+		if w.closed {
+			continue
+		}
+		wKey, ok := w.windowSessionKeyLocked()
+		if !ok || wKey != key {
+			continue
+		}
+		if w.worktreeOwnerKey == key && w.worktreeRev > rev {
+			continue
+		}
+		w.worktreePaths = slices.Clone(livePaths)
+		w.worktreeOwnerKey = key
+		w.worktreeRev = rev
+		w.lastBroadcast = time.Now()
+		updatedSnapshots = append(updatedSnapshots, s.snapshotLocked(w))
+	}
+
+	var targetSnap windowSnapshot
+	if targetWindowID != "" {
+		target := s.windowByIDLocked(targetWindowID)
+		if target == nil || target.closed {
+			return windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", targetWindowID)
+		}
+		targetSnap = s.snapshotLocked(target)
+	}
+	serverID := s.serverIDLocked()
+	orderRevision := s.orderRevisionLocked()
+	stateRevision := s.stateRevisionLocked()
+	if len(updatedSnapshots) > 0 {
+		stateRevision = s.bumpStateRevisionLocked()
+		snapshots := s.snapshotsLocked()
+		for i := range updatedSnapshots {
+			s.broadcastLocked(controlResponse{
+				Type:          "window_updated",
+				Session:       s.session,
+				ServerID:      serverID,
+				OrderRevision: orderRevision,
+				StateRevision: stateRevision,
+				Window:        ptrWindowSnapshot(updatedSnapshots[i]),
+			})
+		}
+		s.broadcastLocked(controlResponse{
+			Type:          "window_list",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Windows:       snapshots,
+		})
+	}
+	return targetSnap, serverID, orderRevision, stateRevision, nil
 }
 
 func (s *muxServer) readWindowContent(
@@ -1130,7 +1386,9 @@ const orchestratorMcpInstructions = "A MonkeyMux workspace holds terminal and na
 	"native ACP chat windows, resume recent agent sessions, switch/rename/resize/close windows, configure ACP " +
 	"models and modes, read terminal screens or native ACP transcripts (incrementally with `cursor`/`since_cursor` " +
 	"or filtered with `pattern`), inject prompts or keys, broadcast prompts across windows, wait or register async " +
-	"watches (`watch_windows`) for native ACP wakeups, and alert the user's devices with `notify_user`. " +
+	"watches (`watch_windows`) for native ACP wakeups, report an active git worktree with `set_worktree` so " +
+	"MonkeySSH shows working-tree diffs from that directory instead of the window's starting cwd, and alert the " +
+	"user's devices with `notify_user`. " +
 	"New windows persist in the user's workspace. When opening one, use `create_window` with " +
 	"`kind: \"acp\"` for structured chat, model/mode control, and deterministic prompt delivery with supported " +
 	"agents. Use `kind: \"terminal\"` for TUI sessions or shell commands. " +
@@ -1526,6 +1784,37 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"name": map[string]any{
 				"type":        "string",
 				"description": "New window label.",
+			},
+		}),
+	},
+	{
+		Name:  "set_worktree",
+		Title: "Report active git worktree for a window",
+		Description: "Notify MonkeyMux when a window is working in one or more git worktrees so MonkeySSH shows " +
+			"working-tree diffs from the right location instead of the window's starting directory. By default " +
+			"(`action: \"add\"`), passing `path` adds or promotes that worktree as the active primary while " +
+			"keeping other active worktrees selectable in MonkeySSH. Use `action: \"replace\"` to replace the " +
+			"list with one worktree, `action: \"remove\"` with `path` to unregister one worktree, or " +
+			"`clear: true` / `action: \"clear\"` / `path: \"\"` to clear all reported worktrees. Defaults to " +
+			"your own window if `window` is omitted.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
+			"path": map[string]any{
+				"type": "string",
+				"description": "Path to the git worktree directory (absolute, ~-prefixed, or relative " +
+					"to the window's current directory). Pass \"\" (or set `clear: true`) to clear all reported worktrees.",
+			},
+			"action": map[string]any{
+				"type": "string",
+				"enum": []string{"add", "replace", "remove", "clear"},
+				"description": "How to update the window's active worktrees: \"add\" (default when `path` is non-empty: " +
+					"add or move `path` to primary), \"replace\" (keep only `path`), \"remove\" (remove `path`), " +
+					"or \"clear\" (remove all).",
+			},
+			"clear": map[string]any{
+				"type":        "boolean",
+				"description": "Shorthand for `action: \"clear\"`: clear all reported worktrees and return diffs to the window's normal directory.",
 			},
 		}),
 	},

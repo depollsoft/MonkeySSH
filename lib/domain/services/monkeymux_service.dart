@@ -1468,6 +1468,8 @@ class MonkeyMuxService
       return TmuxPaneContext(
         currentPath: active.currentPath,
         currentCommand: active.currentCommand,
+        worktreePath: active.worktreePath,
+        worktreePaths: active.worktreePaths,
       );
     }
     final response = await _runControlCommand(session, sessionName, {
@@ -1476,6 +1478,8 @@ class MonkeyMuxService
     return TmuxPaneContext(
       currentPath: trimmedOrNull(response.currentPath),
       currentCommand: trimmedOrNull(response.currentCommand),
+      worktreePath: _nonBlankPath(response.worktreePath),
+      worktreePaths: response.worktreePaths,
     );
   }
 
@@ -4478,6 +4482,7 @@ const _windowEdits = {
   'close_window',
   'kill_window',
   'rename_window',
+  'set_window_worktree',
   'inject_input',
   'replay_active_window',
   'pin_window',
@@ -5687,6 +5692,8 @@ class _MonkeyMuxControlResponse {
     this.appliedRequestId,
     this.alreadyReconciled = false,
     this.currentPath,
+    this.worktreePath,
+    this.worktreePaths = const [],
     this.currentCommand,
     this.data,
     this.exitCode,
@@ -5734,6 +5741,8 @@ class _MonkeyMuxControlResponse {
         },
         appliedRequestId: trimmedOrNull(json['appliedRequestId'] as String?),
         currentPath: json['currentPath'] as String?,
+        worktreePath: json['worktreePath'] as String?,
+        worktreePaths: _worktreePathsFromJson(json['worktreePaths']),
         currentCommand: json['currentCommand'] as String?,
         data: json['data'] as String?,
         exitCode: json['exitCode'] as int?,
@@ -5806,6 +5815,8 @@ class _MonkeyMuxControlResponse {
   final String? appliedRequestId;
   final bool alreadyReconciled;
   final String? currentPath;
+  final String? worktreePath;
+  final List<String> worktreePaths;
   final String? currentCommand;
   final String? data;
   final int? exitCode;
@@ -5847,6 +5858,8 @@ class _MonkeyMuxControlResponse {
     appliedRequestId: appliedRequestId,
     alreadyReconciled: alreadyReconciled ?? this.alreadyReconciled,
     currentPath: currentPath,
+    worktreePath: worktreePath,
+    worktreePaths: worktreePaths,
     currentCommand: currentCommand,
     data: data,
     exitCode: exitCode,
@@ -5890,6 +5903,17 @@ class _MonkeyMuxWatchKey {
 _AppReviewDemoMonkeyMuxState _appReviewDemoMuxState(_MonkeyMuxWatchKey key) =>
     MonkeyMuxService._stateFor(key).appReviewDemo ??=
         _AppReviewDemoMonkeyMuxState();
+
+String? _nonBlankPath(Object? value) =>
+    value is String && value.trim().isNotEmpty ? value : null;
+
+List<String> _worktreePathsFromJson(Object? value) => switch (value) {
+  final List<Object?> items => [
+    for (final item in items)
+      if (item is String && item.trim().isNotEmpty) item,
+  ],
+  _ => const <String>[],
+};
 
 TmuxWindow? _windowFromJson(Object? value) {
   if (value is! Map<String, Object?>) return null;
@@ -5937,6 +5961,8 @@ TmuxWindow? _windowFromJson(Object? value) {
     isPinned: value['pinned'] == true,
     currentCommand: trimmedOrNull(value['currentCommand'] as String?),
     currentPath: trimmedOrNull(value['currentPath'] as String?),
+    worktreePath: _nonBlankPath(value['worktreePath']),
+    worktreePaths: _worktreePathsFromJson(value['worktreePaths']),
     panePid: value['panePid'] as int?,
     flags: trimmedOrNull(value['flags'] as String?),
     bellSequence: value['bellSeq'] is int ? value['bellSeq'] as int? : null,

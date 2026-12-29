@@ -3387,8 +3387,9 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
 /// Resolves which part of [text] holds only complete paths, or complete
 /// [links], when its first or last word may be a part of a longer one.
 ///
-/// A path can continue across a border and its padding. A link can also
-/// continue beyond a trailing border, but a new scheme starts its own link.
+/// Both can continue across a border and its padding, so a word behind a leading
+/// border is not complete either, unless it starts like a link: a link never
+/// continues in such a word, but it can hold another address further on.
 ({int start, int end}) _resolveCompleteTerminalTextRange(
   String text, {
   required bool cutStart,
@@ -3405,14 +3406,17 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
   final length = text.length;
   var start = 0;
   if (cutStart) {
-    // A URL scheme after a border starts a new link, even if earlier
-    // rows are unread. A path, in contrast, can continue across the gutter.
-    while (!links &&
-        start < length &&
+    while (start < length &&
         _isTerminalPathContinuationDecorationCharacter(text[start])) {
       start++;
     }
-    while (start < length && !isSeparator(start)) {
+    // A link can hold a "|", so one right before the word proves nothing.
+    final startsLink =
+        links &&
+        start > 0 &&
+        isSeparator(start - 1) &&
+        _terminalLinkPattern.matchAsPrefix(text, start) != null;
+    while (!startsLink && start < length && !isSeparator(start)) {
       start++;
     }
   }

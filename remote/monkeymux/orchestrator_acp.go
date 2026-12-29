@@ -17,12 +17,13 @@ import (
 )
 
 const (
-	acpOrchestratorTranscriptCommand  = "orchestrator_transcript"
-	acpOrchestratorPromptCommand      = "orchestrator_prompt"
-	acpOrchestratorCancelCommand      = "orchestrator_cancel"
-	acpOrchestratorConfigureCommand   = "orchestrator_configure"
-	acpOrchestratorInitSessionCommand = "orchestrator_init_session"
-	acpOrchestratorWatchCommand       = "orchestrator_watch"
+	acpOrchestratorTranscriptCommand   = "orchestrator_transcript"
+	acpOrchestratorPromptCommand       = "orchestrator_prompt"
+	acpOrchestratorCancelCommand       = "orchestrator_cancel"
+	acpOrchestratorConfigureCommand    = "orchestrator_configure"
+	acpOrchestratorInitSessionCommand  = "orchestrator_init_session"
+	acpOrchestratorWatchCommand        = "orchestrator_watch"
+	acpOrchestratorResolveScopeCommand = "orchestrator_resolve_scope"
 
 	orchestratorAcpMaxTranscriptEntries = 200
 	orchestratorAcpMaxTranscriptChars   = 64 * 1024

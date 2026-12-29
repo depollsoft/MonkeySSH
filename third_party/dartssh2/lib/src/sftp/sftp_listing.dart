@@ -18,6 +18,21 @@ const _kReaddirMaxStalePages = 100;
 /// What a connection has found out about its SFTP server, shared by all
 /// [SftpClient]s opened on it.
 class SftpServerTraits {
+  SftpServerTraits({this.ping});
+
+  /// Completes when the SSH server has answered, which it does without its SFTP
+  /// part.
+  final Future<void> Function()? ping;
+
+  /// How many pings were answered. A listing compares this number instead of
+  /// waiting for its ping, which would keep its names in memory if no answer
+  /// ever comes.
+  int _pongs = 0;
+
+  void _sendPing() {
+    ping?.call().then<void>((_) => _pongs++, onError: (Object _) {});
+  }
+
   /// Whether the server answers several READDIR requests for one handle at a
   /// time. Null until a listing has shown it.
   bool? parallelReaddir;
@@ -73,7 +88,8 @@ extension on SftpClient {
     try {
       _checkWanted(stillWanted);
       while (true) {
-        final names = await _readdir(dir, timeout: timeout);
+        final names =
+            await _readdir(dir, timeout: timeout, stillWanted: stillWanted);
         _checkWanted(stillWanted);
         if (names == null) return result;
         result.addAll(names);
@@ -145,9 +161,11 @@ class _ReadAhead {
   /// The first request that was answered with the end of the folder, and the
   /// first that failed.
   int? _end;
+  bool _endIsEmptyBatch = false;
   int? _failure;
 
   Timer? _silence;
+  int _pongsBefore = 0;
   final _probes = <int>{};
 
   /// Returns the names, or null if this server or this folder has to be read
@@ -209,7 +227,10 @@ class _ReadAhead {
         _window = min(_window + 1, _kReaddirWindowMax);
       }
     } else if (_endsFolder(reply)) {
-      _end = min(_end ?? page, page);
+      if (page <= (_end ?? page)) {
+        _end = page;
+        _endIsEmptyBatch = reply is SftpNamePacket;
+      }
     } else if (reply is SftpStatusPacket) {
       _failure = min(_failure ?? page, page);
     } else {
@@ -226,8 +247,17 @@ class _ReadAhead {
   }
 
   void _settle() {
-    serverAtFault = !_ended;
-    _done.complete(_ended);
+    // A refusal before EOF is evidence against read-ahead. A missing page
+    // before EOF can just be a lost link, so leave that decision to the probe.
+    serverAtFault = _failure != null && _failure! < (_end ?? _pages.length);
+    // Names behind the end mean that it wasn't the end. A batch without names is
+    // only the end if the requests behind it brought nothing either. Otherwise
+    // reading one by one finds the rest, or the error.
+    final behind = _pages.skip((_end ?? 0) + 1);
+    final sure = behind.every((names) => names.isEmpty) &&
+        (!_endIsEmptyBatch ||
+            behind.isNotEmpty && _failure == null && _waiting.isEmpty);
+    _done.complete(_ended && sure);
   }
 
   /// Whether every page before the end of the folder is in. A failure behind
@@ -249,8 +279,10 @@ class _ReadAhead {
     _silence = Timer(probeAfter, () {
       if (_client._server.parallelReaddir == null) _askForSignOfLife();
       _silence = Timer(timeout - probeAfter, () {
-        // A server that has listed folders this way before only lost its link.
-        _client._server.parallelReaddir ??= false;
+        // Silence is only the server's fault if the link works, and not if it
+        // has listed folders this way before.
+        final server = _client._server;
+        if (server._pongs > _pongsBefore) server.parallelReaddir ??= false;
         // Requests behind the end or behind a failure may never be answered.
         if (_end != null || _failure != null) return _settle();
         if (_timeout == null) return;
@@ -266,6 +298,8 @@ class _ReadAhead {
   /// order, so if that comes back first, the folder requests were dropped. Even
   /// if they are only slow, reading one by one gives the same names.
   void _askForSignOfLife() {
+    _pongsBefore = _client._server._pongs;
+    _client._server._sendPing();
     final answers = _answers;
     final request = SftpRealpathPacket(_client._requestId.next, '.');
     _probes.add(request.requestId);

@@ -32,6 +32,8 @@ type recoveryWindow struct {
 	ID                         string   `json:"id"`
 	Name                       string   `json:"name"`
 	Cwd                        string   `json:"cwd"`
+	WorktreePath               string   `json:"worktreePath,omitempty"`
+	WorktreePaths              []string `json:"worktreePaths,omitempty"`
 	Pinned                     bool     `json:"pinned,omitempty"`
 	Active                     bool     `json:"active,omitempty"`
 	OrchestratorMcpDisabled    bool     `json:"orchestratorMcpDisabled,omitempty"`
@@ -83,7 +85,9 @@ func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
 			continue
 		}
 		window := recoveryWindow{
-			ID: w.id, Name: w.name, Cwd: w.cwd, Active: s.activeID == w.id, Pinned: w.pinned,
+			ID: w.id, Name: w.name, Cwd: w.cwd,
+			WorktreePath: primaryWorktreePath(w.worktreePaths), WorktreePaths: slices.Clone(w.worktreePaths),
+			Active: s.activeID == w.id, Pinned: w.pinned,
 			OrchestratorMcpDisabled: w.orchestratorMcpDisabled,
 		}
 		if w.nativeAcpBridgeID != "" {
@@ -171,7 +175,10 @@ func (s *muxServer) keepUnrestoredWindow(state restoreWindowState, preceding []s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.unrestored = append(s.unrestored, recoveryWindow{
-		ID: state.ID, Name: state.Name, Cwd: state.Cwd, Pinned: state.Pinned,
+		ID: state.ID, Name: state.Name, Cwd: state.Cwd,
+		WorktreePath:            primaryWorktreePath(normalizeWorktreePaths(state.WorktreePaths, state.WorktreePath)),
+		WorktreePaths:           normalizeWorktreePaths(state.WorktreePaths, state.WorktreePath),
+		Pinned:                  state.Pinned,
 		OrchestratorMcpDisabled: state.OrchestratorMcpDisabled,
 		AgentTool:               state.AgentTool, AgentSessionID: state.AgentSessionID, AgentSessionPath: state.AgentSessionPath,
 		NativeAcpBridgeID: state.NativeAcpBridgeID, NativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
@@ -204,8 +211,11 @@ func (s *muxServer) adoptUnrestoredWindows() {
 func (r windowRecovery) restore() *serverRestore {
 	restore := &serverRestore{SchemaVersion: restoreSchemaVersion, Recovery: true}
 	for _, saved := range r.Windows {
+		savedWorktrees := normalizeWorktreePaths(saved.WorktreePaths, saved.WorktreePath)
 		state := restoreWindowState{
-			ID: saved.ID, Name: saved.Name, Cwd: saved.Cwd, Pinned: saved.Pinned, Active: saved.Active,
+			ID: saved.ID, Name: saved.Name, Cwd: saved.Cwd,
+			WorktreePath: primaryWorktreePath(savedWorktrees), WorktreePaths: savedWorktrees,
+			Pinned: saved.Pinned, Active: saved.Active,
 			OrchestratorMcpDisabled: saved.OrchestratorMcpDisabled,
 			// Only suppress name-based agent inference where it could turn a
 			// shell into an agent. Other shells still learn from later titles.

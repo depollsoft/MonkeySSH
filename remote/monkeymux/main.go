@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.367"
+	monkeyMuxVersion                  = "0.1.368"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -795,6 +795,12 @@ type controlMessage struct {
 	// (window-promote-demote-v1).
 	AgentTool      string `json:"agentTool,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
+
+	// WorktreePath, WorktreeAction, and SessionScope report, update, remove,
+	// or clear active git worktrees for a window via set_window_worktree.
+	WorktreePath   string `json:"worktreePath,omitempty"`
+	WorktreeAction string `json:"worktreeAction,omitempty"`
+	SessionScope   string `json:"sessionScope,omitempty"`
 }
 
 type controlResponse struct {
@@ -814,6 +820,8 @@ type controlResponse struct {
 	WindowContent      *windowContentSnapshot `json:"windowContent,omitempty"`
 	CallerWindowID     string                 `json:"callerWindowId,omitempty"`
 	CurrentPath        string                 `json:"currentPath,omitempty"`
+	WorktreePath       string                 `json:"worktreePath,omitempty"`
+	WorktreePaths      []string               `json:"worktreePaths,omitempty"`
 	CurrentCommand     string                 `json:"currentCommand,omitempty"`
 	Data               string                 `json:"data,omitempty"`
 	ExitCode           int                    `json:"exitCode,omitempty"`
@@ -840,30 +848,32 @@ type controlResponse struct {
 }
 
 type windowSnapshot struct {
-	ID                        string `json:"id"`
-	Index                     int    `json:"index"`
-	Name                      string `json:"name"`
-	Active                    bool   `json:"active"`
-	Pinned                    bool   `json:"pinned,omitempty"`
-	CurrentCommand            string `json:"currentCommand,omitempty"`
-	CurrentPath               string `json:"currentPath,omitempty"`
-	PanePid                   int    `json:"panePid,omitempty"`
-	Flags                     string `json:"flags,omitempty"`
-	BellSeq                   uint64 `json:"bellSeq,omitempty"`
-	PaneTitle                 string `json:"paneTitle,omitempty"`
-	AgentTool                 string `json:"agentTool,omitempty"`
-	AgentToolConfirmed        bool   `json:"agentToolConfirmed,omitempty"`
-	AgentYolo                 bool   `json:"agentYolo,omitempty"`
-	AgentReadOnly             bool   `json:"agentReadOnly,omitempty"`
-	AgentModelProvider        string `json:"agentModelProvider,omitempty"`
-	AgentSessionID            string `json:"agentSessionId,omitempty"`
-	AgentSessionDir           string `json:"agentSessionDir,omitempty"`
-	AgentSessionPath          string `json:"agentSessionPath,omitempty"`
-	AgentSessionIdentityExact bool   `json:"agentSessionIdentityExact,omitempty"`
-	AgentSessionTitle         string `json:"agentSessionTitle,omitempty"`
-	AgentVersion              string `json:"agentVersion,omitempty"`
-	AgentResumable            *bool  `json:"agentResumable,omitempty"`
-	NativeAcpBridgeID         string `json:"nativeAcpBridgeId,omitempty"`
+	ID                        string   `json:"id"`
+	Index                     int      `json:"index"`
+	Name                      string   `json:"name"`
+	Active                    bool     `json:"active"`
+	Pinned                    bool     `json:"pinned,omitempty"`
+	CurrentCommand            string   `json:"currentCommand,omitempty"`
+	CurrentPath               string   `json:"currentPath,omitempty"`
+	WorktreePath              string   `json:"worktreePath,omitempty"`
+	WorktreePaths             []string `json:"worktreePaths,omitempty"`
+	PanePid                   int      `json:"panePid,omitempty"`
+	Flags                     string   `json:"flags,omitempty"`
+	BellSeq                   uint64   `json:"bellSeq,omitempty"`
+	PaneTitle                 string   `json:"paneTitle,omitempty"`
+	AgentTool                 string   `json:"agentTool,omitempty"`
+	AgentToolConfirmed        bool     `json:"agentToolConfirmed,omitempty"`
+	AgentYolo                 bool     `json:"agentYolo,omitempty"`
+	AgentReadOnly             bool     `json:"agentReadOnly,omitempty"`
+	AgentModelProvider        string   `json:"agentModelProvider,omitempty"`
+	AgentSessionID            string   `json:"agentSessionId,omitempty"`
+	AgentSessionDir           string   `json:"agentSessionDir,omitempty"`
+	AgentSessionPath          string   `json:"agentSessionPath,omitempty"`
+	AgentSessionIdentityExact bool     `json:"agentSessionIdentityExact,omitempty"`
+	AgentSessionTitle         string   `json:"agentSessionTitle,omitempty"`
+	AgentVersion              string   `json:"agentVersion,omitempty"`
+	AgentResumable            *bool    `json:"agentResumable,omitempty"`
+	NativeAcpBridgeID         string   `json:"nativeAcpBridgeId,omitempty"`
 	// NativeAcpPreviousBridgeIDs lists the bridges this window's chat ran on
 	// before it was restarted or moved, newest last, so a notification that
 	// names one of them still opens this window.
@@ -931,22 +941,24 @@ type serverRestore struct {
 }
 
 type restoreWindowState struct {
-	ID                        string `json:"id,omitempty"`
-	Index                     int    `json:"index,omitempty"`
-	Name                      string `json:"name,omitempty"`
-	Pinned                    bool   `json:"pinned,omitempty"`
-	Cwd                       string `json:"cwd,omitempty"`
-	CurrentCommand            string `json:"currentCommand,omitempty"`
-	PanePid                   int    `json:"panePid,omitempty"`
-	PaneTitle                 string `json:"paneTitle,omitempty"`
-	AgentTool                 string `json:"agentTool,omitempty"`
-	AgentToolConfirmed        bool   `json:"agentToolConfirmed,omitempty"`
-	AgentReadOnly             bool   `json:"agentReadOnly,omitempty"`
-	AgentSessionID            string `json:"agentSessionId,omitempty"`
-	AgentSessionDir           string `json:"agentSessionDir,omitempty"`
-	AgentSessionPath          string `json:"agentSessionPath,omitempty"`
-	AgentSessionIdentityExact bool   `json:"agentSessionIdentityExact,omitempty"`
-	AgentSessionAssigned      bool   `json:"agentSessionAssigned,omitempty"`
+	ID                        string   `json:"id,omitempty"`
+	Index                     int      `json:"index,omitempty"`
+	Name                      string   `json:"name,omitempty"`
+	Pinned                    bool     `json:"pinned,omitempty"`
+	Cwd                       string   `json:"cwd,omitempty"`
+	WorktreePath              string   `json:"worktreePath,omitempty"`
+	WorktreePaths             []string `json:"worktreePaths,omitempty"`
+	CurrentCommand            string   `json:"currentCommand,omitempty"`
+	PanePid                   int      `json:"panePid,omitempty"`
+	PaneTitle                 string   `json:"paneTitle,omitempty"`
+	AgentTool                 string   `json:"agentTool,omitempty"`
+	AgentToolConfirmed        bool     `json:"agentToolConfirmed,omitempty"`
+	AgentReadOnly             bool     `json:"agentReadOnly,omitempty"`
+	AgentSessionID            string   `json:"agentSessionId,omitempty"`
+	AgentSessionDir           string   `json:"agentSessionDir,omitempty"`
+	AgentSessionPath          string   `json:"agentSessionPath,omitempty"`
+	AgentSessionIdentityExact bool     `json:"agentSessionIdentityExact,omitempty"`
+	AgentSessionAssigned      bool     `json:"agentSessionAssigned,omitempty"`
 	// CommandLine is the agent's foreground command line when the agent has no
 	// launch entry to restart it from; see enrichRestoreWithAgentCommandLines.
 	CommandLine []string `json:"commandLine,omitempty"`
@@ -1148,6 +1160,9 @@ type muxWindow struct {
 	pinned                    bool
 	name                      string
 	cwd                       string
+	worktreePaths             []string
+	worktreeOwnerKey          sessionMetadataKey
+	worktreeRev               uint64
 	command                   string
 	launchCommand             string
 	restoreCommand            string
@@ -1453,6 +1468,7 @@ type terminalOutputParserSnapshot struct {
 type windowBroadcastIdentity struct {
 	name                      string
 	cwd                       string
+	worktreePathsKey          string
 	command                   string
 	paneTitle                 string
 	agentTool                 string
@@ -4128,6 +4144,8 @@ func restoreFromWindowSnapshots(windows []windowSnapshot) *serverRestore {
 			Name:                       window.Name,
 			Pinned:                     window.Pinned,
 			Cwd:                        window.CurrentPath,
+			WorktreePath:               primaryWorktreePath(normalizeWorktreePaths(window.WorktreePaths, window.WorktreePath)),
+			WorktreePaths:              normalizeWorktreePaths(window.WorktreePaths, window.WorktreePath),
 			CurrentCommand:             window.CurrentCommand,
 			PanePid:                    window.PanePid,
 			PaneTitle:                  window.PaneTitle,
@@ -5772,6 +5790,7 @@ func createWindowOptionsForRestore(
 			name:                       firstNonEmptyString(state.Name, state.PaneTitle, "Native agent"),
 			pinned:                     state.Pinned,
 			cwd:                        state.Cwd,
+			worktreePaths:              normalizeWorktreePaths(state.WorktreePaths, state.WorktreePath),
 			args:                       args,
 			paneTitle:                  firstNonEmptyString(state.PaneTitle, state.Name),
 			agentTool:                  agentTool,
@@ -5909,6 +5928,7 @@ func createWindowOptionsForRestore(
 		name:                       firstNonEmptyString(state.Name, state.PaneTitle, state.CurrentCommand, "shell"),
 		pinned:                     state.Pinned,
 		cwd:                        state.Cwd,
+		worktreePaths:              normalizeWorktreePaths(state.WorktreePaths, state.WorktreePath),
 		command:                    command,
 		env:                        env,
 		programResume:              resume,
@@ -5960,6 +5980,7 @@ type createWindowOptions struct {
 	name                       string
 	pinned                     bool
 	cwd                        string
+	worktreePaths              []string
 	command                    string
 	args                       []string
 	env                        []string
@@ -6215,6 +6236,22 @@ func (s *muxServer) createWindowWithStarter(
 		return nil, err
 	}
 
+	initialWorktreePaths := normalizeWorktreePaths(options.worktreePaths, "")
+	var initialWorktreeOwnerKey sessionMetadataKey
+	deferSyncPersistableWorktree := false
+	if options.nativeAcpBridgeID == "" {
+		if key, ok := makeWindowSessionKey(agentTool, options.agentSessionID); ok {
+			if key.isPersistable() {
+				// Defer hydration/seeding for persistable sessions until after
+				// the window is registered in s.windows so concurrent updates
+				// from other windows never miss the newly created window.
+				deferSyncPersistableWorktree = true
+			} else {
+				initialWorktreeOwnerKey = key
+			}
+		}
+	}
+
 	s.attachMu.Lock()
 	s.mu.Lock()
 	s.pendingWindowStartCount--
@@ -6266,6 +6303,8 @@ func (s *muxServer) createWindowWithStarter(
 		pinned:                     options.pinned,
 		name:                       name,
 		cwd:                        cwd,
+		worktreePaths:              initialWorktreePaths,
+		worktreeOwnerKey:           initialWorktreeOwnerKey,
 		command:                    filepath.Base(cmd.Path),
 		launchCommand:              options.launchCommand,
 		restoreCommand:             options.restoreCommand,
@@ -6437,6 +6476,9 @@ func (s *muxServer) createWindowWithStarter(
 			StateRevision: stateRevision,
 			Windows:       snapshots,
 		})
+	}
+	if deferSyncPersistableWorktree {
+		s.syncWindowSessionWorktree(window.id)
 	}
 	return window, nil
 }
@@ -9934,7 +9976,7 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 		if request.Type == "create_window" || pendingWindowOps.Load() > 0 {
 			switch request.Type {
 			case "create_window", "select_window", "close_window", "kill_window",
-				"rename_window", "inject_input", "replay_active_window", "pin_window", "move_window":
+				"rename_window", "set_window_worktree", "inject_input", "replay_active_window", "pin_window", "move_window":
 				pendingWindowOps.Add(1)
 				select {
 				case windowOps <- request:
@@ -10103,6 +10145,36 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			Status:  "ok",
 			Session: s.session,
 			Window:  ptrWindowSnapshot(window),
+		})
+	case "set_window_worktree":
+		id := request.WindowID
+		if id == "" && request.WindowIndex != nil {
+			id = s.windowIDForIndex(*request.WindowIndex)
+		}
+		if id == "" {
+			id = s.activeWindowID()
+		}
+		reportedPaths, window, serverID, orderRevision, stateRevision, err := s.setWindowWorktree(
+			id,
+			request.WorktreeAction,
+			request.WorktreePath,
+			request.SessionScope,
+		)
+		if err != nil {
+			client.sendError(request, err)
+			return
+		}
+		client.send(controlResponse{
+			ID:            request.ID,
+			Type:          "window_worktree_updated",
+			Status:        "ok",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			WorktreePath:  primaryWorktreePath(reportedPaths),
+			WorktreePaths: reportedPaths,
+			Window:        ptrWindowSnapshot(window),
 		})
 	case "read_window":
 		respond := func() {
@@ -10324,6 +10396,8 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				return
 			}
 			currentPath := window.cwd
+			worktreePaths := slices.Clone(window.worktreePaths)
+			worktreePath := primaryWorktreePath(worktreePaths)
 			currentCommand := window.currentCommandLocked()
 			s.mu.Unlock()
 			client.send(controlResponse{
@@ -10332,6 +10406,8 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				Status:         "ok",
 				Session:        s.session,
 				CurrentPath:    currentPath,
+				WorktreePath:   worktreePath,
+				WorktreePaths:  worktreePaths,
 				CurrentCommand: currentCommand,
 			})
 		}
@@ -10942,20 +11018,21 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 		window.agentSessionTitle = ""
 	}
 	window.nativeAcpSessionID = sessionID
-	snapshot := s.snapshotLocked(window)
-	serverID := s.serverIDLocked()
-	orderRevision := s.orderRevisionLocked()
-	stateRevision := s.bumpStateRevisionLocked()
-	window.lastBroadcast = time.Now()
-	s.broadcastLocked(controlResponse{
-		Type:          "window_updated",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: orderRevision,
-		StateRevision: stateRevision,
-		Window:        &snapshot,
-	})
+	key, hasKey := makeWindowSessionKey(window.nativeAcpProviderID, sessionID)
+	if hasKey && window.worktreeOwnerKey != (sessionMetadataKey{}) && window.worktreeOwnerKey != key {
+		// Clear the previous session's live worktrees immediately before
+		// publishing the new session ID so hydration failures never leave
+		// stale paths visible under the new session.
+		window.worktreePaths = nil
+		window.worktreeOwnerKey = sessionMetadataKey{}
+		window.worktreeRev = 0
+	}
+	s.broadcastWindowUpdatedLocked(window)
 	s.mu.Unlock()
+
+	if hasKey {
+		s.syncWindowSessionWorktree(windowID)
+	}
 }
 
 // acpBridgeForChat sets up the bridge of a chat's agent before any client
@@ -11308,6 +11385,8 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		Notifications:              copyPendingWindowOscNotifications(window.notificationOscs),
 		CurrentCommand:             window.currentCommandLocked(),
 		CurrentPath:                window.cwd,
+		WorktreePath:               primaryWorktreePath(window.worktreePaths),
+		WorktreePaths:              slices.Clone(window.worktreePaths),
 		PanePid:                    window.metadataProcessIDLocked(),
 		Flags:                      flags,
 		BellSeq:                    window.bellSeq,
@@ -18972,6 +19051,7 @@ func (w *muxWindow) broadcastIdentityLocked() windowBroadcastIdentity {
 	identity := windowBroadcastIdentity{
 		name:                      w.name,
 		cwd:                       w.cwd,
+		worktreePathsKey:          strings.Join(w.worktreePaths, "\x00"),
 		command:                   w.currentCommandLocked(),
 		paneTitle:                 w.paneTitle,
 		agentTool:                 w.agentToolLocked(),
@@ -19034,6 +19114,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		return
 	}
 	wasInitialRefresh := w.lastProcessMetadataRefresh.IsZero()
+	defer s.syncWindowSessionWorktree(windowID)
 	defer s.refreshAgentSessionBinding(windowID)
 	w.lastProcessMetadataRefresh = now
 	pgrp := w.foregroundProcessGroupLocked()
@@ -21083,6 +21164,9 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 			Window:        &snapshot,
 		})
 		s.mu.Unlock()
+		if nativeSessionID != "" {
+			s.syncWindowSessionWorktree(window.id)
+		}
 	}
 	return true
 }
