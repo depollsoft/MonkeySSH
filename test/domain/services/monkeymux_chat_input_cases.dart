@@ -68,7 +68,7 @@ class _Host {
 
   final FakeAsync async;
   final int bytesPerSecond;
-  final Duration trip;
+  Duration trip;
 
   /// The type of the answer to a ping, or null for none. The first ping of a
   /// connection gets a real one, without which no chat opens.
@@ -328,6 +328,59 @@ void registerDomainServicesMonkeymuxChatInputTests() {
       });
     });
 
+    test('text that takes more bytes than characters counts by its bytes', () {
+      _run((async) {
+        final host = _Host(async);
+        final chat = host.open('a' * 32) as MonkeyMuxAcpTextInput;
+        final text = '{"x":"${'\u6587' * 300000}"}\n';
+        final before = host.written.last.length;
+        chat.writeText(text);
+        final atOnce = utf8.encode(host.written.last.skip(before).join());
+        expect(atOnce.length, lessThan(200000));
+        async.elapse(const Duration(seconds: 20));
+        _expectInput(host.inputOf(0), text);
+      });
+    });
+
+    test('a photo right behind another one is as fast as the link', () {
+      _run((async) {
+        final host = _Host(
+          async,
+          bytesPerSecond: 6250000,
+          trip: const Duration(milliseconds: 300),
+        );
+        final chat = host.open('a' * 32) as MonkeyMuxAcpTextInput;
+        final photos = [_photo(4000000), _photo(1300000)];
+        Duration send(String photo) {
+          final start = async.elapsed;
+          chat.writeText(photo);
+          async.elapse(const Duration(seconds: 5));
+          return host.arrivals
+                  .lastWhere((a) => a.frame['type'] == 'acp_stream_write')
+                  .at -
+              start;
+        }
+
+        send(photos.first);
+        // 0.21 s for the bytes, 0.15 s for the way.
+        expect(send(photos.last), lessThan(const Duration(milliseconds: 500)));
+        _expectInput(host.inputOf(0), photos.join());
+      });
+    });
+
+    test('a link that gets a longer way meanwhile stays in use', () {
+      _run((async) {
+        final host = _Host(async, bytesPerSecond: 1250000);
+        final chat = host.open('a' * 32) as MonkeyMuxAcpTextInput;
+        final photo = _photo(12000000);
+        chat.writeText(photo);
+        async.elapse(const Duration(seconds: 2));
+        host.trip = const Duration(seconds: 2);
+        async.elapse(const Duration(seconds: 60));
+        _expectInput(host.inputOf(0), photo);
+      });
+    });
+
     test('an error counts as an answer', () {
       _run((async) {
         final host = _Host(async, pingAnswer: 'error');
@@ -337,8 +390,8 @@ void registerDomainServicesMonkeymuxChatInputTests() {
         // 128 KiB to start with, so that a fast link is busy at once.
         final atOnce = host.written.last
             .where((line) => line.contains('acp_stream_write'))
-            .length;
-        expect(atOnce, 8);
+            .join();
+        expect(atOnce.length, inInclusiveRange(128 * 1024, 150 * 1024));
         async.elapse(const Duration(seconds: 20));
         _expectInput(host.inputOf(0), photo);
       });

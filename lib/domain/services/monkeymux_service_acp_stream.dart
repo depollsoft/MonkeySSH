@@ -172,6 +172,7 @@ final class _UnconsumedAcpOutput {
 final class _AcpInputPacer {
   _AcpInputPacer(this._write);
 
+  /// Length of a piece, in UTF-16 code units. The limits count bytes.
   static const _pieceCodeUnits = 16 * 1024;
 
   /// More than TCP sends at first, so that starting carefully costs nothing.
@@ -181,6 +182,9 @@ final class _AcpInputPacer {
   static const _maxLimit = 4 * 1024 * 1024;
 
   static const _targetTime = Duration(milliseconds: 750);
+
+  /// How long the limit found for one photo also holds for the next one.
+  static const _limitHolds = Duration(seconds: 5);
 
   /// How long the first answer may take before the rest goes out at once. Every
   /// server that relays chats answers a ping, but input must never hang.
@@ -194,16 +198,21 @@ final class _AcpInputPacer {
   var _underWaySize = 0;
   var _limit = _startLimit;
   Duration? _shortestTrip;
+  DateTime? _lastAnswerAt;
 
-  /// Whether this server answers pings, once that is known.
+  /// Whether this server answers pings, once that is known. An answer that
+  /// comes too late for [_firstAnswerTimeout] still settles it.
   bool? _answers;
   Timer? _firstAnswerTimer;
 
   /// Sends [text] on [stream], behind what is still left to send on it.
   void add(_MonkeyMuxAcpControlStream stream, String text) {
-    if (_underWay.isEmpty && _senders.isEmpty) {
+    final lastAnswerAt = _lastAnswerAt;
+    if (_underWay.isEmpty &&
+        _senders.isEmpty &&
+        (lastAnswerAt == null ||
+            clock.now().difference(lastAnswerAt) > _limitHolds)) {
       _limit = _startLimit;
-      _shortestTrip = null;
     }
     if (stream._waitingInput.isEmpty) _senders.add(stream);
     stream._waitingInput.add(text);
@@ -223,7 +232,14 @@ final class _AcpInputPacer {
     _answers = true;
     _firstAnswerTimer?.cancel();
     _underWaySize -= piece.size;
-    final trip = clock.now().difference(piece.sentAt);
+    final now = _lastAnswerAt = clock.now();
+    final trip = now.difference(piece.sentAt);
+    final shortest = _shortestTrip;
+    // A piece with nothing in front of it shows how far away the server is
+    // now, which may be further than before.
+    if (shortest == null || trip < shortest || piece.ahead == piece.size) {
+      _shortestTrip = trip;
+    }
     _adjustLimit(piece.ahead, trip);
     _send();
     return true;
@@ -232,8 +248,6 @@ final class _AcpInputPacer {
   /// [size] arrived within [trip], which says how much arrives in the time
   /// that input may be under way.
   void _adjustLimit(int size, Duration trip) {
-    final shortest = _shortestTrip;
-    if (shortest == null || trip < shortest) _shortestTrip = trip;
     // Two round trips keep a distant connection busy.
     final time = math.max(
       _targetTime.inMicroseconds,
@@ -293,6 +307,8 @@ final class _AcpInputPacer {
     _senders.toList().forEach(forget);
     _underWay.clear();
     _underWaySize = 0;
+    _shortestTrip = null;
+    _lastAnswerAt = null;
     _answers = null;
     _firstAnswerTimer?.cancel();
     _firstAnswerTimer = null;
@@ -432,8 +448,10 @@ final class _MonkeyMuxAcpControlStream
     }
   }
 
-  void _writeFrame(Map<String, Object?> frame) {
-    _controlSession!.write(utf8.encode('${jsonEncode(frame)}\n'));
+  int _writeFrame(Map<String, Object?> frame) {
+    final line = utf8.encode('${jsonEncode(frame)}\n');
+    _controlSession!.write(line);
+    return line.length;
   }
 
   @override
@@ -458,7 +476,7 @@ final class _MonkeyMuxAcpControlStream
     }
   }
 
-  void _writeInput(String data) =>
+  int _writeInput(String data) =>
       _writeFrame({'type': 'acp_stream_write', 'stream': id, 'data': data});
 
   /// Input that waits for its turn, and how much of the first is sent.
@@ -466,7 +484,7 @@ final class _MonkeyMuxAcpControlStream
   var _sentOfFirst = 0;
 
   /// Sends the next piece of the waiting input, up to [codeUnits] long.
-  /// Returns its length.
+  /// Returns how many bytes that took.
   ///
   /// Escaping at most doubles JSON bridge text, which keeps a piece of
   /// [_acpStreamInputAtOnce] under the server's 1 MiB control line limit.
@@ -477,14 +495,14 @@ final class _MonkeyMuxAcpControlStream
     if (end < text.length && _isLeadSurrogate(text.codeUnitAt(end - 1))) {
       end -= 1;
     }
-    _writeInput(text.substring(start, end));
+    final bytes = _writeInput(text.substring(start, end));
     if (end == text.length) {
       _waitingInput.removeFirst();
       _sentOfFirst = 0;
     } else {
       _sentOfFirst = end;
     }
-    return end - start;
+    return bytes;
   }
 
   static bool _isLeadSurrogate(int codeUnit) =>
