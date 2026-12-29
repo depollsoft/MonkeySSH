@@ -712,6 +712,53 @@ void main() {
     });
   }
 
+  for (final reused in [true, false]) {
+    test('leaves both command slots to the attach, reuse=$reused', () async {
+      final harness = _InstallHarness(
+        housekeepingDelay: const Duration(hours: 1),
+      );
+      harness.remote.uploaded = reused;
+      await harness.installer.ensureInstalled(
+        harness.session,
+        confirmInstall: (_) async => true,
+      );
+      await pumpEventQueue();
+
+      // The status check and the agent access setting, side by side.
+      final attached = Completer<void>();
+      var running = 0;
+      final needed = [
+        for (var i = 0; i < 2; i++)
+          harness.session.runQueuedExec(() {
+            running++;
+            return attached.future;
+          }),
+      ];
+      await pumpEventQueue();
+      expect(running, 2);
+      expect(
+        harness.commands.where((c) => c.endsWith(' prune-builds')),
+        isEmpty,
+      );
+      expect(
+        harness.commands.where((c) => c.contains(' mac-launcher')),
+        hasLength(reused ? 0 : 1),
+      );
+      attached.complete();
+      await Future.wait(needed);
+    });
+  }
+
+  test('a disconnect cancels the launcher refresh and the cleanup', () async {
+    final harness = _InstallHarness();
+    harness.remote.uploaded = true;
+    await harness.installer.ensureInstalled(harness.session);
+    final before = harness.commands.length;
+    harness.installer.clearCache(harness.session.connectionId);
+    await pumpEventQueue();
+    expect(harness.commands, hasLength(before));
+  });
+
   for (final confirmation in ['missing', 'declined', 'accepted']) {
     test('loads the bundle only after confirmation is $confirmation', () async {
       final harness = _InstallHarness();
@@ -2230,6 +2277,7 @@ const _macSystem = (os: 'Darwin', arch: 'x86_64', platform: 'darwin-amd64');
 
 class _InstallHarness {
   _InstallHarness({
+    Duration housekeepingDelay = Duration.zero,
     String? encoding,
     _FakeRemoteFileService? remote,
     bool windows = false,
@@ -2282,6 +2330,7 @@ class _InstallHarness {
       ),
       remoteFileService: this.remote,
       assetBundle: bundle,
+      housekeepingDelay: housekeepingDelay,
     );
     if (windows) {
       when(() => client.remoteVersion)
