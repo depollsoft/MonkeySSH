@@ -210,9 +210,10 @@ Future<bool> _areProgramsInstalled(
         return file.isFile &&
             (windows ||
                 (mode != null &&
-                    (mode.userExecute ||
-                        mode.groupExecute ||
-                        mode.otherExecute)));
+                    // Whose permissions apply to this user is not known.
+                    mode.userExecute &&
+                    mode.groupExecute &&
+                    mode.otherExecute));
       });
     }().timeout(_acpInstalledFilesTimeout);
   } on Object {

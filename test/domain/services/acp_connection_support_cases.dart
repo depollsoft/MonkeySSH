@@ -1219,6 +1219,10 @@ void registerAcpConnectionSupportTests() {
         ('is gone', (host) => host.files.remove('/a/claude-agent-acp')),
         ('cannot run', (host) => host.files['/a/claude-agent-acp'] = 0x81a4),
         (
+          'may be off limits to this user',
+          (host) => host.files['/a/claude-agent-acp'] = 0x81a1,
+        ),
+        (
           'is a folder now',
           (host) => host.files['/a/claude-agent-acp'] = 0x41ed,
         ),
