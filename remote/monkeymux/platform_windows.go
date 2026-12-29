@@ -744,7 +744,7 @@ func killCommandProcessGroup(cmd *exec.Cmd) {
 }
 
 func processStartTime(pid int) time.Time {
-	return inspectProcess(pid).started
+	return inspectWindowsProcess(pid, false).started
 }
 
 func processExecutablePath(pid int) string {
@@ -793,6 +793,12 @@ func processIDAlive(pid int) bool {
 // state: a terminated process reports a real exit code even while a handle to
 // it is open.
 func inspectProcess(pid int) processSnapshot {
+	return inspectWindowsProcess(pid, true)
+}
+
+// inspectWindowsProcess leaves out the image unless withImage is set, because
+// finding it can list every process on the host.
+func inspectWindowsProcess(pid int, withImage bool) processSnapshot {
 	if pid <= 0 {
 		return processSnapshot{known: true}
 	}
@@ -820,6 +826,9 @@ func inspectProcess(pid int) processSnapshot {
 		&user,
 	); err == nil {
 		snapshot.started = time.Unix(0, creation.Nanoseconds()).UTC()
+	}
+	if !withImage {
+		return snapshot
 	}
 	// Toolhelp exposes the executable but not the argument list, so the image
 	// cannot identify which session a helper serves. A pid missing from the
