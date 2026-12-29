@@ -65,17 +65,30 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   // The most glyphs in one call.
   static const _maxSpritesPerCall = 4096;
 
-  // The most drawings of glyphs made at once.
+  // The most drawings of glyphs made at once, and the most waiting. Rows ask
+  // again for what they still need after each batch.
   static const _maxBatch = 96;
+  static const _maxQueue = 4 * _maxBatch;
+
+  // More glyphs than this never fit.
+  static const _maxGlyphs = 8192;
 
   // How long a full texture stays, so that text with more glyphs than fit does
   // not have them drawn over and over.
-  static const _minFramesBetweenResets = 600;
+  static const _fullFrames = 600;
+
+  // Rows begin at whole logical pixels from the terminal's top. On a screen with
+  // any multiple of 10 dots per inch these are multiples of 1/16 physical pixel.
+  static const _phases = 16;
 
   final TerminalGlyphSource _source;
 
   /// Physical pixels per logical pixel.
   final double pixelRatio;
+
+  // On any other screen the numbers are not exact, and a glyph halfway between
+  // two pixels may go either way. There the painter draws every row.
+  late final bool _isExact = pixelRatio * _phases % 1 == 0;
 
   /// Called when a repaint can draw more from the texture, or has to draw
   /// again without it.
@@ -93,19 +106,26 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   int _generation = 0;
   int _additions = 0;
   int _frame = 0;
-  int _resetFrame = 0;
+  int _closedFrame = 0;
   // No more glyphs until the next reset: the pages are full, or drawing glyphs
   // failed.
   bool _closed = false;
   bool _building = false;
   Timer? _timer;
 
+  /// Whether glyphs are waiting to be drawn, or being drawn.
+  @visibleForTesting
+  bool get isBusy => _building || _timer != null || _queue.isNotEmpty;
+
   late Canvas _canvas;
+  Offset _offset = Offset.zero;
   Offset _origin = Offset.zero;
   double _stretch = 1;
   // The origin's whole pixel down, and how far below that it is.
   int _top = 0;
   double _fraction = 0;
+  // Whether a glyph that [flush] has yet to draw leaves its cells.
+  bool _hasOverhang = false;
 
   /// The number of pages.
   int get pages => _pages.length;
@@ -137,7 +157,6 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
       page.dispose();
     }
     _pages.clear();
-    _resetFrame = _frame;
     _closed = false;
   }
 
@@ -172,10 +191,12 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
     onChanged();
   }
 
-  /// Starts a frame on [canvas], whose origin is at [origin] on the screen, in
-  /// logical pixels, and which is stretched sideways by [stretch].
-  void beginFrame(Canvas canvas, Offset origin, double stretch) {
+  /// Starts a frame of a terminal that is at [offset] on [canvas] and at
+  /// [origin] on the screen, in logical pixels, where it is stretched sideways
+  /// by [stretch].
+  void beginFrame(Canvas canvas, Offset offset, Offset origin, double stretch) {
     _canvas = canvas;
+    _offset = offset;
     _origin = origin;
     _frame++;
     final top = origin.dy * pixelRatio;
@@ -183,7 +204,7 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
     final fraction = top - _top;
     if (stretch != _stretch ||
         (fraction - _fraction).abs() > 0.001 ||
-        (_closed && _frame - _resetFrame > _minFramesBetweenResets)) {
+        (_closed && _frame - _closedFrame > _fullFrames)) {
       _stretch = stretch;
       _fraction = fraction;
       reset();
@@ -200,12 +221,16 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   /// Returns false, and adds nothing, when the painter has to draw the row. It
   /// calls [flush] first, to draw the rows above before it.
   bool addLine(BufferLine line, Offset offset) {
-    final left = (_origin.dx + offset.dx * _stretch) * pixelRatio;
-    // Rows begin at multiples of 1/16 pixel from the first one on a screen with
-    // any multiple of 10 dots per inch.
-    final sixteenths = (offset.dy * pixelRatio * 16).round();
-    final phase = sixteenths & 15;
-    final top = _top + (sixteenths >> 4);
+    final place = offset - _offset;
+    final exactSteps = place.dy * pixelRatio * _phases;
+    final steps = exactSteps.round();
+    if (!_isExact || (exactSteps - steps).abs() > 0.01) {
+      rowsLeft++;
+      return false;
+    }
+    final left = (_origin.dx + place.dx * _stretch) * pixelRatio;
+    final phase = steps % _phases;
+    final top = _top + (steps - phase) ~/ _phases;
     var row = _previousRows[line];
     if (row == null ||
         row.revision != line.revision ||
@@ -223,34 +248,48 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
       final glyph = row.glyphs[i];
       final quarters = row.quarters[i];
       final slot = glyph.slots[quarters & 3]!;
-      if (slot.page.count == _maxSpritesPerCall) {
+      _hasOverhang |= slot.ink.isOverhanging;
+      // Pages are drawn one after the other. Where glyphs may overlap, the one
+      // further right or down has to be on top.
+      if (slot.page.count == _maxSpritesPerCall ||
+          (_hasOverhang && _isOtherPagePending(slot.page))) {
         flush();
+        _hasOverhang = slot.ink.isOverhanging;
       }
       slot.page.add(
         slot,
         ((quarters >> 2) + slot.ink.dx).toDouble(),
-        (top + glyph.shifts[phase]! + slot.ink.dy).toDouble(),
+        (top + glyph.shifts[phase] + slot.ink.dy).toDouble(),
         row.colors[i],
       );
     }
     return true;
   }
 
+  bool _isOtherPagePending(_Page page) {
+    for (final other in _pages) {
+      if (other != page && other.count > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Whether it is known where the glyphs of [row] stand when it begins at
   /// [phase].
   bool _hasShifts(_Row row, int phase) {
-    if (row.phases & (1 << phase) != 0) {
+    if (row.phase == phase) {
       return true;
     }
     var complete = true;
     for (var i = 0; i < row.glyphs.length; i++) {
-      if (row.glyphs[i].shifts[phase] == null) {
+      if (row.glyphs[i].shifts[phase] <= _Glyph.askedShift) {
         _request(row.glyphs[i], row.quarters[i] & 3, phase);
         complete = false;
       }
     }
     if (complete) {
-      row.phases |= 1 << phase;
+      row.phase = phase;
     }
     return complete;
   }
@@ -263,6 +302,7 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
     // In physical pixels of the screen.
     _canvas
       ..save()
+      ..translate(_offset.dx, _offset.dy)
       ..scale(1 / _stretch, 1)
       ..translate(-_origin.dx, -_origin.dy)
       ..scale(1 / pixelRatio);
@@ -270,6 +310,7 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
       page.draw(_canvas, _paint);
     }
     _canvas.restore();
+    _hasOverhang = false;
   }
 
   _Row _layOutRow(BufferLine line, double left, int phase) {
@@ -304,9 +345,14 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
       final style =
           (flags & CellFlags.bold != 0 ? 2 : 0) |
           (flags & CellFlags.italic != 0 ? 1 : 0);
-      final glyph = _glyphs[charCode << 3 | (cells - 1) << 2 | style] ??=
-          _Glyph(charCode, cells, style);
-      if (glyph.rejected) {
+      final key = charCode << 3 | (cells - 1) << 2 | style;
+      if (_glyphs.length == _maxGlyphs && !_closed) {
+        _close();
+      }
+      final glyph = _closed
+          ? _glyphs[key]
+          : _glyphs[key] ??= _Glyph(charCode, cells, style);
+      if (glyph == null || glyph.rejected) {
         return row;
       }
       // Impeller draws at the nearest quarter of a pixel across.
@@ -327,7 +373,7 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   }
 
   void _request(_Glyph glyph, int quarter, int phase) {
-    if (_closed) {
+    if (_closed || _queue.length >= _maxQueue) {
       return;
     }
     // The images all come from one phase. Text on a grid soon needs a narrow
@@ -340,8 +386,8 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
         _queue.add((glyph: glyph, quarter: i, phase: imagePhase));
       }
     }
-    if (phase != imagePhase && glyph.requestedPhases & (1 << phase) == 0) {
-      glyph.requestedPhases |= 1 << phase;
+    if (phase != imagePhase && glyph.shifts[phase] == _Glyph._unknownShift) {
+      glyph.shifts[phase] = _Glyph.askedShift;
       _queue.add((glyph: glyph, quarter: quarter, phase: phase));
     }
     _scheduleBuild();
@@ -420,6 +466,7 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
 
   void _close() {
     _closed = true;
+    _closedFrame = _frame;
     _queue.clear();
   }
 }
@@ -436,16 +483,21 @@ class _Glyph {
   /// The images, by the quarter of a pixel that the glyph begins at.
   final slots = List<_Slot?>.filled(4, null);
 
-  /// How many pixels lower than in its images the glyph stands, by the 1/16 of
-  /// a pixel that its row begins at.
-  final shifts = List<int?>.filled(16, null);
+  static const _unknownShift = -128;
 
-  /// The 1/16 of a pixel that the images are drawn at.
+  /// Stands in [shifts] for a drawing that was asked for.
+  static const askedShift = -127;
+
+  /// How many pixels lower than in its images the glyph stands, by the part of
+  /// a pixel that its row begins at.
+  final shifts = Int8List(TerminalGlyphTexture._phases)
+    ..fillRange(0, TerminalGlyphTexture._phases, _unknownShift);
+
+  /// The part of a pixel that the images are drawn at.
   int? imagePhase;
 
-  /// What is drawn or about to be, as bits.
+  /// The images that are drawn or about to be, as bits.
   int requestedQuarters = 0;
-  int requestedPhases = 0;
 
   /// Whether the texture cannot draw this glyph as the painter does.
   bool rejected = false;
@@ -475,6 +527,7 @@ typedef _Ink = ({
   // From the whole pixel that the cell begins in.
   int dx,
   int dy,
+  bool isOverhanging,
 });
 
 /// Where a glyph is on a page.
@@ -493,8 +546,8 @@ class _Row {
   final colors = <int>[];
   bool complete = false;
 
-  /// Where the row can begin with every glyph's shift known, as bits.
-  int phases = 0;
+  /// Where the row last began with every glyph's shift known.
+  int? phase;
 }
 
 /// One image of glyphs, and the copies out of it that the frame needs.
@@ -553,19 +606,24 @@ class _Page {
     final buffer = await ui.ImmutableBuffer.fromUint8List(
       _pixels.buffer.asUint8List(0, _size * height * 4),
     );
-    final descriptor = ui.ImageDescriptor.raw(
-      buffer,
-      width: _size,
-      height: height,
-      pixelFormat: ui.PixelFormat.rgba8888,
-    );
-    final codec = await descriptor.instantiateCodec();
-    final frame = await codec.getNextFrame();
-    codec.dispose();
-    descriptor.dispose();
-    buffer.dispose();
-    _image?.dispose();
-    _image = frame.image;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    try {
+      descriptor = ui.ImageDescriptor.raw(
+        buffer,
+        width: _size,
+        height: height,
+        pixelFormat: ui.PixelFormat.rgba8888,
+      );
+      codec = await descriptor.instantiateCodec();
+      final frame = await codec.getNextFrame();
+      _image?.dispose();
+      _image = frame.image;
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer.dispose();
+    }
     if (_isDisposed) {
       dispose();
     }
@@ -644,7 +702,12 @@ class _Batch {
         paragraph,
         Offset(
           (x + _marginX + request.quarter / 4) / (pixelRatio * stretch),
-          (y + _marginY + fraction + request.phase / 16 + _bias) / pixelRatio,
+          (y +
+                  _marginY +
+                  fraction +
+                  request.phase / TerminalGlyphTexture._phases +
+                  _bias) /
+              pixelRatio,
         ),
       );
       paragraph.dispose();
@@ -675,9 +738,12 @@ class _Batch {
     final picture = _recorder.endRecording();
     try {
       final image = await picture.toImage(width, _height);
-      final data = await image.toByteData();
-      image.dispose();
-      return data!.buffer.asUint32List(data.offsetInBytes, width * _height);
+      try {
+        final data = await image.toByteData();
+        return data!.buffer.asUint32List(data.offsetInBytes, width * _height);
+      } finally {
+        image.dispose();
+      }
     } finally {
       picture.dispose();
     }
@@ -717,6 +783,7 @@ class _Batch {
       }
     }
     final cells = glyph.cells * _cellWidth;
+    final cellBottom = _boxHeight - _marginY;
     if (right < 0 ||
         _mayBeEmoji(glyph) ||
         left < _marginX - _overhang ||
@@ -732,6 +799,12 @@ class _Batch {
       height: bottom - top + 1,
       dx: left - _marginX,
       dy: top - _marginY,
+      // It may stand a pixel higher or lower elsewhere.
+      isOverhanging:
+          left < _marginX ||
+          right >= _marginX + cells.ceil() ||
+          top <= _marginY ||
+          bottom >= cellBottom - 1,
     );
   }
 }

@@ -261,6 +261,7 @@ class SecureTransferService {
     ..._billingSettings,
     SettingKeys.desktopAutoUpdate,
     SettingKeys.desktopLastUpdateCheck,
+    SettingKeys.terminalGlyphTexture,
   };
 
   /// Settings that stay on this device and never travel. The MonkeyMux offer
@@ -284,7 +285,6 @@ class SecureTransferService {
     SettingKeys.openHostsRestore,
     SettingKeys.pushAwaitingHosts,
     SettingKeys.showKeyboardToolbar,
-    SettingKeys.terminalGlyphTexture,
   };
 
   /// Whether [key] is a setting that stays on this device: onboarding state

@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data' show Float32List;
 import 'dart:ui' as ui;
 
 import 'package:drift/native.dart';
@@ -130,19 +131,13 @@ void registerWidgetTerminalGlyphTextureTests() {
 
     /// Lets the texture take in everything on the screen.
     Future<void> settle(WidgetTester tester) async {
-      var drawn = -1;
-      var bytes = -1;
-      for (var quiet = 0; quiet < 3;) {
+      for (var i = 0; textureOf(tester).isBusy; i++) {
+        expect(i, lessThan(400), reason: 'the texture is never done');
         await tester.pump(const Duration(milliseconds: 60));
         await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
         );
         await tester.pump();
-        final texture = textureOf(tester);
-        final same = texture.rowsDrawn == drawn && texture.bytes == bytes;
-        quiet = same ? quiet + 1 : 0;
-        drawn = texture.rowsDrawn;
-        bytes = texture.bytes;
       }
     }
 
@@ -176,7 +171,7 @@ void registerWidgetTerminalGlyphTextureTests() {
 
     Terminal terminalWith(String text) => Terminal()..write(text);
 
-    for (final pixelRatio in [1.0, 2.0, 2.625, 3.0]) {
+    for (final pixelRatio in [1.0, 2.0, 2.625, 2.75, 3.0]) {
       testWidgets('draws the same screen as without it at $pixelRatio', (
         tester,
       ) async {
@@ -197,6 +192,19 @@ void registerWidgetTerminalGlyphTextureTests() {
         expectSame(await pixels(tester), expected, 'from the texture');
       });
     }
+
+    testWidgets('leaves a screen of 408 dots per inch to the painter', (
+      tester,
+    ) async {
+      final terminal = terminalWith(_mixedText);
+      await show(tester, terminal, texture: false, pixelRatio: 2.55);
+      final expected = await pixels(tester);
+      await show(tester, terminal, texture: true, pixelRatio: 2.55);
+      await settle(tester);
+      expect(textureOf(tester).rowsDrawn, 0);
+      expect(textureOf(tester).bytes, 0);
+      expectSame(await pixels(tester), expected, 'every row');
+    });
 
     testWidgets('draws text in its own colours', (tester) async {
       final terminal = terminalWith(_colouredText);
@@ -332,15 +340,9 @@ void registerWidgetTerminalGlyphTextureTests() {
 
       /// Whether the row came from the texture; if not, the painter draws it.
       bool drawRow() {
-        final canvas = TestRecordingCanvas();
-        texture.beginFrame(canvas, Offset.zero, 1);
-        final drawn = texture.addLine(line, Offset.zero);
-        texture.flush();
-        final calls = canvas.invocations.where(
-          (call) => call.invocation.memberName == #drawRawAtlas,
-        );
-        expect(calls, hasLength(drawn ? 1 : 0));
-        return drawn;
+        final calls = _draw(texture, source, [line]);
+        expect(calls, hasLength(texture.rowsDrawn));
+        return texture.rowsDrawn == 1;
       }
 
       Future<void> startDrawing(WidgetTester tester) =>
@@ -405,6 +407,63 @@ void registerWidgetTerminalGlyphTextureTests() {
         await finishDrawing(tester);
         expect(changes, 1);
         expect(drawRow(), isTrue);
+      });
+    });
+
+    group('with more than one page', () {
+      late _GlyphSource source;
+      late TerminalGlyphTexture texture;
+
+      setUp(() {
+        // 81 glyphs fit on a page. They are wider than their cells.
+        source = _GlyphSource()
+          ..cellSize = const Size(100, 200)
+          ..fontSize = 110;
+        texture = TerminalGlyphTexture(source, 1, () {});
+      });
+      tearDown(() => texture.dispose());
+
+      testWidgets('draws overlapping glyphs in the order of the painter', (
+        tester,
+      ) async {
+        final lines = terminalWith('ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^\r\n^A')
+            .buffer
+            .lines;
+        await _drawUntilDone(tester, texture, source, [lines[0]]);
+        expect(texture.pages, 2);
+        final places = _draw(texture, source, [lines[1]]);
+        expect(texture.rowsDrawn, 1);
+        expect(places, [
+          [0.0],
+          [100.0],
+        ]);
+      });
+
+      testWidgets('keeps a full texture for a while', (tester) async {
+        final all = String.fromCharCodes([for (var i = 33; i < 111; i++) i]);
+        final lines = terminalWith('$all\r\n\x1b[1m$all\x1b[0m\r\n')
+            .buffer
+            .lines;
+        final both = [lines[0], lines[1]];
+        for (var i = 0; i < 700; i++) {
+          _draw(texture, source, const []);
+        }
+        await _drawUntilDone(tester, texture, source, both);
+        expect(texture.pages, TerminalGlyphTexture.maxPages);
+        expect(texture.rowsLeft, greaterThan(0));
+
+        final glyphs = source.glyphs;
+        for (var i = 0; i < 500; i++) {
+          _draw(texture, source, both);
+        }
+        expect(texture.pages, TerminalGlyphTexture.maxPages);
+        expect(source.glyphs, glyphs);
+        for (var i = 0; i < 101; i++) {
+          _draw(texture, source, both);
+        }
+        expect(texture.pages, 0);
+        expect(texture.isBusy, isTrue);
+        texture.reset();
       });
     });
 
@@ -480,6 +539,49 @@ void registerWidgetTerminalGlyphTextureTests() {
   });
 }
 
+/// The places across the screen that [lines] are drawn at from the
+/// texture, call by call.
+List<List<double>> _draw(
+  TerminalGlyphTexture texture,
+  _GlyphSource source,
+  List<BufferLine> lines,
+) {
+  final canvas = TestRecordingCanvas();
+  texture.beginFrame(canvas, Offset.zero, Offset.zero, 1);
+  for (final (i, line) in lines.indexed) {
+    texture.addLine(line, Offset(0, source.cellSize.height * i));
+  }
+  texture.flush();
+  return [
+    for (final RecordedInvocation(:invocation) in canvas.invocations)
+      if (invocation.memberName == #drawRawAtlas)
+        [
+          for (final (i, value)
+              in (invocation.positionalArguments[1] as Float32List).indexed)
+            if (i % 4 == 2) value,
+        ],
+  ];
+}
+
+/// Draws [lines] over and over until every glyph that fits is in the texture.
+Future<void> _drawUntilDone(
+  WidgetTester tester,
+  TerminalGlyphTexture texture,
+  _GlyphSource source,
+  List<BufferLine> lines,
+) async {
+  _draw(texture, source, lines);
+  for (var i = 0; texture.isBusy; i++) {
+    expect(i, lessThan(400), reason: 'the texture is never done');
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 5)),
+    );
+    await tester.pump();
+    _draw(texture, source, lines);
+  }
+}
+
 /// A painter whose glyphs can go wrong.
 class _GlyphSource implements TerminalGlyphSource {
   bool fails = false;
@@ -487,7 +589,8 @@ class _GlyphSource implements TerminalGlyphSource {
   int glyphs = 0;
 
   @override
-  Size get cellSize => const Size(10, 20);
+  Size cellSize = const Size(10, 20);
+  double fontSize = 10;
 
   @override
   Color resolveMonkeyTerminalCellForegroundColor(CellData cellData) =>
@@ -506,7 +609,7 @@ class _GlyphSource implements TerminalGlyphSource {
     if (fails) {
       throw StateError('no graphics memory');
     }
-    final builder = ui.ParagraphBuilder(ui.ParagraphStyle(fontSize: 10))
+    final builder = ui.ParagraphBuilder(ui.ParagraphStyle(fontSize: fontSize))
       ..addText(isBlank ? ' ' : String.fromCharCode(charCode));
     return builder.build()
       ..layout(const ui.ParagraphConstraints(width: double.infinity));

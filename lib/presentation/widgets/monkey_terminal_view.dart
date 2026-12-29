@@ -3900,7 +3900,7 @@ class MonkeyRenderTerminal extends RenderBox
     _watchGlyphOrigin();
     final origin = _glyphOrigin = _originOnScreen();
     final (at, stretch) = origin ?? (Offset.zero, 1.0);
-    texture.beginFrame(canvas, at - offset.scale(stretch, 1), stretch);
+    texture.beginFrame(canvas, offset, at, stretch);
     return origin == null ? null : texture;
   }
 
