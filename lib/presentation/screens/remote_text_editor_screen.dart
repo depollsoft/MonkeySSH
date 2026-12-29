@@ -14,6 +14,7 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/remote_file_edit_session.dart';
 import '../../domain/services/remote_file_service.dart';
+import '../widgets/retained_text_paint.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';
@@ -1400,23 +1401,25 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                           : 0.0;
                       _updateEditorViewportWidth(viewportWidth);
 
-                      final editor = TextField(
-                        key: _editorFieldKey,
-                        controller: widget.controller,
-                        readOnly: _saving,
-                        focusNode: _editorFocusNode,
-                        expands: true,
-                        maxLines: null,
-                        keyboardType: TextInputType.multiline,
-                        textAlignVertical: TextAlignVertical.top,
-                        style: editorTextStyle,
-                        scrollController: _editorScrollController,
-                        scrollPhysics: const ClampingScrollPhysics(),
-                        strutStyle: StrutStyle.fromTextStyle(
-                          editorTextStyle,
-                          forceStrutHeight: true,
+                      final editor = RetainedTextPaint(
+                        child: TextField(
+                          key: _editorFieldKey,
+                          controller: widget.controller,
+                          readOnly: _saving,
+                          focusNode: _editorFocusNode,
+                          expands: true,
+                          maxLines: null,
+                          keyboardType: TextInputType.multiline,
+                          textAlignVertical: TextAlignVertical.top,
+                          style: editorTextStyle,
+                          scrollController: _editorScrollController,
+                          scrollPhysics: const ClampingScrollPhysics(),
+                          strutStyle: StrutStyle.fromTextStyle(
+                            editorTextStyle,
+                            forceStrutHeight: true,
+                          ),
+                          decoration: null,
                         ),
-                        decoration: null,
                       );
 
                       final editorPane = _wrapLines
