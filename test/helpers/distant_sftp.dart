@@ -306,6 +306,10 @@ class _DistantSftpFile extends Fake implements SftpFile {
   Future<void> setStat(SftpFileAttrs attrs) =>
       _request(() => _file.setStat(attrs));
 
+  @override
+  Future<Uint8List> readBytes({int? length, int offset = 0}) =>
+      _request(() => _file.readBytes(length: length, offset: offset));
+
   /// Like the real one: a stat, then the content in order.
   @override
   Stream<Uint8List> read({
