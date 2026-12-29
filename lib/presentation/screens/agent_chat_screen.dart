@@ -295,6 +295,8 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     required this.providerId,
     required this.bridgeId,
     required this.acpSessionId,
+    this.workingTreeDirectory,
+    this.workingTreeDirectories = const <String>[],
     this.attachmentActionsBuilder,
     this.composerFocusController,
     this.embedded = false,
@@ -334,6 +336,13 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
   /// Remote ACP session identifier.
   final String acpSessionId;
+
+  /// Primary active git worktree directory reported for this window, if any.
+  final String? workingTreeDirectory;
+
+  /// All active git worktree directories reported for this window, most recent
+  /// first.
+  final List<String> workingTreeDirectories;
 
   /// Pending card selected in Connections, if it still exists.
   final AcpRequestFocus? initialRequest;
@@ -5258,12 +5267,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         .read(sshServiceProvider)
         .getSessionsForHost(widget.hostId)
         .firstOrNull;
+    final directories = resolveWorkingTreeChangesDirectories(
+      paneContext: null,
+      cachedWorktreePaths: widget.workingTreeDirectories,
+      cachedWorktreePath: widget.workingTreeDirectory,
+      nativeSessionCwd: session.cwd,
+    );
     final prompt = await showWorkingTreeChangesSheet(
       context: context,
       service: sshSession == null
           ? null
           : ref.read(gitWorkingTreeServiceFactoryProvider)(sshSession),
-      directory: session.cwd,
+      directory: directories.firstOrNull,
+      directories: directories,
       unavailableMessage: workingTreeChangesUnavailableReason(sshSession),
       canAskAgent: true,
     );

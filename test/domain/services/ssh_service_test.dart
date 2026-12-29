@@ -12707,34 +12707,43 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(result.error, contains('changed between verification'));
     });
 
-    test('refused jump-host forward returns a failed connection through cancellation guard', () async {
-      final fixture = await _AuthenticationFixture.create(
-        hostname: 'jump.example.com',
-        keyBytes: [1, 2, 3],
-      );
-      when(() => fixture.client.forwardLocal('target.example.com', 22))
-          .thenAnswer(
-            (_) => Future<SSHForwardChannel>.error(
-              SSHChannelOpenError(1, 'administratively prohibited'),
-            ),
-          );
-      final result = await fixture.service.connect(
-        const SshConnectionConfig(
-          hostname: 'target.example.com',
-          port: 22,
-          username: 'tester',
-          jumpHost: SshConnectionConfig(
+    for (final (code, reason, unreachable) in [
+      (1, 'administratively prohibited', false),
+      (2, 'No route to host', true),
+    ]) {
+      test(
+        'refused jump-host forward ($reason) returns a failed connection through cancellation guard',
+        () async {
+          final fixture = await _AuthenticationFixture.create(
             hostname: 'jump.example.com',
-            port: 22,
-            username: 'tester',
-          ),
-        ),
-        cancellationToken: SshConnectionCancellationToken(),
+            keyBytes: [1, 2, 3],
+          );
+          when(() => fixture.client.forwardLocal('target.example.com', 22))
+              .thenAnswer(
+                (_) => Future<SSHForwardChannel>.error(
+                  SSHChannelOpenError(code, reason),
+                ),
+              );
+          final result = await fixture.service.connect(
+            const SshConnectionConfig(
+              hostname: 'target.example.com',
+              port: 22,
+              username: 'tester',
+              jumpHost: SshConnectionConfig(
+                hostname: 'jump.example.com',
+                port: 22,
+                username: 'tester',
+              ),
+            ),
+            cancellationToken: SshConnectionCancellationToken(),
+          );
+          expect(result.success, isFalse);
+          expect(result.error, contains('refused the tunnel'));
+          expect(result.unreachable, unreachable);
+          verify(fixture.client.close).called(1);
+        },
       );
-      expect(result.success, isFalse);
-      expect(result.error, contains('refused the tunnel'));
-      verify(fixture.client.close).called(1);
-    });
+    }
 
     test(
       'cancelled channel open consumes late refusal and teardown failure',

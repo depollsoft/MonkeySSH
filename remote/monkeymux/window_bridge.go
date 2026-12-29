@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -87,6 +88,7 @@ func (s *muxServer) promoteWindowToAcp(
 	oldWindowID := window.id
 	oldName := window.name
 	oldCwd := firstNonEmptyString(request.Cwd, window.cwd)
+	oldWorktreePaths := slices.Clone(window.worktreePaths)
 	oldPinned := window.pinned
 	oldOrchestratorMcpDisable := window.orchestratorMcpDisabled
 	muxSession := s.session
@@ -230,6 +232,7 @@ func (s *muxServer) promoteWindowToAcp(
 		name:                       firstNonEmptyString(oldName, request.Provider),
 		pinned:                     oldPinned,
 		cwd:                        oldCwd,
+		worktreePaths:              oldWorktreePaths,
 		args:                       windowArgs,
 		nativeAcpBridgeID:          bridgeID,
 		nativeAcpPreviousBridgeIDs: window.nativeAcpPreviousBridgeIDs,
@@ -367,6 +370,7 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	oldWindowID := window.id
 	oldName := window.name
 	oldCwd := firstNonEmptyString(request.Cwd, window.cwd)
+	oldWorktreePaths := slices.Clone(window.worktreePaths)
 	oldPinned := window.pinned
 	oldOrchestratorMcpDisable := window.orchestratorMcpDisabled
 	providerID := strings.TrimSpace(window.nativeAcpProviderID)
@@ -475,12 +479,21 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 		_ = window.closePty(oldPty)
 	}
 
+	// Carry the window's active worktrees only when demoting the same session
+	// that owns them. Forked bridges can demote a different session (such as a
+	// parent chat), which must hydrate its own worktrees from session metadata.
+	var carriedWorktreePaths []string
+	if windowNativeSessionID == "" || sessionID == windowNativeSessionID {
+		carriedWorktreePaths = oldWorktreePaths
+	}
 	state := restoreWindowState{
 		ID:                         oldWindowID,
 		Name:                       firstNonEmptyString(oldName, tool),
 		Pinned:                     oldPinned,
 		NativeAcpPreviousBridgeIDs: previousNativeAcpBridgeIDs(window.nativeAcpPreviousBridgeIDs, bridgeID, ""),
 		Cwd:                        oldCwd,
+		WorktreePath:               primaryWorktreePath(carriedWorktreePaths),
+		WorktreePaths:              carriedWorktreePaths,
 		AgentTool:                  tool,
 		AgentToolConfirmed:         true,
 		AgentSessionID:             sessionID,

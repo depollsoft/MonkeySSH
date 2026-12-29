@@ -153,10 +153,17 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Fatalf("tool %q missing object inputSchema", tool.Name)
 		}
 	}
-	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions"} {
+	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions", "set_worktree"} {
 		if descriptions[name] == "" {
 			t.Errorf("missing tool %s", name)
 		}
+	}
+	if !strings.Contains(initResult.Instructions, "set_worktree") {
+		t.Errorf("expected instructions to mention set_worktree, got %q", initResult.Instructions)
+	}
+	setWorktreeProps := orchestratorToolProperties("set_worktree")
+	if setWorktreeProps["path"] == nil || setWorktreeProps["action"] == nil || setWorktreeProps["clear"] == nil || setWorktreeProps["window"] == nil {
+		t.Fatalf("unexpected set_worktree properties: %v", setWorktreeProps)
 	}
 	for source, guidance := range map[string]string{
 		"initialize":       initResult.Instructions,
@@ -265,13 +272,17 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		orchestratorWindowTokenEnvVar + "=tok123",
 	}
 
-	// Claude: --mcp-config precedes --settings so variadic --mcp-config cannot
-	// consume trailing positional prompts.
+	// Claude: --mcp-config precedes --append-system-prompt and --settings so
+	// variadic --mcp-config cannot consume trailing positional prompts.
 	claudeLaunch, err := prepareAgentLaunch("claude", []string{"fix the tests"}, env, exe)
 	if err != nil {
 		t.Fatalf("claude prepareAgentLaunch: %v", err)
 	}
-	if len(claudeLaunch.args) < 4 || claudeLaunch.args[0] != "--mcp-config" || claudeLaunch.args[2] != "--settings" {
+	if len(claudeLaunch.args) < 6 ||
+		claudeLaunch.args[0] != "--mcp-config" ||
+		claudeLaunch.args[2] != "--append-system-prompt" ||
+		!strings.Contains(claudeLaunch.args[3], "set_worktree") ||
+		claudeLaunch.args[4] != "--settings" {
 		t.Fatalf("unexpected claude args ordering: %q", claudeLaunch.args)
 	}
 	if claudeLaunch.args[len(claudeLaunch.args)-1] != "fix the tests" {
@@ -389,15 +400,18 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		t.Fatalf("expected opt-out claude args to omit --mcp-config: %q", disabledClaude.args)
 	}
 
-	// Windows helper injects MCP configs cleanly across all 5 wrapped tools
-	// without injecting unrelated Claude --settings overrides.
+	// Windows helper injects MCP configs and built-in worktree guidance cleanly
+	// across all 5 wrapped tools without injecting unrelated Claude --settings overrides.
 	for _, tool := range []string{"claude", "copilot", "codex", "opencode", "cursor-agent"} {
 		winArgs, winEnv, changed := prepareWindowsOrchestratorMcpLaunch(tool, []string{"prompt"}, env, exe)
 		if !changed {
 			t.Fatalf("prepareWindowsOrchestratorMcpLaunch(%q) did not inject", tool)
 		}
-		if tool == "claude" && (len(winArgs) != 4 || winArgs[0] != "--mcp-config" || winArgs[2] != "--" || winArgs[3] != "prompt") {
+		if tool == "claude" && (len(winArgs) != 5 || winArgs[0] != "--mcp-config" || winArgs[2] != "--append-system-prompt" || !strings.Contains(winArgs[3], "set_worktree") || winArgs[4] != "prompt") {
 			t.Fatalf("windows claude args = %q", winArgs)
+		}
+		if tool == "codex" && !strings.Contains(strings.Join(winArgs, " "), "developer_instructions=") {
+			t.Fatalf("windows codex missing developer_instructions: %q", winArgs)
 		}
 		if tool == "opencode" {
 			if _, ok := envLookupValue(winEnv, "OPENCODE_CONFIG_CONTENT"); !ok {
@@ -407,7 +421,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 	}
 	// Windows Claude with leading flag omits unnecessary "--".
 	winClaudeFlagArgs, _, changed := prepareWindowsOrchestratorMcpLaunch("claude", []string{"--resume", "abc"}, env, exe)
-	if !changed || len(winClaudeFlagArgs) != 4 || winClaudeFlagArgs[0] != "--mcp-config" || winClaudeFlagArgs[2] != "--resume" {
+	if !changed || len(winClaudeFlagArgs) != 6 || winClaudeFlagArgs[0] != "--mcp-config" || winClaudeFlagArgs[2] != "--append-system-prompt" || winClaudeFlagArgs[4] != "--resume" {
 		t.Fatalf("windows claude flag args = %q", winClaudeFlagArgs)
 	}
 }
