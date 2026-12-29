@@ -694,11 +694,19 @@ func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message ac
 
 	ctx, cancel := context.WithTimeout(context.Background(), orchestratorAcpConfigureTimeout)
 	defer cancel()
-	if err := b.applyOrchestratorSessionOptions(ctx, sessionID, opts); err != nil {
+	if applyErr := b.applyOrchestratorSessionOptions(ctx, sessionID, opts); applyErr != nil {
+		b.mu.Lock()
+		livePolicy := b.hostPermissionPolicyForSessionLocked(sessionID)
+		b.mu.Unlock()
+		if livePolicy == acpPermissionPolicyReadOnly {
+			reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), orchestratorAcpConfigureTimeout)
+			_ = b.enforceOrchestratorReadOnlyAfterConfigure(reconcileCtx, sessionID)
+			cancelReconcile()
+		}
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
 			Type:    "error",
-			Error:   err.Error(),
+			Error:   applyErr.Error(),
 		})
 		return
 	}

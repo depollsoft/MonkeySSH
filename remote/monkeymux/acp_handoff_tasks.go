@@ -1503,14 +1503,21 @@ func (s *handoffBridgeState) driveTurn(
 				return handoffTaskFailed, timeoutMessage("")
 			}
 			var problem string
+			var reconcileProblem string
 			reconcileFailed := false
 			if opts.hasOptionSwitches() {
 				problem = s.applyHandoffTurnOptions(ctx, task, child, label, session, isV2, opts)
 			}
-			if problem == "" && (needsPermissionSync || opts.hasOptionSwitches()) {
-				if problem = s.applyHandoffInheritedPermissions(ctx, task, child, label, session, isV2, opts); problem != "" {
+			// Reconcile inherited permissions after any attempted option switch,
+			// even on partial failure (e.g. a model change that reset permissions
+			// before a later option failed), preserving the original error.
+			if (problem == "" && needsPermissionSync) || opts.hasOptionSwitches() {
+				if reconcileProblem = s.applyHandoffInheritedPermissions(ctx, task, child, label, session, isV2, opts); reconcileProblem != "" {
 					reconcileFailed = true
 				}
+			}
+			if problem == "" {
+				problem = reconcileProblem
 			}
 			setupErr := ctx.Err()
 			cleanup()

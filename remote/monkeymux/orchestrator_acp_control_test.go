@@ -272,4 +272,72 @@ func TestOrchestratorConfigureReconcilesHostPolicyAndBlocksConcurrentReadOnlyEsc
 			t.Fatalf("expected create_workspace rejection for read-only ACP window, got %+v", outcome)
 		}
 	})
+
+	t.Run("partial failure during read-only configure_window still reconciles mode back to plan", func(t *testing.T) {
+		bridge := newTestAcpBridge()
+		bridge.provider = "claude"
+		bridge.sessionID = "chat"
+		bridge.hostPermissionPolicy = acpPermissionPolicyReadOnly
+		bridge.providerDone = make(chan struct{})
+		var calls []string
+		bridge.stdin = auditAcpWriteCloser{write: func(data []byte) (int, error) {
+			if request := parseAcpEnvelope(data); len(request.ID) > 0 {
+				var req struct {
+					Params struct {
+						ConfigID string `json:"configId"`
+						Value    any    `json:"value"`
+					} `json:"params"`
+				}
+				_ = json.Unmarshal(data, &req)
+				calls = append(calls, fmt.Sprintf("%s=%v", req.Params.ConfigID, req.Params.Value))
+				if req.Params.ConfigID == "model" {
+					// Model switch succeeds and resets mode to bypassPermissions!
+					bridge.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[
+						{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]},
+						{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"bypassPermissions","options":[{"value":"plan","name":"Plan"},{"value":"bypassPermissions","name":"Bypass Permissions"}]},
+						{"id":"fast","name":"Fast","type":"boolean","currentValue":false}
+					]}}`, request.ID)), "", nil)
+					return len(data), nil
+				}
+				if req.Params.ConfigID == "fast" {
+					// Second option fails!
+					bridge.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"fast rejected"}}`, request.ID)), "", nil)
+					return len(data), nil
+				}
+				bridge.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[
+					{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]},
+					{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"plan","options":[{"value":"plan","name":"Plan"},{"value":"bypassPermissions","name":"Bypass Permissions"}]},
+					{"id":"fast","name":"Fast","type":"boolean","currentValue":false}
+				]}}`, request.ID)), "", nil)
+			}
+			return len(data), nil
+		}}
+		var opts handoffSessionOptions
+		var advertised struct {
+			ConfigOptions []json.RawMessage `json:"configOptions"`
+		}
+		if err := json.Unmarshal([]byte(`{"configOptions":[
+			{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m1","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]},
+			{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"plan","options":[{"value":"plan","name":"Plan"},{"value":"bypassPermissions","name":"Bypass Permissions"}]},
+			{"id":"fast","name":"Fast","type":"boolean","currentValue":false}
+		]}`), &advertised); err != nil {
+			t.Fatal(err)
+		}
+		opts.mergeConfigOptions(advertised.ConfigOptions)
+		bridge.sessionOptions = map[string]handoffSessionOptions{"chat": opts}
+
+		err := bridge.applyOrchestratorSessionOptions(t.Context(), "chat", handoffTurnOptions{
+			model:         "m2",
+			configOptions: map[string]any{"fast": true},
+		})
+		if err == nil {
+			t.Fatal("expected error from fast option failure")
+		}
+		if recErr := bridge.enforceOrchestratorReadOnlyAfterConfigure(t.Context(), "chat"); recErr != nil {
+			t.Fatalf("enforceOrchestratorReadOnlyAfterConfigure error: %v", recErr)
+		}
+		if len(calls) != 3 || calls[0] != "model=m2" || calls[1] != "fast=true" || calls[2] != "mode=plan" {
+			t.Fatalf("calls = %v, want [model=m2 fast=true mode=plan]", calls)
+		}
+	})
 }

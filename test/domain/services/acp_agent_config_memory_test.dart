@@ -3392,6 +3392,152 @@ void main() {
         roDowngradeKey.value,
       )!;
       expect(roDowngradeState.permissionPolicy, AcpPermissionPolicy.readOnly);
+
+      // 15. Live notification resetting a readOnly session's mode to
+      //     bypassPermissions triggers automatic re-enforcement back to plan;
+      //     if setPermissionPolicy(readOnly) cannot enforce restrictions on
+      //     the provider, it stops the session and throws instead of succeeding.
+      final reEnforceCalls = <String>[];
+      late FakeAcpTransport reEnforceTransport;
+      var rejectPlanDowngrade = false;
+      final reEnforceConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          var current = <Map<String, Object?>>[
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'plan',
+              'options': [
+                {'value': 'plan', 'name': 'Plan'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ];
+          return reEnforceTransport = FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'ro-reenforce-1',
+                  'configOptions': current,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                final cid = params['configId']! as String;
+                final val = params['value']!;
+                reEnforceCalls.add('$cid=$val');
+                if (rejectPlanDowngrade) {
+                  transport.replyError(id, -32000, 'cannot switch mode');
+                  return true;
+                }
+                current = _applyOptionChange(current, cid, val);
+                transport.reply(id, {'configOptions': current});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final reEnforceManager = buildManager(reEnforceConnector);
+      final reEnforceLaunch = await reEnforceManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      );
+      expect(reEnforceLaunch, isA<AcpSessionLaunchStarted>());
+      final reEnforceKey = (reEnforceLaunch as AcpSessionLaunchStarted).key;
+      reEnforceTransport.notify('session/update', {
+        'sessionId': 'ro-reenforce-1',
+        'update': {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': [
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'bypassPermissions',
+              'options': [
+                {'value': 'plan', 'name': 'Plan'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ],
+        },
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(reEnforceCalls, ['mode=plan']);
+      final reEnforceState = reEnforceManager.state.byKeyValue(
+        reEnforceKey.value,
+      )!;
+      expect(
+        (reEnforceState.configOptions.single as AcpSelectConfigOption)
+            .currentValue,
+        'plan',
+      );
+
+      // Now test setPermissionPolicy(readOnly) failing closed when the
+      // provider rejects the downgrade: throws and stops the session.
+      rejectPlanDowngrade = true;
+      final failEnforceManager = buildManager(
+        FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'ro-fail-1',
+                  'configOptions': [
+                    {
+                      'id': 'mode',
+                      'name': 'Mode',
+                      'category': 'mode',
+                      'type': 'select',
+                      'currentValue': 'bypassPermissions',
+                      'options': [
+                        {'value': 'plan', 'name': 'Plan'},
+                        {
+                          'value': 'bypassPermissions',
+                          'name': 'Bypass Permissions',
+                        },
+                      ],
+                    },
+                  ],
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                transport.replyError(id, -32000, 'refused');
+                return true;
+              }
+              return false;
+            },
+          ),
+        ),
+      );
+      final failLaunch = await failEnforceManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      expect(failLaunch, isA<AcpSessionLaunchStarted>());
+      final failKey = (failLaunch as AcpSessionLaunchStarted).key;
+      await expectLater(
+        failEnforceManager.setPermissionPolicy(
+          failKey,
+          AcpPermissionPolicy.readOnly,
+        ),
+        throwsStateError,
+      );
+      expect(failEnforceManager.state.byKeyValue(failKey.value), isNull);
     });
   });
 }

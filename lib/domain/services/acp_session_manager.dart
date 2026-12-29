@@ -9465,6 +9465,7 @@ class _SessionController {
   AcpPermissionPolicy _permissionPolicy;
   bool _preserveHostYoloPermissions;
   bool _applyInheritedPermissions;
+  bool _enforcingReadOnlyControls = false;
   bool get _skipSavedPermissionOptions =>
       _preserveHostYoloPermissions || _applyInheritedPermissions;
   AcpPermissionPolicy get _effectivePermissionPolicy =>
@@ -10349,8 +10350,14 @@ class _SessionController {
   /// Tells the bridge how to start other agents, so it can carry out this
   /// session's handoffs while the app is away. Working that out asks the host
   /// what is installed, so it runs beside session setup, never ahead of it.
-  Future<void> _configureHandoff({bool isRetry = false}) {
-    final future = _runConfigureHandoff(isRetry: isRetry);
+  Future<void> _configureHandoff({
+    bool isRetry = false,
+    AcpPermissionPolicy? policyOverride,
+  }) {
+    final future = _runConfigureHandoff(
+      isRetry: isRetry,
+      policyOverride: policyOverride,
+    );
     _handoffConfigFuture = future;
     unawaited(
       future.whenComplete(() {
@@ -10362,7 +10369,10 @@ class _SessionController {
     return future;
   }
 
-  Future<void> _runConfigureHandoff({bool isRetry = false}) async {
+  Future<void> _runConfigureHandoff({
+    bool isRetry = false,
+    AcpPermissionPolicy? policyOverride,
+  }) async {
     final host = _manager.handoffHost;
     if (host == null || _disposed || !_holdsAttachment) return;
     if (!attachment.supportsAgentHandoff) {
@@ -10377,7 +10387,7 @@ class _SessionController {
     _handoffRetryTimer = null;
     if (!isRetry) _handoffRetryAttempts = 0;
     final generation = ++_handoffConfigGeneration;
-    final policy = _effectivePermissionPolicy;
+    final policy = policyOverride ?? _effectivePermissionPolicy;
     final autoApprove = policy == AcpPermissionPolicy.yolo;
     final enabled = await host.offersHandoffForHost(_key.hostId);
     final config = enabled
@@ -13712,6 +13722,13 @@ class _SessionController {
   }) {
     if (_applyInheritedPermissions) return;
     if (_permissionPolicy == AcpPermissionPolicy.readOnly && !fromUserAction) {
+      if (!_enforcingReadOnlyControls &&
+          _holdsAttachment &&
+          !_disposed &&
+          _key.acpSessionId.isNotEmpty &&
+          _hasUnreconciledReadOnlyControls()) {
+        unawaited(_enforceReadOnlyProviderControls());
+      }
       return;
     }
     AcpPermissionPolicy? target;
@@ -18088,13 +18105,28 @@ class _SessionController {
   }) async {
     final alreadyAligned =
         _permissionPolicy == policy &&
-        _effectivePermissionPolicy.index <= policy.index;
+        _effectivePermissionPolicy.index <= policy.index &&
+        (policy != AcpPermissionPolicy.readOnly ||
+            !_hasUnreconciledReadOnlyControls());
     if (alreadyAligned) return;
     _permissionPolicy = policy;
     _syncPermissionPolicies();
     _update((state) => state.copyWith(permissionPolicy: policy));
+    // Synchronize the requested restriction to the bridge immediately before
+    // awaiting provider RPCs so the bridge never retains YOLO while downgrade
+    // RPCs are in flight.
+    unawaited(_configureHandoff(policyOverride: policy));
     if (_holdsAttachment && !_disposed && _key.acpSessionId.isNotEmpty) {
-      await _downgradeProviderControlsForPolicy(policy);
+      if (policy == AcpPermissionPolicy.readOnly) {
+        final enforced = await _enforceReadOnlyProviderControls();
+        if (!enforced) {
+          throw StateError(
+            'Could not enforce read-only permissions on the provider.',
+          );
+        }
+      } else {
+        await _downgradeProviderControlsForPolicy(policy);
+      }
     }
     if (_disposed) return;
     // Keep the displayed policy aligned with the live effective tier if the
@@ -18114,11 +18146,103 @@ class _SessionController {
     }
   }
 
-  Future<void> _downgradeProviderControlsForPolicy(
+  bool _hasUnreconciledReadOnlyControls() {
+    for (final option in _state.configOptions) {
+      final currentPolicy = inferAcpPermissionPolicyFromOption(option);
+      final desired = selectAcpPermissionOptionValue(
+        option,
+        AcpPermissionPolicy.readOnly,
+      );
+      if (desired == null) {
+        if (acpPermissionPolicyCannotRemainUnchanged(
+          currentPolicy: currentPolicy,
+          targetPolicy: AcpPermissionPolicy.readOnly,
+          dedicated: isAcpPermissionConfigOption(option),
+        )) {
+          return true;
+        }
+        continue;
+      }
+      final matches = switch (option) {
+        AcpSelectConfigOption(:final currentValue) => desired == currentValue,
+        AcpBooleanConfigOption(:final currentValue) => desired == currentValue,
+        AcpUnknownConfigOption() => true,
+      };
+      if (!matches) return true;
+    }
+    final modeState = _state.modeState;
+    final hasGenericPermissionMode = _state.configOptions
+        .whereType<AcpSelectConfigOption>()
+        .any(
+          (opt) =>
+              isAcpPermissionModeOption(opt) ||
+              isAcpReadOnlyCapableModeOption(opt),
+        );
+    if (!hasGenericPermissionMode && modeState != null) {
+      final currentPolicy = inferAcpPermissionPolicyFromModeState(modeState);
+      final desiredMode = selectAcpPermissionModeId(
+        modeState,
+        AcpPermissionPolicy.readOnly,
+      );
+      if (desiredMode == null) {
+        if (acpPermissionPolicyCannotRemainUnchanged(
+          currentPolicy: currentPolicy,
+          targetPolicy: AcpPermissionPolicy.readOnly,
+        )) {
+          return true;
+        }
+      } else if (desiredMode != modeState.currentModeId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<bool> _enforceReadOnlyProviderControls() async {
+    if (_enforcingReadOnlyControls) return !_hasUnreconciledReadOnlyControls();
+    _enforcingReadOnlyControls = true;
+    try {
+      const maxPasses = 4;
+      for (var pass = 0; pass < maxPasses; pass++) {
+        if (_disposed ||
+            !_holdsAttachment ||
+            _permissionPolicy != AcpPermissionPolicy.readOnly) {
+          return true;
+        }
+        final changed = await _downgradeProviderControlsForPolicy(
+          AcpPermissionPolicy.readOnly,
+        );
+        if (!changed || !_hasUnreconciledReadOnlyControls()) break;
+      }
+      if (_disposed ||
+          !_holdsAttachment ||
+          _permissionPolicy != AcpPermissionPolicy.readOnly) {
+        return true;
+      }
+      if (!_hasUnreconciledReadOnlyControls()) return true;
+      _diagnostics.warning(
+        'acp.permissions',
+        'read_only_enforcement_failed_stopping_provider',
+        fields: {'hostId': _key.hostId},
+      );
+      await _manager.stopSession(_key);
+      return false;
+    } finally {
+      _enforcingReadOnlyControls = false;
+    }
+  }
+
+  Future<bool> _downgradeProviderControlsForPolicy(
     AcpPermissionPolicy targetPolicy,
   ) async {
-    for (final option in _state.configOptions.toList(growable: false)) {
-      if (_disposed || !_holdsAttachment) return;
+    var changed = false;
+    final optionIds = [for (final opt in _state.configOptions) opt.id];
+    for (final optionId in optionIds) {
+      if (_disposed || !_holdsAttachment) return changed;
+      final option = _state.configOptions
+          .where((item) => item.id == optionId)
+          .firstOrNull;
+      if (option == null) continue;
       final currentPolicy = inferAcpPermissionPolicyFromOption(option);
       final needsDowngrade =
           targetPolicy == AcpPermissionPolicy.readOnly ||
@@ -18139,6 +18263,7 @@ class _SessionController {
           remember: false,
           fromUserAction: false,
         );
+        changed = true;
       } on Object catch (error) {
         _diagnostics.warning(
           'acp.permissions',
@@ -18147,7 +18272,7 @@ class _SessionController {
         );
       }
     }
-    if (_disposed || !_holdsAttachment) return;
+    if (_disposed || !_holdsAttachment) return changed;
     final modeState = _state.modeState;
     final hasGenericPermissionMode = _state.configOptions
         .whereType<AcpSelectConfigOption>()
@@ -18167,6 +18292,7 @@ class _SessionController {
         if (desiredMode != null && desiredMode != modeState.currentModeId) {
           try {
             await setMode(desiredMode, remember: false, fromUserAction: false);
+            changed = true;
           } on Object catch (error) {
             _diagnostics.warning(
               'acp.permissions',
@@ -18177,6 +18303,7 @@ class _SessionController {
         }
       }
     }
+    return changed;
   }
 
   Future<void> _rememberPermissionPolicy(AcpPermissionPolicy policy) async {
