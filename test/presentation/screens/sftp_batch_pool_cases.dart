@@ -1063,6 +1063,166 @@ void registerPresentationScreensSftpBatchPoolTests() {
       },
     );
 
+    group('into a folder that its group can write to', () {
+      const u = 'u:x:1000:1000::/home/u:/bin/sh';
+      SftpFileAttrs folder(int mode, {int user = 1000, int group = 1000}) =>
+          SftpFileAttrs(
+            mode: SftpFileMode.value(0x4000 | mode),
+            userID: user,
+            groupID: group,
+          );
+
+      /// A host with the account `u`, whose folder `/to` has mode 0775.
+      DistantSftpClient server({
+        String? passwd = u,
+        String? group = 'u:x:1000:',
+        String? nsswitch = 'passwd: files systemd\ngroup:  files systemd',
+        SftpFileAttrs? to,
+      }) {
+        final host = emptyHost()..directories.add('/to/sub');
+        void list(String path, String? lines) {
+          if (lines == null) return;
+          host.writeFile(path, '# comment\n$lines\n'.codeUnits);
+        }
+
+        list('/etc/passwd', passwd);
+        list('/etc/group', group);
+        list('/etc/nsswitch.conf', nsswitch);
+        return DistantSftpClient(host)
+          ..folders['/'] = folder(0x1ED, user: 0, group: 0)
+          ..folders['/to'] = to ?? folder(0x1FD)
+          ..folders['/to/sub'] = folder(0x1FD);
+      }
+
+      Future<int?> owner(DistantSftpClient sftp, [String to = '/to']) =>
+          RemoteFileService.batchStagingOwner(sftp, to, checkCancelled: () {});
+
+      Future<DistantSftpClient> uploaded(DistantSftpClient sftp) async {
+        final names = [for (var i = 0; i < 40; i++) '$i.txt'];
+        final report = await upload(sftp, [
+          for (final name in names) local(name, name),
+        ]);
+        expect(report.allDone, isTrue);
+        expect(report.warning, isNull);
+        expect(
+          contentOf(sftp.host)..removeWhere((path, _) => path.startsWith('/e')),
+          {for (final name in names) '/to/$name': name},
+        );
+        return sftp;
+      }
+
+      test('many files at once if nobody else is in it', () async {
+        final sftp = await uploaded(server());
+        expect(sftp.mostOpenFiles, sftpBatchWidth);
+        expect(sftp.linksAttempted, 40);
+      });
+
+      test('one at a time if somebody else is in it', () async {
+        final sftp = await uploaded(server(group: 'u:x:1000:www-data'));
+        expect(sftp.linksAttempted, 0);
+        // The three lists are read together, before the first file.
+        expect(sftp.mostOpenFiles, 3);
+      });
+
+      test('one at a time if the lists cannot be read in time', () {
+        fakeAsync((clock) {
+          final sftp = server()..hangingFiles.add('/etc/group');
+          var ended = false;
+          unawaited(uploaded(sftp).then((_) => ended = true));
+          clock.elapse(const Duration(minutes: 5));
+          expect(ended, isTrue);
+          expect(sftp.linksAttempted, 0);
+        });
+      });
+
+      test('the numbers of the account and its group may differ', () async {
+        final sftp = server(
+          passwd: 'root:x:0:0::/root:/bin/sh\nu:x:1000:1234::/home/u:/bin/sh',
+          group: 'docker:x:1000:other\nu:x:1234:u',
+          to: folder(0x1FD, group: 1234),
+        )..folders['/to/sub'] = folder(0x1ED, group: 1234);
+        expect(await owner(sftp, '/to/sub'), 1000);
+      });
+
+      final others = {
+        'another account has it as its main group': server(
+          passwd: '$u\nv:x:1001:1000::/home/v:/bin/sh',
+        ),
+        'it is a shared group': server(
+          group: 'u:x:1000:\ndevs:x:2000:u,v',
+          to: folder(0x5FD, group: 2000),
+        ),
+        'the owner is not in it': server(
+          group: 'u:x:1000:\ndevs:x:2000:',
+          to: folder(0x1FD, group: 2000),
+        ),
+        'it is not in the list': server(group: 'root:x:0:'),
+        'accounts also come from a directory service': server(
+          nsswitch: 'passwd: files sss\ngroup: files',
+        ),
+        'groups also come from a directory service': server(
+          nsswitch: 'passwd: files\ngroup: files [SUCCESS=merge] ldap',
+        ),
+        'memberships also come from a directory service': server(
+          nsswitch: 'passwd: files\ngroup: files\ninitgroups: files sss',
+        ),
+        'a list includes another': server(passwd: '$u\n+::::::'),
+        'there is no list of accounts': server(passwd: null),
+        'there is no list of groups': server(group: null),
+        'the sources cannot be read': server(nsswitch: null),
+        'the sources are not named': server(nsswitch: 'hosts: files dns'),
+        'a list makes no sense': server(group: 'u:x:1000:\nu'),
+        'a list is too long to read': server(
+          group: 'u:x:1000:\n${':::\n' * 70000}w:x:1000:v',
+        ),
+        'everybody can write to it': server(to: folder(0x1FF)),
+        'everybody can write to it, but remove only their own': server(
+          to: folder(0x3FF),
+        ),
+        'it belongs to root': server(
+          passwd: 'root:x:0:0::/root:/bin/sh',
+          group: 'root:x:0:',
+          to: folder(0x1FD, user: 0, group: 0),
+        ),
+        'a folder above has another group': server(
+          to: folder(0x1FD, group: 2000),
+        ),
+        'a folder above has the own group, but not this one': server()
+          ..folders['/to/sub'] = folder(0x1FD, group: 2000),
+      };
+      for (final MapEntry(key: reason, value: sftp) in others.entries) {
+        test('not at once if $reason', () async {
+          await expectLater(
+            owner(
+              sftp,
+              reason.startsWith('a folder above') ? '/to/sub' : '/to',
+            ),
+            throwsA(isA<RemoteFileRefusedException>()),
+          );
+        });
+      }
+
+      test('a share still needs a folder that nobody else can write '
+          'to', () async {
+        final sftp = server();
+        await expectLater(
+          const RemoteFileService().createFileBytes(
+            sftp: sftp,
+            remotePath: '/to/shared.txt',
+            bytes: Uint8List(1),
+            requireStaging: true,
+          ),
+          throwsA(
+            isA<RemoteFileRefusedException>().having(
+              (error) => error.message,
+              'message',
+              'Cannot verify a private upload path.',
+            ),
+          ),
+        );
+      });
+    });
+
     test(
       'cancelling a direct upload never deletes a concurrent replacement',
       () async {
