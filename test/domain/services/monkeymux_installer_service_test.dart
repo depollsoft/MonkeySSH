@@ -108,6 +108,7 @@ class _FakeRemoteFileService extends RemoteFileService {
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
+    void Function(Object? error)? onCleanupFailed,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
     uploadCount++;
