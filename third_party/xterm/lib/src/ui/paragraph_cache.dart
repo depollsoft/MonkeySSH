@@ -1,6 +1,7 @@
 import 'dart:ui';
 
 import 'package:flutter/widgets.dart';
+import 'package:xterm/src/utils/bounded_map.dart';
 
 /// A cache of laid out [Paragraph]s. This is used to avoid laying out the same
 /// text multiple times, which is expensive.
@@ -9,17 +10,10 @@ import 'package:flutter/widgets.dart';
 /// or eviction/replacement, or dispose them themselves.
 class ParagraphCache {
   /// Creates an owning cache with a positive capacity.
-  ParagraphCache(this._maximumSize) {
-    if (_maximumSize <= 0) {
-      throw ArgumentError.value(
-          _maximumSize, 'maximumSize', 'must be positive');
-    }
-  }
+  ParagraphCache(int maximumSize) : _cache = BoundedMap(maximumSize);
 
-  final int _maximumSize;
-  // Insertion order is LRU to MRU. Removing/reinserting on a hit promotes it,
-  // and keys.first finds the eviction candidate without scanning the cache.
-  final _cache = <Object, Paragraph>{};
+  // From least to most recently used.
+  final BoundedMap<Object, Paragraph> _cache;
 
   /// Returns a [Paragraph] for the given [key]. [key] is the same as the
   /// key argument to [performAndCacheLayout].
@@ -28,16 +22,11 @@ class ParagraphCache {
   /// depends on, such as a record of the cell's fields, never a hash of them:
   /// two cells whose hashes collide would share a glyph.
   Paragraph? getLayoutFromCache(Object key) {
-    // Only pay the LinkedHashMap remove+reinsert LRU promotion cost once the
-    // cache is approaching capacity; below 75% full, nothing can be evicted.
-    if (_cache.length < ((_maximumSize * 3) >> 2)) {
-      return _cache[key];
-    }
-    final paragraph = _cache.remove(key);
-    if (paragraph != null) {
-      _cache[key] = paragraph;
-    }
-    return paragraph;
+    // Only track use once the cache is approaching capacity; below 75% full,
+    // nothing can be evicted.
+    return _cache.length < ((_cache.capacity * 3) >> 2)
+        ? _cache[key]
+        : _cache.touch(key);
   }
 
   /// Applies [style] and [textScaler] to [text] and lays it out to create
@@ -56,11 +45,7 @@ class ParagraphCache {
     final paragraph = builder.build();
     paragraph.layout(ParagraphConstraints(width: double.infinity));
 
-    _cache.remove(key)?.dispose();
-    if (_cache.length == _maximumSize) {
-      _cache.remove(_cache.keys.first)!.dispose();
-    }
-    _cache[key] = paragraph;
+    _cache.put(key, paragraph)?.dispose();
     return paragraph;
   }
 

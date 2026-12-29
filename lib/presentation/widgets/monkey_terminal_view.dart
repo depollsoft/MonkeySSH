@@ -60,6 +60,7 @@ import 'package:xterm/src/ui/terminal_size.dart';
 import 'package:xterm/src/ui/terminal_text_style.dart';
 import 'package:xterm/src/ui/terminal_theme.dart';
 import 'package:xterm/src/ui/themes.dart';
+import 'package:xterm/src/utils/bounded_map.dart';
 
 import 'monkey_terminal_gesture_handler.dart';
 import 'monkey_terminal_scroll_gesture_handler.dart';
@@ -2456,8 +2457,12 @@ class MonkeyTerminalPainter extends TerminalPainter {
   // of the cell colours and flags once the theme is fixed, so they are cleared
   // with the other caches. Bounded so a program cycling through true-colour
   // gradients cannot grow them without limit.
-  final _backgroundPaintColorCache = <int, Color>{};
-  final _cellForegroundColorCache = <int, Color>{};
+  final _backgroundPaintColorCache = BoundedMap<int, Color>(
+    _maxColorCacheEntries,
+  );
+  final _cellForegroundColorCache = BoundedMap<int, Color>(
+    _maxColorCacheEntries,
+  );
   static const _maxColorCacheEntries = 4096;
 
   /// Number of contrast resolutions that missed the memo caches.
@@ -2465,7 +2470,7 @@ class MonkeyTerminalPainter extends TerminalPainter {
   int readableColorResolutions = 0;
 
   Color _memoisedColor(
-    Map<int, Color> cache,
+    BoundedMap<int, Color> cache,
     int key,
     Color Function() resolve,
   ) {
@@ -2473,11 +2478,10 @@ class MonkeyTerminalPainter extends TerminalPainter {
     if (cached != null) {
       return cached;
     }
-    if (cache.length >= _maxColorCacheEntries) {
-      cache.remove(cache.keys.first);
-    }
     readableColorResolutions++;
-    return cache[key] = resolve();
+    final color = resolve();
+    cache.put(key, color);
+    return color;
   }
 
   @override

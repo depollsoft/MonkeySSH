@@ -242,6 +242,34 @@ void registerMonkeyTerminalPainterLifetimeTests() {
       );
     });
 
+    test('a full colour cache drops the colour it resolved first', () {
+      final painter = MonkeyTerminalPainter(
+        theme: TerminalThemes.defaultTheme,
+        textStyle: const TerminalStyle(fontSize: 17),
+        textScaler: TextScaler.noScaling,
+      );
+      addTearDown(painter.dispose);
+      const capacity = 4096;
+      final cell = CellData.empty();
+      int resolutionsFor(int color) {
+        final before = painter.readableColorResolutions;
+        cell.foreground = color | CellColor.rgb;
+        painter.resolveMonkeyTerminalCellForegroundColor(cell);
+        return painter.readableColorResolutions - before;
+      }
+
+      for (var color = 0; color < capacity; color++) {
+        expect(resolutionsFor(color), 1);
+      }
+      expect(resolutionsFor(0), 0);
+      expect(resolutionsFor(capacity), 1);
+      expect(resolutionsFor(1), 0);
+      expect(resolutionsFor(0), 1, reason: 'reading a colour keeps its age');
+      expect(resolutionsFor(1), 1);
+      expect(resolutionsFor(2), 1);
+      expect(resolutionsFor(capacity), 0);
+    });
+
     test(
       'paintLineInlineUnderlines draws coalesced lines without paragraphs',
       () {
