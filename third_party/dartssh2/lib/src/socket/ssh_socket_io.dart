@@ -55,17 +55,17 @@ class SSHNativeSocket implements SSHSocket {
   static const _maxUnsentBytes = 16 * 1024;
 
   /// Sets `TCP_NOTSENT_LOWAT`, which Windows does not have.
+  ///
+  /// Not on iOS and macOS. There a write still fills the whole send buffer, and
+  /// the option only delays the next one until this little is left, which a
+  /// busy app would miss and leave a fast link idle.
   static void _limitUnsentBytes(Socket socket) {
+    if (!Platform.isAndroid && !Platform.isLinux) return;
     const ipprotoTcp = 6;
-    final option = Platform.isAndroid || Platform.isLinux
-        ? 25
-        : Platform.isIOS || Platform.isMacOS
-            ? 0x201
-            : null;
-    if (option == null) return;
+    const tcpNotsentLowat = 25;
     try {
       socket.setRawOption(
-        RawSocketOption.fromInt(ipprotoTcp, option, _maxUnsentBytes),
+        RawSocketOption.fromInt(ipprotoTcp, tcpNotsentLowat, _maxUnsentBytes),
       );
     } on Exception {
       // Without the limit only the system's own buffer is ahead of a key.

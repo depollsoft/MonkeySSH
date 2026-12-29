@@ -78,7 +78,7 @@ channel waits for the socket (see `SSHPacedSink` below).
   unchanged.
 - `SSHNativeSocket`, used by the app too, feeds the TCP socket with
   `addStream` instead of `add`, which is how it knows that the socket is full.
-  It also sets `TCP_NOTSENT_LOWAT` to 16 KiB where the system has it, so that
+  It also sets `TCP_NOTSENT_LOWAT` to 16 KiB on Linux and Android, so that
   the queue does not just move into the kernel. `flush` no longer blocks `add`.
 - `SSHForwardChannel` tells when its channel has sent what it was given, for a
   connection through a jump host.

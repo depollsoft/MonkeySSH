@@ -503,9 +503,9 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       final link = await _Link.open();
       SSHNativeSocket(link.near);
       final value = link.near.getRawOption(
-        RawSocketOption(6, Platform.isMacOS ? 0x201 : 25, Uint8List(4)),
+        RawSocketOption(6, 25, Uint8List(4)),
       );
       expect(ByteData.sublistView(value).getInt32(0, Endian.host), 16 * 1024);
-    }, skip: Platform.isWindows ? 'Windows has no such option' : false);
+    }, skip: Platform.isLinux ? false : 'only set on Linux and Android');
   });
 }
