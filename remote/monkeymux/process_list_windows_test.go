@@ -218,6 +218,7 @@ func TestProcessTableFallsBackToToolhelp(t *testing.T) {
 	// change alters the bytes of a good list. This process comes second in it,
 	// so that a damaged first entry does not hide it.
 	ownEntry := basicProcessTestStep(parent.comm)
+	toLast := basicProcessTestStep(own.comm) + basicProcessTestStep(child.comm)
 	change := func(change func(list []byte, used *uint32)) basicProcessQuery {
 		return func(class int32, buffer unsafe.Pointer, size uint32, used *uint32) error {
 			err := answerProcesses(parent, own, child, last)(class, buffer, size, used)
@@ -240,7 +241,13 @@ func TestProcessTableFallsBackToToolhelp(t *testing.T) {
 		{"nothing written", func(int32, unsafe.Pointer, uint32, *uint32) error { return nil }, 1},
 		{"cut short", change(func(list []byte, _ *uint32) { clear(list[ownEntry : ownEntry+4]) }), 1},
 		{"child left out", change(func(list []byte, _ *uint32) {
-			binary.LittleEndian.PutUint32(list[ownEntry:], basicProcessTestStep(own.comm)+basicProcessTestStep(child.comm))
+			binary.LittleEndian.PutUint32(list[ownEntry:], toLast)
+		}), 1},
+		{"cut short with the last name", change(func(list []byte, _ *uint32) {
+			entry := list[ownEntry:]
+			clear(entry[:4])
+			copy(entry[32:36], entry[toLast+32:])
+			binary.LittleEndian.PutUint64(entry[40:], binary.LittleEndian.Uint64(entry[40:])+uint64(toLast))
 		}), 1},
 		{"longer than the buffer", change(func(list []byte, used *uint32) { *used = uint32(len(list)) + 8 }), 1},
 		{"last entry outside", change(func(_ []byte, used *uint32) { *used -= 40 }), 1},

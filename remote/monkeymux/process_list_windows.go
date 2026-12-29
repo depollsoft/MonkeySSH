@@ -116,15 +116,15 @@ func parseBasicProcessTable(buffer []uint64, used uint32) map[int]processInfo {
 			entry.nameLength%2 != 0 || entry.nameLength > entry.nameLimit {
 			return nil
 		}
+		// The name comes right after its entry.
 		end := offset + basicProcessEntrySize
 		comm := ""
-		if entry.nameLength > 0 {
-			start, length := entry.name-base, uintptr(entry.nameLength)
-			if entry.name < base || start%2 != 0 || start > uintptr(used) || length > uintptr(used)-start {
+		if length := uint32(entry.nameLength); length > 0 {
+			if entry.name != base+uintptr(end) || length > used-end {
 				return nil
 			}
-			comm = windows.UTF16ToString(characters[start/2 : (start+length)/2])
-			end = max(end, uint32(start+length))
+			comm = windows.UTF16ToString(characters[end/2 : (end+length)/2])
+			end += length
 		}
 		if entry.pid == 0 {
 			comm = "[System Process]" // as Toolhelp calls it
