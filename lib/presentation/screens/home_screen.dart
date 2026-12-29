@@ -1337,9 +1337,10 @@ class HostsPanel extends ConsumerWidget {
     final bar = SystemVerticalBarScope.maybeOf(context);
     // Connections outlive their deleted host, and only the project view
     // lists them here.
-    final hasProjectView =
-        !empty ||
-        ref.watch(connectionIdsProvider.select((ids) => ids.isNotEmpty));
+    final liveCount = ref.watch(
+      connectionIdsProvider.select((ids) => ids.length),
+    );
+    final hasProjectView = !empty || liveCount > 0;
     final byProject =
         hasProjectView && ref.watch(homeGroupsByProjectNotifierProvider);
     return LibraryPanel(
@@ -1355,7 +1356,8 @@ class HostsPanel extends ConsumerWidget {
                     .setEnabled(enabled: index == 1),
               ),
             ),
-      count: hostsAsync.asData?.value.length ?? 0,
+      count:
+          (hostsAsync.asData?.value.length ?? 0) + (byProject ? liveCount : 0),
       // Projects are sorted by name.
       canArrange: !byProject,
       add: showsAddButton && (!empty || byProject || bar != null)

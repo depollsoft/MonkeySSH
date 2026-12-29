@@ -32,6 +32,7 @@ import 'package:monkeyssh/presentation/screens/home_screen.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
 Host projectHost(
@@ -65,6 +66,7 @@ class LiveProject {
     this.attached = RemoteMuxBackend.monkeyMux,
     this.isAssigned = true,
     this.username = 'dev',
+    this.openedAs,
   });
 
   final int hostId;
@@ -79,6 +81,9 @@ class LiveProject {
 
   /// Whether the connection was opened for a project.
   final bool isAssigned;
+
+  /// Project it was opened for, when the terminal has since switched.
+  final String? openedAs;
   final String username;
 }
 
@@ -101,7 +106,9 @@ class ProjectSessions extends ActiveSessionsNotifier {
                 port: 22,
                 username: entry.username,
               ),
-              project: entry.isAssigned ? project(entry.name) : null,
+              project: entry.isAssigned
+                  ? project(entry.openedAs ?? entry.name)
+                  : null,
               projectBackend: entry.isAssigned ? entry.assigned : null,
             )
             ..remoteMuxBackend = entry.attached
@@ -596,6 +603,28 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    testWidgets('a tmux project that opens MonkeyMux follows it', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        live: [
+          LiveProject(
+            1,
+            'scratch',
+            [_window(0, 'inner')],
+            assigned: RemoteMuxBackend.tmux,
+            openedAs: 'app',
+          ),
+        ],
+      );
+      double top(String text) => tester.getTopLeft(find.text(text)).dy;
+      expect(top('scratch'), lessThan(top('inner')));
+      expect(top('inner'), lessThan(top('saved')));
+      expect(top('saved'), lessThan(top('app')));
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('the menu spares a terminal that has left the project', (
       tester,
     ) async {
@@ -620,6 +649,16 @@ void registerHomeProjectsCases() {
       await pump(tester, hosts: const []);
       expect(find.text('app'), findsOneWidget);
       expect(find.text('window 0'), findsOneWidget);
+      await tester.tap(findTooltip('Search projects'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'nothing');
+      await tester.pumpAndSettle();
+      expect(find.text('app'), findsNothing);
+      await tester.enterText(find.byType(TextField), 'AP');
+      await tester.pumpAndSettle();
+      expect(find.text('app'), findsOneWidget);
+      await tester.tap(findTooltip('Close search'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('hosts'));
       await tester.pumpAndSettle();
       expect(find.text('no hosts yet'), findsOneWidget);

@@ -173,7 +173,8 @@ final connectionProjectProvider = Provider.autoDispose
 /// The project or workspace a connection has open, or null while unknown.
 ///
 /// A terminal can switch between saved workspaces, so the one it is attached
-/// to wins over the project it was opened for.
+/// to wins over the project it was opened for, even in another multiplexer.
+/// Plain shells keep their project whatever the user starts inside them.
 final connectionWorkspaceProvider = Provider.autoDispose.family<String?, int>((
   ref,
   id,
@@ -185,7 +186,7 @@ final connectionWorkspaceProvider = Provider.autoDispose.family<String?, int>((
   );
   final name = attached.$2 == null || attached.$2!.isEmpty ? null : attached.$2;
   if (assignment == null) return name;
-  return assignment.backend != null && assignment.backend == attached.$1
+  return assignment.backend != null && attached.$1 != null
       ? name ?? assignment.project.name
       : assignment.project.name;
 });
