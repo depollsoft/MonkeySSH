@@ -502,7 +502,11 @@ class SftpClient {
     _movedUpAt[id] = _clock.elapsed;
     try {
       while (true) {
-        final left = limit - (_clock.elapsed - _movedUpAt[id]!);
+        // A listing that is done forgets the requests it still waited for.
+        final movedUpAt = _movedUpAt[id];
+        final left = movedUpAt == null
+            ? Duration.zero
+            : limit - (_clock.elapsed - movedUpAt);
         if (left <= Duration.zero) {
           throw TimeoutException('SFTP operation timed out', limit);
         }
