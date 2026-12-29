@@ -84,7 +84,7 @@ abstract interface class RemoteMultiplexerService {
   ///
   /// A widget that shows the titles of these windows belongs in a
   /// `WindowTitleViewer`: without one, MonkeyMux may only keep the active
-  /// window's title current.
+  /// window's title current, and only if the collapsed window bar shows it.
   Stream<TmuxWindowChangeEvent> watchWindowChanges(
     SshSession session,
     String sessionName, {

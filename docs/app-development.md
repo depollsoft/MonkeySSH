@@ -58,6 +58,10 @@ Tests start at `interacting` until they start the monitor or set its `level`.
 - Wrap previews in `ConnectionPreviewViewer` and MonkeyMux window lists in
   `WindowTitleViewer`. Count viewers in widgets. Riverpod drops dependencies
   on rebuild, which would repeatedly toggle host subscriptions.
+  Without a `WindowTitleViewer`, MonkeyMux sends the active window's title only
+  every five seconds while the collapsed bar does not depend on it
+  (`TmuxWindow.handleIgnoresPaneTitle`). Anything else that shows that title
+  needs a viewer too.
 - Put long-running animations inside `RepaintBoundary`, pause them when
   covered or folded away, and use `CursorBlock` for blinking cursors.
   Limit rebuilds to the changing title or message. `WidgetMemo` reuses unchanged

@@ -267,6 +267,9 @@ class MonkeyMuxWindowLayoutController {
   final Set<String> _retiredServerIdSet = <String>{};
   List<TmuxWindow>? _displayedWindows;
 
+  /// Called after each change of the windows.
+  void Function()? onWindows;
+
   /// Latest server-confirmed window list.
   List<TmuxWindow>? get confirmedWindows => _confirmedWindows;
 
@@ -748,6 +751,7 @@ class MonkeyMuxWindowLayoutController {
         if (!op.broadcastIncorporated) op.intent,
     ];
     _displayedWindows = projectMonkeyMuxWindowLayout(confirmed, activeIntents);
+    onWindows?.call();
   }
 
   static bool _sameWindowLists(List<TmuxWindow>? a, List<TmuxWindow>? b) {

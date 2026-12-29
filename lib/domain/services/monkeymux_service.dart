@@ -1242,6 +1242,8 @@ class MonkeyMuxService
     if (existing != null && !existing.isDisposed) {
       return existing;
     }
+    state.layoutController.onWindows = () =>
+        _syncClientVisibility(session, sessionName, state);
     late final _MonkeyMuxWindowChangeObserver observer;
     observer = _MonkeyMuxWindowChangeObserver(
       session: session,
@@ -1349,7 +1351,9 @@ class MonkeyMuxService
             connectionEpoch: connectionEpoch,
           );
         }
-        state.serverStatus = status;
+        state
+          ..serverStatus = status
+          ..activityReadRecent = false;
         // Each control connection says hello once. The server behind it may
         // not have heard this client's visibility, or may hold an old one: the
         // observer outlives reconnections and server replacements.
@@ -2185,6 +2189,10 @@ class MonkeyMuxService
         supportsPace &&
         (engagement == UserEngagement.away ||
             hidden && titlesHidden && !session.previewed.value);
+    final titleHiddenWindowId =
+        titlesHidden && !away && !session.previewed.value
+        ? _activeWindowWithHiddenTitle(state)
+        : null;
     final latest = state.clientVisibilityLatest;
     if (latest != null &&
         identical(latest.connection, connection) &&
@@ -2193,6 +2201,7 @@ class MonkeyMuxService
         latest.pace == pace &&
         latest.away == away &&
         latest.titlesHidden == titlesHidden &&
+        latest.titleHiddenWindowId == titleHiddenWindowId &&
         !state.clientVisibilityLatestFailed) {
       return;
     }
@@ -2203,6 +2212,7 @@ class MonkeyMuxService
       pace: pace,
       away: away,
       titlesHidden: titlesHidden,
+      titleHiddenWindowId: titleHiddenWindowId,
       serial: ++state.clientVisibilitySerial,
     );
     state
@@ -2221,6 +2231,7 @@ class MonkeyMuxService
             if (pace > Duration.zero) 'paceMs': pace.inMilliseconds,
             if (away) 'away': true,
             if (titlesHidden) 'titlesHidden': true,
+            'titleHiddenWindowId': ?titleHiddenWindowId,
           }, priority: SshExecPriority.low)
           .then<void>(
             (_) {
@@ -2261,6 +2272,32 @@ class MonkeyMuxService
   }
 
   static const _clientVisibilityMaxRetries = 3;
+
+  /// The active window if the collapsed window bar does not follow the title
+  /// its program sets, so that no part of the screen does.
+  ///
+  /// The server then sends that title, and the window's activity with it, only
+  /// every five seconds. A window looks idle after 15 seconds, and a working
+  /// agent must never do so, or it could be restarted. So the title is hidden
+  /// only once some activity has read as recent, which bounds how far the
+  /// host's clock can be behind this device's.
+  static String? _activeWindowWithHiddenTitle(_MonkeyMuxSessionState state) {
+    final windows = state.windows;
+    if (windows == null) return null;
+    if (!state.activityReadRecent) {
+      state.activityReadRecent = windows.any(
+        (window) =>
+            (window.idleSeconds ?? _recentActivitySeconds + 1) <=
+            _recentActivitySeconds,
+      );
+    }
+    final active = activeTmuxWindow(windows);
+    return state.activityReadRecent && (active?.handleIgnoresPaneTitle ?? false)
+        ? active!.id
+        : null;
+  }
+
+  static const _recentActivitySeconds = 8;
 
   /// Tells every connected server what is on screen now.
   void syncWhatIsShown() {
@@ -4166,11 +4203,16 @@ class _MonkeyMuxSessionState {
     Duration pace,
     bool away,
     bool titlesHidden,
+    String? titleHiddenWindowId,
     int serial,
   })?
   clientVisibilityLatest;
   bool clientVisibilityLatestFailed = false;
   int clientVisibilitySerial = 0;
+
+  /// Whether the activity of some window was recent by this device's clock on
+  /// the current control connection.
+  bool activityReadRecent = false;
 
   /// Consecutive failed sends, and the timer that retries the last one.
   int clientVisibilityFailures = 0;

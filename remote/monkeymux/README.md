@@ -560,7 +560,11 @@ capability sends output in batches to a client that asks:
   The control connection then skips window updates that only change a title or
   the time of the last activity, and sends the latest ones when the app returns.
   `"titlesHidden":true` does the same for every window but the active one, while
-  no list of windows is on screen.
+  no list of windows is on screen. `"titleHiddenWindowId":"@1"` adds that the
+  app does not show the title of that window, the active one, either. Updates
+  that change only its title or activity then arrive every five seconds, and the
+  latest one always does. They are not skipped, because the app takes a window
+  without recent activity for idle.
 - `{"type":"acp_stream_pace", "paceMs":10000}` lets the text and tool updates
   of the native chats on a control connection wait. Replies, permission
   requests and all other messages go out at once, after the updates before them.
