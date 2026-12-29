@@ -22,6 +22,7 @@ import 'sftp_listing_cases.dart';
 import 'ssh_agent_channel_flood_cases.dart';
 import 'ssh_config_import_service_cases.dart';
 import 'ssh_transport_perf_cases.dart';
+import 'ssh_typing_during_upload_cases.dart';
 import 'transfer_intent_service_cases.dart';
 
 void main() {
@@ -47,5 +48,6 @@ void main() {
   registerDomainServicesSshAgentChannelFloodTests();
   registerDomainServicesSshConfigImportServiceTests();
   registerDomainServicesSshTransportPerfTests();
+  registerDomainServicesSshTypingDuringUploadTests();
   registerDomainServicesTransferIntentServiceTests();
 }

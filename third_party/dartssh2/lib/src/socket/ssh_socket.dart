@@ -32,3 +32,44 @@ abstract class SSHSocket {
   /// Force flush any buffered outgoing data.
   Future<void> flush() async {}
 }
+
+/// MonkeySSH patch: the [SSHSocket.sink] of a socket that tells when it falls
+/// behind.
+///
+/// Nothing can overtake bytes that are already in the sink. A sender with a lot
+/// of data therefore waits for [drained] after each packet, so that a typed key
+/// or a keepalive goes out next instead of behind all of it.
+class SSHPacedSink implements StreamSink<List<int>> {
+  /// Passes everything on to a plain sink. The second argument is what [drained]
+  /// returns for this one, and [onAdd] is told the length of each [add].
+  SSHPacedSink(this._sink, this._drained, {void Function(int length)? onAdd})
+      : _onAdd = onAdd;
+
+  final StreamSink<List<int>> _sink;
+  final Future<void>? Function() _drained;
+  final void Function(int length)? _onAdd;
+
+  /// Completes once everything given to [sink] has been passed on. Null if it
+  /// already has been, or if [sink] does not tell.
+  static Future<void>? drained(StreamSink<List<int>> sink) =>
+      sink is SSHPacedSink ? sink._drained() : null;
+
+  @override
+  void add(List<int> data) {
+    _sink.add(data);
+    _onAdd?.call(data.length);
+  }
+
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) =>
+      _sink.addError(error, stackTrace);
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) => _sink.addStream(stream);
+
+  @override
+  Future<void> close() => _sink.close();
+
+  @override
+  Future<void> get done => _sink.done;
+}

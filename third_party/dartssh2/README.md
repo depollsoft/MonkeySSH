@@ -48,9 +48,9 @@ payload lives in `sftp_packet_ext.dart`.
 
 The reply cap relies on the server's sshd honouring channel windows, as
 OpenSSH does: once the agent client stops reading, sshd stops granting window,
-replies wait in `pendingOutputBytes`, and the cap closes the channel. A
-server that grants window without reading its socket is not bounded by this
-patch; that would need backpressure on the transport's socket writes.
+replies wait in `pendingOutputBytes`, and the cap closes the channel. The same
+happens with a server that grants window without reading its socket, because a
+channel waits for the socket (see `SSHPacedSink` below).
 
 `lib/src/ssh_channel.dart`:
 
@@ -66,6 +66,21 @@ patch; that would need backpressure on the transport's socket writes.
   forwarding up for the first request on a connection and refuses the rest,
   although every later session still gets `SSH_AUTH_SOCK`; waiting for that
   refusal failed each later session with `Failed to request agent forwarding`.
+
+`lib/src/socket/`, `lib/src/ssh_channel.dart`, `lib/src/forward/ssh_forward.dart`:
+
+- A channel that has sent 4 KiB waits until the socket has taken everything
+  before it sends the next packet (`SSHPacedSink`,
+  `SSHChannelController.socketDrained`). Upstream encrypts and queues a whole
+  window at once, up to 2 MiB, and nothing can overtake it: at 1 Mbit/s a key
+  typed during an upload waited up to 17 seconds. Order within a channel is
+  unchanged.
+- `SSHNativeSocket`, used by the app too, feeds the TCP socket with
+  `addStream` instead of `add`, which is how it knows that the socket is full.
+  It also sets `TCP_NOTSENT_LOWAT` to 16 KiB where the system has it, so that
+  the queue does not just move into the kernel. `flush` no longer blocks `add`.
+- `SSHForwardChannel` tells when its channel has sent what it was given, for a
+  connection through a jump host.
 
 `lib/src/ssh_client.dart`:
 

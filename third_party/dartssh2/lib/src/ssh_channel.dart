@@ -38,6 +38,10 @@ class SSHChannelController {
 
   final Future<void> Function()? onFlush;
 
+  /// MonkeySSH patch: completes once the socket has taken what it was given,
+  /// or null if it already has.
+  final Future<void>? Function()? socketDrained;
+
   SSHChannelController({
     required this.localId,
     required this.localMaximumPacketSize,
@@ -47,6 +51,7 @@ class SSHChannelController {
     required this.remoteMaximumPacketSize,
     required this.sendMessage,
     this.onFlush,
+    this.socketDrained,
     this.printDebug,
   }) {
     if (remoteInitialWindowSize > 0) {
@@ -63,6 +68,16 @@ class SSHChannelController {
   // MonkeySSH patch: bytes given to [SSHChannel.addData] that the upload loop
   // has not sent yet, so a caller can tell when the peer stops reading.
   var _pendingOutputBytes = 0;
+
+  /// MonkeySSH patch: completes when [_pendingOutputBytes] reaches zero.
+  Completer<void>? _outputSent;
+
+  /// MonkeySSH patch: how much this channel may send before it asks whether
+  /// the socket keeps up. More than typing or a small request ever is.
+  static const _smallOutputBytes = 4 * 1024;
+
+  /// Bytes sent since the socket was last seen to keep up.
+  var _uncheckedOutputBytes = 0;
 
   /// A [StreamController] that receives data from the remote side.
   ///
@@ -527,6 +542,20 @@ class SSHChannelController {
 
   late final _uploadLoop = OnceSimultaneously(() async {
     while (true) {
+      // MonkeySSH patch: a channel with a lot to send leaves the rest here
+      // until the socket has taken the last packet. What other channels send
+      // meanwhile, such as a typed key, then waits for that packet only and
+      // not for the whole window.
+      if (_uncheckedOutputBytes >= _smallOutputBytes) {
+        final drained = socketDrained?.call();
+        if (drained != null) await drained;
+        _uncheckedOutputBytes = 0;
+      }
+      if (_pendingOutputBytes == 0) {
+        _outputSent?.complete();
+        _outputSent = null;
+      }
+
       if (_remoteWindow <= 0) {
         return;
       }
@@ -546,6 +575,8 @@ class SSHChannelController {
       if (_hasSentEOF) {
         return;
       }
+
+      _uncheckedOutputBytes += data.bytes.length;
 
       printDebug?.call('SSHChannel._uploadLoop: len=${data.bytes.length}');
 
@@ -611,6 +642,16 @@ class SSHChannel {
   /// MonkeySSH patch: bytes passed to [addData] that are still waiting for
   /// the peer to grant window. Data added through [sink] is not counted.
   int get pendingOutputBytes => _controller._pendingOutputBytes;
+
+  /// MonkeySSH patch: counts [length] bytes that will reach [sink] shortly as
+  /// [pendingOutputBytes].
+  void expectOutput(int length) => _controller._pendingOutputBytes += length;
+
+  /// MonkeySSH patch: completes once [pendingOutputBytes] is zero, or null if
+  /// it is.
+  Future<void>? get outputSent => pendingOutputBytes == 0
+      ? null
+      : (_controller._outputSent ??= Completer<void>()).future;
 
   /// Force flush any buffered outgoing data on this channel to the socket.
   Future<void> flush() => _controller.flush();

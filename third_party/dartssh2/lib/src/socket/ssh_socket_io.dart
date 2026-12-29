@@ -15,27 +15,94 @@ Future<SSHSocket> connectNativeSocket(
   } on SocketException {
     // Ignore on platforms/sockets that do not support TCP_NODELAY.
   }
-  return _SSHNativeSocket._(socket);
+  return SSHNativeSocket(socket);
 }
 
-class _SSHNativeSocket implements SSHSocket {
+/// An [SSHSocket] over a TCP connection.
+///
+/// MonkeySSH patch: writes go through a stream of our own instead of
+/// [Socket.add], which takes any amount and does not tell how much still waits.
+/// [Socket.addStream] pauses that stream while the system takes no more.
+class SSHNativeSocket implements SSHSocket {
   final Socket _socket;
 
-  _SSHNativeSocket._(this._socket);
+  SSHNativeSocket(this._socket) {
+    _limitUnsentBytes(_socket);
+    // As with a plain socket, an error counts only if someone listens.
+    _done.future.ignore();
+    _socket
+        .addStream(_outgoing.stream)
+        .then((_) => _socket.close())
+        .then((_) => _finish(), onError: _fail);
+    _socket.done.then((_) => _finish(), onError: _fail);
+  }
+
+  late final _outgoing = StreamController<List<int>>(
+    sync: true,
+    onResume: _releaseDrained,
+  );
+
+  final _done = Completer<void>();
+
+  Completer<void>? _drained;
+
+  /// How much the system may hold that TCP cannot send yet. Without a limit,
+  /// Linux keeps up to 4 MiB, which takes longer to send than any key should
+  /// wait. Small enough for that, large enough to keep a fast link busy.
+  static const _maxUnsentBytes = 16 * 1024;
+
+  /// Sets `TCP_NOTSENT_LOWAT`, which Windows does not have.
+  static void _limitUnsentBytes(Socket socket) {
+    const ipprotoTcp = 6;
+    final option = Platform.isAndroid || Platform.isLinux
+        ? 25
+        : Platform.isIOS || Platform.isMacOS
+            ? 0x201
+            : null;
+    if (option == null) return;
+    try {
+      socket.setRawOption(
+        RawSocketOption.fromInt(ipprotoTcp, option, _maxUnsentBytes),
+      );
+    } on Exception {
+      // Without the limit only the system's own buffer is ahead of a key.
+    }
+  }
+
+  void _releaseDrained() {
+    _drained?.complete();
+    _drained = null;
+  }
+
+  void _finish() {
+    _releaseDrained();
+    if (!_done.isCompleted) _done.complete();
+  }
+
+  void _fail(Object error, StackTrace stackTrace) {
+    _releaseDrained();
+    if (!_done.isCompleted) _done.completeError(error, stackTrace);
+  }
 
   @override
   Stream<Uint8List> get stream => _socket;
 
   @override
-  StreamSink<List<int>> get sink => _socket;
+  late final StreamSink<List<int>> sink = SSHPacedSink(
+    _outgoing.sink,
+    () => _outgoing.isPaused && !_done.isCompleted
+        ? (_drained ??= Completer<void>()).future
+        : null,
+  );
 
   @override
-  Future<void> close() async {
-    await _socket.close();
+  Future<void> close() {
+    unawaited(_outgoing.close());
+    return done;
   }
 
   @override
-  Future<void> get done => _socket.done;
+  Future<void> get done => _done.future;
 
   @override
   void destroy() {
@@ -44,12 +111,12 @@ class _SSHNativeSocket implements SSHSocket {
 
   @override
   Future<void> flush() async {
-    await _socket.flush();
+    await SSHPacedSink.drained(sink);
   }
 
   @override
   String toString() {
     final address = '${_socket.remoteAddress.host}:${_socket.remotePort}';
-    return '_SSHNativeSocket($address)';
+    return 'SSHNativeSocket($address)';
   }
 }
