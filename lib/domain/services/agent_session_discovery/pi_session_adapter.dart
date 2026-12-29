@@ -373,8 +373,7 @@ final class _PiSessionDiscoveryAdapter extends _AgentSessionDiscoveryAdapter {
       final output = await service._exec(
         session,
         r'NODE_BIN=$(command -v node 2>/dev/null); '
-        r'[ -n "$NODE_BIN" ] || exit 0; '
-        r'"$NODE_BIN" -e '
+        r'[ -z "$NODE_BIN" ] || "$NODE_BIN" -e '
         '${shellEscapePosix('eval(Buffer.from(process.argv[1], "base64").toString("utf8"))')} '
         '${shellEscapePosix(encodedScript)} '
         '${sessionPaths.map(shellEscapePosix).join(' ')}',

@@ -12,6 +12,7 @@ import '../models/agent_launch_preset.dart';
 import '../models/tmux_state.dart';
 import '../models/utf16_prefix.dart';
 import 'acp_ssh_exec_transport.dart';
+import 'agent_list_command_channel.dart';
 import 'agent_session_discovery/agent_discovery_constants.dart';
 import 'command_output_marker_reader.dart';
 import 'diagnostics_log_service.dart';
@@ -304,6 +305,12 @@ final Object _toolDiscoveryRunZoneKey = Object();
 
 /// What one tool's discovery commands observed beyond their output.
 class _ToolDiscoveryRun {
+  _ToolDiscoveryRun(this.channel);
+
+  /// Runs the tools' commands side by side, on a host without a control
+  /// channel.
+  final AgentListCommandChannel? channel;
+
   /// Whether a command's output stalled and was read only in part.
   bool outputTimedOut = false;
 }
@@ -1590,11 +1597,15 @@ class AgentSessionDiscoveryService {
       previewOnly: toolName == null && previewOnly,
       allowAcpDiscovery: toolName != null,
     );
+    final channel = _controlChannelCommandBackend(session) == null
+        ? AgentListCommandChannel(session, answerTimeout: _execOutputTimeout)
+        : null;
     return [
       for (final tool in selectedTools)
         if (_adapterByTool[tool] case final adapter?)
           _reportingToolDiscovery(
             () => adapter.discover(this, session, request),
+            channel,
           )
         else
           // A provider this service never probes still counts as attempted.
@@ -1606,8 +1617,9 @@ class AgentSessionDiscoveryService {
   /// (see [_ToolDiscoveryRun]), which the handlers do not thread through.
   Future<_ToolDiscoveryResult> _reportingToolDiscovery(
     Future<_ToolDiscoveryResult> Function() discovery,
+    AgentListCommandChannel? channel,
   ) {
-    final run = _ToolDiscoveryRun();
+    final run = _ToolDiscoveryRun(channel);
     return runZoned(
       () => discovery().then((result) => result.reportedBy(run)),
       zoneValues: {_toolDiscoveryRunZoneKey: run},
@@ -1890,12 +1902,27 @@ class AgentSessionDiscoveryService {
     final prefix = sourceProfile
         ? await _profileEnvironmentPrefix(session)
         : remoteFastPathPrefix;
+    final run = Zone.current[_toolDiscoveryRunZoneKey] as _ToolDiscoveryRun?;
+    final channel = run?.channel;
+    // Only the login shell itself can source its profile.
+    if (channel != null && prefix != remoteProfileSourcingPrefix) {
+      final answer = await channel.run(_markCommandDone('$prefix$command'));
+      if (answer != null) {
+        if (_execDoneMarkerLinePattern.hasMatch(answer.output)) {
+          return _stripDoneMarker(answer.output);
+        }
+        if (answer.timedOut) {
+          run?.outputTimedOut = true;
+          return answer.output;
+        }
+        // Cut short, for example by a full disk.
+        channel.refuse();
+      }
+    }
     final result = await _execPrefixed(session, '$prefix$command');
     if (result.timedOut) {
       // The rows parsed from a cut listing are real, but more may exist.
-      (Zone.current[_toolDiscoveryRunZoneKey] as _ToolDiscoveryRun?)
-              ?.outputTimedOut =
-          true;
+      run?.outputTimedOut = true;
     }
     return result.output;
   }
@@ -2036,7 +2063,20 @@ class AgentSessionDiscoveryService {
   /// it runs through a plain SSH exec channel or the MonkeyMux control channel.
   /// No POSIX profile prefix or done marker is added: the plain-exec reader
   /// returns on stream EOF and the control channel returns on process exit.
-  Future<String> _execWindowsPowerShell(SshSession session, String script) {
+  ///
+  /// A script that [startsProgram] never shares a PowerShell with others,
+  /// because the program would read the scripts meant for that PowerShell.
+  Future<String> _execWindowsPowerShell(
+    SshSession session,
+    String script, {
+    bool startsProgram = false,
+  }) async {
+    final run = Zone.current[_toolDiscoveryRunZoneKey] as _ToolDiscoveryRun?;
+    final answer = startsProgram ? null : await run?.channel?.run(script);
+    if (answer != null) {
+      if (answer.timedOut) run?.outputTimedOut = true;
+      return answer.output;
+    }
     final command = buildCompactWindowsPowerShellCommand(script);
     final controlChannelBackend = _controlChannelCommandBackend(session);
     if (controlChannelBackend != null) {
@@ -2044,7 +2084,6 @@ class AgentSessionDiscoveryService {
           .runClientCommand(command, priority: SshExecPriority.low)
           .then((result) => result.output);
     }
-    final run = Zone.current[_toolDiscoveryRunZoneKey] as _ToolDiscoveryRun?;
     return session.runQueuedExec(() async {
       final execSession = await openSshExec(
         session.execute(command),

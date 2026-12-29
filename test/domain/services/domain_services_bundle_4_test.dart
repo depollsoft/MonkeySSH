@@ -6,6 +6,7 @@ import 'acp_launch_profile_service_cases.dart';
 import 'acp_lifecycle_service_cases.dart';
 import 'acp_session_manager_elicitation_cases.dart';
 import 'acp_telemetry_adapter_cases.dart';
+import 'agent_list_command_channel_cases.dart';
 import 'authorized_key_install_service_cases.dart';
 import 'socks5_protocol_cases.dart';
 import 'ssh_config_parser_cases.dart';
@@ -22,6 +23,7 @@ void main() {
   registerDomainServicesAcpLifecycleServiceTests();
   registerDomainServicesAcpSessionManagerElicitationTests();
   registerDomainServicesAcpTelemetryAdapterTests();
+  registerDomainServicesAgentListCommandChannelTests();
   registerDomainServicesAuthorizedKeyInstallServiceTests();
   registerDomainServicesSocks5ProtocolTests();
   registerDomainServicesSshConfigParserTests();

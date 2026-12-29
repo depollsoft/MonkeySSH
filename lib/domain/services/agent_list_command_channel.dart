@@ -1,0 +1,407 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart';
+
+import 'diagnostics_log_service.dart';
+import 'shell_quoting.dart';
+import 'ssh_exec_queue.dart';
+import 'ssh_service.dart';
+import 'windows_remote_powershell.dart';
+
+const _readyMarker = '__flutty_agent_list_ready__';
+
+/// How many commands run at once on the host.
+const _parallelCommands = 4;
+
+/// How long a host may take for its first answer. A connection that gives none
+/// runs every command on its own from then on.
+const _firstAnswerTimeout = Duration(seconds: 5);
+
+/// How long an unused channel stays open for the next command of an agent
+/// whose last answer is being read.
+const _idleGrace = Duration(milliseconds: 100);
+
+/// How long the channel, which holds a place in the exec queue, stays open at
+/// most.
+const _maxOpenTime = Duration(minutes: 1);
+
+/// How long the host may take to send what stalled commands wrote so far.
+const _partialAnswerTimeout = Duration(seconds: 1);
+
+/// The longest command line. Dropbear refuses one of more than 9,000 bytes.
+const _maxCommandLineLength = 8000;
+
+/// Runs commands on a POSIX host, each a `__flutty_run` line: the [first] ones
+/// at once, and then what it reads from stdin up to each `__flutty_end`.
+///
+/// A command runs in the login shell, as it does in a channel of its own, and
+/// writes to a file, because others run beside it. The first pipe holds a line
+/// for each command that may still start, the second one for the right to send
+/// an answer.
+///
+/// When stdin ends, the folder goes, and with it every `__flutty_run` that waits
+/// for a pipe: a line in each pipe wakes them one after another. Commands that
+/// still run go too, with the process group that sshd made for this channel.
+String _posixHostCommand(String first) =>
+    'exec sh -c ${shellEscapePosix('''
+exec 2>/dev/null
+umask 077
+__flutty_dir=\$(mktemp -d) || exit 1
+trap '
+set -- "\$__flutty_dir"/[0-9]*
+rm -rf "\$__flutty_dir" || rm -rf "\$__flutty_dir"
+echo >&4
+echo >&5
+[ "\$1" = "\$__flutty_dir/[0-9]*" ] || kill -s KILL -- "-\$\$"
+' EXIT
+trap exit HUP TERM PIPE
+mkfifo "\$__flutty_dir/turns" "\$__flutty_dir/output" || exit 1
+exec 4<>"\$__flutty_dir/turns" 5<>"\$__flutty_dir/output"
+__flutty_take() {
+  read -r __flutty_line <&"\$1"
+  [ -d "\$__flutty_dir" ] || { echo >&"\$1"; exit; }
+}
+__flutty_send() {
+  __flutty_take 5
+  __flutty_size=\$((\$(wc -c <"\$__flutty_dir/\$1")))
+  printf '%s %s\\n' "\$1" "\$__flutty_size"
+  [ "\$__flutty_size" = 0 ] ||
+    dd if="\$__flutty_dir/\$1" bs="\$__flutty_size" count=1
+  echo >&5
+}
+__flutty_run() {
+  : >"\$__flutty_dir/\$1"
+  __flutty_take 4
+  "\${SHELL:-sh}" -c "\$2" >"\$__flutty_dir/\$1" </dev/null 4>&- 5>&-
+  __flutty_send "\$1"
+  rm -f "\$__flutty_dir/\$1"
+  echo >&4
+}
+printf '${r'\n' * _parallelCommands}' >&4
+echo >&5
+printf '\\n%s\\n' $_readyMarker
+${first}__flutty_text=
+while IFS= read -r __flutty_line; do
+  if [ "\$__flutty_line" = __flutty_end ]; then
+    eval "\$__flutty_text"
+    __flutty_text=
+  else
+    __flutty_text="\$__flutty_text\$__flutty_line
+"
+  fi
+done
+''')}';
+
+/// Runs the scripts it reads from stdin on a Windows host, each a line with a
+/// number and the script in base64, and sends a frame for each.
+///
+/// A runspace pool keeps a script that hangs or fails from holding back the
+/// others. Scripts write to `$__flSink` instead of the process's stdout.
+/// PowerShell ends when stdin does, whatever still runs. An error of this
+/// script itself, as in constrained language mode, comes before the ready
+/// marker.
+///
+/// Only `$input` reads stdin reliably: PowerShell itself reads it for that
+/// variable, and behind sshd a second reader then waits forever.
+@visibleForTesting
+const windowsAgentListHostScript =
+    '''
+\$ErrorActionPreference='Stop'
+\$ProgressPreference='SilentlyContinue'
+\$out=[Console]::OpenStandardOutput()
+\$pool=[RunspaceFactory]::CreateRunspacePool(1,$_parallelCommands)
+\$pool.Open()
+\$work={
+  param(\$id,\$script,\$out)
+  \$ProgressPreference='SilentlyContinue'
+  \$__flSink=New-Object IO.MemoryStream
+  \$size='-'
+  try{
+    \$run=[ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\$script)))
+    [void](& \$run)
+    \$size=\$__flSink.Length
+  }catch{}
+  \$head=[Text.Encoding]::ASCII.GetBytes("\$id \$size`n")
+  [Threading.Monitor]::Enter(\$out)
+  try{
+    \$out.Write(\$head,0,\$head.Length)
+    if(\$size -ne '-'){\$__flSink.WriteTo(\$out)}
+    \$out.Flush()
+  }finally{[Threading.Monitor]::Exit(\$out)}
+}
+\$ready=[Text.Encoding]::ASCII.GetBytes("`n$_readyMarker`n")
+\$out.Write(\$ready,0,\$ready.Length)
+\$out.Flush()
+\$input|ForEach-Object{
+  \$id,\$script=\$_.Split(' ')
+  \$job=[PowerShell]::Create()
+  \$job.RunspacePool=\$pool
+  [void]\$job.AddScript(\$work.ToString()).AddArgument(\$id).AddArgument(\$script).AddArgument(\$out)
+  [void]\$job.BeginInvoke()
+}
+''';
+
+/// Splits the host's stdout into frames: a command's number, and its output or
+/// null when the host could not run it. What a login script prints before the
+/// ready marker is skipped.
+@visibleForTesting
+StreamTransformer<Uint8List, ({int id, String? output})> agentListFrames() {
+  final line = BytesBuilder();
+  final body = BytesBuilder();
+  var ready = false;
+  var bodyId = -1;
+  var bodyLeft = 0;
+  return StreamTransformer.fromHandlers(
+    handleData: (chunk, sink) {
+      var start = 0;
+      while (start < chunk.length) {
+        if (bodyLeft > 0) {
+          final end = math.min(start + bodyLeft, chunk.length);
+          body.add(chunk.sublist(start, end));
+          bodyLeft -= end - start;
+          start = end;
+        } else {
+          final newline = chunk.indexOf(10, start);
+          if (newline < 0) {
+            line.add(chunk.sublist(start));
+            return;
+          }
+          line.add(chunk.sublist(start, newline));
+          start = newline + 1;
+          final text = latin1.decode(line.takeBytes()).trim();
+          if (!ready) {
+            ready = text == _readyMarker;
+            continue;
+          }
+          final header = _frameHeader.firstMatch(text);
+          if (header == null) {
+            sink
+              ..addError(const FormatException('Not an answer to a command'))
+              ..close();
+            return;
+          }
+          bodyId = int.parse(header[1]!);
+          if (header[2] == '-') {
+            sink.add((id: bodyId, output: null));
+            continue;
+          }
+          bodyLeft = int.parse(header[2]!);
+        }
+        if (bodyLeft == 0) {
+          sink.add((
+            id: bodyId,
+            output: utf8.decode(body.takeBytes(), allowMalformed: true),
+          ));
+        }
+      }
+    },
+  );
+}
+
+final _frameHeader = RegExp(r'^(\d+) (\d+|-)$');
+
+/// What a command wrote, and whether it stalled before it was done.
+typedef AgentListAnswer = ({String output, bool timedOut});
+
+/// Runs the commands that list agents' sessions through one SSH channel, side
+/// by side.
+///
+/// On their own they wait for each other: only one low-priority command runs
+/// on a connection, and each costs two round trips, and on Windows the start
+/// of a PowerShell. This is one such low-priority job. It opens for the first
+/// command, takes more while it is open, and closes when no agent has another.
+///
+/// Whatever goes wrong, such as a host without `mktemp` or an answer that does
+/// not parse, [run] returns null, the caller runs that command on its own, and
+/// the connection does not try this again.
+class AgentListCommandChannel {
+  /// Creates a channel for one list on [_session]. Nothing opens before [run].
+  ///
+  /// Commands that stay silent for [answerTimeout] end with what they wrote.
+  AgentListCommandChannel(this._session, {required Duration answerTimeout})
+    : _answerTimeout = answerTimeout;
+
+  static final _refused = Expando<bool>();
+
+  final SshSession _session;
+  final Duration _answerTimeout;
+  final _waiting = <int, ({String line, Completer<AgentListAnswer?> answer})>{};
+  var _nextId = 0;
+  var _requested = false;
+
+  // The open channel.
+  SSHSession? _exec;
+  Completer<void>? _ended;
+  Timer? _timer;
+  var _answered = 0;
+  var _stalled = false;
+
+  /// Runs every later command on this connection on its own.
+  void refuse() => _refused[_session] = true;
+
+  /// Runs [command], a POSIX command or on a Windows host a script made by
+  /// [powerShellUtf8OutputScript], and returns its output, or null when the
+  /// caller has to run it on its own.
+  Future<AgentListAnswer?> run(String command) {
+    final ending = _exec != null && _stalled;
+    if (ending || (_refused[_session] ?? false)) return Future.value();
+    final id = _nextId++;
+    final line = _session.remoteIsWindows
+        ? _windowsLine(id, command)
+        : '__flutty_run $id ${shellEscapePosix(command)} &\n';
+    final answer = Completer<AgentListAnswer?>();
+    _waiting[id] = (line: line, answer: answer);
+    if (_exec case final exec?) {
+      _send(exec, line);
+      _restartTimer();
+    } else if (!_requested) {
+      _requested = true;
+      _session
+          .runQueuedExec(_serve, priority: SshExecPriority.low)
+          .catchError((Object _) => _end(null))
+          .ignore();
+    }
+    return answer.future;
+  }
+
+  static String _windowsLine(int id, String script) {
+    final redirected = script.replaceAll(
+      powerShellStandardOutput,
+      r'$__flSink',
+    );
+    return '$id ${base64.encode(utf8.encode(redirected))}\n';
+  }
+
+  Future<void> _serve() async {
+    final String host;
+    final started = <int>{};
+    if (_session.remoteIsWindows) {
+      host = buildWindowsPowerShellCommand(windowsAgentListHostScript);
+    } else {
+      // The commands that the other agents ask for at this moment go along with
+      // the command line, which saves them a round trip.
+      await Future<void>.delayed(Duration.zero);
+      var first = '';
+      for (final MapEntry(key: id, value: command) in _waiting.entries) {
+        final more = '$first${command.line}';
+        if (utf8.encode(_posixHostCommand(more)).length <=
+            _maxCommandLineLength) {
+          first = more;
+          started.add(id);
+        }
+      }
+      host = _posixHostCommand(first);
+    }
+    final exec = await openSshExec(_session.execute(host), _firstAnswerTimeout);
+    exec.stderr.drain<void>().ignore();
+    final ended = _ended = Completer<void>();
+    final limit = Timer(_maxOpenTime, () => _end(exec));
+    _answered = 0;
+    _stalled = false;
+    _exec = exec;
+    final frames = exec.stdout
+        .map((chunk) {
+          _restartTimer();
+          return chunk;
+        })
+        .transform(agentListFrames())
+        .listen(
+          (frame) => _onFrame(exec, frame.id, frame.output),
+          onError: (Object _) => _end(exec),
+          onDone: () => _end(exec),
+          cancelOnError: true,
+        );
+    for (final id in [..._waiting.keys]) {
+      if (started.contains(id)) continue;
+      if (_waiting[id]?.line case final line?) _send(exec, line);
+    }
+    _restartTimer();
+    await ended.future;
+    limit.cancel();
+    frames.cancel().ignore();
+  }
+
+  void _send(SSHSession exec, String lines) {
+    try {
+      exec.write(
+        utf8.encode(
+          _session.remoteIsWindows ? lines : '${lines}__flutty_end\n',
+        ),
+      );
+    } on Object {
+      // The host closed the channel a moment ago.
+      _end(exec);
+    }
+  }
+
+  void _onFrame(SSHSession exec, int id, String? output) {
+    _answered++;
+    _waiting
+        .remove(id)
+        ?.answer
+        .complete(output == null ? null : (output: output, timedOut: _stalled));
+    if (output == null) refuse();
+    if (_stalled && _waiting.isEmpty) return _end(exec);
+    _restartTimer();
+  }
+
+  void _restartTimer() {
+    final exec = _exec;
+    if (exec == null || _stalled) return;
+    _timer?.cancel();
+    _timer = _waiting.isEmpty
+        ? Timer(_idleGrace, () => _end(exec))
+        : Timer(
+            _answered == 0 ? _firstAnswerTimeout : _answerTimeout,
+            () => _onSilence(exec),
+          );
+  }
+
+  /// Ends the commands that hang, as the timeout of a command on its own does.
+  void _onSilence(SSHSession exec) {
+    // With more than these, some wait for others and never ran.
+    _stalled = _answered > 0 && _waiting.length <= _parallelCommands;
+    if (!_stalled || _session.remoteIsWindows) return _end(exec);
+    _timer = Timer(_partialAnswerTimeout, () => _end(exec));
+    _send(exec, [for (final id in _waiting.keys) '__flutty_send $id\n'].join());
+  }
+
+  /// Closes the channel [exec], or gives up on opening one when it is null.
+  /// A later command opens a new channel.
+  void _end(SSHSession? exec) {
+    if (!identical(exec, _exec)) return;
+    _timer?.cancel();
+    _exec = null;
+    _requested = false;
+    final left = [..._waiting.values];
+    _waiting.clear();
+    if (left.isNotEmpty && !_stalled) refuse();
+    if (exec != null) {
+      closeAbandonedSshExec(
+        exec,
+        grace: left.isEmpty && !_stalled
+            ? abandonedSshExecCloseGrace
+            : Duration.zero,
+      ).ignore();
+    }
+    DiagnosticsLogService.instance.debug(
+      'agent_discovery',
+      'list_channel_closed',
+      fields: {
+        'connectionId': _session.connectionId,
+        'answered': _answered,
+        'unanswered': left.length,
+        'stalled': _stalled,
+      },
+    );
+    for (final command in left) {
+      command.answer.complete(_stalled ? (output: '', timedOut: true) : null);
+    }
+    _ended?.complete();
+    _ended = null;
+  }
+}
