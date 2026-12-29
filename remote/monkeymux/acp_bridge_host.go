@@ -514,15 +514,76 @@ func (b *acpBridge) waitHostIdleWithGate(
 
 var errAcpHostPromptAborted = errors.New("host prompt aborted before send")
 
+func stricterAcpPermissionPolicy(a, b string) string {
+	a = normalizeAcpPermissionPolicy(a)
+	b = normalizeAcpPermissionPolicy(b)
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	if acpPermissionPolicyRank(b) < acpPermissionPolicyRank(a) {
+		return b
+	}
+	return a
+}
+
+func (b *acpBridge) childRetainedPermissionPolicyLocked(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	index, ok := b.childIndex[sessionID]
+	if !ok || index < 0 || index >= len(b.childAssociations) {
+		return ""
+	}
+	meta, ok := parseAcpChildMonkeySSHMeta(b.childAssociations[index].Update.Meta)
+	if !ok {
+		return ""
+	}
+	return normalizeAcpPermissionPolicy(meta.PermissionPolicy)
+}
+
+func parseAcpRequestPermissionPolicy(requestParams json.RawMessage) string {
+	if len(requestParams) == 0 {
+		return ""
+	}
+	var params struct {
+		Meta json.RawMessage `json:"_meta"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil || len(params.Meta) == 0 {
+		return ""
+	}
+	meta, ok := parseAcpChildMonkeySSHMeta(params.Meta)
+	if !ok {
+		return ""
+	}
+	return normalizeAcpPermissionPolicy(meta.PermissionPolicy)
+}
+
 func (b *acpBridge) hostAutoApproveForSessionLocked(sessionID string) bool {
+	return b.hostPermissionPolicyForSessionLocked(sessionID) == acpPermissionPolicyYolo
+}
+
+func (b *acpBridge) hostPermissionPolicyForSessionLocked(sessionID string) string {
 	seen := map[string]bool{}
+	resolved := ""
+	hasExplicit := false
 	for current := sessionID; current != "" && !seen[current]; {
 		seen[current] = true
-		// Honor the nearest explicit per-session override (such as a downgraded
-		// handoff child's auto_approve: false) before inheriting from ancestors
-		// or the bridge default.
-		if enabled, ok := b.hostAutoApproveBySession[current]; ok {
-			return enabled
+		if policy, ok := b.hostPermissionPolicyBySession[current]; ok && policy != "" {
+			resolved = stricterAcpPermissionPolicy(resolved, policy)
+			hasExplicit = true
+		} else if enabled, ok := b.hostAutoApproveBySession[current]; ok {
+			if enabled {
+				resolved = stricterAcpPermissionPolicy(resolved, acpPermissionPolicyYolo)
+			} else {
+				resolved = stricterAcpPermissionPolicy(resolved, acpPermissionPolicyAsk)
+			}
+			hasExplicit = true
+		}
+		if childPolicy := b.childRetainedPermissionPolicyLocked(current); childPolicy != "" {
+			resolved = stricterAcpPermissionPolicy(resolved, childPolicy)
 		}
 		// A child a rewind removed keeps to what its parent's chat allows.
 		parent := b.childParentLocked(current)
@@ -531,35 +592,14 @@ func (b *acpBridge) hostAutoApproveForSessionLocked(sessionID string) bool {
 		}
 		current = parent
 	}
-	return b.hostAutoApprove
-}
-
-func (b *acpBridge) hostPermissionPolicyForSessionLocked(sessionID string) string {
-	seen := map[string]bool{}
-	for current := sessionID; current != "" && !seen[current]; {
-		seen[current] = true
-		if policy, ok := b.hostPermissionPolicyBySession[current]; ok && policy != "" {
-			return policy
-		}
-		if enabled, ok := b.hostAutoApproveBySession[current]; ok {
-			if enabled {
-				return acpPermissionPolicyYolo
-			}
-			return acpPermissionPolicyAsk
-		}
-		parent := b.childParentLocked(current)
-		if parent == "" {
-			parent = b.rootSessionIDLocked(current)
-		}
-		current = parent
+	bridgePolicy := normalizeAcpPermissionPolicy(b.hostPermissionPolicy)
+	if bridgePolicy == "" && b.hostAutoApprove {
+		bridgePolicy = acpPermissionPolicyYolo
 	}
-	if b.hostPermissionPolicy != "" {
-		return b.hostPermissionPolicy
+	if !hasExplicit || !b.hostSessionScopedPolicy {
+		resolved = stricterAcpPermissionPolicy(resolved, bridgePolicy)
 	}
-	if b.hostAutoApprove {
-		return acpPermissionPolicyYolo
-	}
-	return ""
+	return resolved
 }
 
 func (b *acpBridge) hostReadOnlyAutoApproveReadsForSessionLocked(sessionID string) bool {
@@ -807,7 +847,10 @@ func (b *acpBridge) acpIsReadOnlyPermissionRequestLocked(sessionID string, reque
 }
 
 func (b *acpBridge) hostPermissionDecisionForSessionLocked(sessionID string, requestParams json.RawMessage) acpHostPermissionDecision {
-	policy := b.hostPermissionPolicyForSessionLocked(sessionID)
+	policy := stricterAcpPermissionPolicy(
+		b.hostPermissionPolicyForSessionLocked(sessionID),
+		parseAcpRequestPermissionPolicy(requestParams),
+	)
 	if policy == acpPermissionPolicyReadOnly {
 		if acpIsInteractionPermission(requestParams) {
 			return acpHostPermissionRelay
@@ -820,7 +863,7 @@ func (b *acpBridge) hostPermissionDecisionForSessionLocked(sessionID string, req
 		}
 		return acpHostPermissionDeny
 	}
-	if b.hostAutoApproveForSessionLocked(sessionID) {
+	if policy == acpPermissionPolicyYolo {
 		return acpHostPermissionApprove
 	}
 	return acpHostPermissionRelay

@@ -90,6 +90,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		PaneTitle:                  window.paneTitle,
 		AgentTool:                  window.agentToolLocked(),
 		AgentToolConfirmed:         window.agentToolConfirmedLocked(),
+		AgentReadOnly:              window.agentReadOnly,
 		AgentSessionID:             window.agentSessionID,
 		AgentSessionDir:            window.agentSessionDir,
 		AgentSessionPath:           window.agentSessionPath,
@@ -281,7 +282,9 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	}
 
 	options := createWindowOptionsForRestore(target, startInYoloMode)
-	options.agentYolo = options.agentYolo || startInYoloMode
+	if !options.agentReadOnly {
+		options.agentYolo = options.agentYolo || startInYoloMode
+	}
 
 	s.attachMu.Lock()
 	s.mu.Lock()
@@ -334,7 +337,9 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	if err != nil && options.programResume != nil {
 		target.ProgramResume = nil
 		options = createWindowOptionsForRestore(target, startInYoloMode)
-		options.agentYolo = options.agentYolo || startInYoloMode
+		if !options.agentReadOnly {
+			options.agentYolo = options.agentYolo || startInYoloMode
+		}
 		options.replaceOrder = oldOrder
 		options.activateOnlyIfNoActive = true
 		newWindow, err = s.createWindow(options)

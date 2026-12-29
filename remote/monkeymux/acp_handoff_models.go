@@ -1095,6 +1095,23 @@ func (t *handoffTask) recordAppliedPermissionPolicyLocked(policy string) {
 	}
 }
 
+// recordedHandoffAppliedPolicy caps an already-validated safe option's
+// recorded policy to readOnly when applied under a readOnly policy (for
+// example selecting mode "plan" or approval_policy "on-request", which
+// classify as "ask" for general inference yet are valid read-only choices).
+// Genuinely permissive choices (autoAcceptEdits, yolo) are never reduced.
+func recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy string) string {
+	requestedPolicy = normalizeAcpPermissionPolicy(requestedPolicy)
+	if requestedPolicy == "" {
+		return ""
+	}
+	if normalizeAcpPermissionPolicy(allowedPolicy) == acpPermissionPolicyReadOnly &&
+		acpPermissionPolicyRank(requestedPolicy) <= acpPermissionPolicyRank(acpPermissionPolicyAsk) {
+		return acpPermissionPolicyReadOnly
+	}
+	return requestedPolicy
+}
+
 func (s *handoffBridgeState) applyHandoffModeOption(
 	ctx context.Context,
 	task *handoffTask,
@@ -1126,11 +1143,11 @@ func (s *handoffBridgeState) applyHandoffModeOption(
 	if targetID == spec.current {
 		return ""
 	}
-	if requestedPolicy != "" {
+	if recorded := recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy); recorded != "" {
 		// Record the in-flight grant before sending the RPC so a concurrent
 		// parent permission downgrade stops this child even if the RPC lands.
 		s.mu.Lock()
-		task.recordAppliedPermissionPolicyLocked(requestedPolicy)
+		task.recordAppliedPermissionPolicyLocked(recorded)
 		s.mu.Unlock()
 	}
 	if spec.optionID != "" {
@@ -1373,6 +1390,7 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 		if len(liveOpts.configOptions) == 0 {
 			switch v := val.(type) {
 			case bool:
+				requestedPolicy := ""
 				if isHandoffPermissionConfigID(key) {
 					temp := handoffConfigOption{
 						id:          key,
@@ -1380,32 +1398,39 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 						currentBool: v,
 						hasBool:     true,
 					}
+					requestedPolicy = classifyHandoffPermissionOptionValue(temp, v)
 					if handoffConfigOptionValueExceedsPolicy(temp, v, allowedPolicy) {
 						return fmt.Sprintf("Cannot set %s config option %q to %t because it exceeds the task's permission policy.",
 							label, handoffClip(key, handoffMaxModelLabelClip), v)
 					}
+				}
+				if recorded := recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy); recorded != "" {
+					s.mu.Lock()
+					task.recordAppliedPermissionPolicyLocked(recorded)
+					s.mu.Unlock()
 				}
 				if problem := s.applyHandoffBoolConfigOption(ctx, task, child, label, session,
 					handoffConfigOption{id: key, kind: "boolean"}, v, beforeConfigSeq); problem != "" {
 					return problem
 				}
 			case string:
+				requestedPolicy := ""
 				if strings.EqualFold(key, "mode") {
 					if handoffModeValueExceedsPolicy(handoffSelectSpec{optionID: key}, v, allowedPolicy) {
 						return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
 							label, handoffClip(key, handoffMaxModelLabelClip), handoffClip(v, handoffMaxModelLabelClip))
 					}
+					requestedPolicy = classifyHandoffPermissionChoice(v, "", false, true)
 				} else if isHandoffPermissionConfigID(key) {
+					requestedPolicy = classifyHandoffPermissionChoice(v, "", true, true)
 					if allowedPolicy == acpPermissionPolicyReadOnly {
 						if !isHandoffChoiceReadOnly(v, "", false) {
-							requestedPolicy := classifyHandoffPermissionChoice(v, "", true, true)
 							if acpPermissionPolicyRank(requestedPolicy) > acpPermissionPolicyRank(acpPermissionPolicyAsk) {
 								return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
 									label, handoffClip(key, handoffMaxModelLabelClip), handoffClip(v, handoffMaxModelLabelClip))
 							}
 						}
 					} else {
-						requestedPolicy := classifyHandoffPermissionChoice(v, "", true, true)
 						if acpPermissionPolicyRank(requestedPolicy) > acpPermissionPolicyRank(allowedPolicy) {
 							return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
 								label, handoffClip(key, handoffMaxModelLabelClip), handoffClip(v, handoffMaxModelLabelClip))
@@ -1415,6 +1440,11 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 					!isHandoffChoiceReadOnly(v, "", false) {
 					return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
 						label, handoffClip(key, handoffMaxModelLabelClip), handoffClip(v, handoffMaxModelLabelClip))
+				}
+				if recorded := recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy); recorded != "" {
+					s.mu.Lock()
+					task.recordAppliedPermissionPolicyLocked(recorded)
+					s.mu.Unlock()
 				}
 				if problem := s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
 					fmt.Sprintf("config option %q", key), handoffSelectSpec{optionID: key}, v, beforeConfigSeq, 0); problem != "" {
@@ -1454,9 +1484,9 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 			if opt.hasBool && opt.currentBool == bVal {
 				continue
 			}
-			if requestedPolicy != "" {
+			if recorded := recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy); recorded != "" {
 				s.mu.Lock()
-				task.recordAppliedPermissionPolicyLocked(requestedPolicy)
+				task.recordAppliedPermissionPolicyLocked(recorded)
 				s.mu.Unlock()
 			}
 			if problem := s.applyHandoffBoolConfigOption(ctx, task, child, label, session, *opt, bVal, beforeConfigSeq); problem != "" {
@@ -1490,9 +1520,9 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 			if targetID == spec.current {
 				continue
 			}
-			if requestedPolicy != "" {
+			if recorded := recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy); recorded != "" {
 				s.mu.Lock()
-				task.recordAppliedPermissionPolicyLocked(requestedPolicy)
+				task.recordAppliedPermissionPolicyLocked(recorded)
 				s.mu.Unlock()
 			}
 			if problem := s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,

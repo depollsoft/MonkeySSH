@@ -2068,6 +2068,112 @@ func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
 			t.Fatal("unaffected session s2 should not fail closed from s1 tombstone overflow")
 		}
 	})
+
+	t.Run("native child meta and request meta permissionPolicy override YOLO root", func(t *testing.T) {
+		bridge, lines, _ := newMcpUiTestBridge(t)
+		bridge.mu.Lock()
+		bridge.hostSessionScopedPolicy = true
+		bridge.hostAutoApproveBySession = map[string]bool{"root-1": true}
+		bridge.hostPermissionPolicyBySession = map[string]string{"root-1": acpPermissionPolicyYolo}
+		bridge.mu.Unlock()
+
+		// Announce a native child with _meta.monkeyssh.permissionPolicy = "readOnly",
+		// plus a grandchild underneath it without its own meta.
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root-1","update":{"sessionUpdate":"subagent_update","sessionId":"child-ro","_meta":{"monkeyssh":{"permissionPolicy":"readOnly"}}}}}`), "", nil) {
+			t.Fatal("publish child-ro subagent_update failed")
+		}
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-ro","update":{"sessionUpdate":"subagent_update","sessionId":"grandchild-ro"}}}`), "", nil) {
+			t.Fatal("publish grandchild-ro subagent_update failed")
+		}
+
+		bridge.mu.Lock()
+		childPolicy := bridge.hostPermissionPolicyForSessionLocked("child-ro")
+		childAutoApprove := bridge.hostAutoApproveForSessionLocked("child-ro")
+		grandchildPolicy := bridge.hostPermissionPolicyForSessionLocked("grandchild-ro")
+		bridge.mu.Unlock()
+		if childPolicy != acpPermissionPolicyReadOnly || childAutoApprove {
+			t.Fatalf("child-ro policy=%q autoApprove=%v, want readOnly/false", childPolicy, childAutoApprove)
+		}
+		if grandchildPolicy != acpPermissionPolicyReadOnly {
+			t.Fatalf("grandchild-ro policy=%q, want readOnly", grandchildPolicy)
+		}
+
+		// Detached edit permission on child-ro must be auto-denied, not auto-approved.
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"child-ro-edit","method":"session/request_permission","params":{"sessionId":"child-ro","toolCall":{"toolCallId":"tc-1","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`), "", nil) {
+			t.Fatal("publish child-ro edit permission failed")
+		}
+		got := waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(got, `"id":"child-ro-edit"`) || !strings.Contains(got, `"optionId":"reject"`) {
+			t.Fatalf("child-ro edit reply = %s, want reject", got)
+		}
+
+		// Request-level _meta.monkeyssh.permissionPolicy = "readOnly" on YOLO root auto-denies edits.
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"req-ro-edit","method":"session/request_permission","params":{"sessionId":"root-1","_meta":{"monkeyssh":{"permissionPolicy":"readOnly"}},"toolCall":{"toolCallId":"tc-2","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`), "", nil) {
+			t.Fatal("publish req-ro-edit failed")
+		}
+		got = waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(got, `"id":"req-ro-edit"`) || !strings.Contains(got, `"optionId":"reject"`) {
+			t.Fatalf("req-ro-edit reply = %s, want reject", got)
+		}
+
+		// Request-level _meta.monkeyssh.permissionPolicy = "ask" on YOLO root relays instead of auto-approving.
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"req-ask-edit","method":"session/request_permission","params":{"sessionId":"root-1","_meta":{"monkeyssh":{"permissionPolicy":"ask"}},"toolCall":{"toolCallId":"tc-3","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`), "", nil) {
+			t.Fatal("publish req-ask-edit failed")
+		}
+		select {
+		case unexpected := <-lines:
+			t.Fatalf("req-ask-edit should relay, not auto-answer: %s", unexpected)
+		case <-time.After(100 * time.Millisecond):
+		}
+		if snap := bridge.snapshot(); snap.PendingRequest != 1 {
+			t.Fatalf("pendingRequest after req-ask-edit = %d, want 1", snap.PendingRequest)
+		}
+	})
+
+	t.Run("read_only task explicitly selecting mode plan and safe permission config is not cancelled pre-prompt", func(t *testing.T) {
+		if got := recordedHandoffAppliedPolicy(acpPermissionPolicyAsk, acpPermissionPolicyReadOnly); got != acpPermissionPolicyReadOnly {
+			t.Fatalf("recordedHandoffAppliedPolicy(ask, readOnly) = %q, want readOnly", got)
+		}
+		if got := recordedHandoffAppliedPolicy(acpPermissionPolicyYolo, acpPermissionPolicyYolo); got != acpPermissionPolicyYolo {
+			t.Fatalf("recordedHandoffAppliedPolicy(yolo, yolo) = %q, want yolo", got)
+		}
+		if got := recordedHandoffAppliedPolicy(acpPermissionPolicyAutoAcceptEdits, acpPermissionPolicyAutoAcceptEdits); got != acpPermissionPolicyAutoAcceptEdits {
+			t.Fatalf("recordedHandoffAppliedPolicy(autoAcceptEdits, autoAcceptEdits) = %q, want autoAcceptEdits", got)
+		}
+
+		child := newHandoffTestAgent(t, "Explicit plan succeeded.")
+		child.newSessionResult = `{
+			"sessionId":"child-1",
+			"configOptions":[
+				{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[
+					{"value":"default","name":"Default"},
+					{"value":"plan","name":"Plan"},
+					{"value":"bypassPermissions","name":"Bypass Permissions"}
+				]},
+				{"id":"approval_policy","name":"Approval","category":"permissions","type":"select","currentValue":"yolo","options":[
+					{"value":"on-request","name":"Ask"},
+					{"value":"yolo","name":"YOLO"}
+				]}
+			]
+		}`
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			if method == "session/set_config_option" {
+				var req struct {
+					ConfigID string `json:"configId"`
+					Value    any    `json:"value"`
+				}
+				_ = json.Unmarshal(params, &req)
+				return fmt.Sprintf(`{"configOptions":[{"id":%q,"currentValue":%s}]}`,
+					req.ConfigID, mustMarshalJSON(t, req.Value)), ""
+			}
+			return "{}", ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Review","summary":"Review","read_only":true,"mode":"plan","config_options":{"approval_policy":"on-request"},"wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Explicit plan succeeded.") {
+			t.Fatalf("explicit read_only mode=plan delegate_task = %q (err=%v)", text, isErr)
+		}
+	})
 }
 
 func sendChildPermissionAndReadOutcome(

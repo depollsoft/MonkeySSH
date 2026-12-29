@@ -1333,22 +1333,28 @@ func (c *orchestratorClient) createSessionWithInitialWindow(
 	return created, resolvedSession, windows, nil
 }
 
-func (c *orchestratorClient) callerParentPermissionPolicy(ctx context.Context) (string, bool) {
+func (c *orchestratorClient) callerParentPermissionPolicy(ctx context.Context) (string, bool, error) {
 	if c.bridgeID != "" {
 		meta, err := acpBridgeTranscriptWithRequest(ctx, c.bridgeID, acpOrchestratorTranscriptRequest{
 			MetadataOnly: true,
 			SessionScope: c.sessionScope,
 		})
 		if err != nil {
-			return acpPermissionPolicyAsk, false
+			return "", false, fmt.Errorf("failed to resolve caller ACP session permissions: %w", err)
 		}
 		bridgePolicy := normalizeAcpPermissionPolicy(meta.Bridge.PermissionPolicy)
 		policy := effectiveOrchestratorPermissionPolicy(bridgePolicy, meta.Options)
-		return policy, policy == acpPermissionPolicyYolo
+		return policy, policy == acpPermissionPolicyYolo, nil
+	}
+	if c.windowID == "" && c.windowToken == "" {
+		return acpPermissionPolicyAsk, false, nil
 	}
 	_, windows, callerID, err := c.fetchWindows(ctx, "")
-	if err != nil || callerID == "" {
-		return acpPermissionPolicyAsk, false
+	if err != nil {
+		return "", false, fmt.Errorf("failed to resolve caller window permissions: %w", err)
+	}
+	if callerID == "" {
+		return "", false, errors.New("failed to resolve caller window for permission inheritance")
 	}
 	for _, w := range windows {
 		if w.ID != callerID {
@@ -1357,35 +1363,36 @@ func (c *orchestratorClient) callerParentPermissionPolicy(ctx context.Context) (
 		if w.NativeAcpBridgeID != "" {
 			meta, err := acpBridgeTranscriptWithRequest(ctx, w.NativeAcpBridgeID, acpOrchestratorTranscriptRequest{
 				MetadataOnly: true,
+				SessionScope: c.sessionScope,
 			})
 			if err != nil {
-				return acpPermissionPolicyAsk, false
+				return "", false, fmt.Errorf("failed to resolve caller ACP session permissions: %w", err)
 			}
 			bridgePolicy := normalizeAcpPermissionPolicy(meta.Bridge.PermissionPolicy)
 			policy := effectiveOrchestratorPermissionPolicy(bridgePolicy, meta.Options)
-			return policy, policy == acpPermissionPolicyYolo
+			return policy, policy == acpPermissionPolicyYolo, nil
 		}
 		if w.AgentReadOnly {
-			return acpPermissionPolicyReadOnly, false
+			return acpPermissionPolicyReadOnly, false, nil
 		}
 		if w.AgentYolo {
-			return acpPermissionPolicyYolo, true
+			return acpPermissionPolicyYolo, true, nil
 		}
 		if w.PanePid > 0 {
 			tool := firstNonEmptyString(w.AgentTool, agentToolFromCommandName(w.CurrentCommand))
 			if tool != "" {
 				argv := processCommandLine(w.PanePid)
 				if isCommandLineYoloForAgent(tool, "", argv, nil) {
-					return acpPermissionPolicyYolo, true
+					return acpPermissionPolicyYolo, true, nil
 				}
 				if isCommandLineReadOnlyForAgent(tool, "", argv, nil) {
-					return acpPermissionPolicyReadOnly, false
+					return acpPermissionPolicyReadOnly, false, nil
 				}
 			}
 		}
-		return acpPermissionPolicyAsk, false
+		return acpPermissionPolicyAsk, false, nil
 	}
-	return acpPermissionPolicyAsk, false
+	return "", false, errors.New("failed to resolve caller window for permission inheritance")
 }
 
 type orchestratorResolvedPermissions struct {
@@ -1407,7 +1414,10 @@ func (c *orchestratorClient) resolveChildLaunchPermissions(
 	if requestedReadOnly != nil && *requestedReadOnly && requestedYolo != nil && *requestedYolo {
 		return orchestratorResolvedPermissions{}, errors.New("cannot combine `read_only: true` with `yolo: true`")
 	}
-	parentPolicy, parentYolo := c.callerParentPermissionPolicy(ctx)
+	parentPolicy, parentYolo, err := c.callerParentPermissionPolicy(ctx)
+	if err != nil {
+		return orchestratorResolvedPermissions{}, err
+	}
 	if parentPolicy == acpPermissionPolicyReadOnly {
 		if !hasAgent {
 			return orchestratorResolvedPermissions{}, errors.New("cannot open a shell or arbitrary command window from a read-only session")

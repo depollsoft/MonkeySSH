@@ -2534,6 +2534,61 @@ void main() {
         manager.state.byKeyValue(key.value)!.permissionPolicy,
         AcpPermissionPolicy.ask,
       );
+
+      // Legacy effort modes (`low`/`medium`/`high`) must also preserve readOnly
+      // even when a dedicated approval_policy=ask option is present.
+      final effortConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'ro-effort-s1',
+                'configOptions': [
+                  ..._defaultConfigOptions,
+                  {
+                    'id': 'approval_policy',
+                    'name': 'Approval',
+                    'category': 'permissions',
+                    'type': 'select',
+                    'currentValue': 'ask',
+                    'options': [
+                      {'value': 'ask', 'name': 'Ask'},
+                      {'value': 'yolo', 'name': 'YOLO'},
+                    ],
+                  },
+                ],
+                'modes': {
+                  'currentModeId': 'medium',
+                  'availableModes': [
+                    {'id': 'low', 'name': 'Low'},
+                    {'id': 'medium', 'name': 'Medium'},
+                    {'id': 'high', 'name': 'High'},
+                  ],
+                },
+              });
+              return true;
+            }
+            if (method == 'session/set_mode') {
+              transport.reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final effortManager = buildManager(effortConnector);
+      final effortKey = await startNew(effortManager);
+      await effortManager.setPermissionPolicy(
+        effortKey,
+        AcpPermissionPolicy.readOnly,
+      );
+      await effortManager.setMode(effortKey, 'high');
+      expect(
+        effortManager.state.byKeyValue(effortKey.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
     });
   });
 }

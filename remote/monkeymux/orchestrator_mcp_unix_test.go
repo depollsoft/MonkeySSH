@@ -3870,4 +3870,13 @@ for raw in sys.stdin:
 	if err != nil || termROStatus.PermissionPolicy != acpPermissionPolicyReadOnly {
 		t.Fatalf("child from terminal RO window PermissionPolicy = %q (err=%v), want readOnly", termROStatus.PermissionPolicy, err)
 	}
+
+	// 8. Unknown or evicted ACP session scope fails closed instead of falling
+	//    back to the bridge's active YOLO session or Ask.
+	evictedScopeClient := newOrchestratorClient(socket, "orch-ro-perm", "", "")
+	evictedScopeClient.bridgeID = parentResp.Window.Acp.BridgeID
+	evictedScopeClient.sessionScope = "evicted-or-unknown-scope-token"
+	if out := evictedScopeClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"acp","agent":"claude","name":"should-fail-closed"}`)); !out.IsError || !strings.Contains(out.Text, "unknown or unbound ACP session scope") {
+		t.Fatalf("expected invalid sessionScope to fail closed on create_window, got %q (err=%v)", out.Text, out.IsError)
+	}
 }

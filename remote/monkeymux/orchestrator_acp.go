@@ -480,7 +480,15 @@ func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message a
 	if maxChars > orchestratorAcpMaxTranscriptChars {
 		maxChars = orchestratorAcpMaxTranscriptChars
 	}
-	resp := b.orchestratorTranscriptSnapshotWithOptions(req, maxEntries, maxChars)
+	resp, err := b.orchestratorTranscriptSnapshotWithOptionsChecked(req, maxEntries, maxChars)
+	if err != nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   err.Error(),
+		})
+		return
+	}
 	data, err := json.Marshal(resp)
 	if err != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -546,11 +554,22 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 	maxEntries int,
 	maxChars int,
 ) acpOrchestratorTranscriptResponse {
+	resp, _ := b.orchestratorTranscriptSnapshotWithOptionsChecked(req, maxEntries, maxChars)
+	return resp
+}
+
+func (b *acpBridge) orchestratorTranscriptSnapshotWithOptionsChecked(
+	req acpOrchestratorTranscriptRequest,
+	maxEntries int,
+	maxChars int,
+) (acpOrchestratorTranscriptResponse, error) {
 	scopedSessionID := ""
 	if strings.TrimSpace(req.SessionScope) != "" {
-		if sid, ok := b.orchestratorScopeSessionID(req.SessionScope); ok && sid != "" {
-			scopedSessionID = sid
+		sid, ok := b.orchestratorScopeSessionID(req.SessionScope)
+		if !ok || sid == "" {
+			return acpOrchestratorTranscriptResponse{}, errors.New("unknown or unbound ACP session scope")
 		}
+		scopedSessionID = sid
 	}
 	b.mu.Lock()
 	info := b.snapshotLocked()
@@ -651,7 +670,7 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 			PendingRequests: pendingRequests,
 			Options:         optionsSnap,
 			Subagents:       subagents,
-		}
+		}, nil
 	}
 
 	items := make([]acpOrchestratorTranscriptItem, 0, len(tracked))
@@ -705,7 +724,7 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 		PendingRequests: pendingRequests,
 		Options:         optionsSnap,
 		Subagents:       subagents,
-	}
+	}, nil
 }
 
 func (b *acpBridge) observeSessionOptionsSetupLocked(sessionID string, rawResult json.RawMessage) {

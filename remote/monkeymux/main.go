@@ -941,6 +941,7 @@ type restoreWindowState struct {
 	PaneTitle                 string `json:"paneTitle,omitempty"`
 	AgentTool                 string `json:"agentTool,omitempty"`
 	AgentToolConfirmed        bool   `json:"agentToolConfirmed,omitempty"`
+	AgentReadOnly             bool   `json:"agentReadOnly,omitempty"`
 	AgentSessionID            string `json:"agentSessionId,omitempty"`
 	AgentSessionDir           string `json:"agentSessionDir,omitempty"`
 	AgentSessionPath          string `json:"agentSessionPath,omitempty"`
@@ -5793,6 +5794,8 @@ func createWindowOptionsForRestore(
 		state.AgentSessionPath = ""
 		state.AgentSessionIdentityExact = false
 	}
+	agentReadOnly := state.AgentReadOnly && agentTool != ""
+	effectiveYolo := startInYoloMode && !agentReadOnly
 	command := ""
 	var env []string
 	if agentTool != "" {
@@ -5818,9 +5821,9 @@ func createWindowOptionsForRestore(
 		}
 		launch := ""
 		if launchSpec.customLaunchCommand != nil {
-			launch = launchSpec.customLaunchCommand(state, startInYoloMode)
+			launch = launchSpec.customLaunchCommand(state, effectiveYolo)
 		} else {
-			launch = agentLaunchCommand(agentTool, startInYoloMode, executable)
+			launch = agentLaunchCommandWithReadOnly(agentTool, effectiveYolo, agentReadOnly, executable)
 		}
 		if !agentToolRelaunchable(agentTool) {
 			if len(state.CommandLine) > 0 {
@@ -5830,15 +5833,15 @@ func createWindowOptionsForRestore(
 			}
 			state.AgentSessionID = ""
 		} else {
-			env = agentLaunchEnvironment(agentTool, startInYoloMode)
+			env = agentLaunchEnvironment(agentTool, effectiveYolo)
 		}
 		command = launch
 		if sessionID := strings.TrimSpace(state.AgentSessionID); sessionID != "" {
 			if launchSpec.customResumeCommand != nil {
-				resume := launchSpec.customResumeCommand(state, sessionID, startInYoloMode)
+				resume := launchSpec.customResumeCommand(state, sessionID, effectiveYolo)
 				command = resumeCommandWithFreshFallback(resume, launch)
 			} else {
-				resume := agentResumeCommand(agentTool, sessionID, startInYoloMode, executable)
+				resume := agentResumeCommandWithReadOnly(agentTool, sessionID, effectiveYolo, agentReadOnly, executable)
 				resume = monkeyMuxAgentLaunchCommand(resume)
 				if lifecycle := agentRegistry[agentTool].lifecycle; lifecycle != nil && lifecycle.wrapRestoreResume != nil {
 					// Wrap the CLI before adding a shell sequence, so the identity
@@ -5880,6 +5883,15 @@ func createWindowOptionsForRestore(
 	// A command the program reported itself replaces the one worked out
 	// above; it runs in the directory the program named, if it named one.
 	resume := programResumeForRestore(state, agentTool)
+	if agentReadOnly && resume != nil {
+		// Never let a program-reported resume argv strip read-only flags or
+		// re-enable YOLO permissions on a read-only terminal window.
+		launchSpec := agentRegistry[agentTool].launch
+		if isCommandLineYoloForAgent(agentTool, "", resume.Argv, nil) ||
+			(launchSpec.readOnlyFlags != "" && !isCommandLineReadOnlyForAgent(agentTool, "", resume.Argv, nil)) {
+			resume = nil
+		}
+	}
 	if resume != nil {
 		command = ""
 		env = nil
@@ -5907,7 +5919,8 @@ func createWindowOptionsForRestore(
 		paneTitle:                  firstNonEmptyString(state.PaneTitle, state.Name),
 		agentTool:                  agentTool,
 		agentToolConfirmed:         agentToolConfirmed,
-		agentYolo:                  startInYoloMode && agentTool != "",
+		agentYolo:                  effectiveYolo && agentTool != "",
+		agentReadOnly:              agentReadOnly,
 		agentSessionID:             state.AgentSessionID,
 		agentSessionDir:            state.AgentSessionDir,
 		agentSessionPath:           state.AgentSessionPath,
@@ -19579,6 +19592,13 @@ func agentLaunchEnvironmentForOS(tool string, startInYoloMode bool, goos string)
 }
 
 func agentLaunchCommand(tool string, startInYoloMode bool, executables ...string) string {
+	return agentLaunchCommandWithReadOnly(tool, startInYoloMode, false, executables...)
+}
+
+func agentLaunchCommandWithReadOnly(tool string, startInYoloMode bool, readOnly bool, executables ...string) string {
+	if readOnly {
+		startInYoloMode = false
+	}
 	launch := agentRegistry[tool].launch
 	if launch.customLaunchCommand != nil {
 		return launch.customLaunchCommand(restoreWindowState{}, startInYoloMode)
@@ -19594,6 +19614,12 @@ func agentLaunchCommand(tool string, startInYoloMode bool, executables ...string
 	if command == "" {
 		return ""
 	}
+	if readOnly {
+		if launch.readOnlyFlags != "" {
+			command += " " + launch.readOnlyFlags
+		}
+		return command
+	}
 	if startInYoloMode {
 		if launch.permissionFlags != "" {
 			command += " " + launch.permissionFlags
@@ -19606,6 +19632,13 @@ func agentLaunchCommand(tool string, startInYoloMode bool, executables ...string
 }
 
 func agentResumeCommand(tool string, sessionID string, startInYoloMode bool, executables ...string) string {
+	return agentResumeCommandWithReadOnly(tool, sessionID, startInYoloMode, false, executables...)
+}
+
+func agentResumeCommandWithReadOnly(tool string, sessionID string, startInYoloMode bool, readOnly bool, executables ...string) string {
+	if readOnly {
+		startInYoloMode = false
+	}
 	quotedSessionID, ok := shellArgument(sessionID)
 	if !ok {
 		return ""
@@ -19614,7 +19647,7 @@ func agentResumeCommand(tool string, sessionID string, startInYoloMode bool, exe
 	if spec.customResumeCommand != nil {
 		return spec.customResumeCommand(restoreWindowState{}, sessionID, startInYoloMode)
 	}
-	launch := agentLaunchCommand(tool, startInYoloMode, executables...)
+	launch := agentLaunchCommandWithReadOnly(tool, startInYoloMode, readOnly, executables...)
 	if launch == "" {
 		return ""
 	}

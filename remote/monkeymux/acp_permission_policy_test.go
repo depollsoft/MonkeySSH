@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -450,5 +451,51 @@ func TestEvaluateWindowAgentPolicyUpdate(t *testing.T) {
 	})
 	if !uFallbackShell.apply || uFallbackShell.yolo || uFallbackShell.readOnly || uFallbackShell.probed {
 		t.Fatalf("fallback interactive shell should clear policy: %+v", uFallbackShell)
+	}
+}
+
+func TestCreateWindowOptionsForRestorePreservesReadOnly(t *testing.T) {
+	claudeOpts := createWindowOptionsForRestore(restoreWindowState{
+		AgentTool:      "claude",
+		AgentReadOnly:  true,
+		AgentSessionID: "11111111-1111-4111-8111-111111111111",
+		ProgramResume: &programResumeState{
+			Argv: []string{"claude", "--resume", "11111111-1111-4111-8111-111111111111"},
+			Cwd:  "/tmp",
+		},
+	}, true)
+	if !claudeOpts.agentReadOnly || claudeOpts.agentYolo {
+		t.Fatalf("claude restore flags = (readOnly=%v, yolo=%v), want (true, false)", claudeOpts.agentReadOnly, claudeOpts.agentYolo)
+	}
+	if claudeOpts.programResume != nil {
+		t.Fatalf("non-read-only ProgramResume should be dropped for readOnly window, got %+v", claudeOpts.programResume)
+	}
+	if !strings.Contains(claudeOpts.command, "--permission-mode plan") ||
+		strings.Contains(claudeOpts.command, "--dangerously-skip-permissions") {
+		t.Fatalf("claude restore command = %q, want --permission-mode plan without YOLO flag", claudeOpts.command)
+	}
+
+	codexOpts := createWindowOptionsForRestore(restoreWindowState{
+		AgentTool:      "codex",
+		AgentReadOnly:  true,
+		AgentSessionID: "22222222-2222-4222-8222-222222222222",
+	}, true)
+	if !codexOpts.agentReadOnly || codexOpts.agentYolo {
+		t.Fatalf("codex restore flags = (readOnly=%v, yolo=%v), want (true, false)", codexOpts.agentReadOnly, codexOpts.agentYolo)
+	}
+	if !strings.Contains(codexOpts.command, "--sandbox read-only") ||
+		strings.Contains(codexOpts.command, "--yolo") {
+		t.Fatalf("codex restore command = %q, want --sandbox read-only without --yolo", codexOpts.command)
+	}
+
+	opencodeOpts := createWindowOptionsForRestore(restoreWindowState{
+		AgentTool:     "opencode",
+		AgentReadOnly: true,
+	}, true)
+	if !opencodeOpts.agentReadOnly || opencodeOpts.agentYolo {
+		t.Fatalf("opencode restore flags = (readOnly=%v, yolo=%v), want (true, false)", opencodeOpts.agentReadOnly, opencodeOpts.agentYolo)
+	}
+	if strings.Contains(opencodeOpts.command, "OPENCODE_PERMISSION") || len(opencodeOpts.env) > 0 {
+		t.Fatalf("opencode readOnly restore should not set YOLO env: cmd=%q env=%v", opencodeOpts.command, opencodeOpts.env)
 	}
 }
