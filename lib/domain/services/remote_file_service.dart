@@ -249,6 +249,7 @@ Future<bool> _isAloneInGroup(
         // With a password in the second field, others could join the group.
         read('/etc/group', '($name):[x*!]*:($number):((?:$name(?:,$name)*)?)'),
         read('/etc/nsswitch.conf', r'([a-z_]+):([\t -~]*)'),
+        read('/proc/self/mountinfo', '(?:[^ ]+ ){4}([^ ]+) .+'),
         find('/etc/userdb'),
         find('/run/userdb'),
         find('/run/host/userdb'),
@@ -263,7 +264,10 @@ Future<bool> _isAloneInGroup(
     return false;
   }
   if (lists.contains(null)) return false;
-  final [accounts, groups, sources, ...] = lists.nonNulls.toList();
+  final [accounts, groups, sources, mounts, ...] = lists.nonNulls.toList();
+  // Without a mount at `/`, this is only a folder that the server shows as `/`.
+  // Its lists can be copies that leave out other members.
+  if (!mounts.any((mount) => mount[1] == '/')) return false;
   // A directory service could put others in the group.
   final lookups = sources.where(
     (line) => const {'passwd', 'group', 'initgroups'}.contains(line[1]),

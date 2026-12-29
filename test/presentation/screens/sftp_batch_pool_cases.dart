@@ -1079,6 +1079,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         String? passwd = u,
         String? group = 'u:x:1000:',
         String? nsswitch = 'passwd: files systemd\ngroup:  files systemd',
+        String? mounts = '29 1 8:1 / / rw,noatime shared:1 - ext4 /dev/sda1 rw',
         SftpFileAttrs? to,
       }) {
         final host = emptyHost()..directories.add('/to/sub');
@@ -1090,6 +1091,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         list('/etc/passwd', passwd);
         list('/etc/group', group);
         list('/etc/nsswitch.conf', nsswitch);
+        list('/proc/self/mountinfo', mounts);
         return DistantSftpClient(host)
           ..folders['/'] = folder(0x1ED, user: 0, group: 0)
           ..folders['/to'] = to ?? folder(0x1FD)
@@ -1107,7 +1109,8 @@ void registerPresentationScreensSftpBatchPoolTests() {
         expect(report.allDone, isTrue);
         expect(report.warning, isNull);
         expect(
-          contentOf(sftp.host)..removeWhere((path, _) => path.startsWith('/e')),
+          contentOf(sftp.host)
+            ..removeWhere((path, _) => path.startsWith(RegExp('/(etc|proc)/'))),
           {for (final name in names) '/to/$name': name},
         );
         return sftp;
@@ -1122,8 +1125,8 @@ void registerPresentationScreensSftpBatchPoolTests() {
       test('one at a time if somebody else is in it', () async {
         final sftp = await uploaded(server(group: 'u:x:1000:www-data'));
         expect(sftp.linksAttempted, 0);
-        // The three lists are read together, before the first file.
-        expect(sftp.mostOpenFiles, 3);
+        // The lists are read together, before the first file.
+        expect(sftp.mostOpenFiles, 4);
       });
 
       test('one at a time if the lists cannot be read in time', () {
@@ -1176,6 +1179,10 @@ void registerPresentationScreensSftpBatchPoolTests() {
               'group:          files systemd \n'
               'hosts:  mymachines resolve [!UNAVAIL=return] files dns\n'
               'netgroup:       nis',
+          mounts:
+              '22 29 0:20 / /proc rw,nosuid - proc proc rw\n'
+              '29 1 0:25 /@ / rw,relatime shared:1 - btrfs /dev/sda2 rw\n'
+              '70 29 7:1 / /media/a\\040b\xc3\xa0 ro - squashfs /dev/loop1 ro',
         );
         expect(await owner(sftp), 1000);
       });
@@ -1236,6 +1243,10 @@ void registerPresentationScreensSftpBatchPoolTests() {
         'there is no list of accounts': server(passwd: null),
         'there is no list of groups': server(group: null),
         'the sources cannot be read': server(nsswitch: null),
+        'the server shows a folder of its own as the root': server(
+          mounts: '30 29 0:20 / /proc rw - proc proc rw',
+        ),
+        'the mounts cannot be read': server(mounts: null),
         'the sources are not named': server(nsswitch: 'hosts: files dns'),
         'a list makes no sense': server(group: 'u:x:1000:\nu'),
         'a list is too long to read': server(group: '$full\nw:x:1000:v'),
@@ -1276,6 +1287,9 @@ void registerPresentationScreensSftpBatchPoolTests() {
             passwd: '$u\nv:x:$number:2000::/:/bin/sh',
             group: 'u:x:1000:v',
           ),
+        'the number of a group starts with a zero': server(
+          passwd: '$u\nv:x:1001:01000::/:/bin/sh',
+        ),
         // Systems also take a space for the colon.
         'the sources have no colon': server(
           nsswitch: 'passwd: files\ngroup: files\ninitgroups sss',
