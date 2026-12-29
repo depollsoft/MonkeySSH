@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'settings_components.dart';
+
 /// A stable destination shared by the search index and its actual control.
 /// Keep it independent of the visible label, which can change with app state.
 enum SettingsControl {
@@ -166,6 +168,7 @@ class SettingsDetailList extends StatelessWidget {
   const SettingsDetailList({
     required this.padding,
     required this.children,
+    this.cardRows,
     super.key,
   });
 
@@ -175,12 +178,41 @@ class SettingsDetailList extends StatelessWidget {
   /// Groups in display order.
   final List<Widget> children;
 
+  /// Rows of one more card after [children], of which only those near the
+  /// screen are built. A search result cannot be one of them.
+  final List<Widget>? cardRows;
+
   @override
   Widget build(BuildContext context) {
-    final insets = padding.add(
-      EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom),
-    );
-    return SettingsSelection.of(context) == null
+    final insets =
+        padding + EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom);
+    final searched = SettingsSelection.of(context) != null;
+    if (cardRows case final rows?) {
+      return CustomScrollView(
+        semanticChildCount: children.length + rows.length,
+        slivers: [
+          SliverPadding(
+            padding: insets.copyWith(bottom: 0),
+            sliver: searched
+                ? SliverToBoxAdapter(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: children,
+                    ),
+                  )
+                : SliverList.list(children: children),
+          ),
+          SliverPadding(
+            padding: insets.copyWith(top: 0),
+            sliver: SliverSettingsGroupCard(
+              semanticIndexOffset: children.length,
+              children: rows,
+            ),
+          ),
+        ],
+      );
+    }
+    return !searched
         ? ListView(padding: insets, children: children)
         : SingleChildScrollView(
             padding: insets,

@@ -42,6 +42,14 @@ class NotificationsSettingsBody extends ConsumerWidget {
 
     return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+      cardRows:
+          hosts.whenOrNull(
+            data: (hosts) => [
+              for (final host in hosts)
+                _HostAlertTile(key: ValueKey(host.id), host: host),
+            ],
+          ) ??
+          const [],
       children: [
         const SettingsSectionHeader(title: 'in-session alerts', topPadding: 12),
         SettingsGroupCard(
@@ -86,12 +94,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
                     style: Theme.of(context).textTheme.bodyMedium,
                   ),
                 )
-              : SettingsGroupCard(
-                  children: [
-                    for (final host in hosts)
-                      _HostAlertTile(key: ValueKey(host.id), host: host),
-                  ],
-                ),
+              : const SizedBox.shrink(),
           loading: () => const LinearProgressIndicator(),
           error: (_, _) => SettingsGroupCard(
             children: [
@@ -118,8 +121,15 @@ class _HostAlertTile extends ConsumerStatefulWidget {
   ConsumerState<_HostAlertTile> createState() => _HostAlertTileState();
 }
 
-class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
+class _HostAlertTileState extends ConsumerState<_HostAlertTile>
+    with AutomaticKeepAliveClientMixin {
   Host get host => widget.host;
+
+  bool _expanded = false;
+
+  // A host stays open, and can still be undone, while it is scrolled away.
+  @override
+  bool get wantKeepAlive => _expanded || _undo != null;
 
   // One local action per host. Preset changes replace it instead of queuing
   // indistinguishable Undo actions behind other hosts or agent requests.
@@ -153,6 +163,7 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final undo = _undo;
     final sessionKind = _sessionKind();
     final prefs = HostNotificationPrefs.fromHost(host);
@@ -184,6 +195,10 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
         size: 22,
         color: settingsSecondaryColor(context),
       ),
+      onExpansionChanged: (expanded) {
+        _expanded = expanded;
+        updateKeepAlive();
+      },
       shape: const Border(),
       collapsedShape: const Border(),
       textColor: scheme.onSurface,
