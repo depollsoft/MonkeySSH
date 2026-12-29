@@ -194,10 +194,11 @@ abstract final class SettingKeys {
   /// choice belongs to this device, so the rows are never exported.
   static const lastViewedWindowPrefix = 'last_viewed_window:';
 
-  /// Whether to reconnect hosts that were still open after an unexpected close.
+  /// Whether to reconnect hosts that were still open when the app comes back,
+  /// on launch after an unexpected close or from the background.
   static const autoReconnectOpenHosts = 'auto_reconnect_open_hosts';
 
-  /// Device-local list of hosts that were open before an unexpected app close.
+  /// Device-local list of hosts to reconnect after an unexpected app close.
   static const openHostsRestore = 'open_hosts_restore';
 
   /// Canonical key of the last selected ACP session (JSON string).
@@ -1406,7 +1407,7 @@ final chatEnterSendsNotifierProvider = _booleanSettingsProvider(
   defaultValue: false,
 );
 
-/// Provider for automatically reconnecting open hosts after an unexpected close.
+/// Provider for automatically reconnecting open hosts when the app comes back.
 final autoReconnectOpenHostsNotifierProvider = _booleanSettingsProvider(
   SettingKeys.autoReconnectOpenHosts,
   defaultValue: true,
