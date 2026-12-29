@@ -215,9 +215,9 @@ go_env="$(cd "$REMOTE_DIR" && env GOENV=off GOTOOLCHAIN="$GO_TOOLCHAIN" go env G
 [[ "$go_env" != windows* ]] || go_env="${go_env//\\//}"
 {
   read -r _
-  read -r go_root
-  read -r go_mod_cache
-  read -r go_proxy
+  IFS= read -r go_root
+  IFS= read -r go_mod_cache
+  IFS= read -r go_proxy
 } <<<"$go_env"
 go_files="$(python3 "$ROOT_DIR/scripts/verify_monkeymux_assets.py" overlay "$go_root" "$go_mod_cache" "$TMP_DIR")"
 
@@ -235,7 +235,7 @@ build_target() {
   if [[ "$goos" == windows ]]; then
     go="$go_root/bin/go"
     flags+=(-overlay="$TMP_DIR/overlay.json" -modcacherw)
-    target_env+=(GOTOOLCHAIN=local GOMODCACHE="$TMP_DIR/modcache" GOPROXY="$go_files,$go_proxy")
+    target_env+=(GOTOOLCHAIN=local GOROOT="$go_root" GOMODCACHE="$TMP_DIR/modcache" GOPROXY="$go_files,$go_proxy")
   fi
   local raw_output="$TMP_DIR/$platform/monkeymux"
   mkdir -p "$(dirname "$raw_output")"
