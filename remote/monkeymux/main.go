@@ -9971,7 +9971,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			serverID := s.serverIDLocked()
 			rev := s.orderRevisionLocked()
 			stateRev := s.stateRevisionLocked()
-			client.send(controlResponse{
+			list := controlResponse{
 				ID:             request.ID,
 				Type:           "window_list",
 				Status:         "ok",
@@ -9981,7 +9981,9 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				StateRevision:  stateRev,
 				Windows:        windows,
 				CallerWindowID: callerID,
-			})
+			}
+			client.send(list)
+			client.noteSentLocked(list)
 			if cached && !s.closed {
 				s.triggerBackgroundMetadataRefreshLocked()
 			}
@@ -11070,9 +11072,7 @@ func (s *muxServer) broadcastLocked(response controlResponse) {
 			continue
 		}
 		client.enqueue(frame)
-		if response.Type == "window_updated" {
-			client.noteWindowSentLocked(response.Window)
-		}
+		client.noteSentLocked(response)
 	}
 }
 

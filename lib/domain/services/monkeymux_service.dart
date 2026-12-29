@@ -1404,6 +1404,7 @@ class MonkeyMuxService
                 orderRevision: null,
               );
             }
+            state.readActivity([window]);
             final windows = state.layoutController.confirmedWindows;
             if (windows != null) {
               observer.updateStatusWindows(windows);
@@ -2279,25 +2280,14 @@ class MonkeyMuxService
   /// The server then sends that title, and the window's activity with it, only
   /// every five seconds. A window looks idle after 15 seconds, and a working
   /// agent must never do so, or it could be restarted. So the title is hidden
-  /// only once some activity has read as recent, which bounds how far the
-  /// host's clock can be behind this device's.
+  /// only once some activity has read as recent (`activityReadRecent`), which
+  /// bounds how far the host's clock can be behind this device's.
   static String? _activeWindowWithHiddenTitle(_MonkeyMuxSessionState state) {
     final windows = state.windows;
-    if (windows == null) return null;
-    if (!state.activityReadRecent) {
-      state.activityReadRecent = windows.any(
-        (window) =>
-            (window.idleSeconds ?? _recentActivitySeconds + 1) <=
-            _recentActivitySeconds,
-      );
-    }
+    if (windows == null || !state.activityReadRecent) return null;
     final active = activeTmuxWindow(windows);
-    return state.activityReadRecent && (active?.handleIgnoresPaneTitle ?? false)
-        ? active!.id
-        : null;
+    return active != null && active.handleIgnoresPaneTitle ? active.id : null;
   }
-
-  static const _recentActivitySeconds = 8;
 
   /// Tells every connected server what is on screen now.
   void syncWhatIsShown() {
@@ -4076,7 +4066,9 @@ class MonkeyMuxService
     if (!result.accepted) {
       return result;
     }
-    state.confirmedWindowListVersion++;
+    state
+      ..confirmedWindowListVersion += 1
+      ..readActivity(windows);
     if (hostId == null) {
       return result;
     }
@@ -4210,9 +4202,25 @@ class _MonkeyMuxSessionState {
   bool clientVisibilityLatestFailed = false;
   int clientVisibilitySerial = 0;
 
-  /// Whether the activity of some window was recent by this device's clock on
-  /// the current control connection.
+  /// Whether the current control connection reported some window's activity at
+  /// most [_recentActivitySeconds] ago by this device's clock.
   bool activityReadRecent = false;
+  static const _recentActivitySeconds = 8;
+
+  /// Takes note of the activity in [received], which must come from the server.
+  /// Windows cached from an earlier connection say nothing about its clock now.
+  void readActivity(Iterable<TmuxWindow> received) {
+    if (activityReadRecent ||
+        !received.any(
+          (window) =>
+              (window.idleSeconds ?? _recentActivitySeconds + 1) <=
+              _recentActivitySeconds,
+        )) {
+      return;
+    }
+    activityReadRecent = true;
+    layoutController.onWindows?.call();
+  }
 
   /// Consecutive failed sends, and the timer that retries the last one.
   int clientVisibilityFailures = 0;

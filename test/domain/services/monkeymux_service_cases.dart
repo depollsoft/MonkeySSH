@@ -2628,6 +2628,42 @@ exit 17
           });
         }
 
+        test('is hidden after a reconnection only once the host reports '
+            'recent activity again', () async {
+          final viewers = ConnectionViewers();
+          addTearDown(viewers.dispose);
+          final (:service, session: _, :server) = await start(
+            capabilities: ['client-visibility', 'output-pace-v1'],
+            connectionId: 963,
+            titleViewers: viewers,
+          );
+          viewers.addListener(service.syncWhatIsShown);
+          server.sendWindows([codex()]);
+          await pumpEventQueue();
+          expect(server.titleHidden, [null, '@1']);
+
+          // The host's clock went back meanwhile. The windows from before still
+          // look recent.
+          server.dropConnection();
+          final deadline = DateTime.now().add(const Duration(seconds: 5));
+          while (server.requests.length < 3 &&
+              DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+          await pumpEventQueue();
+          expect(server.requests.last, (1, false));
+          expect(server.titleHidden, [null, '@1', null]);
+          server
+            ..sendWindows([codex(behind: 12)])
+            ..sendWindow(codex(title: 'store', behind: 12));
+          await pumpEventQueue();
+          expect(server.titleHidden, hasLength(3));
+
+          server.sendWindow(codex());
+          await pumpEventQueue();
+          expect(server.titleHidden, [null, '@1', null, '@1']);
+        });
+
         // The server sends a hidden title, and the window's activity with it,
         // only every five seconds. A host whose clock is behind makes that
         // activity look older still.

@@ -274,14 +274,18 @@ type titleHold struct {
 	scheduled bool
 }
 
-// noteWindowSentLocked records a window_updated that was sent to the client.
-func (c *controlClient) noteWindowSentLocked(window *windowSnapshot) {
-	if window == nil || window.ID != c.titleHold.windowID {
-		return
+// noteSentLocked records a response that was sent to the client.
+func (c *controlClient) noteSentLocked(response controlResponse) {
+	hold := &c.titleHold
+	switch {
+	case len(response.Windows) > 0:
+		// The client may now have something of the window that sent lacks, so
+		// the next update does not wait.
+		hold.sent = nil
+	case response.Type == "window_updated" && response.Window != nil && response.Window.ID == hold.windowID:
+		hold.sent, hold.sentAt = response.Window, time.Now()
+		delete(c.skippedRefreshes, hold.windowID)
 	}
-	c.titleHold.sent = window
-	c.titleHold.sentAt = time.Now()
-	delete(c.skippedRefreshes, window.ID)
 }
 
 // holdsTitleLocked is whether a new title of window has to wait for the
@@ -364,7 +368,7 @@ func (s *muxServer) broadcastWindowRefreshLocked(window *muxWindow) {
 	}
 	for _, client := range recipients {
 		client.enqueue(frame)
-		client.noteWindowSentLocked(update.Window)
+		client.noteSentLocked(update)
 	}
 }
 
@@ -401,7 +405,7 @@ func (s *muxServer) sendSkippedRefreshesLocked(client *controlClient) {
 		update := s.windowUpdatedLocked(window)
 		if frame, ok := encodeControlFrame(update); ok {
 			client.enqueue(frame)
-			client.noteWindowSentLocked(update.Window)
+			client.noteSentLocked(update)
 		}
 	}
 }

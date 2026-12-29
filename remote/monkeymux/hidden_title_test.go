@@ -13,6 +13,8 @@ type windowReader struct {
 	control *controlClient
 	reads   chan string
 	got     []windowSnapshot
+	// list is the last list of windows that came.
+	list []windowSnapshot
 }
 
 func newWindowReader(t *testing.T, server *muxServer) *windowReader {
@@ -35,6 +37,8 @@ func (r *windowReader) take(t *testing.T) []windowSnapshot {
 			}
 			if response.Type == "window_updated" {
 				taken = append(taken, *response.Window)
+			} else if len(response.Windows) > 0 {
+				r.list = response.Windows
 			}
 			synctest.Wait()
 		default:
@@ -306,6 +310,44 @@ func TestShowingTheActiveTitleSendsTheLatestAtOnce(t *testing.T) {
 			t.Fatalf("a client that left got %+v", got)
 		}
 	})
+}
+
+// The client can learn something from a list that no update told it. Taking
+// that back is a change to it, although the last update said the same.
+func TestHiddenTitleWaitsForNothingAfterAList(t *testing.T) {
+	lists := map[string]func(*testing.T, *muxServer, *windowReader){
+		"asked for": func(t *testing.T, s *muxServer, r *windowReader) {
+			// Without the scan that follows, which has updates of its own.
+			s.metadataRefreshRunning = true
+			s.handleControlRequest(r.control, controlMessage{ID: "l", Type: "list_windows", Cached: true})
+		},
+		"broadcast": func(t *testing.T, s *muxServer, _ *windowReader) {
+			s.broadcastWindowListCached("window_list")
+		},
+	}
+	for name, list := range lists {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := newHiddenTitleServer(t)
+				phone := newWindowReader(t, server)
+				server.handleWindowOutput("@1", []byte("\x1b[?2004h\x1b[?2004l"))
+				reportShown(t, server, phone, hidesTitleOfFirstWindow)
+				animateTitle(server, 0)
+				phone.take(t)
+				time.Sleep(100 * time.Millisecond)
+				server.handleWindowOutput("@1", []byte("\x1b[?2004h"))
+				list(t, server, phone)
+				if phone.take(t); len(phone.list) == 0 || !phone.list[0].TerminalBracketedPaste {
+					t.Fatalf("the list: %+v", phone.list)
+				}
+				server.handleWindowOutput("@1", []byte("\x1b[?2004l"))
+				animateTitle(server, 1)
+				if got := phone.take(t); len(got) != 1 || got[0].TerminalBracketedPaste {
+					t.Errorf("bracketed paste off again was not sent at once: %+v", got)
+				}
+			})
+		})
+	}
 }
 
 // A look at the window's processes sends what changed while it ran, and an
