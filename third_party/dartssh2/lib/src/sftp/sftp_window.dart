@@ -1,0 +1,143 @@
+part of 'sftp_client.dart';
+
+/// A read or write of file data that waits for its turn in a
+/// [_TransferWindow].
+class _Transfer {
+  _Transfer(this.window, this.file, this.bytes);
+
+  final _TransferWindow window;
+
+  final SftpFile file;
+
+  final int bytes;
+
+  late final void Function() _send;
+
+  /// When it was sent, and what the window had delivered until then.
+  ({Duration at, int delivered})? _sent;
+}
+
+/// Keeps no more file data under way, in one direction, than the link moves in
+/// a moment.
+///
+/// A server answers the requests of a client one after the other. A folder
+/// listing therefore waits for all file data that was asked for before it, and
+/// [SftpFile] asks for megabytes ahead. A fast link to a distant server needs
+/// that, but a slow one is busy with it for many seconds.
+///
+/// So the window grows as long as answers come nearly as soon as the quickest
+/// one did. Once they have been late for a while, it shrinks to what the link
+/// delivers in that time. If they are still late when hardly anything is under
+/// way, the way to the server has become longer.
+class _TransferWindow {
+  _TransferWindow(this._clock, this._most);
+
+  // Less slows down the first transfer to a distant server.
+  static const _first = 1024 * 1024;
+
+  // Keeps the link busy when the delay has another cause, such as a download
+  // in another app.
+  static const _least = 128 * 1024;
+
+  // How long data may wait for the link. It bridges the gaps between answers.
+  static const _late = Duration(milliseconds: 200);
+
+  static const _patience = Duration(seconds: 1);
+
+  static const _rateAge = Duration(seconds: 2);
+
+  final Stopwatch _clock;
+
+  final int _most;
+
+  late var _limit = min(_first, _most);
+
+  var _underWay = 0;
+
+  var _delivered = 0;
+
+  /// The files whose data waits, the one whose turn is next in front.
+  final _waiting = <SftpFile, Queue<_Transfer>>{};
+
+  Duration? _quickest;
+
+  var _lastQuick = Duration.zero;
+
+  var _lastShrunk = Duration.zero;
+
+  // The best rates, in bytes per microsecond, of this period and the last one.
+  var _rate = 0.0;
+  var _rateBefore = 0.0;
+  var _rateSince = Duration.zero;
+
+  /// Calls [send] once there is room for [transfer].
+  ///
+  /// Files take turns, so a picture doesn't wait for the end of a long
+  /// download.
+  void add(_Transfer transfer, void Function() send) {
+    transfer._send = send;
+    // What came before a pause says nothing about the link now.
+    if (_underWay == 0) _lastQuick = _clock.elapsed;
+    (_waiting[transfer.file] ??= Queue()).add(transfer);
+    _sendWaiting();
+  }
+
+  /// Learns from the answer to [transfer].
+  void answered(_Transfer transfer) {
+    final now = _clock.elapsed;
+    final (:at, :delivered) = transfer._sent!;
+    final took = now - at;
+    _delivered += transfer.bytes;
+    if (now - _rateSince > _rateAge) {
+      _rateBefore = now - _rateSince > _rateAge * 2 ? 0 : _rate;
+      _rate = 0;
+      _rateSince = now;
+    }
+    _rate = max(
+      _rate,
+      (_delivered - delivered) / max(1, took.inMicroseconds),
+    );
+    final quickest = _quickest;
+    final best = _quickest =
+        quickest == null || took < quickest ? took : quickest;
+    if (took - best < _late) {
+      _lastQuick = now;
+      _limit = min(_most, _limit + transfer.bytes);
+    } else if (now - _lastQuick > _patience) {
+      final enough =
+          max(_rate, _rateBefore) * (best + _late).inMicroseconds;
+      if (_limit > max(_least, enough)) {
+        _limit = max(_least, enough.round());
+        _lastShrunk = now;
+      } else if (_limit == _least && at > _lastShrunk) {
+        _quickest = took;
+      }
+    }
+  }
+
+  /// Gives the room of [transfer] to others, or forgets it if it still waits.
+  void remove(_Transfer transfer) {
+    if (transfer._sent != null) {
+      _underWay -= transfer.bytes;
+    } else {
+      final waiting = _waiting[transfer.file];
+      waiting?.remove(transfer);
+      if (waiting?.isEmpty ?? false) _waiting.remove(transfer.file);
+    }
+    _sendWaiting();
+  }
+
+  void _sendWaiting() {
+    while (_waiting.isNotEmpty) {
+      final MapEntry(key: file, value: waiting) = _waiting.entries.first;
+      final transfer = waiting.first;
+      if (_underWay > 0 && _underWay + transfer.bytes > _limit) return;
+      waiting.removeFirst();
+      _waiting.remove(file);
+      if (waiting.isNotEmpty) _waiting[file] = waiting;
+      _underWay += transfer.bytes;
+      transfer._sent = (at: _clock.elapsed, delivered: _delivered);
+      transfer._send();
+    }
+  }
+}

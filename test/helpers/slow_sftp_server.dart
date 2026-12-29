@@ -20,7 +20,11 @@ import 'distant_sftp.dart';
 /// it was sent for the files in front of it. The files are on [disk].
 class SlowSftpServer {
   /// Connects a client over a link with [bytesPerSecond] each way.
-  SlowSftpServer(this.disk, {required int bytesPerSecond}) {
+  SlowSftpServer(
+    this.disk, {
+    required int bytesPerSecond,
+    this.delay = const Duration(milliseconds: 25),
+  }) {
     _up = _SlowLink(bytesPerSecond);
     _down = _SlowLink(bytesPerSecond);
     _channel = SSHChannelController(
@@ -32,7 +36,7 @@ class SlowSftpServer {
       remoteMaximumPacketSize: _packetSize,
       sendMessage: (message) {
         if (message is! SSH_Message_Channel_Data) return;
-        _up.send(message.data, _receive);
+        _up.send(message.data, delay, _receive);
       },
     );
     client = SftpClient(_channel.channel);
@@ -45,6 +49,9 @@ class SlowSftpServer {
 
   /// The client that sends its requests over the link.
   late final SftpClient client;
+
+  /// How long bytes travel each way. It can only grow.
+  Duration delay;
 
   /// Whether the server has stopped and does nothing any more.
   bool silent = false;
@@ -215,7 +222,7 @@ class SlowSftpServer {
     final bytes = writer.takeBytes();
     for (var at = 0; at < bytes.length; at += _packetSize) {
       final end = min(at + _packetSize, bytes.length);
-      _down.send(Uint8List.sublistView(bytes, at, end), (part) {
+      _down.send(Uint8List.sublistView(bytes, at, end), delay, (part) {
         lastReply = clock.now();
         _channel.handleMessage(
           SSH_Message_Channel_Data(recipientChannel: 1, data: part),
@@ -229,16 +236,18 @@ class SlowSftpServer {
 class _SlowLink {
   _SlowLink(this.bytesPerSecond);
 
-  static const _delay = Duration(milliseconds: 25);
-
   final int bytesPerSecond;
   DateTime _free = DateTime(0);
 
-  void send(Uint8List bytes, void Function(Uint8List bytes) arrive) {
+  void send(
+    Uint8List bytes,
+    Duration delay,
+    void Function(Uint8List bytes) arrive,
+  ) {
     final now = clock.now();
     if (_free.isBefore(now)) _free = now;
     final seconds = bytes.length / bytesPerSecond;
     _free = _free.add(Duration(microseconds: (seconds * 1000000).round()));
-    Timer(_free.add(_delay).difference(now), () => arrive(bytes));
+    Timer(_free.add(delay).difference(now), () => arrive(bytes));
   }
 }

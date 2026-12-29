@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -24,6 +25,7 @@ import 'package:dartssh2/src/utils/terminal_state.dart';
 
 part 'sftp_file.dart';
 part 'sftp_listing.dart';
+part 'sftp_window.dart';
 
 const _kVersion = 3;
 // EOF terminates reads but never confirms a mutation.
@@ -158,6 +160,10 @@ class SftpClient {
   late final _replyWaiters = PendingRequests<int, SftpResponsePacket>(
     terminalState: _terminalState,
   );
+
+  late final _uploads = _TransferWindow(_clock, 2 * 1024 * 1024);
+
+  late final _downloads = _TransferWindow(_clock, 8 * 1024 * 1024);
 
   Future<void>? _closeFuture;
 
@@ -466,16 +472,52 @@ class SftpClient {
     timeout ??= Zone.current[_requestTimeoutKey] as Duration?;
     await _handshakeWithin(timeout);
     final reply = _waitReply(request.requestId);
+    _sendOrFail(request);
+    if (timeout == null) {
+      return await reply;
+    }
+    return await _replyWithin(timeout, request.requestId, reply);
+  }
+
+  void _sendOrFail(SftpRequestPacket request) {
     try {
       _sendPacket(request);
     } catch (error, stackTrace) {
       _replyWaiters.fail(request.requestId, error, stackTrace);
       _closeError(error, stackTrace);
     }
-    if (timeout == null) {
-      return await reply;
+  }
+
+  /// Sends the [request] for [transfer] when it is its turn.
+  ///
+  /// It counts as sent while it waits, so the same limit applies as if it were
+  /// under way.
+  Future<SftpResponsePacket> _sendInTurn(
+    SftpRequestPacket request,
+    _Transfer transfer,
+  ) async {
+    final timeout = Zone.current[_requestTimeoutKey] as Duration?;
+    await _handshakeWithin(timeout);
+    final id = request.requestId;
+    final reply = _waitReply(id);
+    final window = transfer.window;
+    window.add(transfer, () {
+      if (transfer.file.isClosed) {
+        // The server may have given the handle to another file by now.
+        _replyWaiters.fail(id, SftpError('File is closed'));
+      } else {
+        _sendOrFail(request);
+      }
+    });
+    try {
+      final answer = await (timeout == null
+          ? reply
+          : _replyWithin(timeout, id, reply));
+      window.answered(transfer);
+      return answer;
+    } finally {
+      window.remove(transfer);
     }
-    return await _replyWithin(timeout, request.requestId, reply);
   }
 
   /// Waits for the handshake, for as long as a request may take.
@@ -539,31 +581,31 @@ class SftpClient {
   }
 
   Future<SftpResponsePacket> _sendRead(
-    Uint8List handle,
+    SftpFile file,
     int offset,
     int length,
   ) async {
     final request = SftpReadPacket(
       requestId: _requestId.next,
-      handle: handle,
+      handle: file._handle,
       offset: offset,
       length: length,
     );
-    return await _sendRequest(request);
+    return await _sendInTurn(request, _Transfer(_downloads, file, length));
   }
 
   Future<SftpResponsePacket> _sendWrite(
-    Uint8List handle,
+    SftpFile file,
     int offset,
     Uint8List data,
   ) async {
     final request = SftpWritePacket(
       requestId: _requestId.next,
-      handle: handle,
+      handle: file._handle,
       offset: offset,
       data: data,
     );
-    return await _sendRequest(request);
+    return await _sendInTurn(request, _Transfer(_uploads, file, data.length));
   }
 
   Future<SftpResponsePacket> _sendLStat(String path) async {

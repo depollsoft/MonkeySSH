@@ -25,6 +25,16 @@ wait for a silent server. The time starts again with each answer to a request
 in front, because a slow link can need minutes for the data sent before.
 `requestWithTimeout` does the same and also covers test doubles.
 
+`lib/src/sftp/sftp_window.dart` limits the file data under way on a client, to
+2 MiB of writes and 8 MiB of reads at most. A server answers the requests of a
+client in order, so on a slow link a folder listing sent behind a transfer
+waited for all of that. The window starts at 1 MiB, grows while answers come
+within 200 ms of the quickest one, and shrinks to what the link delivers in
+that time, but not below 128 KiB. Data that waits for room keeps the limit it
+has under `withRequestTimeout`, takes turns with the data of other files, and
+is dropped when its file is closed. `SftpFile.writeBytes`, `read` and the
+downloads go through it without a change to their own limits.
+
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:
 
 - Input goes into a buffer that grows geometrically and is parsed at an

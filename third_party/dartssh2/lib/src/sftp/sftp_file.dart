@@ -451,7 +451,7 @@ class SftpFile {
   Future<void> _writeChunk(Uint8List data, {int offset = 0}) async {
     // print('_writeChunk: offset=$offset');
     _mustNotBeClosed();
-    final reply = await _client._sendWrite(_handle, offset, data);
+    final reply = await _client._sendWrite(this, offset, data);
     _requireSftpSuccess(reply);
   }
 
@@ -464,7 +464,7 @@ class SftpFile {
   @internal
   Future<Uint8List?> readChunk(int length, [int offset = 0]) async {
     _mustNotBeClosed();
-    final reply = await _client._sendRead(_handle, offset, length);
+    final reply = await _client._sendRead(this, offset, length);
     if (reply is SftpDataPacket) return reply.data;
     if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
     SftpStatusError.check(reply);

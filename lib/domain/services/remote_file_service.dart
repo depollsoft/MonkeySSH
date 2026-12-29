@@ -1613,7 +1613,17 @@ class RemoteFileService {
         if (temporaryExists) {
           await _batchCleanup(() => sftp.remove(temporaryPath));
         }
-        await _batchCleanup(() => sftp.rmdir(scratch), onCleanupFailed);
+        // Data of other files can be in front of this for seconds. Each answer
+        // to it starts the time again.
+        await _cleanUpQuietly(
+          SftpClient.requestWithTimeout(
+            sftp,
+            _cancelDrainTimeout * 5,
+            () => sftp.rmdir(scratch),
+          ),
+          published: true,
+          onFailed: onCleanupFailed,
+        );
       } else {
         if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
         // Fails, keeping the original, if restoring it after a failed rename

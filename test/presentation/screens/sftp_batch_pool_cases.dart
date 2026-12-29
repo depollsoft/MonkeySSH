@@ -1354,7 +1354,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         expect(report.unconfirmed, isFalse);
         expect(contentOf(host)['/to/a'], 'one');
       });
-      expect(took, lessThanOrEqualTo(const Duration(seconds: 2)));
+      expect(took, lessThanOrEqualTo(const Duration(seconds: 6)));
     });
 
     for (final change in ['removed', 'retargeted', 'unchanged']) {
