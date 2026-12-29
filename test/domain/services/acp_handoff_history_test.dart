@@ -168,6 +168,88 @@ void main() {
       expect(itemsOf(note), ['Prompt 39', 'Answer 39']);
       expect(host.requests, isEmpty);
     });
+
+    /// A chat that has the last [kept] entries of what it got since the user
+    /// started over in [turn].
+    AcpSessionState trimmed(
+      FakeHistoryHost host, {
+      required int turn,
+      required int kept,
+    }) => FakeHistoryHost.session(
+      host.live(turns: host.turns, maxEntries: kept).snapshot(),
+      earlierMessages: AcpEarlierMessages.none,
+    ).copyWith(handoffContextResetAfterOrder: turn * 3 + 2);
+
+    test('before what the chat had to drop', () async {
+      final host = cleared(turn: 10);
+      final session = trimmed(host, turn: 10, kept: 30);
+      expect(session.timeline.overflowed, isTrue);
+      final note = await loadAcpHandoffContext(session, request: host.request);
+      expect(note!.note, whole(host)!.note);
+      expect(itemsOf(note).first, 'Prompt 11');
+      expect(
+        itemsOf(await loadAcpHandoffContext(session, request: null)).take(2),
+        ['Missing messages', 'Prompt 30'],
+      );
+      // All of it is still there.
+      final all = trimmed(host, turn: 10, kept: 90);
+      host.requests.clear();
+      expect(
+        (await loadAcpHandoffContext(all, request: host.request))!.note,
+        note.note,
+      );
+      expect(host.requests, isEmpty);
+    });
+
+    test('when only the chat knows that', () async {
+      final host = cleared(turn: 10)..listedPrompts = 20;
+      final note = await loadAcpHandoffContext(
+        trimmed(host, turn: 10, kept: 30),
+        request: host.request,
+      );
+      expect(host.pageRequests, isEmpty);
+      expect(itemsOf(note).take(2), ['Missing messages', 'Prompt 30']);
+    });
+
+    test('while the host is asked for the prompts', () async {
+      final host = FakeHistoryHost();
+      final note = await loadAcpHandoffContext(
+        chat(host, loaded: 2),
+        request: (request) {
+          host.addTurn();
+          host.replaceUpdate((host.turns - 1) * 3, {
+            'sessionUpdate': 'user_message_chunk',
+            'content': {'type': 'text', 'text': '/clear'},
+          });
+          return host.request(request);
+        },
+      );
+      expect(note, isNull);
+      expect(host.pageRequests, isEmpty);
+    });
+
+    test('while the host is asked for more', () async {
+      final host = FakeHistoryHost();
+      final live = host.live(turns: 2);
+      final note = await loadAcpHandoffContext(
+        FakeHistoryHost.session(live.snapshot()),
+        request: (request) {
+          if (request['op'] == 'page' && host.pageRequests.isEmpty) {
+            FakeHistoryHost.apply(live, [
+              for (final text in ['/clear', 'Something else'])
+                {
+                  'sessionUpdate': 'user_message_chunk',
+                  'messageId': text,
+                  'content': {'type': 'text', 'text': text},
+                },
+            ]);
+          }
+          return host.request(request);
+        },
+        current: () => FakeHistoryHost.session(live.snapshot()),
+      );
+      expect(itemsOf(note), ['Something else']);
+    });
   });
 
   test('has a command that ended after its page once', () async {
@@ -295,6 +377,22 @@ void main() {
       );
       expect(host.pageRequests, isEmpty);
       expect(itemsOf(note).first, 'Missing messages');
+    });
+
+    test('and does not take the first that is listed for the first', () async {
+      final host = FakeHistoryHost()..listedPrompts = 39;
+      for (final turn in [38, 39]) {
+        host.replaceUpdate(turn * 3 + 2, {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'answer-$turn',
+          'content': {'type': 'text', 'text': '$turn' * 25000},
+        });
+      }
+      final note = await loadAcpHandoffContext(
+        chat(host, loaded: 2),
+        request: host.request,
+      );
+      expect(itemsOf(note).take(2), ['Missing messages', 'Prompt 38']);
     });
   });
 }

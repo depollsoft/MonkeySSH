@@ -54,6 +54,9 @@ class FakeHistoryHost {
   /// Whether the bridge has the conversation from its first message.
   bool complete = true;
 
+  /// Most prompts in an index, the newest.
+  int? listedPrompts;
+
   /// Whether requests fail.
   bool fails = false;
 
@@ -296,6 +299,11 @@ class FakeHistoryHost {
       (found, start) = (index, position);
       break;
     }
+    final prompts = [
+      for (final (position, update) in _updates.indexed.skip(_left))
+        if (_promptOf(update) case final text?)
+          {'start': position, 'text': text},
+    ];
     return {
       'epoch': epoch,
       if (complete) 'complete': true,
@@ -308,11 +316,9 @@ class FakeHistoryHost {
             ),
       'anchor': ?found,
       if (start != null && start > 0) 'anchorStart': start,
-      'prompts': [
-        for (final (position, update) in _updates.indexed.skip(_left))
-          if (_promptOf(update) case final text?)
-            {'start': position, 'text': text},
-      ],
+      'prompts': prompts.sublist(
+        math.max(0, prompts.length - (listedPrompts ?? prompts.length)),
+      ),
     };
   }
 

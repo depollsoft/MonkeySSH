@@ -21,17 +21,22 @@ const _maxEntries = 2000;
 /// is read with [request] from the host first. The chat does not show it.
 /// Without [request], or when the host does not answer within [timeLimit], the
 /// note says that messages are missing.
+///
+/// [current] is the chat as it is now. If the user starts over while the host
+/// is asked, the note is built from that.
 Future<AcpPendingHandoffContext?> loadAcpHandoffContext(
   AcpSessionState session, {
   required Future<String> Function(AcpJsonMap request)? request,
+  AcpSessionState? Function()? current,
   Duration timeLimit = const Duration(seconds: 10),
 }) async {
   final history = _HandoffHistory(session);
-  if (session.handoffContextResetAfterOrder == null &&
-      !session.timeline.entries.any(_startsOver) &&
+  final first = session.timeline.entries.firstOrNull?.order;
+  final startedOver = _startedOver(session);
+  if ((startedOver == null || first != null && first > startedOver) &&
       (session.earlierMessages != AcpEarlierMessages.none ||
           session.timeline.overflowed)) {
-    history.missingBefore = session.timeline.entries.firstOrNull?.order;
+    history.missingBefore = first;
     if (request != null) {
       try {
         await history.load(request).timeout(timeLimit);
@@ -53,9 +58,24 @@ Future<AcpPendingHandoffContext?> loadAcpHandoffContext(
         'whole': history.missingBefore == null,
       },
     );
+    final now = current?.call();
+    if (now != null && _startedOver(now) != startedOver) {
+      return loadAcpHandoffContext(
+        now,
+        request: request,
+        current: current,
+        timeLimit: timeLimit,
+      );
+    }
   }
   return history.note();
 }
+
+/// The entry after which the conversation of [session] starts, if the user has
+/// started over. The chat may no longer have it.
+int? _startedOver(AcpSessionState session) =>
+    session.timeline.entries.where(_startsOver).lastOrNull?.order ??
+    session.handoffContextResetAfterOrder;
 
 /// Whether [entry] is a prompt that makes the agent forget what came before.
 bool _startsOver(AcpTimelineEntry entry) =>
@@ -85,16 +105,26 @@ final class _HandoffHistory {
   /// Whether what the host still sends comes too late.
   bool isDone = false;
 
-  AcpPendingHandoffContext? note() => buildAcpHandoffContext(
-    timeline: AcpTimeline(entries: entries),
-    sourceAgentLabel: session.providerLabel,
-    sourceModelLabel:
-        session.activeModel?.routedModel?.label ?? session.activeModel?.label,
-    plan: session.plan,
-    previousHandoff: session.pendingHandoffContext,
-    resetAfterOrder: session.handoffContextResetAfterOrder,
-    missingBefore: missingBefore,
-  );
+  /// Whether the user has started over since [session] was read.
+  bool isCleared = false;
+
+  AcpPendingHandoffContext? note() => isCleared
+      ? null
+      : buildAcpHandoffContext(
+          timeline: AcpTimeline(entries: entries),
+          sourceAgentLabel: session.providerLabel,
+          sourceModelLabel:
+              session.activeModel?.routedModel?.label ??
+              session.activeModel?.label,
+          plan: session.plan,
+          previousHandoff: session.pendingHandoffContext,
+          resetAfterOrder: switch (session.handoffContextResetAfterOrder) {
+            // Pages are only read from after it, and numbered below the rest.
+            _? when pages > 0 => entries.first.order - 1,
+            final order => order,
+          },
+          missingBefore: missingBefore,
+        );
 
   /// Whether earlier messages would hardly get into the note: it leaves out
   /// some already, and not just because one of them is very long.
@@ -137,6 +167,12 @@ final class _HandoffHistory {
       (prompt) => acpStartsOver([AcpTextContent(prompt.text)]),
     );
     final begin = reset < 0 ? null : index.prompts[reset].start;
+    if (begin != null && begin >= start) {
+      isCleared = true;
+      return;
+    }
+    // The chat knows of one that the list does not show.
+    if (begin == null && session.handoffContextResetAfterOrder != null) return;
     // The pages also have what the chat loaded before the anchor.
     final loaded = session.timeline.entries
         .skipWhile((entry) => entry.order < anchors[anchor].order)
@@ -174,6 +210,8 @@ final class _HandoffHistory {
       'until': unread.firstOrNull?.start ?? before,
     });
     if (opening == null || opening.from != first.start) return;
+    // The list may be too long to have the first prompt of all.
+    if (begin == null && !(opening.first && opening.complete)) return;
     missingBefore = entries.firstOrNull?.order;
     entries = _join(opening.timeline.entries, entries);
   }

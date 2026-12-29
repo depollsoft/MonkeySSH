@@ -1519,6 +1519,7 @@ class AcpSessionManager {
         request: pagesHistory(session.key)
             ? (request) => requestHistory(session.key, request)
             : null,
+        current: () => state.byKeyValue(session.key.value),
       );
 
   /// Body of [reconnectSession]. A [background] preload is one that does not
