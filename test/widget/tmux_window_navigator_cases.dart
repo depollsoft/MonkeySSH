@@ -1288,6 +1288,113 @@ void registerTmuxWindowNavigatorTests() {
         ),
       );
       for (final inBar in [false, true]) {
+        testWidgets(
+          'All agents resumes a different agent with the same id as the '
+          'current chat inBar=$inBar',
+          (tester) async {
+            final current = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.codex,
+              acpSessionId: 'shared',
+            );
+            final manager =
+                FakeAcpSessionManager(
+                    sessions: [
+                      fakeAcpSession(
+                        key: current,
+                        cwd: '/explicit',
+                        title: 'Current work',
+                        capabilities: const AcpAgentCapabilities(
+                          session: AcpSessionCapabilities(
+                            list: true,
+                            archive: true,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                  ..storedSessions = const [
+                    AcpSessionInfo(
+                      sessionId: 'shared',
+                      cwd: '/explicit',
+                      title: 'Current work',
+                    ),
+                    AcpSessionInfo(
+                      sessionId: 'old',
+                      cwd: '/explicit',
+                      title: 'Older work',
+                      archived: true,
+                    ),
+                  ];
+            addTearDown(manager.dispose);
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+                tools: any(named: 'tools'),
+              ),
+            ).thenAnswer(
+              (invocation) => Stream.value(
+                DiscoveredSessionsResult(
+                  sessions:
+                      invocation.namedArguments[#toolName] == 'Claude Code'
+                      ? const [
+                          ToolSessionInfo(
+                            toolName: 'Claude Code',
+                            sessionId: 'shared',
+                            summary: 'Other work',
+                            workingDirectory: '/explicit',
+                          ),
+                        ]
+                      : const [],
+                ),
+              ),
+            );
+            TmuxNavigatorAction? action;
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const [],
+                activeNativeAcpSessionKey: current,
+                acpSessionManager: manager,
+                mode: AgentWindowModePreference.preferNative,
+                onAction: (value) => action = value,
+              ),
+            );
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('All agents'));
+            await tester.pumpAndSettle();
+
+            expect(find.text('current'), findsOneWidget);
+            expect(find.text('Other work'), findsOneWidget);
+            expect(find.text('Older work'), findsNothing);
+            await tester.tap(find.text('Current work'));
+            await tester.pumpAndSettle();
+            expect(action, isNull);
+            await tester.tap(find.text('Archived'));
+            await tester.pumpAndSettle();
+            expect(find.text('Other work'), findsNothing);
+            expect(find.text('Older work'), findsOneWidget);
+
+            await tester.tap(find.widgetWithText(ChoiceChip, 'Claude Code'));
+            await tester.pumpAndSettle();
+            expect(find.text('Archived'), findsNothing);
+            expect(find.text('Older work'), findsNothing);
+            await tester.tap(find.widgetWithText(ChoiceChip, 'All agents'));
+            await tester.pumpAndSettle();
+            expect(find.text('Current work'), findsOneWidget);
+            await tester.tap(find.text('Other work'));
+            await tester.pumpAndSettle();
+            final resumed = action! as TmuxResumeAcpSessionAction;
+            expect(resumed.providerId, AcpBuiltinProviderIds.claudeAgent);
+            expect(resumed.acpSessionId, 'shared');
+          },
+        );
+
         for (final (mode, forcePicker) in [
           (AgentWindowModePreference.preferNative, false),
           (AgentWindowModePreference.preferTerminal, false),

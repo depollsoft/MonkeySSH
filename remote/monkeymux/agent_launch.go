@@ -32,7 +32,11 @@ func (ctx *agentLaunchContext) effectiveCwd() string {
 }
 
 func (ctx *agentLaunchContext) customInstructions() customInstructionsBundle {
-	return resolveCustomInstructions(ctx.effectiveCwd(), ctx.env)
+	bundle := resolveCustomInstructions(ctx.effectiveCwd(), ctx.env)
+	if _, _, hasMcp := ctx.orchestratorMcpCommand(); hasMcp {
+		bundle = bundle.withBuiltinInstruction(orchestratorWorktreeSystemPrompt)
+	}
+	return bundle
 }
 
 func (ctx *agentLaunchContext) addWarning(message string) {

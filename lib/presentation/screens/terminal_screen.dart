@@ -2104,16 +2104,37 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ];
   }
 
-  TmuxWindow? get _activeNativeAcpMuxWindow {
-    final bridgeId = _activeNativeAcpSessionKey?.bridgeId.trim();
-    if (bridgeId == null || bridgeId.isEmpty) return null;
+  TmuxWindow? _nativeAcpMuxWindowForBridge(String? bridgeId) {
+    final normalized = bridgeId?.trim();
+    if (normalized == null || normalized.isEmpty) return null;
     for (final window in _terminalMuxWindows) {
-      if (window.nativeAcpBridgeId == bridgeId) {
+      if (window.nativeAcpBridgeId == normalized) {
         return window;
       }
     }
     return null;
   }
+
+  /// Whether [window] is currently displaying the exact ACP session [key]
+  /// (forked conversations share a bridgeId, so matching bridge alone is not
+  /// sufficient to borrow a window's reported worktree paths).
+  bool _muxWindowMatchesNativeAcpSession(
+    TmuxWindow? window,
+    AcpSessionKey key,
+  ) {
+    if (window == null) return false;
+    final windowSessionId = window.nativeAcpSessionId?.trim();
+    final keySessionId = key.acpSessionId.trim();
+    if (windowSessionId == null ||
+        windowSessionId.isEmpty ||
+        keySessionId.isEmpty) {
+      return false;
+    }
+    return windowSessionId == keySessionId;
+  }
+
+  TmuxWindow? get _activeNativeAcpMuxWindow =>
+      _nativeAcpMuxWindowForBridge(_activeNativeAcpSessionKey?.bridgeId);
 
   bool get _serverSupportsWindowPromoteDemote {
     if (_activeMuxBackend != RemoteMuxBackend.monkeyMux) return false;
@@ -5338,8 +5359,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       int pixelHeight,
     ) {
       // The buffer reflows right after this callback without notifying
-      // listeners, so an open search refreshes on its own timer.
+      // listeners, so an open search refreshes on its own timer. Path
+      // underlines are tap targets too, so they follow in this frame.
       _scrollbackSearch?.terminalResized();
+      _queueVisibleTerminalPathUnderlineRefresh();
       session.updateTerminalWindowMetrics(
         columns: width,
         rows: height,
@@ -13617,6 +13640,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             !_nativeAgentViewKeys.containsKey(key.value)
         ? _pendingShareReconnect
         : null;
+    final matchingMuxWindow = _nativeAcpMuxWindowForBridge(key.bridgeId);
+    final worktreeWindow =
+        _muxWindowMatchesNativeAcpSession(matchingMuxWindow, key)
+        ? matchingMuxWindow
+        : null;
     return AgentChatScreen(
       connectionId: _connectionId,
       initialShare: initialShare,
@@ -13625,6 +13653,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       providerId: key.providerId,
       bridgeId: key.bridgeId,
       acpSessionId: key.acpSessionId,
+      workingTreeDirectory: worktreeWindow?.worktreePath,
+      workingTreeDirectories:
+          worktreeWindow?.effectiveWorktreePaths ?? const <String>[],
       initialRequest: key == widget.initialNativeAcpSessionKey
           ? widget.initialRequest
           : null,
@@ -14230,8 +14261,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   in _currentTmuxWindowsSnapshot ?? <TmuxWindow>[])
                 if (closed.id != null
                     ? window.id != closed.id
-                    : window.index != closed.index)
+                    : window.index != closed.index) ...[
                   window.currentPath,
+                  ...window.effectiveWorktreePaths,
+                ],
             ],
       liveWindowDirectories: sessionEnding || sessionName == null
           ? null
@@ -14240,8 +14273,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 session,
                 sessionName,
                 extraFlags: extraFlags,
-              ))
-                window.currentPath,
+              )) ...[window.currentPath, ...window.effectiveWorktreePaths],
             ],
     );
   }
@@ -18502,17 +18534,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return queryParameters;
   }
 
-  Future<String?> _resolveCurrentTmuxPaneDirectory() async {
-    final fallbackDirectory = normalizeSftpAbsolutePath(_tmuxWorkingDirectory);
+  Future<({TmuxPaneContext? context, bool discarded})>
+  _queryCurrentTmuxPaneContext() async {
     final connectionId = _connectionId;
     final sessionName = _tmuxSessionName;
     if (!_isTmuxActive || connectionId == null || sessionName == null) {
-      return fallbackDirectory;
+      return (context: null, discarded: false);
     }
 
     final session = _sessionsNotifier?.getSession(connectionId);
     if (session == null) {
-      return fallbackDirectory;
+      return (context: null, discarded: false);
     }
 
     final backend = _activeTerminalConnectionBackend(session);
@@ -18525,22 +18557,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     } on Object catch (error) {
       if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
       // The directory hint is optional. A control timeout or rejected
-      // command shouldn't prevent the file browser from opening.
+      // command shouldn't prevent the file browser or changes sheet from opening.
       DiagnosticsLogService.instance.debug(
         'tmux.ui',
         'pane_directory_failed',
         fields: {'errorType': error.runtimeType},
       );
+      if (!_ownsTerminalConnectionBackend(session, backend, windowKey)) {
+        return (context: null, discarded: true);
+      }
+      return (context: null, discarded: false);
     }
     if (!_ownsTerminalConnectionBackend(session, backend, windowKey)) {
-      return null;
+      return (context: null, discarded: true);
     }
     final paneDirectory = normalizeSftpAbsolutePath(paneContext?.currentPath);
-    if (paneDirectory == null) {
-      return fallbackDirectory;
-    }
     final paneCommand = paneContext?.currentCommand?.trim();
-    if (mounted &&
+    if (paneDirectory != null &&
+        mounted &&
         (paneDirectory != _tmuxWorkingDirectory ||
             paneCommand != _tmuxCurrentCommand)) {
       setState(() {
@@ -18550,7 +18584,28 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             : paneCommand;
       });
     }
-    return paneDirectory;
+    if (paneContext == null) {
+      return (context: null, discarded: false);
+    }
+    return (
+      context: TmuxPaneContext(
+        currentPath: paneDirectory ?? paneContext.currentPath,
+        currentCommand: paneCommand,
+        worktreePath: paneContext.worktreePath,
+        worktreePaths: paneContext.worktreePaths,
+      ),
+      discarded: false,
+    );
+  }
+
+  Future<String?> _resolveCurrentTmuxPaneDirectory() async {
+    final fallbackDirectory = normalizeSftpAbsolutePath(_tmuxWorkingDirectory);
+    final result = await _queryCurrentTmuxPaneContext();
+    if (result.discarded) {
+      return null;
+    }
+    return normalizeSftpAbsolutePath(result.context?.currentPath) ??
+        fallbackDirectory;
   }
 
   String? get _currentTerminalPaneWorkingDirectory {
