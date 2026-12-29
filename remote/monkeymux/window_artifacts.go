@@ -713,9 +713,8 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 	stateRevision := s.bumpStateRevisionLocked()
 	snapshots := s.snapshotsLocked()
 	window.lastBroadcast = time.Now()
-	s.mu.Unlock()
 
-	s.broadcast(controlResponse{
+	s.broadcastLocked(controlResponse{
 		Type:          "window_updated",
 		Session:       s.session,
 		ServerID:      serverID,
@@ -723,7 +722,7 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		StateRevision: stateRevision,
 		Window:        ptrWindowSnapshot(snapshot),
 	})
-	s.broadcast(controlResponse{
+	s.broadcastLocked(controlResponse{
 		Type:          "window_list",
 		Session:       s.session,
 		ServerID:      serverID,
@@ -731,6 +730,7 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		StateRevision: stateRevision,
 		Windows:       snapshots,
 	})
+	s.mu.Unlock()
 	return snapshot, result, true, nil
 }
 
@@ -803,9 +803,8 @@ func (s *muxServer) removeWindowArtifact(request controlMessage) (windowSnapshot
 	stateRevision := s.bumpStateRevisionLocked()
 	snapshots := s.snapshotsLocked()
 	window.lastBroadcast = time.Now()
-	s.mu.Unlock()
 
-	s.broadcast(controlResponse{
+	s.broadcastLocked(controlResponse{
 		Type:          "window_updated",
 		Session:       s.session,
 		ServerID:      serverID,
@@ -813,7 +812,7 @@ func (s *muxServer) removeWindowArtifact(request controlMessage) (windowSnapshot
 		StateRevision: stateRevision,
 		Window:        ptrWindowSnapshot(snapshot),
 	})
-	s.broadcast(controlResponse{
+	s.broadcastLocked(controlResponse{
 		Type:          "window_list",
 		Session:       s.session,
 		ServerID:      serverID,
@@ -821,6 +820,7 @@ func (s *muxServer) removeWindowArtifact(request controlMessage) (windowSnapshot
 		StateRevision: stateRevision,
 		Windows:       snapshots,
 	})
+	s.mu.Unlock()
 	return snapshot, true, nil
 }
 
