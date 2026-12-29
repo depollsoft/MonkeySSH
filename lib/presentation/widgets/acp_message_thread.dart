@@ -1241,13 +1241,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   AcpThreadScrollAnchor? _anchorAtReader(List<AcpTimelineEntry> previous) {
     if (!_controller.hasClients || !_controller.position.hasPixels) return null;
     final position = _controller.position;
+    // Only a chat that loads its history in parts numbers its entries anew. In
+    // another, a prompt that was sent twice must not be taken for the other.
+    final ids = widget.history == null
+        ? {for (final entry in widget.entries) entry.id}
+        : null;
     for (final (row, box) in _rowsOnScreen()) {
-      final id = acpEntryIdAfterLoad(
-        previous,
-        widget.entries,
-        row.entry.id,
-        sameContent: true,
-      );
+      final id = ids == null
+          ? acpEntryIdAfterLoad(
+              previous,
+              widget.entries,
+              row.entry.id,
+              sameContent: true,
+            )
+          : ids.lookup(row.entry.id);
       if (id == null) continue;
       final viewport = RenderAbstractViewport.maybeOf(box);
       if (viewport == null) return null;

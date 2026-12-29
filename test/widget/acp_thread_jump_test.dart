@@ -556,6 +556,29 @@ void main() {
       }
     });
 
+    testWidgets('a rewind elsewhere leaves the reader at a prompt that was '
+        'sent many times', (tester) async {
+      await open(tester, [
+        for (var turn = 0; turn < 60; turn++) ...[
+          AcpUserPromptEntry(
+            id: 'prompt-$turn',
+            parts: const [AcpTextPart('Continue')],
+          ),
+          AcpAssistantMessageEntry(id: 'reply-$turn', markdown: 'Done ' * 200),
+        ],
+      ]);
+      select(tester, 30);
+      await tester.pumpAndSettle();
+      chat.currentState!.change(
+        () => chat.currentState!.entries = chat.currentState!.entries.sublist(
+          0,
+          80,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expectAtTop(tester, 'prompt-30');
+    });
+
     testWidgets('a jump ends at its target while the rest of the chat loads', (
       tester,
     ) async {
