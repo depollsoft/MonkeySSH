@@ -3191,6 +3191,70 @@ exit 17
         },
       );
 
+      testWidgets('a launch follows the resize sent just before it', (
+        tester,
+      ) async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 911);
+        final output = StreamController<Uint8List>();
+        final control = _buildSilentControlSession(output);
+        final requests = <Map<String, Object?>>[];
+        when(() => installer.ensureInstalled(session))
+            .thenAnswer((_) async => _fakeInstallation);
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => control);
+        when(() => control.write(any())).thenAnswer((invocation) {
+          final data = invocation.positionalArguments.single as List<int>;
+          requests.add(jsonDecode(utf8.decode(data)) as Map<String, Object?>);
+        });
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        )..watchWindowChanges(session, 'work');
+        Future<void> answer(String type) async {
+          for (final request in requests) {
+            final line = jsonEncode({'id': request['id'], 'type': type});
+            output.add(utf8.encode('$line\n'));
+          }
+          requests.clear();
+          await tester.pump();
+        }
+
+        // The first command opens the channel.
+        expect(service.hasLiveControlChannel(session, 'work'), isFalse);
+        final windows = service.listWindows(session, 'work');
+        await tester.pump();
+        await answer('window_list');
+        await windows;
+        expect(service.hasLiveControlChannel(session, 'work'), isTrue);
+
+        final resize = service.resizeTerminal(
+          session,
+          'work',
+          columns: 48,
+          rows: 36,
+          redraw: true,
+        );
+        final launch = service.createWindow(session, 'work');
+        await tester.pump();
+        // Both are on their way in this order, on the same channel, before
+        // the helper answers either.
+        expect(requests.map((request) => request['type']), [
+          'resize',
+          'create_window',
+        ]);
+        verify(() => client.execute(any(), pty: any(named: 'pty'))).called(1);
+
+        await answer('ok');
+        await resize;
+        await launch;
+        await tester.runAsync(() async {
+          await output.close();
+          await service.clearCache(911);
+        });
+      });
+
       testWidgets('window edits wait until the helper replies to a launch', (
         tester,
       ) async {
