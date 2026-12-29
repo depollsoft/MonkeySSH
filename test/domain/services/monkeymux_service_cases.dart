@@ -2667,7 +2667,7 @@ exit 17
         // The server sends a hidden title, and the window's activity with it,
         // only every five seconds. A host whose clock is behind makes that
         // activity look older still.
-        for (final behind in [0, 6, 10, 14]) {
+        for (final behind in [0, 4, 10, 14]) {
           test('never makes a working agent idle for a restart, with a host '
               'clock $behind s behind', () async {
             final viewers = ConnectionViewers();
@@ -2681,7 +2681,7 @@ exit 17
             server.sendWindows([codex(behind: behind)]);
             await pumpEventQueue();
             final hidden = server.titleHidden.last == '@1';
-            expect(hidden, behind < 8);
+            expect(hidden, behind < 5);
 
             TmuxWindow agent({required int secondsOld}) => TmuxWindow(
               index: 0,

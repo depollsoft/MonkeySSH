@@ -134,6 +134,53 @@ func TestHiddenTitleKeepsActivityCurrent(t *testing.T) {
 	})
 }
 
+// An agent that pauses and goes on, whatever the rhythm. The update that ends
+// a wait can tell of activity from its start.
+func TestHiddenTitleKeepsActivityCurrentAfterAPause(t *testing.T) {
+	for _, onlyTitles := range []bool{true, false} {
+		t.Run(fmt.Sprintf("only titles: %v", onlyTitles), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := newHiddenTitleServer(t)
+				phone, tablet := newWindowReader(t, server), newWindowReader(t, server)
+				reportShown(t, server, phone, hidesTitleOfFirstWindow)
+				animateTitle(server, 0)
+				age := func(r *windowReader) int64 {
+					t.Helper()
+					known := r.latest(t).LastActivityEpochSeconds
+					server.mu.Lock()
+					defer server.mu.Unlock()
+					if known == server.snapshotLocked(server.windows[0]).LastActivityEpochSeconds {
+						return 0
+					}
+					return time.Now().Unix() - known
+				}
+				started := time.Now()
+				for frame, pause := 1, 100*time.Millisecond; pause < 12*time.Second; pause += 100 * time.Millisecond {
+					for range 3 {
+						if onlyTitles || frame%4 == 0 {
+							animateTitle(server, frame)
+						} else {
+							server.handleWindowOutput("@1", []byte("."))
+						}
+						frame++
+						for wait := pause; wait > 0; wait -= 100 * time.Millisecond {
+							time.Sleep(100 * time.Millisecond)
+							// Output without a title can also reach a client that shows
+							// titles later than that.
+							if got, shown := age(phone), age(tablet); got > 5 && got > shown {
+								t.Fatalf("pause of %v: the activity the app has is %d s old and not the latest", pause, got)
+							}
+						}
+					}
+				}
+				if got, most := len(phone.got), int(time.Since(started)/windowActivityUpdateInterval)*3/2; got > most {
+					t.Errorf("%v took %d updates, want at most %d", time.Since(started), got, most)
+				}
+			})
+		})
+	}
+}
+
 func TestHiddenTitleDelaysNothingElse(t *testing.T) {
 	changes := map[string]struct {
 		change func(*muxServer)

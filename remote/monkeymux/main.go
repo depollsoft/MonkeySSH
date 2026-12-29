@@ -9983,7 +9983,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				CallerWindowID: callerID,
 			}
 			client.send(list)
-			client.noteSentLocked(list)
+			s.noteSentLocked(client, list)
 			if cached && !s.closed {
 				s.triggerBackgroundMetadataRefreshLocked()
 			}
@@ -11072,7 +11072,7 @@ func (s *muxServer) broadcastLocked(response controlResponse) {
 			continue
 		}
 		client.enqueue(frame)
-		client.noteSentLocked(response)
+		s.noteSentLocked(client, response)
 	}
 }
 

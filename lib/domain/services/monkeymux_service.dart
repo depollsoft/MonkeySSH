@@ -4205,7 +4205,7 @@ class _MonkeyMuxSessionState {
   /// Whether the current control connection reported some window's activity at
   /// most [_recentActivitySeconds] ago by this device's clock.
   bool activityReadRecent = false;
-  static const _recentActivitySeconds = 8;
+  static const _recentActivitySeconds = 5;
 
   /// Takes note of the activity in [received], which must come from the server.
   /// Windows cached from an earlier connection say nothing about its clock now.

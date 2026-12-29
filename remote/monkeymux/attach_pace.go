@@ -263,28 +263,36 @@ func (s *muxServer) setClientRefreshesLocked(client *controlClient, away, titles
 // titleHold thins out the updates of a window whose title the client's app
 // does not show, although the window is active. Agents change their title up
 // to ten times a second. One that differs from what the client has only in its
-// title and activity waits until windowActivityUpdateInterval after the last
-// one. The latest is always sent then, or the app would take a working agent
-// for idle.
+// title and activity waits while the activity that the client knows is less
+// than windowActivityUpdateInterval ago. The latest is always sent then, or the
+// app would take a working agent for idle.
 type titleHold struct {
 	windowID string
-	// sent is the window as the client last got it, at sentAt.
-	sent      *windowSnapshot
-	sentAt    time.Time
-	scheduled bool
+	// sent is the window as the client last got it.
+	sent *windowSnapshot
+	// due is when the activity in sent gets too old, and timer sends the latest
+	// update then.
+	due   time.Time
+	timer *time.Timer
 }
 
 // noteSentLocked records a response that was sent to the client.
-func (c *controlClient) noteSentLocked(response controlResponse) {
-	hold := &c.titleHold
-	switch {
-	case len(response.Windows) > 0:
+func (s *muxServer) noteSentLocked(client *controlClient, response controlResponse) {
+	hold := &client.titleHold
+	if len(response.Windows) > 0 {
 		// The client may now have something of the window that sent lacks, so
 		// the next update does not wait.
 		hold.sent = nil
-	case response.Type == "window_updated" && response.Window != nil && response.Window.ID == hold.windowID:
-		hold.sent, hold.sentAt = response.Window, time.Now()
-		delete(c.skippedRefreshes, hold.windowID)
+	}
+	if response.Type != "window_updated" || response.Window == nil || response.Window.ID != hold.windowID {
+		return
+	}
+	if window := s.windowByIDLocked(hold.windowID); window != nil {
+		// The activity can be older than the update. It is never newer, but a
+		// clock that was set back makes it look so.
+		age := max(0, time.Since(window.lastActivity))
+		hold.sent, hold.due = response.Window, time.Now().Add(windowActivityUpdateInterval-age)
+		delete(client.skippedRefreshes, hold.windowID)
 	}
 }
 
@@ -296,7 +304,7 @@ func (s *muxServer) holdsTitleLocked(client *controlClient, window *muxWindow) b
 	if hold.windowID != window.id || hold.sent == nil {
 		return false
 	}
-	wait := windowActivityUpdateInterval - time.Since(hold.sentAt)
+	wait := time.Until(hold.due)
 	if wait <= 0 {
 		return false
 	}
@@ -306,17 +314,17 @@ func (s *muxServer) holdsTitleLocked(client *controlClient, window *muxWindow) b
 	if !reflect.DeepEqual(next, *hold.sent) {
 		return false
 	}
-	if !hold.scheduled {
-		hold.scheduled = true
-		time.AfterFunc(wait, func() {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			hold.scheduled = false
-			if _, connected := s.controls[client]; connected && !s.closed {
-				s.sendSkippedRefreshesLocked(client)
-			}
-		})
+	if hold.timer != nil {
+		hold.timer.Reset(wait)
+		return true
 	}
+	hold.timer = time.AfterFunc(wait, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, connected := s.controls[client]; connected && !s.closed {
+			s.sendSkippedRefreshesLocked(client)
+		}
+	})
 	return true
 }
 
@@ -368,7 +376,7 @@ func (s *muxServer) broadcastWindowRefreshLocked(window *muxWindow) {
 	}
 	for _, client := range recipients {
 		client.enqueue(frame)
-		client.noteSentLocked(update)
+		s.noteSentLocked(client, update)
 	}
 }
 
@@ -405,7 +413,7 @@ func (s *muxServer) sendSkippedRefreshesLocked(client *controlClient) {
 		update := s.windowUpdatedLocked(window)
 		if frame, ok := encodeControlFrame(update); ok {
 			client.enqueue(frame)
-			client.noteSentLocked(update)
+			s.noteSentLocked(client, update)
 		}
 	}
 }
