@@ -364,17 +364,23 @@ double? resolveTerminalOverflowMenuMaxHeight({
 @visibleForTesting
 class MonkeyMuxForcedReloadRequest {
   /// Creates a request for the currently attached remote workspace.
-  MonkeyMuxForcedReloadRequest(this.sessionName);
+  MonkeyMuxForcedReloadRequest(
+    this.sessionName, {
+    this.policy = MonkeyMuxServerUpdatePolicy.force,
+  });
 
   /// Workspace to reload when the replacement SSH connection attaches.
   final String sessionName;
+
+  /// How the attach replaces the running server.
+  final MonkeyMuxServerUpdatePolicy policy;
   bool _pending = true;
 
   /// Consumes the request once, only for its intended workspace.
   MonkeyMuxServerUpdatePolicy? consumePolicy(String attachingSessionName) {
     if (!_pending || attachingSessionName != sessionName) return null;
     _pending = false;
-    return MonkeyMuxServerUpdatePolicy.force;
+    return policy;
   }
 
   /// Prevents a failed or cancelled attempt from forcing a later attach.
@@ -2560,6 +2566,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _uploadProgressListenable = Listenable.merge([
       _pasteUploadProgress,
       _monkeyMuxInstallerService.uploadProgress,
+      _monkeyMuxInstallerService.readyUpdates,
     ]);
     _terminalBackendService = ref.read(
       terminalConnectionBackendServiceProvider,
@@ -7379,6 +7386,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     try {
       MonkeyMuxServerUpdatePolicy? requestedUpdatePolicy;
       MonkeyMuxInstallation? deferredInstallation;
+      var updateInBackground = false;
       final installation = await _monkeyMuxInstallerService.ensureInstalled(
         session,
         priority: SshExecPriority.normal,
@@ -7387,9 +7395,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             request,
             resolveRunningStatus: () => _monkeyMuxService
                 .runningServerStatusFromInstalledHelpers(session, sessionName),
+            canUpdateInBackground: _monkeyMuxInstallerService
+                .canUpdateInBackground(session),
           );
           requestedUpdatePolicy = decision.updatePolicy;
           deferredInstallation = decision.reuseInstallation;
+          updateInBackground = decision.updateInBackground;
           return decision.install;
         },
         reuseInstallation: () => deferredInstallation,
@@ -7453,6 +7464,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               installation: installation,
             )
           : null;
+      if (updateInBackground) unawaited(_updateMonkeyMuxInBackground(session));
       return (
         installation: installation,
         updatePolicy: updatePolicy,
@@ -7645,6 +7657,64 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  /// Uploads the bundled helper while the workspace runs on the one it has.
+  /// The restart that puts it to use is offered by [_readyMonkeyMuxUpdate].
+  Future<void> _updateMonkeyMuxInBackground(SshSession session) async {
+    final updated = await _monkeyMuxInstallerService.updateInBackground(
+      session,
+    );
+    if (updated || !mounted || _connectionId != session.connectionId) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Could not upload the MonkeyMux update. MonkeySSH will ask again '
+          'when you next connect.',
+        ),
+      ),
+    );
+  }
+
+  /// The helper version this workspace can restart on, if it is installed.
+  String? get _readyMonkeyMuxUpdate =>
+      _hasRoomForRestartNotice && _isConnectedToMonkeyMux
+      ? _monkeyMuxInstallerService.readyUpdates.value[_connectionId]
+      : null;
+
+  bool get _isConnectedToMonkeyMux {
+    final session = _activeSession();
+    return !_isConnecting &&
+        session != null &&
+        _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        _sessionsNotifier?.getState(session.connectionId) ==
+            SshConnectionState.connected;
+  }
+
+  /// Reconnects and lets the attach replace the workspace's server.
+  Future<void> _reloadMonkeyMux(
+    MonkeyMuxServerUpdatePolicy policy, {
+    required String message,
+  }) async {
+    if (!_isConnectedToMonkeyMux) return;
+    final sessionName =
+        _tmuxSessionName ?? _activeSession()?.remoteMuxSessionName;
+    if (sessionName == null || sessionName.trim().isEmpty) return;
+    final request = MonkeyMuxForcedReloadRequest(
+      sessionName.trim(),
+      policy: policy,
+    );
+    _forcedMonkeyMuxReloadRequest = request;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+    try {
+      await _reconnect();
+    } finally {
+      request.cancel();
+      if (identical(_forcedMonkeyMuxReloadRequest, request)) {
+        _forcedMonkeyMuxReloadRequest = null;
+      }
+    }
+  }
+
   Future<MonkeyMuxServerUpdatePolicy> _resolveMonkeyMuxServerUpdatePolicy(
     SshSession session,
     MonkeyMuxInstallation installation,
@@ -7659,11 +7729,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     // Continuing an existing window cannot replace the daemon we verified.
     if (_continuationTarget != null) return MonkeyMuxServerUpdatePolicy.never;
-    final forcedPolicy = _forcedMonkeyMuxReloadRequest?.consumePolicy(
+    final reloadPolicy = _forcedMonkeyMuxReloadRequest?.consumePolicy(
       sessionName,
     );
-    if (forcedPolicy != null) {
-      _forcedMonkeyMuxReloadRequest = null;
+    if (reloadPolicy != null) _forcedMonkeyMuxReloadRequest = null;
+    if (reloadPolicy == MonkeyMuxServerUpdatePolicy.force) {
       final runningVersion = status?.version?.trim();
       if (runningVersion != null && runningVersion.isNotEmpty) {
         _pendingMonkeyMuxServerReplacement = (
@@ -7683,7 +7753,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           'installedDuringCall': installation.installedDuringCall,
         },
       );
-      return forcedPolicy;
+      return MonkeyMuxServerUpdatePolicy.force;
     }
     // A deferred update has already been decided in the install dialog. Do not
     // compare the reused helper as if it were the bundled update or prompt again.
@@ -7727,6 +7797,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (bundledVersionIsNewer) {
       final updatePolicy =
           preferredUpdatePolicy ??
+          reloadPolicy ??
           await _confirmMonkeyMuxRunningServerUpdate(
             status: status,
             bundledVersion: bundledVersion,
@@ -7942,6 +8013,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required MonkeyMuxServerStatus status,
     required String bundledVersion,
     MonkeyMuxInstallRequest? installRequest,
+    bool inBackground = false,
   }) async {
     if (!mounted) {
       return MonkeyMuxServerUpdatePolicy.never;
@@ -7984,7 +8056,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    installRequest == null
+                    inBackground
+                        ? 'MonkeySSH will connect with $currentVersionLabel '
+                              'and upload helper $bundledVersion meanwhile. '
+                              'You choose when to restart this workspace, '
+                              'which will automatically restore its existing '
+                              'windows.'
+                        : installRequest == null
                         ? 'MonkeySSH can restart this workspace with helper '
                               '$bundledVersion and automatically restore its '
                               'existing windows.'
@@ -8022,7 +8100,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   ),
                   const SizedBox(height: 16),
                   Text(
-                    canKeepWorkspace
+                    inBackground
+                        ? 'Use $currentVersionLabel for now to connect without '
+                              'uploading the update.'
+                        : canKeepWorkspace
                         ? 'Use $currentVersionLabel for now to connect without '
                               'changing the running workspace.'
                         : 'No installed helper matches the running version. '
@@ -8059,7 +8140,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             FilledButton(
               onPressed: () =>
                   Navigator.pop(context, MonkeyMuxServerUpdatePolicy.always),
-              child: const Text('Update and restore'),
+              child: Text(
+                inBackground ? 'Update in background' : 'Update and restore',
+              ),
             ),
           ],
         );
@@ -8102,20 +8185,28 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       bool install,
       MonkeyMuxServerUpdatePolicy? updatePolicy,
       MonkeyMuxInstallation? reuseInstallation,
+      bool updateInBackground,
     })
   >
   _confirmMonkeyMuxInstall(
     MonkeyMuxInstallRequest request, {
     Future<MonkeyMuxServerStatus?> Function()? resolveRunningStatus,
+    bool canUpdateInBackground = false,
   }) async {
+    const cancelled = (
+      install: false,
+      updatePolicy: null,
+      reuseInstallation: null,
+      updateInBackground: false,
+    );
     if (!mounted) {
-      return (install: false, updatePolicy: null, reuseInstallation: null);
+      return cancelled;
     }
     MonkeyMuxServerStatus? runningStatus;
     if (resolveRunningStatus != null) {
       runningStatus = await resolveRunningStatus();
       if (!mounted) {
-        return (install: false, updatePolicy: null, reuseInstallation: null);
+        return cancelled;
       }
     }
     final updateStatus =
@@ -8129,27 +8220,39 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final bundledVersionIsNewer =
         versionComparison != null && versionComparison > 0;
     if (updateStatus != null && bundledVersionIsNewer) {
+      final runningInstallation = updateStatus.hasMatchingInstallation
+          ? updateStatus.installation
+          : null;
+      final inBackground = canUpdateInBackground && runningInstallation != null;
       final updatePolicy = await _confirmMonkeyMuxRunningServerUpdate(
         status: updateStatus,
         bundledVersion: request.version,
         installRequest: request,
+        inBackground: inBackground,
       );
       if (!mounted) {
-        return (install: false, updatePolicy: null, reuseInstallation: null);
+        return cancelled;
       }
+      final approved = updatePolicy == MonkeyMuxServerUpdatePolicy.always;
       return (
-        install: updatePolicy == MonkeyMuxServerUpdatePolicy.always,
-        updatePolicy: updatePolicy,
-        reuseInstallation:
-            updatePolicy == MonkeyMuxServerUpdatePolicy.never &&
-                updateStatus.hasMatchingInstallation
-            ? updateStatus.installation
-            : null,
+        install: approved && !inBackground,
+        updatePolicy: inBackground
+            ? MonkeyMuxServerUpdatePolicy.never
+            : updatePolicy,
+        reuseInstallation: approved && !inBackground
+            ? null
+            : runningInstallation,
+        updateInBackground: approved && inBackground,
       );
     }
     if (updateStatus == null && _monkeyMuxInstallPreApproved) {
       _monkeyMuxInstallPreApproved = false;
-      return (install: true, updatePolicy: null, reuseInstallation: null);
+      return (
+        install: true,
+        updatePolicy: null,
+        reuseInstallation: null,
+        updateInBackground: false,
+      );
     }
     final title = switch ((updateStatus, bundledVersionIsNewer)) {
       (null, _) => 'Install MonkeyMux helper?',
@@ -8213,6 +8316,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       install: confirmed ?? false,
       updatePolicy: null,
       reuseInstallation: null,
+      updateInBackground: false,
     );
   }
 
@@ -10319,7 +10423,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           listenable: _uploadProgressListenable,
           builder: (context, _) {
             final strip = _currentUploadProgressStrip();
-            final outdatedOffer = strip == null && !_creatingWorktree.value
+            final readyUpdate = strip == null && !_creatingWorktree.value
+                ? _readyMonkeyMuxUpdate
+                : null;
+            final outdatedOffer =
+                strip == null && readyUpdate == null && !_creatingWorktree.value
                 ? _currentTerminalOutdatedRestartOffer()
                 : null;
             final disableAnimations =
@@ -10341,39 +10449,48 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                       bottom: applyBottomSafeArea,
                       child: strip,
                     )
+                  : readyUpdate != null
+                  ? _buildRestartNotice(
+                      key: const ValueKey<String>('terminal-monkeymux-update'),
+                      applyBottomSafeArea: applyBottomSafeArea,
+                      child: MonkeyMuxUpdateReadyBanner(
+                        version: readyUpdate,
+                        onRestart: () => unawaited(
+                          _reloadMonkeyMux(
+                            MonkeyMuxServerUpdatePolicy.always,
+                            message: 'Restarting MonkeyMux…',
+                          ),
+                        ),
+                        onDismiss: () {
+                          final connectionId = _connectionId;
+                          if (connectionId != null) {
+                            _monkeyMuxInstallerService.dismissReadyUpdate(
+                              connectionId,
+                            );
+                          }
+                          _focusKeyboardInput();
+                        },
+                      ),
+                    )
                   : outdatedOffer != null
-                  ? SafeArea(
+                  ? _buildRestartNotice(
                       key: ValueKey<String>(
                         'terminal-outdated-restart:${outdatedOffer.dismissalKey}',
                       ),
-                      top: false,
-                      bottom: applyBottomSafeArea,
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(
-                          FluttyTheme.spacingSm,
-                          0,
-                          FluttyTheme.spacingSm,
-                          FluttyTheme.spacingSm,
+                      applyBottomSafeArea: applyBottomSafeArea,
+                      child: AgentOutdatedRestartBanner(
+                        offer: outdatedOffer,
+                        restarting: _isRestartingActiveTerminalWindow,
+                        onRestart: () => unawaited(
+                          _restartOutdatedTerminalWindow(outdatedOffer),
                         ),
-                        child: Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 640),
-                            child: AgentOutdatedRestartBanner(
-                              offer: outdatedOffer,
-                              restarting: _isRestartingActiveTerminalWindow,
-                              onRestart: () => unawaited(
-                                _restartOutdatedTerminalWindow(outdatedOffer),
-                              ),
-                              onDismiss: () {
-                                setState(
-                                  () => _dismissedTerminalOutdatedOfferKey =
-                                      outdatedOffer.dismissalKey,
-                                );
-                                _focusKeyboardInput();
-                              },
-                            ),
-                          ),
-                        ),
+                        onDismiss: () {
+                          setState(
+                            () => _dismissedTerminalOutdatedOfferKey =
+                                outdatedOffer.dismissalKey,
+                          );
+                          _focusKeyboardInput();
+                        },
                       ),
                     )
                   : const SizedBox.shrink(
@@ -10384,6 +10501,30 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ),
       ),
     ],
+  );
+
+  Widget _buildRestartNotice({
+    required Key key,
+    required bool applyBottomSafeArea,
+    required Widget child,
+  }) => SafeArea(
+    key: key,
+    top: false,
+    bottom: applyBottomSafeArea,
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(
+        FluttyTheme.spacingSm,
+        0,
+        FluttyTheme.spacingSm,
+        FluttyTheme.spacingSm,
+      ),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 640),
+          child: child,
+        ),
+      ),
+    ),
   );
 
   TerminalPasteUploadStrip? _currentUploadProgressStrip() {
@@ -19394,14 +19535,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  /// Whether the bottom of the terminal is free for a restart notice: no
+  /// native chat, open window list or search field is there.
+  bool get _hasRoomForRestartNotice =>
+      _activeNativeAcpSessionKey == null &&
+      _nativeAcpLaunchState == null &&
+      _isTmuxActive &&
+      (!_isTmuxBarExpanded || _isTmuxBarDocked) &&
+      _scrollbackSearch == null;
+
   AgentOutdatedRestartOffer? _currentTerminalOutdatedRestartOffer() {
-    if (_activeNativeAcpSessionKey != null ||
-        _nativeAcpLaunchState != null ||
-        !_isTmuxActive ||
-        (_isTmuxBarExpanded && !_isTmuxBarDocked) ||
-        _scrollbackSearch != null) {
-      return null;
-    }
+    if (!_hasRoomForRestartNotice) return null;
     final session = _activeSession();
     final active = _activeTerminalMuxWindow;
     if (session == null ||
@@ -19665,22 +19809,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         break;
       case 'force_monkeymux_reload':
         if (!_forceMonkeyMuxReloadMenuState.enabled) return;
-        final sessionName =
-            _tmuxSessionName ?? _activeSession()?.remoteMuxSessionName;
-        if (sessionName == null || sessionName.trim().isEmpty) return;
-        final request = MonkeyMuxForcedReloadRequest(sessionName.trim());
-        _forcedMonkeyMuxReloadRequest = request;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Forcing MonkeyMux reload…')),
+        await _reloadMonkeyMux(
+          MonkeyMuxServerUpdatePolicy.force,
+          message: 'Forcing MonkeyMux reload…',
         );
-        try {
-          await _reconnect();
-        } finally {
-          request.cancel();
-          if (identical(_forcedMonkeyMuxReloadRequest, request)) {
-            _forcedMonkeyMuxReloadRequest = null;
-          }
-        }
         break;
       case 'toggle_device_debug':
         await _toggleDeviceDebug();

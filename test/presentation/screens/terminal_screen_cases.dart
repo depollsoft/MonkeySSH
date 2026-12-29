@@ -927,17 +927,52 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
 final _noMonkeyMuxUploadProgress =
     ValueNotifier<Map<int, MonkeyMuxInstallProgress>>(const {});
 
+final _noMonkeyMuxUpdates = ValueNotifier<Map<int, String>>(const {});
+
 class _MockMonkeyMuxInstallerService extends Mock
     implements MonkeyMuxInstallerService {
   @override
   ValueListenable<Map<int, MonkeyMuxInstallProgress>> get uploadProgress =>
       _noMonkeyMuxUploadProgress;
+
+  @override
+  ValueListenable<Map<int, String>> get readyUpdates => _noMonkeyMuxUpdates;
 }
 
 class _PromptingMonkeyMuxInstallerService implements MonkeyMuxInstallerService {
-  _PromptingMonkeyMuxInstallerService({required this.request, this.upload});
+  _PromptingMonkeyMuxInstallerService({
+    required this.request,
+    this.upload,
+    this.updatesInBackground = true,
+  });
 
   final MonkeyMuxInstallRequest request;
+  final bool updatesInBackground;
+
+  /// Background updates in progress, by connection.
+  final updates = <int, Completer<bool>>{};
+
+  @override
+  final ValueNotifier<Map<int, String>> readyUpdates = ValueNotifier(const {});
+
+  @override
+  bool canUpdateInBackground(SshSession session) => updatesInBackground;
+
+  @override
+  Future<bool> updateInBackground(SshSession session) async {
+    final update = updates[session.connectionId] = Completer<bool>();
+    final updated = await update.future;
+    if (updated) {
+      _installed = true;
+      readyUpdates.value = {session.connectionId: request.version};
+    }
+    return updated;
+  }
+
+  @override
+  void dismissReadyUpdate(int connectionId) => readyUpdates.value = const {};
+
+  bool _installed = false;
 
   /// When set, an approved install reports half its bytes uploaded and waits
   /// for this to complete before finishing.
@@ -958,6 +993,13 @@ class _PromptingMonkeyMuxInstallerService implements MonkeyMuxInstallerService {
     MonkeyMuxInstallation? Function()? reuseInstallation,
   }) async {
     ensureInstalledCalls++;
+    if (_installed) {
+      return MonkeyMuxInstallation(
+        executablePath: '/tmp/monkeymux',
+        platform: request.platform,
+        version: request.version,
+      );
+    }
     if (confirmInstall == null) {
       throw const MonkeyMuxInstallConfirmationRequiredException();
     }
@@ -1622,6 +1664,18 @@ void registerTerminalScreenTests({
         expect(
           request.consumePolicy('work'),
           MonkeyMuxServerUpdatePolicy.force,
+        );
+        expect(request.consumePolicy('work'), isNull);
+      });
+
+      test('an accepted update restarts only an older server', () {
+        final request = MonkeyMuxForcedReloadRequest(
+          'work',
+          policy: MonkeyMuxServerUpdatePolicy.always,
+        );
+        expect(
+          request.consumePolicy('work'),
+          MonkeyMuxServerUpdatePolicy.always,
         );
         expect(request.consumePolicy('work'), isNull);
       });
@@ -31088,6 +31142,7 @@ void registerTerminalScreenTests({
             ),
             // A deferred update must attach without ever starting this upload.
             upload: deferred ? Completer<void>() : null,
+            updatesInBackground: false,
           );
           addTearDown(monkeyMuxInstallerService.progress.dispose);
           final monkeyMuxService = _MockMonkeyMuxService()
@@ -31242,6 +31297,158 @@ void registerTerminalScreenTests({
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+      }
+
+      for (final outcome in ['restart', 'dismiss', 'failure']) {
+        testWidgets(
+          'connects with the old MonkeyMux while its update uploads: $outcome',
+          (tester) async {
+            const sessionName = 'work';
+            const ready = ValueKey('monkeymux-update-ready-banner');
+            const oldServer = MonkeyMuxServerStatus(
+              version: '0.1.13',
+              capabilities: {'shutdown'},
+              installation: MonkeyMuxInstallation(
+                executablePath: '/tmp/existing-monkeymux',
+                platform: 'darwin-arm64',
+                version: '0.1.13',
+              ),
+            );
+            final installer = _PromptingMonkeyMuxInstallerService(
+              request: const MonkeyMuxInstallRequest(
+                platform: 'darwin-arm64',
+                version: '0.1.14',
+                size: 1536,
+              ),
+            );
+            addTearDown(installer.progress.dispose);
+            addTearDown(installer.readyUpdates.dispose);
+            final mux = _MockMonkeyMuxService()
+              ..installedHelpersStatus = oldServer
+              ..runningStatus = oldServer;
+            final tmux = _MockTmuxService();
+            when(() => tmux.clearCache(any())).thenAnswer((_) async {});
+            when(() => mux.clearCache(any())).thenAnswer((_) async {});
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: sessionName,
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            session = SshSession(
+              connectionId: 7,
+              hostId: host.id,
+              client: sshClient,
+              config: session.config,
+            );
+            final restartClient = _MockSshClient();
+            final restarted = SshSession(
+              connectionId: 8,
+              hostId: host.id,
+              client: restartClient,
+              config: session.config,
+            );
+            final commands = <String>[];
+            for (final (client, attached) in [
+              (sshClient, session),
+              (restartClient, restarted),
+            ]) {
+              when(
+                () => client.execute(any(), pty: _interactivePty()),
+              ).thenAnswer((invocation) async {
+                commands.add(invocation.positionalArguments.single as String);
+                return shellChannel;
+              });
+              when(() => mux.hasForegroundClientOrThrow(attached, sessionName))
+                  .thenAnswer((_) async => true);
+              when(() => mux.listWindows(attached, sessionName)).thenAnswer(
+                (_) async => const <TmuxWindow>[
+                  TmuxWindow(index: 0, name: 'shell', isActive: true),
+                ],
+              );
+              when(
+                () => mux.watchWindowChanges(attached, sessionName),
+              ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+              when(() => tmux.prefetchInstalledAgentTools(attached))
+                  .thenAnswer((_) async {});
+            }
+            Iterable<String> attaches() =>
+                commands.where((command) => command.contains(' attach'));
+            final activeSessions = _TestActiveSessionsNotifier(
+              session,
+              reconnectSession: restarted,
+            );
+
+            await tester.pumpWidget(
+              buildScreen(
+                activeSessions: activeSessions,
+                overrides: [
+                  monkeyMuxInstallerServiceProvider.overrideWithValue(
+                    installer,
+                  ),
+                  tmuxServiceProvider.overrideWithValue(tmux),
+                  monkeyMuxServiceProvider.overrideWithValue(mux),
+                ],
+              ),
+            );
+            await tester.pump();
+            await tester.pump();
+            expect(find.text('Size: 1.5 KB'), findsOneWidget);
+            expect(find.text('Update and restore'), findsNothing);
+            expect(find.text('Use 0.1.13 for now'), findsOneWidget);
+            await tester.tap(find.text('Update in background'));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+
+            // The terminal is in use before the upload is done.
+            expect(installer.updates.keys, [7]);
+            expect(attaches().single, contains('/tmp/existing-monkeymux'));
+            expect(attaches().single, contains('--update-policy never'));
+            expect(find.byKey(ready), findsNothing);
+            final focused = FocusManager.instance.primaryFocus;
+
+            installer.updates[7]!.complete(outcome != 'failure');
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+
+            // Nothing restarts, and typing goes on, until the user says so.
+            expect(attaches(), hasLength(1));
+            expect(activeSessions.disconnectedConnectionIds, isEmpty);
+            expect(FocusManager.instance.primaryFocus, same(focused));
+            if (outcome == 'failure') {
+              expect(find.byKey(ready), findsNothing);
+              expect(
+                find.textContaining('Could not upload the MonkeyMux update'),
+                findsOneWidget,
+              );
+            } else {
+              expect(find.byKey(ready), findsOneWidget);
+              await tester.tap(
+                find.byKey(
+                  ValueKey(
+                    'monkeymux-update-ready-'
+                    '${outcome == 'restart' ? 'action' : 'dismiss'}',
+                  ),
+                ),
+              );
+              await tester.pump();
+              // The old shell's streams end outside the test's clock.
+              await tester.runAsync(() async {});
+              await _settle(tester);
+              expect(find.byKey(ready), findsNothing);
+              expect(find.text('Update running MonkeyMux?'), findsNothing);
+            }
+            if (outcome == 'restart') {
+              expect(attaches(), hasLength(2));
+              expect(attaches().last, contains("/tmp/monkeymux'"));
+              expect(attaches().last, contains('--update-policy always'));
+            } else {
+              expect(attaches(), hasLength(1));
+            }
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+        );
       }
 
       for (final slowShell in [false, true]) {

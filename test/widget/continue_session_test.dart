@@ -56,6 +56,8 @@ import '../support/fake_acp_session_manager.dart';
 class _Installer extends Mock implements MonkeyMuxInstallerService {
   @override
   final uploadProgress = ValueNotifier(<int, MonkeyMuxInstallProgress>{});
+  @override
+  final ValueNotifier<Map<int, String>> readyUpdates = ValueNotifier(const {});
 }
 
 class _DelayedTheme extends TerminalThemeService {

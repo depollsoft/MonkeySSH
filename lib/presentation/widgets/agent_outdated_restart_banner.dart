@@ -77,11 +77,95 @@ class AgentOutdatedRestartBanner extends StatelessWidget {
             color: scheme.onSurfaceVariant,
           );
 
+    return _RestartNotice(
+      name: 'agent-outdated-restart',
+      icon: icon,
+      message: message,
+      onRestart: restarting ? null : onRestart,
+      onDismiss: restarting ? null : onDismiss,
+    );
+  }
+}
+
+/// Offers to restart the workspace on a helper that was uploaded meanwhile.
+class MonkeyMuxUpdateReadyBanner extends StatelessWidget {
+  /// Creates a banner for the installed helper [version].
+  const MonkeyMuxUpdateReadyBanner({
+    required this.version,
+    required this.onRestart,
+    required this.onDismiss,
+    super.key,
+  });
+
+  /// The version that a restart will run.
+  final String version;
+
+  /// Restarts the workspace and restores its windows.
+  final VoidCallback onRestart;
+
+  /// Keeps the running version for this connection.
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final style = theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface);
+    return _RestartNotice(
+      name: 'monkeymux-update-ready',
+      icon: Icon(
+        Icons.restart_alt_rounded,
+        size: AcpCardMetrics.leadingExtent,
+        color: scheme.onSurfaceVariant,
+      ),
+      message: Text.rich(
+        TextSpan(
+          style: style,
+          children: [
+            const TextSpan(text: 'MonkeyMux '),
+            TextSpan(
+              text: version,
+              style: FluttyTheme.monoStyle.copyWith(
+                fontSize: style?.fontSize ?? 12,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurface,
+              ),
+            ),
+            const TextSpan(text: ' is ready.'),
+          ],
+        ),
+      ),
+      onRestart: onRestart,
+      onDismiss: onDismiss,
+    );
+  }
+}
+
+class _RestartNotice extends StatelessWidget {
+  const _RestartNotice({
+    required this.name,
+    required this.icon,
+    required this.message,
+    required this.onRestart,
+    required this.onDismiss,
+  });
+
+  /// Prefix of the keys of the notice and its buttons.
+  final String name;
+  final Widget icon;
+  final Widget message;
+  final VoidCallback? onRestart;
+  final VoidCallback? onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     return Semantics(
       container: true,
       liveRegion: true,
       child: AcpFloatingSurface(
-        surfaceKey: const ValueKey('agent-outdated-restart-banner'),
+        surfaceKey: ValueKey('$name-banner'),
         child: Padding(
           padding: const EdgeInsetsDirectional.only(
             start: AcpCardMetrics.inset,
@@ -94,7 +178,7 @@ class AgentOutdatedRestartBanner extends StatelessWidget {
             actionLabels: const ['Restart'],
             actions: [
               TextButton(
-                key: const ValueKey('agent-outdated-restart-action'),
+                key: ValueKey('$name-action'),
                 style: TextButton.styleFrom(
                   minimumSize: const Size(44, 44),
                   foregroundColor: scheme.onSurface,
@@ -102,11 +186,11 @@ class AgentOutdatedRestartBanner extends StatelessWidget {
                     fontWeight: FontWeight.w700,
                   ),
                 ),
-                onPressed: restarting ? null : onRestart,
+                onPressed: onRestart,
                 child: const Text('Restart'),
               ),
               IconButton(
-                key: const ValueKey('agent-outdated-restart-dismiss'),
+                key: ValueKey('$name-dismiss'),
                 tooltip: 'Dismiss',
                 padding: const EdgeInsetsDirectional.only(
                   start:
@@ -130,7 +214,7 @@ class AgentOutdatedRestartBanner extends StatelessWidget {
                   size: AcpCardMetrics.disclosureSize,
                   color: scheme.onSurfaceVariant,
                 ),
-                onPressed: restarting ? null : onDismiss,
+                onPressed: onDismiss,
               ),
             ],
           ),
