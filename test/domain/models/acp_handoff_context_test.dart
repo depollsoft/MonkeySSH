@@ -298,6 +298,33 @@ void main() {
         itemsOf(timeline(['One', for (var i = 0; i < 50; i++) 'x' * 100])),
         containsAllInOrder(['One', 'Missing messages', 'x' * 100]),
       );
+      // The latest message is shortened when it has no room.
+      expect(itemsOf(timeline(['y' * 2000, 'x' * 2000])), [
+        'Missing messages',
+        startsWith('x' * 300),
+      ]);
+      // The next agent hands it on.
+      final next = AcpTimelineBuilder();
+      for (final (index, text) in [
+        '${buildAcpHandoffContext(timeline: timeline(['One', 'Two']), sourceAgentLabel: 'Claude Code', missingBefore: timeline(['One', 'Two']).entries[1].order)!.note}\n\nThree',
+        for (var i = 0; i < 50; i++) 'x' * 100,
+      ].indexed) {
+        next.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'n$index',
+            'content': {'type': 'text', 'text': text},
+          }),
+        );
+      }
+      expect(
+        buildAcpHandoffContext(
+          timeline: next.snapshot(),
+          sourceAgentLabel: 'Codex',
+          budgetBytes: 1200,
+        )!.note,
+        allOf(contains('Missing messages'), contains('One'), contains('Left')),
+      );
       // Nothing from before is missing in a chat that started over.
       expect(itemsOf(timeline(['One', 'Two', '/clear', 'Three'])), ['Three']);
 

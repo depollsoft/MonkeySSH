@@ -265,6 +265,11 @@ const kAcpHandoffFreshSlashCommands = <String>{'clear', 'new', 'reset'};
 
 final _leadingSlashCommandPattern = RegExp(r'^\s*/([^\s/]+)(?:\s|$)');
 
+/// Whether the user starts a new conversation with [prompt], so that nothing
+/// from before it may be handed over.
+bool acpStartsOver(List<AcpContentBlock> prompt) =>
+    kAcpHandoffFreshSlashCommands.contains(acpLeadingSlashCommand(prompt));
+
 /// Returns the lowercased leading slash command name in [content], or `null`
 /// when [content] does not open with a slash command.
 String? acpLeadingSlashCommand(List<AcpContentBlock> content) {
@@ -627,6 +632,9 @@ const _missingMessages = AcpHandoffItem(
   body: 'The chat has more messages here. They are not in this note.',
 );
 
+/// Whether [item] is [_missingMessages], also one from an earlier note.
+bool _saysMissing(AcpHandoffItem item) => item.who == _missingMessages.who;
+
 AcpHandoffItemKind _handoffItemKindForWho(String who) {
   if (who == 'User') return AcpHandoffItemKind.user;
   if (who.endsWith(' ran a command')) return AcpHandoffItemKind.command;
@@ -756,11 +764,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
       switch (entry.role) {
         case AcpMessageRole.user:
           final parsedHandoff = parseAcpHandoffContextBlocks(entry.content);
-          final effectiveUserBlocks =
-              parsedHandoff?.userBlocks ?? entry.content;
-          final slashCommand = acpLeadingSlashCommand(effectiveUserBlocks);
-          if (slashCommand != null &&
-              kAcpHandoffFreshSlashCommands.contains(slashCommand)) {
+          if (acpStartsOver(parsedHandoff?.userBlocks ?? entry.content)) {
             items.clear();
             sawDeliveredHandoff = false;
             sawReset = true;
@@ -893,7 +897,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
     }
   }
 
-  if (items.length == 1) items.remove(_missingMessages);
+  if (items.every(_saysMissing)) items.clear();
 
   if (plan.isNotEmpty && (!sawReset || items.isNotEmpty)) {
     final planLines = [
@@ -975,7 +979,9 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
 
   // Prioritize the word of missing messages, the latest user message, latest
   // agent answer, first user message, then the newest of everything else.
-  take(items.indexOf(_missingMessages));
+  for (final (index, item) in items.indexed) {
+    if (_saysMissing(item)) take(index);
+  }
   take(lastOf(AcpHandoffItemKind.user));
   take(lastOf(AcpHandoffItemKind.agent));
   take(items.indexWhere((item) => item.kind == AcpHandoffItemKind.user));
@@ -985,12 +991,12 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
 
   // If even the newest single item exceeded the budget, clip it so we still
   // carry meaningful context rather than dropping everything.
-  if (!chosen.any((picked) => picked)) {
+  if (!items.indexed.any((item) => chosen[item.$1] && !_saysMissing(item.$2))) {
     final fallbackIndex = math.max(
       0,
       lastOf(AcpHandoffItemKind.agent) >= 0
           ? lastOf(AcpHandoffItemKind.agent)
-          : items.length - 1,
+          : items.lastIndexWhere((item) => !_saysMissing(item)),
     );
     final clipped = _clipUtf8Bytes(
       formatted[fallbackIndex],

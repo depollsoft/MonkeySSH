@@ -92,6 +92,104 @@ void main() {
     ]);
   });
 
+  group('leaves out what the user cleared', () {
+    FakeHistoryHost cleared({
+      required int turn,
+      String prompt = '/clear',
+      bool long = false,
+    }) {
+      final host = FakeHistoryHost()
+        ..replaceUpdate(turn * 3, {
+          'sessionUpdate': 'user_message_chunk',
+          'content': {'type': 'text', 'text': prompt},
+        });
+      for (final turn in [if (long) 38, if (long) 39]) {
+        host.replaceUpdate(turn * 3 + 2, {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'answer-$turn',
+          'content': {'type': 'text', 'text': '$turn' * 25000},
+        });
+      }
+      return host;
+    }
+
+    test('before the end that is loaded', () async {
+      final host = cleared(turn: 30);
+      final note = await loadAcpHandoffContext(
+        chat(host, loaded: 2),
+        request: host.request,
+      );
+      expect(note!.note, whole(host)!.note);
+      expect(itemsOf(note).first, 'Prompt 31');
+      expect(host.pageRequests, hasLength(2));
+    });
+
+    test('from a note that is full', () async {
+      final host = cleared(turn: 30, long: true);
+      final note = await loadAcpHandoffContext(
+        chat(host, loaded: 2),
+        request: host.request,
+      );
+      expect(itemsOf(note).take(4), [
+        'Prompt 31',
+        'Answer 31',
+        'Missing messages',
+        'Prompt 38',
+      ]);
+      final last = cleared(turn: 37, long: true);
+      expect(
+        itemsOf(
+          await loadAcpHandoffContext(
+            chat(last, loaded: 2),
+            request: last.request,
+          ),
+        ).first,
+        'Prompt 38',
+      );
+    });
+
+    test('from a note that is full, when that cannot be told', () async {
+      final earlier = whole(FakeHistoryHost(turns: 1))!.note;
+      final host = cleared(turn: 30, prompt: '$earlier\n\n/clear', long: true);
+      final note = await loadAcpHandoffContext(
+        chat(host, loaded: 2),
+        request: host.request,
+      );
+      expect(host.pageRequests, isEmpty);
+      expect(itemsOf(note).take(2), ['Missing messages', 'Prompt 38']);
+    });
+
+    test('in the end that is loaded', () async {
+      final host = cleared(turn: 38);
+      final note = await loadAcpHandoffContext(
+        chat(host, loaded: 5),
+        request: host.request,
+      );
+      expect(itemsOf(note), ['Prompt 39', 'Answer 39']);
+      expect(host.requests, isEmpty);
+    });
+  });
+
+  test('has a command that ended after its page once', () async {
+    final host = FakeHistoryHost();
+    Map<String, Object?> command(String status) => {
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'tool-20',
+      'title': 'sleep 60',
+      'kind': 'execute',
+      'status': status,
+    };
+    final live = host.live(turns: 5);
+    host.replaceUpdate(20 * 3 + 1, command('completed'));
+    FakeHistoryHost.apply(live, [command('completed')]);
+    final note = await loadAcpHandoffContext(
+      FakeHistoryHost.session(live.snapshot()),
+      request: host.request,
+    );
+    expect(note!.note, whole(host)!.note);
+    expect('sleep 60'.allMatches(note.note), hasLength(1));
+  });
+
   test('asks for nothing when nothing before is needed', () async {
     final host = FakeHistoryHost(turns: 5);
     final timeline = host.live(turns: 5).snapshot();
@@ -177,6 +275,26 @@ void main() {
       );
       expect(itemsOf(note).take(2), ['Missing messages', 'Prompt 30']);
       expect(itemsOf(note), hasLength(21));
+    });
+
+    test('and does not take a later prompt for the first', () async {
+      final host = FakeHistoryHost(turns: 300)..drop(turns: 30);
+      final live = host.live(turns: 100);
+      for (var turn = 200; turn < 300; turn++) {
+        FakeHistoryHost.apply(live, [
+          {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'answer-$turn',
+            'content': {'type': 'text', 'text': 'x' * 1000},
+          },
+        ]);
+      }
+      final note = await loadAcpHandoffContext(
+        FakeHistoryHost.session(live.snapshot()),
+        request: host.request,
+      );
+      expect(host.pageRequests, isEmpty);
+      expect(itemsOf(note).first, 'Missing messages');
     });
   });
 }

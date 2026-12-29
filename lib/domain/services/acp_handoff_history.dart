@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' as math;
 
 import '../models/acp_content.dart';
 import '../models/acp_handoff.dart';
@@ -29,6 +28,7 @@ Future<AcpPendingHandoffContext?> loadAcpHandoffContext(
 }) async {
   final history = _HandoffHistory(session);
   if (session.handoffContextResetAfterOrder == null &&
+      !session.timeline.entries.any(_startsOver) &&
       (session.earlierMessages != AcpEarlierMessages.none ||
           session.timeline.overflowed)) {
     history.missingBefore = session.timeline.entries.firstOrNull?.order;
@@ -56,6 +56,16 @@ Future<AcpPendingHandoffContext?> loadAcpHandoffContext(
   }
   return history.note();
 }
+
+/// Whether [entry] is a prompt that makes the agent forget what came before.
+bool _startsOver(AcpTimelineEntry entry) =>
+    entry is AcpMessageEntry &&
+    entry.role == AcpMessageRole.user &&
+    !entry.queued &&
+    entry.parentToolCallId == null &&
+    acpStartsOver(
+      parseAcpHandoffContextBlocks(entry.content)?.userBlocks ?? entry.content,
+    );
 
 /// As much of a conversation as is read for a note.
 final class _HandoffHistory {
@@ -122,6 +132,11 @@ final class _HandoffHistory {
       return page;
     }
 
+    // Nothing is needed from before the user last started over.
+    final reset = index.prompts.lastIndexWhere(
+      (prompt) => acpStartsOver([AcpTextContent(prompt.text)]),
+    );
+    final begin = reset < 0 ? null : index.prompts[reset].start;
     // The pages also have what the chat loaded before the anchor.
     final loaded = session.timeline.entries
         .skipWhile((entry) => entry.order < anchors[anchor].order)
@@ -130,27 +145,54 @@ final class _HandoffHistory {
     while (entries.length < _maxEntries && !_isFull) {
       final earlier = await page({'before': before});
       if (earlier == null) return;
-      final rest = pages == 1 ? loaded : entries;
-      entries = [...earlier.timeline.entries, ...rest];
+      entries = _join(earlier.timeline.entries, pages == 1 ? loaded : entries);
       missingBefore = entries.firstOrNull?.order;
-      if (earlier.first) {
-        if (earlier.complete) missingBefore = null;
+      if (earlier.first && earlier.complete ||
+          begin != null && earlier.from <= begin) {
+        missingBefore = null;
         return;
       }
-      if (earlier.isEmpty) return;
+      if (earlier.first || earlier.isEmpty) return;
       before = earlier.from;
     }
 
-    // The note has what the user asked for first, however long ago.
-    final first = index.prompts.firstOrNull;
-    if (first == null || first.start >= before) return;
-    final next = index.prompts.elementAtOrNull(1)?.start ?? before;
+    // The note has what the user asked for first, however long ago. A host
+    // that lost the start of the conversation does not know that.
+    if (begin == null && !index.complete) return;
+    final first = index.prompts.elementAtOrNull(reset + 1);
+    if (first == null || first.start >= before) {
+      if (begin != null) missingBefore = null;
+      return;
+    }
+    final unread = index.prompts
+        .skip(reset + 2)
+        .takeWhile((prompt) => prompt.start < before);
+    // The list does not show whether the user started over in one of these.
+    if (unread.any((prompt) => prompt.text == acpHandedOffPrompt)) return;
     final opening = await page({
       'from': first.start,
-      'until': math.min(next, before),
+      'until': unread.firstOrNull?.start ?? before,
     });
     if (opening == null || opening.from != first.start) return;
     missingBefore = entries.firstOrNull?.order;
-    entries = [...opening.timeline.entries, ...entries];
+    entries = _join(opening.timeline.entries, entries);
+  }
+
+  /// Puts [earlier] before [later]. A tool call that both have is one that went
+  /// on for long. The host sent [earlier] last, and has all of it.
+  static List<AcpTimelineEntry> _join(
+    List<AcpTimelineEntry> earlier,
+    List<AcpTimelineEntry> later,
+  ) {
+    final calls = {
+      for (final entry in earlier)
+        if (entry is AcpToolCallEntry) entry.toolCallId,
+    };
+    return [
+      ...earlier,
+      for (final entry in later)
+        if (entry is! AcpToolCallEntry || !calls.contains(entry.toolCallId))
+          entry,
+    ];
   }
 }
