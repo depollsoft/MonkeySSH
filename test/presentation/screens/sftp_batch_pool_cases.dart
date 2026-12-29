@@ -1142,6 +1142,11 @@ void registerPresentationScreensSftpBatchPoolTests() {
           nsswitch: 'passwd:\tcompat\tsystemd\ngroup:\tfiles',
           to: folder(0x1FD, group: 1234),
         )..folders['/to/sub'] = folder(0x1ED, group: 1234);
+        // Every host that systemd runs has this one.
+        const services = '/run/systemd/userdb';
+        sftp.host
+          ..directories.add(services)
+          ..writeFile('$services/io.systemd.DynamicUser', const []);
         expect(await owner(sftp, '/to/sub'), 1000);
       });
 
@@ -1169,8 +1174,12 @@ void registerPresentationScreensSftpBatchPoolTests() {
         ),
         'systemd may know other members': server()
           ..host.directories.add('/etc/userdb'),
-        'systemd manages home folders': server()
+        'another service may know other members': server()
+          ..host.directories.add('/run/systemd/userdb')
           ..host.writeFile('/run/systemd/userdb/io.systemd.Home', const []),
+        'two names differ only in bytes that are no text': server(
+          passwd: 'u\xff:x:1000:1000::/:/bin/sh\nu\xfe:x:1001:1000::/:/bin/sh',
+        ),
         'a list includes another': server(passwd: '$u\n+::::::'),
         'there is no list of accounts': server(passwd: null),
         'there is no list of groups': server(group: null),

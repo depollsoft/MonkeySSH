@@ -177,6 +177,10 @@ class DistantSftpClient extends Fake implements SftpClient {
       _request(path, () => host.setStat(_found(path), attrs));
 
   @override
+  Future<List<SftpName>> listdir(String path) =>
+      _request(path, () => host.listdir(path));
+
+  @override
   Future<void> mkdir(String path, [SftpFileAttrs? attrs]) =>
       _request(path, () => host.mkdir(path, attrs));
 

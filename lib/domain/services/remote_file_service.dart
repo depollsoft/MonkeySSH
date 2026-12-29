@@ -188,9 +188,8 @@ Future<bool> _isAloneInGroup(
       final bytes = await file.readBytes(length: maxBytes);
       return [
         if (bytes.length < maxBytes)
-          for (final line in const LineSplitter().convert(
-            utf8.decode(bytes, allowMalformed: true),
-          ))
+          // Unlike UTF-8, this keeps any two names apart.
+          for (final line in const LineSplitter().convert(latin1.decode(bytes)))
             if (line.trim().isNotEmpty && !line.startsWith('#'))
               line.split(':'),
       ];
@@ -199,9 +198,32 @@ Future<bool> _isAloneInGroup(
     }
   }
 
+  // The source `systemd` can find more members in files, or ask services. These
+  // services only know accounts that they made up, or what is checked here.
+  const services = {
+    '.',
+    '..',
+    'io.systemd.DropIn',
+    'io.systemd.DynamicUser',
+    'io.systemd.Machine',
+    'io.systemd.Multiplexer',
+    'io.systemd.NameServiceSwitch',
+    'io.systemd.NamespaceResource',
+  };
   Future<List<List<String>>> find(String path) async => [
     if (await RemoteFileService.exists(sftp, path)) [path],
   ];
+  Future<List<List<String>>> findServices(String path) async {
+    try {
+      return [
+        for (final entry in await sftp.listdir(path))
+          if (!services.contains(entry.filename)) [entry.filename],
+      ];
+    } on SftpStatusError catch (error) {
+      if (error.code == SftpStatusCode.noSuchFile) return const [];
+      rethrow;
+    }
+  }
 
   final List<List<List<String>>> lists;
   try {
@@ -211,12 +233,11 @@ Future<bool> _isAloneInGroup(
         read('/etc/passwd'),
         read('/etc/group'),
         read('/etc/nsswitch.conf'),
-        // Where the source `systemd` can find more members. Few hosts use it.
         find('/etc/userdb'),
         find('/run/userdb'),
         find('/run/host/userdb'),
         find('/usr/lib/userdb'),
-        find('/run/systemd/userdb/io.systemd.Home'),
+        findServices('/run/systemd/userdb'),
       ]),
     ).timeout(_uploadReplyLimit);
   } on SftpError {
