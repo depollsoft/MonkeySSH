@@ -56,9 +56,9 @@ const (
 	// replay retains.
 	acpClientLiveQueueMaxBytes = 16 * 1024 * 1024
 	// While a history load runs, the provider's output is read only as fast as
-	// the clients take it: past this many queued frames or bytes the reader
-	// waits. The rest of the queue is for frames that do not come from the
-	// provider.
+	// the clients take it: past this many queued frames, or before a frame that
+	// would bring the queue past this many bytes, the reader waits. The rest of
+	// the queue is for frames that do not come from the provider.
 	acpLoadQueueHighWater      = acpClientLiveQueueCapacity / 2
 	acpLoadQueueHighWaterBytes = acpClientLiveQueueMaxBytes / 2
 	// A client that takes nothing of its full queue for this long, for
@@ -1728,8 +1728,9 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 		b.mu.Lock()
 		if len(b.loadingSessions) > 0 {
 			for _, client := range b.clients {
+				queued := client.queuedBytes.Load()
 				if len(client.send) >= acpLoadQueueHighWater ||
-					client.queuedBytes.Load() >= acpLoadQueueHighWaterBytes {
+					queued > 0 && queued+int64(len(frame)) > acpLoadQueueHighWaterBytes {
 					behind = client
 					break
 				}

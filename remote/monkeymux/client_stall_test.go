@@ -263,14 +263,14 @@ func TestAcpHistoryLoadWaitsForAClientBehindByBytes(t *testing.T) {
 	}()
 	go bridge.readProviderOutput(stdout)
 	deadline := time.Now().Add(30 * time.Second)
-	for client.queuedBytes.Load() < acpLoadQueueHighWaterBytes && time.Now().Before(deadline) {
+	for client.queuedBytes.Load() < acpLoadQueueHighWaterBytes-2*size && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	// Long enough for an agent that does not wait to write everything.
 	time.Sleep(300 * time.Millisecond)
-	if queued := client.queuedBytes.Load(); queued < acpLoadQueueHighWaterBytes ||
-		queued > acpLoadQueueHighWaterBytes+2*size {
-		t.Fatalf("%d bytes wait for the client, want about %d", queued, acpLoadQueueHighWaterBytes)
+	if queued := client.queuedBytes.Load(); queued < acpLoadQueueHighWaterBytes-2*size ||
+		queued > acpLoadQueueHighWaterBytes {
+		t.Fatalf("%d bytes wait for the client, want almost %d", queued, acpLoadQueueHighWaterBytes)
 	}
 	expectStallFrames(t, conn, 1, count)
 	select {
@@ -300,6 +300,42 @@ func TestAcpHistoryLoadWaitsWhileALargeFrameArrives(t *testing.T) {
 	go bridge.readProviderOutput(stdout)
 	// At least a second for each frame.
 	expectStallFrames(t, slowReadConn{conn, 8 * time.Millisecond}, 1, count)
+	select {
+	case <-client.done:
+		t.Fatal("the client was detached")
+	default:
+	}
+}
+
+// The load's answer does not wait, so there must be room for it after the
+// largest update.
+func TestAcpHistoryLoadLeavesRoomForItsAnswer(t *testing.T) {
+	t.Parallel()
+	const small = 8
+	bridge := newTestAcpBridge()
+	client, conn := newLoadBackpressureClient(t, bridge)
+	stdout, output := io.Pipe()
+	go func() {
+		// The writer takes the first and blocks on it, the others wait.
+		for range small {
+			if _, err := fmt.Fprintf(output, "%s\n", stallTestUpdate(1000*1000)); err != nil {
+				return
+			}
+		}
+		if _, err := fmt.Fprintf(output, "%s\n", stallTestUpdate(10*1000*1000)); err != nil {
+			return
+		}
+		_, _ = fmt.Fprintln(output, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+		_ = output.Close()
+	}()
+	go bridge.readProviderOutput(stdout)
+	deadline := time.Now().Add(30 * time.Second)
+	for client.queuedBytes.Load() < (small-1)*1000*1000 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	// Long enough for the large update and the answer, if nothing waits.
+	time.Sleep(300 * time.Millisecond)
+	expectStallFrames(t, conn, 1, small+2)
 	select {
 	case <-client.done:
 		t.Fatal("the client was detached")
