@@ -18087,6 +18087,9 @@ class _SessionController {
   }) async {
     _sessionSetupChangeCount++;
     final setupSeqBefore = _sessionSetupChangeCount;
+    final previousTargetOption = _state.configOptions
+        .where((o) => o.id == configId)
+        .firstOrNull;
     final previousModePolicy = inferAcpModePermissionPolicy(
       _state.configOptions,
       _state.modeState,
@@ -18126,12 +18129,24 @@ class _SessionController {
           ? _state.configOptions
           : const <AcpSessionConfigOption>[];
     }
+    final targetOption =
+        _state.configOptions.where((o) => o.id == configId).firstOrNull ??
+        previousTargetOption;
+    final selectedReadOnlyMode =
+        value is String && isAcpReadOnlyModeToken(value);
+    final changedPermissionControl =
+        !selectedReadOnlyMode &&
+        (targetOption != null
+            ? isAcpPermissionConfigOption(targetOption) ||
+                  (targetOption is AcpSelectConfigOption &&
+                      isAcpPermissionModeOption(targetOption))
+            : isAcpPermissionConfigId(configId));
     _reconcileProviderPermissionPolicy(
       configOptions: _state.configOptions,
       modeState: _state.modeState,
       previousModePolicy: previousModePolicy,
       isExplicitOrLiveChange: true,
-      fromUserAction: true,
+      fromUserAction: changedPermissionControl,
     );
     if (_shouldRememberConfigOption(configId, value, validationOptions)) {
       await _rememberConfigOption(
@@ -18884,12 +18899,16 @@ class _SessionController {
         ),
       );
     }
+    final changedPermissionMode =
+        _state.modeState != null &&
+        isAcpPermissionModeState(_state.modeState!) &&
+        !isAcpReadOnlyModeToken(modeId);
     _reconcileProviderPermissionPolicy(
       configOptions: _state.configOptions,
       modeState: _state.modeState,
       previousModePolicy: previousModePolicy,
       isExplicitOrLiveChange: true,
-      fromUserAction: true,
+      fromUserAction: changedPermissionMode,
     );
     await _rememberLegacyMode(modeId);
   }

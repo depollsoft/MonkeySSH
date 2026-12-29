@@ -340,7 +340,7 @@ func (s *handoffBridgeState) relay(b *acpBridge, task *handoffTask, frame acpHos
 func (s *handoffBridgeState) relayRequest(b *acpBridge, task *handoffTask, frame acpHostRelayFrame) {
 	method := frame.envelope.method
 	permission := method == acpPermissionRequestMethod
-	if permission && ((frame.approving && acpAllowOnceOption(frame.envelope.Params) != "") || frame.denying) {
+	if permission && frame.approving && acpAllowOnceOption(frame.envelope.Params) != "" {
 		return
 	}
 	s.mu.Lock()

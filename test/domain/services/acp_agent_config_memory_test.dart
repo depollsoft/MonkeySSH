@@ -1806,6 +1806,30 @@ void main() {
         ),
         'default',
       );
+      expect(
+        inferAcpPermissionPolicyFromOption(
+          claudeMode.withCurrentValue('dontAsk'),
+        ),
+        AcpPermissionPolicy.ask,
+      );
+      const dontAskOnly = AcpSelectConfigOption(
+        id: 'approval_policy',
+        name: 'Approval',
+        category: 'permissions',
+        currentValue: 'default',
+        options: [
+          AcpConfigValue(value: 'default', name: 'Default'),
+          AcpConfigValue(value: 'dontAsk', name: "Don't Ask"),
+        ],
+      );
+      expect(
+        selectAcpPermissionOptionValue(dontAskOnly, AcpPermissionPolicy.yolo),
+        isNull,
+      );
+      expect(
+        selectAcpPermissionOptionValue(dontAskOnly, AcpPermissionPolicy.ask),
+        'default',
+      );
 
       const codexMode = AcpSelectConfigOption(
         id: 'mode',
@@ -2403,6 +2427,113 @@ void main() {
         cwd: '/home/test',
       );
       expect(failedHandoff, isA<AcpSessionLaunchFailed>());
+    });
+
+    test('non-permission config options and read-only modes do not lift readOnly policy', () async {
+      const initialOptions = <Map<String, Object?>>[
+        ..._defaultConfigOptions,
+        {
+          'id': 'approval_policy',
+          'name': 'Approval',
+          'category': 'permissions',
+          'type': 'select',
+          'currentValue': 'ask',
+          'options': [
+            {'value': 'ask', 'name': 'Ask'},
+            {'value': 'yolo', 'name': 'YOLO'},
+          ],
+        },
+        {
+          'id': 'mode',
+          'name': 'Mode',
+          'category': 'mode',
+          'type': 'select',
+          'currentValue': 'plan',
+          'options': [
+            {'value': 'default', 'name': 'Default'},
+            {'value': 'plan', 'name': 'Plan'},
+            {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+          ],
+        },
+      ];
+      var current = [
+        for (final opt in initialOptions) Map<String, Object?>.of(opt),
+      ];
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'ro-opt-s1',
+                'configOptions': current,
+                'modes': {
+                  'currentModeId': 'code',
+                  'availableModes': [
+                    {'id': 'code', 'name': 'Code'},
+                    {'id': 'architect', 'name': 'Architect'},
+                  ],
+                },
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final cid = params['configId']! as String;
+              final val = params['value']!;
+              current = _applyOptionChange(current, cid, val);
+              transport.reply(id, {'configOptions': current});
+              return true;
+            }
+            if (method == 'session/set_mode') {
+              transport.reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+      final key = await startNew(manager);
+      await manager.setPermissionPolicy(key, AcpPermissionPolicy.readOnly);
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+
+      // Changing model, effort, re-selecting plan, or changing a non-permission
+      // legacy mode must NOT lift readOnly even though approval_policy=ask.
+      await manager.setConfigOption(key, configId: 'model', value: 'opus');
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+      await manager.setConfigOption(key, configId: 'effort', value: 'high');
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+      await manager.setConfigOption(key, configId: 'mode', value: 'plan');
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+      await manager.setMode(key, 'architect');
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+
+      // Explicitly changing the permission control itself lifts readOnly.
+      await manager.setConfigOption(
+        key,
+        configId: 'approval_policy',
+        value: 'ask',
+      );
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.ask,
+      );
     });
   });
 }

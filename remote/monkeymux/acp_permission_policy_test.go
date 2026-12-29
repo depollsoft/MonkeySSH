@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if got := normalizeAcpPermissionPolicy(" autoAcceptEdits "); got != acpPermissionPolicyAutoAcceptEdits {
@@ -50,6 +53,28 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}
 	if got, ok := selectHandoffPermissionOptionValue(claudeBypass, acpPermissionPolicyAsk); !ok || got != "default" {
 		t.Fatalf("Claude ask = (%v, %v), want default", got, ok)
+	}
+	claudeDontAsk := claudeMode
+	claudeDontAsk.currentStr = "dontAsk"
+	if got := inferHandoffPermissionPolicyFromOption(claudeDontAsk); got != acpPermissionPolicyAsk {
+		t.Fatalf("infer Claude dontAsk = %q, want ask", got)
+	}
+	dontAskOnly := handoffConfigOption{
+		id:         "approval_policy",
+		name:       "Approval",
+		category:   "permissions",
+		kind:       "select",
+		currentStr: "default",
+		options: []handoffModelOption{
+			{id: "default", name: "Default"},
+			{id: "dontAsk", name: "Don't Ask"},
+		},
+	}
+	if got, ok := selectHandoffPermissionOptionValue(dontAskOnly, acpPermissionPolicyYolo); ok {
+		t.Fatalf("dontAsk must not be selected for yolo, got %v", got)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(dontAskOnly, acpPermissionPolicyAsk); !ok || got != "default" {
+		t.Fatalf("dontAskOnly ask = (%v, %v), want default", got, ok)
 	}
 
 	codexMode := handoffConfigOption{
@@ -235,6 +260,10 @@ func TestIsCommandLineYoloForAgent(t *testing.T) {
 		{tool: "opencode", cmd: `OPENCODE_PERMISSION='{"*":"ask"}' opencode /tmp/allow`, want: false},
 		{tool: "opencode", cmd: "opencode --auto", want: true},
 		{tool: "opencode", cmd: "opencode", want: false},
+		{tool: "claude", cmd: "claude -- '--dangerously-skip-permissions'", want: false},
+		{tool: "claude", argv: []string{"claude", "--", "--dangerously-skip-permissions"}, want: false},
+		{tool: "claude", argv: []string{"claude", "--", "--permission-mode", "bypassPermissions"}, want: false},
+		{tool: "codex", argv: []string{"codex", "--", "--yolo"}, want: false},
 		{tool: "", cmd: "claude --dangerously-skip-permissions", want: false},
 	}
 	for _, tc := range cases {
@@ -269,5 +298,157 @@ func TestIsCommandLineReadOnlyForAgent(t *testing.T) {
 	}
 	if hasReadOnlyLaunchConflict("codex", []string{"--sandbox", "read-only"}, nil) {
 		t.Fatal("read-only sandbox must not conflict with read_only")
+	}
+	if isCommandLineReadOnlyForAgent("claude", "claude -- --permission-mode plan", nil, nil) {
+		t.Fatal("arguments after -- must not count as read-only flags")
+	}
+	if isCommandLineReadOnlyForAgent("codex", "", []string{"codex", "--", "--sandbox", "read-only"}, nil) {
+		t.Fatal("codex arguments after -- must not count as read-only flags")
+	}
+	if hasReadOnlyLaunchConflict("claude", []string{"--", "--dangerously-skip-permissions"}, nil) {
+		t.Fatal("positional arguments after -- must not trigger read-only launch conflict")
+	}
+	if hasReadOnlyLaunchConflict("codex", []string{"--", "--sandbox", "workspace-write"}, nil) {
+		t.Fatal("codex positional arguments after -- must not trigger read-only launch conflict")
+	}
+}
+
+func TestEvaluateWindowAgentPolicyUpdate(t *testing.T) {
+	t1 := time.Unix(1700000000, 0)
+	t2 := t1.Add(10 * time.Second)
+
+	// 1. Shell window runs `claude --dangerously-skip-permissions`, then replaces
+	//    it with plain `claude` (new PID) without an intermediate shell poll.
+	u1 := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:          "claude",
+		versionTool:      "claude",
+		pgrp:             101,
+		procPid:          100,
+		interactiveShell: true,
+		pidStarted:       t1,
+		pidImage:         "/usr/bin/claude",
+		readProcessCommand: func(pid int) []string {
+			return []string{"claude", "--dangerously-skip-permissions"}
+		},
+	})
+	if !u1.apply || !u1.yolo || u1.readOnly || !u1.probed || u1.pid != 101 {
+		t.Fatalf("first claude yolo probe = %+v, want apply=true yolo=true pid=101", u1)
+	}
+
+	// Same process with stripped argv (e.g. Node rewriting process.title) keeps policy.
+	uSame := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:          "claude",
+		versionTool:      "claude",
+		pgrp:             101,
+		procPid:          100,
+		interactiveShell: true,
+		pidStarted:       t1,
+		pidImage:         "/usr/bin/claude",
+		existingYolo:     u1.yolo,
+		existingReadOnly: u1.readOnly,
+		prevProbed:       u1.probed,
+		prevTool:         u1.tool,
+		prevPid:          u1.pid,
+		prevStarted:      u1.started,
+		prevImage:        u1.image,
+		readProcessCommand: func(pid int) []string {
+			return []string{"claude"}
+		},
+	})
+	if uSame.apply {
+		t.Fatalf("same process refresh unexpectedly rewrote policy: %+v", uSame)
+	}
+
+	// Replacement process `claude` (new PID, no flags) clears sticky YOLO.
+	u2 := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:          "claude",
+		versionTool:      "claude",
+		pgrp:             102,
+		procPid:          100,
+		interactiveShell: true,
+		pidStarted:       t2,
+		pidImage:         "/usr/bin/claude",
+		existingYolo:     u1.yolo,
+		existingReadOnly: u1.readOnly,
+		prevProbed:       u1.probed,
+		prevTool:         u1.tool,
+		prevPid:          u1.pid,
+		prevStarted:      u1.started,
+		prevImage:        u1.image,
+		readProcessCommand: func(pid int) []string {
+			return []string{"claude"}
+		},
+	})
+	if !u2.apply || u2.yolo || u2.readOnly || u2.pid != 102 {
+		t.Fatalf("replacement plain claude = %+v, want apply=true yolo=false readOnly=false pid=102", u2)
+	}
+
+	// Replacement process `claude --permission-mode plan` switches to readOnly.
+	u3 := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:          "claude",
+		versionTool:      "claude",
+		pgrp:             103,
+		procPid:          100,
+		interactiveShell: true,
+		pidStarted:       t2.Add(time.Second),
+		pidImage:         "/usr/bin/claude",
+		existingYolo:     true,
+		prevProbed:       true,
+		prevTool:         "claude",
+		prevPid:          101,
+		prevStarted:      t1,
+		prevImage:        "/usr/bin/claude",
+		readProcessCommand: func(pid int) []string {
+			return []string{"claude", "--permission-mode", "plan"}
+		},
+	})
+	if !u3.apply || u3.yolo || !u3.readOnly || u3.pid != 103 {
+		t.Fatalf("replacement plan claude = %+v, want apply=true yolo=false readOnly=true pid=103", u3)
+	}
+
+	// 2. Env-based launch (opencode with OPENCODE_PERMISSION): wrapper `sh -c`
+	//    preserves launch flag, initial agent preserves launch flag even without
+	//    CLI flags, and fallback interactive shell or replacement clears it.
+	uWrap := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:      "sh",
+		pgrp:         200,
+		procPid:      200,
+		existingYolo: true,
+		readProcessCommand: func(pid int) []string {
+			return []string{"sh", "-c", "opencode"}
+		},
+	})
+	if uWrap.apply {
+		t.Fatalf("initial launch wrapper shell should preserve launch yolo: %+v", uWrap)
+	}
+	uOpenInit := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:      "opencode",
+		versionTool:  "opencode",
+		pgrp:         201,
+		procPid:      200,
+		pidStarted:   t1,
+		pidImage:     "/usr/bin/opencode",
+		existingYolo: true,
+		readProcessCommand: func(pid int) []string {
+			return []string{"opencode"}
+		},
+	})
+	if !uOpenInit.apply || !uOpenInit.yolo || uOpenInit.readOnly || !uOpenInit.probed {
+		t.Fatalf("initial opencode env yolo = %+v, want apply=true yolo=true probed=true", uOpenInit)
+	}
+	uFallbackShell := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:      "zsh",
+		pgrp:         200,
+		procPid:      200,
+		existingYolo: uOpenInit.yolo,
+		prevProbed:   uOpenInit.probed,
+		prevTool:     uOpenInit.tool,
+		prevPid:      uOpenInit.pid,
+		readProcessCommand: func(pid int) []string {
+			return []string{"zsh", "-i"}
+		},
+	})
+	if !uFallbackShell.apply || uFallbackShell.yolo || uFallbackShell.readOnly || uFallbackShell.probed {
+		t.Fatalf("fallback interactive shell should clear policy: %+v", uFallbackShell)
 	}
 }

@@ -382,6 +382,41 @@ abstract final class AcpPermissionPolicyEvaluator {
       policy == AcpPermissionPolicy.autoAcceptEdits ||
       policy == AcpPermissionPolicy.yolo;
 
+  /// Synchronously evaluates a `session/request_permission` request under
+  /// [AcpPermissionPolicy.readOnly], failing closed on non-read kinds,
+  /// command/other subjects, and mutation content while leaving `interaction_*`
+  /// questions and verified read-only requests for the user.
+  static AcpPermissionPolicyDecision evaluateReadOnlyPermissionRequest({
+    required AcpPermissionRequest request,
+    AcpTrackedToolCallState? tracked,
+  }) {
+    if (isAcpInteractionToolCallId(request.toolCall.toolCallId)) {
+      return const AcpPermissionPolicyDecision.ask();
+    }
+    if (request.subject is AcpCommandPermissionSubject ||
+        request.subject is AcpOtherPermissionSubject) {
+      return AcpPermissionPolicyDecision.deny(
+        selectRejectOption(request.options),
+      );
+    }
+    final requestKind = request.toolCall.toolKind;
+    final trackedKind = tracked?.toolKind;
+    final hasNonRead =
+        (requestKind != null && !isReadKind(requestKind)) ||
+        (trackedKind != null && !isReadKind(trackedKind)) ||
+        (tracked?.hasNonReadKind ?? false);
+    final hasMutation =
+        contentHasMutation(request.toolCall.content) ||
+        (tracked?.hasMutationContent ?? false);
+    final resolvedKind = requestKind ?? trackedKind;
+    if (!hasNonRead && !hasMutation && isReadKind(resolvedKind)) {
+      return const AcpPermissionPolicyDecision.ask();
+    }
+    return AcpPermissionPolicyDecision.deny(
+      selectRejectOption(request.options),
+    );
+  }
+
   /// Evaluates a `session/request_permission` request under [policy].
   ///
   /// [isPathWithinWorkspace] MUST canonicalize each path (resolving symlinks
@@ -404,27 +439,9 @@ abstract final class AcpPermissionPolicyEvaluator {
     }
 
     if (policy == AcpPermissionPolicy.readOnly) {
-      if (request.subject is AcpCommandPermissionSubject ||
-          request.subject is AcpOtherPermissionSubject) {
-        return AcpPermissionPolicyDecision.deny(
-          selectRejectOption(request.options),
-        );
-      }
-      final requestKind = request.toolCall.toolKind;
-      final trackedKind = tracked?.toolKind;
-      final hasNonRead =
-          (requestKind != null && !isReadKind(requestKind)) ||
-          (trackedKind != null && !isReadKind(trackedKind)) ||
-          (tracked?.hasNonReadKind ?? false);
-      final hasMutation =
-          contentHasMutation(request.toolCall.content) ||
-          (tracked?.hasMutationContent ?? false);
-      final resolvedKind = requestKind ?? trackedKind;
-      if (!hasNonRead && !hasMutation && isReadKind(resolvedKind)) {
-        return const AcpPermissionPolicyDecision.ask();
-      }
-      return AcpPermissionPolicyDecision.deny(
-        selectRejectOption(request.options),
+      return evaluateReadOnlyPermissionRequest(
+        request: request,
+        tracked: tracked,
       );
     }
 

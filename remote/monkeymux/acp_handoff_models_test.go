@@ -1989,6 +1989,85 @@ func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
 			t.Fatalf("inherited child policy=%q autoReads=%v, want readOnly/false", gotPolicy, gotAutoReads)
 		}
 	})
+
+	t.Run("host readOnly denies synchronously without exposing request to racing clients", func(t *testing.T) {
+		bridge, lines, sockPath := newMcpUiTestBridge(t)
+		bridge.mu.Lock()
+		bridge.hostPermissionPolicy = acpPermissionPolicyReadOnly
+		bridge.mu.Unlock()
+
+		conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+		// Confirm the client is attached.
+		if got := bridge.snapshot().ClientCount; got != 1 {
+			t.Fatalf("clientCount = %d, want 1", got)
+		}
+
+		editReq := `{"jsonrpc":"2.0","id":"ro-race-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc-e1","kind":"edit","title":"Write"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`
+		if !bridge.publish("output", json.RawMessage(editReq), "", nil) {
+			t.Fatal("publish failed for editReq")
+		}
+
+		// The denial must go straight to the provider with zero pending requests.
+		got := waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(got, `"id":"ro-race-1"`) || !strings.Contains(got, `"optionId":"reject"`) {
+			t.Fatalf("provider reply = %s, want reject for ro-race-1", got)
+		}
+		if snap := bridge.snapshot(); snap.PendingRequest != 0 || snap.PendingPermission != 0 {
+			t.Fatalf("snapshot after host deny = pending:%d perm:%d, want 0/0", snap.PendingRequest, snap.PendingPermission)
+		}
+
+		// A racing/stale client attempting to approve the same request ID is dropped.
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"ro-race-1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)
+		// Follow with a marker request so we know the client frame was processed.
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"marker-1","method":"initialize","params":{}}`)
+		marker := waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(marker, `"id":"marker-1"`) {
+			t.Fatalf("expected forged client allow to be dropped before marker, got: %s", marker)
+		}
+	})
+
+	t.Run("evicted unsafe hostToolCalls retain tombstones and fail closed on tombstone overflow", func(t *testing.T) {
+		b := &acpBridge{}
+		observe := func(session, toolCallID, kind string) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.observeHostToolCallUpdateLocked(session, "tool_call", json.RawMessage(
+				fmt.Sprintf(`{"update":{"toolCallId":%q,"kind":%q}}`, toolCallID, kind),
+			))
+		}
+		checkReadPerm := func(session, toolCallID string) bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.acpIsReadOnlyPermissionRequestLocked(session, json.RawMessage(
+				fmt.Sprintf(`{"sessionId":%q,"toolCall":{"toolCallId":%q,"kind":"read"}}`, session, toolCallID),
+			))
+		}
+
+		// Observe an unsafe edit tool call, then evict it past acpHostMaxTrackedToolCallMeta.
+		observe("s1", "tc-sneaky", "edit")
+		for i := 0; i < acpHostMaxTrackedToolCallMeta+5; i++ {
+			observe("s1", fmt.Sprintf("tc-read-%d", i), "read")
+		}
+		if checkReadPerm("s1", "tc-sneaky") {
+			t.Fatal("evicted unsafe toolCall tc-sneaky must remain fail-closed under readOnly")
+		}
+		// Unrelated brand-new read call in the same session still succeeds before overflow.
+		if !checkReadPerm("s1", "tc-brand-new-read") {
+			t.Fatal("unrelated clean read call should still pass before tombstone overflow")
+		}
+
+		// Overflow the bounded unsafe tombstone set for s1 -> s1 fails closed,
+		// while an unaffected session s2 still permits clean reads.
+		for i := 0; i < acpHostMaxTrackedToolCallMeta+acpHostMaxEvictedToolCallMeta+10; i++ {
+			observe("s1", fmt.Sprintf("tc-unsafe-%d", i), "edit")
+		}
+		if checkReadPerm("s1", "tc-after-overflow") {
+			t.Fatal("session s1 must fail closed after evicted unsafe tombstone overflow")
+		}
+		if !checkReadPerm("s2", "tc-other-session-read") {
+			t.Fatal("unaffected session s2 should not fail closed from s1 tombstone overflow")
+		}
+	})
 }
 
 func sendChildPermissionAndReadOutcome(

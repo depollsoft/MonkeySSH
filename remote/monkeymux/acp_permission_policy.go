@@ -105,8 +105,14 @@ var (
 	}
 
 	secondaryYoloPermissionTokens = map[string]bool{
+		"noask": true,
+	}
+
+	// Claude Code's `dontAsk` mode denies calls that would otherwise prompt
+	// rather than bypassing permissions, so classify it conservatively as `ask`
+	// without including it in interactiveAskPermissionOrder.
+	conservativeDenyPermissionTokens = map[string]bool{
 		"dontask": true,
-		"noask":   true,
 	}
 
 	autoAcceptEditsPermissionTokens = map[string]bool{
@@ -260,7 +266,9 @@ func classifyAcpPermissionToken(token string, dedicated bool, hasExplicitYolo bo
 		}
 		return ""
 	}
-	if interactiveAskPermissionTokens[token] || workflowReadOnlyPermissionTokens[token] {
+	if interactiveAskPermissionTokens[token] ||
+		conservativeDenyPermissionTokens[token] ||
+		workflowReadOnlyPermissionTokens[token] {
 		return acpPermissionPolicyAsk
 	}
 	return ""
@@ -949,15 +957,6 @@ func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, e
 		}
 	}
 
-	tokens := make([]string, 0, len(argv)+8)
-	tokens = append(tokens, argv...)
-	if strings.TrimSpace(commandLine) != "" {
-		tokens = append(tokens, shellWordsForYoloCheck(commandLine)...)
-	}
-	if len(tokens) == 0 {
-		return false
-	}
-
 	toolFlags := map[string]bool{
 		"--dangerously-skip-permissions":             true,
 		"--dangerously-bypass-approvals-and-sandbox": true,
@@ -975,32 +974,47 @@ func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, e
 		toolFlags["--yolo"] = true
 	}
 
-	for i, raw := range tokens {
-		tok := strings.ToLower(strings.TrimSpace(raw))
-		if tok == "" {
-			continue
-		}
-		if toolFlags[tok] {
-			return true
-		}
-		// Claude `--permission-mode bypassPermissions` / `--permission-mode=bypassPermissions`
-		if tool == "claude" {
-			if tok == "--permission-mode" && i+1 < len(tokens) {
-				if normalizedAcpPermissionToken(tokens[i+1]) == "bypasspermissions" {
-					return true
-				}
-			} else if val, cut := strings.CutPrefix(tok, "--permission-mode="); cut {
-				if normalizedAcpPermissionToken(val) == "bypasspermissions" {
-					return true
-				}
+	scanYoloTokens := func(tokens []string) bool {
+		for i := 0; i < len(tokens); i++ {
+			raw := tokens[i]
+			tok := strings.ToLower(strings.TrimSpace(raw))
+			if tok == "" {
+				continue
 			}
-		}
-		// Inline env assignment such as OPENCODE_PERMISSION={"*":"allow"}
-		if envKey := desc.launch.yoloEnvKey; envKey != "" {
-			if val, cut := strings.CutPrefix(raw, envKey+"="); cut && isOpenCodePermissionYolo(val) {
+			if tok == "--" {
+				break
+			}
+			if toolFlags[tok] {
 				return true
 			}
+			// Claude `--permission-mode bypassPermissions` / `--permission-mode=bypassPermissions`
+			if tool == "claude" {
+				if tok == "--permission-mode" && i+1 < len(tokens) {
+					if normalizedAcpPermissionToken(tokens[i+1]) == "bypasspermissions" {
+						return true
+					}
+					i++
+					continue
+				} else if val, cut := strings.CutPrefix(tok, "--permission-mode="); cut {
+					if normalizedAcpPermissionToken(val) == "bypasspermissions" {
+						return true
+					}
+				}
+			}
+			// Inline env assignment such as OPENCODE_PERMISSION={"*":"allow"}
+			if envKey := desc.launch.yoloEnvKey; envKey != "" {
+				if val, cut := strings.CutPrefix(raw, envKey+"="); cut && isOpenCodePermissionYolo(val) {
+					return true
+				}
+			}
 		}
+		return false
+	}
+	if scanYoloTokens(argv) {
+		return true
+	}
+	if strings.TrimSpace(commandLine) != "" && scanYoloTokens(shellWordsForYoloCheck(commandLine)) {
+		return true
 	}
 	return false
 }
@@ -1015,42 +1029,53 @@ func isCommandLineReadOnlyForAgent(tool string, commandLine string, argv []strin
 	if isCommandLineYoloForAgent(tool, commandLine, argv, env) {
 		return false
 	}
-	tokens := make([]string, 0, len(argv)+8)
-	tokens = append(tokens, argv...)
-	if strings.TrimSpace(commandLine) != "" {
-		tokens = append(tokens, shellWordsForYoloCheck(commandLine)...)
+	scanReadOnlyTokens := func(tokens []string) bool {
+		for i := 0; i < len(tokens); i++ {
+			tok := strings.ToLower(strings.TrimSpace(tokens[i]))
+			if tok == "" {
+				continue
+			}
+			if tok == "--" {
+				break
+			}
+			switch tool {
+			case "claude":
+				if tok == "--permission-mode" && i+1 < len(tokens) {
+					if isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(tokens[i+1])) {
+						return true
+					}
+					i++
+					continue
+				} else if val, cut := strings.CutPrefix(tok, "--permission-mode="); cut {
+					if isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(val)) {
+						return true
+					}
+				}
+			case "codex":
+				if (tok == "--sandbox" || tok == "-s") && i+1 < len(tokens) {
+					if normalizedAcpPermissionToken(tokens[i+1]) == "readonly" {
+						return true
+					}
+					i++
+					continue
+				} else if val, cut := strings.CutPrefix(tok, "--sandbox="); cut {
+					if normalizedAcpPermissionToken(val) == "readonly" {
+						return true
+					}
+				} else if val, cut := strings.CutPrefix(tok, "-s="); cut {
+					if normalizedAcpPermissionToken(val) == "readonly" {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	}
-	for i, raw := range tokens {
-		tok := strings.ToLower(strings.TrimSpace(raw))
-		if tok == "" {
-			continue
-		}
-		switch tool {
-		case "claude":
-			if tok == "--permission-mode" && i+1 < len(tokens) {
-				if isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(tokens[i+1])) {
-					return true
-				}
-			} else if val, cut := strings.CutPrefix(tok, "--permission-mode="); cut {
-				if isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(val)) {
-					return true
-				}
-			}
-		case "codex":
-			if (tok == "--sandbox" || tok == "-s") && i+1 < len(tokens) {
-				if normalizedAcpPermissionToken(tokens[i+1]) == "readonly" {
-					return true
-				}
-			} else if val, cut := strings.CutPrefix(tok, "--sandbox="); cut {
-				if normalizedAcpPermissionToken(val) == "readonly" {
-					return true
-				}
-			} else if val, cut := strings.CutPrefix(tok, "-s="); cut {
-				if normalizedAcpPermissionToken(val) == "readonly" {
-					return true
-				}
-			}
-		}
+	if scanReadOnlyTokens(argv) {
+		return true
+	}
+	if strings.TrimSpace(commandLine) != "" && scanReadOnlyTokens(shellWordsForYoloCheck(commandLine)) {
+		return true
 	}
 	return false
 }
@@ -1061,14 +1086,19 @@ func hasReadOnlyLaunchConflict(tool string, agentArgs []string, env []string) bo
 	if isCommandLineYoloForAgent(tool, "", agentArgs, env) {
 		return true
 	}
-	for i, raw := range agentArgs {
-		tok := strings.ToLower(strings.TrimSpace(raw))
+	for i := 0; i < len(agentArgs); i++ {
+		tok := strings.ToLower(strings.TrimSpace(agentArgs[i]))
+		if tok == "--" {
+			break
+		}
 		switch tool {
 		case "claude":
 			if tok == "--permission-mode" && i+1 < len(agentArgs) {
 				if !isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(agentArgs[i+1])) {
 					return true
 				}
+				i++
+				continue
 			} else if val, cut := strings.CutPrefix(tok, "--permission-mode="); cut {
 				if !isHandoffReadOnlyPermissionToken(normalizedAcpPermissionToken(val)) {
 					return true
@@ -1079,6 +1109,8 @@ func hasReadOnlyLaunchConflict(tool string, agentArgs []string, env []string) bo
 				if normalizedAcpPermissionToken(agentArgs[i+1]) != "readonly" {
 					return true
 				}
+				i++
+				continue
 			} else if val, cut := strings.CutPrefix(tok, "--sandbox="); cut {
 				if normalizedAcpPermissionToken(val) != "readonly" {
 					return true

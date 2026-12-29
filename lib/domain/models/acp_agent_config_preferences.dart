@@ -370,7 +370,12 @@ const _kPrimaryYoloPermissionTokens = <String>{
   'all',
 };
 
-const _kSecondaryYoloPermissionTokens = <String>{'dontask', 'noask'};
+const _kSecondaryYoloPermissionTokens = <String>{'noask'};
+
+// Claude Code's `dontAsk` mode denies tools that would otherwise need approval
+// rather than bypassing permissions, so classify it conservatively as `ask`
+// without making it an interactive ask target in `_pickPermissionChoice`.
+const _kConservativeDenyPermissionTokens = <String>{'dontask'};
 
 const _kAutoAcceptEditsPermissionTokens = <String>{
   'acceptedits',
@@ -424,6 +429,7 @@ AcpPermissionPolicy? _classifyPermissionToken(
     return null;
   }
   if (_kInteractiveAskPermissionTokens.contains(token) ||
+      _kConservativeDenyPermissionTokens.contains(token) ||
       _kWorkflowReadOnlyPermissionTokens.contains(token)) {
     return AcpPermissionPolicy.ask;
   }
@@ -703,6 +709,11 @@ bool _choicesHaveReadOnlyMode(Iterable<({String id, String? name})> choices) =>
         _normalizedPermissionToken(choice.id),
       ),
     );
+
+/// Whether [value] names a workflow read-only or plan mode choice
+/// (such as `plan` or `read-only`).
+bool isAcpReadOnlyModeToken(String value) => _kWorkflowReadOnlyPermissionTokens
+    .contains(_normalizedPermissionToken(value));
 
 /// Whether [option] is a mode selector whose choices include a read-only or
 /// plan choice (such as OpenCode's `[build, plan]` or Codex's `[read-only,

@@ -592,7 +592,11 @@ const (
 	acpHostPermissionDeny
 )
 
-const acpHostMaxTrackedToolCallMeta = 512
+const (
+	acpHostMaxTrackedToolCallMeta     = 512
+	acpHostMaxEvictedToolCallMeta     = 1024
+	acpHostMaxEvictedOverflowSessions = 256
+)
 
 func isAcpReadToolKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
@@ -661,6 +665,12 @@ func (b *acpBridge) observeHostToolCallUpdateLocked(sessionID, kind string, para
 		b.hostToolCalls = map[string]acpHostTrackedToolCall{}
 	}
 	entry, exists := b.hostToolCalls[key]
+	if !exists {
+		if _, wasEvictedUnsafe := b.hostEvictedToolCalls[key]; wasEvictedUnsafe {
+			entry.hasNonReadKind = true
+			entry.hasMutationContent = true
+		}
+	}
 	if toolKind := strings.TrimSpace(payload.Update.Kind); toolKind != "" {
 		entry.kind = toolKind
 		if !isAcpReadToolKind(toolKind) {
@@ -676,7 +686,42 @@ func (b *acpBridge) observeHostToolCallUpdateLocked(sessionID, kind string, para
 		for len(b.hostToolCallOrder) > acpHostMaxTrackedToolCallMeta {
 			oldest := b.hostToolCallOrder[0]
 			b.hostToolCallOrder = b.hostToolCallOrder[1:]
+			evicted := b.hostToolCalls[oldest]
 			delete(b.hostToolCalls, oldest)
+			if evicted.hasNonReadKind || evicted.hasMutationContent {
+				b.recordEvictedUnsafeToolCallLocked(oldest)
+			}
+		}
+	}
+}
+
+func (b *acpBridge) recordEvictedUnsafeToolCallLocked(key string) {
+	if b.hostEvictedToolCalls == nil {
+		b.hostEvictedToolCalls = map[string]struct{}{}
+	}
+	if _, exists := b.hostEvictedToolCalls[key]; exists {
+		return
+	}
+	b.hostEvictedToolCalls[key] = struct{}{}
+	b.hostEvictedToolCallOrder = append(b.hostEvictedToolCallOrder, key)
+	for len(b.hostEvictedToolCallOrder) > acpHostMaxEvictedToolCallMeta {
+		dropped := b.hostEvictedToolCallOrder[0]
+		b.hostEvictedToolCallOrder = b.hostEvictedToolCallOrder[1:]
+		delete(b.hostEvictedToolCalls, dropped)
+		sessionID, _, _ := strings.Cut(dropped, "\x00")
+		if sessionID == "" {
+			b.hostEvictedToolCallsOverflow = true
+			continue
+		}
+		if b.hostEvictedOverflowSessions == nil {
+			b.hostEvictedOverflowSessions = map[string]bool{}
+		}
+		if !b.hostEvictedOverflowSessions[sessionID] {
+			if len(b.hostEvictedOverflowSessions) >= acpHostMaxEvictedOverflowSessions {
+				b.hostEvictedToolCallsOverflow = true
+			} else {
+				b.hostEvictedOverflowSessions[sessionID] = true
+			}
 		}
 	}
 }
@@ -737,10 +782,19 @@ func (b *acpBridge) acpIsReadOnlyPermissionRequestLocked(sessionID string, reque
 	if requestKind != "" && !isAcpReadToolKind(requestKind) {
 		return false
 	}
+	if b.hostEvictedToolCallsOverflow || (sessionID != "" && b.hostEvictedOverflowSessions[sessionID]) {
+		return false
+	}
 	toolCallID := acpPermissionToolCallID(requestParams)
 	var tracked acpHostTrackedToolCall
-	if sessionID != "" && toolCallID != "" && b.hostToolCalls != nil {
-		tracked = b.hostToolCalls[sessionID+"\x00"+toolCallID]
+	if sessionID != "" && toolCallID != "" {
+		key := sessionID + "\x00" + toolCallID
+		if _, evictedUnsafe := b.hostEvictedToolCalls[key]; evictedUnsafe {
+			return false
+		}
+		if b.hostToolCalls != nil {
+			tracked = b.hostToolCalls[key]
+		}
 	}
 	if tracked.hasNonReadKind || tracked.hasMutationContent {
 		return false
@@ -1157,18 +1211,23 @@ func (b *acpBridge) hostApprovePermission(request acpEnvelope) {
 	})
 }
 
-// hostDenyPermission rejects a permission request automatically under a
-// readOnly policy, picking reject_once when offered or cancelling otherwise.
-func (b *acpBridge) hostDenyPermission(request acpEnvelope) {
+// buildAcpHostDenyPermissionResponse builds the JSON-RPC response rejecting a
+// permission request under a readOnly policy, picking reject_once when offered
+// or cancelling otherwise.
+func buildAcpHostDenyPermissionResponse(request acpEnvelope) json.RawMessage {
+	outcome := map[string]string{"outcome": "cancelled"}
 	if option := acpRejectOnceOption(request.Params); option != "" {
-		b.hostAnswer(request.ID, "result", map[string]any{
-			"outcome": map[string]string{"outcome": "selected", "optionId": option},
-		})
-		return
+		outcome = map[string]string{"outcome": "selected", "optionId": option}
 	}
-	b.hostAnswer(request.ID, "result", map[string]any{
-		"outcome": map[string]string{"outcome": "cancelled"},
+	response, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      request.ID,
+		"result":  map[string]any{"outcome": outcome},
 	})
+	if err != nil {
+		return nil
+	}
+	return response
 }
 
 // hostAnswer answers one of the provider's own requests as the bridge, with
@@ -1228,9 +1287,6 @@ type acpHostRelayFrame struct {
 	cancelled string
 	// approving is set for a permission request the bridge answers itself.
 	approving bool
-	// denying is set for a permission request the bridge denies itself under
-	// a readOnly permission policy.
-	denying bool
 }
 
 // acpHostRelayIDPrefix starts the id of every request a bridge publishes for

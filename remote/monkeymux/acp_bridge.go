@@ -504,8 +504,15 @@ type acpBridge struct {
 	hostReadOnlyAutoApproveReadsBySession map[string]bool
 	// hostToolCalls tracks bounded per-(session, toolCallId) tool kinds and
 	// mutation indicators for fail-closed readOnly permission evaluation.
-	hostToolCalls     map[string]acpHostTrackedToolCall
-	hostToolCallOrder []string
+	// hostEvictedToolCalls retains evicted keys that carried non-read/mutation
+	// evidence; if that bounded set overflows, hostEvictedOverflowSessions (and
+	// hostEvictedToolCallsOverflow if session count exceeds its cap) fail closed.
+	hostToolCalls                map[string]acpHostTrackedToolCall
+	hostToolCallOrder            []string
+	hostEvictedToolCalls         map[string]struct{}
+	hostEvictedToolCallOrder     []string
+	hostEvictedOverflowSessions  map[string]bool
+	hostEvictedToolCallsOverflow bool
 	// hostRelay, on a bridge another bridge drives, is given each frame its
 	// provider wrote once this bridge has handled it.
 	hostRelay func(acpHostRelayFrame)
@@ -3256,7 +3263,6 @@ func (b *acpBridge) publishRouted(
 	providerResponseID := ""
 	cancelledID := ""
 	hostApprove := false
-	hostDeny := false
 	var envelope acpEnvelope
 	if eventType == "output" && !notice {
 		envelope, cancelledID = parseAcpProviderOutput(data)
@@ -3309,6 +3315,29 @@ func (b *acpBridge) publishRouted(
 		b.lastActivity = time.Now()
 		b.mu.Unlock()
 		if response := buildAcpDetachedMcpErrorResponse(envelope.ID); response != nil {
+			if errors.Is(b.queueProviderInput(response, nil), errAcpProviderInputFull) {
+				return false
+			}
+		}
+		return true
+	}
+	if pendingID != "" && envelope.method == acpPermissionRequestMethod &&
+		b.hostPermissionDecisionForSessionLocked(acpSessionID(envelope.Params), envelope.Params) == acpHostPermissionDeny {
+		// Auto-deny synchronously before recording pending state or publishing
+		// to clients so no racing client can approve the request first and no
+		// phantom permission prompt or push notification is raised.
+		if len(b.subagents) > 0 {
+			if sessionID := acpSessionID(envelope.Params); !b.childInLoadLocked(sessionID) {
+				b.touchSubagentLocked(sessionID, b.clock())
+			}
+		}
+		delete(b.pendingRequests, pendingID)
+		delete(b.claimedRequests, pendingID)
+		delete(b.directed, pendingID)
+		b.forgetCancelledRequestLocked(pendingID)
+		b.lastActivity = time.Now()
+		b.mu.Unlock()
+		if response := buildAcpHostDenyPermissionResponse(envelope); response != nil {
 			if errors.Is(b.queueProviderInput(response, nil), errAcpProviderInputFull) {
 				return false
 			}
@@ -3400,11 +3429,8 @@ func (b *acpBridge) publishRouted(
 			}
 		}
 		if envelope.method == acpPermissionRequestMethod {
-			switch b.hostPermissionDecisionForSessionLocked(acpSessionID(envelope.Params), envelope.Params) {
-			case acpHostPermissionApprove:
+			if b.hostPermissionDecisionForSessionLocked(acpSessionID(envelope.Params), envelope.Params) == acpHostPermissionApprove {
 				hostApprove = true
-			case acpHostPermissionDeny:
-				hostDeny = true
 			}
 		}
 		// A reused id names a new request; only an older one was cancelled.
@@ -3726,7 +3752,7 @@ func (b *acpBridge) publishRouted(
 		hostWaiter <- envelope
 	}
 	if hostRelay != nil {
-		hostRelay(acpHostRelayFrame{envelope: envelope, data: data, cancelled: cancelledID, approving: hostApprove, denying: hostDeny})
+		hostRelay(acpHostRelayFrame{envelope: envelope, data: data, cancelled: cancelledID, approving: hostApprove})
 	}
 	if hostReplayLoad != "" {
 		if child := b.handoffChildStartedBy(transcriptSession, data); child != "" {
@@ -3736,9 +3762,7 @@ func (b *acpBridge) publishRouted(
 	if loadFinished {
 		b.handoffLoadFinished(loadedSession)
 	}
-	if hostDeny {
-		go b.hostDenyPermission(envelope)
-	} else if hostApprove {
+	if hostApprove {
 		// Answering writes to the provider, which must never block the
 		// reader of its output.
 		go b.hostApprovePermission(envelope)

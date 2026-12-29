@@ -1154,6 +1154,11 @@ type muxWindow struct {
 	agentToolConfirmed        bool
 	agentYolo                 bool
 	agentReadOnly             bool
+	agentPolicyProbed         bool
+	agentPolicyTool           string
+	agentPolicyPid            int
+	agentPolicyStarted        time.Time
+	agentPolicyImage          string
 	agentModelProvider        string
 	agentSessionID            string
 	agentSessionDir           string
@@ -19041,9 +19046,15 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	prevVersionPid := w.agentVersionPid
 	prevVersionStarted := w.agentVersionStarted
 	prevVersionImage := w.agentVersionImage
+	prevPolicyProbed := w.agentPolicyProbed
+	prevPolicyTool := w.agentPolicyTool
+	prevPolicyPid := w.agentPolicyPid
+	prevPolicyStarted := w.agentPolicyStarted
+	prevPolicyImage := w.agentPolicyImage
 	prevStartRefresh := w.lastProcessStartRefresh
 	prevPersistedKey := w.agentSessionPersistedKey
 	prevPersisted := w.agentSessionPersisted
+	isInteractiveShell := w.interactiveShell
 	// Skip exec'ing `ps` when the foreground process group is unchanged and we
 	// already know its command, rechecking periodically for exec-in-place.
 	needCommandLookup := force ||
@@ -19075,16 +19086,6 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	if bridgeID == "" && command != "" {
 		tool = firstNonEmptyString(agentToolFromCommandName(command), fallbackTool)
 	}
-	probedYolo := false
-	probedReadOnly := false
-	if bridgeID == "" && tool != "" && pgrp > 0 && needCommandLookup && (!existingAgentYolo || !existingAgentReadOnly) {
-		argv := processCommandLineForRestore(pgrp)
-		if !existingAgentYolo && isCommandLineYoloForAgent(tool, "", argv, nil) {
-			probedYolo = true
-		} else if !existingAgentYolo && !existingAgentReadOnly && isCommandLineReadOnlyForAgent(tool, "", argv, nil) {
-			probedReadOnly = true
-		}
-	}
 	versionTool := tool
 	if bridgeID == "" && command != "" &&
 		agentToolFromCommandName(command) == "" &&
@@ -19108,6 +19109,9 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		needStartLookup = (versionTool != "" && (!prevVersionProbed ||
 			prevVersionTool != versionTool ||
 			prevVersionPid != pgrp ||
+			!prevPolicyProbed ||
+			prevPolicyTool != versionTool ||
+			prevPolicyPid != pgrp ||
 			prevStartRefresh.IsZero() ||
 			now.Sub(prevStartRefresh) >= processCommandRecheckInterval)) ||
 			(needPeriodicFallback && prevVersionStarted.IsZero())
@@ -19123,6 +19127,26 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 				pidImage = processImageIdentityForMetadata(pgrp)
 			}
 		}
+	}
+	var policyUpdate windowAgentPolicyUpdate
+	if bridgeID == "" {
+		policyUpdate = evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+			command:            command,
+			versionTool:        versionTool,
+			pgrp:               pgrp,
+			procPid:            procPid,
+			interactiveShell:   isInteractiveShell,
+			pidStarted:         pidStarted,
+			pidImage:           pidImage,
+			existingYolo:       existingAgentYolo,
+			existingReadOnly:   existingAgentReadOnly,
+			prevProbed:         prevPolicyProbed,
+			prevTool:           prevPolicyTool,
+			prevPid:            prevPolicyPid,
+			prevStarted:        prevPolicyStarted,
+			prevImage:          prevPolicyImage,
+			readProcessCommand: processCommandLineForRestore,
+		})
 	}
 	if needPeriodicFallback && !pidStarted.IsZero() {
 		sessionID = sessions.periodicFallback(identity.cwd, pidStarted)
@@ -19185,16 +19209,18 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		}
 		w.noteForegroundCommandLocked(pgrp, command)
 		w.resetWheelGovernorIfInactiveLocked()
-		if bridgeID == "" && isShellCommandName(command) {
-			w.agentYolo = false
-			w.agentReadOnly = false
-		}
 	}
-	if bridgeID == "" && probedYolo {
-		w.agentYolo = true
-		w.agentReadOnly = false
-	} else if bridgeID == "" && probedReadOnly && !w.agentYolo {
-		w.agentReadOnly = true
+	if bridgeID == "" && policyUpdate.apply {
+		w.agentYolo = policyUpdate.yolo
+		w.agentReadOnly = policyUpdate.readOnly
+		w.agentPolicyProbed = policyUpdate.probed
+		w.agentPolicyTool = policyUpdate.tool
+		w.agentPolicyPid = policyUpdate.pid
+		w.agentPolicyStarted = policyUpdate.started
+		w.agentPolicyImage = policyUpdate.image
+	} else if bridgeID == "" && w.agentPolicyProbed && w.agentPolicyImage == "" && pidImage != "" &&
+		w.agentPolicyPid == pgrp && w.agentPolicyTool == versionTool {
+		w.agentPolicyImage = pidImage
 	}
 	if w.agentSessionPath == sessionPath && w.nativeAcpBridgeID == bridgeID &&
 		w.agentSessionID == boundSessionID && w.nativeAcpSessionID == knownNativeSessionID {
@@ -19237,6 +19263,103 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		w.agentSessionPersisted = persistedExists
 		w.agentSessionPersistedKey = persistedKey
 	}
+}
+
+type windowAgentPolicyInput struct {
+	command            string
+	versionTool        string
+	pgrp               int
+	procPid            int
+	interactiveShell   bool
+	pidStarted         time.Time
+	pidImage           string
+	existingYolo       bool
+	existingReadOnly   bool
+	prevProbed         bool
+	prevTool           string
+	prevPid            int
+	prevStarted        time.Time
+	prevImage          string
+	readProcessCommand func(int) []string
+}
+
+type windowAgentPolicyUpdate struct {
+	apply    bool
+	yolo     bool
+	readOnly bool
+	probed   bool
+	tool     string
+	pid      int
+	started  time.Time
+	image    string
+}
+
+func evaluateWindowAgentPolicyUpdate(in windowAgentPolicyInput) windowAgentPolicyUpdate {
+	if isShellCommandName(in.command) {
+		// While a non-interactive launch wrapper (`sh -c ...`) is still
+		// starting the initial agent before any agent process has been probed,
+		// preserve launch-time policy flags. Once an agent has been probed, or
+		// in an interactive shell or fallback interactive shell, clear them.
+		if !in.interactiveShell && !in.prevProbed && in.pgrp > 0 && in.pgrp == in.procPid &&
+			(in.existingYolo || in.existingReadOnly) && in.readProcessCommand != nil {
+			for _, arg := range in.readProcessCommand(in.pgrp) {
+				if arg == "-c" {
+					return windowAgentPolicyUpdate{}
+				}
+			}
+		}
+		if in.existingYolo || in.existingReadOnly || in.prevProbed || in.prevPid != 0 || in.prevTool != "" {
+			return windowAgentPolicyUpdate{apply: true}
+		}
+		return windowAgentPolicyUpdate{}
+	}
+	if in.command != "" && in.versionTool == "" {
+		if in.existingYolo || in.existingReadOnly || in.prevProbed || in.prevPid != 0 || in.prevTool != "" {
+			return windowAgentPolicyUpdate{apply: true}
+		}
+		return windowAgentPolicyUpdate{}
+	}
+	if in.versionTool == "" || in.pgrp <= 0 {
+		return windowAgentPolicyUpdate{}
+	}
+	sameProcess := in.prevProbed &&
+		in.prevTool == in.versionTool &&
+		in.prevPid == in.pgrp &&
+		in.prevStarted.Equal(in.pidStarted)
+	imageChanged := sameProcess &&
+		in.prevImage != "" &&
+		in.pidImage != "" &&
+		in.prevImage != in.pidImage &&
+		!strings.HasPrefix(in.prevImage, in.pidImage+"\x00")
+	if sameProcess && !imageChanged {
+		return windowAgentPolicyUpdate{}
+	}
+	var argv []string
+	if in.readProcessCommand != nil {
+		argv = in.readProcessCommand(in.pgrp)
+	}
+	probedYolo := isCommandLineYoloForAgent(in.versionTool, "", argv, nil)
+	probedReadOnly := !probedYolo && isCommandLineReadOnlyForAgent(in.versionTool, "", argv, nil)
+	update := windowAgentPolicyUpdate{
+		apply:   true,
+		probed:  true,
+		tool:    in.versionTool,
+		pid:     in.pgrp,
+		started: in.pidStarted,
+		image:   in.pidImage,
+	}
+	switch {
+	case probedYolo:
+		update.yolo = true
+	case probedReadOnly:
+		update.readOnly = true
+	case !in.prevProbed && (in.existingYolo || in.existingReadOnly):
+		// Initial launched agent process: preserve launch-time flags (for
+		// example env-based OPENCODE_PERMISSION or unreadable/stripped argv).
+		update.yolo = in.existingYolo
+		update.readOnly = in.existingReadOnly && !in.existingYolo
+	}
+	return update
 }
 
 // themeHintFocusTransitionLocked reports whether theme refresh should send a
