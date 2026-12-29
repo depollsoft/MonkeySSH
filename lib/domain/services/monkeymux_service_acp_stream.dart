@@ -4,10 +4,9 @@ part of 'monkeymux_service.dart';
 /// streams over the workspace control connection.
 const monkeyMuxAcpStreamCapability = 'acp-stream-v1';
 
-/// Longest UTF-16 run sent in one `acp_stream_write`. Escaping at most doubles
-/// JSON bridge text, which keeps each request under the server's 1 MiB control
-/// line limit.
-const _acpStreamWriteChunkCodeUnits = 128 * 1024;
+/// Longest input sent at once, in UTF-16 code units. A photo is far longer and
+/// goes out in pieces, see [_AcpInputPacer].
+const _acpStreamInputAtOnce = 128 * 1024;
 
 /// One native chat bridge connection carried by the workspace control channel
 /// instead of an SSH channel of its own.
@@ -158,6 +157,146 @@ final class _UnconsumedAcpOutput {
 
   int remaining;
   final int credit;
+}
+
+/// Sends long chat input, such as a prompt with a photo, in pieces.
+///
+/// The control connection delivers in order. With a photo written to it in one
+/// go, every command and every other chat waited until all of it had arrived,
+/// a minute on a slow uplink. A command that got no answer in time then ended
+/// the connection, and the rest of the photo with it.
+///
+/// A ping follows each piece, and its answer tells that the piece has arrived.
+/// Only what the connection carries within [_targetTime] is under way, so what
+/// is written in between arrives soon.
+final class _AcpInputPacer {
+  _AcpInputPacer(this._write);
+
+  static const _pieceCodeUnits = 16 * 1024;
+
+  /// More than TCP sends at first, so that starting carefully costs nothing.
+  static const _startLimit = 8 * _pieceCodeUnits;
+
+  /// Twice the window of an SSH channel, which stays the limit on fast links.
+  static const _maxLimit = 4 * 1024 * 1024;
+
+  static const _targetTime = Duration(milliseconds: 750);
+
+  /// How long the first answer may take before the rest goes out at once. Every
+  /// server that relays chats answers a ping, but input must never hang.
+  static const _firstAnswerTimeout = Duration(seconds: 30);
+
+  final void Function(Map<String, Object?> frame) _write;
+
+  /// Streams with input left to send. They take turns.
+  final _senders = Queue<_MonkeyMuxAcpControlStream>();
+  final _underWay = <String, ({int size, int ahead, DateTime sentAt})>{};
+  var _underWaySize = 0;
+  var _limit = _startLimit;
+  Duration? _shortestTrip;
+
+  /// Whether this server answers pings, once that is known.
+  bool? _answers;
+  Timer? _firstAnswerTimer;
+
+  /// Sends [text] on [stream], behind what is still left to send on it.
+  void add(_MonkeyMuxAcpControlStream stream, String text) {
+    if (_underWay.isEmpty && _senders.isEmpty) {
+      _limit = _startLimit;
+      _shortestTrip = null;
+    }
+    if (stream._waitingInput.isEmpty) _senders.add(stream);
+    stream._waitingInput.add(text);
+    try {
+      _answers == false ? finish(stream) : _send();
+    } on Object {
+      // The caller keeps the input for its next connection.
+      forget(stream);
+      rethrow;
+    }
+  }
+
+  /// Takes the answer to a ping. Returns false if [id] is not one.
+  bool arrived(String? id) {
+    final piece = _underWay.remove(id);
+    if (piece == null) return false;
+    _answers = true;
+    _firstAnswerTimer?.cancel();
+    _underWaySize -= piece.size;
+    final trip = clock.now().difference(piece.sentAt);
+    _adjustLimit(piece.ahead, trip);
+    _send();
+    return true;
+  }
+
+  /// [size] arrived within [trip], which says how much arrives in the time
+  /// that input may be under way.
+  void _adjustLimit(int size, Duration trip) {
+    final shortest = _shortestTrip;
+    if (shortest == null || trip < shortest) _shortestTrip = trip;
+    // Two round trips keep a distant connection busy.
+    final time = math.max(
+      _targetTime.inMicroseconds,
+      math.min(2 * _shortestTrip!.inMicroseconds, 6000000),
+    );
+    final carried = size * time ~/ math.max(1, trip.inMicroseconds);
+    _limit = trip.inMicroseconds > time
+        ? math.max(_pieceCodeUnits, carried)
+        : math.max(
+            _limit,
+            math.min(carried, math.min(_limit + _pieceCodeUnits, _maxLimit)),
+          );
+  }
+
+  void _send() {
+    while (_senders.isNotEmpty && _underWaySize < _limit) {
+      final stream = _senders.first;
+      final size = stream._writeWaitingInput(_pieceCodeUnits);
+      _senders.removeFirst();
+      if (stream._waitingInput.isNotEmpty) _senders.add(stream);
+      final id = _nextControlRequestId();
+      _write({'id': id, 'type': 'ping'});
+      _underWaySize += size;
+      _underWay[id] = (size: size, ahead: _underWaySize, sentAt: clock.now());
+      if (_answers == null) {
+        _firstAnswerTimer ??= Timer(_firstAnswerTimeout, _sendAll);
+      }
+    }
+  }
+
+  void _sendAll() {
+    _answers = false;
+    try {
+      _senders.toList().forEach(finish);
+    } on Object {
+      // A failed write ends the control channel, and its streams with it.
+    }
+  }
+
+  /// Sends all that is left on [stream] at once.
+  void finish(_MonkeyMuxAcpControlStream stream) {
+    if (!_senders.remove(stream)) return;
+    while (stream._waitingInput.isNotEmpty) {
+      stream._writeWaitingInput(_acpStreamInputAtOnce);
+    }
+  }
+
+  /// Drops what is left on [stream], which has ended.
+  void forget(_MonkeyMuxAcpControlStream stream) {
+    _senders.remove(stream);
+    stream._waitingInput.clear();
+    stream._sentOfFirst = 0;
+  }
+
+  /// Starts over for a new control connection.
+  void reset() {
+    _senders.toList().forEach(forget);
+    _underWay.clear();
+    _underWaySize = 0;
+    _answers = null;
+    _firstAnswerTimer?.cancel();
+    _firstAnswerTimer = null;
+  }
 }
 
 final class _MonkeyMuxAcpControlStream
@@ -312,21 +451,40 @@ final class _MonkeyMuxAcpControlStream
     if (!_isLive) {
       throw const MonkeyMuxInstallException('MonkeyMux ACP stream closed.');
     }
-    var start = 0;
-    while (start < text.length) {
-      var end = start + _acpStreamWriteChunkCodeUnits;
-      if (end >= text.length) {
-        end = text.length;
-      } else if (_isLeadSurrogate(text.codeUnitAt(end - 1))) {
-        end -= 1;
-      }
-      _writeFrame({
-        'type': 'acp_stream_write',
-        'stream': id,
-        'data': text.substring(start, end),
-      });
-      start = end;
+    if (text.length > _acpStreamInputAtOnce || _waitingInput.isNotEmpty) {
+      _observer._acpInput.add(this, text);
+    } else if (text.isNotEmpty) {
+      _writeInput(text);
     }
+  }
+
+  void _writeInput(String data) =>
+      _writeFrame({'type': 'acp_stream_write', 'stream': id, 'data': data});
+
+  /// Input that waits for its turn, and how much of the first is sent.
+  final _waitingInput = Queue<String>();
+  var _sentOfFirst = 0;
+
+  /// Sends the next piece of the waiting input, up to [codeUnits] long.
+  /// Returns its length.
+  ///
+  /// Escaping at most doubles JSON bridge text, which keeps a piece of
+  /// [_acpStreamInputAtOnce] under the server's 1 MiB control line limit.
+  int _writeWaitingInput(int codeUnits) {
+    final text = _waitingInput.first;
+    final start = _sentOfFirst;
+    var end = math.min(start + codeUnits, text.length);
+    if (end < text.length && _isLeadSurrogate(text.codeUnitAt(end - 1))) {
+      end -= 1;
+    }
+    _writeInput(text.substring(start, end));
+    if (end == text.length) {
+      _waitingInput.removeFirst();
+      _sentOfFirst = 0;
+    } else {
+      _sentOfFirst = end;
+    }
+    return end - start;
   }
 
   static bool _isLeadSurrogate(int codeUnit) =>
@@ -335,6 +493,14 @@ final class _MonkeyMuxAcpControlStream
   @override
   void close() {
     if (_ended) return;
+    if (_isLive) {
+      try {
+        // What the chat sent before it closed still arrives.
+        _observer._acpInput.finish(this);
+      } on Object {
+        // A failed write ends the control channel, and its streams with it.
+      }
+    }
     if (_opening && _isLive) {
       // Stays registered until the answer comes.
       _endOutput();
@@ -371,6 +537,7 @@ final class _MonkeyMuxAcpControlStream
 
   /// Ends the stream without telling the server, which already knows.
   void _end() {
+    _observer._acpInput.forget(this);
     _observer._removeAcpStream(this);
     _endOutput();
   }

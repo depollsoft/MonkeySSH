@@ -6,6 +6,7 @@ import 'acp_saved_chat_store_cases.dart';
 import 'app_review_prompt_service_cases.dart';
 import 'diagnostics_log_service_cases.dart';
 import 'monkeymux_assets_cases.dart';
+import 'monkeymux_chat_input_cases.dart';
 import 'monkeymux_service_cases.dart';
 import 'opencode_command_cases.dart';
 import 'remote_archive_service_cases.dart';
@@ -25,6 +26,7 @@ void main() {
   registerDomainServicesAppReviewPromptServiceTests();
   registerDomainServicesDiagnosticsLogServiceTests();
   registerDomainServicesMonkeymuxAssetsTests();
+  registerDomainServicesMonkeymuxChatInputTests();
   registerDomainServicesMonkeymuxServiceTests();
   registerDomainServicesOpencodeCommandTests();
   registerDomainServicesRemoteArchiveServiceTests();
