@@ -2051,6 +2051,127 @@ cwd: /tmp/demo
       expect(copilot.first.summary, 'My session');
     });
 
+    test('a Windows picker filters transcripts on the host and reads them '
+        'again only when they change', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      String path(int index) =>
+          'C:/Users/demo/.claude/projects/C--repo/session-$index.jsonl';
+      final reads = <String>[];
+      var size = 1000;
+      String row(int index, int size) =>
+          '${1780000000 - index}\t$size\t${path(index)}';
+      _stubDiscoveryExec(client, (command) async {
+        final script = decodeEncodedPowerShell(command);
+        if (!script.contains('.claude/projects')) return _buildExecSession();
+        if (!script.contains('[char]0x1f')) {
+          return _buildExecSession(
+            stdout: [
+              for (var index = 0; index < 48; index++)
+                row(index, index == 5 ? size : 1000),
+            ].join('\n'),
+          );
+        }
+        reads.add(script);
+        return _buildExecSession(
+          stdout: [
+            for (var index = 0; index < 48; index++)
+              if (script.contains("'${path(index)}'"))
+                _remoteSnapshotLine(
+                  path(index),
+                  '{"cwd":"C:\\\\repo","aiTitle":"Title $index $size"}\n',
+                ),
+          ].join(),
+        );
+      });
+      var now = DateTime(2026, 11, 29, 9);
+      final discovery = AgentSessionDiscoveryService(now: () => now);
+      final session = _buildDiscoverySession(client);
+      Future<List<ToolSessionInfo>> load() async =>
+          (await discovery
+                  .discoverSessionsStream(
+                    session,
+                    toolName: 'Claude Code',
+                    maxPerTool: 16,
+                  )
+                  .last)
+              .sessions;
+
+      final first = await load();
+      expect(first, hasLength(16));
+      expect(first[5].summary, 'Title 5 1000');
+      expect(first[5].workingDirectory, r'C:\repo');
+      expect(reads, hasLength(2), reason: '48 transcripts, 40 to a command');
+      for (final script in reads) {
+        expect(script, contains(r"""$l.Contains('"customTitle"')"""));
+      }
+
+      now = now.add(const Duration(minutes: 10));
+      expect((await load())[5].summary, 'Title 5 1000');
+      expect(reads, hasLength(2), reason: 'nothing changed');
+
+      now = now.add(const Duration(minutes: 10));
+      size = 2000;
+      expect((await load())[5].summary, 'Title 5 2000');
+      expect(reads, hasLength(3), reason: 'one transcript grew');
+      expect(reads.last, contains(path(5)));
+      expect(reads.last, isNot(contains(path(4))));
+    });
+
+    test('a Windows workspace starts all transcript reads together', () async {
+      const folder = 'C:/Users/demo/.claude/projects/C--repo';
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final backends = _MockTerminalConnectionBackendService();
+      final backend = _MockTerminalConnectionBackend();
+      final reads = <Completer<TerminalClientCommandResult>>[];
+      final session = _buildDiscoverySession(client);
+      when(() => backends.resolve(session)).thenReturn(backend);
+      when(() => backend.capabilities).thenReturn(
+        const TerminalBackendCapabilities(
+          clientCommandsUseControlChannel: true,
+        ),
+      );
+      when(
+        () => backend.runClientCommand(any(), priority: any(named: 'priority')),
+      ).thenAnswer((call) async {
+        final script = decodeEncodedPowerShell(
+          call.positionalArguments.single as String,
+        );
+        if (script.contains('[char]0x1f')) {
+          reads.add(Completer());
+          return reads.last.future;
+        }
+        return TerminalClientCommandResult(
+          exitCode: 0,
+          output: [
+            if (script.contains('.claude/projects'))
+              for (var index = 0; index < 48; index++)
+                '${1780000000 - index}\t1000\t$folder/$index.jsonl',
+          ].join('\n'),
+        );
+      });
+      final done =
+          AgentSessionDiscoveryService(terminalBackendService: backends)
+              .discoverSessionsStream(
+                session,
+                toolName: 'Claude Code',
+                maxPerTool: 16,
+              )
+              .last;
+      await pumpEventQueue();
+
+      expect(reads, hasLength(2));
+      for (final read in reads) {
+        read.complete(
+          const TerminalClientCommandResult(output: '', exitCode: 0),
+        );
+      }
+      await done;
+    });
+
     test(
       'OpenCode discovery reads Windows JSON storage without sqlite3',
       () async {

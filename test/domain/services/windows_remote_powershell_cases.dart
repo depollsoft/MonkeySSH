@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
@@ -197,16 +198,39 @@ exit 7;
               'C:/Users/x/.codex/sessions/2026/07/05/rollout-$i-'
               '${'a' * 40}.jsonl',
         );
-        final batches = windowsSnapshotPathBatches(paths, maxLines: 1);
-        expect(batches.length, greaterThan(1));
+        String script(List<String> batch) =>
+            windowsFileSnapshotScript(batch, maxLines: 1);
+        final batches = windowsSnapshotPathBatches(paths, script);
+        expect(batches.map((batch) => batch.length), [40, 20]);
         for (final batch in batches) {
-          expect(batch.length, lessThanOrEqualTo(40));
-          final command = buildWindowsPowerShellCommand(
-            windowsFileSnapshotScript(batch, maxLines: 1),
-          );
+          final command = buildCompactWindowsPowerShellCommand(script(batch));
           expect(command.length, lessThanOrEqualTo(windowsCommandMaxLength));
         }
         expect(batches.expand((b) => b).toList(), paths);
+      });
+
+      test('reads a picker full of transcripts with two commands', () {
+        // The bucket name repeats the working directory, and the ids do not
+        // compress.
+        final random = math.Random(7);
+        String hex(int length) => List.generate(
+          length,
+          (_) => random.nextInt(16).toRadixString(16),
+        ).join();
+        final paths = List.generate(
+          48,
+          (i) =>
+              'C:/Users/firstname.lastname/.claude/projects/'
+              'C--Users-firstname-lastname-Code-project-worktrees-${i % 9}/'
+              '${hex(8)}-${hex(4)}-4${hex(3)}-8${hex(3)}-${hex(12)}.jsonl',
+        );
+        String script(List<String> batch) => _claudeReadScript(batch);
+        final batches = windowsSnapshotPathBatches(paths, script);
+        expect(batches.map((batch) => batch.length), [40, 8]);
+        for (final batch in batches) {
+          final command = buildCompactWindowsPowerShellCommand(script(batch));
+          expect(command.length, lessThanOrEqualTo(windowsCommandMaxLength));
+        }
       });
 
       test('keeps head-and-tail reads under the cmd.exe limit', () {
@@ -220,15 +244,12 @@ exit 7;
               '${'$i'.padLeft(8, '0')}-1111-4222-8333-444455556666/'
               'prompt_history.json',
         );
-        final batches = windowsSnapshotPathBatches(
-          paths,
-          maxLines: 1,
-          tailLines: 8,
-        );
+        String script(List<String> batch) =>
+            windowsFileSnapshotScript(batch, maxLines: 1, tailLines: 8);
+        final batches = windowsSnapshotPathBatches(paths, script, maxFiles: 10);
         for (final batch in batches) {
-          final command = buildWindowsPowerShellCommand(
-            windowsFileSnapshotScript(batch, maxLines: 1, tailLines: 8),
-          );
+          expect(batch.length, lessThanOrEqualTo(10));
+          final command = buildCompactWindowsPowerShellCommand(script(batch));
           expect(command.length, lessThanOrEqualTo(windowsCommandMaxLength));
         }
         expect(batches.expand((b) => b).toList(), paths);
@@ -249,14 +270,56 @@ exit 7;
       });
 
       test('keeps a single over-long path in its own batch', () {
-        final paths = ['C:/${'a' * 3000}.jsonl'];
-        final batches = windowsSnapshotPathBatches(paths);
-        expect(batches, hasLength(1));
-        expect(batches.first, paths);
+        final random = math.Random(7);
+        final long =
+            'C:/${List.generate(9000, (_) => random.nextInt(36).toRadixString(36)).join()}.jsonl';
+        final paths = [long, 'C:/a.jsonl', 'C:/b.jsonl'];
+        final batches = windowsSnapshotPathBatches(
+          paths,
+          windowsFileSnapshotScript,
+        );
+        expect(batches, [
+          [long],
+          ['C:/a.jsonl', 'C:/b.jsonl'],
+        ]);
       });
     });
 
     group('windowsListNewestFilesScript', () {
+      test('lists the size a transcript has while its agent writes', () async {
+        final home = await Directory.systemTemp.createTemp('windows-size-');
+        Directory('${home.path}/logs').createSync();
+        File('${home.path}/logs/empty.jsonl').createSync();
+        final writer = File('${home.path}/logs/open.jsonl')
+            .openSync(mode: FileMode.append);
+        addTearDown(() async {
+          writer.closeSync();
+          await home.delete(recursive: true);
+        });
+        // The folder's own copy of the size stays behind until this closes.
+        writer.writeStringSync('x' * 1234);
+
+        final output = await _runPowerShell(
+          windowsListNewestFilesScript(
+            relativeRoot: 'logs',
+            includeGlobs: const ['*.jsonl'],
+            limit: 5,
+          ),
+          environment: {'USERPROFILE': home.path},
+        );
+        if (output == null) {
+          markTestSkipped('PowerShell is required to run the listing script');
+          return;
+        }
+        final fields = {
+          for (final line in output.trim().split('\n'))
+            line.split('/').last: line.split('\t').skip(1).toList(),
+        };
+        expect(fields['open.jsonl'], hasLength(2));
+        expect(fields['open.jsonl']!.first, '1234');
+        expect(fields['empty.jsonl'], hasLength(1), reason: 'no size to trust');
+      }, tags: ['windows-ci']);
+
       test('filters by name via Where-Object, not -Include (5.1 safe)', () {
         final script = windowsListNewestFilesScript(
           relativeRoot: '.codex/sessions',
@@ -558,6 +621,158 @@ exit 7;
         expect(both, contains(r'if($n -ge 40)'));
       });
 
+      test('gives transcripts the same title as whole lines would', () async {
+        final root = await Directory.systemTemp.createTemp('windows-filter-');
+        addTearDown(() => root.delete(recursive: true));
+        String user(Object content, {String more = ''}) =>
+            '{"isSidechain":false,"cwd":"/w","type":"user",'
+            '"message":{"role":"user","content":${jsonEncode(content)}}$more}';
+        String tool(int length) =>
+            '{"cwd":"/w","type":"user","message":{"role":"user","content":'
+            '[{"type":"tool_result","content":"${'r' * length}"}]}}';
+        final long = 'Pasted log\n${r'line "1" \ é😀' * 9000}';
+        final window = snapshotSegmentMaxBytes(1, withTail: true);
+        final transcripts = <String, List<int>>{
+          'prompt': utf8.encode('${user('Fix it')}\n${tool(900)}\n'),
+          'late title': utf8.encode(
+            '${user('Old')}\n${tool(window * 2)}\n{"aiTitle":"Näme 日本"}\n',
+          ),
+          'early title': utf8.encode(
+            '{"customTitle":"Early"}\n${'${tool(4000)}\n' * 200}',
+          ),
+          'long prompt': utf8.encode('${user(long)}\n${user('Later')}\n'),
+          'image first': utf8.encode(
+            '${user([
+              {
+                'type': 'image',
+                'source': {'data': 'A' * 90000},
+              },
+              {'type': 'text', 'text': 'What is this?'},
+            ])}\n',
+          ),
+          'meta after a long text': utf8.encode(
+            '${user(long, more: ',"isMeta":true')}\n${user('Typed')}\n',
+          ),
+          'no title': utf8.encode('{"type":"summary"}\n${tool(5000)}\n'),
+          'sidechain': utf8.encode(
+            '{"type":"x"}\n{"type":"y"}\n{"type":"z","isSidechain":true}\n',
+          ),
+          'crlf': utf8.encode('${user('Windows')}\r\n{"aiTitle":"T"}\r\n'),
+          'byte order mark': [0xef, 0xbb, 0xbf, ...utf8.encode(user('B'))],
+          'edge inside a character': utf8.encode(
+            '${user('é' * window)}\n${user('日' * window)}\n',
+          ),
+          'cut last line': utf8.encode('${user('Whole')}\n{"aiTitle":"Ha'),
+          // An agent writes this line right now, full of escaped quotes.
+          'torn long line': utf8.encode(
+            '${user('Whole')}\n${user(long).substring(0, 100000)}',
+          ),
+          'empty': const [],
+          "it's [1] \u2019 \$a": utf8.encode('${user('Odd name')}\n'),
+        };
+        final paths = [
+          for (final MapEntry(key: name, value: bytes) in transcripts.entries)
+            (File('${root.path}/$name.jsonl')..writeAsBytesSync(bytes)).path,
+        ];
+        final outputs = await _runSnapshotScripts([
+          for (final path in paths)
+            windowsFileSnapshotScript([path], maxLines: 120, tailLines: 120),
+          _claudeReadScript([...paths, '${root.path}/missing.jsonl']),
+        ]);
+        if (outputs == null) {
+          markTestSkipped('PowerShell is required to run the snapshot script');
+          return;
+        }
+        final whole = outputs.take(paths.length).toList();
+        final filtered = outputs.skip(paths.length).toList();
+        expect(filtered.map((record) => record.path), paths);
+        for (final (index, name) in transcripts.keys.indexed) {
+          Object? row(List<List<int>> fields) => parseClaudeSessionMetadata(
+            fields
+                .map((field) => utf8.decode(field, allowMalformed: true))
+                .join('\n'),
+          );
+          // The whole-line read leaves the record that its limit splits to the
+          // parser of its output.
+          final [head, tail] = whole[index].fields;
+          expect(
+            row(filtered[index].fields),
+            row([
+              if (head.length < window)
+                head
+              else
+                head.sublist(0, head.lastIndexOf(10) + 1),
+              if (tail.length < window)
+                tail
+              else
+                tail.sublist(tail.indexOf(10) + 1),
+            ]),
+            reason: name,
+          );
+        }
+        int sent(List<_SnapshotRecord> records) => records
+            .expand((record) => record.fields)
+            .fold(0, (sum, field) => sum + field.length);
+        expect(sent(whole), greaterThan(1500000));
+        expect(sent(filtered), lessThan(60000));
+      }, tags: ['windows-ci']);
+
+      test('keeps a batch of long prompts within one answer', () async {
+        final root = await Directory.systemTemp.createTemp('windows-heavy-');
+        addTearDown(() => root.delete(recursive: true));
+        // Every line is a prompt just short enough to be sent whole.
+        final line = '{"message":{"role":"user","content":"${'p' * 2040}"}}\n';
+        final paths = [
+          for (var index = 0; index < 20; index++)
+            (File(
+              '${root.path}/$index.jsonl',
+            )..writeAsStringSync('${line * 240}{"aiTitle":"T$index"}\n')).path,
+        ];
+        final outputs = await _runSnapshotScripts([_claudeReadScript(paths)]);
+        if (outputs == null) {
+          markTestSkipped('PowerShell is required to run the snapshot script');
+          return;
+        }
+        final sizes = [
+          for (final record in outputs)
+            record.fields.fold<int>(0, (sum, field) => sum + field.length),
+        ];
+        expect(sizes, hasLength(20));
+        expect(sizes.first, greaterThan(2 * 119 * line.length));
+        expect(
+          sizes.reduce((a, b) => a + b),
+          allOf(greaterThan(3 * 1024 * 1024), lessThan(5 * 1024 * 1024)),
+        );
+        // What is left out is older than the title at the end.
+        expect(
+          utf8.decode(outputs.last.fields.last),
+          endsWith('{"aiTitle":"T19"}\n'),
+        );
+      }, tags: ['windows-ci']);
+
+      test('reads a transcript its agent holds open', () async {
+        final root = await Directory.systemTemp.createTemp('windows-open-');
+        final file = File('${root.path}/s.jsonl');
+        final writer = file.openSync(mode: FileMode.append)
+          ..writeStringSync('{"aiTitle":"Running"}\n');
+        addTearDown(() async {
+          writer.closeSync();
+          await root.delete(recursive: true);
+        });
+        final outputs = await _runSnapshotScripts([
+          _claudeReadScript([file.path]),
+          windowsFileSnapshotScript([file.path], maxBytes: 4096),
+        ]);
+        if (outputs == null) {
+          markTestSkipped('PowerShell is required to run the snapshot script');
+          return;
+        }
+        expect(outputs.map((record) => utf8.decode(record.fields.first)), [
+          '{"aiTitle":"Running"}\n',
+          '{"aiTitle":"Running"}\n',
+        ]);
+      }, tags: ['windows-ci']);
+
       test('reads head and tail lines within the byte ceiling', () async {
         final root = await Directory.systemTemp.createTemp('windows-snapshot-');
         addTearDown(() => root.delete(recursive: true));
@@ -817,4 +1032,67 @@ exit 7;
       });
     });
   });
+}
+
+typedef _SnapshotRecord = ({String path, List<List<int>> fields});
+
+/// The read of Claude's transcripts, with filters shaped like its adapter's.
+String _claudeReadScript(List<String> paths) => windowsFileSnapshotScript(
+  paths,
+  maxLines: 120,
+  tailLines: 120,
+  lineFilter: const ['"customTitle"', '"aiTitle"', '"role":"user","content":"'],
+  lineCompoundFilters: const [
+    (
+      require: ['"role":"user","content":[', '"type":"text"'],
+      exclude: ['"type":"tool_result"'],
+    ),
+  ],
+);
+
+/// Runs [script] and returns what it prints, or null without PowerShell.
+Future<String?> _runPowerShell(
+  String script, {
+  Map<String, String>? environment,
+}) async {
+  final folder = await Directory.systemTemp.createTemp('windows-script-');
+  addTearDown(() => folder.delete(recursive: true));
+  // Windows PowerShell reads a script file without a mark as ANSI.
+  final file = File('${folder.path}/s.ps1')..writeAsStringSync('\uFEFF$script');
+  try {
+    final result = await Process.run(
+      Platform.isWindows ? 'powershell.exe' : 'pwsh',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        file.path,
+      ],
+      environment: environment,
+      stdoutEncoding: utf8,
+    );
+    return result.stdout as String;
+  } on ProcessException {
+    return null;
+  }
+}
+
+/// Runs snapshot [scripts] in one PowerShell process, or returns null without
+/// PowerShell.
+Future<List<_SnapshotRecord>?> _runSnapshotScripts(List<String> scripts) async {
+  final output = await _runPowerShell(scripts.join('\n'));
+  if (output == null) return null;
+  return [
+    for (final line in output.split('\n'))
+      if (line.contains('\x1f'))
+        (
+          path: line.split('\x1f').first,
+          fields: [
+            for (final field in line.trim().split('\x1f').skip(1))
+              base64Decode(field),
+          ],
+        ),
+  ];
 }
