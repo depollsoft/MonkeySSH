@@ -5338,8 +5338,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       int pixelHeight,
     ) {
       // The buffer reflows right after this callback without notifying
-      // listeners, so an open search refreshes on its own timer.
+      // listeners, so an open search refreshes on its own timer, and path
+      // underlines and tap targets after this frame.
       _scrollbackSearch?.terminalResized();
+      _scheduleThrottledTerminalPathUnderlineRefresh();
       session.updateTerminalWindowMetrics(
         columns: width,
         rows: height,

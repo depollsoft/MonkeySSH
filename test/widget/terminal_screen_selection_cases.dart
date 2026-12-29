@@ -3231,6 +3231,33 @@ void registerTerminalScreenSelectionTests() {
         }
       });
 
+      test('an address inside a word behind a leading border is no link', () {
+        // What comes before may hold the start of the link, as in a sign-in
+        // address that names the page to return to.
+        Iterable<String> links(String text) => detectTerminalLinkMatches(
+          text,
+          cutStart: true,
+        ).links.map((link) => link.uri.toString());
+
+        // A link can hold this character itself.
+        const joined = 'https://example.com/x|https://example.com/a';
+        expect(detectTerminalLinkMatches(joined).links.single.start, 0);
+        expect(links(joined.substring(joined.indexOf('|'))), isEmpty);
+        expect(links('| https://example.com/a'), ['https://example.com/a']);
+        for (final border in ['\u2502 ', '\u2588', '| ', '  ']) {
+          for (final word in [
+            '&next=https://app.example.com/b',
+            '/www.example.com/b',
+            '?to=mailto:a@example.com',
+          ]) {
+            expect(links('$border$word$border'), isEmpty);
+            expect(links('$border$word https://example.com/a $border'), [
+              'https://example.com/a',
+            ]);
+          }
+        }
+      });
+
       test('finds links between borders and blocks', () {
         for (final border in ['│', '█']) {
           final (
@@ -3369,6 +3396,26 @@ void registerTerminalScreenSelectionTests() {
         final clipped = read(terminal, 1, firstRow: 1, firstContextRow: 1);
         expect(clipped.isWhole, isFalse);
         expect(clipped.found, contains('$url 1:1 1:${url.length}'));
+      });
+
+      test('does not take an address inside a URL in a box for a link', () {
+        final terminal = show([
+          '│ https://example.com/login?state=seed │',
+          for (var i = 10; i < 20; i++) '│ frag${i}abcdef │',
+          '│ &next=https://app.example.com/b │',
+          '│ ${' ' * 20} │',
+        ], width: 60);
+        const row = 11;
+        final whole = read(terminal, row);
+        expect((whole.startRow, whole.endRow), (0, row));
+        expect(whole.found.single, startsWith('https://example.com/login?'));
+        for (var from = 1; from <= row; from++) {
+          expect(
+            read(terminal, row, firstRow: from, firstContextRow: from).found,
+            isEmpty,
+            reason: 'from row $from',
+          );
+        }
       });
 
       test('does not take the rest of a path in a wide box for a path', () {
