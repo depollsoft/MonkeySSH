@@ -99,6 +99,15 @@ class AgentsSettingsBody extends ConsumerWidget {
                     .setEnabled(enabled: value);
               },
             ).forSetting(SettingsControl.agentUpdates),
+            SettingsSwitchRow(
+              key: const ValueKey('settings-linked-artifact-pills'),
+              provider: showLinkedArtifactPillsNotifierProvider,
+              icon: Icons.link_rounded,
+              title: 'Linked artifact pills',
+              subtitle: 'Float PR, issue, and file pills at the top of chats and terminals',
+              setEnabled: (notifier, {required enabled}) =>
+                  notifier.setEnabled(enabled: enabled),
+            ).forSetting(SettingsControl.linkedArtifactPills),
           ],
         ),
         if (supportsChatEnterSends(theme.platform)) ...[

@@ -133,6 +133,10 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 		descriptions[tool.Name] = tool.Description
 		props := tool.InputSchema["properties"].(map[string]any)
 		switch tool.Name {
+		case "report_artifact", "remove_artifact":
+			if props["workspace"] != nil || props["window"] != nil {
+				t.Errorf("%s must only address the calling conversation", tool.Name)
+			}
 		case "list_workspaces", "list_available_agents", "list_recent_sessions":
 		default:
 			if props["workspace"] == nil {
@@ -153,7 +157,7 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Fatalf("tool %q missing object inputSchema", tool.Name)
 		}
 	}
-	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions", "set_worktree"} {
+	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions", "set_worktree", "report_artifact", "remove_artifact"} {
 		if descriptions[name] == "" {
 			t.Errorf("missing tool %s", name)
 		}
@@ -282,6 +286,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		claudeLaunch.args[0] != "--mcp-config" ||
 		claudeLaunch.args[2] != "--append-system-prompt" ||
 		!strings.Contains(claudeLaunch.args[3], "set_worktree") ||
+		!strings.Contains(claudeLaunch.args[3], "report_artifact") ||
 		claudeLaunch.args[4] != "--settings" {
 		t.Fatalf("unexpected claude args ordering: %q", claudeLaunch.args)
 	}
@@ -407,7 +412,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		if !changed {
 			t.Fatalf("prepareWindowsOrchestratorMcpLaunch(%q) did not inject", tool)
 		}
-		if tool == "claude" && (len(winArgs) != 5 || winArgs[0] != "--mcp-config" || winArgs[2] != "--append-system-prompt" || !strings.Contains(winArgs[3], "set_worktree") || winArgs[4] != "prompt") {
+		if tool == "claude" && (len(winArgs) != 5 || winArgs[0] != "--mcp-config" || winArgs[2] != "--append-system-prompt" || !strings.Contains(winArgs[3], "set_worktree") || !strings.Contains(winArgs[3], "report_artifact") || winArgs[4] != "prompt") {
 			t.Fatalf("windows claude args = %q", winArgs)
 		}
 		if tool == "codex" && !strings.Contains(strings.Join(winArgs, " "), "developer_instructions=") {

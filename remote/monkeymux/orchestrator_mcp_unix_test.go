@@ -507,6 +507,32 @@ func TestOrchestratorEndToEndNativeAcpWindow(t *testing.T) {
 		t.Fatalf("unexpected native ACP window info: %+v", foundAcp)
 	}
 
+	// Native ACP artifact reporting is scoped to the bridge's active session.
+	server.seedNativeAcpSessionID(acpWindow.id, bridge.id, newParsed.SessionID)
+	native := newOrchestratorClient(sock, "orch-acp", "", "")
+	native.bridgeID = bridge.id
+	native.sessionScope = bridge.registerOrchestratorScope("", "other-session")
+	if res := native.callTool(t.Context(), "report_artifact", json.RawMessage(`{"kind":"pull_request","url":"https://github.com/depollsoft/MonkeySSH/pull/999"}`)); !res.IsError {
+		t.Fatal("accepted artifact report from a different conversation on this bridge")
+	}
+	native.sessionScope = bridge.registerOrchestratorScope("", newParsed.SessionID)
+	callOrchestratorToolJSON(t, native, "report_artifact", map[string]any{
+		"kind":   "pull_request",
+		"url":    "https://github.com/depollsoft/MonkeySSH/pull/482",
+		"title":  "Fix reconnect after sleep",
+		"status": "open",
+	})
+	snapAfterReport := server.snapshot(acpWindow)
+	if len(snapAfterReport.LinkedArtifacts) != 1 || snapAfterReport.LinkedArtifacts[0].Number != 482 || len(server.snapshot(primary).LinkedArtifacts) != 0 {
+		t.Fatalf("unexpected native ACP artifacts: %+v", snapAfterReport.LinkedArtifacts)
+	}
+	callOrchestratorToolJSON(t, native, "remove_artifact", map[string]any{
+		"url": "https://github.com/depollsoft/MonkeySSH/pull/482",
+	})
+	if remaining := server.snapshot(acpWindow).LinkedArtifacts; len(remaining) != 0 {
+		t.Fatalf("expected artifact removed, got %+v", remaining)
+	}
+
 	// 2. send_prompt sends a real ACP prompt and returns the assistant's reply.
 	promptResp := callOrchestratorToolJSON(t, client, "send_prompt", map[string]any{
 		"window":       acpWindow.id,

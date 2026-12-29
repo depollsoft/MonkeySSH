@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.367"
+	monkeyMuxVersion                  = "0.1.368"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -403,6 +403,7 @@ var capabilities = []string{
 	windowRestartCapability,
 	windowLayoutCapability,
 	windowPromoteDemoteCapability,
+	windowArtifactsCapability,
 }
 
 var (
@@ -791,6 +792,12 @@ type controlMessage struct {
 	AgentTool      string `json:"agentTool,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
 
+	// Artifact, ArtifactURL, and ArtifactPath configure report_artifact and
+	// remove_artifact (window-artifacts-v1).
+	Artifact     *windowLinkedArtifact `json:"artifact,omitempty"`
+	ArtifactURL  string                `json:"artifactUrl,omitempty"`
+	ArtifactPath string                `json:"artifactPath,omitempty"`
+
 	// WorktreePath, WorktreeAction, and SessionScope report, update, remove,
 	// or clear active git worktrees for a window via set_window_worktree.
 	WorktreePath   string `json:"worktreePath,omitempty"`
@@ -840,6 +847,11 @@ type controlResponse struct {
 	// handed off by promote_window_to_acp (window-promote-demote-v1).
 	AgentTool      string `json:"agentTool,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
+
+	// Artifact and ArtifactRemoved report report_artifact / remove_artifact
+	// results (window-artifacts-v1).
+	Artifact        *windowLinkedArtifact `json:"artifact,omitempty"`
+	ArtifactRemoved bool                  `json:"artifactRemoved,omitempty"`
 }
 
 type windowSnapshot struct {
@@ -891,6 +903,9 @@ type windowSnapshot struct {
 	// captured from this window while it ran in the background, oldest
 	// first. Absent for plain shells and older clients ignore it.
 	Notifications []pendingWindowOscNotification `json:"notifications,omitempty"`
+	// LinkedArtifacts holds durable external artifacts (such as pull requests)
+	// reported for this window via MonkeyMux MCP.
+	LinkedArtifacts []windowLinkedArtifact `json:"linkedArtifacts,omitempty"`
 }
 
 type terminalProgressSnapshot struct {
@@ -975,6 +990,7 @@ type restoreWindowState struct {
 	ApplicationKeypadEnabled   bool                      `json:"applicationKeypadEnabled,omitempty"`
 	ApplicationKeypadKnown     bool                      `json:"applicationKeypadKnown,omitempty"`
 	TerminalProgress           *terminalProgressSnapshot `json:"terminalProgress,omitempty"`
+	LinkedArtifacts            []windowLinkedArtifact    `json:"linkedArtifacts,omitempty"`
 	// ProgramResume is the command the window's program reported through
 	// OSC 7577; see programResumeForRestore.
 	ProgramResume *programResumeState `json:"programResume,omitempty"`
@@ -1184,6 +1200,7 @@ type muxWindow struct {
 	nativeAcpDefaultStore      bool
 	nativeAcpSessionID         string
 	orchestratorMcpDisabled    bool
+	linkedArtifacts            []windowLinkedArtifact
 	foregroundPid              int
 	// interactiveShell marks a window started as the user's shell rather than
 	// with a command.
@@ -5789,6 +5806,7 @@ func createWindowOptionsForRestore(
 			cursorVisibilityKnown:      state.CursorVisibilityKnown,
 			privateModes:               privateModesForRestore(state.PrivateModes),
 			terminalProgress:           copyTerminalProgressSnapshot(state.TerminalProgress),
+			linkedArtifacts:            sanitizeRestoredLinkedArtifacts(state.LinkedArtifacts),
 		}
 	}
 	agentTool := agentToolForRestore(state)
@@ -5921,6 +5939,7 @@ func createWindowOptionsForRestore(
 		cursorVisible:              state.CursorVisible,
 		cursorVisibilityKnown:      state.CursorVisibilityKnown,
 		privateModes:               privateModesForRestore(state.PrivateModes),
+		linkedArtifacts:            sanitizeRestoredLinkedArtifacts(state.LinkedArtifacts),
 	}
 }
 
@@ -5979,6 +5998,7 @@ type createWindowOptions struct {
 	cursorVisibilityKnown      bool
 	privateModes               map[string]bool
 	terminalProgress           *terminalProgressSnapshot
+	linkedArtifacts            []windowLinkedArtifact
 	themeHint                  []byte
 	capabilityHint             []byte
 	// programResume starts the window with a command reported through
@@ -6285,6 +6305,7 @@ func (s *muxServer) createWindowWithStarter(
 		nativeAcpProviderID:        options.nativeAcpProviderID,
 		nativeAcpDefaultStore:      options.nativeAcpDefaultStore,
 		orchestratorMcpDisabled:    orchestratorMcpDisabled,
+		linkedArtifacts:            copyWindowLinkedArtifacts(options.linkedArtifacts),
 		foregroundPid:              proc.Pid(),
 		foregroundCommand:          filepath.Base(cmd.Path),
 		foregroundCommandPid:       proc.Pid(),
@@ -10172,6 +10193,35 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		s.handlePinWindowRequest(client, request)
 	case "move_window":
 		s.handleMoveWindowRequest(client, request)
+	case "report_artifact":
+		snapshot, artifact, _, err := s.reportWindowArtifact(request)
+		if err != nil {
+			client.sendError(request, err)
+			return
+		}
+		artifactCopy := artifact
+		client.send(controlResponse{
+			ID:       request.ID,
+			Type:     "artifact_reported",
+			Status:   "ok",
+			Session:  s.session,
+			Window:   ptrWindowSnapshot(snapshot),
+			Artifact: &artifactCopy,
+		})
+	case "remove_artifact":
+		snapshot, removed, err := s.removeWindowArtifact(request)
+		if err != nil {
+			client.sendError(request, err)
+			return
+		}
+		client.send(controlResponse{
+			ID:              request.ID,
+			Type:            "artifact_removed",
+			Status:          "ok",
+			Session:         s.session,
+			Window:          ptrWindowSnapshot(snapshot),
+			ArtifactRemoved: removed,
+		})
 	case "view_acp_window":
 		if !s.viewAcpWindow(request.BridgeID) {
 			client.sendError(request, errors.New("native agent window not found"))
@@ -10932,6 +10982,39 @@ func (s *muxServer) updateNativeAcpSessionID(windowID, bridgeID, sessionID strin
 	s.setNativeAcpSessionID(windowID, bridgeID, sessionID, true)
 }
 
+// setNativeAcpSessionIDLocked transitions w.nativeAcpSessionID under s.mu.
+// Switching away from an already-bound session clears session-scoped linked
+// artifacts so the previous conversation's links never leak into the new
+// session regardless of whether onSessionChange or a metadata refresh observes
+// the transition first.
+func (w *muxWindow) setNativeAcpSessionIDLocked(sessionID string) bool {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || w.nativeAcpSessionID == sessionID {
+		return false
+	}
+	if w.nativeAcpSessionID != "" {
+		w.linkedArtifacts = nil
+	} else if len(w.linkedArtifacts) > 0 {
+		// Restored windows can carry session-stamped artifacts before the bridge
+		// reports its first session ID. Retain unstamped or matching artifacts
+		// and discard ones stamped for a different conversation.
+		filtered := w.linkedArtifacts[:0]
+		for _, artifact := range w.linkedArtifacts {
+			stamped := strings.TrimSpace(artifact.SessionID)
+			if stamped == "" || stamped == sessionID {
+				filtered = append(filtered, artifact)
+			}
+		}
+		if len(filtered) == 0 {
+			w.linkedArtifacts = nil
+		} else {
+			w.linkedArtifacts = filtered
+		}
+	}
+	w.nativeAcpSessionID = sessionID
+	return true
+}
+
 func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, overwrite bool) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" || windowID == "" || bridgeID == "" {
@@ -10953,7 +11036,7 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 	if window.nativeAcpSessionID != "" {
 		window.agentSessionTitle = ""
 	}
-	window.nativeAcpSessionID = sessionID
+	window.setNativeAcpSessionIDLocked(sessionID)
 	key, hasKey := makeWindowSessionKey(window.nativeAcpProviderID, sessionID)
 	if hasKey && window.worktreeOwnerKey != (sessionMetadataKey{}) && window.worktreeOwnerKey != key {
 		// Clear the previous session's live worktrees immediately before
@@ -11350,6 +11433,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		TerminalProgress:           copyTerminalProgressSnapshot(window.terminalProgress),
 		ProgramStatus:              window.programStatusSummaryLocked().snapshot(),
 		ProgramStatusReporter:      window.programStatusReporter != nil,
+		LinkedArtifacts:            copyWindowLinkedArtifacts(window.linkedArtifacts),
 	}
 }
 
@@ -19211,7 +19295,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		w.agentSessionID == boundSessionID && w.nativeAcpSessionID == knownNativeSessionID {
 		w.agentSessionTitle = sessionTitle
 		if nativeSessionID != "" {
-			w.nativeAcpSessionID = nativeSessionID
+			w.setNativeAcpSessionIDLocked(nativeSessionID)
 		}
 	}
 	if w.agentSessionID == "" && sessionID != "" && s.allowAgentSessionFallbackLocked(w, tool, sessionID) {
@@ -20916,8 +21000,7 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 			window.agentSessionTitle = title
 			changed = true
 		}
-		if nativeSessionID != "" && window.nativeAcpSessionID != nativeSessionID {
-			window.nativeAcpSessionID = nativeSessionID
+		if nativeSessionID != "" && window.setNativeAcpSessionIDLocked(nativeSessionID) {
 			changed = true
 		}
 		if !changed {
