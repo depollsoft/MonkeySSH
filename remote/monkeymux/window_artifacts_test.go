@@ -530,3 +530,79 @@ func TestOrchestratorMcpToolReportAndRemoveArtifact(t *testing.T) {
 		t.Fatalf("remove_artifact failed: %+v", removeRes)
 	}
 }
+
+func TestNormalizeArtifactPathPreservesUNCRoot(t *testing.T) {
+	got, _, err := normalizeArtifactPath(`../../report.md`, `\\server\share\project`)
+	if err != nil {
+		t.Fatalf("normalizeArtifactPath UNC: %v", err)
+	}
+	if got != `\\server\share\report.md` {
+		t.Fatalf("UNC path = %q, want %q", got, `\\server\share\report.md`)
+	}
+	if _, _, err := normalizeArtifactPath(`../..`, `\\server\share\project`); err == nil {
+		t.Fatal("expected UNC share root without file to fail")
+	}
+}
+
+func TestReportArtifactPreservesExplicitRepoOnStatusOnlyUpdate(t *testing.T) {
+	s := &muxServer{
+		session: "work",
+		windows: []*muxWindow{{
+			id:       "@1",
+			index:    0,
+			envToken: "tok-repo",
+		}},
+	}
+
+	_, first, changed, err := s.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-repo",
+		Artifact: &windowLinkedArtifact{
+			Kind:   "pull_request",
+			URL:    "https://github.com/depollsoft/MonkeySSH/pull/482",
+			Repo:   "MonkeySSH",
+			Status: "draft",
+		},
+	})
+	if err != nil || !changed {
+		t.Fatalf("initial report failed: changed=%v err=%v", changed, err)
+	}
+	if first.Repo != "MonkeySSH" || first.Number != 482 {
+		t.Fatalf("initial repo/number = %q/%d, want MonkeySSH/482", first.Repo, first.Number)
+	}
+
+	// Simulate MCP pre-validation leaving omitted repo/number empty.
+	prevalidated, _, _, _, err := normalizeWindowLinkedArtifactParts(windowLinkedArtifact{
+		Kind:   "pull_request",
+		URL:    "https://github.com/depollsoft/MonkeySSH/pull/482",
+		Status: "open",
+	}, "")
+	if err != nil {
+		t.Fatalf("prevalidation failed: %v", err)
+	}
+	if prevalidated.Repo != "" || prevalidated.Number != 0 {
+		t.Fatalf("prevalidation should preserve omitted fields, got repo=%q number=%d", prevalidated.Repo, prevalidated.Number)
+	}
+
+	_, updated, changed, err := s.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-repo",
+		Artifact:     &prevalidated,
+	})
+	if err != nil || !changed {
+		t.Fatalf("status update failed: changed=%v err=%v", changed, err)
+	}
+	if updated.Repo != "MonkeySSH" || updated.Number != 482 || updated.Status != "open" {
+		t.Fatalf("status update overwrote explicit metadata: %+v", updated)
+	}
+
+	// Repeating the same status-only report must be a no-op.
+	_, _, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-repo",
+		Artifact:     &prevalidated,
+	})
+	if err != nil || changed {
+		t.Fatalf("unchanged repeat should be no-op: changed=%v err=%v", changed, err)
+	}
+}

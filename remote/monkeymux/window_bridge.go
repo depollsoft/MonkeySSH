@@ -461,7 +461,10 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	}
 	oldOrder := s.windowOrderLocked(window)
 	wasActive := s.activeID == window.id
-	oldLinkedArtifacts := rebindWindowLinkedArtifactsSession(window.linkedArtifacts, "")
+	var oldLinkedArtifacts []windowLinkedArtifact
+	if windowNativeSessionID == "" || sessionID == windowNativeSessionID {
+		oldLinkedArtifacts = rebindWindowLinkedArtifactsSession(window.linkedArtifacts, "")
+	}
 	oldProc := window.proc
 	oldPty := window.pty
 	s.retireWindowLocked(window)

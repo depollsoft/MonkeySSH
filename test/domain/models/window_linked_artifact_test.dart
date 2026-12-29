@@ -82,6 +82,16 @@ void main() {
       );
       expect(winFile.fileName, 'Report.PDF');
       expect(winFile.canonicalKey, r'file:c:\users\dev\report.pdf');
+
+      const posixBackslashFile = WindowLinkedArtifact(
+        kind: LinkedArtifactKind.file,
+        path: r'/tmp/reports/report\2026.md',
+      );
+      expect(posixBackslashFile.fileName, r'report\2026.md');
+      expect(
+        posixBackslashFile.compactPathDisplay,
+        r'…/reports/report\2026.md',
+      );
     });
 
     test('restricts direct-open URLs to recognized PR and issue paths', () {

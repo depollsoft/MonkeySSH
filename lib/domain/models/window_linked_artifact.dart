@@ -266,7 +266,8 @@ class WindowLinkedArtifact {
   String get fileName {
     final raw = path?.trim() ?? '';
     if (raw.isEmpty) return '';
-    final normalized = raw.replaceAll(r'\', '/');
+    final isWindows = _isWindowsArtifactPath(raw);
+    final normalized = isWindows ? raw.replaceAll(r'\', '/') : raw;
     final trimmed = normalized.endsWith('/')
         ? normalized.substring(0, normalized.length - 1)
         : normalized;
@@ -280,9 +281,10 @@ class WindowLinkedArtifact {
   String get compactPathDisplay {
     final raw = path?.trim() ?? '';
     if (raw.isEmpty) return '';
-    final sep = _isWindowsArtifactPath(raw) && !raw.contains('/') ? r'\' : '/';
-    final segments = raw
-        .replaceAll(r'\', '/')
+    final isWindows = _isWindowsArtifactPath(raw);
+    final sep = isWindows && !raw.contains('/') ? r'\' : '/';
+    final normalized = isWindows ? raw.replaceAll(r'\', '/') : raw;
+    final segments = normalized
         .split('/')
         .where((s) => s.isNotEmpty)
         .toList(growable: false);

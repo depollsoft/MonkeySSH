@@ -948,17 +948,31 @@ class MonkeyMuxService
   ) {
     final beforeList = before ?? const <TmuxWindow>[];
     final afterList = after ?? const <TmuxWindow>[];
-    final beforeByKey = <String, List<WindowLinkedArtifact>>{
+    final beforeByKey = <String, TmuxWindow>{
       for (final w in beforeList)
-        if (w.linkedArtifacts.isNotEmpty) w.stableKey: w.linkedArtifacts,
+        if (w.linkedArtifacts.isNotEmpty) w.stableKey: w,
     };
-    final afterByKey = <String, List<WindowLinkedArtifact>>{
+    final afterByKey = <String, TmuxWindow>{
       for (final w in afterList)
-        if (w.linkedArtifacts.isNotEmpty) w.stableKey: w.linkedArtifacts,
+        if (w.linkedArtifacts.isNotEmpty) w.stableKey: w,
     };
     if (beforeByKey.length != afterByKey.length) return false;
     for (final entry in beforeByKey.entries) {
-      if (!listEquals(entry.value, afterByKey[entry.key])) return false;
+      final afterWindow = afterByKey[entry.key];
+      if (afterWindow == null) return false;
+      final beforeWindow = entry.value;
+      if (beforeWindow.nativeAcpBridgeId != afterWindow.nativeAcpBridgeId ||
+          beforeWindow.nativeAcpSessionId != afterWindow.nativeAcpSessionId ||
+          !listEquals(
+            beforeWindow.nativeAcpPreviousBridgeIds,
+            afterWindow.nativeAcpPreviousBridgeIds,
+          ) ||
+          !listEquals(
+            beforeWindow.linkedArtifacts,
+            afterWindow.linkedArtifacts,
+          )) {
+        return false;
+      }
     }
     return true;
   }

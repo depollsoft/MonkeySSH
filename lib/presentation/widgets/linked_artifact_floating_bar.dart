@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -33,12 +34,36 @@ double _minFloatingTouchTargetFor(TargetPlatform platform) =>
 
 /// Top clearance reserved in scrollable chat transcripts while
 /// [LinkedArtifactFloatingBar] floats over the viewport top.
-const double kLinkedArtifactFloatingBarHeight = 54;
+const double kLinkedArtifactFloatingBarHeight = 56;
 
-/// Platform-aware top clearance reserved in scrollable chat transcripts while
-/// [LinkedArtifactFloatingBar] floats over the viewport top.
-double linkedArtifactFloatingBarHeightFor(TargetPlatform platform) =>
-    _minFloatingTouchTargetFor(platform) + 6;
+/// Computes the vertical clearance needed for [LinkedArtifactFloatingBar] in
+/// [context], accounting for platform touch targets and active text scaling
+/// (including accessibility text scale and chat font zoom).
+double linkedArtifactFloatingBarHeightOf(BuildContext context) =>
+    linkedArtifactFloatingBarHeightFor(
+      Theme.of(context).platform,
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+
+/// Platform- and text-scale-aware top clearance reserved in scrollable chat
+/// transcripts while [LinkedArtifactFloatingBar] floats over the viewport top.
+double linkedArtifactFloatingBarHeightFor(
+  TargetPlatform platform, {
+  TextScaler textScaler = TextScaler.noScaling,
+}) {
+  final minTouchTarget = _minFloatingTouchTargetFor(platform);
+  final scaledPrimaryLine = textScaler.scale(12.5) * 1.2;
+  final scaledStatusLine = textScaler.scale(11.5) * 1.2;
+  final contentHeight = math.max<double>(
+    15,
+    math.max(scaledPrimaryLine, scaledStatusLine),
+  );
+  // Capsule vertical padding (5 top + 5 bottom) + 1px top/bottom border.
+  final capsuleHeight = math.max<double>(30, contentHeight + 10) + 2;
+  final controlHeight = math.max(minTouchTarget, capsuleHeight);
+  // Bar top padding (2) + scroll view bottom padding (4) + 2px rounding slack.
+  return (controlHeight + 8).ceilToDouble();
+}
 
 /// Maximum number of individual artifact pills shown before collapsing the
 /// remainder into a `+N` pill that opens the full sheet.
@@ -105,6 +130,7 @@ class LinkedArtifactFloatingBar extends StatelessWidget {
         ),
         child: Align(
           alignment: AlignmentDirectional.topEnd,
+          heightFactor: 1,
           child: _CollapsedFloatingArtifactToggle(
             primary: sorted.first,
             count: sorted.length,
@@ -125,6 +151,7 @@ class LinkedArtifactFloatingBar extends StatelessWidget {
       padding: const EdgeInsets.only(top: 2),
       child: Align(
         alignment: AlignmentDirectional.topStart,
+        heightFactor: 1,
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [

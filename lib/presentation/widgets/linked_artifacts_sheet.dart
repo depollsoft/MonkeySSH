@@ -441,32 +441,33 @@ class _LinkedArtifactSheetRow extends StatelessWidget {
                             ),
                           ),
                           if ((refPrefix != null && refPrefix.isNotEmpty) ||
+                              refSuffix != null ||
                               (statusLabel != null &&
                                   statusLabel.isNotEmpty)) ...[
                             const SizedBox(height: 3),
-                            Row(
+                            Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              runSpacing: 2,
                               children: [
                                 if (refPrefix != null && refPrefix.isNotEmpty)
-                                  Flexible(
-                                    child: Text(
-                                      refPrefix,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: FluttyTheme.monoStyle.copyWith(
-                                        fontSize: 12,
-                                        height: 1.3,
-                                        color: muted,
-                                        fontFeatures: const [
-                                          FontFeature.tabularFigures(),
-                                        ],
-                                      ),
+                                  Text(
+                                    refPrefix,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: FluttyTheme.monoStyle.copyWith(
+                                      fontSize: 12,
+                                      height: 1.3,
+                                      color: muted,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
                                     ),
                                   ),
                                 if (refSuffix != null)
                                   Text(
                                     refSuffix,
-                                    maxLines: 1,
-                                    softWrap: false,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
                                     style: FluttyTheme.monoStyle.copyWith(
                                       fontSize: 12,
                                       height: 1.3,
@@ -484,8 +485,8 @@ class _LinkedArtifactSheetRow extends StatelessWidget {
                                             refSuffix != null
                                         ? ' · $statusLabel'
                                         : statusLabel,
-                                    maxLines: 1,
-                                    softWrap: false,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
                                     style: FluttyTheme.monoStyle.copyWith(
                                       fontSize: 12,
                                       fontWeight: FontWeight.w600,
@@ -499,35 +500,41 @@ class _LinkedArtifactSheetRow extends StatelessWidget {
                           if (destinationText.isNotEmpty ||
                               reportedAge != null) ...[
                             const SizedBox(height: 2),
-                            Row(
+                            Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              runSpacing: 2,
                               children: [
-                                if (destinationText.isNotEmpty) ...[
-                                  Flexible(
-                                    child: Text(
-                                      destinationText,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: FluttyTheme.monoStyle.copyWith(
-                                        fontSize: 11.5,
-                                        height: 1.3,
+                                if (destinationText.isNotEmpty)
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          destinationText,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: FluttyTheme.monoStyle.copyWith(
+                                            fontSize: 11.5,
+                                            height: 1.3,
+                                            color: muted,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 3),
+                                      Icon(
+                                        destinationIcon,
+                                        size: 11.5,
                                         color: muted,
                                       ),
-                                    ),
+                                    ],
                                   ),
-                                  const SizedBox(width: 3),
-                                  Icon(
-                                    destinationIcon,
-                                    size: 11.5,
-                                    color: muted,
-                                  ),
-                                ],
                                 if (reportedAge != null)
                                   Text(
                                     destinationText.isNotEmpty
                                         ? ' · $reportedAge'
                                         : 'reported $reportedAge',
-                                    maxLines: 1,
-                                    softWrap: false,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
                                     style: FluttyTheme.monoStyle.copyWith(
                                       fontSize: 11.5,
                                       height: 1.3,

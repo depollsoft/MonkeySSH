@@ -475,6 +475,49 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'linkedArtifactFloatingBarHeightOf covers actual bar height under large chat zoom',
+      (tester) async {
+        late double reportedClearance;
+        const zoomScale = 1.3 * 32 / 14;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark.copyWith(platform: TargetPlatform.iOS),
+            home: Scaffold(
+              body: Builder(
+                builder: (outerContext) => MediaQuery(
+                  data: MediaQuery.of(outerContext)
+                      .copyWith(textScaler: const TextScaler.linear(zoomScale)),
+                  child: Builder(
+                    builder: (context) {
+                      reportedClearance = linkedArtifactFloatingBarHeightOf(
+                        context,
+                      );
+                      return Align(
+                        alignment: Alignment.topLeft,
+                        child: SizedBox(
+                          width: 390,
+                          child: LinkedArtifactFloatingBar(
+                            artifacts: const [_openPr, _localSpecFile],
+                            onOpenSheet: () {},
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final actualHeight = tester
+            .getSize(find.byType(LinkedArtifactFloatingBar))
+            .height;
+        expect(reportedClearance, greaterThanOrEqualTo(actualHeight));
+      },
+    );
   });
 
   group('LinkedArtifactsSheet', () {
@@ -630,6 +673,46 @@ void main() {
         await tester.pumpAndSettle();
         expect(restoreAttempts, 2);
         expect(find.text('Fix reconnect after sleep'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'does not overflow on narrow 320dp Android sheets at 2x text scale',
+      (tester) async {
+        const mergedPr = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.pullRequest,
+          url: 'https://github.com/depollsoft/MonkeySSH/pull/482',
+          title: 'Fix reconnect after sleep',
+          repo: 'depollsoft/MonkeySSH',
+          number: 482,
+          status: LinkedArtifactStatus.merged,
+          createdAtEpochSeconds: 1700000200,
+          updatedAtEpochSeconds: 1700000250,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark.copyWith(platform: TargetPlatform.android),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => MediaQuery(
+                  data: MediaQuery.of(context)
+                      .copyWith(textScaler: const TextScaler.linear(2)),
+                  child: SizedBox(
+                    width: 320,
+                    child: LinkedArtifactsSheet(
+                      artifacts: const [mergedPr],
+                      onOpenUrl: (_) async {},
+                      onRemove: (_) async => true,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('#482'), findsOneWidget);
       },
     );
   });

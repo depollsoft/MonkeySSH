@@ -3857,9 +3857,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         showTopFloatingArtifacts &&
         linkedArtifacts.isNotEmpty &&
         !_search.isOpen;
-    final floatingBarHeight = linkedArtifactFloatingBarHeightFor(
-      Theme.of(context).platform,
-    );
+    final floatingBarHeight = linkedArtifactFloatingBarHeightOf(context);
     final disableAnimations =
         MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final floatingBarTop = _stickyPromptVisible

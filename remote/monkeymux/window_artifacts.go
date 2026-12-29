@@ -163,12 +163,24 @@ func isWindowsUNCPath(p string) bool {
 func cleanWindowsPath(p string) string {
 	if isWindowsUNCPath(p) {
 		rest := strings.ReplaceAll(strings.TrimPrefix(p, `\\`), `\`, `/`)
-		cleaned := posixpath.Clean("/" + rest)
-		cleaned = strings.TrimPrefix(cleaned, "/")
-		if cleaned == "" || cleaned == "." {
+		rest = strings.TrimLeft(rest, "/")
+		parts := strings.SplitN(rest, "/", 3)
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
 			return ""
 		}
-		return `\\` + strings.ReplaceAll(cleaned, `/`, `\`)
+		server, share := parts[0], parts[1]
+		if server == "." || server == ".." || share == "." || share == ".." {
+			return ""
+		}
+		tail := ""
+		if len(parts) == 3 {
+			cleanedTail := posixpath.Clean("/" + parts[2])
+			tail = strings.TrimPrefix(cleanedTail, "/")
+		}
+		if tail == "" || tail == "." {
+			return `\\` + server + `\` + share
+		}
+		return `\\` + server + `\` + share + `\` + strings.ReplaceAll(tail, `/`, `\`)
 	}
 	drive := strings.ToUpper(p[:2])
 	rest := strings.ReplaceAll(p[2:], `\`, `/`)
@@ -220,7 +232,9 @@ func normalizeArtifactPath(raw string, cwd string) (normalized string, canonical
 
 	if isWin {
 		cleaned := cleanWindowsPath(trimmed)
-		if cleaned == "" || (len(cleaned) == 3 && cleaned[1] == ':' && cleaned[2] == '\\') {
+		if cleaned == "" ||
+			(len(cleaned) == 3 && cleaned[1] == ':' && cleaned[2] == '\\') ||
+			(isWindowsUNCPath(cleaned) && strings.Count(strings.TrimPrefix(cleaned, `\\`), `\`) < 2) {
 			return "", "", errors.New("path must point to a file")
 		}
 		if len(cleaned) > maxArtifactPathBytes {
@@ -370,29 +384,32 @@ func cleanBoundedArtifactText(raw string, maxBytes int) string {
 	return cleaned
 }
 
-func normalizeWindowLinkedArtifact(raw windowLinkedArtifact, cwd string) (windowLinkedArtifact, string, error) {
+func normalizeWindowLinkedArtifactParts(
+	raw windowLinkedArtifact,
+	cwd string,
+) (windowLinkedArtifact, string, string, int, error) {
 	kind := strings.ToLower(strings.TrimSpace(raw.Kind))
 	if !isValidArtifactKind(kind) {
-		return windowLinkedArtifact{}, "", errors.New("kind must be pull_request, issue, or file")
+		return windowLinkedArtifact{}, "", "", 0, errors.New("kind must be pull_request, issue, or file")
 	}
 	if raw.Number < 0 {
-		return windowLinkedArtifact{}, "", errors.New("number must be a positive integer")
+		return windowLinkedArtifact{}, "", "", 0, errors.New("number must be a positive integer")
 	}
 	status := strings.ToLower(strings.TrimSpace(raw.Status))
 	if status != "" {
 		allowed := validArtifactStatusesByKind[kind]
 		if !slices.Contains(allowed, status) {
-			return windowLinkedArtifact{}, "", fmt.Errorf("invalid status %q for %s (allowed: %s)", status, kind, strings.Join(allowed, ", "))
+			return windowLinkedArtifact{}, "", "", 0, fmt.Errorf("invalid status %q for %s (allowed: %s)", status, kind, strings.Join(allowed, ", "))
 		}
 	}
 
 	if kind == "file" {
 		if strings.TrimSpace(raw.URL) != "" {
-			return windowLinkedArtifact{}, "", errors.New("file artifacts use path, not url")
+			return windowLinkedArtifact{}, "", "", 0, errors.New("file artifacts use path, not url")
 		}
 		normalizedPath, canonicalKey, err := normalizeArtifactPath(raw.Path, cwd)
 		if err != nil {
-			return windowLinkedArtifact{}, "", err
+			return windowLinkedArtifact{}, "", "", 0, err
 		}
 		return windowLinkedArtifact{
 			Kind:      kind,
@@ -403,38 +420,46 @@ func normalizeWindowLinkedArtifact(raw windowLinkedArtifact, cwd string) (window
 			CreatedAt: raw.CreatedAt,
 			UpdatedAt: raw.UpdatedAt,
 			SessionID: strings.TrimSpace(raw.SessionID),
-		}, canonicalKey, nil
+		}, canonicalKey, "", 0, nil
 	}
 
 	if strings.TrimSpace(raw.Path) != "" {
-		return windowLinkedArtifact{}, "", fmt.Errorf("%s artifacts use url, not path", kind)
+		return windowLinkedArtifact{}, "", "", 0, fmt.Errorf("%s artifacts use url, not path", kind)
 	}
 	normalizedURL, canonicalKey, parsedURL, err := normalizeArtifactURL(raw.URL)
 	if err != nil {
-		return windowLinkedArtifact{}, "", err
+		return windowLinkedArtifact{}, "", "", 0, err
 	}
-	inferredRepo, inferredNumber := inferArtifactRepoAndNumber(kind, parsedURL)
+	rawInferredRepo, inferredNumber := inferArtifactRepoAndNumber(kind, parsedURL)
+	inferredRepo := cleanBoundedArtifactText(rawInferredRepo, maxArtifactRepoBytes)
 	repo := cleanBoundedArtifactText(raw.Repo, maxArtifactRepoBytes)
-	if repo == "" {
-		repo = cleanBoundedArtifactText(inferredRepo, maxArtifactRepoBytes)
-	}
-	number := raw.Number
-	if number == 0 {
-		number = inferredNumber
-	}
 
 	return windowLinkedArtifact{
 		Kind:      kind,
 		URL:       normalizedURL,
 		Title:     cleanBoundedArtifactText(raw.Title, maxArtifactTitleBytes),
 		Repo:      repo,
-		Number:    number,
+		Number:    raw.Number,
 		Ref:       cleanBoundedArtifactText(raw.Ref, maxArtifactRefBytes),
 		Status:    status,
 		CreatedAt: raw.CreatedAt,
 		UpdatedAt: raw.UpdatedAt,
 		SessionID: strings.TrimSpace(raw.SessionID),
-	}, canonicalKey, nil
+	}, canonicalKey, inferredRepo, inferredNumber, nil
+}
+
+func normalizeWindowLinkedArtifact(raw windowLinkedArtifact, cwd string) (windowLinkedArtifact, string, error) {
+	artifact, canonicalKey, inferredRepo, inferredNumber, err := normalizeWindowLinkedArtifactParts(raw, cwd)
+	if err != nil {
+		return windowLinkedArtifact{}, "", err
+	}
+	if artifact.Repo == "" {
+		artifact.Repo = inferredRepo
+	}
+	if artifact.Number == 0 {
+		artifact.Number = inferredNumber
+	}
+	return artifact, canonicalKey, nil
 }
 
 func sanitizeRestoredLinkedArtifacts(in []windowLinkedArtifact) []windowLinkedArtifact {
@@ -576,7 +601,7 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		return windowSnapshot{}, windowLinkedArtifact{}, false, err
 	}
 	windowCwd := strings.TrimSpace(window.cwd)
-	incoming, key, err := normalizeWindowLinkedArtifact(*request.Artifact, windowCwd)
+	incoming, key, inferredRepo, inferredNumber, err := normalizeWindowLinkedArtifactParts(*request.Artifact, windowCwd)
 	if err != nil {
 		s.mu.Unlock()
 		return windowSnapshot{}, windowLinkedArtifact{}, false, err
@@ -621,12 +646,22 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 			merged.Title = incoming.Title
 			changed = true
 		}
-		if incoming.Repo != "" && incoming.Repo != merged.Repo {
-			merged.Repo = incoming.Repo
+		if incoming.Repo != "" {
+			if incoming.Repo != merged.Repo {
+				merged.Repo = incoming.Repo
+				changed = true
+			}
+		} else if merged.Repo == "" && inferredRepo != "" {
+			merged.Repo = inferredRepo
 			changed = true
 		}
-		if incoming.Number > 0 && incoming.Number != merged.Number {
-			merged.Number = incoming.Number
+		if incoming.Number > 0 {
+			if incoming.Number != merged.Number {
+				merged.Number = incoming.Number
+				changed = true
+			}
+		} else if merged.Number == 0 && inferredNumber > 0 {
+			merged.Number = inferredNumber
 			changed = true
 		}
 		if incoming.Ref != "" && incoming.Ref != merged.Ref {
@@ -647,6 +682,12 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		}
 		result = merged
 	} else {
+		if incoming.Repo == "" {
+			incoming.Repo = inferredRepo
+		}
+		if incoming.Number == 0 {
+			incoming.Number = inferredNumber
+		}
 		if incoming.CreatedAt <= 0 {
 			incoming.CreatedAt = now
 		}
@@ -913,7 +954,7 @@ func (c *orchestratorClient) toolReportArtifact(ctx context.Context, rawArgs jso
 		}
 	} else {
 		var err error
-		artifact, _, err = normalizeWindowLinkedArtifact(windowLinkedArtifact{
+		artifact, _, _, _, err = normalizeWindowLinkedArtifactParts(windowLinkedArtifact{
 			Kind:   args.Kind,
 			URL:    args.URL,
 			Path:   args.Path,
