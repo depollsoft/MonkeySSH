@@ -18632,9 +18632,36 @@ class _SessionController {
             validationOptions = updated;
           } else {
             _flushPendingSessionUpdates();
-            validationOptions = _configOptionUpdateCount > configSeqBefore
-                ? _state.configOptions
-                : const <AcpSessionConfigOption>[];
+            final hasAuthoritativeUpdate =
+                _configOptionUpdateCount > configSeqBefore;
+            if (hasAuthoritativeUpdate) {
+              validationOptions = _state.configOptions;
+            } else {
+              // The agent acknowledged setConfigOption with an empty payload
+              // and emitted no update; synthesize the acknowledged choice so
+              // downstream policy derivation (such as _configureHandoff) does
+              // not read a stale pre-downgrade YOLO value.
+              final synthesized = [
+                for (final existing in _state.configOptions)
+                  if (existing.id == option.id &&
+                      existing is AcpSelectConfigOption &&
+                      desired is String)
+                    existing.withCurrentValue(desired)
+                  else if (existing.id == option.id &&
+                      existing is AcpBooleanConfigOption &&
+                      desired is bool)
+                    existing.withCurrentValue(desired)
+                  else
+                    existing,
+              ];
+              _update(
+                (s) => s.copyWith(
+                  configOptions: synthesized,
+                  deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+                ),
+              );
+              validationOptions = const <AcpSessionConfigOption>[];
+            }
           }
           if (isDowngrade && validationOptions.isNotEmpty) {
             final reported = validationOptions

@@ -886,22 +886,31 @@ func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestrat
 	return local
 }
 
-func shellWordsForYoloCheck(commandLine string) []string {
+// shellSimpleCommandWordsForAgent parses a single simple shell command for
+// tool into its leading env assignments and argv words. It fails
+// conservatively (returns nil) on unclosed quotes, compound or pipeline shell
+// syntax (`;`, `|`, `&`, newlines, redirections, subshells, backticks, `$()`),
+// or when the actual command word does not invoke tool (or a generic runtime /
+// monkeymux launcher).
+func shellSimpleCommandWordsForAgent(tool string, commandLine string) []string {
 	var words []string
 	var cur strings.Builder
 	inSingle := false
 	inDouble := false
 	escaped := false
+	hasToken := false
 	flush := func() {
-		if cur.Len() > 0 {
+		if hasToken {
 			words = append(words, cur.String())
 			cur.Reset()
+			hasToken = false
 		}
 	}
 	for i := 0; i < len(commandLine); i++ {
 		ch := commandLine[i]
 		if escaped {
 			cur.WriteByte(ch)
+			hasToken = true
 			escaped = false
 			continue
 		}
@@ -918,6 +927,9 @@ func shellWordsForYoloCheck(commandLine string) []string {
 				escaped = true
 				continue
 			}
+			if ch == '`' || (ch == '$' && i+1 < len(commandLine) && commandLine[i+1] == '(') {
+				return nil
+			}
 			if ch == '"' {
 				inDouble = false
 			} else {
@@ -930,15 +942,74 @@ func shellWordsForYoloCheck(commandLine string) []string {
 			escaped = true
 		case '\'':
 			inSingle = true
+			hasToken = true
 		case '"':
 			inDouble = true
-		case ' ', '\t', '\r', '\n', ';':
+			hasToken = true
+		case ' ', '\t':
 			flush()
+		case ';', '|', '&', '(', ')', '<', '>', '\r', '\n', '`':
+			return nil
+		case '$':
+			if i+1 < len(commandLine) && commandLine[i+1] == '(' {
+				return nil
+			}
+			cur.WriteByte(ch)
+			hasToken = true
 		default:
 			cur.WriteByte(ch)
+			hasToken = true
 		}
 	}
+	if inSingle || inDouble || escaped {
+		return nil
+	}
 	flush()
+	if len(words) == 0 {
+		return nil
+	}
+
+	isEnvAssignment := func(word string) bool {
+		eq := strings.IndexByte(word, '=')
+		if eq <= 0 {
+			return false
+		}
+		name := word[:eq]
+		for i, r := range name {
+			if i == 0 {
+				if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_') {
+					return false
+				}
+			} else if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_') {
+				return false
+			}
+		}
+		return true
+	}
+
+	cmdIdx := 0
+	for cmdIdx < len(words) && isEnvAssignment(words[cmdIdx]) {
+		cmdIdx++
+	}
+	if cmdIdx < len(words) && words[cmdIdx] == "exec" {
+		cmdIdx++
+		for cmdIdx < len(words) && isEnvAssignment(words[cmdIdx]) {
+			cmdIdx++
+		}
+	}
+	if cmdIdx >= len(words) {
+		return nil
+	}
+	cmdName := cleanProcessCommandName(words[cmdIdx])
+	if cmdName == "" {
+		return nil
+	}
+	if agentToolFromCommandName(cmdName) != tool &&
+		!isGenericRuntimeCommandName(cmdName) &&
+		cmdName != "monkeymux" &&
+		cmdName != "env" {
+		return nil
+	}
 	return words
 }
 
@@ -1039,7 +1110,7 @@ func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, e
 	if scanYoloTokens(argv) {
 		return true
 	}
-	if strings.TrimSpace(commandLine) != "" && scanYoloTokens(shellWordsForYoloCheck(commandLine)) {
+	if strings.TrimSpace(commandLine) != "" && scanYoloTokens(shellSimpleCommandWordsForAgent(tool, commandLine)) {
 		return true
 	}
 	return false
@@ -1100,7 +1171,7 @@ func isCommandLineReadOnlyForAgent(tool string, commandLine string, argv []strin
 	if scanReadOnlyTokens(argv) {
 		return true
 	}
-	if strings.TrimSpace(commandLine) != "" && scanReadOnlyTokens(shellWordsForYoloCheck(commandLine)) {
+	if strings.TrimSpace(commandLine) != "" && scanReadOnlyTokens(shellSimpleCommandWordsForAgent(tool, commandLine)) {
 		return true
 	}
 	return false

@@ -2902,6 +2902,57 @@ void main() {
         );
         expect(reloadResult, isA<AcpSessionLaunchStarted>());
         expect(reloadSetCalls, ['mode=plan']);
+
+        // 7. Acknowledged empty setConfigOption response with no update
+        //    synthesizes the downgraded value into state.configOptions so
+        //    downstream policy derivation does not keep stale YOLO.
+        final ackEmptyConnector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'ack-empty-1',
+                  'configOptions': [
+                    {
+                      'id': 'approval_policy',
+                      'name': 'Approval',
+                      'category': 'permissions',
+                      'type': 'select',
+                      'currentValue': 'yolo',
+                      'options': [
+                        {'value': 'ask', 'name': 'Ask'},
+                        {'value': 'yolo', 'name': 'YOLO'},
+                      ],
+                    },
+                  ],
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                transport.reply(id, const <String, Object?>{});
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final ackEmptyManager = buildManager(ackEmptyConnector);
+        final ackEmptyResult = await ackEmptyManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/home/test',
+          permissionPolicy: AcpPermissionPolicy.readOnly,
+        );
+        expect(ackEmptyResult, isA<AcpSessionLaunchStarted>());
+        final ackEmptyState = ackEmptyManager.state.byKeyValue(
+          (ackEmptyResult as AcpSessionLaunchStarted).key.value,
+        )!;
+        expect(ackEmptyState.permissionPolicy, AcpPermissionPolicy.readOnly);
+        final ackApproval =
+            ackEmptyState.configOptions.single as AcpSelectConfigOption;
+        expect(ackApproval.currentValue, 'ask');
       },
     );
   });

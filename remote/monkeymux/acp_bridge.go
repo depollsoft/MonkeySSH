@@ -5147,7 +5147,10 @@ func (b *acpBridge) writeProviderInput() {
 			b.publishNotice(acpRequestResolvedNotice(resolvedNoticeID), acpEventRoute{})
 		}
 		if reRelay != nil && len(reRelayData) > 0 {
-			reRelay(acpHostRelayFrame{
+			// Dispatch asynchronously so relayRequest (which can call
+			// handoffRefuseRequest back into this bridge's providerInput
+			// queue) can never deadlock the sole stdin writer goroutine.
+			go reRelay(acpHostRelayFrame{
 				envelope: parseAcpEnvelope(reRelayData),
 				data:     reRelayData,
 			})

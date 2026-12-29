@@ -294,6 +294,9 @@ func TestIsCommandLineYoloForAgent(t *testing.T) {
 		{tool: "claude", argv: []string{"claude", "--", "--dangerously-skip-permissions"}, want: false},
 		{tool: "claude", argv: []string{"claude", "--", "--permission-mode", "bypassPermissions"}, want: false},
 		{tool: "codex", argv: []string{"codex", "--", "--yolo"}, want: false},
+		{tool: "claude", cmd: "claude; printf '%s\\n' --dangerously-skip-permissions", want: false},
+		{tool: "claude", cmd: "claude && printf '%s\\n' --dangerously-skip-permissions", want: false},
+		{tool: "claude", cmd: "printf '%s\\n' --dangerously-skip-permissions", want: false},
 		{tool: "", cmd: "claude --dangerously-skip-permissions", want: false},
 	}
 	for _, tc := range cases {
@@ -551,5 +554,39 @@ func TestCreateWindowOptionsForRestorePreservesReadOnly(t *testing.T) {
 	s.keepUnrestoredWindow(restored.Windows[0], nil)
 	if len(s.unrestored) != 1 || !s.unrestored[0].AgentReadOnly {
 		t.Fatalf("keepUnrestoredWindow = %+v, want AgentReadOnly=true", s.unrestored)
+	}
+
+	// Reboot recovery preserves NativeAcpPermissionPolicy for native ACP windows
+	// via enrichRecoveryNativePolicies, keepUnrestoredWindow, and restore().
+	roBridge := &acpBridge{
+		id:                   "0123456789abcdef0123456789abcdef",
+		sessionID:            "sess-ro-1",
+		hostPermissionPolicy: acpPermissionPolicyReadOnly,
+		servedDone:           make(chan struct{}),
+	}
+	sNative := &muxServer{
+		windows: []*muxWindow{{
+			id:                    "@2",
+			name:                  "Claude Code",
+			cwd:                   "/tmp",
+			nativeAcpBridgeID:     roBridge.id,
+			nativeAcpProviderID:   "builtin:claude-agent-acp",
+			nativeAcpSessionID:    "sess-ro-1",
+			nativeAcpDefaultStore: true,
+		}},
+	}
+	sNative.trackInProcessAcpBridge(roBridge)
+	nativeRec := sNative.recoveryWindowsLocked()
+	sNative.enrichRecoveryNativePolicies(nativeRec)
+	if len(nativeRec) != 1 || nativeRec[0].NativeAcpPermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("native recoveryWindowsLocked + enrich = %+v, want NativeAcpPermissionPolicy=readOnly", nativeRec)
+	}
+	nativeRestored := (&windowRecovery{Windows: nativeRec}).restore()
+	if len(nativeRestored.Windows) != 1 || nativeRestored.Windows[0].NativeAcpPermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("native windowRecovery.restore = %+v, want NativeAcpPermissionPolicy=readOnly", nativeRestored.Windows)
+	}
+	sNative.keepUnrestoredWindow(nativeRestored.Windows[0], nil)
+	if len(sNative.unrestored) != 1 || sNative.unrestored[0].NativeAcpPermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("native keepUnrestoredWindow = %+v, want NativeAcpPermissionPolicy=readOnly", sNative.unrestored)
 	}
 }

@@ -881,6 +881,7 @@ type windowSnapshot struct {
 	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
 	NativeAcpDefaultStore      bool                      `json:"nativeAcpDefaultStore,omitempty"`
 	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
+	NativeAcpPermissionPolicy  string                    `json:"nativeAcpPermissionPolicy,omitempty"`
 	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	TerminalReportsMouseWheel  bool                      `json:"terminalReportsMouseWheel,omitempty"`
 	TerminalMouseReportSgr     bool                      `json:"terminalMouseReportSgr,omitempty"`
@@ -971,6 +972,7 @@ type restoreWindowState struct {
 	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
 	NativeAcpDefaultStore      bool                      `json:"nativeAcpDefaultStore,omitempty"`
 	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
+	NativeAcpPermissionPolicy  string                    `json:"nativeAcpPermissionPolicy,omitempty"`
 	OrchestratorMcpDisabled    bool                      `json:"orchestratorMcpDisabled,omitempty"`
 	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	HistoryBase64              string                    `json:"historyBase64,omitempty"`
@@ -1117,7 +1119,8 @@ type muxServer struct {
 	replacingBridges map[string]struct{}
 	// inProcessBridges maps in-process native ACP bridge IDs started by this
 	// server to their serveAcpBridge completion channels, guarded by mu.
-	inProcessBridges map[string]<-chan struct{}
+	inProcessBridges    map[string]<-chan struct{}
+	inProcessBridgeRefs map[string]*acpBridge
 	// closingBridges tracks background native ACP bridge teardowns initiated by
 	// closeWindow so close() waits for their providers to exit before returning.
 	// Add is guarded by s.mu and !s.closed.
@@ -1198,6 +1201,7 @@ type muxWindow struct {
 	nativeAcpProviderID        string
 	nativeAcpDefaultStore      bool
 	nativeAcpSessionID         string
+	nativeAcpPermissionPolicy  string
 	orchestratorMcpDisabled    bool
 	foregroundPid              int
 	// interactiveShell marks a window started as the user's shell rather than
@@ -5799,6 +5803,7 @@ func createWindowOptionsForRestore(
 			nativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
 			nativeAcpProviderID:        state.NativeAcpProviderID,
 			nativeAcpDefaultStore:      state.NativeAcpDefaultStore,
+			nativeAcpPermissionPolicy:  normalizeAcpPermissionPolicy(state.NativeAcpPermissionPolicy),
 			orchestratorMcp:            restoreOrchestratorMcp,
 			cursorVisible:              state.CursorVisible,
 			cursorVisibilityKnown:      state.CursorVisibilityKnown,
@@ -6003,6 +6008,7 @@ type createWindowOptions struct {
 	nativeAcpPreviousBridgeIDs []string
 	nativeAcpProviderID        string
 	nativeAcpDefaultStore      bool
+	nativeAcpPermissionPolicy  string
 	orchestratorMcp            *bool
 	mcpUnverified              bool
 	cursorVisible              bool
@@ -6320,6 +6326,7 @@ func (s *muxServer) createWindowWithStarter(
 		nativeAcpPreviousBridgeIDs: previousNativeAcpBridgeIDs(options.nativeAcpPreviousBridgeIDs, "", options.nativeAcpBridgeID),
 		nativeAcpProviderID:        options.nativeAcpProviderID,
 		nativeAcpDefaultStore:      options.nativeAcpDefaultStore,
+		nativeAcpPermissionPolicy:  normalizeAcpPermissionPolicy(options.nativeAcpPermissionPolicy),
 		orchestratorMcpDisabled:    orchestratorMcpDisabled,
 		foregroundPid:              proc.Pid(),
 		foregroundCommand:          filepath.Base(cmd.Path),
@@ -11897,16 +11904,31 @@ func (s *muxServer) trackInProcessAcpBridge(bridge *acpBridge) {
 	if s.inProcessBridges == nil {
 		s.inProcessBridges = map[string]<-chan struct{}{}
 	}
+	if s.inProcessBridgeRefs == nil {
+		s.inProcessBridgeRefs = map[string]*acpBridge{}
+	}
 	s.inProcessBridges[bridge.id] = done
+	s.inProcessBridgeRefs[bridge.id] = bridge
 	s.mu.Unlock()
 	go func(id string, ch <-chan struct{}) {
 		<-ch
 		s.mu.Lock()
 		if s.inProcessBridges[id] == ch {
 			delete(s.inProcessBridges, id)
+			delete(s.inProcessBridgeRefs, id)
 		}
 		s.mu.Unlock()
 	}(bridge.id, done)
+}
+
+func (s *muxServer) inProcessBridgeRef(bridgeID string) *acpBridge {
+	if bridgeID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	bridge := s.inProcessBridgeRefs[bridgeID]
+	s.mu.Unlock()
+	return bridge
 }
 
 func (s *muxServer) closeWindow(windowID string) (bool, error) {
