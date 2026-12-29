@@ -92,6 +92,28 @@ void main() {
     ]);
   });
 
+  test('a chat that starts with a repeated prompt misses nothing', () async {
+    final host = FakeHistoryHost(turns: 3);
+    for (final turn in [1, 2]) {
+      host
+        ..replaceUpdate(turn * 3, {
+          'sessionUpdate': 'user_message_chunk',
+          'content': {'type': 'text', 'text': 'Go on'},
+        })
+        ..replaceUpdate(turn * 3 + 2, {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'answer-$turn',
+          'content': {'type': 'text', 'text': '$turn' * 50000},
+        });
+    }
+    final note = await loadAcpHandoffContext(
+      chat(host, loaded: 2),
+      request: host.request,
+    );
+    expect(note!.note, whole(host)!.note);
+    expect(host.pageRequests, hasLength(1));
+  });
+
   group('leaves out what the user cleared', () {
     FakeHistoryHost cleared({
       required int turn,

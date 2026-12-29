@@ -285,17 +285,21 @@ class FakeHistoryHost {
     int? start;
     final anchors = request['anchors']! as List<Object?>;
     for (final (index, anchor) in anchors.indexed) {
-      final position = _updates.indexWhere(
-        (update) => switch (anchor! as Map<String, Object?>) {
-          {'entity': 'tool_call', 'id': final id} =>
-            update?['toolCallId'] == id,
-          {'entity': 'agent_message', 'id': final id} =>
-            update?['messageId'] == id,
-          {'prompt': final prompt} => _promptOf(update) == prompt,
-          _ => false,
-        },
-      );
+      bool isAnchor(Map<String, Object?>? update) => switch (anchor!
+          as Map<String, Object?>) {
+        {'entity': 'tool_call', 'id': final id} => update?['toolCallId'] == id,
+        {'entity': 'agent_message', 'id': final id} =>
+          update?['messageId'] == id,
+        {'prompt': final prompt} => _promptOf(update) == prompt,
+        _ => false,
+      };
+      final position = _updates.indexWhere(isAnchor);
       if (position < 0) continue;
+      // A prompt that the user sent twice is not in one place.
+      if ((anchor! as Map).containsKey('prompt') &&
+          _updates.lastIndexWhere(isAnchor) != position) {
+        continue;
+      }
       (found, start) = (index, position);
       break;
     }

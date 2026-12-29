@@ -179,12 +179,14 @@ final class _HandoffHistory {
     }
     // The chat knows of one that the list does not show.
     if (begin == null && session.handoffContextResetAfterOrder != null) return;
-    // The pages also have what the chat loaded before the anchor.
-    final loaded = session.timeline.entries
+    // Where the chat's messages are is only known from the anchor on. The host
+    // sends those before it once more.
+    final loaded = entries
         .skipWhile((entry) => entry.order < anchors[anchor].order)
         .toList();
     var before = start;
-    while (entries.length < _maxEntries && !_isFull) {
+    while (pages == 0 && loaded.length < entries.length ||
+        entries.length < _maxEntries && !_isFull) {
       final earlier = await page({'before': before});
       if (earlier == null) return;
       entries = _join(earlier.timeline.entries, pages == 1 ? loaded : entries);
