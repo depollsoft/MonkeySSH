@@ -133,7 +133,8 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   /// The graphics memory that the pages take.
   int get bytes => _pages.fold(0, (sum, page) => sum + page.bytes);
 
-  /// The rows of the last frame that were drawn from the texture.
+  /// The rows of the last frame that were drawn from the texture. A blank row
+  /// needs none.
   int rowsDrawn = 0;
 
   /// The rows of the last frame that the painter had to draw.
@@ -243,7 +244,9 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
       rowsLeft++;
       return false;
     }
-    rowsDrawn++;
+    if (row.glyphs.isNotEmpty) {
+      rowsDrawn++;
+    }
     for (var i = 0; i < row.glyphs.length; i++) {
       final glyph = row.glyphs[i];
       final quarters = row.quarters[i];
@@ -407,11 +410,9 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   /// Draws the next glyphs asked for, checks them, and puts them on a page.
   Future<void> _build() async {
     final generation = _generation;
-    final taken = _queue.sublist(0, math.min(_maxBatch, _queue.length));
-    _queue.removeRange(0, taken.length);
     _building = true;
     try {
-      final batch = _Batch(_source, pixelRatio, _stretch, _fraction, taken);
+      final batch = _Batch(_source, pixelRatio, _stretch, _fraction, _queue);
       final pixels = await batch.render();
       if (generation != _generation) {
         return;
@@ -668,12 +669,13 @@ class _Page {
 
 /// Draws glyphs in white, each in a box of its own with room around it.
 class _Batch {
+  /// Takes as many requests off [queue] as fit.
   _Batch(
     TerminalGlyphSource source,
     double pixelRatio,
     double stretch,
     double fraction,
-    List<_Request> requests,
+    List<_Request> queue,
   ) : _cellWidth = source.cellSize.width * stretch * pixelRatio {
     final cell = Size(_cellWidth, source.cellSize.height * pixelRatio);
     _overhang = (cell.width / 8).ceil() + 1;
@@ -681,7 +683,19 @@ class _Batch {
     _marginY = (cell.height / 3).ceil();
     _boxWidth = (cell.width * 2).ceil() + _marginX * 2 + 1;
     _boxHeight = cell.height.ceil() + _marginY * 2;
-    final perRow = math.max(1, 1024 ~/ _boxWidth);
+    final perRow = _maxWidth ~/ _boxWidth;
+    final requests = queue
+        .take(
+          math.min(
+            TerminalGlyphTexture._maxBatch,
+            perRow * (_maxHeight ~/ _boxHeight),
+          ),
+        )
+        .toList();
+    if (requests.isEmpty) {
+      throw StateError('The cells are too large.');
+    }
+    queue.removeRange(0, requests.length);
     width = perRow * _boxWidth;
     _height = (requests.length / perRow).ceil() * _boxHeight;
     final canvas = Canvas(_recorder)..scale(pixelRatio * stretch, pixelRatio);
@@ -714,6 +728,10 @@ class _Batch {
       drawings.add((request, x, y));
     }
   }
+
+  // The largest drawing in physical pixels, which takes 8 MB.
+  static const _maxWidth = 1024;
+  static const _maxHeight = 2048;
 
   final double _cellWidth;
   final _recorder = ui.PictureRecorder();
@@ -799,12 +817,13 @@ class _Batch {
       height: bottom - top + 1,
       dx: left - _marginX,
       dy: top - _marginY,
-      // It may stand a pixel higher or lower elsewhere.
+      // Cells may meet within a pixel, and the glyph may stand a pixel higher
+      // or lower elsewhere.
       isOverhanging:
           left < _marginX ||
-          right >= _marginX + cells.ceil() ||
-          top <= _marginY ||
-          bottom >= cellBottom - 1,
+          right >= _marginX + cells.floor() ||
+          top <= _marginY + 1 ||
+          bottom >= cellBottom - 2,
     );
   }
 }

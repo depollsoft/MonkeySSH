@@ -538,7 +538,7 @@ class MonkeyTerminalView extends StatefulWidget {
     this.inlineUnderlinesListenable,
     this.searchHits,
     this.bottomScrollClearance = 0,
-    this.useGlyphTexture = false,
+    this.useGlyphTexture,
   }) : _liveOutputAutoScroll = liveOutputAutoScroll,
        _inlineUnderlines = inlineUnderlines;
 
@@ -722,7 +722,9 @@ class MonkeyTerminalView extends StatefulWidget {
   final double bottomScrollClearance;
 
   /// Whether to draw rows of text from a [TerminalGlyphTexture] where possible.
-  final bool useGlyphTexture;
+  ///
+  /// Null in a terminal that never does, whose frames are not compared.
+  final bool? useGlyphTexture;
 
   @override
   State<MonkeyTerminalView> createState() => MonkeyTerminalViewState();
@@ -1342,9 +1344,10 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
           onEditableRect: _onEditableRect,
           composingText: _composingText,
           selectionRegistrar: SelectionContainer.maybeOf(context),
-          glyphTexturePixelRatio: widget.useGlyphTexture
+          glyphTexturePixelRatio: widget.useGlyphTexture ?? false
               ? MediaQuery.devicePixelRatioOf(context)
               : null,
+          notesFrames: widget.useGlyphTexture != null,
         );
         return Builder(builder: buildTerminalLeaf);
       },
@@ -2159,6 +2162,7 @@ class _TerminalView extends LeafRenderObjectWidget {
     this.composingText,
     this.selectionRegistrar,
     this.glyphTexturePixelRatio,
+    this.notesFrames = false,
   });
 
   final Terminal terminal;
@@ -2206,6 +2210,8 @@ class _TerminalView extends LeafRenderObjectWidget {
 
   final double? glyphTexturePixelRatio;
 
+  final bool notesFrames;
+
   @override
   MonkeyRenderTerminal createRenderObject(BuildContext context) {
     return MonkeyRenderTerminal(
@@ -2230,6 +2236,7 @@ class _TerminalView extends LeafRenderObjectWidget {
       onEditableRect: onEditableRect,
       composingText: composingText,
       selectionRegistrar: selectionRegistrar,
+      notesFrames: notesFrames,
     )..glyphTexturePixelRatio = glyphTexturePixelRatio;
   }
 
@@ -2260,7 +2267,8 @@ class _TerminalView extends LeafRenderObjectWidget {
       ..onEditableRect = onEditableRect
       ..composingText = composingText
       ..selectionRegistrar = selectionRegistrar
-      ..glyphTexturePixelRatio = glyphTexturePixelRatio;
+      ..glyphTexturePixelRatio = glyphTexturePixelRatio
+      ..notesFrames = notesFrames;
   }
 }
 
@@ -3659,6 +3667,7 @@ class MonkeyRenderTerminal extends RenderBox
     EditableRectCallback? onEditableRect,
     String? composingText,
     SelectionRegistrar? selectionRegistrar,
+    this.notesFrames = false,
   }) : _terminal = terminal,
        _lastTerminalBufferRevision = terminal.bufferRevision,
        _controller = controller,
@@ -3854,6 +3863,9 @@ class MonkeyRenderTerminal extends RenderBox
         : TerminalGlyphTexture(_painter, value, markNeedsPaint);
     markNeedsPaint();
   }
+
+  /// Whether the diagnostics log gets the times of this terminal's frames.
+  bool notesFrames;
 
   // The place on the screen that the texture's glyphs were last drawn for, and
   // the one seen in the last frame.
@@ -5393,9 +5405,11 @@ class MonkeyRenderTerminal extends RenderBox
     final stopwatch = Stopwatch()..start();
     _paint(context, offset);
     _maybeLogTerminalPaint(stopwatch.elapsedMicroseconds);
-    PerformanceDiagnosticsService.instance.noteTerminalFrame(
-      textureRowsPercent: _painter.glyphTexture?.rowsDrawnPercent,
-    );
+    if (notesFrames) {
+      PerformanceDiagnosticsService.instance.noteTerminalFrame(
+        textureRowsPercent: _painter.glyphTexture?.rowsDrawnPercent,
+      );
+    }
     context.setWillChangeHint();
   }
 

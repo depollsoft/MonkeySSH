@@ -181,13 +181,12 @@ void registerWidgetTerminalGlyphTextureTests() {
         final expected = await pixels(tester);
 
         await show(tester, terminal, texture: true, pixelRatio: pixelRatio);
-        // Blank rows need no glyphs.
-        final blankRows = textureOf(tester).rowsDrawn;
+        expect(textureOf(tester).rowsDrawn, 0);
         expectSame(await pixels(tester), expected, 'before the texture');
 
         await settle(tester);
         final texture = textureOf(tester);
-        expect(texture.rowsDrawn, greaterThan(blankRows + 5));
+        expect(texture.rowsDrawn, greaterThan(5));
         expect(texture.rowsLeft, greaterThanOrEqualTo(3));
         expectSame(await pixels(tester), expected, 'from the texture');
       });
@@ -408,6 +407,34 @@ void registerWidgetTerminalGlyphTextureTests() {
         expect(changes, 1);
         expect(drawRow(), isTrue);
       });
+
+      testWidgets('draws large ones a few at a time', (tester) async {
+        source.cellSize = const Size(100, 200);
+        expect(drawRow(), isFalse);
+        await startDrawing(tester);
+        await finishDrawing(tester);
+        // "t", "e" and "x" at four quarters of a pixel. 24 fit.
+        expect(source.glyphs, 12);
+
+        line = terminalWith('bcdfghijklmnop').buffer.lines[0];
+        expect(drawRow(), isFalse);
+        source.glyphs = 0;
+        await startDrawing(tester);
+        await finishDrawing(tester);
+        expect(source.glyphs, 24);
+
+        // One that is larger than the largest drawing.
+        source
+          ..cellSize = const Size(1100, 2200)
+          ..glyphs = 0;
+        texture.reset();
+        expect(drawRow(), isFalse);
+        await startDrawing(tester);
+        await finishDrawing(tester);
+        expect(source.glyphs, 0);
+        expect(texture.isBusy, isFalse);
+        expect(drawRow(), isFalse);
+      });
     });
 
     group('with more than one page', () {
@@ -423,21 +450,29 @@ void registerWidgetTerminalGlyphTextureTests() {
       });
       tearDown(() => texture.dispose());
 
-      testWidgets('draws overlapping glyphs in the order of the painter', (
-        tester,
-      ) async {
-        final lines = terminalWith('ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^\r\n^A')
-            .buffer
-            .lines;
-        await _drawUntilDone(tester, texture, source, [lines[0]]);
-        expect(texture.pages, 2);
-        final places = _draw(texture, source, [lines[1]]);
-        expect(texture.rowsDrawn, 1);
-        expect(places, [
-          [0.0],
-          [100.0],
-        ]);
-      });
+      // Glyphs wider than their cells, and glyphs that end within the pixel that
+      // the next cell begins in.
+      for (final (width, fontSize) in [(100.0, 110.0), (100.25, 100.25)]) {
+        testWidgets(
+          'draws overlapping glyphs in the order of the painter ($width)',
+          (tester) async {
+            source
+              ..cellSize = Size(width, 200)
+              ..fontSize = fontSize;
+            final lines = terminalWith('ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^\r\n^A')
+                .buffer
+                .lines;
+            await _drawUntilDone(tester, texture, source, [lines[0]]);
+            expect(texture.pages, 2);
+            final places = _draw(texture, source, [lines[1]]);
+            expect(texture.rowsDrawn, 1);
+            expect(places, [
+              [0.0],
+              [100.0],
+            ]);
+          },
+        );
+      }
 
       testWidgets('keeps a full texture for a while', (tester) async {
         final all = String.fromCharCodes([for (var i = 33; i < 111; i++) i]);
@@ -503,16 +538,17 @@ void registerWidgetTerminalGlyphTextureTests() {
 
     testWidgets('leaves what does not fit to the painter', (tester) async {
       final terminal = Terminal();
+      final expected = <Uint8List>[];
       var left = 0;
-      Future<List<Uint8List>> screens({required bool texture}) async {
-        final screens = <Uint8List>[];
+      for (final texture in [false, true]) {
         await show(tester, terminal, texture: texture, fontSize: 22);
         final columns = terminal.viewWidth ~/ 2;
         final rows = terminal.viewHeight;
-        for (var next = 0; next < 6000; next += columns * rows) {
+        for (var screen = 0; screen * columns * rows < 6000; screen++) {
+          final first = 0x4E00 + screen * columns * rows;
           terminal.write(
             '\x1b[H${[
-              for (var row = 0; row < rows; row++) String.fromCharCodes([for (var i = 0; i < columns; i++) 0x4E00 + next + row * columns + i]),
+              for (var row = 0; row < rows; row++) String.fromCharCodes([for (var i = 0; i < columns; i++) first + row * columns + i]),
             ].join('\r\n')}',
           );
           await tester.pump();
@@ -523,18 +559,18 @@ void registerWidgetTerminalGlyphTextureTests() {
             expect(state.bytes, lessThanOrEqualTo(16 << 20));
             left = math.max(left, state.rowsLeft);
           }
-          screens.add(await pixels(tester));
+          // Each takes 3.5 MB.
+          if (screen % 4 != 0) continue;
+          final actual = await pixels(tester);
+          if (texture) {
+            expectSame(actual, expected[screen ~/ 4], 'screen $screen');
+          } else {
+            expected.add(actual);
+          }
         }
-        return screens;
       }
-
-      final expected = await screens(texture: false);
-      final actual = await screens(texture: true);
       expect(textureOf(tester).pages, TerminalGlyphTexture.maxPages);
       expect(left, greaterThan(0));
-      for (var i = 0; i < expected.length; i++) {
-        expectSame(actual[i], expected[i], 'screen $i of characters');
-      }
     });
   });
 }
@@ -609,8 +645,9 @@ class _GlyphSource implements TerminalGlyphSource {
     if (fails) {
       throw StateError('no graphics memory');
     }
-    final builder = ui.ParagraphBuilder(ui.ParagraphStyle(fontSize: fontSize))
-      ..addText(isBlank ? ' ' : String.fromCharCode(charCode));
+    final builder = ui.ParagraphBuilder(
+      ui.ParagraphStyle(fontSize: fontSize, height: 1.5),
+    )..addText(isBlank ? ' ' : String.fromCharCode(charCode));
     return builder.build()
       ..layout(const ui.ParagraphConstraints(width: double.infinity));
   }
