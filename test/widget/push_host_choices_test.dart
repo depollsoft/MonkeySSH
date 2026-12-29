@@ -236,7 +236,11 @@ void main() {
       await show(tester, 'Host 1', 100);
       await tester.tap(find.text('Host 1'));
       await tester.pumpAndSettle();
-      await show(tester, 'Off', 50);
+      await show(tester, 'Host 100', 600);
+      expect(find.text('Off'), findsNothing);
+      await show(tester, 'Off', -500);
+      await tester.ensureVisible(find.text('Off'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Off'));
       await tester.pumpAndSettle();
       expect(find.text('Undo'), findsOneWidget);
@@ -323,8 +327,9 @@ void main() {
             .evaluate()
             .single
             .getSemanticsData();
-        final groups = list().scrollChildCount! - labels.length;
-        expect(groups, isPositive);
+        // Two headers, the in-session alerts and the background push.
+        const groups = 4;
+        expect(list().scrollChildCount, groups + labels.length);
         await show(tester, 'in-session alerts', -200);
         await tester.drag(find.byType(Scrollable).first, const Offset(0, 500));
         await tester.pumpAndSettle();

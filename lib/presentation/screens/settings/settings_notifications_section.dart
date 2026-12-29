@@ -85,7 +85,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
           alertHeader.forSetting(SettingsControl.hostAlerts)
         else
           alertHeader,
-        hosts.when(
+        ?hosts.when(
           data: (hosts) => hosts.isEmpty
               ? Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -94,7 +94,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
                     style: Theme.of(context).textTheme.bodyMedium,
                   ),
                 )
-              : const SizedBox.shrink(),
+              : null,
           loading: () => const LinearProgressIndicator(),
           error: (_, _) => SettingsGroupCard(
             children: [
