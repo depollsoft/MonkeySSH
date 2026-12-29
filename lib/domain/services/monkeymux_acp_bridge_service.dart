@@ -24,6 +24,7 @@ import '../models/terminal_chat_bridge.dart';
 import 'acp_auth_browser_service.dart';
 import 'acp_device_label.dart';
 import 'acp_history_load_worker.dart';
+import 'acp_json_rpc_connection.dart' show isAcpReplayingLoadMethod;
 import 'acp_transport.dart';
 import 'background_ingest_pace.dart';
 import 'diagnostics_log_service.dart';
@@ -2642,6 +2643,89 @@ final class MonkeyMuxAcpTransport
     }
   }
 
+  // Whether the bridge's last hello advertised `held_load`.
+  var _bridgeHoldsLoads = false;
+  ({String sessionId, int limitBytes})? _heldLoadOffer;
+
+  // While a held load runs on this channel, the requests written after it that
+  // have no answer yet.
+  Set<Object>? _besideHeldLoad;
+
+  // The answer to a held load, until a new attach has brought the end of the
+  // conversation it loaded.
+  AcpDecodedFrame? _heldLoadAnswer;
+
+  /// Asks the bridge to keep the replay on the host if the next load of
+  /// [sessionId] brings more than [limitBytes].
+  ///
+  /// This transport then attaches again before it delivers the answer. The
+  /// load brings the end of the conversation, and [leftEarlierMessages] says
+  /// whether there is more. Only for a transport that no other chat uses. A
+  /// bridge that cannot hold a load sends all of it.
+  void holdNextLoad(String sessionId, {required int limitBytes}) {
+    _heldLoadOffer = (sessionId: sessionId, limitBytes: limitBytes);
+  }
+
+  int? _takeHeldLoadOffer(AcpJsonMap message) {
+    final offer = _heldLoadOffer;
+    if (offer == null) return null;
+    final method = message['method'];
+    final params = message['params'];
+    if (method is! String ||
+        params is! Map ||
+        params['sessionId'] != offer.sessionId ||
+        !isAcpReplayingLoadMethod(method, params)) {
+      return null;
+    }
+    _heldLoadOffer = null;
+    return _bridgeHoldsLoads ? offer.limitBytes : null;
+  }
+
+  void _handleHold(Map<String, Object?> message) {
+    if (!_matchesCurrentBridge(message)) return;
+    final outcome = message['state'];
+    // Without one, it says that the load goes on.
+    if (outcome is! String) return;
+    _besideHeldLoad = null;
+    _logHeldLoad(outcome, message['held']);
+  }
+
+  void _logHeldLoad(String outcome, Object? bytes) => _diagnostics.info(
+    'acp.transport',
+    'held_load',
+    fields: {
+      'providerHash': _providerHash,
+      'bridgeId': _bridgeId,
+      'outcome': outcome,
+      'replayBytes': _readNonNegativeInt(bytes) ?? 0,
+    },
+  );
+
+  /// Takes the [answer] to a load whose replay stayed on the host.
+  void _handleHeldLoadAnswer(AcpDecodedFrame answer, Object? bytes) {
+    final alone = _besideHeldLoad?.isEmpty ?? false;
+    _logHeldLoad(alone ? 'long' : 'request', bytes);
+    if (alone) {
+      _heldLoadAnswer = answer;
+      _lastDeliveredSequence = 0;
+      _freshBaselineEstablished = false;
+    }
+    // Otherwise another answer is still to come, which a fresh attach would
+    // leave out. The bridge then sends all that this channel missed.
+    _reopenChannel();
+  }
+
+  /// Replaces the channel at once, without the wait after a failure.
+  void _reopenChannel() {
+    final generation = _generation;
+    _dropChannel();
+    _emitState(MonkeyMuxAcpTransportStatus.connecting);
+    scheduleMicrotask(() {
+      if (_closed || _terminalFailure || generation != _generation) return;
+      unawaited(_openChannel());
+    });
+  }
+
   /// Whether the bridge's last hello advertised `open_url` (and therefore
   /// delivers sensitive auth-URL polling responses privately without replay).
   bool get supportsPrivateAuthUrlPolling => _supportsPrivateAuthUrlPolling;
@@ -2742,6 +2826,7 @@ final class MonkeyMuxAcpTransport
       message,
       maxPayloadBytes: maxPayloadBytes,
       maxBytes: _maxFrameBytes,
+      holdReplay: _takeHeldLoadOffer(message),
     );
   }
 
@@ -3695,6 +3780,8 @@ final class MonkeyMuxAcpTransport
           _handleOpenUrl(message);
         case 'history':
           _handleHistory(message);
+        case 'hold':
+          _handleHold(message);
         default:
           _failTerminal(
             const MonkeyMuxAcpBridgeException(
@@ -3748,6 +3835,10 @@ final class MonkeyMuxAcpTransport
     _bridgePagesHistory =
         capabilities is List &&
         capabilities.contains(monkeyMuxAcpHistoryPagesCapability);
+    _bridgeHoldsLoads =
+        _bridgePagesHistory &&
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpHeldLoadCapability);
     _bridgeSendsRewoundHistory =
         _bridgePagesHistory &&
         capabilities is List &&
@@ -3975,6 +4066,10 @@ final class MonkeyMuxAcpTransport
     if (message['earlierSessions'] case final List<Object?> sessions) {
       _earlierSessions = sessions.whereType<String>().toSet();
     }
+    if (_heldLoadAnswer case final answer?) {
+      _heldLoadAnswer = null;
+      _deliverOutput(answer);
+    }
     if (_handshakeMetadata?.drainingExit ?? false) {
       _finishExitedHandshake(MonkeyMuxAcpProviderState.exited);
       return;
@@ -4026,7 +4121,14 @@ final class MonkeyMuxAcpTransport
       );
       return;
     }
+    if (data['id'] case final id? when !data.containsKey('method')) {
+      _besideHeldLoad?.remove(id);
+    }
     if (sequence == 0) {
+      if (message['held'] case final bytes?) {
+        _handleHeldLoadAnswer(output!, bytes);
+        return;
+      }
       // During pending-only attach, buffer bridge-primed session setup frames
       // behind queued transcript_tail frames so replay drains before the
       // authoritative setup snapshot is delivered on replay_end. What the
@@ -4699,6 +4801,13 @@ final class MonkeyMuxAcpTransport
         _handleChannelLoss(_generation, error);
         return;
       }
+      if (frame.requestId case final id?) {
+        if (frame.heldLoad) {
+          _besideHeldLoad = {};
+        } else {
+          _besideHeldLoad?.add(id);
+        }
+      }
       if (frame.prompt case (:final sessionId, :final requestId)?) {
         _sentPrompts
           ..remove(requestId)
@@ -4731,6 +4840,7 @@ final class MonkeyMuxAcpTransport
   void _dropChannel() {
     _completePendingOrchestratorHandshake();
     _connected = false;
+    _besideHeldLoad = null;
     _failHistoryRequests();
     _replayComplete = false;
     _statusRequested = false;
@@ -5059,6 +5169,8 @@ typedef _InputFrame = ({
   Uint8List? bytes,
   String? text,
   int byteLength,
+  Object? requestId,
+  bool heldLoad,
   ({String sessionId, Object requestId})? prompt,
 });
 
@@ -5435,6 +5547,9 @@ int _utf8EncodedByteLength(String text) {
   return length;
 }
 
+Object? _extractRequestId(Map<Object?, Object?> decoded) =>
+    decoded.containsKey('method') ? decoded['id'] : null;
+
 ({String sessionId, Object requestId})? _extractPromptMetadata(
   Map<Object?, Object?> decoded,
 ) {
@@ -5453,12 +5568,14 @@ _InputFrame? _prepareAcpInputMessage(
   AcpJsonMap message, {
   required int maxPayloadBytes,
   int maxBytes = monkeyMuxAcpBridgeMaxFrameBytes,
+  int? holdReplay,
 }) {
   final payloadJson = jsonEncode(message);
   final payloadBytes = _utf8EncodedByteLength(payloadJson);
   if (payloadBytes > maxPayloadBytes) return null;
-  final text = '$_acpInputEnvelopePrefix$payloadJson}\n';
-  final totalBytes = _acpInputEnvelopePrefix.length + payloadBytes + 2;
+  final end = holdReplay == null ? '}\n' : ',"holdReplay":$holdReplay}\n';
+  final text = '$_acpInputEnvelopePrefix$payloadJson$end';
+  final totalBytes = _acpInputEnvelopePrefix.length + payloadBytes + end.length;
   if (totalBytes > maxBytes) {
     throw const MonkeyMuxAcpBridgeException(
       MonkeyMuxAcpBridgeErrorKind.frameTooLarge,
@@ -5469,6 +5586,8 @@ _InputFrame? _prepareAcpInputMessage(
     bytes: null,
     text: text,
     byteLength: totalBytes,
+    requestId: _extractRequestId(message),
+    heldLoad: holdReplay != null,
     prompt: _extractPromptMetadata(message),
   );
 }
@@ -5501,6 +5620,8 @@ _InputFrame _prepareAcpInputFrame(
     bytes: encoded,
     text: null,
     byteLength: encoded.length,
+    requestId: _extractRequestId(decoded),
+    heldLoad: false,
     prompt: _extractPromptMetadata(decoded),
   );
 }

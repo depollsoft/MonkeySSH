@@ -523,6 +523,26 @@ rewind without starting over:
   that started before the page. The answer is `stale` when the bridge does not
   have the place that the rewind went back to.
 
+A bridge whose hello advertises `held_load` can keep the replay of a load on
+the host. The client asks for that with `"holdReplay":BYTES` beside `data` in
+the input frame that has the `session/load`, and says up to which size it still
+wants all of the replay. Until the provider answers, the client is sent only
+`{"type":"hold","held":BYTES}`, every 2 seconds that the replay goes on:
+
+- If the replay stayed within the limit, a `hold` frame with
+  `"state":"short"` comes next, then the replay and the answer as without
+  `holdReplay`.
+- If it did not, the answer comes alone, with no `sequence` and with the size
+  of the replay as `held`. The client then attaches again as if it were new,
+  and gets the end of the conversation.
+- The bridge sends all of the replay as soon as the end of the conversation
+  would not make up for it: another request or other output comes in between
+  (`request`, `other_output`), the load fails (`failed`), or the bridge's
+  record of the conversation lacks a part (`left_out`).
+
+Notifications that are not part of the conversation wait on the host, up to
+256 KB, and come with the next attach. Loads of other clients are not affected.
+
 The replay buffer is memory-only. Bridge metadata exposed by `list` and
 `status` contains bounded provider/session IDs, working directory, state,
 counts, timing, and a command hash so clients can rediscover native windows; it

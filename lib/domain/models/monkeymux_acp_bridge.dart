@@ -38,6 +38,11 @@ const monkeyMuxAcpHistoryPagesCapability = 'history_pages';
 /// what it has.
 const monkeyMuxAcpHistoryRewindsCapability = 'history_rewinds';
 
+/// Capability a bridge advertises when it can keep a long replay of a
+/// `session/load` on the host. The client then attaches again for the end of
+/// the conversation, instead of downloading all of it.
+const monkeyMuxAcpHeldLoadCapability = 'held_load';
+
 /// Helper failure message for a locked Cursor Agent login keychain.
 ///
 /// Mirrors `errCursorAgentKeychainLocked` in `remote/monkeymux/acp_bridge.go`;
