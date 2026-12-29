@@ -136,6 +136,21 @@ final class AcpRequestTimeoutException extends AcpJsonRpcException {
   final String method;
 }
 
+/// A break in the network took a request, and it was not sent again.
+final class AcpRequestLostException extends AcpJsonRpcException {
+  /// Creates a lost-request error.
+  const AcpRequestLostException({required this.maybeDelivered})
+    : super(
+        maybeDelivered
+            ? 'The connection broke before an answer came'
+            : 'The request did not reach the peer',
+      );
+
+  /// Whether the peer may have got the request all the same. If not, sending
+  /// it again cannot repeat anything.
+  final bool maybeDelivered;
+}
+
 /// The connection closed while work was pending.
 final class AcpConnectionClosedException extends AcpJsonRpcException {
   /// Creates a connection-closed error.
@@ -272,6 +287,7 @@ final class _PendingResponse {
     this.onWriteStarted,
     this.onResult,
     this.onError,
+    this.maySendAgain,
     this.loadingSessionId,
   });
 
@@ -285,6 +301,7 @@ final class _PendingResponse {
   final void Function()? onWriteStarted;
   final void Function(Object? result)? onResult;
   final void Function(Object error)? onError;
+  final bool Function()? maySendAgain;
 
   /// Whether the request's frame started reaching the peer. A request that
   /// expires while still queued is never written, so the peer needs no
@@ -306,7 +323,7 @@ final class _PendingResponse {
 const acpJsonRpcDefaultMaxFrameBytes = 20 * 1024 * 1024;
 
 /// Reusable NDJSON JSON-RPC 2.0 connection for ACP.
-final class AcpJsonRpcConnection {
+final class AcpJsonRpcConnection implements AcpOpenRequests {
   /// Starts a connection over [transport].
   AcpJsonRpcConnection({
     required AcpTransport transport,
@@ -318,6 +335,7 @@ final class AcpJsonRpcConnection {
     if (maxFrameSize <= 0) {
       throw ArgumentError.value(maxFrameSize, 'maxFrameSize');
     }
+    if (transport is AcpResendingTransport) transport.openRequests = this;
     _incomingSubscription = transport is AcpDecodedTransport
         ? transport.incomingFrames.listen(
             _handleDecodedFrame,
@@ -406,6 +424,10 @@ final class AcpJsonRpcConnection {
   /// this side: the connection or transport was already closed, the frame
   /// was too large, or it closed while the write was queued.
   ///
+  /// A transport that survives a break in the network sends a request that was
+  /// lost in it again, while it waits here and [maySendAgain], when provided,
+  /// allows it. Otherwise it fails with [AcpRequestLostException].
+  ///
   /// [onResult] and [onError], when provided, run synchronously as soon as a
   /// JSON-RPC response frame for this request is decoded, before later frames
   /// in the same transport read are dispatched.
@@ -420,6 +442,7 @@ final class AcpJsonRpcConnection {
     void Function()? onWriteStarted,
     void Function(Object? result)? onResult,
     void Function(Object error)? onError,
+    bool Function()? maySendAgain,
   }) {
     _ensureOpen();
     final requestId = id ?? _requestIdFactory();
@@ -476,6 +499,7 @@ final class AcpJsonRpcConnection {
       onWriteStarted: onWriteStarted,
       onResult: onResult,
       onError: onError,
+      maySendAgain: maySendAgain,
     );
     _pending[requestId] = pending;
     cancellation?._bind(pending, () => cancelRequest(requestId));
@@ -521,6 +545,21 @@ final class AcpJsonRpcConnection {
     }
     if (pending.writeStarted) _sendCancelRequest(id);
     return true;
+  }
+
+  @override
+  bool maySendAgain(AcpRequestId requestId) {
+    final pending = _pending[requestId];
+    return pending != null && (pending.maySendAgain?.call() ?? true);
+  }
+
+  @override
+  void lost(AcpRequestId requestId, {required bool maybeDelivered}) {
+    final pending = _pending[requestId];
+    if (pending == null || !_removePending(pending)) return;
+    final error = AcpRequestLostException(maybeDelivered: maybeDelivered);
+    _invokePendingErrorCallback(pending, error);
+    if (!pending.completer.isCompleted) pending.completer.completeError(error);
   }
 
   void _sendCancelRequest(AcpRequestId id) {

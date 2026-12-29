@@ -126,6 +126,7 @@ Map<String, Object?> _hello({
 /// Opens a transport whose channels answer each hello with [answer].
 ({MonkeyMuxAcpTransport transport, List<_Channel> channels}) _open({
   required void Function(_Channel channel, Map<String, Object?> hello) answer,
+  void Function(_Channel channel, Map<String, Object?> frame)? onOther,
   bool takeOver = false,
   List<Duration> reconnectBackoff = const [Duration.zero],
   Duration heartbeatInterval = const Duration(seconds: 30),
@@ -137,7 +138,11 @@ Map<String, Object?> _hello({
   when(() => client.execute(any(), pty: any(named: 'pty')))
       .thenAnswer((_) async {
         final channel = _Channel((channel, frame) {
-          if (frame['type'] == 'hello') answer(channel, frame);
+          if (frame['type'] == 'hello') {
+            answer(channel, frame);
+          } else {
+            onOther?.call(channel, frame);
+          }
         });
         channels.add(channel);
         return channel;
@@ -171,6 +176,162 @@ Map<String, Object?> _hello({
   addTearDown(transport.close);
   return (transport: transport, channels: channels);
 }
+
+/// A bridge that counts the input it takes from each connection, and tells the
+/// next one, over a link that can lose input before the connection breaks.
+final class _CountingBridge {
+  _CountingBridge({this.givesCount = true}) {
+    final (:transport, :channels) = _open(answer: _onHello, onOther: _onFrame);
+    this.transport = transport;
+    this.channels = channels;
+    connection = AcpJsonRpcConnection(transport: transport);
+    addTearDown(connection.close);
+  }
+
+  final bool givesCount;
+  late final MonkeyMuxAcpTransport transport;
+  late final List<_Channel> channels;
+  late final AcpJsonRpcConnection connection;
+
+  /// What the agent got, in order.
+  final messages = <Map<String, Object?>>[];
+
+  /// Set while the link swallows what the phone writes.
+  bool losing = false;
+
+  /// Set to leave status requests without an answer.
+  bool silent = false;
+
+  /// Set when the bridge no longer has all the chat missed.
+  bool gap = false;
+
+  /// Runs before a status request is answered: what the chat missed.
+  void Function(_Channel channel)? replay;
+
+  /// Runs right after a status request is answered.
+  void Function(_Channel channel)? behindStatus;
+  final turns = <String>{};
+  String state = 'running';
+  final _counts = <String, int>{};
+  var _sequence = 0;
+
+  String _idOf(_Channel channel) =>
+      '${channels.indexOf(channel)}'.padLeft(32, '0');
+
+  Map<String, Object?> get _bridge => {
+    ..._metadata(),
+    'state': state,
+    'nextSequence': _sequence,
+    'inFlightTurnCount': turns.length,
+  };
+
+  void _onHello(_Channel channel, Map<String, Object?> hello) {
+    if (_down) return _late.add(() => _onHello(channel, hello));
+    losing = false;
+    if (gap) _sequence += 5;
+    final id = _idOf(channel);
+    _counts[id] = 0;
+    channel.send({
+      ..._hello(canSend: true),
+      'clientId': id,
+      'bridge': _bridge,
+      'capabilities': ['writer_lease', 'shared_attach', 'shared_queue'],
+      if (givesCount)
+        'previousAcceptedInputs': ?_counts[hello['previousClientId']],
+    });
+  }
+
+  void _onFrame(_Channel channel, Map<String, Object?> frame) {
+    if (_down) return _late.add(() => _onFrame(channel, frame));
+    if (losing) return;
+    switch (frame['type']) {
+      case 'input':
+        final id = _idOf(channel);
+        _counts[id] = _counts[id]! + 1;
+        messages.add((frame['data']! as Map).cast());
+      case 'queue':
+        messages.add({'queue': (frame['data']! as Map)['op']});
+      case 'status' when !silent:
+        if (gap) {
+          channel.send({
+            'type': 'overflow',
+            'bridgeId': _bridgeId,
+            'retainedFrom': _sequence,
+          });
+          _sequence -= 1;
+          output({'method': 'session/update'}, to: channel);
+          gap = false;
+        }
+        replay?.call(channel);
+        replay = null;
+        channel.send({'type': 'status', 'bridge': _bridge});
+        behindStatus?.call(channel);
+        behindStatus = null;
+    }
+  }
+
+  void output(Map<String, Object?> data, {_Channel? to}) =>
+      (to ?? channels.last).send({
+        'type': 'output',
+        'bridgeId': _bridgeId,
+        'sequence': ++_sequence,
+        'data': {'jsonrpc': '2.0', ...data},
+      });
+
+  var _down = false;
+  final _late = <void Function()>[];
+
+  /// Breaks the connection, and lets the next one through after [during].
+  Future<void> breakLink([FutureOr<void> Function()? during]) async {
+    final before = channels.length;
+    _down = true;
+    await channels.last.remoteClose();
+    await _waitUntil(() => channels.length > before);
+    await during?.call();
+    await _settle();
+    _down = false;
+    for (final frame in [..._late]) {
+      frame();
+    }
+    _late.clear();
+    await _settle();
+  }
+
+  Future<void> close() => connection.close();
+
+  Future<Object?> prompt(int id, {String session = 'chat'}) => connection
+      .request(
+        'session/prompt',
+        id: id,
+        noTimeout: true,
+        params: {'sessionId': session, 'prompt': <Object?>[]},
+      )
+      .then<Object?>((result) => result, onError: (Object error) => error);
+
+  Future<void> cancel({String session = 'chat'}) =>
+      connection.notify('session/cancel', params: {'sessionId': session});
+
+  /// The ids of the prompts and the methods of the rest that the agent got.
+  List<Object?> get got => [
+    for (final message in messages)
+      message['queue'] ??
+          (message['method'] == 'session/prompt'
+              ? message['id']
+              : message['method'] ?? 'answer ${message['id']}'),
+  ];
+}
+
+const _neverArrived = 'never arrived';
+const _maybeArrived = 'maybe arrived';
+Object? _fate(Object? outcome) => switch (outcome) {
+  AcpRequestLostException(:final maybeDelivered) =>
+    maybeDelivered ? _maybeArrived : _neverArrived,
+  _ => outcome,
+};
+
+/// Long enough for what the transport does without waiting for anything.
+Future<void> _settle() =>
+    Future<void>.delayed(const Duration(milliseconds: 60));
 
 Future<void> _waitUntil(bool Function() condition) async {
   final deadline = DateTime.now().add(const Duration(seconds: 2));
@@ -732,6 +893,8 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
 
         // The bridge took nothing from the dropped channel.
         expect(transport.promptDelivery('session'), AcpInputDelivery.notSent);
+        // Another device has the chat now, so it does not go out again.
+        expect(channels.last.types, isNot(contains('input')));
       },
     );
 
@@ -876,6 +1039,338 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         expect(transport.sendQueueOp(op), keepsQueue);
         await transport.close();
       }
+    });
+
+    group('input lost with a connection', () {
+      Future<_CountingBridge> connected({bool givesCount = true}) async {
+        final bridge = _CountingBridge(givesCount: givesCount);
+        await _waitUntil(() => bridge.transport.isConnected);
+        return bridge;
+      }
+
+      test('goes out again, in order and before what came after', () async {
+        final bridge = await connected();
+        final outcomes = [bridge.prompt(1, session: 'other')];
+        await _settle();
+        bridge.losing = true;
+        bridge.connection.request('session/set_mode', id: 'mode').ignore();
+        outcomes.add(bridge.prompt(2));
+        await _settle();
+        expect(bridge.got, [1]);
+        await bridge.breakLink(
+          () => outcomes.add(bridge.prompt(3, session: 'third')),
+        );
+
+        expect(bridge.got, [1, 'session/set_mode', 2, 3]);
+        for (final id in [1, 2, 3]) {
+          bridge.output({
+            'id': id,
+            'result': {'stopReason': 'end_turn', 'of': id},
+          });
+        }
+        expect(
+          [
+            for (final outcome in await Future.wait(outcomes))
+              (outcome! as Map)['of'],
+          ],
+          [1, 2, 3],
+        );
+      });
+
+      test('survives a second break, also one before it went out', () async {
+        final bridge = await connected();
+        bridge.losing = true;
+        unawaited(bridge.prompt(1));
+        await _settle();
+        // This connection breaks before the chat has all it missed.
+        bridge.silent = true;
+        await bridge.breakLink();
+        expect(bridge.transport.isConnected, isTrue);
+        expect(bridge.got, isEmpty);
+        // This one takes the frame out, and loses it again.
+        bridge
+          ..silent = false
+          ..replay = (_) => bridge.losing = true;
+        await bridge.breakLink();
+        expect(bridge.channels.last.types, contains('input'));
+        expect(bridge.got, isEmpty);
+        await bridge.breakLink();
+        expect(bridge.got, [1]);
+        await bridge.breakLink();
+        expect(bridge.got, [1]);
+      });
+
+      test('a prompt the user stopped does not go out', () async {
+        final bridge = await connected();
+        bridge.losing = true;
+        final outcome = bridge.prompt(1);
+        await bridge.cancel();
+        await _settle();
+        await bridge.breakLink();
+        expect(_fate(await outcome), _neverArrived);
+        expect(bridge.got, isEmpty);
+
+        // The same when the stop comes during the break.
+        bridge.losing = true;
+        final second = bridge.prompt(2);
+        await _settle();
+        await bridge.breakLink(bridge.cancel);
+        expect(_fate(await second), _neverArrived);
+        expect(bridge.got, isEmpty);
+      });
+
+      test('a request that nobody waits for does not go out', () async {
+        final bridge = await connected();
+        bridge.losing = true;
+        bridge.connection.request('session/set_mode', id: 'late').ignore();
+        await _settle();
+        // As when its time is up.
+        bridge.connection.cancelRequest('late');
+        final refused = bridge.connection
+            .request(
+              'session/prompt',
+              id: 1,
+              noTimeout: true,
+              maySendAgain: () => false,
+            )
+            .then<Object?>((_) => null, onError: (Object error) => error);
+        await _settle();
+        await bridge.breakLink();
+        expect(_fate(await refused), _neverArrived);
+        expect(bridge.got, isEmpty);
+      });
+
+      test('a stop goes out again only while its turn runs', () async {
+        for (final (ending, resent) in <(Map<String, Object?>?, bool)>[
+          (null, true),
+          // The turn ended.
+          (
+            {
+              'id': 1,
+              'result': {'stopReason': 'end_turn'},
+            },
+            false,
+          ),
+          // Another device's turn began.
+          (
+            {
+              'method': 'monkeyssh/peer/prompt',
+              'params': {'sessionId': 'chat', 'requestId': 9},
+            },
+            false,
+          ),
+          // The same in another chat of this agent.
+          (
+            {
+              'method': 'monkeyssh/peer/prompt',
+              'params': {'sessionId': 'other', 'requestId': 9},
+            },
+            true,
+          ),
+        ]) {
+          final bridge = await connected();
+          unawaited(bridge.prompt(1));
+          await _settle();
+          bridge.losing = true;
+          await bridge.cancel();
+          await _settle();
+          if (ending != null) {
+            bridge.replay = (channel) => bridge.output(ending, to: channel);
+          }
+          await bridge.breakLink();
+          expect(bridge.got, [
+            1,
+            if (resent) 'session/cancel',
+          ], reason: '$ending');
+          await bridge.close();
+        }
+      });
+
+      test('a stop typed during the break spares the next turn', () async {
+        final bridge = await connected();
+        unawaited(bridge.prompt(1));
+        await _settle();
+        bridge.replay = (channel) => bridge
+          ..output({
+            'id': 1,
+            'result': {'stopReason': 'end_turn'},
+          }, to: channel)
+          ..output({
+            'method': 'monkeyssh/peer/prompt',
+            'params': {'sessionId': 'chat', 'requestId': 9},
+          }, to: channel);
+        await bridge.breakLink(bridge.cancel);
+        expect(bridge.got, [1]);
+      });
+
+      test('an answer goes out again only while its request is open', () async {
+        for (final (ending, resent) in <(Map<String, Object?>?, bool)>[
+          (null, true),
+          // Another device answered.
+          (
+            {
+              'method': 'monkeyssh/peer/request_resolved',
+              'params': {'requestId': 'ask'},
+            },
+            false,
+          ),
+          // The agent took it back.
+          (
+            {
+              'method': r'$/cancel_request',
+              'params': {'requestId': 'ask'},
+            },
+            false,
+          ),
+          // The agent asks something else by the same id.
+          (
+            {
+              'id': 'ask',
+              'method': 'session/request_permission',
+              'params': <String, Object?>{},
+            },
+            false,
+          ),
+        ]) {
+          final bridge = await connected();
+          final asked = bridge.connection.serverRequests.first;
+          bridge.output({
+            'id': 'ask',
+            'method': 'session/request_permission',
+            'params': <String, Object?>{},
+          });
+          final request = await asked;
+          bridge.losing = true;
+          await request.respond({'outcome': 'allow'});
+          await _settle();
+          if (ending != null) {
+            bridge.replay = (channel) => bridge.output(ending, to: channel);
+          }
+          await bridge.breakLink();
+          expect(bridge.got, [if (resent) 'answer ask'], reason: '$ending');
+          await bridge.close();
+        }
+      });
+
+      test("a prompt does not go out into another device's turn", () async {
+        final bridge = await connected();
+        bridge.losing = true;
+        final outcome = bridge.prompt(1);
+        await _settle();
+        bridge.replay = (channel) => bridge.output({
+          'method': 'monkeyssh/peer/prompt',
+          'params': {'sessionId': 'chat', 'requestId': 9},
+        }, to: channel);
+        await bridge.breakLink();
+        expect(_fate(await outcome), _neverArrived);
+        expect(bridge.got, isEmpty);
+      });
+
+      test(
+        'a prompt does not go out when part of the replay is gone',
+        () async {
+          final bridge = await connected();
+          unawaited(bridge.prompt(1));
+          await _settle();
+          bridge.losing = true;
+          final outcome = bridge.prompt(2, session: 'other');
+          await bridge.cancel();
+          await _settle();
+          bridge.gap = true;
+          await bridge.breakLink();
+          expect(_fate(await outcome), _neverArrived);
+          expect(bridge.got, [1, 'session/cancel']);
+        },
+      );
+
+      test('nothing goes out again when the bridge gives no count', () async {
+        final bridge = await connected(givesCount: false);
+        final running = bridge.prompt(1, session: 'other');
+        await _settle();
+        bridge.turns.add('other');
+        bridge.losing = true;
+        final lost = bridge.prompt(2);
+        Object? end;
+        unawaited(lost.then((outcome) => end = outcome));
+        await _settle();
+        await bridge.breakLink();
+        await _settle();
+        // An older bridge names no session, so this may be the turn of either.
+        expect(end, isNull);
+        bridge.turns.clear();
+        bridge.output({
+          'id': 1,
+          'result': {'stopReason': 'end_turn'},
+        });
+        expect(_fate(await lost), _maybeArrived);
+        expect(await running, {'stopReason': 'end_turn'});
+        expect(bridge.got, [1]);
+      });
+
+      test('an answer right behind the news that no turn runs still '
+          'counts', () async {
+        final bridge = await connected(givesCount: false);
+        final outcome = bridge.prompt(1);
+        await _settle();
+        bridge.behindStatus = (channel) => bridge.output({
+          'id': 1,
+          'result': {'stopReason': 'end_turn'},
+        }, to: channel);
+        await bridge.breakLink();
+        expect(await outcome, {'stopReason': 'end_turn'});
+      });
+
+      test('it is handed back when the agent has exited', () async {
+        final bridge = await connected();
+        bridge.losing = true;
+        final outcome = bridge.prompt(1);
+        await _settle();
+        bridge.state = 'exited';
+        await bridge.breakLink();
+        expect(_fate(await outcome), _neverArrived);
+        expect(bridge.got, isEmpty);
+      });
+
+      test('a change to the queue waits behind it', () async {
+        final bridge = await connected();
+        unawaited(bridge.prompt(1));
+        await _settle();
+        bridge.losing = true;
+        unawaited(bridge.prompt(2, session: 'other'));
+        await bridge.cancel();
+        await _settle();
+        // As the chat does as soon as it is connected again.
+        unawaited(
+          bridge.transport.states
+              .firstWhere(
+                (state) =>
+                    state.status == MonkeyMuxAcpTransportStatus.connected,
+              )
+              .then((_) => bridge.transport.sendQueueOp({'op': 'promote'})),
+        );
+        await bridge.breakLink();
+        expect(bridge.got, [1, 2, 'promote', 'session/cancel']);
+      });
+
+      test('large input is confirmed at once, small input is not', () async {
+        final bridge = await connected();
+        unawaited(bridge.prompt(1));
+        await _settle();
+        Iterable<String?> asked() => bridge.channels.last.types.where(
+          (type) => type == 'input' || type == 'status',
+        );
+        expect(asked(), ['input']);
+        bridge.connection
+            .request(
+              'session/prompt',
+              id: 2,
+              noTimeout: true,
+              params: {'sessionId': 'chat', 'prompt': 'x' * 70000},
+            )
+            .ignore();
+        await _settle();
+        expect(asked(), ['input', 'input', 'status']);
+      });
     });
 
     test('an older bridge without the lease keeps the writer error', () async {

@@ -16299,6 +16299,7 @@ class _SessionController {
       sessionId: sessionId,
       content: queued.content,
       onRequestId: (id) => requestId = id,
+      maySendAgain: () => _maySendAgain(queued),
       onSent: () {
         sent = true;
         _hadPromptSubmission = true;
@@ -16420,7 +16421,7 @@ class _SessionController {
         steerAttachment,
         error,
         stackTrace,
-        sent: true,
+        sent: !_neverArrived(error),
         outputAtDispatch: outputAtDispatch,
         outputAtError: getOutputAtError(),
         requestId: getRequestId(),
@@ -16428,6 +16429,29 @@ class _SessionController {
         seq: seq,
       );
     }
+  }
+
+  /// Whether a break in the network took a request before the agent got it.
+  static bool _neverArrived(Object error) =>
+      error is AcpRequestLostException && !error.maybeDelivered;
+
+  /// Whether [queued], which a break in the network took before the agent got
+  /// it, may go out now. The user may have stopped it since, or have given up
+  /// on it and typed the same again.
+  bool _maySendAgain(_QueuedAcpPrompt queued) =>
+      !_disposed &&
+      _state.promptStatus != AcpPromptStatus.cancelling &&
+      !_queuedAgain(queued);
+
+  bool _queuedAgain(_QueuedAcpPrompt queued) {
+    String encode(_QueuedAcpPrompt prompt) =>
+        jsonEncode([for (final block in prompt.content) block.toJson()]);
+    return _promptQueue.any(
+      (later) =>
+          !identical(later, queued) &&
+          later.encodedBytes == queued.encodedBytes &&
+          encode(later) == encode(queued),
+    );
   }
 
   void _handlePromptError(
@@ -16532,11 +16556,23 @@ class _SessionController {
         ? _timelineBuilder.snapshot()
         : _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
     final mapped = _mapPromptError(error);
+    // Typed again since: that copy goes out, so this one is not handed back.
+    final sentTwice = _neverArrived(error) && _queuedAgain(queued);
+    // Nothing the user has to be told: they stopped it or sent it again, or
+    // the chat already says why it is closed.
+    final silent =
+        _neverArrived(error) &&
+        (sentTwice ||
+            detached ||
+            _state.promptStatus == AcpPromptStatus.cancelling);
     if (turn != null) {
       final olderStillInFlight = turn.hasOlderInFlight(seq);
       final recordTurnError =
-          !preAdmission ||
-          (!olderStillInFlight && !turn.detachedOrigin && !turn.hasOutcome);
+          !silent &&
+          (!preAdmission ||
+              (!olderStillInFlight &&
+                  !turn.detachedOrigin &&
+                  !turn.hasOutcome));
       if (recordTurnError) {
         turn.recordError(seq, mapped);
       }
@@ -16571,7 +16607,7 @@ class _SessionController {
           promptStatus: AcpPromptStatus.idle,
           activeModel: rollbackModel ? modelChange.previousModel : null,
           clearActiveModel: rollbackModel && modelChange.previousModel == null,
-          error: mapped,
+          error: silent ? null : mapped,
           timeline: rolledBackTimeline,
         ),
         syncActiveModel: !rollbackModel,
@@ -16579,7 +16615,9 @@ class _SessionController {
     }
     if (!queued.completer.isCompleted) {
       queued.completer.completeError(
-        !sent
+        sentTwice
+            ? const AcpQueuedPromptCancelledException()
+            : !sent
             ? const AcpPromptNotSentException()
             : midTurn
             ? AcpPromptFailedMidTurnException(error)
@@ -16727,6 +16765,7 @@ class _SessionController {
           fallbackToInterrupt = true;
           outcome = AcpSteeringOutcome.declined;
         } else if (!sent ||
+            _neverArrived(error) ||
             (error is AcpRemoteException &&
                 error is! AcpRequestCancelledException)) {
           outcome = AcpSteeringOutcome.declined;
@@ -16885,6 +16924,7 @@ class _SessionController {
         sessionId: sessionId,
         content: queued.content,
         idempotencyKey: queued.idempotencyKey,
+        maySendAgain: () => _maySendAgain(queued),
         onSent: () {
           sent = true;
           _hadPromptSubmission = true;
@@ -16964,6 +17004,7 @@ class _SessionController {
       return outcome;
     } on Object catch (error, stack) {
       if (!sent ||
+          _neverArrived(error) ||
           (error is AcpRemoteException &&
               error is! AcpRequestCancelledException)) {
         return AcpSteeringOutcome.declined;
@@ -17562,6 +17603,7 @@ class _SessionController {
                 ? queued.idempotencyKey
                 : null,
             onRequestId: (id) => requestId = id,
+            maySendAgain: () => _maySendAgain(queued),
             onSent: () {
               sent = true;
               _hadPromptSubmission = true;
@@ -17705,6 +17747,7 @@ class _SessionController {
             }
           }
         } on Object catch (error, stackTrace) {
+          if (_neverArrived(error)) sent = false;
           _writingOwnPrompt = false;
           if (identical(_pendingV2Turn, v2Turn)) {
             _pendingV2Turn = null;
@@ -20298,6 +20341,12 @@ class _SessionController {
       kind: AcpSessionErrorKind.transport,
       message: 'The agent connection closed.',
       retryable: true,
+    ),
+    AcpRequestLostException(:final maybeDelivered) => AcpSessionError(
+      kind: AcpSessionErrorKind.transport,
+      message: maybeDelivered
+          ? 'The connection dropped before the agent answered.'
+          : 'The connection dropped before your message reached the agent.',
     ),
     MonkeyMuxAcpBridgeException() => _manager._mapBridgeError(error),
     _ => const AcpSessionError(
