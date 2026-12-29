@@ -109,9 +109,9 @@ class LinkedArtifactFloatingBar extends StatelessWidget {
 
     return Padding(
       key: barKey ?? const ValueKey('linked-artifact-floating-bar'),
-      padding: EdgeInsets.fromLTRB(horizontalPadding, 2, horizontalPadding, 2),
+      padding: const EdgeInsets.only(top: 2),
       child: Align(
-        alignment: AlignmentDirectional.centerStart,
+        alignment: AlignmentDirectional.topStart,
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -119,6 +119,12 @@ class LinkedArtifactFloatingBar extends StatelessWidget {
               child: ScrollEdgeFade(
                 child: SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
+                  padding: EdgeInsetsDirectional.fromSTEB(
+                    horizontalPadding,
+                    2,
+                    onToggleCollapsed != null ? 4 : horizontalPadding,
+                    6,
+                  ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -146,8 +152,15 @@ class LinkedArtifactFloatingBar extends StatelessWidget {
               ),
             ),
             if (onToggleCollapsed != null) ...[
-              const SizedBox(width: 6),
-              _CollapseFloatingBarButton(onTap: onToggleCollapsed!),
+              Padding(
+                padding: EdgeInsetsDirectional.fromSTEB(
+                  2,
+                  2,
+                  horizontalPadding,
+                  6,
+                ),
+                child: _CollapseFloatingBarButton(onTap: onToggleCollapsed!),
+              ),
             ],
           ],
         ),
@@ -270,8 +283,7 @@ class _LinkedArtifactFloatingChip extends StatelessWidget {
     final statusText = _secondaryStatusLabel;
     final useMono = _usesMonoPrimary;
 
-    final capsule = AcpFloatingSurface(
-      borderRadius: BorderRadius.circular(999),
+    final capsule = _FloatingArtifactCapsule(
       child: InkWell(
         key: chipKey,
         onTap: _handleTap,
@@ -376,8 +388,7 @@ class _OverflowFloatingChip extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final fill = resolveAcpFloatingSurfaceColor(scheme);
     final muted = legibleColor(scheme.onSurfaceVariant, background: fill);
-    final capsule = AcpFloatingSurface(
-      borderRadius: BorderRadius.circular(999),
+    final capsule = _FloatingArtifactCapsule(
       child: InkWell(
         key: const ValueKey('linked-artifact-floating-more'),
         onTap: onTap,
@@ -440,8 +451,7 @@ class _CollapseFloatingBarButton extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final fill = resolveAcpFloatingSurfaceColor(scheme);
     final muted = legibleColor(scheme.onSurfaceVariant, background: fill);
-    final capsule = AcpFloatingSurface(
-      borderRadius: BorderRadius.circular(999),
+    final capsule = _FloatingArtifactCapsule(
       child: InkWell(
         key: const ValueKey('linked-artifact-floating-collapse'),
         onTap: onTap,
@@ -496,8 +506,7 @@ class _CollapsedFloatingArtifactToggle extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final fill = resolveAcpFloatingSurfaceColor(scheme);
     final muted = legibleColor(scheme.onSurfaceVariant, background: fill);
-    final capsule = AcpFloatingSurface(
-      borderRadius: BorderRadius.circular(999),
+    final capsule = _FloatingArtifactCapsule(
       child: InkWell(
         key: const ValueKey('linked-artifact-floating-expand'),
         onTap: onTap,
@@ -555,6 +564,46 @@ class _CollapsedFloatingArtifactToggle extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Elevated floating capsule shell matching MonkeySSH's top-floating unread
+/// digest pill so linked artifacts clearly lift off content scrolling directly
+/// behind them in both dark and light themes.
+class _FloatingArtifactCapsule extends StatelessWidget {
+  const _FloatingArtifactCapsule({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final isDark = scheme.brightness == Brightness.dark;
+    final fill = resolveAcpFloatingSurfaceColor(scheme);
+    final border = resolveAcpFloatingBorderColor(scheme);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: fill,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: border),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.42 : 0.10),
+            blurRadius: isDark ? 10 : 8,
+            offset: Offset(0, isDark ? 3 : 2),
+          ),
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.24 : 0.05),
+            blurRadius: 2,
+            offset: const Offset(0, 1),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(999),
+        child: Material(type: MaterialType.transparency, child: child),
       ),
     );
   }

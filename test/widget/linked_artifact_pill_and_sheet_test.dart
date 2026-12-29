@@ -350,6 +350,55 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.text('#482'), findsOneWidget);
     });
+
+    testWidgets(
+      'floats over content without blocking taps in the open space beside pills',
+      (tester) async {
+        var backgroundTapped = 0;
+        await tester.pumpWidget(
+          _wrap(
+            SizedBox(
+              width: 390,
+              height: 200,
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: Align(
+                      alignment: Alignment.topRight,
+                      child: SizedBox(
+                        width: 120,
+                        height: 44,
+                        child: GestureDetector(
+                          key: const ValueKey('behind-floating-bar-target'),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => backgroundTapped++,
+                          child: const SizedBox.expand(),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    top: 4,
+                    left: 0,
+                    right: 0,
+                    child: LinkedArtifactFloatingBar(
+                      artifacts: const [_openPr],
+                      onOpenSheet: () {},
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(
+          find.byKey(const ValueKey('behind-floating-bar-target')),
+        );
+        await tester.pump();
+        expect(backgroundTapped, 1);
+      },
+    );
   });
 
   group('LinkedArtifactsSheet', () {
