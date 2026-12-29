@@ -259,6 +259,31 @@ void main() {
       expect(host.notifyAgentAttention, isTrue);
     });
 
+    testWidgets('a host closed during its Undo is let go off screen', (
+      tester,
+    ) async {
+      await _pump(tester, const NotificationsSettingsBody(), labels: labels);
+      await show(tester, 'Host 1', 100);
+      await tester.tap(find.text('Host 1'));
+      await tester.pumpAndSettle();
+      await show(tester, 'Off', 50);
+      await tester.tap(find.text('Off'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Undo'));
+      await tester.pumpAndSettle();
+      final title = find.ancestor(
+        of: find.text('Host 1', skipOffstage: false),
+        matching: find.byType(ListTile, skipOffstage: false),
+      );
+      await tester.tap(find.text('Undo'));
+      tester.widget<ListTile>(title.first).onTap!();
+      await tester.pumpAndSettle();
+      expect(find.text('Undo', skipOffstage: false), findsNothing);
+
+      await show(tester, 'Host 100', 600);
+      expect(find.text('Host 1', skipOffstage: false), findsNothing);
+    });
+
     testWidgets('search shows the first hosts under their header', (
       tester,
     ) async {
@@ -279,24 +304,36 @@ void main() {
       expect(built(), inInclusiveRange(1, 30));
     });
 
-    testWidgets('a screen reader hears how long the list is', (tester) async {
-      final semantics = tester.ensureSemantics();
-      await _pump(tester, const NotificationsSettingsBody(), labels: labels);
-      SemanticsData list() => find.semantics
-          .byPredicate(
-            (node) => node.getSemanticsData().scrollChildCount != null,
-          )
-          .evaluate()
-          .single
-          .getSemanticsData();
-      final groups = list().scrollChildCount! - labels.length;
-      expect(groups, isPositive);
-      await show(tester, 'Host 100', 600);
-      final first = tester.getSemantics(find.text('Host 100'));
-      expect(first.label, contains('Host 100'));
-      expect(list().scrollIndex, inInclusiveRange(groups + 80, groups + 100));
-      semantics.dispose();
-    });
+    for (final target in [null, SettingsControl.hostAlerts]) {
+      testWidgets('a screen reader hears where it is in the list '
+          '(${target == null ? "menu" : "search"})', (tester) async {
+        final semantics = tester.ensureSemantics();
+        await _pump(
+          tester,
+          SettingsSelection(
+            target: target,
+            child: const NotificationsSettingsBody(),
+          ),
+          labels: labels,
+        );
+        SemanticsData list() => find.semantics
+            .byPredicate(
+              (node) => node.getSemanticsData().scrollChildCount != null,
+            )
+            .evaluate()
+            .single
+            .getSemanticsData();
+        final groups = list().scrollChildCount! - labels.length;
+        expect(groups, isPositive);
+        await show(tester, 'in-session alerts', -200);
+        await tester.drag(find.byType(Scrollable).first, const Offset(0, 500));
+        await tester.pumpAndSettle();
+        expect(list().scrollIndex, 0);
+        await show(tester, 'Host 100', 600);
+        expect(list().scrollIndex, inInclusiveRange(groups + 80, groups + 100));
+        semantics.dispose();
+      });
+    }
   });
 
   testWidgets('a long card looks the same as a short one', (tester) async {

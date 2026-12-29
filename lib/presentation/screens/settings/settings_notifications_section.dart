@@ -327,6 +327,8 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile>
     } else if (_undo != null && previous.preset != applied.preset) {
       setState(() => _undo = null);
     }
+    // The host may have been closed while this was being saved.
+    updateKeepAlive();
   }
 
   void _showError(BuildContext context, String setting) {

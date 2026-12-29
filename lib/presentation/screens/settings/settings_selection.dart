@@ -197,7 +197,10 @@ class SettingsDetailList extends StatelessWidget {
                 ? SliverToBoxAdapter(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: children,
+                      children: [
+                        for (final (index, group) in children.indexed)
+                          IndexedSemantics(index: index, child: group),
+                      ],
                     ),
                   )
                 : SliverList.list(children: children),
