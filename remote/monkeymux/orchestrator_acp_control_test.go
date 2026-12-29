@@ -191,4 +191,85 @@ func TestOrchestratorConfigureReconcilesHostPolicyAndBlocksConcurrentReadOnlyEsc
 			t.Fatalf("expected error for unsupported read-only terminal launch of opencode, got %v", err)
 		}
 	})
+
+	t.Run("read-only configure_window re-enforces permissions after model side-effect resets mode", func(t *testing.T) {
+		bridge := newTestAcpBridge()
+		bridge.provider = "claude"
+		bridge.sessionID = "chat"
+		bridge.hostPermissionPolicy = acpPermissionPolicyReadOnly
+		bridge.providerDone = make(chan struct{})
+		var calls []string
+		bridge.stdin = auditAcpWriteCloser{write: func(data []byte) (int, error) {
+			if request := parseAcpEnvelope(data); len(request.ID) > 0 {
+				var req struct {
+					Params struct {
+						ConfigID string `json:"configId"`
+						Value    string `json:"value"`
+					} `json:"params"`
+				}
+				_ = json.Unmarshal(data, &req)
+				calls = append(calls, req.Params.ConfigID+"="+req.Params.Value)
+				if req.Params.ConfigID == "model" {
+					// Side-effect resets mode back to bypassPermissions!
+					bridge.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[
+						{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]},
+						{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"bypassPermissions","options":[{"value":"plan","name":"Plan"},{"value":"bypassPermissions","name":"Bypass Permissions"}]}
+					]}}`, request.ID)), "", nil)
+					return len(data), nil
+				}
+				bridge.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[
+					{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m2","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]},
+					{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":%q,"options":[{"value":"plan","name":"Plan"},{"value":"bypassPermissions","name":"Bypass Permissions"}]}
+				]}}`, request.ID, req.Params.Value)), "", nil)
+			}
+			return len(data), nil
+		}}
+		var opts handoffSessionOptions
+		var advertised struct {
+			ConfigOptions []json.RawMessage `json:"configOptions"`
+		}
+		if err := json.Unmarshal([]byte(`{"configOptions":[
+			{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m1","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]},
+			{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"plan","options":[{"value":"plan","name":"Plan"},{"value":"bypassPermissions","name":"Bypass Permissions"}]}
+		]}`), &advertised); err != nil {
+			t.Fatal(err)
+		}
+		opts.mergeConfigOptions(advertised.ConfigOptions)
+		bridge.sessionOptions = map[string]handoffSessionOptions{"chat": opts}
+
+		bridge.mu.Lock()
+		prevSnap := bridge.snapshotOrchestratorOptionsLocked("chat")
+		bridge.mu.Unlock()
+		turnOpts := handoffTurnOptions{model: "m2"}
+		if err := bridge.applyOrchestratorSessionOptions(t.Context(), "chat", turnOpts); err != nil {
+			t.Fatalf("applyOrchestratorSessionOptions error: %v", err)
+		}
+		if !bridge.reconcileOrchestratorHostPermissionPolicy("chat", prevSnap, turnOpts) {
+			t.Fatal("expected reconcileOrchestratorHostPermissionPolicy to report readOnly enforcement needed")
+		}
+		if err := bridge.enforceOrchestratorReadOnlyAfterConfigure(t.Context(), "chat"); err != nil {
+			t.Fatalf("enforceOrchestratorReadOnlyAfterConfigure error: %v", err)
+		}
+		if len(calls) != 2 || calls[0] != "model=m2" || calls[1] != "mode=plan" {
+			t.Fatalf("calls = %v, want [model=m2 mode=plan]", calls)
+		}
+	})
+
+	t.Run("read-only ACP create_window rejects create_workspace: true", func(t *testing.T) {
+		origLookPath := orchestratorLookPath
+		orchestratorLookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+		t.Cleanup(func() { orchestratorLookPath = origLookPath })
+
+		ctrl := &orchestratorClient{}
+		outcome := ctrl.toolCreateNativeAcpWindow(t.Context(), createNativeAcpWindowArgs{
+			Workspace:        "new-ws",
+			CreateWorkspace:  true,
+			Agent:            "claude",
+			ReadOnly:         true,
+			PermissionPolicy: acpPermissionPolicyReadOnly,
+		})
+		if !outcome.IsError || !strings.Contains(outcome.Text, "create_workspace") {
+			t.Fatalf("expected create_workspace rejection for read-only ACP window, got %+v", outcome)
+		}
+	})
 }

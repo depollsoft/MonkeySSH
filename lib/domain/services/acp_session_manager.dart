@@ -18137,6 +18137,7 @@ class _SessionController {
           configId: option.id,
           value: desired,
           remember: false,
+          fromUserAction: false,
         );
       } on Object catch (error) {
         _diagnostics.warning(
@@ -18165,7 +18166,7 @@ class _SessionController {
         final desiredMode = selectAcpPermissionModeId(modeState, targetPolicy);
         if (desiredMode != null && desiredMode != modeState.currentModeId) {
           try {
-            await setMode(desiredMode, remember: false);
+            await setMode(desiredMode, remember: false, fromUserAction: false);
           } on Object catch (error) {
             _diagnostics.warning(
               'acp.permissions',
@@ -18196,6 +18197,7 @@ class _SessionController {
     required String configId,
     required Object value,
     bool remember = true,
+    bool fromUserAction = true,
   }) async {
     _sessionSetupChangeCount++;
     final configSeqBefore = _configOptionUpdateCount;
@@ -18285,7 +18287,7 @@ class _SessionController {
       modeState: _state.modeState,
       previousModePolicy: previousModePolicy,
       isExplicitOrLiveChange: true,
-      fromUserAction: changedPermissionControl,
+      fromUserAction: fromUserAction && changedPermissionControl,
     );
     if (remember &&
         _shouldRememberConfigOption(configId, value, validationOptions)) {
@@ -19222,7 +19224,11 @@ class _SessionController {
     }
   }
 
-  Future<void> setMode(String modeId, {bool remember = true}) async {
+  Future<void> setMode(
+    String modeId, {
+    bool remember = true,
+    bool fromUserAction = true,
+  }) async {
     _sessionSetupChangeCount++;
     final modeSeqBefore = _currentModeUpdateCount;
     final previousModePolicy = inferAcpModePermissionPolicy(
@@ -19257,7 +19263,7 @@ class _SessionController {
       modeState: _state.modeState,
       previousModePolicy: previousModePolicy,
       isExplicitOrLiveChange: true,
-      fromUserAction: changedPermissionMode,
+      fromUserAction: fromUserAction && changedPermissionMode,
     );
     if (remember &&
         (!hasAuthoritativeModeUpdate ||

@@ -3330,6 +3330,68 @@ void main() {
       final downgradedMode =
           modeDowngradeState.configOptions.single as AcpSelectConfigOption;
       expect(downgradedMode.currentValue, 'default');
+
+      // 14. Internal downgrade during setPermissionPolicy(readOnly) downgrades
+      //     dedicated approval_policy=yolo to ask without lifting the readOnly
+      //     session cap back to Ask.
+      final roDowngradeCalls = <String>[];
+      final roDowngradeConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          var current = <Map<String, Object?>>[
+            {
+              'id': 'approval_policy',
+              'name': 'Approval',
+              'category': 'permissions',
+              'type': 'select',
+              'currentValue': 'yolo',
+              'options': [
+                {'value': 'ask', 'name': 'Ask'},
+                {'value': 'yolo', 'name': 'YOLO'},
+              ],
+            },
+          ];
+          return FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'ro-down-1',
+                  'configOptions': current,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                final cid = params['configId']! as String;
+                final val = params['value']!;
+                roDowngradeCalls.add('$cid=$val');
+                current = _applyOptionChange(current, cid, val);
+                transport.reply(id, {'configOptions': current});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final roDowngradeManager = buildManager(roDowngradeConnector);
+      final roDowngradeLaunch = await roDowngradeManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      expect(roDowngradeLaunch, isA<AcpSessionLaunchStarted>());
+      final roDowngradeKey = (roDowngradeLaunch as AcpSessionLaunchStarted).key;
+      await roDowngradeManager.setPermissionPolicy(
+        roDowngradeKey,
+        AcpPermissionPolicy.readOnly,
+      );
+      expect(roDowngradeCalls, ['approval_policy=ask']);
+      final roDowngradeState = roDowngradeManager.state.byKeyValue(
+        roDowngradeKey.value,
+      )!;
+      expect(roDowngradeState.permissionPolicy, AcpPermissionPolicy.readOnly);
     });
   });
 }

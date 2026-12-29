@@ -1923,6 +1923,9 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 
 	workspaceCreated := false
 	if args.CreateWorkspace && args.Workspace != "" {
+		if args.ReadOnly {
+			return orchestratorErrorOutcome("cannot use `create_workspace: true` with a read-only ACP launch because creating a new workspace starts a writable shell")
+		}
 		created, _, _, createErr := c.createSessionWithInitialWindow(
 			ctx,
 			args.Workspace,

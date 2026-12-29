@@ -484,13 +484,15 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 // reconcileOrchestratorHostPermissionPolicy aligns the bridge's host
 // permission policy and live handoff children after configure_window changes a
 // permission-bearing provider option or mode, preserving explicit readOnly caps.
+// Returns true when the session is capped at readOnly and requires post-RPC
+// read-only provider re-enforcement.
 // Acquires policySyncMu before deriving and committing host policy, matching
 // handleHandoffClientMessage's lock order (policySyncMu -> b.mu -> handoff.mu).
 func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 	sessionID string,
 	prevSnap *orchestratorAcpOptionsSnapshot,
 	opts handoffTurnOptions,
-) {
+) bool {
 	handoff := b.ensureHandoffState()
 	handoff.policySyncMu.Lock()
 	defer handoff.policySyncMu.Unlock()
@@ -499,12 +501,12 @@ func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 	currentHostPolicy := b.hostPermissionPolicyForSessionLocked(sessionID)
 	if currentHostPolicy == acpPermissionPolicyReadOnly {
 		b.mu.Unlock()
-		return
+		return true
 	}
 	afterSnap := b.snapshotOrchestratorOptionsLocked(sessionID)
 	if afterSnap == nil {
 		b.mu.Unlock()
-		return
+		return false
 	}
 	afterOpts := orchestratorSnapshotToHandoffOptions(afterSnap)
 	prevOpts := orchestratorSnapshotToHandoffOptions(prevSnap)
@@ -525,7 +527,7 @@ func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 	}
 	if !touchedPermissionControl {
 		b.mu.Unlock()
-		return
+		return false
 	}
 
 	afterDedicated, afterMode := inferOrchestratorSnapshotPolicies(afterSnap)
@@ -550,7 +552,7 @@ func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 	}
 	if reconciled == "" || reconciled == currentHostPolicy {
 		b.mu.Unlock()
-		return
+		return false
 	}
 
 	isYolo := reconciled == acpPermissionPolicyYolo
@@ -600,6 +602,19 @@ func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 
 	b.flushHostPermissionDenials(denials, resolvedIDs)
 	handoff.syncChildPermissionsAtGen(b, syncSession, reconciled, gen)
+	return false
+}
+
+// enforceOrchestratorReadOnlyAfterConfigure re-applies and validates read-only
+// provider controls after configure_window completes on a read-only session
+// (catching any model/config side-effect that reset a permission control to a
+// writable or YOLO state), stopping the provider if reconciliation fails.
+func (b *acpBridge) enforceOrchestratorReadOnlyAfterConfigure(ctx context.Context, sessionID string) error {
+	if err := b.applyOrchestratorInheritedPermissions(ctx, sessionID, acpPermissionPolicyReadOnly, handoffTurnOptions{}); err != nil {
+		b.stop()
+		return fmt.Errorf("read-only permission controls could not be reconciled after configure; stopped provider: %w", err)
+	}
+	return nil
 }
 
 func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message acpWireMessage) {
@@ -687,7 +702,16 @@ func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message ac
 		})
 		return
 	}
-	b.reconcileOrchestratorHostPermissionPolicy(sessionID, prevSnap, opts)
+	if b.reconcileOrchestratorHostPermissionPolicy(sessionID, prevSnap, opts) {
+		if err := b.enforceOrchestratorReadOnlyAfterConfigure(ctx, sessionID); err != nil {
+			_ = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    "error",
+				Error:   err.Error(),
+			})
+			return
+		}
+	}
 	b.mu.Lock()
 	snap := b.snapshotOrchestratorOptionsLocked(sessionID)
 	b.mu.Unlock()

@@ -1503,19 +1503,23 @@ func (s *handoffBridgeState) driveTurn(
 				return handoffTaskFailed, timeoutMessage("")
 			}
 			var problem string
+			reconcileFailed := false
 			if opts.hasOptionSwitches() {
 				problem = s.applyHandoffTurnOptions(ctx, task, child, label, session, isV2, opts)
 			}
-			if problem == "" && needsPermissionSync {
-				problem = s.applyHandoffInheritedPermissions(ctx, task, child, label, session, isV2, opts)
+			if problem == "" && (needsPermissionSync || opts.hasOptionSwitches()) {
+				if problem = s.applyHandoffInheritedPermissions(ctx, task, child, label, session, isV2, opts); problem != "" {
+					reconcileFailed = true
+				}
 			}
 			setupErr := ctx.Err()
 			cleanup()
 			if problem != "" {
 				if isStopped() {
-					if setupErr != nil {
-						// A cancelled option switch may still be running remotely;
-						// stop the child so a follow-up retry cannot overlap it.
+					if setupErr != nil || reconcileFailed {
+						// A cancelled option switch or failed permission
+						// reconciliation may leave the provider in an unsafe
+						// state; stop the child so retries cannot reuse it.
 						child.stop()
 					}
 					return handoffTaskCancelled, "It was stopped before it started."
@@ -1526,10 +1530,10 @@ func (s *handoffBridgeState) driveTurn(
 					child.stop()
 					return handoffTaskFailed, timeoutMessage("")
 				}
-				if setupErr != nil {
-					// Stop the child when the built-in setup timeout or bridge
-					// shutdown interrupted the switch while keeping ordinary
-					// validation or agent-reported errors reusable.
+				if setupErr != nil || reconcileFailed {
+					// Stop the child when setup timed out, bridge shut down, or
+					// post-switch permission reconciliation failed so a later
+					// task_send cannot reuse an unreconciled provider.
 					child.stop()
 				}
 				return handoffTaskFailed, problem
