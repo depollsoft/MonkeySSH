@@ -496,8 +496,10 @@ String _sanitizeHandoffBody(String text) => text
 String _clipUtf8Bytes(String text, int maxBytes) {
   final bytes = utf8.encode(text);
   if (bytes.length <= maxBytes) return text;
-  final headBytes = (maxBytes * 2) ~/ 3;
-  final tailBytes = maxBytes ~/ 3;
+  String notice(int chars) => '\n[... $chars characters left out ...]\n';
+  final room = math.max(0, maxBytes - utf8.encode(notice(text.length)).length);
+  final headBytes = (room * 2) ~/ 3;
+  final tailBytes = room ~/ 3;
 
   var headEnd = 0;
   var acc = 0;
@@ -523,8 +525,8 @@ String _clipUtf8Bytes(String text, int maxBytes) {
   }
   if (tailStart <= headEnd) return text;
   final omittedChars = text.substring(headEnd, tailStart).runes.length;
-  return '${text.substring(0, headEnd)}\n'
-      '[... $omittedChars characters left out ...]\n'
+  return '${text.substring(0, headEnd)}'
+      '${notice(omittedChars)}'
       '${text.substring(tailStart)}';
 }
 
@@ -998,10 +1000,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
           ? lastOf(AcpHandoffItemKind.agent)
           : items.lastIndexWhere((item) => !_saysMissing(item)),
     );
-    final clipped = _clipUtf8Bytes(
-      formatted[fallbackIndex],
-      math.max(256, remaining - 2),
-    );
+    final clipped = _clipUtf8Bytes(formatted[fallbackIndex], remaining - 2);
+    if (utf8.encode(clipped).length > remaining - 2) return null;
     formatted[fallbackIndex] = clipped;
     chosen[fallbackIndex] = true;
   }

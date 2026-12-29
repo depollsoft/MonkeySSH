@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
@@ -343,6 +345,44 @@ void main() {
         ),
         isNull,
       );
+    });
+
+    test('keeps a shortened message within the limit', () {
+      final builder = AcpTimelineBuilder();
+      for (final (id, kind, text) in [
+        ('u', 'user_message_chunk', 'é' * 35 * 1024),
+        ('a', 'agent_message_chunk', '🙂é.' * 10 * 1024),
+      ]) {
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': kind,
+            'messageId': id,
+            'content': {'type': 'text', 'text': text},
+          }),
+        );
+      }
+      final timeline = builder.snapshot();
+      for (final missingBefore in [null, timeline.entries.first.order]) {
+        String? note(int budgetBytes) => buildAcpHandoffContext(
+          timeline: timeline,
+          sourceAgentLabel: 'Claude Code',
+          missingBefore: missingBefore,
+          budgetBytes: budgetBytes,
+        )?.note;
+
+        expect(note(100), isNull);
+        for (final budget in [
+          for (var i = 300; i < 1000; i += 7) i,
+          kAcpHandoffContextBudgetBytes,
+        ]) {
+          final bytes = utf8.encode(note(budget) ?? '').length;
+          expect(bytes, lessThanOrEqualTo(budget));
+          if (budget == kAcpHandoffContextBudgetBytes) {
+            expect(bytes, greaterThan(budget - 32));
+          }
+        }
+        expect(note(1000), contains('characters left out'));
+      }
     });
 
     test('flattens large prior handoffs into separately budgeted items on multi-hop switch', () {
