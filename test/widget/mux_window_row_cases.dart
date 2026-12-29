@@ -1,0 +1,462 @@
+// ignore_for_file: public_member_api_docs
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/models/connection_attention.dart';
+import 'package:monkeyssh/domain/models/terminal_chat_bridge.dart';
+import 'package:monkeyssh/domain/models/terminal_program_status.dart';
+import 'package:monkeyssh/domain/models/terminal_progress.dart';
+import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/presentation/widgets/connection_window_status.dart';
+import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
+import 'package:monkeyssh/presentation/widgets/tmux_window_status_badge.dart';
+
+import '../support/fake_acp_session_manager.dart';
+
+TmuxWindow _win({
+  int index = 3,
+  String title = 'build',
+  String command = 'zsh',
+  bool isPinned = false,
+  String? flags,
+  TerminalProgress? progress,
+  TerminalProgramStatus? status,
+  int? lastActivity,
+}) => TmuxWindow(
+  index: index,
+  id: '@3',
+  name: 'shell',
+  isActive: false,
+  isPinned: isPinned,
+  flags: flags,
+  currentCommand: command,
+  paneTitle: title,
+  terminalProgress: progress,
+  programStatus: status,
+  lastActivityEpochSeconds: lastActivity,
+);
+
+const _progress = TerminalProgress(
+  state: TerminalProgressState.normal,
+  percentage: 40,
+);
+
+int get _now => DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+const _nativeWindow = TmuxWindow(
+  index: 3,
+  id: '@3',
+  name: 'chat',
+  isActive: false,
+  nativeAcpBridgeId: 'bridge',
+  nativeAcpProviderId: 'copilot',
+);
+
+const _promote = TerminalPromoteEligibility.eligible(
+  tool: AgentLaunchTool.codex,
+  sessionId: 's',
+  builtinProviderId: 'codex',
+);
+
+const _demote = TerminalDemoteEligibility.disabled(disabledReason: 'busy');
+
+MuxWindowPresentation _shows(
+  TmuxWindow window, {
+  bool isActive = false,
+  String? folder,
+  String? recentTitle,
+  String? displayTitle,
+  bool showProgress = true,
+}) => MuxWindowPresentation.window(
+  window,
+  isActive: isActive,
+  folder: folder,
+  fallbackTitle: recentTitle,
+  displayTitle: displayTitle,
+  showProgress: showProgress,
+);
+
+MuxWindowRow _row({
+  MuxWindowPresentation? shows,
+  ConnectionWindowEntry? connectionEntry,
+  bool inBar = true,
+  bool comfortable = false,
+  bool arranging = false,
+  bool canEditLayout = true,
+  int? reorderIndex,
+  int partitionPosition = 2,
+  int partitionLength = 5,
+  bool canMoveEarlier = true,
+  bool canMoveLater = true,
+  bool canPin = true,
+  TerminalPromoteEligibility promote =
+      const TerminalPromoteEligibility.hidden(),
+  TerminalDemoteEligibility demote = const TerminalDemoteEligibility.hidden(),
+  void Function(String call)? log,
+}) => MuxWindowRow(
+  presentation: shows ?? _shows(_win()),
+  connectionEntry: connectionEntry,
+  inBar: inBar,
+  comfortable: comfortable,
+  arranging: arranging,
+  canEditLayout: canEditLayout,
+  reorderIndex: reorderIndex,
+  partitionPosition: partitionPosition,
+  partitionLength: partitionLength,
+  canMoveEarlier: canMoveEarlier,
+  canMoveLater: canMoveLater,
+  promoteEligibility: promote,
+  demoteEligibility: demote,
+  onTap: () => log?.call('tap'),
+  onClose: () => log?.call('close'),
+  onTogglePin: canPin ? () => log?.call('pin') : null,
+  onMoveEarlier: () => log?.call('earlier'),
+  onMoveLater: () => log?.call('later'),
+  onPromoteToNativeChat: () => log?.call('promote'),
+);
+
+ConnectionWindowEntry _entry({AttentionReason? reason}) =>
+    ConnectionWindowEntry(
+      index: 3,
+      window: _win(),
+      sortKey: AttentionSortKey(index: 3, reason: reason),
+    );
+
+/// Every widget below the row with what it shows and the space it takes.
+List<String> _look(WidgetTester tester) {
+  final look = <String>[];
+  void visit(Element element) {
+    final object = element is RenderObjectElement ? element.renderObject : null;
+    final size = object is RenderBox && object.hasSize ? object.size : null;
+    final widget = element.widget;
+    final actions = widget is Semantics
+        ? widget.properties.customSemanticsActions?.keys.map(
+            (action) => action.label,
+          )
+        : null;
+    look.add(
+      '${widget.toStringShallow()} $size $actions'.replaceAll(
+        RegExp('#[0-9a-f]{5}'),
+        '#',
+      ),
+    );
+    element.visitChildren(visit);
+  }
+
+  tester.element(find.byType(MuxWindowRow)).visitChildren(visit);
+  return look;
+}
+
+typedef _Surroundings = ({
+  ThemeData theme,
+  double textScale,
+  TextDirection direction,
+  double width,
+});
+
+final _Surroundings _plain = (
+  theme: ThemeData.light(),
+  textScale: 1,
+  direction: TextDirection.ltr,
+  width: 390,
+);
+
+/// Shows [row]. A new [instance] is built from nothing; the same one is
+/// updated in place, as a list does.
+Future<void> _pump(
+  WidgetTester tester,
+  Widget row, {
+  _Surroundings? around,
+  Object instance = 0,
+}) async {
+  final (:theme, :textScale, :direction, :width) = around ?? _plain;
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: theme,
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context)
+            .copyWith(textScaler: TextScaler.linear(textScale)),
+        child: Directionality(textDirection: direction, child: child!),
+      ),
+      home: Scaffold(
+        body: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: width,
+            child: KeyedSubtree(key: ValueKey(instance), child: row),
+          ),
+        ),
+      ),
+    ),
+  );
+  // Let theme, selection and text style changes finish.
+  await tester.pump(const Duration(seconds: 1));
+  await tester.pump(const Duration(seconds: 1));
+}
+
+/// A window that reports each time its title is worked out.
+class WatchedWindow extends TmuxWindow {
+  WatchedWindow(TmuxWindow window, this.onTitle)
+    : super(
+        index: window.index,
+        id: window.id,
+        name: window.name,
+        isActive: window.isActive,
+        currentCommand: window.currentCommand,
+        lastActivityEpochSeconds: window.lastActivityEpochSeconds,
+      );
+
+  final void Function() onTitle;
+
+  @override
+  String? get agentSessionDisplayTitle {
+    onTitle();
+    return super.agentSessionDisplayTitle;
+  }
+}
+
+/// Counts how many of a list's window rows, each with one [T], are built.
+Future<int> countRowBuilds<T extends Widget>(
+  Future<void> Function() change,
+) async {
+  final built = <Element>{};
+  debugOnRebuildDirtyWidget = (element, _) {
+    if (element.widget is T) built.add(element);
+  };
+  try {
+    await change();
+  } finally {
+    debugOnRebuildDirtyWidget = null;
+  }
+  return built.length;
+}
+
+void registerWidgetMuxWindowRowTests() {
+  group('MuxWindowRow', () {
+    final arranged = _row(arranging: true, reorderIndex: 0);
+    final native = _row(shows: _shows(_nativeWindow));
+    final session = fakeAcpSession(title: 'Chat');
+    MuxWindowRow chat({String? title, String? folder}) => _row(
+      shows: MuxWindowPresentation.window(
+        _nativeWindow,
+        session: title == null ? session : fakeAcpSession(title: title),
+        isActive: false,
+        folder: folder,
+      ),
+    );
+    final cases = <String, (MuxWindowRow, MuxWindowRow)>{
+      'title': (_row(), _row(shows: _shows(_win(title: 'test')))),
+      'number': (_row(), _row(shows: _shows(_win(index: 4)))),
+      'agent': (_row(), _row(shows: _shows(_win(command: 'claude')))),
+      'selection': (_row(), _row(shows: _shows(_win(), isActive: true))),
+      'pin': (_row(), _row(shows: _shows(_win(isPinned: true)))),
+      'alert': (_row(), _row(shows: _shows(_win(flags: '!')))),
+      'progress': (_row(), _row(shows: _shows(_win(progress: _progress)))),
+      'choice to show progress': (
+        _row(shows: _shows(_win(progress: _progress))),
+        _row(shows: _shows(_win(progress: _progress), showProgress: false)),
+      ),
+      'substituted title': (
+        _row(),
+        _row(shows: _shows(_win(), displayTitle: 'demo')),
+      ),
+      'program status': (
+        _row(),
+        _row(
+          shows: _shows(
+            _win(
+              status: const TerminalProgramStatus(
+                state: TerminalProgramState.done,
+              ),
+            ),
+          ),
+        ),
+      ),
+      // Later than now, so still recent when the tests before it have run.
+      'last output': (
+        _row(),
+        _row(shows: _shows(_win(lastActivity: _now + 3600))),
+      ),
+      'recent chat title': (
+        native,
+        _row(shows: _shows(_nativeWindow, recentTitle: 'Fix the build')),
+      ),
+      'chat session': (native, chat()),
+      'chat title': (chat(), chat(title: 'Another chat')),
+      'folder': (chat(), chat(folder: 'app')),
+      'chat to open in a terminal': (
+        chat(),
+        _row(
+          shows: MuxWindowPresentation.window(
+            _nativeWindow,
+            session: session,
+            isActive: false,
+          ),
+          canEditLayout: false,
+          demote: _demote,
+        ),
+      ),
+      'terminal to open as a chat': (
+        _row(canEditLayout: false),
+        _row(canEditLayout: false, promote: _promote),
+      ),
+      'connection status': (
+        _row(connectionEntry: _entry()),
+        _row(connectionEntry: _entry(reason: AttentionReason.lowQuota)),
+      ),
+      'connection list': (_row(), _row(connectionEntry: _entry())),
+      'sheet': (_row(), _row(inBar: false)),
+      'comfortable': (_row(), _row(comfortable: true)),
+      'layout editing': (_row(), _row(canEditLayout: false)),
+      'pinning': (
+        arranged,
+        _row(arranging: true, reorderIndex: 0, canPin: false),
+      ),
+      'arranging': (_row(), _row(arranging: true)),
+      'dragging': (_row(arranging: true), arranged),
+      'position': (
+        arranged,
+        _row(arranging: true, reorderIndex: 0, partitionPosition: 3),
+      ),
+      'rows beside it': (
+        arranged,
+        _row(arranging: true, reorderIndex: 0, partitionLength: 6),
+      ),
+      'moving up': (_row(), _row(canMoveEarlier: false)),
+      'moving down': (_row(), _row(canMoveLater: false)),
+    };
+    for (final MapEntry(key: name, value: (before, after)) in cases.entries) {
+      testWidgets('shows a new $name', (tester) async {
+        await _pump(tester, before);
+        final old = _look(tester);
+        await _pump(tester, after);
+        final updated = _look(tester);
+        await _pump(tester, after, instance: 1);
+        expect(updated, _look(tester));
+        expect(updated, isNot(old));
+      });
+    }
+
+    final surroundings = <String, _Surroundings>{
+      'theme': (
+        theme: ThemeData.dark(),
+        textScale: 1,
+        direction: TextDirection.ltr,
+        width: 390,
+      ),
+      'text size': (
+        theme: _plain.theme,
+        textScale: 1.6,
+        direction: TextDirection.ltr,
+        width: 390,
+      ),
+      'reading direction': (
+        theme: _plain.theme,
+        textScale: 1,
+        direction: TextDirection.rtl,
+        width: 390,
+      ),
+      'width': (
+        theme: _plain.theme,
+        textScale: 1,
+        direction: TextDirection.ltr,
+        width: 240,
+      ),
+    };
+    for (final MapEntry(key: name, value: around) in surroundings.entries) {
+      testWidgets('follows a new $name', (tester) async {
+        // The very same row, so only what surrounds it can change its look.
+        final row = _row(shows: _shows(_win(isPinned: true)));
+        await _pump(tester, row);
+        final old = _look(tester);
+        await _pump(tester, row, around: around);
+        final updated = _look(tester);
+        await _pump(tester, row, around: around, instance: 1);
+        expect(updated, _look(tester));
+        expect(updated, isNot(old));
+      });
+    }
+
+    testWidgets('is built only when something it shows changes', (
+      tester,
+    ) async {
+      Future<int> rebuilds(MuxWindowRow row) =>
+          countRowBuilds<ListTile>(() => _pump(tester, row));
+
+      await _pump(tester, _row());
+      // An equal window from a new snapshot, with new callbacks.
+      expect(await rebuilds(_row(shows: _shows(_win()), log: (_) {})), 0);
+      expect(await rebuilds(_row(shows: _shows(_win(title: 'x')))), 1);
+    });
+
+    testWidgets('calls the newest callbacks without being built again', (
+      tester,
+    ) async {
+      final calls = <String>[];
+      await _pump(
+        tester,
+        _row(promote: _promote, log: (call) => calls.add('old $call')),
+      );
+      expect(
+        await countRowBuilds<ListTile>(
+          () => _pump(tester, _row(promote: _promote, log: calls.add)),
+        ),
+        0,
+      );
+
+      await tester.tap(find.text('build'));
+      await tester.tap(find.byIcon(Icons.close));
+      final semantics = tester.widget<Semantics>(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is Semantics &&
+              widget.properties.customSemanticsActions != null,
+        ),
+      );
+      for (final action
+          in semantics.properties.customSemanticsActions!.values) {
+        action();
+      }
+      Focus.of(tester.element(find.text('build'))).requestFocus();
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.longPress(find.text('build'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Open in Native Chat'));
+      await tester.pumpAndSettle();
+      expect(calls, [
+        'tap',
+        'close',
+        'pin',
+        'earlier',
+        'later',
+        'earlier',
+        'later',
+        'promote',
+      ]);
+    });
+
+    testWidgets('keeps its status timer while its list is rebuilt', (
+      tester,
+    ) async {
+      final window = _win(command: 'claude', lastActivity: _now - 5);
+      await _pump(tester, _row(shows: _shows(window)));
+      expect(
+        await countRowBuilds<ListTile>(
+          () => _pump(tester, _row(shows: _shows(window.copyWith()))),
+        ),
+        0,
+      );
+      // It turns idle 16 s after its last output, with no word from the host.
+      final refreshed = await countRowBuilds<TmuxWindowStatusBadge>(
+        () => tester.pump(const Duration(seconds: 12)),
+      );
+      expect(refreshed, 1);
+    });
+  });
+}

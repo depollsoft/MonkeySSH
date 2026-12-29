@@ -41,6 +41,7 @@ import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
+import 'mux_window_row_cases.dart' show WatchedWindow, countRowBuilds;
 
 const _workspace = 'mmux';
 
@@ -54,6 +55,9 @@ class _Sessions extends ActiveSessionsNotifier {
     for (final session in sessions)
       session.connectionId: SshConnectionState.connected,
   };
+
+  void drop(int connectionId) =>
+      state = {...state, connectionId: SshConnectionState.reconnecting};
 
   @override
   ConnectionAttemptStatus? getConnectionAttempt(int hostId) => null;
@@ -77,7 +81,7 @@ class _Sessions extends ActiveSessionsNotifier {
     return ActiveConnection(
       connectionId: connectionId,
       hostId: session.hostId,
-      state: SshConnectionState.connected,
+      state: state[connectionId]!,
       createdAt: DateTime(2026, 1, 1, 0, connectionId),
       config: session.config,
       remoteMuxBackend: RemoteMuxBackend.monkeyMux,
@@ -206,6 +210,7 @@ void registerWidgetHomeScreenAttentionTests() {
     late List<Object?> extras;
     late GoRouter router;
     late Map<int, List<TmuxWindow>> windows;
+    late Map<int, StreamController<TmuxWindowChangeEvent>> windowEvents;
     var hostBPending = 0;
     var listCalls = 0;
     // The host poller uses the first SSH connection. Its newest attachment
@@ -237,6 +242,7 @@ void registerWidgetHomeScreenAttentionTests() {
       extras = [];
       hostBPending = 0;
       listCalls = 0;
+      windowEvents = {};
       windows = {
         7: const [_shell],
         8: const [_shell],
@@ -297,6 +303,7 @@ void registerWidgetHomeScreenAttentionTests() {
             onCancel: () async {},
           );
           addTearDown(controller.close);
+          windowEvents[session.connectionId] = controller;
           return controller.stream;
         });
         when(
@@ -448,6 +455,62 @@ void registerWidgetHomeScreenAttentionTests() {
       await tester.tap(summary);
       await tester.pump();
       expect(viewers.contains(9), listed);
+    });
+
+    testWidgets('a dropped connection leaves the shared workspaces alone', (
+      tester,
+    ) async {
+      await pumpHome(tester);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(HomeScreen)),
+        listen: false,
+      );
+      var changes = 0;
+      container.listen(secondaryMuxAttachmentsProvider, (_, _) => changes++);
+      (container.read(activeSessionsProvider.notifier) as _Sessions).drop(9);
+      await tester.pump();
+      expect(
+        container.read(activeSessionsProvider)[9],
+        SshConnectionState.reconnecting,
+      );
+      expect(changes, 0);
+    });
+
+    testWidgets('a new window title builds only its own row', (tester) async {
+      var titles = 0;
+      windows[7] = [
+        _shell,
+        for (var i = 1; i < 30; i++)
+          WatchedWindow(
+            TmuxWindow(
+              index: i,
+              id: '@${i + 1}',
+              name: 'window $i',
+              isActive: false,
+              currentCommand: 'zsh',
+              lastActivityEpochSeconds: 1700000000 + i,
+            ),
+            () => titles++,
+          ),
+      ];
+      // One connection lists its windows without being asked.
+      await pumpHome(tester, connections: [sessions.first]);
+      expect(find.byType(MuxWindowRow), findsNWidgets(30));
+      expect(titles, isPositive);
+      titles = 0;
+
+      final built = await countRowBuilds<ListTile>(() async {
+        windowEvents[7]!.add(
+          TmuxWindowSnapshotEvent(
+            windows[7]![4].copyWith(paneTitle: 'compile'),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+      });
+      expect(built, 1);
+      expect(find.text('compile'), findsOneWidget);
+      expect(titles, 0, reason: 'other titles are not worked out again');
     });
 
     testWidgets('separate workspaces on one host each keep their windows', (

@@ -12,6 +12,7 @@ import 'device_debug_sheet_cases.dart';
 import 'hosts_screen_cases.dart';
 import 'monkey_terminal_prompt_tap_cases.dart';
 import 'monkey_terminal_view_cases.dart';
+import 'mux_window_row_cases.dart';
 import 'port_forward_browser_socks_cases.dart';
 import 'public_key_share_sheet_cases.dart';
 import 'reorder_helpers_cases.dart';
@@ -32,6 +33,7 @@ void main() {
   registerWidgetHostsScreenTests();
   registerWidgetMonkeyTerminalPromptTapTests();
   registerWidgetMonkeyTerminalViewTests();
+  registerWidgetMuxWindowRowTests();
   registerWidgetPortForwardBrowserSocksTests();
   registerWidgetPublicKeyShareSheetTests();
   registerWidgetReorderHelpersTests();

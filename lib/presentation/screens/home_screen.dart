@@ -5411,7 +5411,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       key: ValueKey(entry.identity),
       inBar: true,
       presentation: presentation,
-      connectionStatus: ConnectionWindowStatusChip(entry: entry),
+      connectionEntry: entry,
       canEditLayout: canEdit,
       onTogglePin: canEdit ? () => unawaited(_togglePin(window)) : null,
       onTap: key == null
