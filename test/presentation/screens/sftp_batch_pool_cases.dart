@@ -1177,6 +1177,13 @@ void registerPresentationScreensSftpBatchPoolTests() {
         'another service may know other members': server()
           ..host.directories.add('/run/systemd/userdb')
           ..host.writeFile('/run/systemd/userdb/io.systemd.Home', const []),
+        'two names differ only in a space at the end': server(
+          passwd: '$u\nu\xa0:x:1001:1001::/:/bin/sh',
+          group: 'u:x:1000:u,u\xa0',
+        ),
+        'another account has the same name': server(
+          passwd: '$u\nv:x:1001:1000::/:/bin/sh\nv:x:1000:2000::/:/bin/sh',
+        ),
         'two names differ only in bytes that are no text': server(
           passwd: 'u\xff:x:1000:1000::/:/bin/sh\nu\xfe:x:1001:1000::/:/bin/sh',
         ),

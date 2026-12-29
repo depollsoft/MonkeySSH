@@ -268,13 +268,17 @@ Future<bool> _isAloneInGroup(
     for (final account in accounts)
       if (int.tryParse(account[2]) == uid) account.first,
   };
+  // A name that is listed twice can also belong to another account.
+  for (final account in accounts) {
+    if (int.tryParse(account[2]) != uid) own.remove(account.first);
+  }
   final entries = groups.where((group) => int.tryParse(group[2]) == gid);
   final members = {
     for (final account in accounts)
       if (int.tryParse(account[3]) == gid) account.first,
     for (final group in entries)
       for (final name in group[3].split(','))
-        if (name.trim().isNotEmpty) name.trim(),
+        if (name.isNotEmpty) name,
   };
   return entries.isNotEmpty && members.isNotEmpty && own.containsAll(members);
 }
