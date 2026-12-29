@@ -558,26 +558,43 @@ func TestNativeSessionTransitionClearsLinkedArtifacts(t *testing.T) {
 	w := &muxWindow{
 		id:                "@1",
 		nativeAcpBridgeID: "bridge-1",
-		linkedArtifacts: []windowLinkedArtifact{{
-			Kind: "pull_request",
-			URL:  "https://github.com/depollsoft/MonkeySSH/pull/482",
-		}},
+		linkedArtifacts: []windowLinkedArtifact{
+			{
+				Kind: "pull_request",
+				URL:  "https://github.com/depollsoft/MonkeySSH/pull/482",
+			},
+			{
+				Kind:      "pull_request",
+				URL:       "https://github.com/depollsoft/MonkeySSH/pull/483",
+				SessionID: "sess-a",
+			},
+			{
+				Kind:      "pull_request",
+				URL:       "https://github.com/depollsoft/MonkeySSH/pull/484",
+				SessionID: "sess-stale",
+			},
+		},
 	}
 
-	// First-time binding (empty -> sess-a) preserves artifacts reported before
-	// the session ID arrived.
+	// First-time binding (empty -> sess-a) preserves unstamped and matching
+	// artifacts while discarding restored artifacts stamped for another session.
 	if !w.setNativeAcpSessionIDLocked("sess-a") {
 		t.Fatal("expected initial session binding to report change")
 	}
-	if len(w.linkedArtifacts) != 1 || w.nativeAcpSessionID != "sess-a" {
-		t.Fatalf("initial bind should keep artifacts: session=%q artifacts=%+v", w.nativeAcpSessionID, w.linkedArtifacts)
+	if w.nativeAcpSessionID != "sess-a" || len(w.linkedArtifacts) != 2 {
+		t.Fatalf("initial bind should keep unstamped + matching artifacts only: session=%q artifacts=%+v", w.nativeAcpSessionID, w.linkedArtifacts)
+	}
+	for _, a := range w.linkedArtifacts {
+		if a.SessionID == "sess-stale" {
+			t.Fatalf("initial bind leaked artifact from another session: %+v", a)
+		}
 	}
 
 	// Same-session update is a no-op.
 	if w.setNativeAcpSessionIDLocked("sess-a") {
 		t.Fatal("expected identical session binding to be a no-op")
 	}
-	if len(w.linkedArtifacts) != 1 {
+	if len(w.linkedArtifacts) != 2 {
 		t.Fatalf("same-session bind dropped artifacts: %+v", w.linkedArtifacts)
 	}
 

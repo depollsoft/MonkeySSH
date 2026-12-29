@@ -10994,6 +10994,22 @@ func (w *muxWindow) setNativeAcpSessionIDLocked(sessionID string) bool {
 	}
 	if w.nativeAcpSessionID != "" {
 		w.linkedArtifacts = nil
+	} else if len(w.linkedArtifacts) > 0 {
+		// Restored windows can carry session-stamped artifacts before the bridge
+		// reports its first session ID. Retain unstamped or matching artifacts
+		// and discard ones stamped for a different conversation.
+		filtered := w.linkedArtifacts[:0]
+		for _, artifact := range w.linkedArtifacts {
+			stamped := strings.TrimSpace(artifact.SessionID)
+			if stamped == "" || stamped == sessionID {
+				filtered = append(filtered, artifact)
+			}
+		}
+		if len(filtered) == 0 {
+			w.linkedArtifacts = nil
+		} else {
+			w.linkedArtifacts = filtered
+		}
 	}
 	w.nativeAcpSessionID = sessionID
 	return true

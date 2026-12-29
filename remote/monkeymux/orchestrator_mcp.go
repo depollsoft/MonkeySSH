@@ -309,10 +309,10 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 			_, _, _, _, _ = s.applySessionWorktrees(scopedKey, livePaths, rev, "")
 			return livePaths, updated, serverID, orderRevision, stateRevision, nil
 		} else if window.nativeAcpSessionID == "" {
-			window.nativeAcpSessionID = scopedSessionID
+			window.setNativeAcpSessionIDLocked(scopedSessionID)
 		}
 	} else if discoveredNativeSessionID != "" && window.nativeAcpBridgeID == bridgeID && window.nativeAcpSessionID == "" {
-		window.nativeAcpSessionID = discoveredNativeSessionID
+		window.setNativeAcpSessionIDLocked(discoveredNativeSessionID)
 	}
 
 	key, hasKey := window.windowSessionKeyLocked()
