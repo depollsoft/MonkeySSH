@@ -853,10 +853,14 @@ func (b *acpBridge) snapshotOrchestratorOptionsLocked(sessionID string) *orchest
 	if len(b.sessionOptions) == 0 {
 		return nil
 	}
-	opts, ok := b.sessionOptions[sessionID]
-	if !ok {
-		opts, ok = b.sessionOptions[b.sessionID]
+	targetSessionID := strings.TrimSpace(sessionID)
+	if targetSessionID == "" {
+		targetSessionID = b.sessionID
 	}
+	if targetSessionID == "" {
+		return nil
+	}
+	opts, ok := b.sessionOptions[targetSessionID]
 	if !ok || !opts.hasAny() {
 		return nil
 	}

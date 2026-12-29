@@ -661,21 +661,19 @@ AcpPermissionPolicy? inferAcpPermissionPolicyFromModeState(
 AcpPermissionPolicy? inferAcpDedicatedPermissionPolicy(
   List<AcpSessionConfigOption> configOptions,
 ) {
-  for (final option in configOptions.whereType<AcpSelectConfigOption>()) {
-    if (isAcpPermissionConfigOption(option)) {
-      if (inferAcpPermissionPolicyFromOption(option) case final inferred?) {
-        return inferred;
-      }
+  AcpPermissionPolicy? highest;
+  for (final option in configOptions) {
+    if (option is! AcpSelectConfigOption && option is! AcpBooleanConfigOption) {
+      continue;
+    }
+    if (!isAcpPermissionConfigOption(option)) continue;
+    final inferred = inferAcpPermissionPolicyFromOption(option);
+    if (inferred != null &&
+        (highest == null || inferred.index > highest.index)) {
+      highest = inferred;
     }
   }
-  for (final option in configOptions.whereType<AcpBooleanConfigOption>()) {
-    if (isAcpPermissionConfigOption(option)) {
-      if (inferAcpPermissionPolicyFromOption(option) case final inferred?) {
-        return inferred;
-      }
-    }
-  }
-  return null;
+  return highest;
 }
 
 /// Infers the active permission policy from a permission-bearing mode option
@@ -684,12 +682,17 @@ AcpPermissionPolicy? inferAcpModePermissionPolicy(
   List<AcpSessionConfigOption> configOptions,
   AcpSessionModeState? modeState,
 ) {
+  AcpPermissionPolicy? highest;
   for (final option in configOptions.whereType<AcpSelectConfigOption>()) {
     if (isAcpPermissionModeOption(option)) {
-      return inferAcpPermissionPolicyFromOption(option);
+      final inferred = inferAcpPermissionPolicyFromOption(option);
+      if (inferred != null &&
+          (highest == null || inferred.index > highest.index)) {
+        highest = inferred;
+      }
     }
   }
-  return inferAcpPermissionPolicyFromModeState(modeState);
+  return highest ?? inferAcpPermissionPolicyFromModeState(modeState);
 }
 
 /// Whether [option] is a sandbox selector offering a read-only choice.

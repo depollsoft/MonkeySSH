@@ -2953,6 +2953,47 @@ void main() {
         final ackApproval =
             ackEmptyState.configOptions.single as AcpSelectConfigOption;
         expect(ackApproval.currentValue, 'ask');
+
+        // 8. Dedicated permission inference takes the highest tier across all
+        //    recognized select and boolean controls instead of letting an
+        //    earlier select option shadow an enabled boolean YOLO toggle.
+        const approvalAsk = AcpSelectConfigOption(
+          id: 'approval_policy',
+          name: 'Approval',
+          category: 'permissions',
+          currentValue: 'ask',
+          options: [
+            AcpConfigValue(value: 'ask', name: 'Ask'),
+            AcpConfigValue(value: 'yolo', name: 'YOLO'),
+          ],
+        );
+        const yoloBoolTrue = AcpBooleanConfigOption(
+          id: 'yolo',
+          name: 'YOLO',
+          category: 'permissions',
+          currentValue: true,
+        );
+        const yoloBoolFalse = AcpBooleanConfigOption(
+          id: 'yolo',
+          name: 'YOLO',
+          category: 'permissions',
+          currentValue: false,
+        );
+        expect(
+          inferAcpDedicatedPermissionPolicy(const [approvalAsk, yoloBoolTrue]),
+          AcpPermissionPolicy.yolo,
+        );
+        expect(
+          effectiveAcpPermissionPolicy(
+            localPolicy: AcpPermissionPolicy.ask,
+            configOptions: const [approvalAsk, yoloBoolTrue],
+          ),
+          AcpPermissionPolicy.yolo,
+        );
+        expect(
+          inferAcpDedicatedPermissionPolicy(const [approvalAsk, yoloBoolFalse]),
+          AcpPermissionPolicy.ask,
+        );
       },
     );
   });

@@ -843,28 +843,18 @@ func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestrat
 	opts := orchestratorSnapshotToHandoffOptions(snap)
 	dedicated := ""
 	for _, opt := range opts.configOptions {
-		if opt.kind == "select" && isHandoffPermissionConfigOption(opt) {
-			if policy := inferHandoffPermissionPolicyFromOption(opt); policy != "" {
+		if (opt.kind == "select" || opt.kind == "boolean") && isHandoffPermissionConfigOption(opt) {
+			if policy := inferHandoffPermissionPolicyFromOption(opt); acpPermissionPolicyRank(policy) > acpPermissionPolicyRank(dedicated) {
 				dedicated = policy
-				break
-			}
-		}
-	}
-	if dedicated == "" {
-		for _, opt := range opts.configOptions {
-			if opt.kind == "boolean" && isHandoffPermissionConfigOption(opt) {
-				if policy := inferHandoffPermissionPolicyFromOption(opt); policy != "" {
-					dedicated = policy
-					break
-				}
 			}
 		}
 	}
 	modePolicy := ""
 	for _, opt := range opts.configOptions {
 		if isHandoffPermissionModeOption(opt) {
-			modePolicy = inferHandoffPermissionPolicyFromOption(opt)
-			break
+			if policy := inferHandoffPermissionPolicyFromOption(opt); acpPermissionPolicyRank(policy) > acpPermissionPolicyRank(modePolicy) {
+				modePolicy = policy
+			}
 		}
 	}
 	if modePolicy == "" && opts.hasLegacyModes {
@@ -1037,6 +1027,68 @@ func isOpenCodePermissionYolo(raw string) bool {
 	return true
 }
 
+// agentOptionTakesValue reports whether flag (lowercased, without an inline
+// `=` value) unconditionally consumes the following argv token as its operand.
+// Optional-value flags such as `--resume` are intentionally omitted so a
+// following real flag (e.g. `claude --resume --dangerously-skip-permissions`)
+// is still recognized.
+func agentOptionTakesValue(tool string, flag string) bool {
+	if !strings.HasPrefix(flag, "-") || strings.Contains(flag, "=") {
+		return false
+	}
+	switch flag {
+	case "--model", "-m",
+		"--fallback-model",
+		"--prompt",
+		"--system-prompt", "--append-system-prompt",
+		"--system-prompt-file", "--append-system-prompt-file",
+		"--session", "--session-id", "--new-session-id", "--conversation", "--load",
+		"--config", "--config-dir", "--settings", "--setting-sources",
+		"--mcp-config", "--additional-mcp-config",
+		"--add-dir", "--cwd", "--cd", "--dir", "--workdir", "--directory",
+		"--plugin-dir", "--log-dir",
+		"--agent", "--agents", "--profile", "--title", "--name",
+		"--effort", "--reasoning-effort",
+		"--output-format", "--input-format", "--format", "--log-level", "--color",
+		"--allowedtools", "--disallowedtools", "--allowed-tools", "--disallowed-tools", "--tools",
+		"--allow-tool", "--deny-tool", "--allow-url", "--deny-url",
+		"--max-turns", "--max-budget-usd", "--permission-prompt-tool",
+		"--json-schema", "--output-schema", "--output-last-message",
+		"--betas", "--file", "--debug-file", "--image",
+		"--include-directories", "--policy", "--share", "--attach",
+		"--hostname", "--port", "--local-provider",
+		"--permission-mode", "--approval-mode", "--ask-for-approval", "--sandbox":
+		return true
+	}
+	switch tool {
+	case "codex":
+		switch flag {
+		case "-c", "-p", "-i", "-s", "-a", "-o":
+			return true
+		}
+	case "copilot":
+		switch flag {
+		case "-p", "-i":
+			return true
+		}
+	case "opencode":
+		switch flag {
+		case "-s", "-p", "-f":
+			return true
+		}
+	case "hermes", "antigravity":
+		if flag == "-p" {
+			return true
+		}
+	case "gemini":
+		switch flag {
+		case "-p", "-i", "-e":
+			return true
+		}
+	}
+	return false
+}
+
 // isCommandLineYoloForAgent reports whether a terminal agent launch command,
 // live process argv, or environment enables YOLO / auto-approve permissions.
 func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, env []string) bool {
@@ -1104,6 +1156,10 @@ func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, e
 					return true
 				}
 			}
+			if agentOptionTakesValue(tool, tok) && i+1 < len(tokens) {
+				i++
+				continue
+			}
 		}
 		return false
 	}
@@ -1165,6 +1221,10 @@ func isCommandLineReadOnlyForAgent(tool string, commandLine string, argv []strin
 					}
 				}
 			}
+			if agentOptionTakesValue(tool, tok) && i+1 < len(tokens) {
+				i++
+				continue
+			}
 		}
 		return false
 	}
@@ -1220,6 +1280,10 @@ func hasReadOnlyLaunchConflict(tool string, agentArgs []string, env []string) bo
 				strings.HasPrefix(tok, "--approval-mode=") || strings.HasPrefix(tok, "--ask-for-approval=") || strings.HasPrefix(tok, "-a=") {
 				return true
 			}
+		}
+		if agentOptionTakesValue(tool, tok) && i+1 < len(agentArgs) {
+			i++
+			continue
 		}
 	}
 	return false

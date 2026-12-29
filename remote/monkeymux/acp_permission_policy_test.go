@@ -264,6 +264,75 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}); got != acpPermissionPolicyReadOnly {
 		t.Fatalf("effectiveOrchestratorPermissionPolicy(readOnly) = %q, want readOnly", got)
 	}
+	// Multiple dedicated permission controls take the highest inferred tier
+	// rather than letting a select option shadow an enabled boolean YOLO toggle.
+	if got := effectiveOrchestratorPermissionPolicy(acpPermissionPolicyAsk, &orchestratorAcpOptionsSnapshot{
+		ConfigOptions: []orchestratorAcpConfigOptionInfo{
+			{
+				ID:           "approval_policy",
+				Name:         "Approval",
+				Category:     "permissions",
+				Kind:         "select",
+				CurrentValue: "ask",
+				Options: []orchestratorAcpOptionChoice{
+					{ID: "ask", Name: "Ask"},
+					{ID: "yolo", Name: "YOLO"},
+				},
+			},
+			{
+				ID:           "yolo",
+				Name:         "YOLO",
+				Category:     "permissions",
+				Kind:         "boolean",
+				CurrentValue: true,
+			},
+		},
+	}); got != acpPermissionPolicyYolo {
+		t.Fatalf("effectiveOrchestratorPermissionPolicy(select=ask + bool yolo=true) = %q, want yolo", got)
+	}
+
+	// A scoped session with no recorded options must not fall back to the
+	// active session's YOLO options.
+	scopedBridge := &acpBridge{
+		sessionID:            "sess-active",
+		hostPermissionPolicy: acpPermissionPolicyYolo,
+		hostPermissionPolicyBySession: map[string]string{
+			"sess-fork": acpPermissionPolicyAsk,
+		},
+		sessionOptions: map[string]handoffSessionOptions{
+			"sess-active": {
+				configOptions: []handoffConfigOption{{
+					id:         "approval_policy",
+					name:       "Approval",
+					category:   "permissions",
+					kind:       "select",
+					currentStr: "yolo",
+					options: []handoffModelOption{
+						{id: "ask", name: "Ask"},
+						{id: "yolo", name: "YOLO"},
+					},
+				}},
+			},
+		},
+	}
+	scopeToken := scopedBridge.registerOrchestratorScope("", "sess-fork")
+	scopedResp, err := scopedBridge.orchestratorTranscriptSnapshotWithOptionsChecked(
+		acpOrchestratorTranscriptRequest{
+			MetadataOnly: true,
+			SessionScope: scopeToken,
+		},
+		0,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("scoped snapshot error: %v", err)
+	}
+	if scopedResp.Options != nil {
+		t.Fatalf("scoped session without options leaked active options: %+v", scopedResp.Options)
+	}
+	if got := effectiveOrchestratorPermissionPolicy(scopedResp.Bridge.PermissionPolicy, scopedResp.Options); got != acpPermissionPolicyAsk {
+		t.Fatalf("scoped fork effective policy = %q, want ask", got)
+	}
 }
 
 func TestIsCommandLineYoloForAgent(t *testing.T) {
@@ -297,6 +366,13 @@ func TestIsCommandLineYoloForAgent(t *testing.T) {
 		{tool: "claude", cmd: "claude; printf '%s\\n' --dangerously-skip-permissions", want: false},
 		{tool: "claude", cmd: "claude && printf '%s\\n' --dangerously-skip-permissions", want: false},
 		{tool: "claude", cmd: "printf '%s\\n' --dangerously-skip-permissions", want: false},
+		{tool: "claude", cmd: "claude --append-system-prompt '--dangerously-skip-permissions'", want: false},
+		{tool: "claude", argv: []string{"claude", "--append-system-prompt", "--dangerously-skip-permissions"}, want: false},
+		{tool: "claude", cmd: "claude --append-system-prompt 'follow rules' --dangerously-skip-permissions", want: true},
+		{tool: "claude", cmd: "claude --resume --dangerously-skip-permissions", want: true},
+		{tool: "claude", argv: []string{"claude", "-p", "--dangerously-skip-permissions", "fix"}, want: true},
+		{tool: "codex", argv: []string{"codex", "--model", "--yolo"}, want: false},
+		{tool: "codex", argv: []string{"codex", "-c", "--dangerously-bypass-approvals-and-sandbox"}, want: false},
 		{tool: "", cmd: "claude --dangerously-skip-permissions", want: false},
 	}
 	for _, tc := range cases {
@@ -335,8 +411,14 @@ func TestIsCommandLineReadOnlyForAgent(t *testing.T) {
 	if isCommandLineReadOnlyForAgent("claude", "claude -- --permission-mode plan", nil, nil) {
 		t.Fatal("arguments after -- must not count as read-only flags")
 	}
+	if isCommandLineReadOnlyForAgent("claude", "claude --append-system-prompt '--permission-mode=plan'", nil, nil) {
+		t.Fatal("value-taking option operand must not count as read-only flag")
+	}
 	if isCommandLineReadOnlyForAgent("codex", "", []string{"codex", "--", "--sandbox", "read-only"}, nil) {
 		t.Fatal("codex arguments after -- must not count as read-only flags")
+	}
+	if isCommandLineReadOnlyForAgent("codex", "", []string{"codex", "--model", "--sandbox=read-only"}, nil) {
+		t.Fatal("codex value-taking option operand must not count as read-only flag")
 	}
 	if hasReadOnlyLaunchConflict("claude", []string{"--", "--dangerously-skip-permissions"}, nil) {
 		t.Fatal("positional arguments after -- must not trigger read-only launch conflict")
