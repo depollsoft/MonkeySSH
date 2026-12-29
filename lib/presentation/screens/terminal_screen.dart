@@ -10296,7 +10296,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// viewport, and therefore the remote pty, keeps its size for the duration
   /// of an upload. [applyBottomSafeArea] lifts it above the home indicator
   /// when nothing else (keyboard toolbar, tmux handle) already reserves that
-  /// inset.
+  /// inset. Like the keyboard toolbar's divider, it stops at iPhone Duo's
+  /// vertical bar, whose strip holds the screen's controls.
   Widget _overlayUploadProgressStrip(
     Widget terminalView, {
     required bool applyBottomSafeArea,
@@ -10345,6 +10346,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             final outdatedOffer = strip == null && !_creatingWorktree.value
                 ? _currentTerminalOutdatedRestartOffer()
                 : null;
+            final verticalBarEdge = SystemVerticalBarScope.maybeOf(context)
+                ?.edge;
             final disableAnimations =
                 MediaQuery.maybeDisableAnimationsOf(context) ?? false;
             return AnimatedSwitcher(
@@ -10359,8 +10362,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                         'terminal-paste-upload-strip',
                       ),
                       top: false,
-                      left: false,
-                      right: false,
+                      left: verticalBarEdge == SystemVerticalBarEdge.left,
+                      right: verticalBarEdge == SystemVerticalBarEdge.right,
                       bottom: applyBottomSafeArea,
                       child: strip,
                     )
