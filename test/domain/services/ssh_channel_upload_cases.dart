@@ -176,6 +176,26 @@ void registerDomainServicesSshChannelUploadTests() {
       );
     });
 
+    test(
+      'slow packets leave turns in between before the byte budget',
+      () async {
+        // An old phone: each packet alone takes longer than the time budget.
+        final upload = _Channel(
+          turns,
+          onData: (_, _) {
+            final spent = Stopwatch()..start();
+            while (spent.elapsedMilliseconds < 5) {}
+          },
+        );
+        final payload = _bytes(3 * _packet);
+        upload.channel.addData(payload);
+        await _until(() => upload.sentBytes == payload.length);
+
+        expect(upload.data, payload);
+        expect(upload.bytesPerTurn.values, everyElement(_packet));
+      },
+    );
+
     test('a peer that keeps reading cannot take every turn', () async {
       // dart:io delivers socket data that is already there in microtasks, so
       // on a fast link each window adjustment arrives before the turn ends.
