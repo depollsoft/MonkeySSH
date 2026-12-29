@@ -426,6 +426,10 @@ type acpBridge struct {
 	leaseLinger        time.Duration
 	clientWriteTimeout time.Duration
 	pendingRequests    map[string]struct{}
+	// pendingPermissions retains metadata for unanswered session/request_permission
+	// requests so policy downgrades and claimClientResponseFrom can deny newly
+	// prohibited approvals atomically under b.mu.
+	pendingPermissions map[string]acpPendingPermissionMeta
 	// pendingMcpRequests maps canonical keys of unanswered provider mcp/*
 	// requests to their original JSON-RPC id so the bridge can fail them fast
 	// with -33001 if the last serving client disappears.
@@ -1829,6 +1833,7 @@ func (b *acpBridge) waitForProvider() {
 		b.lastActivity = time.Now()
 	}
 	b.pendingRequests = map[string]struct{}{}
+	b.pendingPermissions = nil
 	b.pendingMcpRequests = nil
 	b.cancelledRequests = nil
 	b.cancelledOrder = nil
@@ -2826,6 +2831,7 @@ func (b *acpBridge) observeClientMessage(envelope acpEnvelope) {
 	if len(envelope.Method) == 0 {
 		id := acpRequestKey(envelope.ID)
 		delete(b.pendingRequests, id)
+		delete(b.pendingPermissions, id)
 		delete(b.pendingMcpRequests, id)
 		delete(b.claimedRequests, id)
 		delete(b.directed, id)
@@ -2869,27 +2875,49 @@ func (b *acpBridge) claimClientResponseFrom(
 	}
 	key := acpRequestKey(envelope.ID)
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if _, cancelled := b.cancelledRequests[key]; cancelled {
+		b.mu.Unlock()
 		return acpClaimCancelled
 	}
 	// A request one device serves takes that device's answer only. Another
 	// that had it before answers late, with what it may never have done.
 	if request := b.directed[key]; request != nil && client != nil && client.shared &&
 		request.owner != client.identity() {
+		b.mu.Unlock()
 		return acpClaimDuplicate
 	}
 	// Only one answer per request reaches the provider. A second one comes
 	// from a client that saw the request before another client answered it,
 	// for example across a lease takeover.
 	if _, pending := b.pendingRequests[key]; !pending {
+		b.mu.Unlock()
 		return acpClaimDuplicate
+	}
+	if meta, isPerm := b.pendingPermissions[key]; isPerm &&
+		acpResponseApprovesPermission(envelope.Result, meta.params) &&
+		b.hostPermissionDecisionForSessionLocked(meta.sessionID, meta.params) == acpHostPermissionDeny {
+		// Revalidated live policy or tracked tool state now prohibits
+		// approving this request under readOnly. Atomically deny it instead
+		// of forwarding the late approval.
+		delete(b.pendingPermissions, key)
+		delete(b.pendingRequests, key)
+		delete(b.directed, key)
+		delete(b.push.attention, key)
+		b.releasePendingReplayLocked(key)
+		b.rememberCancelledRequestLocked(key)
+		denyResp := buildAcpHostDenyPermissionResponse(acpEnvelope{ID: meta.rawID, Params: meta.params})
+		b.mu.Unlock()
+		if denyResp != nil {
+			b.flushHostPermissionDenials([]json.RawMessage{denyResp}, []json.RawMessage{meta.rawID})
+		}
+		return acpClaimCancelled
 	}
 	delete(b.pendingRequests, key)
 	if b.claimedRequests == nil {
 		b.claimedRequests = map[string]bool{}
 	}
 	b.claimedRequests[key] = false
+	b.mu.Unlock()
 	return acpClaimForward
 }
 
@@ -2959,6 +2987,7 @@ func (b *acpBridge) cancelPendingRequestLocked(key string) json.RawMessage {
 		return nil
 	}
 	delete(b.pendingRequests, key)
+	delete(b.pendingPermissions, key)
 	delete(b.pendingMcpRequests, key)
 	delete(b.directed, key)
 	b.releasePendingReplayLocked(key)
@@ -3332,6 +3361,7 @@ func (b *acpBridge) publishRouted(
 			}
 		}
 		delete(b.pendingRequests, pendingID)
+		delete(b.pendingPermissions, pendingID)
 		delete(b.claimedRequests, pendingID)
 		delete(b.directed, pendingID)
 		b.forgetCancelledRequestLocked(pendingID)
@@ -3429,9 +3459,19 @@ func (b *acpBridge) publishRouted(
 			}
 		}
 		if envelope.method == acpPermissionRequestMethod {
+			if b.pendingPermissions == nil {
+				b.pendingPermissions = map[string]acpPendingPermissionMeta{}
+			}
+			b.pendingPermissions[pendingID] = acpPendingPermissionMeta{
+				rawID:     slices.Clone(envelope.ID),
+				sessionID: acpSessionID(envelope.Params),
+				params:    slices.Clone(envelope.Params),
+			}
 			if b.hostPermissionDecisionForSessionLocked(acpSessionID(envelope.Params), envelope.Params) == acpHostPermissionApprove {
 				hostApprove = true
 			}
+		} else {
+			delete(b.pendingPermissions, pendingID)
 		}
 		// A reused id names a new request; only an older one was cancelled.
 		b.forgetCancelledRequestLocked(pendingID)
@@ -3663,6 +3703,8 @@ func (b *acpBridge) publishRouted(
 		}
 	}
 	b.noteUnkeptOutputLocked(unkeptSession)
+	var toolUpdateDenials []json.RawMessage
+	var toolUpdateResolvedIDs []json.RawMessage
 	if transcriptKind != "" {
 		if (transcriptKind == "user_message" || transcriptKind == "user_message_chunk") &&
 			!b.childInLoadLocked(transcriptSession) {
@@ -3710,6 +3752,7 @@ func (b *acpBridge) publishRouted(
 		if eventType == "output" && !notice &&
 			(transcriptKind == "tool_call" || transcriptKind == "tool_call_update" || transcriptKind == "tool_call_content_chunk") {
 			b.observeHostToolCallUpdateLocked(transcriptSession, transcriptKind, envelope.Params)
+			toolUpdateDenials, toolUpdateResolvedIDs = b.denyProhibitedPendingPermissionsLocked()
 		}
 		if turn := b.hostTurns[transcriptSession]; turn != nil {
 			turn.observe(transcriptKind, data)
@@ -3774,6 +3817,9 @@ func (b *acpBridge) publishRouted(
 		if errors.Is(b.queueProviderInput(response, nil), errAcpProviderInputFull) {
 			return false
 		}
+	}
+	if len(toolUpdateDenials) > 0 && !b.flushHostPermissionDenials(toolUpdateDenials, toolUpdateResolvedIDs) {
+		return false
 	}
 	if cancelResponse != nil {
 		// Never block the provider-output reader on provider stdin: a provider

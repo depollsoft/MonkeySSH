@@ -647,6 +647,19 @@ func (s *handoffBridgeState) reapplyChildAskOverrides(b *acpBridge) {
 // was granted broader permissions than newPolicy are stopped so they cannot
 // keep approving actions or be reused by task_send.
 func (s *handoffBridgeState) syncChildPermissions(b *acpBridge, session string, newPolicy string) {
+	s.policySyncMu.Lock()
+	defer s.policySyncMu.Unlock()
+	s.mu.Lock()
+	s.policyGen++
+	gen := s.policyGen
+	s.mu.Unlock()
+	s.syncChildPermissionsAtGen(b, session, newPolicy, gen)
+}
+
+// syncChildPermissionsAtGen runs under s.policySyncMu and rejects stale
+// generations both when computing actions and before applying each child
+// bridge update.
+func (s *handoffBridgeState) syncChildPermissionsAtGen(b *acpBridge, session string, newPolicy string, gen uint64) {
 	newPolicy = normalizeAcpPermissionPolicy(newPolicy)
 	if newPolicy == "" {
 		newPolicy = acpPermissionPolicyAsk
@@ -655,6 +668,10 @@ func (s *handoffBridgeState) syncChildPermissions(b *acpBridge, session string, 
 	newAutoApprove := newPolicy == acpPermissionPolicyYolo
 
 	s.mu.Lock()
+	if gen > 0 && s.policyGen != gen {
+		s.mu.Unlock()
+		return
+	}
 	type childAction struct {
 		task                    *handoffTask
 		policy                  string
@@ -713,6 +730,14 @@ func (s *handoffBridgeState) syncChildPermissions(b *acpBridge, session string, 
 	s.mu.Unlock()
 
 	for _, action := range actions {
+		if gen > 0 {
+			s.mu.Lock()
+			stale := s.policyGen != gen
+			s.mu.Unlock()
+			if stale {
+				return
+			}
+		}
 		task := action.task
 		task.child.mu.Lock()
 		task.child.hostAutoApprove = !action.stop && action.autoApprove
@@ -721,7 +746,9 @@ func (s *handoffBridgeState) syncChildPermissions(b *acpBridge, session string, 
 		task.child.hostPermissionPolicyBySession = nil
 		task.child.hostReadOnlyAutoApproveReads = !action.stop && action.readOnlyAutoApproveRead
 		task.child.hostReadOnlyAutoApproveReadsBySession = nil
+		denials, resolvedIDs := task.child.denyProhibitedPendingPermissionsLocked()
 		task.child.mu.Unlock()
+		task.child.flushHostPermissionDenials(denials, resolvedIDs)
 		if action.stop {
 			s.mu.Lock()
 			task.stopCause = action.stopText

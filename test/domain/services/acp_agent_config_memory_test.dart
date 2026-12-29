@@ -2590,5 +2590,211 @@ void main() {
         AcpPermissionPolicy.readOnly,
       );
     });
+
+    test(
+      'fresh readOnly launch skips saved YOLO options, validates empty config '
+      'and legacy mode updates, and fails closed when no restrictive fallback exists',
+      () async {
+        // 1. Fresh session launched directly in readOnly skips saved
+        //    mode=bypassPermissions and applies plan + approval_policy=ask.
+        await configStore.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          const {'model': 'opus', 'mode': 'bypassPermissions'},
+          permissionOptionIds: const {'mode'},
+        );
+        final freshSetCalls = <String>[];
+        final freshConnector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) {
+            var current = <Map<String, Object?>>[
+              ..._defaultConfigOptions,
+              {
+                'id': 'mode',
+                'name': 'Mode',
+                'category': 'mode',
+                'type': 'select',
+                'currentValue': 'bypassPermissions',
+                'options': [
+                  {'value': 'default', 'name': 'Default'},
+                  {'value': 'plan', 'name': 'Plan'},
+                  {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+                ],
+              },
+            ];
+            return FakeAcpTransport(
+              onRequest: (transport, id, method, params) {
+                if (method == 'session/new') {
+                  transport.reply(id, {
+                    'sessionId': 'fresh-ro-1',
+                    'configOptions': current,
+                  });
+                  return true;
+                }
+                if (method == 'session/set_config_option') {
+                  final cid = params['configId']! as String;
+                  final val = params['value']!;
+                  freshSetCalls.add('$cid=$val');
+                  current = _applyOptionChange(current, cid, val);
+                  transport.reply(id, {'configOptions': current});
+                  return true;
+                }
+                return false;
+              },
+            );
+          },
+        );
+        final freshManager = buildManager(freshConnector);
+        final freshResult = await freshManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/home/test',
+          permissionPolicy: AcpPermissionPolicy.readOnly,
+        );
+        expect(freshResult, isA<AcpSessionLaunchStarted>());
+        expect(freshSetCalls, ['model=opus', 'mode=plan']);
+
+        // 2. Empty setConfigOption result accompanied by a config_option_update
+        //    retaining bypassPermissions fails launch closed.
+        final emptyUpdateConnector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) {
+            const stuckOptions = <Map<String, Object?>>[
+              {
+                'id': 'mode',
+                'name': 'Mode',
+                'category': 'mode',
+                'type': 'select',
+                'currentValue': 'bypassPermissions',
+                'options': [
+                  {'value': 'plan', 'name': 'Plan'},
+                  {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+                ],
+              },
+            ];
+            return FakeAcpTransport(
+              onRequest: (transport, id, method, params) {
+                if (method == 'session/new') {
+                  transport.reply(id, {
+                    'sessionId': 'empty-upd-1',
+                    'configOptions': stuckOptions,
+                  });
+                  return true;
+                }
+                if (method == 'session/set_config_option') {
+                  transport
+                    ..notify('session/update', {
+                      'sessionId': 'empty-upd-1',
+                      'update': {
+                        'sessionUpdate': 'config_option_update',
+                        'configOptions': stuckOptions,
+                      },
+                    })
+                    ..reply(id, const <String, Object?>{});
+                  return true;
+                }
+                return false;
+              },
+            );
+          },
+        );
+        final emptyUpdateManager = buildManager(emptyUpdateConnector);
+        final emptyUpdateResult = await emptyUpdateManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/home/test',
+          permissionPolicy: AcpPermissionPolicy.readOnly,
+        );
+        expect(emptyUpdateResult, isA<AcpSessionLaunchFailed>());
+
+        // 3. Legacy setMode receiving an authoritative current_mode_update that
+        //    retains bypassPermissions fails launch closed instead of synthesizing plan.
+        final legacyRejectConnector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'legacy-rej-1',
+                  'modes': {
+                    'currentModeId': 'bypassPermissions',
+                    'availableModes': [
+                      {'id': 'plan', 'name': 'Plan'},
+                      {'id': 'bypassPermissions', 'name': 'Bypass Permissions'},
+                    ],
+                  },
+                });
+                return true;
+              }
+              if (method == 'session/set_mode') {
+                transport
+                  ..notify('session/update', {
+                    'sessionId': 'legacy-rej-1',
+                    'update': {
+                      'sessionUpdate': 'current_mode_update',
+                      'currentModeId': 'bypassPermissions',
+                    },
+                  })
+                  ..reply(id, const <String, Object?>{});
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final legacyRejectManager = buildManager(legacyRejectConnector);
+        final legacyRejectResult = await legacyRejectManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/home/test',
+          permissionPolicy: AcpPermissionPolicy.readOnly,
+        );
+        expect(legacyRejectResult, isA<AcpSessionLaunchFailed>());
+
+        // 4. Provider starting in bypassPermissions with no restrictive option
+        //    fails launch closed.
+        final noFallbackConnector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'no-fallback-1',
+                  'configOptions': [
+                    {
+                      'id': 'mode',
+                      'name': 'Mode',
+                      'category': 'mode',
+                      'type': 'select',
+                      'currentValue': 'bypassPermissions',
+                      'options': [
+                        {
+                          'value': 'bypassPermissions',
+                          'name': 'Bypass Permissions',
+                        },
+                      ],
+                    },
+                  ],
+                });
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final noFallbackManager = buildManager(noFallbackConnector);
+        final noFallbackResult = await noFallbackManager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/home/test',
+          permissionPolicy: AcpPermissionPolicy.readOnly,
+        );
+        expect(noFallbackResult, isA<AcpSessionLaunchFailed>());
+      },
+    );
   });
 }

@@ -47,6 +47,26 @@ func acpPermissionPolicyRank(policy string) int {
 	}
 }
 
+// acpPermissionPolicyCannotRemainUnchanged reports whether a provider
+// permission control currently at currentPolicy must fail closed when
+// enforcing targetPolicy and no selectable restrictive fallback exists.
+func acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy string) bool {
+	currentPolicy = normalizeAcpPermissionPolicy(currentPolicy)
+	targetPolicy = normalizeAcpPermissionPolicy(targetPolicy)
+	if currentPolicy == "" || targetPolicy == "" {
+		return false
+	}
+	if currentPolicy == acpPermissionPolicyYolo &&
+		acpPermissionPolicyRank(targetPolicy) < acpPermissionPolicyRank(acpPermissionPolicyYolo) {
+		return true
+	}
+	if currentPolicy == acpPermissionPolicyAutoAcceptEdits &&
+		targetPolicy == acpPermissionPolicyReadOnly {
+		return true
+	}
+	return false
+}
+
 func normalizedAcpPermissionToken(value string) string {
 	var b strings.Builder
 	b.Grow(len(value))

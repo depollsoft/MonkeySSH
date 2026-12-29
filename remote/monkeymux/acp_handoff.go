@@ -215,6 +215,10 @@ type handoffBridgeState struct {
 	nextRelay uint64
 	// busyMu orders syncBusy calls; it is taken before mu and the bridge's.
 	busyMu sync.Mutex
+	// policySyncMu serializes configure updates through child permission
+	// synchronization; it is taken before busyMu, mu, and any bridge's mu.
+	policySyncMu sync.Mutex
+	policyGen    uint64
 	// afterResultWrite is a test hook invoked right after writing a
 	// handoff_result frame and before confirming delivery.
 	afterResultWrite func()
@@ -595,7 +599,9 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 				b.hostReadOnlyAutoApproveReads = false
 				b.hostReadOnlyAutoApproveReadsBySession = nil
 			}
+			denials, resolvedIDs := b.denyProhibitedPendingPermissionsLocked()
 			b.mu.Unlock()
+			b.flushHostPermissionDenials(denials, resolvedIDs)
 			accepted = true
 		} else if b.handoffParent == "" {
 			// A standalone bridge without a handoff launcher still tracks the
@@ -633,6 +639,10 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 		effectivePolicy := config.effectivePermissionPolicy()
 		autoApprove := effectivePolicy == acpPermissionPolicyYolo
 		state := b.ensureHandoffState()
+		// Serialize parent policy commits through child synchronization so
+		// concurrent clients cannot apply an older configure's child actions
+		// after a newer downgrade has committed.
+		state.policySyncMu.Lock()
 		b.mu.Lock()
 		// The client approves this chat's permission requests on its own
 		// when it is attached; the bridge does the same while it is away,
@@ -666,6 +676,8 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 			b.hostReadOnlyAutoApproveReadsBySession = nil
 		}
 		state.mu.Lock()
+		state.policyGen++
+		gen := state.policyGen
 		first := state.config == nil
 		if config.SessionID != "" {
 			if state.sessionConfigs == nil {
@@ -688,8 +700,11 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 			close(state.configured)
 		}
 		state.mu.Unlock()
+		denials, resolvedIDs := b.denyProhibitedPendingPermissionsLocked()
 		b.mu.Unlock()
-		state.syncChildPermissions(b, config.SessionID, effectivePolicy)
+		b.flushHostPermissionDenials(denials, resolvedIDs)
+		state.syncChildPermissionsAtGen(b, config.SessionID, effectivePolicy, gen)
+		state.policySyncMu.Unlock()
 	}
 	if len(message.ID) > 0 && string(message.ID) != "null" {
 		result, _ := json.Marshal(map[string]bool{"accepted": accepted})

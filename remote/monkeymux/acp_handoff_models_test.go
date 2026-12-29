@@ -2174,6 +2174,137 @@ func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
 			t.Fatalf("explicit read_only mode=plan delegate_task = %q (err=%v)", text, isErr)
 		}
 	})
+
+	t.Run("pending edit permissions are denied on readOnly downgrade and scheduled hostApprove revalidates live policy", func(t *testing.T) {
+		bridge, lines, sockPath := newMcpUiTestBridge(t)
+		conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+
+		// 1. Publish a pending edit request while in Ask mode.
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"pend-edit-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc-pend-1","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`), "", nil) {
+			t.Fatal("publish pend-edit-1 failed")
+		}
+		if snap := bridge.snapshot(); snap.PendingRequest != 1 {
+			t.Fatalf("pendingRequest before downgrade = %d, want 1", snap.PendingRequest)
+		}
+
+		// Downgrade s1 to readOnly via monkeyssh/handoff/configure -> pending edit is denied immediately.
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"cfg-ro","method":"`+handoffMethodConfigure+`","params":{"enabled":false,"autoApprove":false,"permissionPolicy":"readOnly","sessionId":"s1","initialize":{},"agents":[]}}`)
+		got := waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(got, `"id":"pend-edit-1"`) || !strings.Contains(got, `"optionId":"reject"`) {
+			t.Fatalf("provider reply after readOnly downgrade = %s, want reject for pend-edit-1", got)
+		}
+		// Late client approval for pend-edit-1 is dropped.
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"pend-edit-1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"sync-1","method":"initialize","params":{}}`)
+		syncLine := waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(syncLine, `"id":"sync-1"`) {
+			t.Fatalf("expected late client allow to be dropped before sync-1, got: %s", syncLine)
+		}
+
+		// 2. Scheduled hostApprovePermission revalidates live policy under b.mu:
+		//    downgrading from YOLO -> Ask before hostApprovePermission runs leaves it pending.
+		bridge.mu.Lock()
+		bridge.hostPermissionPolicyBySession["s2"] = acpPermissionPolicyAsk
+		bridge.hostAutoApproveBySession["s2"] = false
+		bridge.mu.Unlock()
+		reqAsk := `{"jsonrpc":"2.0","id":"sched-ask","method":"session/request_permission","params":{"sessionId":"s2","toolCall":{"toolCallId":"tc-sched-ask","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`
+		if !bridge.publish("output", json.RawMessage(reqAsk), "", nil) {
+			t.Fatal("publish sched-ask failed")
+		}
+		bridge.hostApprovePermission(parseAcpEnvelope(json.RawMessage(reqAsk)))
+		select {
+		case unexpected := <-lines:
+			t.Fatalf("hostApprovePermission approved after downgrade to ask: %s", unexpected)
+		case <-time.After(80 * time.Millisecond):
+		}
+		if snap := bridge.snapshot(); snap.PendingRequest != 1 {
+			t.Fatalf("pendingRequest after aborted hostApprove = %d, want 1", snap.PendingRequest)
+		}
+
+		// 3. Direct client approval racing with a live readOnly policy in claimClientResponseFrom
+		//    atomically denies the edit instead of forwarding allow_once.
+		bridge.mu.Lock()
+		bridge.hostPermissionPolicyBySession["s2"] = acpPermissionPolicyReadOnly
+		bridge.mu.Unlock()
+		claim := bridge.claimClientResponseFrom(nil, parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"sched-ask","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)))
+		if claim != acpClaimCancelled {
+			t.Fatalf("claimClientResponseFrom for prohibited approval = %v, want acpClaimCancelled", claim)
+		}
+		got = waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(got, `"id":"sched-ask"`) || !strings.Contains(got, `"optionId":"reject"`) {
+			t.Fatalf("provider reply from claimClientResponseFrom denial = %s, want reject", got)
+		}
+	})
+
+	t.Run("stale policy generation cannot overwrite newer Ask sync on child", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "ok")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Work","summary":"Work","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "ok") {
+			t.Fatalf("delegate_task = %q (err=%v)", text, isErr)
+		}
+		state := rig.parent.ensureHandoffState()
+		state.syncChildPermissions(rig.parent, "", acpPermissionPolicyYolo)
+		state.mu.Lock()
+		staleYoloGen := state.policyGen
+		state.mu.Unlock()
+		state.syncChildPermissions(rig.parent, "", acpPermissionPolicyAsk)
+
+		// Replaying the stale YOLO generation must be ignored so child stays Ask.
+		state.syncChildPermissionsAtGen(rig.parent, "", acpPermissionPolicyYolo, staleYoloGen)
+		child.bridge.mu.Lock()
+		gotPolicy := child.bridge.hostPermissionPolicy
+		gotAuto := child.bridge.hostAutoApprove
+		child.bridge.mu.Unlock()
+		if gotPolicy != acpPermissionPolicyAsk || gotAuto {
+			t.Fatalf("after stale YOLO replay: child policy=%q auto=%v, want ask/false", gotPolicy, gotAuto)
+		}
+	})
+
+	t.Run("broader provider option with no restrictive fallback fails closed in handoff and orchestrator", func(t *testing.T) {
+		// Handoff child starting in bypassPermissions with no restrictive option fails closed.
+		child := newHandoffTestAgent(t, "should not run")
+		child.newSessionResult = `{
+			"sessionId":"child-1",
+			"configOptions":[
+				{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"bypassPermissions","options":[
+					{"value":"bypassPermissions","name":"Bypass Permissions"}
+				]}
+			]
+		}`
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Review","summary":"Review","read_only":true,"wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "offers no restrictive fallback") {
+			t.Fatalf("expected missing restrictive fallback error in handoff, got %q (err=%v)", text, isErr)
+		}
+
+		// Orchestrator applyOrchestratorInheritedPermissions fails closed for both config option and legacy mode.
+		b := &acpBridge{
+			sessionOptions: map[string]handoffSessionOptions{
+				"s-opt": {
+					configOptions: []handoffConfigOption{{
+						id:         "mode",
+						name:       "Mode",
+						category:   "mode",
+						kind:       "select",
+						currentStr: "bypassPermissions",
+						options:    []handoffModelOption{{id: "bypassPermissions", name: "Bypass"}},
+					}},
+				},
+				"s-legacy": {
+					hasLegacyModes: true,
+					legacyMode:     "bypassPermissions",
+					legacyModes:    []handoffModelOption{{id: "bypassPermissions", name: "Bypass"}},
+				},
+			},
+		}
+		if err := b.applyOrchestratorInheritedPermissions(context.Background(), "s-opt", acpPermissionPolicyReadOnly, handoffTurnOptions{}); err == nil || !strings.Contains(err.Error(), "offers no restrictive fallback") {
+			t.Fatalf("orchestrator config option missing fallback err = %v", err)
+		}
+		if err := b.applyOrchestratorInheritedPermissions(context.Background(), "s-legacy", acpPermissionPolicyAsk, handoffTurnOptions{}); err == nil || !strings.Contains(err.Error(), "offers no restrictive fallback") {
+			t.Fatalf("orchestrator legacy mode missing fallback err = %v", err)
+		}
+	})
 }
 
 func sendChildPermissionAndReadOutcome(

@@ -9047,7 +9047,9 @@ class _SessionController {
        _diagnostics = diagnostics,
        _permissionPolicy = permissionPolicy,
        _preserveHostYoloPermissions = preserveHostYoloPermissions,
-       _applyInheritedPermissions = inheritPermissionPolicy,
+       _applyInheritedPermissions =
+           inheritPermissionPolicy ||
+           permissionPolicy == AcpPermissionPolicy.readOnly,
        _freshBridge = freshBridge,
        _unarchiveBeforeEstablish = unarchiveBeforeEstablish,
        _fallbackToFreshSessionOnMissing = fallbackToFreshSessionOnMissing,
@@ -9773,6 +9775,8 @@ class _SessionController {
   AcpCopilotEventBridge? _copilotBridge;
   _TurnModelChange? _currentModelChange;
   var _sessionSetupChangeCount = 0;
+  var _configOptionUpdateCount = 0;
+  var _currentModeUpdateCount = 0;
   void Function(AcpSessionNotification notification)? _onLoadReplayActivity;
   _PendingV2Turn? _pendingV2Turn;
   _PendingV2Turn? _pendingV2SteerTurn;
@@ -15436,6 +15440,7 @@ class _SessionController {
           case AcpConfigOptionsUpdate(:final options):
             if (!_isActivelyLoadingSession && !notification.isReplay) {
               _sessionSetupChangeCount++;
+              _configOptionUpdateCount++;
             }
             final reported = _bounded(options, _maxSessionListEntries);
             // The bridge passes on the agent's answer to a change another
@@ -15459,6 +15464,7 @@ class _SessionController {
           case AcpCurrentModeUpdate(:final modeId):
             if (!_isActivelyLoadingSession && !notification.isReplay) {
               _sessionSetupChangeCount++;
+              _currentModeUpdateCount++;
             }
             final modes = next.modeState;
             if (modes != null) {
@@ -18555,8 +18561,25 @@ class _SessionController {
       const timeout = Duration(seconds: 10);
       for (final option in _state.configOptions.toList(growable: false)) {
         if (_disposed || !_holdsAttachment || cancelled?.call() == true) return;
+        final currentPolicy = inferAcpPermissionPolicyFromOption(option);
         final desired = selectAcpPermissionOptionValue(option, targetPolicy);
-        if (desired == null) continue;
+        if (desired == null) {
+          if (acpPermissionPolicyCannotRemainUnchanged(
+            currentPolicy: currentPolicy,
+            targetPolicy: targetPolicy,
+          )) {
+            throw _LaunchException(
+              _key,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.protocol,
+                message:
+                    'Target agent does not offer a selectable permission '
+                    'restriction for the requested policy.',
+              ),
+            );
+          }
+          continue;
+        }
         final alreadyApplied = switch (option) {
           AcpSelectConfigOption(:final currentValue) => desired == currentValue,
           AcpBooleanConfigOption(:final currentValue) =>
@@ -18564,10 +18587,11 @@ class _SessionController {
           AcpUnknownConfigOption() => true,
         };
         if (alreadyApplied) continue;
-        final currentPolicy = inferAcpPermissionPolicyFromOption(option);
         final isDowngrade =
             targetPolicy == AcpPermissionPolicy.readOnly ||
             (currentPolicy != null && currentPolicy.index > targetPolicy.index);
+        _sessionSetupChangeCount++;
+        final configSeqBefore = _configOptionUpdateCount;
         try {
           final updated = await attachment.client.setConfigOption(
             sessionId: _key.acpSessionId,
@@ -18576,6 +18600,7 @@ class _SessionController {
             timeout: timeout,
           );
           if (_disposed || !_holdsAttachment) return;
+          final List<AcpSessionConfigOption> validationOptions;
           if (updated.isNotEmpty) {
             final shown = _configOptionsToShow(
               _bounded(updated, _maxSessionListEntries),
@@ -18586,32 +18611,36 @@ class _SessionController {
                 deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
               ),
             );
-            if (isDowngrade) {
-              final reported = updated
-                  .where((item) => item.id == option.id)
-                  .firstOrNull;
-              final keptUnchanged = switch (reported) {
-                AcpSelectConfigOption(:final currentValue) =>
-                  currentValue != desired,
-                AcpBooleanConfigOption(:final currentValue) =>
-                  currentValue != desired,
-                _ => false,
-              };
-              if (keptUnchanged) {
-                throw _LaunchException(
-                  _key,
-                  const AcpSessionError(
-                    kind: AcpSessionErrorKind.protocol,
-                    message:
-                        'Target agent did not apply the inherited permission '
-                        'restriction.',
-                    retryable: true,
-                  ),
-                );
-              }
-            }
+            validationOptions = updated;
           } else {
             _flushPendingSessionUpdates();
+            validationOptions = _configOptionUpdateCount > configSeqBefore
+                ? _state.configOptions
+                : const <AcpSessionConfigOption>[];
+          }
+          if (isDowngrade && validationOptions.isNotEmpty) {
+            final reported = validationOptions
+                .where((item) => item.id == option.id)
+                .firstOrNull;
+            final keptUnchanged = switch (reported) {
+              AcpSelectConfigOption(:final currentValue) =>
+                currentValue != desired,
+              AcpBooleanConfigOption(:final currentValue) =>
+                currentValue != desired,
+              _ => false,
+            };
+            if (keptUnchanged) {
+              throw _LaunchException(
+                _key,
+                const AcpSessionError(
+                  kind: AcpSessionErrorKind.protocol,
+                  message:
+                      'Target agent did not apply the inherited permission '
+                      'restriction.',
+                  retryable: true,
+                ),
+              );
+            }
           }
         } on AcpConnectionClosedException {
           rethrow;
@@ -18651,15 +18680,30 @@ class _SessionController {
           cancelled?.call() != true &&
           !hasGenericPermissionMode &&
           modeState != null) {
+        final currentPolicy = inferAcpPermissionPolicyFromModeState(modeState);
         final desiredMode = selectAcpPermissionModeId(modeState, targetPolicy);
-        if (desiredMode != null && desiredMode != modeState.currentModeId) {
-          final currentPolicy = inferAcpPermissionPolicyFromModeState(
-            modeState,
-          );
+        if (desiredMode == null) {
+          if (acpPermissionPolicyCannotRemainUnchanged(
+            currentPolicy: currentPolicy,
+            targetPolicy: targetPolicy,
+          )) {
+            throw _LaunchException(
+              _key,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.protocol,
+                message:
+                    'Target agent does not offer a selectable mode '
+                    'restriction for the requested policy.',
+              ),
+            );
+          }
+        } else if (desiredMode != modeState.currentModeId) {
           final isDowngrade =
               targetPolicy == AcpPermissionPolicy.readOnly ||
               (currentPolicy != null &&
                   currentPolicy.index > targetPolicy.index);
+          _sessionSetupChangeCount++;
+          final modeSeqBefore = _currentModeUpdateCount;
           try {
             await attachment.client.setMode(
               sessionId: _key.acpSessionId,
@@ -18669,7 +18713,24 @@ class _SessionController {
             if (_disposed || !_holdsAttachment) return;
             _flushPendingSessionUpdates();
             final latestModes = _state.modeState;
-            if (latestModes != null &&
+            final hasAuthoritativeModeUpdate =
+                _currentModeUpdateCount > modeSeqBefore;
+            if (hasAuthoritativeModeUpdate) {
+              if (isDowngrade &&
+                  latestModes != null &&
+                  latestModes.currentModeId != desiredMode) {
+                throw _LaunchException(
+                  _key,
+                  const AcpSessionError(
+                    kind: AcpSessionErrorKind.protocol,
+                    message:
+                        'Target agent did not apply the inherited permission '
+                        'restriction.',
+                    retryable: true,
+                  ),
+                );
+              }
+            } else if (latestModes != null &&
                 latestModes.currentModeId != desiredMode) {
               _update(
                 (s) => s.copyWith(

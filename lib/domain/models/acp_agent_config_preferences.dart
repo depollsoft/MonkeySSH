@@ -715,6 +715,29 @@ bool _choicesHaveReadOnlyMode(Iterable<({String id, String? name})> choices) =>
 bool isAcpReadOnlyModeToken(String value) => _kWorkflowReadOnlyPermissionTokens
     .contains(_normalizedPermissionToken(value));
 
+/// Whether a provider permission control currently at [currentPolicy] must not
+/// remain unchanged when enforcing [targetPolicy] and no restrictive selectable
+/// fallback exists.
+///
+/// Always fails closed when [currentPolicy] is [AcpPermissionPolicy.yolo] under
+/// any stricter [targetPolicy], or when [currentPolicy] is
+/// [AcpPermissionPolicy.autoAcceptEdits] under [AcpPermissionPolicy.readOnly].
+bool acpPermissionPolicyCannotRemainUnchanged({
+  required AcpPermissionPolicy? currentPolicy,
+  required AcpPermissionPolicy targetPolicy,
+}) {
+  if (currentPolicy == null) return false;
+  if (currentPolicy == AcpPermissionPolicy.yolo &&
+      targetPolicy.index < AcpPermissionPolicy.yolo.index) {
+    return true;
+  }
+  if (currentPolicy == AcpPermissionPolicy.autoAcceptEdits &&
+      targetPolicy == AcpPermissionPolicy.readOnly) {
+    return true;
+  }
+  return false;
+}
+
 /// Whether [option] is a mode selector whose choices include a read-only or
 /// plan choice (such as OpenCode's `[build, plan]` or Codex's `[read-only,
 /// auto, full-access]`).

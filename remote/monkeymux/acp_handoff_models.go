@@ -1572,11 +1572,15 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 		if explicitMode && isHandoffModeSelectOption(opt) {
 			continue
 		}
+		currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
 		desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
 		if !ok {
+			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy) {
+				return fmt.Sprintf("%s config option %q starts in a broader permission tier and offers no restrictive fallback.",
+					label, handoffClip(opt.id, handoffMaxModelLabelClip))
+			}
 			continue
 		}
-		currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
 		isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
 
 		s.mu.Lock()
@@ -1662,8 +1666,14 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 		return "Permission settings changed while configuring the agent."
 	}
 	if !explicitMode && modeSpec.optionID == "" && modeSpec.hasLegacy {
-		if desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy); ok && desiredMode != modeSpec.current {
-			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
+		currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
+		desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
+		if !ok {
+			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy) {
+				return fmt.Sprintf("%s mode %q starts in a broader permission tier and offers no restrictive fallback.",
+					label, handoffClip(modeSpec.current, handoffMaxModelLabelClip))
+			}
+		} else if desiredMode != modeSpec.current {
 			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
 			if ctx.Err() != nil {
 				return handoffOptionSwitchProblem(label, "mode", desiredMode, ctx.Err())

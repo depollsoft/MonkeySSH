@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 )
@@ -616,6 +618,12 @@ func (b *acpBridge) hostReadOnlyAutoApproveReadsForSessionLocked(sessionID strin
 		current = parent
 	}
 	return b.hostReadOnlyAutoApproveReads
+}
+
+type acpPendingPermissionMeta struct {
+	rawID     json.RawMessage
+	sessionID string
+	params    json.RawMessage
 }
 
 type acpHostTrackedToolCall struct {
@@ -1239,19 +1247,157 @@ func acpRejectOnceOption(requestParams json.RawMessage) string {
 	return ""
 }
 
+// acpResponseApprovesPermission reports whether a JSON-RPC result for
+// session/request_permission approves the request (or fails to parse cleanly
+// as a cancellation or rejection).
+func acpResponseApprovesPermission(result json.RawMessage, requestParams json.RawMessage) bool {
+	if len(bytes.TrimSpace(result)) == 0 {
+		return false
+	}
+	var res struct {
+		Outcome struct {
+			Outcome  string `json:"outcome"`
+			OptionID string `json:"optionId"`
+		} `json:"outcome"`
+	}
+	if json.Unmarshal(result, &res) != nil {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(res.Outcome.Outcome), "cancelled") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(res.Outcome.Outcome), "selected") {
+		var params struct {
+			Options []struct {
+				OptionID string `json:"optionId"`
+				Kind     string `json:"kind"`
+			} `json:"options"`
+		}
+		if json.Unmarshal(requestParams, &params) == nil {
+			for _, opt := range params.Options {
+				if opt.OptionID == res.Outcome.OptionID {
+					kind := strings.ToLower(strings.TrimSpace(opt.Kind))
+					return kind != "reject_once" && kind != "reject_always"
+				}
+			}
+		}
+		return true
+	}
+	return true
+}
+
+// denyProhibitedPendingPermissionsLocked atomically denies every still-pending
+// permission request that is now prohibited under the bridge's live readOnly
+// policy and tracked tool-call state. Callers must flush the returned payloads
+// via flushHostPermissionDenials after releasing b.mu.
+func (b *acpBridge) denyProhibitedPendingPermissionsLocked() (responses []json.RawMessage, resolvedIDs []json.RawMessage) {
+	if b.state != "running" || len(b.pendingPermissions) == 0 {
+		return nil, nil
+	}
+	keys := slices.Sorted(maps.Keys(b.pendingPermissions))
+	for _, key := range keys {
+		meta := b.pendingPermissions[key]
+		if _, pending := b.pendingRequests[key]; !pending {
+			if _, claimed := b.claimedRequests[key]; !claimed {
+				delete(b.pendingPermissions, key)
+			}
+			continue
+		}
+		if b.hostPermissionDecisionForSessionLocked(meta.sessionID, meta.params) != acpHostPermissionDeny {
+			continue
+		}
+		delete(b.pendingPermissions, key)
+		delete(b.pendingRequests, key)
+		delete(b.directed, key)
+		delete(b.push.attention, key)
+		b.releasePendingReplayLocked(key)
+		b.rememberCancelledRequestLocked(key)
+		if response := buildAcpHostDenyPermissionResponse(acpEnvelope{ID: meta.rawID, Params: meta.params}); response != nil {
+			responses = append(responses, response)
+			resolvedIDs = append(resolvedIDs, meta.rawID)
+		}
+	}
+	return responses, resolvedIDs
+}
+
+func (b *acpBridge) flushHostPermissionDenials(responses, resolvedIDs []json.RawMessage) bool {
+	for _, id := range resolvedIDs {
+		b.publishNotice(acpRequestResolvedNotice(id), acpEventRoute{})
+	}
+	for _, response := range responses {
+		if errors.Is(b.queueProviderInput(response, nil), errAcpProviderInputFull) {
+			return false
+		}
+	}
+	return true
+}
+
 // hostApprovePermission answers a permission request the way the app does
 // for a session that approves on its own: with the request's allow-once
-// option. Interaction questions (interaction_*) and requests without an
-// allow-once option are left for the user. The app may answer the same
-// request; the bridge forwards whichever answer claims it first.
+// option. Before claiming the request, it revalidates the live permission
+// policy and tracked tool state atomically under b.mu so a concurrent
+// downgrade to ask or readOnly cannot be bypassed by an already-scheduled
+// host approval.
 func (b *acpBridge) hostApprovePermission(request acpEnvelope) {
 	option := acpAllowOnceOption(request.Params)
 	if option == "" {
 		return
 	}
-	b.hostAnswer(request.ID, "result", map[string]any{
-		"outcome": map[string]string{"outcome": "selected", "optionId": option},
-	})
+	key := acpRequestKey(request.ID)
+	b.mu.Lock()
+	if _, cancelled := b.cancelledRequests[key]; cancelled {
+		b.mu.Unlock()
+		return
+	}
+	if _, pending := b.pendingRequests[key]; !pending {
+		b.mu.Unlock()
+		return
+	}
+	meta, hasPerm := b.pendingPermissions[key]
+	if !hasPerm {
+		meta = acpPendingPermissionMeta{
+			rawID:     slices.Clone(request.ID),
+			sessionID: acpSessionID(request.Params),
+			params:    slices.Clone(request.Params),
+		}
+	}
+	switch b.hostPermissionDecisionForSessionLocked(meta.sessionID, meta.params) {
+	case acpHostPermissionApprove:
+		delete(b.pendingRequests, key)
+		if b.claimedRequests == nil {
+			b.claimedRequests = map[string]bool{}
+		}
+		b.claimedRequests[key] = false
+		b.mu.Unlock()
+		response, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      request.ID,
+			"result": map[string]any{
+				"outcome": map[string]string{"outcome": "selected", "optionId": option},
+			},
+		})
+		if err != nil {
+			b.unclaimClientResponse(acpEnvelope{ID: request.ID})
+			return
+		}
+		_ = b.forwardInput(response, parseAcpEnvelope(response))
+	case acpHostPermissionDeny:
+		delete(b.pendingPermissions, key)
+		delete(b.pendingRequests, key)
+		delete(b.directed, key)
+		delete(b.push.attention, key)
+		b.releasePendingReplayLocked(key)
+		b.rememberCancelledRequestLocked(key)
+		denyResp := buildAcpHostDenyPermissionResponse(acpEnvelope{ID: meta.rawID, Params: meta.params})
+		b.mu.Unlock()
+		if denyResp != nil {
+			b.flushHostPermissionDenials([]json.RawMessage{denyResp}, []json.RawMessage{meta.rawID})
+		}
+	default:
+		// Policy downgraded away from YOLO before the scheduled approval ran;
+		// leave the request pending for the user.
+		b.mu.Unlock()
+	}
 }
 
 // buildAcpHostDenyPermissionResponse builds the JSON-RPC response rejecting a
