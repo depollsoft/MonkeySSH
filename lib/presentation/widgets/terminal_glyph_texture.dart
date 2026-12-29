@@ -73,7 +73,7 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   // More glyphs than this never fit.
   static const _maxGlyphs = 8192;
 
-  // How long a full texture stays, so that text with more glyphs than fit does
+  // How long a closed texture stays, so that text with more glyphs than fit does
   // not have them drawn over and over.
   static const _fullFrames = 600;
 
@@ -107,8 +107,8 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   int _additions = 0;
   int _frame = 0;
   int _closedFrame = 0;
-  // No more glyphs until the next reset: the pages are full, or drawing glyphs
-  // failed.
+  // No more glyphs until the next reset: the pages are full, drawing glyphs
+  // failed, or memory is short.
   bool _closed = false;
   bool _building = false;
   Timer? _timer;
@@ -189,6 +189,8 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   @override
   void didHaveMemoryPressure() {
     reset();
+    // It would take the memory again at once.
+    _close();
     onChanged();
   }
 

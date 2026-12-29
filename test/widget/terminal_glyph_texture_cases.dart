@@ -319,8 +319,8 @@ void registerWidgetTerminalGlyphTextureTests() {
       tester.binding.handleMemoryPressure();
       expect(textureOf(tester).bytes, 0);
       await tester.pump();
+      expect(textureOf(tester).isBusy, isFalse, reason: 'takes none for now');
       expectSame(await pixels(tester), expected, 'after memory pressure');
-      await settle(tester);
     });
 
     group('when drawing glyphs', () {
