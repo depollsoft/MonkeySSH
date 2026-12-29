@@ -34377,6 +34377,43 @@ void registerTerminalScreenTests({
         expect(scrolledTerminalView.inlineUnderlines, [initialUnderline]);
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+      testWidgets('path underlines follow a resize in the same frame', (
+        tester,
+      ) async {
+        addTearDown(tester.view.reset);
+        await pumpScreen(tester);
+        final terminal = session.terminal!
+          ..write(
+            [
+              for (var i = 0; i < 40; i++) 'line $i ${'word ' * 30}',
+              'see ~/Code/flutty now',
+            ].join('\r\n'),
+          );
+        await _settle(tester);
+
+        List<String> underlined() => [
+          for (final underline
+              in tester
+                  .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
+                  .inlineUnderlines)
+            terminal.buffer.lines[underline.row].getText(
+              underline.startColumn,
+              underline.endColumn + 1,
+            ),
+        ];
+        expect(underlined(), ['~/Code/flutty']);
+
+        final columns = terminal.viewWidth;
+        final size = tester.view.physicalSize;
+        // Output that came just before must not delay them.
+        terminal.write(' and then');
+        await tester.pump();
+        tester.view.physicalSize = Size(size.width / 2, size.height);
+        await tester.pump();
+        expect(terminal.viewWidth, lessThan(columns));
+        expect(underlined(), ['~/Code/flutty']);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
       testWidgets(
         'verified relative paths gain an underline after verification completes',
         (tester) async {
