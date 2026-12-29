@@ -1017,6 +1017,7 @@ String buildGitHunkPrompt({
   required GitChangedFile file,
   required GitDiffHunk hunk,
   bool cutOff = false,
+  String? repositoryRoot,
 }) {
   final quoted = <String>[hunk.header];
   var chars = hunk.header.length;
@@ -1039,8 +1040,11 @@ String buildGitHunkPrompt({
     GitChangeGroup.untracked => 'an untracked file',
     GitChangeGroup.conflicted => 'a merge conflict',
   };
+  final location = repositoryRoot != null && repositoryRoot.trim().isNotEmpty
+      ? repositoryRoot
+      : 'the working tree';
   final buffer = StringBuffer()
-    ..writeln('About this hunk in ${file.path} ($where in the working tree):')
+    ..writeln('About this hunk in ${file.path} ($where in $location):')
     ..writeln()
     ..writeln('${fence}diff')
     ..writeln(quotedText)

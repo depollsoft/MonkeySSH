@@ -27,6 +27,8 @@ const (
 
 	customInstructionsPromptHeader = "[MonkeySSH: MonkeyMux custom instructions for this workspace, not typed by the user.]"
 	customInstructionsPromptFooter = "[End MonkeyMux Custom Instructions]"
+
+	orchestratorWorktreeSystemPrompt = "When you create, enter, switch, or leave a git worktree outside this window's starting directory, call the `monkeymux` MCP `set_worktree` tool with the worktree path (or `action: \"remove\"` / `clear: true` when leaving) so MonkeySSH shows working-tree diffs from the right location."
 )
 
 type customInstructionSource struct {
@@ -39,10 +41,56 @@ type customInstructionSource struct {
 type customInstructionsBundle struct {
 	Sources  []customInstructionSource
 	Combined string
+	// Builtin holds MonkeyMux's built-in instruction suffix (such as
+	// set_worktree guidance) so CLI argument bounding reserves space for it
+	// rather than truncating it away behind long user instructions.
+	Builtin string
 }
 
 func (b customInstructionsBundle) HasInstructions() bool {
 	return len(b.Sources) > 0 && strings.TrimSpace(b.Combined) != ""
+}
+
+func (b customInstructionsBundle) userBody() string {
+	parts := make([]string, 0, len(b.Sources))
+	for _, s := range b.Sources {
+		if s.Scope == "builtin" {
+			continue
+		}
+		if trimmed := strings.TrimSpace(s.Content); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	if len(parts) == 0 && b.Builtin == "" {
+		return strings.TrimSpace(b.Combined)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func (b customInstructionsBundle) withBuiltinInstruction(text string) customInstructionsBundle {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return b
+	}
+	source := customInstructionSource{
+		Scope:       "builtin",
+		DisplayPath: "monkeymux",
+		Content:     trimmed,
+	}
+	sources := append(slices.Clone(b.Sources), source)
+	combined := trimmed
+	if strings.TrimSpace(b.Combined) != "" {
+		combined = strings.TrimSpace(b.Combined) + "\n\n" + trimmed
+	}
+	builtin := trimmed
+	if strings.TrimSpace(b.Builtin) != "" {
+		builtin = strings.TrimSpace(b.Builtin) + "\n\n" + trimmed
+	}
+	return customInstructionsBundle{
+		Sources:  sources,
+		Combined: combined,
+		Builtin:  builtin,
+	}
 }
 
 // customInstructionsEnabled reports whether automatic loading of
@@ -509,6 +557,58 @@ func boundCustomInstructionsCLIArg(raw, goos string, encode func(string) string)
 	return best
 }
 
+// boundCustomInstructionsCLIArgWithSuffix bounds body + reservedSuffix so that
+// when truncation is needed, body is trimmed while reservedSuffix stays intact.
+func boundCustomInstructionsCLIArgWithSuffix(body, reservedSuffix, goos string, encode func(string) string) string {
+	reservedSuffix = strings.TrimSpace(reservedSuffix)
+	if reservedSuffix == "" {
+		return boundCustomInstructionsCLIArg(body, goos, encode)
+	}
+	join := func(prefix string) string {
+		if strings.TrimSpace(prefix) == "" {
+			return reservedSuffix
+		}
+		return prefix + "\n\n" + reservedSuffix
+	}
+	full := join(body)
+	if encoded := encode(full); customInstructionsCLIArgFits(encoded, goos) {
+		return encoded
+	}
+	// If even the suffix alone does not fit, fall back to bounding it directly.
+	if !customInstructionsCLIArgFits(encode(reservedSuffix), goos) {
+		return boundCustomInstructionsCLIArg(full, goos, encode)
+	}
+	noticeAndSuffix := strings.TrimSpace(customInstructionsCLITruncationNotice) + "\n\n" + reservedSuffix
+	best := encode(reservedSuffix)
+	if candidate := encode(noticeAndSuffix); customInstructionsCLIArgFits(candidate, goos) {
+		best = candidate
+	}
+	lo, hi := 0, len(body)
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		prefix := trimUTF8Prefix(body, mid)
+		var candidate string
+		if prefix == "" {
+			candidate = noticeAndSuffix
+		} else {
+			candidate = prefix + customInstructionsCLITruncationNotice + "\n\n" + reservedSuffix
+		}
+		encoded := encode(candidate)
+		if customInstructionsCLIArgFits(encoded, goos) {
+			best = encoded
+			if trimmed := strings.TrimRight(prefix, " \t\r\n"); trimmed != "" {
+				if trimmedEncoded := encode(trimmed + customInstructionsCLITruncationNotice + "\n\n" + reservedSuffix); customInstructionsCLIArgFits(trimmedEncoded, goos) {
+					best = trimmedEncoded
+				}
+			}
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
 // claudeCustomInstructionsArgs returns CLI flags appending MonkeyMux custom
 // instructions to Claude Code's default system prompt.
 func claudeCustomInstructionsArgs(bundle customInstructionsBundle, args []string) []string {
@@ -519,7 +619,7 @@ func claudeCustomInstructionsArgsForOS(bundle customInstructionsBundle, args []s
 	if !bundle.HasInstructions() || isAgentNonInteractiveSubcommand("claude", args) {
 		return nil
 	}
-	bounded := boundCustomInstructionsCLIArg(bundle.Combined, goos, func(v string) string {
+	bounded := boundCustomInstructionsCLIArgWithSuffix(bundle.userBody(), bundle.Builtin, goos, func(v string) string {
 		return v
 	})
 	return []string{"--append-system-prompt", bounded}
@@ -1111,11 +1211,15 @@ func codexCustomInstructionsArgsForOS(bundle customInstructionsBundle, args, env
 		codexArgsOverrideDeveloperInstructions(args) {
 		return nil
 	}
-	combined := bundle.Combined
+	body := bundle.userBody()
 	if existing := readCodexConfigDeveloperInstructionsForOS(env, cwd, goos); existing != "" {
-		combined = existing + "\n\n" + combined
+		if body != "" {
+			body = existing + "\n\n" + body
+		} else {
+			body = existing
+		}
 	}
-	encoded := boundCustomInstructionsCLIArg(combined, goos, func(v string) string {
+	encoded := boundCustomInstructionsCLIArgWithSuffix(body, bundle.Builtin, goos, func(v string) string {
 		return "developer_instructions=" + quoteTOMLBasicString(v)
 	})
 	return []string{"-c", encoded}

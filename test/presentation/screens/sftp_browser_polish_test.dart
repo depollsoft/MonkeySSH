@@ -203,6 +203,7 @@ class _TransferService extends RemoteFileService {
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
+    void Function(Object? error)? onCleanupFailed,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
     uploads.add(remotePath);
@@ -983,6 +984,45 @@ void main() {
     );
   }
 
+  testWidgets('a batch after a lost connection asks for half as much', (
+    tester,
+  ) async {
+    _usePicker(
+      _Picker()
+        ..files = [
+          for (var i = 0; i < 20; i++)
+            AppPlatformFile(name: 'file $i.txt', bytes: Uint8List(2)),
+        ],
+    );
+    final transfers = _TransferService()
+      ..uploadGate = Completer<void>()
+      ..failAfterGate = SftpAbortError('SFTP channel closed');
+    await _pumpBrowser(
+      tester,
+      _container(
+        _HostSftp(),
+        store: MemorySftpBrowserViewStore(),
+        files: transfers,
+      ),
+    );
+    await _tapUploadFiles(tester);
+    expect(transfers.uploads, hasLength(16));
+    transfers.uploadGate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Temporary files may remain'), findsOneWidget);
+
+    transfers
+      ..uploads.clear()
+      ..uploadGate = Completer<void>()
+      ..failAfterGate = null;
+    await _tapUploadFiles(tester);
+    expect(transfers.uploads, hasLength(8));
+    transfers.uploadGate!.complete();
+    await tester.pumpAndSettle();
+    expect(transfers.completedUploads, hasLength(20));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('cancelling an upload removes the partial file', (tester) async {
     final picker = _Picker()
       ..files = [
@@ -1598,7 +1638,10 @@ void main() {
 
     expect(find.text('Delete results'), findsOneWidget);
     expect(find.text('Failed: Permission denied'), findsOneWidget);
-    expect(find.text('Failed: Connection lost'), findsOneWidget);
+    expect(
+      find.text('Failed: Connection lost. It may be deleted already'),
+      findsOneWidget,
+    );
     expect(find.text('Skipped: Cancelled'), findsNothing);
     expect(sftp.removed, ['$_home/c.txt']);
     expect(find.text('c.txt'), findsOneWidget);
