@@ -247,7 +247,9 @@ class _ReadAhead {
   }
 
   void _settle() {
-    serverAtFault = !_ended;
+    // A refusal before EOF is evidence against read-ahead. A missing page
+    // before EOF can just be a lost link, so leave that decision to the probe.
+    serverAtFault = _failure != null && _failure! < (_end ?? _pages.length);
     // Names behind the end mean that it wasn't the end. A batch without names is
     // only the end if the requests behind it brought nothing either. Otherwise
     // reading one by one finds the rest, or the error.

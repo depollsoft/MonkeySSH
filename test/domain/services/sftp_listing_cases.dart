@@ -328,6 +328,24 @@ void registerDomainServicesSftpListingTests() {
       });
     });
 
+    test('asks ahead again when EOF overtakes a lost page', () {
+      fakeAsync((async) {
+        final server = SftpFolderServer(sftpFolder(300));
+        server.detour = () =>
+            server.readdirs == 1 ? _roundTrip * 5 : Duration.zero;
+        // EOF arrives after the handshake and two trips. Lose the first page
+        // and the probes, then recover before the one-by-one retry.
+        Timer(const Duration(milliseconds: 1250), () => server.linkLost = true);
+        Timer(const Duration(seconds: 4), () => server.linkLost = false);
+        expect(_list(async, server).names, hasLength(302));
+        expect(server.opened, 2);
+        server.mostAtOnce = 0;
+        expect(_list(async, server).names, hasLength(302));
+        expect(server.mostAtOnce, greaterThan(1));
+        server.expectNothingLeft(async);
+      });
+    });
+
     test('asks ahead again after a slow link was lost', () {
       fakeAsync((async) {
         final server = SftpFolderServer(
