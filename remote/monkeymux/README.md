@@ -552,7 +552,11 @@ wants all of the replay. Until the provider answers, the client is sent only
   told what is missing by an `overflow`, as after any lost connection.
 
 Notifications that are not part of the conversation wait on the host, up to
-256 KB, and come with the next attach. Loads of other clients are not affected.
+256 KB, and come with the next attach. So does the answer to an `auth/status` or
+`quota/status` that the same client sent, before the load or since: neither
+keeps a replay from being held, and the client attaches again without waiting
+for the answer. If that is an error, the client is sent all of the replay. Loads
+of other clients are not affected.
 
 The replay buffer is memory-only. Bridge metadata exposed by `list` and
 `status` contains bounded provider/session IDs, working directory, state,

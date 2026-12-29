@@ -2648,7 +2648,7 @@ final class MonkeyMuxAcpTransport
   ({String sessionId, int limitBytes})? _heldLoadOffer;
 
   // While a held load runs on this channel, the requests written after it that
-  // have no answer yet.
+  // have no answer yet and need it on this channel, see [_extractRequestId].
   Set<Object>? _besideHeldLoad;
 
   // The answer to a held load, until a new attach has brought the end of the
@@ -4169,9 +4169,11 @@ final class MonkeyMuxAcpTransport
       // behind queued transcript_tail frames so replay drains before the
       // authoritative setup snapshot is delivered on replay_end. What the
       // subagents do now waits likewise, so that the transcript shows each
-      // where it started.
+      // where it started. The bridge repeats what it kept beside a held load
+      // until this attach is over, and only then may it be delivered.
       if (_acceptsPendingFrames &&
-          (data['method'] == monkeyMuxAcpSessionSetupMethod ||
+          (_heldLoadAnswer != null ||
+              data['method'] == monkeyMuxAcpSessionSetupMethod ||
               data['method'] == 'session/update')) {
         _pendingReplayFrames.addLast(output!);
         return;
@@ -5583,8 +5585,13 @@ int _utf8EncodedByteLength(String text) {
   return length;
 }
 
+/// The id of a request whose answer a fresh attach would leave out. The bridge
+/// keeps the answer to a question about the account for the next attach.
 Object? _extractRequestId(Map<Object?, Object?> decoded) =>
-    decoded.containsKey('method') ? decoded['id'] : null;
+    switch (decoded['method']) {
+      null || 'auth/status' || 'quota/status' => null,
+      _ => decoded['id'],
+    };
 
 ({String sessionId, Object requestId})? _extractPromptMetadata(
   Map<Object?, Object?> decoded,

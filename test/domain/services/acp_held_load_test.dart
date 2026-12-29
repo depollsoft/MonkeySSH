@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -12,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -80,7 +82,12 @@ class _Channel {
 /// replays the chat when it is asked to load it. It does what the helper does
 /// in `acp_held_load.go`.
 class _Host {
-  _Host({int turns = 60, this.holdsLoads = true, int outputLength = 0}) {
+  _Host({
+    int turns = 60,
+    this.holdsLoads = true,
+    this.tellsAccount = false,
+    int outputLength = 0,
+  }) {
     for (var turn = 0; turn < turns; turn++) {
       final updates = history.addTurn();
       updates[1]['content'] = [
@@ -107,6 +114,9 @@ class _Host {
 
   final client = MockSshClient();
   final bool holdsLoads;
+
+  /// Whether the app asks the agent about the account when it connects.
+  final bool tellsAccount;
   final history = FakeHistoryHost(turns: 0);
   final _updates = <Map<String, Object?>>[];
 
@@ -174,11 +184,35 @@ class _Host {
     },
   });
 
+  /// What the agent was asked about the account and has not answered.
+  final accountQuestions = <Object>[];
+
+  /// Has the agent answer that. The helper keeps the answers for a view that
+  /// does not get all that is published.
+  void answerAccount() {
+    for (final id in accountQuestions) {
+      final data = {
+        'jsonrpc': '2.0',
+        'id': id,
+        'result': {'state': 'authenticated'},
+      };
+      if (_heldFrom != null || _attaching) _asides.add(data);
+      _publish(data);
+    }
+    accountQuestions.clear();
+  }
+
+  final _asides = <Map<String, Object?>>[];
+  bool _attaching = false;
+
   /// How many of the next attaches fail.
   int refusedAttaches = 0;
 
   /// Holds back the end of each fresh attach until it completes.
   Completer<void>? tailGate;
+
+  /// Holds back only what says that a fresh attach is over.
+  Completer<void>? endGate;
 
   /// What the agent sends of [_updates], in the way of the ACP.
   Map<String, Object?> _notification(Map<String, Object?> update) => {
@@ -195,7 +229,7 @@ class _Host {
 
   void _publish(Map<String, Object?> data) {
     _published.add(data);
-    if (_heldFrom == null) _send(_published.length);
+    if (_heldFrom == null && !_attaching) _send(_published.length);
   }
 
   bool get isLoading => _loadId != null;
@@ -251,6 +285,9 @@ class _Host {
     attaches.add(last);
     replayModes.add(mode);
     _heldFrom = null;
+    _attaching = fresh;
+    if (!fresh) _asides.clear();
+    final published = _published.length;
     channel.send({
       'type': 'hello',
       'clientId': 'fedcba9876543210fedcba9876543210',
@@ -301,11 +338,20 @@ class _Host {
       if (index == tail.length ~/ 2) await tailGate?.future;
       channel.send({'type': 'pending', 'data': _notification(update)});
     }
+    for (final data in _asides) {
+      channel.send({'type': 'output', 'data': data});
+    }
+    await endGate?.future;
+    if (!channel.isOpen) return;
     channel.send({
       'type': 'replay_end',
       'replayMode': 'pending',
       if (loaded) 'earlierSessions': [_sessionId],
     });
+    _attaching = false;
+    for (var next = published + 1; next <= _published.length; next++) {
+      _send(next);
+    }
   }
 
   void _receive(_Channel channel, Map<String, Object?> frame) {
@@ -328,8 +374,13 @@ class _Host {
       case 'initialize':
         result({
           'protocolVersion': 1,
-          'agentCapabilities': {'loadSession': true},
+          'agentCapabilities': {
+            'loadSession': true,
+            if (tellsAccount) 'auth': {'status': <String, Object?>{}},
+          },
         });
+      case 'auth/status' || 'quota/status':
+        accountQuestions.add(id);
       case 'session/load':
         loads.add(hold);
         _loadId = id;
@@ -721,6 +772,128 @@ void main() {
     expect(updates, 60 * 3);
     expect(bridge.leftEarlierMessages(_sessionId), isFalse);
     expect(logged(), [('request', _limit + 1)]);
+  });
+
+  group('what the app asks about the account beside a held load', () {
+    /// Connects to [host], whose agent is ready for the load.
+    Future<AcpBridgeSession> connect(_Host host) async {
+      final bridge = _Connector(host, diagnostics).connect(
+        hostId: 1,
+        bridgeId: host.start(),
+        providerId: AcpBuiltinProviderIds.copilotCli,
+      );
+      addTearDown(bridge.close);
+      await bridge.client.setMode(sessionId: _sessionId, modeId: 'plan');
+      return bridge;
+    }
+
+    /// Loads the chat with a question before the load and one during it. The
+    /// agent answers them when [answered] says, and the second attach is lost
+    /// just before it is over if [drops].
+    Future<void> check(String answered, {bool drops = false}) async {
+      final host = _Host();
+      final bridge = await connect(host);
+      var updates = 0;
+      var answers = 0;
+      final again = <Object?>[];
+      final listening = [
+        bridge.client.updates.listen((_) => updates++),
+        bridge.client.connection.unclaimedResponses.listen(again.add),
+      ];
+      addTearDown(() => listening.map((each) => each.cancel()).wait);
+      Future<void> ask(String method) => bridge.client.connection
+          .request(method, params: const <String, Object?>{})
+          .then((_) => answers++);
+      void now(String when) {
+        if (when == answered) host.answerAccount();
+      }
+
+      bridge.holdNextLoad(_sessionId, limitBytes: _limit);
+      final auth = ask('auth/status');
+      final loaded = bridge.client.loadSession(
+        sessionId: _sessionId,
+        cwd: '/repo',
+      );
+      await until(() => host.isLoading);
+      final quota = ask('quota/status');
+      await until(() => host.accountQuestions.length == 2);
+      now('while it is held');
+      if (drops) host.endGate = Completer();
+      host.answer();
+      now('after the load');
+      if (drops) {
+        await until(() => host.attaches.length == 2);
+        now('during the attach');
+        await pumpEventQueue();
+        expect(answers, 0);
+        host
+          ..endGate = null
+          ..channel.drop();
+      }
+      await loaded;
+      now('later');
+      await (auth, quota).wait;
+      await pumpEventQueue();
+      expect(host.loads, [_limit]);
+      expect(host.replayModes, ['adaptive', 'held', if (drops) 'held']);
+      expect(answers, 2);
+      expect(again, isEmpty);
+      expect(updates, _Host.tailTurns * 3);
+      expect(bridge.leftEarlierMessages(_sessionId), isTrue);
+      expect(logged(), [('long', _limit + 1)]);
+    }
+
+    for (final answered in ['while it is held', 'after the load', 'later']) {
+      test('is answered once, $answered', () => check(answered));
+    }
+    for (final answered in [
+      'while it is held',
+      'after the load',
+      'during the attach',
+      'later',
+    ]) {
+      test(
+        'is answered once, $answered, over a connection that drops',
+        () => check(answered, drops: true),
+      );
+    }
+
+    test('ends as ever without an answer', () async {
+      final host = _Host();
+      final bridge = await connect(host);
+      bridge.holdNextLoad(_sessionId, limitBytes: _limit);
+      final asked = expectLater(
+        bridge.client.connection.request(
+          'auth/status',
+          params: const <String, Object?>{},
+          timeout: const Duration(milliseconds: 200),
+        ),
+        throwsA(isA<AcpRequestTimeoutException>()),
+      );
+      final loaded = bridge.client.loadSession(
+        sessionId: _sessionId,
+        cwd: '/repo',
+      );
+      await until(() => host.isLoading);
+      host.answer();
+      await loaded;
+      expect(host.replayModes, ['adaptive', 'held']);
+      expect(host.accountQuestions, hasLength(1));
+      await asked;
+    });
+
+    test('shows in a chat that opened with its end', () async {
+      final host = _Host(tellsAccount: true);
+      final (:opened, :key) = await open(host);
+      expect(host.accountQuestions, hasLength(1));
+      host.answer();
+      await opened;
+      expectTail(key);
+      expect(stateOf(key).authStatus, isNull);
+      host.answerAccount();
+      await until(() => stateOf(key).authStatus != null);
+      expect(stateOf(key).authStatus!.state, AcpAuthState.authenticated);
+    });
   });
 
   test('without the limit, or with an older helper, nothing is held', () async {

@@ -451,6 +451,7 @@ type acpBridge struct {
 	cancelledRequests      map[string]struct{}
 	cancelledOrder         []string
 	inFlightTurns          map[string]struct{}
+	accountQuestions       map[string]string // auth/status or quota/status request ID to the identity of the client that asked
 	inFlightSessions       map[string]string // request ID to the session it names
 	inFlightPromptSessions map[string]string // session/prompt request ID to session ID
 	inFlightSteers         map[string]string // _session/steering request ID to session ID
@@ -1833,6 +1834,7 @@ func (b *acpBridge) waitForProvider() {
 	b.cancelledRequests = nil
 	b.cancelledOrder = nil
 	b.inFlightTurns = map[string]struct{}{}
+	b.accountQuestions = nil
 	b.inFlightSessions = nil
 	b.inFlightPromptSessions = nil
 	b.inFlightSteers = nil
@@ -2675,6 +2677,13 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		}
 	}
 	b.inFlightTurns[id] = struct{}{}
+	delete(b.accountQuestions, id)
+	if client := b.clients[clientID]; client != nil && isAcpAccountQuestion(envelope.method) {
+		if b.accountQuestions == nil {
+			b.accountQuestions = make(map[string]string)
+		}
+		b.accountQuestions[id] = client.identity()
+	}
 	if session := acpSessionID(envelope.Params); session != "" {
 		if b.inFlightSessions == nil {
 			b.inFlightSessions = make(map[string]string)
@@ -2773,6 +2782,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 func (b *acpBridge) untrackClientRequest(id string) {
 	b.mu.Lock()
 	delete(b.inFlightTurns, id)
+	delete(b.accountQuestions, id)
 	delete(b.inFlightSessions, id)
 	delete(b.inFlightPromptSessions, id)
 	delete(b.inFlightSteers, id)
@@ -3458,11 +3468,13 @@ func (b *acpBridge) publishRouted(
 	var onSessionChange func(string)
 	var changedSessionID string
 	privateClientID, isPrivateResponse := "", false
+	accountOf := b.accountQuestions[providerResponseID]
 	if providerResponseID != "" {
 		if hostWaiter = b.hostWaiters[providerResponseID]; hostWaiter != nil {
 			delete(b.hostWaiters, providerResponseID)
 		}
 		delete(b.inFlightTurns, providerResponseID)
+		delete(b.accountQuestions, providerResponseID)
 		delete(b.inFlightSessions, providerResponseID)
 		delete(b.inFlightPromptSessions, providerResponseID)
 		delete(b.inFlightSteers, providerResponseID)
@@ -3693,6 +3705,7 @@ func (b *acpBridge) publishRouted(
 		said:       acpKindSays(transcriptKind),
 		responseID: providerResponseID,
 		failed:     len(envelope.Error) > 0,
+		accountOf:  accountOf,
 	}
 	b.putAsideLocked(message, route, published)
 	for _, client := range b.clients {

@@ -23,7 +23,9 @@ import (
 // Nothing is lost while a load is held: its frames are in the retained replay
 // and the conversation is in the transcript. A notification that the transcript
 // has no place for, such as a notice or the state of the account, is put aside
-// and sent when the view attaches again. Whatever else is not part of the
+// and sent when the view attaches again. So is the answer when the view asks
+// about the account, as the app does by itself around a load. The view knows
+// that and does not wait for that answer. Whatever else is not part of the
 // replay ends the hold, and so does a part the transcript cannot keep. The
 // frames held so far go out then, and the rest of the load as it comes. If
 // something is left out only after the answer, the view that attaches again is
@@ -90,8 +92,9 @@ type acpLoadHold struct {
 	answered bool
 }
 
-// acpAside has the notifications that a view did not get of a held load, or
-// after it, and that no attach brings by itself. They are for its next attach.
+// acpAside has the notifications and the answers about the account that a view
+// did not get during a held load, or after it, and that no attach brings by
+// itself. They are for its next attach.
 // Guarded by the bridge's mu.
 type acpAside struct {
 	sessionID string
@@ -126,6 +129,15 @@ type acpPublished struct {
 	// responseID is the request the event answers, and failed how.
 	responseID string
 	failed     bool
+	// accountOf is the identity of the view that asked about the account, if
+	// this is the answer.
+	accountOf string
+}
+
+// isAcpAccountQuestion reports whether method asks for the state of the
+// account. It changes nothing, and the answer has no place in a conversation.
+func isAcpAccountQuestion(method string) bool {
+	return method == "auth/status" || method == "quota/status"
 }
 
 // acpKindSays reports whether a session update of this kind is a part of the
@@ -158,14 +170,16 @@ type acpClientBacklog struct {
 
 // beginClientRequest runs before a request from client goes to the provider.
 // The answer to a request beside a held load has to reach the client, so the
-// request ends the hold. limit is what the client asks to be held of a load.
+// request ends the hold, unless it can wait for the client's next attach. limit
+// is what the client asks to be held of a load.
 func (b *acpBridge) beginClientRequest(client *acpBridgeClient, envelope acpEnvelope, limit int) {
 	if len(envelope.ID) == 0 || len(envelope.Method) == 0 {
 		return
 	}
 	b.mu.Lock()
 	client.holdLimit = limit
-	kept := client.hold == nil || client.hold.answered || b.releaseHoldLocked(client, acpHoldRequest)
+	kept := client.hold == nil || client.hold.answered || isAcpAccountQuestion(envelope.method) ||
+		b.releaseHoldLocked(client, acpHoldRequest)
 	b.mu.Unlock()
 	if !kept {
 		b.detachClient(client.id)
@@ -180,8 +194,13 @@ func (b *acpBridge) holdLoadLocked(client *acpBridgeClient, id string) {
 	}
 	load := b.transcript.loads[id]
 	if load == nil || load.partial || b.loadClients[id] != client.identity() ||
-		len(b.inFlightTurns) > 1 || len(b.pendingRequests) > 0 {
+		len(b.pendingRequests) > 0 {
 		return
+	}
+	for request := range b.inFlightTurns {
+		if request != id && b.accountQuestions[request] != client.identity() {
+			return
+		}
 	}
 	client.hold = &acpLoadHold{
 		loadID:    id,
@@ -273,6 +292,7 @@ func (b *acpBridge) sendEventLocked(
 		return tryEnqueueAcpClient(client, frame)
 	case frame.Passive, published.kept && route.only == client.identity():
 	case !published.kept && acpNotification(frame) && hold.aside.add(frame.Data):
+	case published.accountOf == client.identity() && !published.failed && hold.aside.add(frame.Data):
 	default:
 		return b.releaseHoldLocked(client, acpHoldOther)
 	}
@@ -428,8 +448,17 @@ func (b *acpBridge) bringsHeldEndLocked(client *acpBridgeClient, lastAck uint64,
 }
 
 // putAsideLocked keeps a notification for the views that have the answer to a
-// held load and may not be back yet.
+// held load and may not be back yet, and what one of them asked about the
+// account for that view.
 func (b *acpBridge) putAsideLocked(message acpWireMessage, route acpEventRoute, published acpPublished) {
+	if aside := b.asides[published.accountOf]; aside != nil {
+		if published.failed {
+			aside.lost = true
+		} else {
+			aside.add(message.Data)
+		}
+		return
+	}
 	if len(b.asides) == 0 || published.kept || !acpNotification(message) {
 		return
 	}

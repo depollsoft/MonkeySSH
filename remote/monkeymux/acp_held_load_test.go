@@ -399,6 +399,251 @@ func TestAcpHeldLoadNeedsAnIdleAgent(t *testing.T) {
 	}
 }
 
+// The app asks about the account by itself, also around a load. That is the
+// question, and the agent's answer to it.
+func accountQuestion(method string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":"account","method":%q,"params":{}}`, method)
+}
+
+const accountAnswer = `{"jsonrpc":"2.0","id":"account","result":{"state":"known"}}`
+
+// readAttach reads what an attach brings, up to its end. It returns what came
+// without a place in the sequence.
+func (h *heldLoadTest) readAttach() (asides []string) {
+	h.t.Helper()
+	for {
+		switch frame := h.read(); {
+		case frame.Type == "replay_end":
+			return asides
+		case frame.Type == "output" && frame.Sequence == 0:
+			asides = append(asides, string(frame.Data))
+		}
+	}
+}
+
+// A question about the account does not keep a load from being held, and its
+// answer comes once, whenever the agent gives it.
+func TestAcpHeldLoadGoesOnBesideAnAccountQuestion(t *testing.T) {
+	t.Parallel()
+	// The view has one event before the load, whose answer is the last.
+	const last = 1 + 20*4 + 1
+	for _, method := range []string{"auth/status", "quota/status"} {
+		for _, asked := range []string{"before", "during", "after"} {
+			for _, answered := range []string{"held", "between", "attaching", "back", "never"} {
+				if asked == "after" && answered == "held" {
+					continue
+				}
+				t.Run(method+" "+asked+" "+answered, func(t *testing.T) {
+					t.Parallel()
+					h := newHeldLoadTest(t)
+					publishTranscriptTest(t, h.bridge, `{"jsonrpc":"2.0","method":"_hello","params":{}}`)
+					_ = h.read()
+					high := uint64(last)
+					now := func(when string) {
+						if when == asked {
+							h.send(accountQuestion(method), 0)
+						}
+						if when == answered {
+							publishTranscriptTest(t, h.bridge, accountAnswer)
+							high++
+						}
+					}
+					now("before")
+					h.load(64)
+					publishHistoryTurns(t, h.bridge, 0, 10, 100)
+					now("during")
+					now("held")
+					publishHistoryTurns(t, h.bridge, 10, 10, 100)
+					h.answer()
+					h.readHeldAnswer()
+					now("after")
+					now("between")
+
+					// The first attach is lost before its end.
+					h.leave()
+					if hello := h.attachAs(acpReplayModeHeld, 1); hello.ReplayMode != "pending" {
+						t.Fatalf("replay mode = %q", hello.ReplayMode)
+					}
+					now("attaching")
+					h.leave()
+					if hello := h.attachAs(acpReplayModeHeld, 1); hello.ReplayMode != "pending" {
+						t.Fatalf("replay mode = %q", hello.ReplayMode)
+					}
+					var want []string
+					if answered != "back" && answered != "never" {
+						want = []string{accountAnswer}
+					}
+					if got := h.readAttach(); !slices.Equal(got, want) {
+						t.Fatalf("the attach brought %q, want %q", got, want)
+					}
+					// The view has all until now. It loses the connection once
+					// more, with what is on its way.
+					has := high
+					now("back")
+					h.leave()
+					h.attach(has)
+					if answered == "back" {
+						if frame := h.read(); frame.Sequence != high || string(frame.Data) != accountAnswer {
+							t.Fatalf("frame = %d %s", frame.Sequence, frame.Data)
+						}
+					}
+					publishTranscriptTest(t, h.bridge, heldLoadNotifications[2])
+					if frame := h.read(); frame.Sequence != high+1 || string(frame.Data) != heldLoadNotifications[2] {
+						t.Fatalf("frame = %d %s", frame.Sequence, frame.Data)
+					}
+					h.bridge.mu.Lock()
+					defer h.bridge.mu.Unlock()
+					if open := len(h.bridge.accountQuestions); open > 0 && answered != "never" {
+						t.Fatalf("%d answered questions are still open", open)
+					}
+				})
+			}
+		}
+	}
+}
+
+// With an answer that is no answer, or that there is no room for, the view is
+// sent the load, and the answer in its place.
+func TestAcpHeldLoadSendsAnAccountAnswerItCannotKeep(t *testing.T) {
+	t.Parallel()
+	for name, answer := range map[string]string{
+		"error": `{"jsonrpc":"2.0","id":"account","error":{"code":-32000,"message":"signed out"}}`,
+		"large": fmt.Sprintf(`{"jsonrpc":"2.0","id":"account","result":{"text":%q}}`,
+			strings.Repeat("x", acpHoldAsideMaxBytes)),
+	} {
+		t.Run(name+" while held", func(t *testing.T) {
+			t.Parallel()
+			h := newHeldLoadTest(t)
+			h.send(accountQuestion("auth/status"), 0)
+			h.load(64)
+			publishHistoryTurns(t, h.bridge, 0, 10, 100)
+			publishTranscriptTest(t, h.bridge, answer)
+			h.readRelease(acpHoldOther)
+			publishHistoryTurns(t, h.bridge, 10, 10, 100)
+			h.answer()
+			frames := h.readReplay(1)
+			if len(frames) != 20*4+1 || string(frames[10*4]) != answer {
+				t.Fatalf("the view got %d frames", len(frames))
+			}
+		})
+		t.Run(name+" before the view is back", func(t *testing.T) {
+			t.Parallel()
+			h := answeredHeldLoad(t)
+			h.send(accountQuestion("auth/status"), 0)
+			publishTranscriptTest(t, h.bridge, answer)
+			h.leave()
+			if hello := h.attachAs(acpReplayModeHeld, 1); hello.ReplayMode != "" {
+				t.Fatalf("replay mode = %q", hello.ReplayMode)
+			}
+			if frames := h.readReplay(2); len(frames) != 10*4 {
+				t.Fatalf("the view got %d frames", len(frames))
+			}
+			if frame := h.read(); string(frame.Data) != answer {
+				t.Fatalf("frame = %.80s", frame.Data)
+			}
+		})
+	}
+}
+
+// The view attaches with another connection that drops while its load is held.
+func TestAcpHeldLoadLosesNoAccountAnswerWithTheConnection(t *testing.T) {
+	t.Parallel()
+	for _, answered := range []string{"held", "away"} {
+		t.Run(answered, func(t *testing.T) {
+			t.Parallel()
+			h := newHeldLoadTest(t)
+			publishTranscriptTest(t, h.bridge, `{"jsonrpc":"2.0","method":"_hello","params":{}}`)
+			_ = h.read()
+			h.send(accountQuestion("auth/status"), 0)
+			h.load(64)
+			publishHistoryTurns(t, h.bridge, 0, 10, 100)
+			if answered == "held" {
+				publishTranscriptTest(t, h.bridge, accountAnswer)
+			}
+			h.leave()
+			if answered == "away" {
+				publishTranscriptTest(t, h.bridge, accountAnswer)
+			}
+			h.answer()
+			h.attach(1)
+			frames := h.readReplay(2)
+			if len(frames) != 10*4+1 || string(frames[10*4]) != accountAnswer {
+				t.Fatalf("the view got %d frames", len(frames))
+			}
+		})
+	}
+}
+
+// The question is the view's own, and one of these two.
+func TestAcpHeldLoadEndsWithTheQuestionOfAnother(t *testing.T) {
+	t.Parallel()
+	ask := func(t *testing.T, h *heldLoadTest) {
+		t.Helper()
+		other, reader := attachTestClient(t, h.bridge, acpWireMessage{
+			Capabilities: []string{acpWriterLeaseCapability, acpSharedAttachCapability},
+			ClientToken:  testTokenIPhone,
+			ReplayMode:   "pending",
+		})
+		if frame := readTestAcpFrame(t, reader, other); frame.Type != "hello" {
+			t.Fatalf("frame = %+v", frame)
+		}
+		if err := writeAcpWireFrame(other, acpWireMessage{
+			Version: acpBridgeProtocolVersion, Type: "input",
+			Data: json.RawMessage(accountQuestion("auth/status")),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		<-h.asked
+	}
+	t.Run("before the load", func(t *testing.T) {
+		t.Parallel()
+		h := newHeldLoadTest(t)
+		ask(t, h)
+		h.load(64)
+		publishHistoryTurns(t, h.bridge, 0, 10, 100)
+		h.answer()
+		if frames := h.readReplay(1); len(frames) != 10*4 {
+			t.Fatalf("the view got %d frames", len(frames))
+		}
+	})
+	t.Run("during the load", func(t *testing.T) {
+		t.Parallel()
+		h := newHeldLoadTest(t)
+		h.load(64)
+		publishHistoryTurns(t, h.bridge, 0, 10, 100)
+		ask(t, h)
+		publishTranscriptTest(t, h.bridge, accountAnswer)
+		h.readRelease(acpHoldOther)
+		h.answer()
+		if frames := h.readReplay(1); len(frames) != 10*4+1 {
+			t.Fatalf("the view got %d frames", len(frames))
+		}
+	})
+	t.Run("another method", func(t *testing.T) {
+		t.Parallel()
+		h := newHeldLoadTest(t)
+		h.send(accountQuestion("auth/status/all"), 0)
+		h.load(64)
+		publishHistoryTurns(t, h.bridge, 0, 10, 100)
+		h.answer()
+		if frames := h.readReplay(1); len(frames) != 10*4 {
+			t.Fatalf("the view got %d frames", len(frames))
+		}
+	})
+	t.Run("the same id again", func(t *testing.T) {
+		t.Parallel()
+		h := newHeldLoadTest(t)
+		h.send(accountQuestion("auth/status"), 0)
+		h.send(accountQuestion("session/list"), 0)
+		h.load(64)
+		publishHistoryTurns(t, h.bridge, 0, 10, 100)
+		h.answer()
+		if frames := h.readReplay(1); len(frames) != 10*4 {
+			t.Fatalf("the view got %d frames", len(frames))
+		}
+	})
+}
+
 func TestAcpHeldLoadThatFailsIsSentAsEver(t *testing.T) {
 	t.Parallel()
 	h := newHeldLoadTest(t)
