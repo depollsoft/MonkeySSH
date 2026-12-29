@@ -136,17 +136,22 @@ func parseBasicProcessTable(buffer []uint64, used uint32) map[int]processInfo {
 			comm: comm,
 			args: comm,
 		}
-		if entry.next == 0 {
-			// Room for one more entry means that the list was cut short.
-			if used-end >= basicProcessEntrySize {
+		following := used
+		if entry.next != 0 {
+			if entry.next%8 != 0 || entry.next > used-offset {
 				return nil
 			}
-			return processes
+			following = offset + entry.next
 		}
-		if entry.next < basicProcessEntrySize || entry.next%8 != 0 || entry.next > used-offset {
+		// The next entry, or the end of the list, comes right after the name.
+		// Room for another entry in between means that one was left out.
+		if following < end || following-end >= basicProcessEntrySize {
 			return nil
 		}
-		offset += entry.next
+		if entry.next == 0 {
+			return processes
+		}
+		offset = following
 	}
 	return nil
 }

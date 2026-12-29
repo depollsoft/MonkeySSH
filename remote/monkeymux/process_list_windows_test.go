@@ -56,7 +56,7 @@ func answerProcesses(processes ...processInfo) basicProcessQuery {
 		*used = 0
 		for i, process := range processes {
 			names[i] = utf16.Encode([]rune(process.comm))
-			*used += basicProcessTestStep(names[i])
+			*used += basicProcessTestStep(process.comm)
 		}
 		if *used > size {
 			return windows.STATUS_INFO_LENGTH_MISMATCH
@@ -64,7 +64,7 @@ func answerProcesses(processes ...processInfo) basicProcessQuery {
 		list := unsafe.Slice((*byte)(buffer), size)
 		offset := uint32(0)
 		for i, process := range processes {
-			entry, step := list[offset:], basicProcessTestStep(names[i])
+			entry, step := list[offset:], basicProcessTestStep(process.comm)
 			if i < len(processes)-1 {
 				binary.LittleEndian.PutUint32(entry, step)
 			}
@@ -87,11 +87,11 @@ func answerProcesses(processes ...processInfo) basicProcessQuery {
 
 // basicProcessTestStep is the size of an entry and its name, which ends in a
 // zero and is padded to 8 bytes.
-func basicProcessTestStep(name []uint16) uint32 {
-	if len(name) == 0 {
+func basicProcessTestStep(name string) uint32 {
+	if name == "" {
 		return 48
 	}
-	return (48 + 2*uint32(len(name)) + 2 + 7) &^ 7
+	return (48 + 2*uint32(len(utf16.Encode([]rune(name)))) + 2 + 7) &^ 7
 }
 
 func ownProcessForTest() processInfo {
@@ -211,16 +211,16 @@ func TestBasicProcessTableReplacesToolhelp(t *testing.T) {
 
 func TestProcessTableFallsBackToToolhelp(t *testing.T) {
 	own, parent := ownProcessForTest(), processInfo{pid: ownParentPID(), ppid: 4, comm: "parent.exe"}
-	child := processInfo{pid: 1_000_000, ppid: own.pid, comm: "child.exe"}
+	child, last := processInfo{pid: 1_000_000, ppid: own.pid, comm: "child.exe"}, processInfo{pid: 1_000_004, ppid: 4, comm: "last.exe"}
 	wrongParent, noName := own, own
 	wrongParent.ppid++
 	noName.comm = ""
 	// change alters the bytes of a good list. This process comes second in it,
 	// so that a damaged first entry does not hide it.
-	ownEntry := basicProcessTestStep(utf16.Encode([]rune(parent.comm)))
+	ownEntry := basicProcessTestStep(parent.comm)
 	change := func(change func(list []byte, used *uint32)) basicProcessQuery {
 		return func(class int32, buffer unsafe.Pointer, size uint32, used *uint32) error {
-			err := answerProcesses(parent, own, child)(class, buffer, size, used)
+			err := answerProcesses(parent, own, child, last)(class, buffer, size, used)
 			change(unsafe.Slice((*byte)(buffer), size), used)
 			return err
 		}
@@ -239,6 +239,9 @@ func TestProcessTableFallsBackToToolhelp(t *testing.T) {
 		{"no own name", answerProcesses(noName, parent), 1},
 		{"nothing written", func(int32, unsafe.Pointer, uint32, *uint32) error { return nil }, 1},
 		{"cut short", change(func(list []byte, _ *uint32) { clear(list[ownEntry : ownEntry+4]) }), 1},
+		{"child left out", change(func(list []byte, _ *uint32) {
+			binary.LittleEndian.PutUint32(list[ownEntry:], basicProcessTestStep(own.comm)+basicProcessTestStep(child.comm))
+		}), 1},
 		{"longer than the buffer", change(func(list []byte, used *uint32) { *used = uint32(len(list)) + 8 }), 1},
 		{"last entry outside", change(func(_ []byte, used *uint32) { *used -= 40 }), 1},
 		{"last name outside", change(func(_ []byte, used *uint32) { *used -= 16 }), 1},
