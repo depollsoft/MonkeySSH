@@ -143,7 +143,7 @@ func stallTestUpdate(size int) json.RawMessage {
 func expectStallFrames(t *testing.T, conn net.Conn, from, to uint64) {
 	t.Helper()
 	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
-	reader := bufio.NewReader(conn)
+	reader := bufio.NewReaderSize(conn, attachWriteChunkBytes)
 	for want := from; want <= to; want++ {
 		frame, err := readAcpWireFrame(reader)
 		if err != nil || frame.Sequence != want {
@@ -278,6 +278,44 @@ func TestAcpHistoryLoadWaitsForAClientBehindByBytes(t *testing.T) {
 		t.Fatal("the client was detached")
 	default:
 	}
+}
+
+// One frame can take longer than a client may take nothing, a picture on a
+// phone's link for example. As long as parts of it arrive, the load waits.
+func TestAcpHistoryLoadWaitsWhileALargeFrameArrives(t *testing.T) {
+	t.Parallel()
+	const count, size = 4, 4 << 20
+	bridge := newTestAcpBridge()
+	bridge.loadClientStall = 500 * time.Millisecond
+	client, conn := newLoadBackpressureClient(t, bridge)
+	stdout, output := io.Pipe()
+	go func() {
+		for range count {
+			if _, err := fmt.Fprintf(output, "%s\n", stallTestUpdate(size)); err != nil {
+				return
+			}
+		}
+		_ = output.Close()
+	}()
+	go bridge.readProviderOutput(stdout)
+	// At least a second for each frame.
+	expectStallFrames(t, slowReadConn{conn, 8 * time.Millisecond}, 1, count)
+	select {
+	case <-client.done:
+		t.Fatal("the client was detached")
+	default:
+	}
+}
+
+// slowReadConn pauses before every read.
+type slowReadConn struct {
+	net.Conn
+	pause time.Duration
+}
+
+func (c slowReadConn) Read(data []byte) (int, error) {
+	time.Sleep(c.pause)
+	return c.Conn.Read(data)
 }
 
 // Outside a load the agent does not wait. A client that is detached for being
