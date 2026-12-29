@@ -127,9 +127,23 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile>
 
   bool _expanded = false;
 
+  /// Changes that are being saved. The row has to be there when one fails.
+  int _saving = 0;
+
   // A host stays open, and can still be undone, while it is scrolled away.
   @override
-  bool get wantKeepAlive => _expanded || _undo != null;
+  bool get wantKeepAlive => _expanded || _undo != null || _saving > 0;
+
+  Future<void> _keptAlive(Future<void> Function() save) async {
+    _saving++;
+    updateKeepAlive();
+    try {
+      await save();
+    } finally {
+      _saving--;
+      if (mounted) updateKeepAlive();
+    }
+  }
 
   // One local action per host. Preset changes replace it instead of queuing
   // indistinguishable Undo actions behind other hosts or agent requests.
@@ -293,7 +307,7 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile>
     return 'Waiting for workspace registration';
   }
 
-  Future<void> _setPush({required bool enabled}) async {
+  Future<void> _setPush({required bool enabled}) => _keptAlive(() async {
     try {
       await ref
           .read(pushNotificationControllerProvider.notifier)
@@ -301,35 +315,36 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile>
     } on Object {
       if (mounted) _showError(context, 'push');
     }
-  }
+  });
 
-  Future<void> _save(HostAlertEdit edit, {bool offerUndo = false}) async {
-    final repository = ref.read(hostRepositoryProvider);
-    late HostNotificationPrefs previous;
-    late HostNotificationPrefs applied;
-    try {
-      final saved = await repository.updateAlertPreferences(host.id, (current) {
-        previous = current;
-        return applied = edit(current);
+  Future<void> _save(HostAlertEdit edit, {bool offerUndo = false}) =>
+      _keptAlive(() async {
+        final repository = ref.read(hostRepositoryProvider);
+        late HostNotificationPrefs previous;
+        late HostNotificationPrefs applied;
+        try {
+          final saved = await repository.updateAlertPreferences(host.id, (
+            current,
+          ) {
+            previous = current;
+            return applied = edit(current);
+          });
+          if (!mounted) return;
+          if (!saved) {
+            _showError(context, 'alert');
+            return;
+          }
+        } on Object {
+          if (mounted) _showError(context, 'alert');
+          return;
+        }
+        if (previous == applied) return;
+        if (offerUndo) {
+          setState(() => _undo = (before: previous, after: applied.preset));
+        } else if (_undo != null && previous.preset != applied.preset) {
+          setState(() => _undo = null);
+        }
       });
-      if (!mounted) return;
-      if (!saved) {
-        _showError(context, 'alert');
-        return;
-      }
-    } on Object {
-      if (mounted) _showError(context, 'alert');
-      return;
-    }
-    if (previous == applied) return;
-    if (offerUndo) {
-      setState(() => _undo = (before: previous, after: applied.preset));
-    } else if (_undo != null && previous.preset != applied.preset) {
-      setState(() => _undo = null);
-    }
-    // The host may have been closed while this was being saved.
-    updateKeepAlive();
-  }
 
   void _showError(BuildContext context, String setting) {
     ScaffoldMessenger.of(context).showSnackBar(

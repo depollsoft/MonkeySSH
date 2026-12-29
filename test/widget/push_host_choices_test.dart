@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/rendering.dart';
@@ -285,6 +287,46 @@ void main() {
       expect(find.text('Undo', skipOffstage: false), findsNothing);
 
       await show(tester, 'Host 100', 600);
+      expect(find.text('Host 1', skipOffstage: false), findsNothing);
+    });
+
+    testWidgets('a save that fails off screen is reported', (tester) async {
+      final db = await _pump(
+        tester,
+        const NotificationsSettingsBody(),
+        labels: labels,
+      );
+      await show(tester, 'Host 1', 100);
+      await tester.tap(find.text('Host 1'));
+      await tester.pumpAndSettle();
+      await show(tester, 'Off', 50);
+      final title = find.ancestor(
+        of: find.text('Host 1', skipOffstage: false),
+        matching: find.byType(ListTile, skipOffstage: false),
+      );
+      // Holds the save back, and makes it fail once it gets its turn.
+      final busy = Completer<void>();
+      final other = db.transaction(() async {
+        await db.customStatement(
+          'CREATE TRIGGER refuse BEFORE UPDATE ON hosts '
+          "BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        );
+        await busy.future;
+      });
+      await tester.tap(find.text('Off'));
+      tester.widget<ListTile>(title.first).onTap!();
+      await tester.pumpAndSettle();
+      await show(tester, 'Host 100', 600);
+      expect(find.text('Host 1', skipOffstage: false), findsOneWidget);
+
+      busy.complete();
+      await other;
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Could not save alert settings for Host 1. Try again.'),
+        findsOneWidget,
+      );
+      await show(tester, 'Host 150', 600);
       expect(find.text('Host 1', skipOffstage: false), findsNothing);
     });
 
