@@ -38,8 +38,8 @@ class _Host extends MockSessionWithChannel {
   void close() => closed = true;
 
   void send(String text) => _stdout.add(utf8.encode(text));
-  void answer(int id, String output) =>
-      send('$id ${utf8.encode(output).length}\n$output');
+  void answer(int id, String output, {bool complete = true}) =>
+      send('$id ${utf8.encode(output).length}${complete ? '' : '+'}\n$output');
   void hangUp() => unawaited(_stdout.close());
 
   int get commands => '__flutty_run '.allMatches('$commandLine$written').length;
@@ -161,7 +161,7 @@ void registerDomainServicesAgentListCommandChannelTests() {
           '7 $size\n$tricky'
           '1 0\n'
           '2 -\n'
-          '12 3\nend',
+          '12 2+\nen12 3\nend',
         );
         for (var chunk = 1; chunk <= bytes.length; chunk++) {
           final frames = await Stream.fromIterable([
@@ -173,10 +173,11 @@ void registerDomainServicesAgentListCommandChannelTests() {
               ),
           ]).transform(agentListFrames()).toList();
           expect(frames, [
-            (id: 7, output: tricky),
-            (id: 1, output: ''),
-            (id: 2, output: null),
-            (id: 12, output: 'end'),
+            (id: 7, output: tricky, complete: true),
+            (id: 1, output: '', complete: true),
+            (id: 2, output: null, complete: true),
+            (id: 12, output: 'en', complete: false),
+            (id: 12, output: 'end', complete: true),
           ], reason: 'chunks of $chunk');
         }
       });
@@ -187,7 +188,7 @@ void registerDomainServicesAgentListCommandChannelTests() {
         await expectLater(
           frames,
           emitsInOrder([
-            (id: 1, output: 'ok'),
+            (id: 1, output: 'ok', complete: true),
             emitsError(isFormatException),
             emitsDone,
           ]),
@@ -316,35 +317,77 @@ void registerDomainServicesAgentListCommandChannelTests() {
       });
     }
 
-    test('commands that hang end with what they wrote', () {
+    test('commands that hang end with what they wrote, a slow one goes on', () {
       fakeAsync((time) {
         final (:session, :hosts) = _fakeHosts();
         final channel = _channel(session);
-        final answers = _run(channel, ['quick', 'hangs', 'hangs too']);
+        final answers = _run(channel, [
+          'quick',
+          'hangs',
+          'hangs later',
+          'slow',
+        ]);
         time.elapse(Duration.zero);
-        hosts.single
+        final host = hosts.single
           ..send(_ready)
           ..answer(0, 'ok');
-        time.elapse(const Duration(seconds: 9));
-        expect(answers, [('quick', (output: 'ok', timedOut: false))]);
+        expect('${host.written}', isEmpty);
+        void askedAfterFiveSeconds(Map<int, String> parts) {
+          final before = '${host.written}';
+          time.elapse(const Duration(milliseconds: 4999));
+          expect('${host.written}', before);
+          time.elapse(const Duration(milliseconds: 1));
+          expect(
+            '${host.written}',
+            [
+              before,
+              for (final id in parts.keys) '__flutty_send $id +\n',
+              '__flutty_end\n',
+            ].join(),
+          );
+          parts.forEach((id, part) => host.answer(id, part, complete: false));
+          time.flushMicrotasks();
+        }
 
-        time.elapse(const Duration(milliseconds: 1100));
-        expect(
-          '${hosts.single.written}',
-          '__flutty_send 1\n__flutty_send 2\n__flutty_end\n',
-        );
-        hosts.single.answer(1, 'part');
-        time.elapse(const Duration(seconds: 1));
-        expect(answers.skip(1), [
-          ('hangs', (output: 'part', timedOut: true)),
-          ('hangs too', (output: '', timedOut: true)),
+        askedAfterFiveSeconds({1: '', 2: 'part', 3: 'a'});
+        expect(answers, [('quick', (output: 'ok', timedOut: false))]);
+        askedAfterFiveSeconds({1: '', 2: 'part', 3: 'ab'});
+        expect(answers.skip(1), [('hangs', (output: '', timedOut: true))]);
+        askedAfterFiveSeconds({2: 'part', 3: 'ab'});
+        expect(answers.skip(2), [
+          ('hangs later', (output: 'part', timedOut: true)),
         ]);
-        verify(hosts.single.channel.destroy).called(1);
+        askedAfterFiveSeconds({3: 'abc'});
+        host.answer(3, 'abcd');
+        time.elapse(const Duration(milliseconds: 200));
+        expect(answers.skip(3), [('slow', (output: 'abcd', timedOut: false))]);
+        verify(host.channel.destroy).called(1);
 
         // The next list still runs side by side.
         _run(_channel(session), ['quick']);
         time.elapse(Duration.zero);
         expect(hosts, hasLength(2));
+      });
+    });
+
+    test('a host that falls silent ends the commands that wait', () {
+      fakeAsync((time) {
+        final (:session, :hosts) = _fakeHosts();
+        final channel = _channel(session);
+        final answers = _run(channel, ['quick', 'lost']);
+        time.elapse(Duration.zero);
+        hosts.single
+          ..send(_ready)
+          ..answer(0, 'ok');
+        time.elapse(const Duration(milliseconds: 10100));
+        expect(answers.last, ('lost', (output: '', timedOut: true)));
+
+        // The channel is not refused, but the next one cannot open.
+        when(() => session.client.execute(any(), pty: any(named: 'pty')))
+            .thenThrow(StateError('closed'));
+        final later = _run(channel, ['later']);
+        time.elapse(Duration.zero);
+        expect(later, [('later', null)]);
       });
     });
 
@@ -441,6 +484,12 @@ void registerDomainServicesAgentListCommandChannelTests() {
             ' a\n\\b\nc\n',
           );
           expect((await channel.run('exit 3'))?.output, '');
+          expect(
+            await channel.run(
+              r'for i in 1 2 3 4 5 6 7 8; do echo $i; sleep 0.5; done',
+            ),
+            (output: '1\n2\n3\n4\n5\n6\n7\n8\n', timedOut: false),
+          );
           final hung = await hangs;
           expect(hung?.timedOut, isTrue);
           sleep = int.parse(hung!.output);
@@ -498,14 +547,24 @@ void registerDomainServicesAgentListCommandChannelTests() {
 
       test('a script that hangs or breaks holds back no other', () async {
         await onPowerShell((channel) async {
-          final hangs = channel.run(script('Start-Sleep 600'));
+          String send(String text) =>
+              '[void]\$__flOut.Append($text);'
+              '$powerShellUtf8OutputEpilogue[void]\$__flOut.Clear();';
+          final hangs = channel.run(script('${send('"part"')}Start-Sleep 600'));
+          final slow = channel.run(
+            script(
+              'foreach(\$i in 1..8){${send(r'"$i"')}'
+              'Start-Sleep -Milliseconds 500}',
+            ),
+          );
           final broken = channel.run('this is ( not a script');
           expect(
             (await channel.run(script(r'[void]$__flOut.Append("ok")')))?.output,
             'ok',
           );
           expect(await broken, isNull);
-          expect(await hangs, (output: '', timedOut: true));
+          expect(await slow, (output: '12345678', timedOut: false));
+          expect(await hangs, (output: 'part', timedOut: true));
         });
       }, tags: ['windows-ci']);
     }, skip: Platform.isWindows ? null : 'needs Windows');

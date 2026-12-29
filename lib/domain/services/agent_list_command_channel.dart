@@ -29,9 +29,6 @@ const _idleGrace = Duration(milliseconds: 100);
 /// most.
 const _maxOpenTime = Duration(minutes: 1);
 
-/// How long the host may take to send what stalled commands wrote so far.
-const _partialAnswerTimeout = Duration(seconds: 1);
-
 /// The longest command line. Dropbear refuses one of more than 9,000 bytes.
 const _maxCommandLineLength = 8000;
 
@@ -41,7 +38,7 @@ const _maxCommandLineLength = 8000;
 /// A command runs in the login shell, as it does in a channel of its own, and
 /// writes to a file, because others run beside it. The first pipe holds a line
 /// for each command that may still start, the second one for the right to send
-/// an answer.
+/// an answer. `__flutty_send 3 +` sends what command 3 wrote so far.
 ///
 /// When stdin ends, the folder goes, and with it every `__flutty_run` that waits
 /// for a pipe: a line in each pipe wakes them one after another. Commands that
@@ -68,7 +65,7 @@ __flutty_take() {
 __flutty_send() {
   __flutty_take 5
   __flutty_size=\$((\$(wc -c <"\$__flutty_dir/\$1")))
-  printf '%s %s\\n' "\$1" "\$__flutty_size"
+  printf '%s %s%s\\n' "\$1" "\$__flutty_size" "\$2"
   [ "\$__flutty_size" = 0 ] ||
     dd if="\$__flutty_dir/\$1" bs="\$__flutty_size" count=1
   echo >&5
@@ -97,7 +94,8 @@ done
 ''')}';
 
 /// Runs the scripts it reads from stdin on a Windows host, each a line with a
-/// number and the script in base64, and sends a frame for each.
+/// number and the script in base64, and sends a frame for each. A number alone
+/// asks for what that script wrote so far.
 ///
 /// A runspace pool keeps a script that hangs or fails from holding back the
 /// others. Scripts write to `$__flSink` instead of the process's stdout.
@@ -115,46 +113,62 @@ const windowsAgentListHostScript =
 \$out=[Console]::OpenStandardOutput()
 \$pool=[RunspaceFactory]::CreateRunspacePool(1,$_parallelCommands)
 \$pool.Open()
-\$work={
-  param(\$id,\$script,\$out)
-  \$ProgressPreference='SilentlyContinue'
-  \$__flSink=New-Object IO.MemoryStream
-  \$size='-'
-  try{
-    \$run=[ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\$script)))
-    [void](& \$run)
-    \$size=\$__flSink.Length
-  }catch{}
-  \$head=[Text.Encoding]::ASCII.GetBytes("\$id \$size`n")
+\$send={
+  param(\$out,\$line,\$sink,\$count)
+  \$head=[Text.Encoding]::ASCII.GetBytes("\$line`n")
   [Threading.Monitor]::Enter(\$out)
   try{
     \$out.Write(\$head,0,\$head.Length)
-    if(\$size -ne '-'){\$__flSink.WriteTo(\$out)}
+    \$out.Write(\$sink.GetBuffer(),0,\$count)
     \$out.Flush()
   }finally{[Threading.Monitor]::Exit(\$out)}
 }
-\$ready=[Text.Encoding]::ASCII.GetBytes("`n$_readyMarker`n")
-\$out.Write(\$ready,0,\$ready.Length)
-\$out.Flush()
+\$work={
+  param(\$id,\$script,\$out,\$send,\$__flSink)
+  \$ProgressPreference='SilentlyContinue'
+  \$line="\$id -"
+  \$count=0
+  try{
+    \$run=[ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\$script)))
+    [void](& \$run)
+    \$count=\$__flSink.Position
+    \$line="\$id \$count"
+  }catch{}
+  & ([ScriptBlock]::Create(\$send)) \$out \$line \$__flSink \$count
+}
+\$sinks=@{}
+\$ready=New-Object IO.MemoryStream
+& \$send \$out "`n$_readyMarker" \$ready 0
 \$input|ForEach-Object{
   \$id,\$script=\$_.Split(' ')
-  \$job=[PowerShell]::Create()
-  \$job.RunspacePool=\$pool
-  [void]\$job.AddScript(\$work.ToString()).AddArgument(\$id).AddArgument(\$script).AddArgument(\$out)
-  [void]\$job.BeginInvoke()
+  if(\$script){
+    \$sinks[\$id]=New-Object IO.MemoryStream
+    \$job=[PowerShell]::Create()
+    \$job.RunspacePool=\$pool
+    [void]\$job.AddScript(\$work.ToString())
+    foreach(\$value in \$id,\$script,\$out,\$send.ToString(),\$sinks[\$id]){[void]\$job.AddArgument(\$value)}
+    [void]\$job.BeginInvoke()
+  }else{
+    \$count=\$sinks[\$id].Position
+    & \$send \$out "\$id \$count+" \$sinks[\$id] \$count
+  }
 }
 ''';
 
-/// Splits the host's stdout into frames: a command's number, and its output or
-/// null when the host could not run it. What a login script prints before the
+/// What the host sent for a command: its [output], or null when the host could
+/// not run it. While the command still runs, it is not [complete].
+typedef AgentListFrame = ({int id, String? output, bool complete});
+
+/// Splits the host's stdout into frames. What a login script prints before the
 /// ready marker is skipped.
 @visibleForTesting
-StreamTransformer<Uint8List, ({int id, String? output})> agentListFrames() {
+StreamTransformer<Uint8List, AgentListFrame> agentListFrames() {
   final line = BytesBuilder();
   final body = BytesBuilder();
   var ready = false;
   var bodyId = -1;
   var bodyLeft = 0;
+  var complete = true;
   return StreamTransformer.fromHandlers(
     handleData: (chunk, sink) {
       var start = 0;
@@ -186,15 +200,17 @@ StreamTransformer<Uint8List, ({int id, String? output})> agentListFrames() {
           }
           bodyId = int.parse(header[1]!);
           if (header[2] == '-') {
-            sink.add((id: bodyId, output: null));
+            sink.add((id: bodyId, output: null, complete: true));
             continue;
           }
           bodyLeft = int.parse(header[2]!);
+          complete = header[3]!.isEmpty;
         }
         if (bodyLeft == 0) {
           sink.add((
             id: bodyId,
             output: utf8.decode(body.takeBytes(), allowMalformed: true),
+            complete: complete,
           ));
         }
       }
@@ -202,9 +218,9 @@ StreamTransformer<Uint8List, ({int id, String? output})> agentListFrames() {
   );
 }
 
-final _frameHeader = RegExp(r'^(\d+) (\d+|-)$');
+final _frameHeader = RegExp(r'^(\d+) (\d+|-)(\+?)$');
 
-/// What a command wrote, and whether it stalled before it was done.
+/// What a command wrote, and whether it hung before it was done.
 typedef AgentListAnswer = ({String output, bool timedOut});
 
 /// Runs the commands that list agents' sessions through one SSH channel, side
@@ -221,7 +237,8 @@ typedef AgentListAnswer = ({String output, bool timedOut});
 class AgentListCommandChannel {
   /// Creates a channel for one list on [_session]. Nothing opens before [run].
   ///
-  /// Commands that stay silent for [answerTimeout] end with what they wrote.
+  /// A command that writes nothing for [answerTimeout] ends with what it wrote,
+  /// as a command on its own does.
   AgentListCommandChannel(this._session, {required Duration answerTimeout})
     : _answerTimeout = answerTimeout;
 
@@ -238,7 +255,15 @@ class AgentListCommandChannel {
   Completer<void>? _ended;
   Timer? _timer;
   var _answered = 0;
-  var _stalled = false;
+  var _hung = 0;
+
+  /// Whether the host was asked, since its last sign of life, for what the
+  /// waiting commands wrote so far.
+  var _asked = false;
+
+  /// The answers to that, and how many times in a row a command had written
+  /// nothing new.
+  final _parts = <int, ({String output, int unchanged})>{};
 
   /// Runs every later command on this connection on its own.
   void refuse() => _refused[_session] = true;
@@ -247,8 +272,7 @@ class AgentListCommandChannel {
   /// [powerShellUtf8OutputScript], and returns its output, or null when the
   /// caller has to run it on its own.
   Future<AgentListAnswer?> run(String command) {
-    final ending = _exec != null && _stalled;
-    if (ending || (_refused[_session] ?? false)) return Future.value();
+    if (_refused[_session] ?? false) return Future.value();
     final id = _nextId++;
     final line = _session.remoteIsWindows
         ? _windowsLine(id, command)
@@ -300,8 +324,6 @@ class AgentListCommandChannel {
     exec.stderr.drain<void>().ignore();
     final ended = _ended = Completer<void>();
     final limit = Timer(_maxOpenTime, () => _end(exec));
-    _answered = 0;
-    _stalled = false;
     _exec = exec;
     final frames = exec.stdout
         .map((chunk) {
@@ -310,7 +332,7 @@ class AgentListCommandChannel {
         })
         .transform(agentListFrames())
         .listen(
-          (frame) => _onFrame(exec, frame.id, frame.output),
+          (frame) => _onFrame(exec, frame),
           onError: (Object _) => _end(exec),
           onDone: () => _end(exec),
           cancelOnError: true,
@@ -338,52 +360,76 @@ class AgentListCommandChannel {
     }
   }
 
-  void _onFrame(SSHSession exec, int id, String? output) {
+  void _onFrame(SSHSession exec, AgentListFrame frame) {
+    if (!identical(exec, _exec)) return;
+    final (:id, :output, :complete) = frame;
+    if (!complete) {
+      final before = _parts[id] ?? (output: '', unchanged: 0);
+      final unchanged = output == before.output ? before.unchanged + 1 : 0;
+      _parts[id] = (output: output!, unchanged: unchanged);
+      if (unchanged < 2 || !_waiting.containsKey(id)) return;
+      _hung++;
+    }
     _answered++;
+    if (output == null) refuse();
     _waiting
         .remove(id)
         ?.answer
-        .complete(output == null ? null : (output: output, timedOut: _stalled));
-    if (output == null) refuse();
-    if (_stalled && _waiting.isEmpty) return _end(exec);
+        .complete(
+          output == null ? null : (output: output, timedOut: !complete),
+        );
     _restartTimer();
   }
 
   void _restartTimer() {
     final exec = _exec;
-    if (exec == null || _stalled) return;
+    if (exec == null) return;
+    _asked = false;
     _timer?.cancel();
     _timer = _waiting.isEmpty
         ? Timer(_idleGrace, () => _end(exec))
         : Timer(
-            _answered == 0 ? _firstAnswerTimeout : _answerTimeout,
+            _answered == 0 ? _firstAnswerTimeout : _answerTimeout ~/ 2,
             () => _onSilence(exec),
           );
   }
 
-  /// Ends the commands that hang, as the timeout of a command on its own does.
+  /// Asks what the commands wrote so far, to tell slow ones from hanging ones.
+  /// The host is asked twice in [_answerTimeout].
   void _onSilence(SSHSession exec) {
     // With more than these, some wait for others and never ran.
-    _stalled = _answered > 0 && _waiting.length <= _parallelCommands;
-    if (!_stalled || _session.remoteIsWindows) return _end(exec);
-    _timer = Timer(_partialAnswerTimeout, () => _end(exec));
-    _send(exec, [for (final id in _waiting.keys) '__flutty_send $id\n'].join());
+    final allRun = _waiting.length + _hung <= _parallelCommands;
+    if (_answered == 0 || _asked) {
+      return _end(exec, hung: _answered > 0 && allRun);
+    }
+    _restartTimer();
+    _asked = true;
+    if (!allRun) return;
+    final windows = _session.remoteIsWindows;
+    _send(
+      exec,
+      [
+        for (final id in _waiting.keys)
+          if (windows) '$id\n' else '__flutty_send $id +\n',
+      ].join(),
+    );
   }
 
   /// Closes the channel [exec], or gives up on opening one when it is null.
-  /// A later command opens a new channel.
-  void _end(SSHSession? exec) {
+  /// Commands without an answer are [hung], or run on their own. A later
+  /// command opens a new channel.
+  void _end(SSHSession? exec, {bool hung = false}) {
     if (!identical(exec, _exec)) return;
     _timer?.cancel();
     _exec = null;
     _requested = false;
-    final left = [..._waiting.values];
-    _waiting.clear();
-    if (left.isNotEmpty && !_stalled) refuse();
+    final left = {..._waiting};
+    final parts = {..._parts};
+    if (left.isNotEmpty && !hung) refuse();
     if (exec != null) {
       closeAbandonedSshExec(
         exec,
-        grace: left.isEmpty && !_stalled
+        grace: left.isEmpty && _hung == 0
             ? abandonedSshExecCloseGrace
             : Duration.zero,
       ).ignore();
@@ -394,12 +440,18 @@ class AgentListCommandChannel {
       fields: {
         'connectionId': _session.connectionId,
         'answered': _answered,
+        'hung': _hung,
         'unanswered': left.length,
-        'stalled': _stalled,
       },
     );
-    for (final command in left) {
-      command.answer.complete(_stalled ? (output: '', timedOut: true) : null);
+    _waiting.clear();
+    _parts.clear();
+    _answered = 0;
+    _hung = 0;
+    for (final MapEntry(key: id, value: command) in left.entries) {
+      command.answer.complete(
+        hung ? (output: parts[id]?.output ?? '', timedOut: true) : null,
+      );
     }
     _ended?.complete();
     _ended = null;
