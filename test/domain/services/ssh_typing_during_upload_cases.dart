@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/message/msg_channel.dart';
+import 'package:dartssh2/src/message/msg_kex.dart';
 import 'package:dartssh2/src/socket/ssh_socket_io.dart';
 import 'package:dartssh2/src/ssh_channel.dart';
 import 'package:dartssh2/src/ssh_client.dart' show clientTestHooks;
@@ -156,6 +157,13 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       expect(data[key].$2, [1, 2, 3]);
       final before = data.take(key).fold(0, (sum, p) => sum + p.$2.length);
       expect(before, lessThan(_upload ~/ 2));
+      expect(
+        _join([
+          for (final (id, part) in data)
+            if (id == 1) part,
+        ]),
+        _bytes,
+      );
     });
 
     test('nor does it wait for the upload through a jump host', () async {
@@ -192,18 +200,26 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       );
     });
 
-    test('nor for the upload of a tunnel that has ended', () async {
-      final link = await _Link.open();
-      final tunnel = SSHForwardChannel(
-        _open(_client(SSHNativeSocket(link.near)), 9),
-      );
-      tunnel.sink.add(_bytes);
-      await _pause();
-      final drained = SSHPacedSink.drained(tunnel.sink);
-      expect(drained, isNotNull);
-      tunnel.destroy();
-      await drained;
-      expect(SSHPacedSink.drained(tunnel.sink), isNull);
+    test('an upload that loses its connection ends quietly', () async {
+      final uncaught = await collectUncaughtErrors(() async {
+        for (final tunnelled in [false, true]) {
+          final link = await _Link.open();
+          final outer = _client(SSHNativeSocket(link.near));
+          final client = tunnelled
+              ? _client(SSHForwardChannel(_open(outer, 9)))
+              : outer;
+          final upload = _open(client, 1)..addData(_bytes);
+          await _pause();
+          expect(upload.pendingOutputBytes, greaterThan(0));
+          link
+            ..send([1])
+            ..hangUp();
+          await upload.done;
+          await client.done.then((_) {}, onError: (Object _) {});
+          await _pause();
+        }
+      });
+      expect(uncaught, isEmpty);
     });
 
     test('an upload stays behind during a key exchange', () async {
@@ -224,6 +240,29 @@ void registerDomainServicesSshTypingDuringUploadTests() {
         expect(hooks.rekeyPendingPackets.length, 2);
       });
       expect(uncaught, isEmpty);
+    });
+
+    test('nor does it get ahead when the exchange ends', () async {
+      final link = await _Link.open();
+      final client = _client(SSHNativeSocket(link.near));
+      final hooks = transportTestHooks(clientTestHooks(client).transport);
+      _open(client, 1).addData(_bytes);
+      await _pause();
+      hooks.kexInProgress = true;
+      final upload = _open(client, 2)..addData(_bytes);
+      await _pause();
+      expect(upload.pendingOutputBytes, _bytes.length - _packet);
+      hooks
+        ..kexType = SSHKexType.x25519
+        ..serverCipherType = SSHCipherType.aes256gcm
+        ..sharedSecret = BigInt.one
+        ..exchangeHash = Uint8List(32)
+        ..sessionId = Uint8List(32);
+      await hooks.handleMessageNewKeys(SSH_Message_NewKeys().encode());
+      await _pause();
+      expect(hooks.rekeyPendingPackets, isEmpty);
+      expect(upload.pendingOutputBytes, _bytes.length - _packet);
+      link.hangUp();
     });
 
     test(
@@ -336,6 +375,40 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       ]);
     });
 
+    test('a closed channel stops waiting, and only that one', () async {
+      final sent = <int>[];
+      final channels = [
+        for (final id in [1, 2])
+          _channel(
+            (_) => sent.add(id),
+            id: id,
+            transportDrained: () => Completer<void>().future,
+          ).channel..addData(Uint8List(_packet)),
+      ];
+      final waiting = [for (final channel in channels) channel.outputSent!];
+      channels.last.addData(Uint8List(_packet));
+      await _pause(1);
+      expect(sent, [1, 2]);
+      unawaited(channels.first.close());
+      await waiting.first;
+      await _pause(1);
+      expect(sent, [1, 2, 1]);
+      expect(channels.last.pendingOutputBytes, _packet);
+    });
+
+    test('counts what a stream adds to a tunnel', () async {
+      final sent = <SSHMessage>[];
+      final channel = _channel(sent.add, window: _packet).channel;
+      final tunnel = SSHForwardChannel(channel);
+      final data = Uint8List.sublistView(_bytes, 0, 3 * _packet);
+      unawaited(tunnel.sink.addStream(Stream.value(data)));
+      await _pause(1);
+      expect(sent, hasLength(1));
+      expect(channel.pendingOutputBytes, 2 * _packet);
+      expect(SSHPacedSink.drained(tunnel.sink), isNotNull);
+      channel.destroy();
+    });
+
     test('several uploads take turns', () async {
       final sent = <int>[];
       var drained = Completer<void>();
@@ -393,10 +466,8 @@ void registerDomainServicesSshTypingDuringUploadTests() {
     test('leaves nobody waiting when it is destroyed', () async {
       final link = await _Link.open();
       final socket = SSHNativeSocket(link.near)..sink.add(_bytes);
-      final drained = SSHPacedSink.drained(socket.sink);
       final flushed = socket.flush();
       socket.destroy();
-      await drained;
       await flushed;
       await socket.flush();
       await socket.done;
@@ -408,12 +479,10 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       final uncaught = await collectUncaughtErrors(() async {
         final link = await _Link.open();
         final socket = SSHNativeSocket(link.near)..sink.add(_bytes);
-        final drained = SSHPacedSink.drained(socket.sink);
         link
           ..send([1])
           ..hangUp();
         await expectLater(socket.flush(), throwsA(isA<SocketException>()));
-        await drained;
         await expectLater(socket.flush(), throwsA(isA<SocketException>()));
         await expectLater(socket.done, throwsA(isA<SocketException>()));
         await expectLater(socket.sink.done, throwsA(isA<SocketException>()));

@@ -49,8 +49,9 @@ class SSHPacedSink implements StreamSink<List<int>> {
   final Future<void>? Function() _drained;
   final void Function(int length)? _onAdd;
 
-  /// Completes once everything given to [sink] has been passed on. Null if it
-  /// already has been, or if [sink] does not tell.
+  /// Completes once everything given to [sink] has been passed on, and never if
+  /// the connection ends first. Null if there is nothing to wait for, or if
+  /// [sink] does not tell.
   static Future<void>? drained(StreamSink<List<int>> sink) =>
       sink is SSHPacedSink ? sink._drained() : null;
 
@@ -65,7 +66,12 @@ class SSHPacedSink implements StreamSink<List<int>> {
       _sink.addError(error, stackTrace);
 
   @override
-  Future<void> addStream(Stream<List<int>> stream) => _sink.addStream(stream);
+  Future<void> addStream(Stream<List<int>> stream) => _sink.addStream(
+        stream.map((data) {
+          _onAdd?.call(data.length);
+          return data;
+        }),
+      );
 
   @override
   Future<void> close() => _sink.close();

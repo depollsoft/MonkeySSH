@@ -39,7 +39,7 @@ class SSHChannelController {
   final Future<void> Function()? onFlush;
 
   /// MonkeySSH patch: completes once what was sent before has left this
-  /// process, or null if it already has.
+  /// process, and never if the connection ends first. Null if it already has.
   final Future<void>? Function()? transportDrained;
 
   SSHChannelController({
@@ -69,8 +69,7 @@ class SSHChannelController {
   // has not sent yet, so a caller can tell when the peer stops reading.
   var _pendingOutputBytes = 0;
 
-  /// MonkeySSH patch: completes when [_pendingOutputBytes] reaches zero, or no
-  /// more will be sent.
+  /// MonkeySSH patch: completes when [_pendingOutputBytes] reaches zero.
   Completer<void>? _outputSent;
 
   /// MonkeySSH patch: how much this channel may send before it asks whether
@@ -79,6 +78,15 @@ class SSHChannelController {
 
   /// Bytes sent since the socket was last seen to keep up.
   var _uncheckedOutputBytes = 0;
+
+  /// MonkeySSH patch: ends the upload loop's wait for the socket, which may
+  /// never come if this side closes the channel or the connection is lost.
+  Completer<void>? _outputTurn;
+
+  void _endOutputWait() {
+    _outputTurn?.complete();
+    _outputTurn = null;
+  }
 
   /// A [StreamController] that receives data from the remote side.
   ///
@@ -477,17 +485,12 @@ class SSHChannelController {
     return false;
   }
 
-  void _releaseOutputSent() {
-    _outputSent?.complete();
-    _outputSent = null;
-  }
-
   void _sendEOFIfNeeded() {
     printDebug?.call('SSHChannel._sendEOFIfNeeded');
     if (_done.isCompleted) return;
     if (_hasSentEOF) return;
     _hasSentEOF = true;
-    _releaseOutputSent();
+    _endOutputWait();
 
     try {
       sendMessage(SSH_Message_Channel_EOF(recipientChannel: remoteId));
@@ -555,10 +558,19 @@ class SSHChannelController {
       // not for the whole window.
       if (_uncheckedOutputBytes >= _smallOutputBytes) {
         final drained = transportDrained?.call();
-        if (drained != null) await drained;
+        if (drained != null && !_hasSentEOF) {
+          final turn = _outputTurn = Completer<void>();
+          unawaited(drained.then((_) {
+            if (identical(turn, _outputTurn)) _endOutputWait();
+          }));
+          await turn.future;
+        }
         _uncheckedOutputBytes = 0;
       }
-      if (_pendingOutputBytes == 0) _releaseOutputSent();
+      if (_pendingOutputBytes == 0) {
+        _outputSent?.complete();
+        _outputSent = null;
+      }
 
       if (_remoteWindow <= 0) {
         return;
@@ -651,12 +663,11 @@ class SSHChannel {
   /// [pendingOutputBytes].
   void expectOutput(int length) => _controller._pendingOutputBytes += length;
 
-  /// MonkeySSH patch: completes once [pendingOutputBytes] is zero or this side
-  /// has ended the channel. Null if that is so now.
-  Future<void>? get outputSent =>
-      pendingOutputBytes == 0 || _controller._hasSentEOF
-          ? null
-          : (_controller._outputSent ??= Completer<void>()).future;
+  /// MonkeySSH patch: completes once [pendingOutputBytes] is zero, and never if
+  /// the channel ends first. Null if it is zero now.
+  Future<void>? get outputSent => pendingOutputBytes == 0
+      ? null
+      : (_controller._outputSent ??= Completer<void>()).future;
 
   /// Force flush any buffered outgoing data on this channel to the socket.
   Future<void> flush() => _controller.flush();

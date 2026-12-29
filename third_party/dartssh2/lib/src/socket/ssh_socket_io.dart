@@ -46,8 +46,6 @@ class SSHNativeSocket implements SSHSocket {
 
   Completer<void>? _drained;
 
-  bool _failed = false;
-
   /// How much the system may hold that TCP cannot send yet. Without a limit,
   /// Linux keeps up to 4 MiB, which takes longer to send than any key should
   /// wait. Small enough for that, large enough to keep a fast link busy.
@@ -77,13 +75,10 @@ class SSHNativeSocket implements SSHSocket {
   }
 
   void _finish() {
-    _releaseDrained();
     if (!_done.isCompleted) _done.complete();
   }
 
   void _fail(Object error, StackTrace stackTrace) {
-    _failed = true;
-    _releaseDrained();
     if (!_done.isCompleted) _done.completeError(error, stackTrace);
   }
 
@@ -115,9 +110,12 @@ class SSHNativeSocket implements SSHSocket {
 
   @override
   Future<void> flush() async {
-    await SSHPacedSink.drained(sink);
-    // Reports what went wrong with the bytes that were still waiting.
-    if (_failed) await done;
+    final drained = SSHPacedSink.drained(sink);
+    if (drained != null) {
+      await Future.any([drained, done]);
+    } else if (_done.isCompleted) {
+      await done;
+    }
   }
 
   @override
