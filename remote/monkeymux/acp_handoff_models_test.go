@@ -1972,8 +1972,9 @@ func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
 
 	t.Run("readOnly parent inherits readOnly and refuses read_only: false", func(t *testing.T) {
 		child := newHandoffTestAgent(t, "Inherited RO.")
+		explicitChild := newHandoffTestAgent(t, "Explicit RO.")
 		roCfg := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":false,"permissionPolicy":"readOnly"`, 1)
-		rig := newHandoffTestRig(t, roCfg, child)
+		rig := newHandoffTestRig(t, roCfg, child, explicitChild)
 
 		if text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Edit","summary":"Edit","read_only":false}`); !isErr || !strings.Contains(text, "Cannot disable") {
 			t.Fatalf("expected read_only:false rejection under readOnly parent, got %q (err=%v)", text, isErr)
@@ -1988,6 +1989,57 @@ func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
 		child.bridge.mu.Unlock()
 		if gotPolicy != acpPermissionPolicyReadOnly || gotAutoReads {
 			t.Fatalf("inherited child policy=%q autoReads=%v, want readOnly/false", gotPolicy, gotAutoReads)
+		}
+
+		// Spawn a second child with an explicit read_only: true cap under the same readOnly parent.
+		if text2, isErr2 := rig.call("delegate_task", `{"agent":"codex","task":"Inspect 2","summary":"Inspect 2","read_only":true,"wait_seconds":10}`); isErr2 || !strings.Contains(text2, "Explicit RO.") {
+			t.Fatalf("explicit readOnly delegate_task = %q (err=%v)", text2, isErr2)
+		}
+
+		rig.parent.handoff.mu.Lock()
+		if len(rig.parent.handoff.tasks) != 2 {
+			rig.parent.handoff.mu.Unlock()
+			t.Fatalf("expected 2 handoff tasks, got %d", len(rig.parent.handoff.tasks))
+		}
+		inheritedShown := rig.parent.handoff.tasks[0].shown
+		explicitShown := rig.parent.handoff.tasks[1].shown
+		rig.parent.handoff.mu.Unlock()
+
+		// Upgrading the parent from readOnly to ask lifts the uncapped inherited
+		// child on both child and parent bridges while keeping the explicit
+		// read_only: true child locked to readOnly.
+		rig.parent.mu.Lock()
+		rig.parent.hostPermissionPolicy = acpPermissionPolicyAsk
+		rig.parent.hostPermissionPolicyBySession = nil
+		rig.parent.mu.Unlock()
+		rig.parent.handoff.syncChildPermissions(rig.parent, "", acpPermissionPolicyAsk)
+
+		editParams := json.RawMessage(`{"sessionId":"` + inheritedShown + `","toolCall":{"toolCallId":"tc-edit-1","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		rig.parent.mu.Lock()
+		inheritedParentPolicy := rig.parent.hostPermissionPolicyForSessionLocked(inheritedShown)
+		inheritedDecision := rig.parent.hostPermissionDecisionForSessionLocked(inheritedShown, editParams)
+		explicitParentPolicy := rig.parent.hostPermissionPolicyForSessionLocked(explicitShown)
+		explicitDecision := rig.parent.hostPermissionDecisionForSessionLocked(explicitShown, editParams)
+		var inheritedRetainedPolicy, explicitRetainedPolicy string
+		if idx, ok := rig.parent.childIndex[inheritedShown]; ok {
+			if meta, ok := parseAcpChildMonkeySSHMeta(rig.parent.childAssociations[idx].Update.Meta); ok {
+				inheritedRetainedPolicy = meta.PermissionPolicy
+			}
+		}
+		if idx, ok := rig.parent.childIndex[explicitShown]; ok {
+			if meta, ok := parseAcpChildMonkeySSHMeta(rig.parent.childAssociations[idx].Update.Meta); ok {
+				explicitRetainedPolicy = meta.PermissionPolicy
+			}
+		}
+		rig.parent.mu.Unlock()
+
+		if inheritedParentPolicy != acpPermissionPolicyAsk || inheritedDecision != acpHostPermissionRelay || inheritedRetainedPolicy != "" {
+			t.Fatalf("upgraded inherited child = (parentPolicy=%q, decision=%v, retained=%q), want (ask, relay, empty)",
+				inheritedParentPolicy, inheritedDecision, inheritedRetainedPolicy)
+		}
+		if explicitParentPolicy != acpPermissionPolicyReadOnly || explicitDecision != acpHostPermissionDeny || explicitRetainedPolicy != acpPermissionPolicyReadOnly {
+			t.Fatalf("explicit readOnly child after parent upgrade = (parentPolicy=%q, decision=%v, retained=%q), want (readOnly, deny, readOnly)",
+				explicitParentPolicy, explicitDecision, explicitRetainedPolicy)
 		}
 	})
 

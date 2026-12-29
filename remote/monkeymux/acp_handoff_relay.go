@@ -118,7 +118,6 @@ func (s *handoffBridgeState) announceContext(ctx context.Context, b *acpBridge, 
 	agentLabel := strings.TrimSpace(task.agent.Label)
 	agentID := strings.TrimSpace(task.agent.ID)
 	providerID := strings.TrimSpace(task.agent.ProviderID)
-	effectivePolicy := task.effectivePermissionPolicyLocked()
 	s.mu.Unlock()
 	said := fmt.Sprintf("%d %s %s %s", turn, reported["state"], reported["stopReason"], model)
 	if said == task.announced && !repeat {
@@ -150,7 +149,7 @@ func (s *handoffBridgeState) announceContext(ctx context.Context, b *acpBridge, 
 	if model != "" {
 		msshMeta["model"] = model
 	}
-	if effectivePolicy == acpPermissionPolicyReadOnly {
+	if task.readOnlyOverride {
 		msshMeta["permissionPolicy"] = acpPermissionPolicyReadOnly
 	} else if task.requireApprovalOverride {
 		msshMeta["permissionPolicy"] = acpPermissionPolicyAsk
@@ -617,7 +616,7 @@ func (s *handoffBridgeState) reapplyChildAskOverrides(b *acpBridge) {
 		if task.closed {
 			continue
 		}
-		if effective := task.effectivePermissionPolicyLocked(); effective == acpPermissionPolicyReadOnly {
+		if task.readOnlyOverride {
 			overrides = append(overrides, childOverride{shown: task.shown, policy: acpPermissionPolicyReadOnly})
 		} else if task.requireApprovalOverride {
 			overrides = append(overrides, childOverride{shown: task.shown, policy: acpPermissionPolicyAsk})
@@ -677,6 +676,7 @@ func (s *handoffBridgeState) syncChildPermissionsAtGen(b *acpBridge, session str
 		policy                  string
 		autoApprove             bool
 		readOnlyAutoApproveRead bool
+		clearParentOverride     bool
 		stop                    bool
 		stopText                string
 	}
@@ -724,6 +724,7 @@ func (s *handoffBridgeState) syncChildPermissionsAtGen(b *acpBridge, session str
 				policy:                  newPolicy,
 				autoApprove:             newAutoApprove,
 				readOnlyAutoApproveRead: false,
+				clearParentOverride:     newPolicy != acpPermissionPolicyReadOnly,
 			})
 		}
 	}
@@ -749,6 +750,18 @@ func (s *handoffBridgeState) syncChildPermissionsAtGen(b *acpBridge, session str
 		denials, resolvedIDs := task.child.denyProhibitedPendingPermissionsLocked()
 		task.child.mu.Unlock()
 		task.child.flushHostPermissionDenials(denials, resolvedIDs)
+		if action.clearParentOverride {
+			b.mu.Lock()
+			delete(b.hostAutoApproveBySession, task.shown)
+			delete(b.hostPermissionPolicyBySession, task.shown)
+			if index, ok := b.childIndex[task.shown]; ok && index < len(b.childAssociations) {
+				if meta, ok := parseAcpChildMonkeySSHMeta(b.childAssociations[index].Update.Meta); ok && meta.PermissionPolicy != "" {
+					meta.PermissionPolicy = ""
+					b.childAssociations[index].Update.Meta = marshalAcpChildMonkeySSHMeta(meta)
+				}
+			}
+			b.mu.Unlock()
+		}
 		if action.stop {
 			s.mu.Lock()
 			task.stopCause = action.stopText

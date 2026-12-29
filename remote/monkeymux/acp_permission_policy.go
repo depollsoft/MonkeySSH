@@ -939,13 +939,14 @@ func validateHandoffSessionOptionsForPolicy(label string, opts handoffSessionOpt
 	return ""
 }
 
-// shellSimpleCommandWordsForAgent parses a single simple shell command for
-// tool into its leading env assignments and argv words. It fails
-// conservatively (returns nil) on unclosed quotes, compound or pipeline shell
-// syntax (`;`, `|`, `&`, newlines, redirections, subshells, backticks, `$()`),
-// or when the actual command word does not invoke tool (or a generic runtime /
-// monkeymux launcher).
-func shellSimpleCommandWordsForAgent(tool string, commandLine string) []string {
+// shellSimpleCommandPartsForAgent parses a single simple shell command for
+// tool into its leading environment assignments and command words (starting at
+// the command name). It fails conservatively (returns nil, nil) on unclosed
+// quotes, compound or pipeline shell syntax (`;`, `|`, `&`, newlines,
+// redirections, subshells, backticks, `$()`), word-start unquoted `#`
+// comments, or when the actual command word does not invoke tool (or a generic
+// runtime / monkeymux launcher).
+func shellSimpleCommandPartsForAgent(tool string, commandLine string) ([]string, bool, []string) {
 	var words []string
 	var cur strings.Builder
 	inSingle := false
@@ -981,7 +982,7 @@ func shellSimpleCommandWordsForAgent(tool string, commandLine string) []string {
 				continue
 			}
 			if ch == '`' || (ch == '$' && i+1 < len(commandLine) && commandLine[i+1] == '(') {
-				return nil
+				return nil, false, nil
 			}
 			if ch == '"' {
 				inDouble = false
@@ -1002,16 +1003,16 @@ func shellSimpleCommandWordsForAgent(tool string, commandLine string) []string {
 		case ' ', '\t':
 			flush()
 		case ';', '|', '&', '(', ')', '<', '>', '\r', '\n', '`':
-			return nil
+			return nil, false, nil
 		case '#':
 			if !hasToken {
-				return nil
+				return nil, false, nil
 			}
 			cur.WriteByte(ch)
 			hasToken = true
 		case '$':
 			if i+1 < len(commandLine) && commandLine[i+1] == '(' {
-				return nil
+				return nil, false, nil
 			}
 			cur.WriteByte(ch)
 			hasToken = true
@@ -1021,11 +1022,11 @@ func shellSimpleCommandWordsForAgent(tool string, commandLine string) []string {
 		}
 	}
 	if inSingle || inDouble || escaped {
-		return nil
+		return nil, false, nil
 	}
 	flush()
 	if len(words) == 0 {
-		return nil
+		return nil, false, nil
 	}
 
 	isEnvAssignment := func(word string) bool {
@@ -1046,30 +1047,74 @@ func shellSimpleCommandWordsForAgent(tool string, commandLine string) []string {
 		return true
 	}
 
+	var leadingEnv []string
+	clearEnv := false
 	cmdIdx := 0
 	for cmdIdx < len(words) && isEnvAssignment(words[cmdIdx]) {
+		leadingEnv = append(leadingEnv, words[cmdIdx])
 		cmdIdx++
 	}
 	if cmdIdx < len(words) && words[cmdIdx] == "exec" {
 		cmdIdx++
-		for cmdIdx < len(words) && isEnvAssignment(words[cmdIdx]) {
-			cmdIdx++
+	}
+	if cmdIdx < len(words) && cleanProcessCommandName(words[cmdIdx]) == "env" {
+		cmdIdx++
+		for cmdIdx < len(words) {
+			w := words[cmdIdx]
+			if w == "--" {
+				cmdIdx++
+				break
+			}
+			if w == "-i" || w == "-" || w == "--ignore-environment" {
+				leadingEnv = nil
+				clearEnv = true
+				cmdIdx++
+				continue
+			}
+			if (w == "-u" || w == "--unset") && cmdIdx+1 < len(words) {
+				leadingEnv = append(leadingEnv, words[cmdIdx+1]+"=")
+				cmdIdx += 2
+				continue
+			}
+			if key, cut := strings.CutPrefix(w, "--unset="); cut && key != "" {
+				leadingEnv = append(leadingEnv, key+"=")
+				cmdIdx++
+				continue
+			}
+			if (w == "-C" || w == "--chdir") && cmdIdx+1 < len(words) {
+				cmdIdx += 2
+				continue
+			}
+			if strings.HasPrefix(w, "-") {
+				// Unknown env flag (such as -S); fail conservatively.
+				return nil, false, nil
+			}
+			if isEnvAssignment(w) {
+				leadingEnv = append(leadingEnv, w)
+				cmdIdx++
+				continue
+			}
+			break
 		}
 	}
 	if cmdIdx >= len(words) {
-		return nil
+		return nil, false, nil
 	}
 	cmdName := cleanProcessCommandName(words[cmdIdx])
 	if cmdName == "" {
-		return nil
+		return nil, false, nil
 	}
 	if agentToolFromCommandName(cmdName) != tool &&
 		!isGenericRuntimeCommandName(cmdName) &&
-		cmdName != "monkeymux" &&
-		cmdName != "env" {
-		return nil
+		cmdName != "monkeymux" {
+		return nil, false, nil
 	}
-	return words
+	return leadingEnv, clearEnv, words[cmdIdx:]
+}
+
+func shellSimpleCommandWordsForAgent(tool string, commandLine string) []string {
+	_, _, cmdWords := shellSimpleCommandPartsForAgent(tool, commandLine)
+	return cmdWords
 }
 
 // isOpenCodePermissionYolo reports whether an OPENCODE_PERMISSION JSON value
@@ -1169,8 +1214,22 @@ func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, e
 	if !ok {
 		return false
 	}
+	var leadingEnv []string
+	var clearEnv bool
+	var cmdWords []string
+	if strings.TrimSpace(commandLine) != "" {
+		leadingEnv, clearEnv, cmdWords = shellSimpleCommandPartsForAgent(tool, commandLine)
+	}
 	if envKey := desc.launch.yoloEnvKey; envKey != "" {
-		if val, found := envLookupValue(env, envKey); found && isOpenCodePermissionYolo(val) {
+		var effectiveEnv []string
+		if clearEnv {
+			effectiveEnv = leadingEnv
+		} else if len(leadingEnv) > 0 {
+			effectiveEnv = append(append([]string(nil), env...), leadingEnv...)
+		} else {
+			effectiveEnv = env
+		}
+		if val, found := envLookupValue(effectiveEnv, envKey); found && isOpenCodePermissionYolo(val) {
 			return true
 		}
 	}
@@ -1219,12 +1278,6 @@ func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, e
 					}
 				}
 			}
-			// Inline env assignment such as OPENCODE_PERMISSION={"*":"allow"}
-			if envKey := desc.launch.yoloEnvKey; envKey != "" {
-				if val, cut := strings.CutPrefix(raw, envKey+"="); cut && isOpenCodePermissionYolo(val) {
-					return true
-				}
-			}
 			if agentOptionTakesValue(tool, tok) && i+1 < len(tokens) {
 				i++
 				continue
@@ -1235,7 +1288,7 @@ func isCommandLineYoloForAgent(tool string, commandLine string, argv []string, e
 	if scanYoloTokens(argv) {
 		return true
 	}
-	if strings.TrimSpace(commandLine) != "" && scanYoloTokens(shellSimpleCommandWordsForAgent(tool, commandLine)) {
+	if len(cmdWords) > 0 && scanYoloTokens(cmdWords) {
 		return true
 	}
 	return false

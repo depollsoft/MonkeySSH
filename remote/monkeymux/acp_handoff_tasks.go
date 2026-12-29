@@ -786,7 +786,7 @@ func (s *handoffBridgeState) delegate(
 	s.tasks = append(s.tasks, task)
 	forgotten := s.trimTasksLocked()
 	s.mu.Unlock()
-	if effectivePolicy == acpPermissionPolicyReadOnly || requireApprovalOverride {
+	if readOnlyOverride || requireApprovalOverride {
 		b.mu.Lock()
 		if b.hostAutoApproveBySession == nil {
 			b.hostAutoApproveBySession = map[string]bool{}
@@ -795,7 +795,7 @@ func (s *handoffBridgeState) delegate(
 			b.hostPermissionPolicyBySession = map[string]string{}
 		}
 		b.hostAutoApproveBySession[task.shown] = false
-		if effectivePolicy == acpPermissionPolicyReadOnly {
+		if readOnlyOverride {
 			b.hostPermissionPolicyBySession[task.shown] = acpPermissionPolicyReadOnly
 		} else {
 			b.hostPermissionPolicyBySession[task.shown] = acpPermissionPolicyAsk
