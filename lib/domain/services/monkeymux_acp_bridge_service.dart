@@ -2406,10 +2406,14 @@ final class MonkeyMuxAcpTransport
   bool get isConnected => _connected;
 
   /// Whether the bridge still sends, or has yet to send, what the chat missed.
+  ///
+  /// A replay can end short of the sequence the handshake advertised, so an
+  /// answered status request counts too; see [waitForReplay].
   bool get _awaitsHistory =>
-      !_connected ||
-      _acceptsPendingFrames ||
-      _lastDeliveredSequence < (_handshakeHighWaterSequence ?? 0);
+      !_replayComplete &&
+      (!_connected ||
+          _acceptsPendingFrames ||
+          _lastDeliveredSequence < (_handshakeHighWaterSequence ?? 0));
 
   @override
   Duration get historyAllowance {
@@ -3383,7 +3387,8 @@ final class MonkeyMuxAcpTransport
         ? null
         : (bytes, credit, {required raw}) {
             if (generation != _generation) return;
-            _noteHistory(bytes.length);
+            // What the bridge sent, without the control frame around it.
+            _noteHistory(credit);
             if (!identical(_historyLoad, load)) {
               // Unreachable while a load owns the sink; decode as usual.
               final wire = raw ? stream.decodeRawLine(bytes) : bytes;

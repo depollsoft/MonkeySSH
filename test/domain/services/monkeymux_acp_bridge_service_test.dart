@@ -279,6 +279,7 @@ final class _HistoryBridge {
     required this.play,
     int lastAcknowledgedSequence = 0,
     bool listen = true,
+    bool answersStatus = false,
   }) {
     final client = MockSshClient();
     when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -287,6 +288,9 @@ final class _HistoryBridge {
           channel = _TestChannel(
             onWrite: (value) {
               final message = _decodeFrame(utf8.encode(value));
+              if (message['type'] == 'status' && answersStatus) {
+                addStatus(channel);
+              }
               if (message['type'] != 'hello') return;
               final fresh = message['lastAck'] == 0;
               channel.addText(
@@ -352,6 +356,15 @@ final class _HistoryBridge {
       'type': 'replay_end',
       'bridgeId': _bridgeId,
       'replayMode': 'pending',
+    }),
+  );
+
+  void addStatus(_TestChannel channel) => channel.addText(
+    _frame({
+      'version': 1,
+      'type': 'status',
+      'bridgeId': _bridgeId,
+      'bridge': _metadata(nextSequence: nextSequence, pendingRequestCount: 0),
     }),
   );
 
@@ -555,6 +568,44 @@ void main() {
       }
     });
 
+    test('answered status requests do not hold a request when the replay ends '
+        'short of the handshake', () {
+      fakeAsync((async) {
+        final bridge = _HistoryBridge(
+          nextSequence: 5,
+          lastAcknowledgedSequence: 1,
+          listen: false,
+          answersStatus: true,
+          play: (bridge, channel, _) => channel
+            ..addText(
+              _frame({
+                'version': 1,
+                'type': 'overflow',
+                'bridgeId': _bridgeId,
+                'retainedFrom': 4,
+              }),
+            )
+            ..addText(
+              _historyOutput(4, {'jsonrpc': '2.0', 'method': 'event/4'}),
+            ),
+        );
+        var answers = 0;
+        final polls = Timer.periodic(const Duration(seconds: 10), (_) {
+          unawaited(bridge.transport.readStatus().then((_) => answers++));
+        });
+        final (endedAfter, failure) = requestOutcome(
+          async,
+          bridge,
+          const Duration(minutes: 5),
+        );
+        polls.cancel();
+        expect(answers, greaterThan(20));
+        expect(failure, isA<AcpRequestTimeoutException>());
+        expect(endedAfter!.inSeconds, 60);
+        bridge.close(async);
+      });
+    });
+
     test('a status that waits behind history arrives, and fails 30 s after the '
         'history stood still', () {
       for (final silent in [false, true]) {
@@ -570,15 +621,9 @@ void main() {
               }
               if (silent) return;
               Timer(const Duration(seconds: 80), () {
-                bridge.endHistory(channel);
-                channel.addText(
-                  _frame({
-                    'version': 1,
-                    'type': 'status',
-                    'bridgeId': _bridgeId,
-                    'bridge': _metadata(nextSequence: 5),
-                  }),
-                );
+                bridge
+                  ..endHistory(channel)
+                  ..addStatus(channel);
               });
             },
           );
