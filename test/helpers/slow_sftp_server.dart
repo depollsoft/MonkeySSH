@@ -60,6 +60,7 @@ class SlowSftpServer {
   late final SSHChannelController _channel;
   final _received = ChunkBuffer();
   final _files = <String, SftpFile>{};
+  final _names = <String, List<SftpName>>{};
   var _opened = 0;
   Future<void> _turn = Future.value();
 
@@ -135,7 +136,9 @@ class SlowSftpServer {
         await _file(request.handle)
             .writeBytes(request.data, offset: request.offset);
       case SftpClosePacket.packetType:
-        await _file(reader.readString()).close();
+        final handle = reader.readString();
+        if (_names.remove(utf8.decode(handle)) != null) return null;
+        await _file(handle).close();
       case SftpFStatPacket.packetType:
         return _attrs(id, await _file(reader.readString()).stat());
       case SftpFSetStatPacket.packetType:
@@ -157,6 +160,17 @@ class SlowSftpServer {
         await disk.mkdir(reader.readUtf8());
       case SftpRmdirPacket.packetType:
         await disk.rmdir(reader.readUtf8());
+      case SftpOpenDirPacket.packetType:
+        final names = await disk.host.listdir(reader.readUtf8());
+        final handle = '${++_opened}';
+        _names[handle] = names;
+        return SftpHandlePacket(id, utf8.encode(handle));
+      case SftpReadDirPacket.packetType:
+        final names = _names[utf8.decode(reader.readString())]!;
+        if (names.isEmpty) return _status(id, SftpStatusCode.eof);
+        final page = names.take(100).toList();
+        names.removeRange(0, page.length);
+        return SftpNamePacket(id, page);
       case SftpRealpathPacket.packetType:
         final path = await disk.absolute(reader.readUtf8());
         return SftpNamePacket(id, [

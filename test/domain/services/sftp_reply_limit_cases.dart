@@ -16,20 +16,26 @@ import '../../helpers/slow_sftp_server.dart';
 const _limit = Duration(seconds: 10);
 const _bytesPerSecond = 32 * 1024;
 
-/// A server that has another file's data to take in for [seconds].
-SlowSftpServer _busyServer(FakeAsync async, {required int seconds}) {
-  final server = SlowSftpServer(
-    DistantSftpClient(InMemorySftpClient()),
-    bytesPerSecond: _bytesPerSecond,
-  );
-  late final SftpFile file;
-  server.client.createPrivateFile('/home/demo/big').then((opened) {
-    file = opened;
-  });
-  async.elapse(const Duration(seconds: 1));
-  file.writeBytes(Uint8List(seconds * _bytesPerSecond)).ignore();
-  async.flushMicrotasks();
-  return server;
+/// A server that has another file's data to take in.
+class _BusyServer extends SlowSftpServer {
+  _BusyServer(this._async, {required int seconds})
+    : super(
+        DistantSftpClient(InMemorySftpClient()),
+        bytesPerSecond: _bytesPerSecond,
+      ) {
+    client.createPrivateFile('/home/demo/big').then((file) => _file = file);
+    _async.elapse(const Duration(seconds: 1));
+    sendData(seconds: seconds);
+  }
+
+  final FakeAsync _async;
+  late final SftpFile _file;
+
+  /// Sends as much data as the link carries in [seconds].
+  void sendData({required int seconds}) {
+    _file.writeBytes(Uint8List(seconds * _bytesPerSecond)).ignore();
+    _async.flushMicrotasks();
+  }
 }
 
 /// Sends [count] requests with a limit. The list tells how and when they end.
@@ -52,7 +58,7 @@ void registerDomainServicesSftpReplyLimitTests() {
   group('the limit on a reply from an SFTP server', () {
     test('does not count the wait behind the data of other files', () {
       fakeAsync((async) {
-        final server = _busyServer(async, seconds: 60);
+        final server = _BusyServer(async, seconds: 60);
         final asked = clock.now();
         final ended = _ask(server);
         async.elapse(const Duration(seconds: 90));
@@ -79,9 +85,29 @@ void registerDomainServicesSftpReplyLimitTests() {
       });
     });
 
+    test('lets a folder wait behind the data of other files', () {
+      fakeAsync((async) {
+        final server = _BusyServer(async, seconds: 30);
+        Object? result;
+        SftpClient.listdirWithPageTimeout(
+          server.client,
+          '/home/demo',
+          pageTimeout: _limit,
+        ).then<void>((names) => result = names, onError: (e) => result = e);
+        async.flushMicrotasks();
+        // This is in front of the requests for the names, which are only sent
+        // once the folder is open.
+        server.sendData(seconds: 30);
+        async.elapse(const Duration(seconds: 50));
+        expect(result, isNull);
+        async.elapse(const Duration(seconds: 20));
+        expect(result, hasLength(1));
+      });
+    });
+
     test('ends requests once the server has been silent that long', () {
       fakeAsync((async) {
-        final server = _busyServer(async, seconds: 60);
+        final server = _BusyServer(async, seconds: 60);
         final ended = _ask(server, count: 3);
         async.elapse(const Duration(seconds: 25));
         expect(ended, isEmpty);
@@ -97,7 +123,7 @@ void registerDomainServicesSftpReplyLimitTests() {
 
     test('ends forgotten requests although later ones are answered', () {
       fakeAsync((async) {
-        final server = _busyServer(async, seconds: 3)
+        final server = _BusyServer(async, seconds: 3)
           ..forgets = (type) => type == SftpStatPacket.packetType;
         final ended = _ask(server, count: 5);
         var answered = 0;
