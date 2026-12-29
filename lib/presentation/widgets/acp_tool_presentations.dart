@@ -1026,12 +1026,16 @@ class _FetchToolBody extends StatelessWidget {
                             surfaceContainerHighest: surfaces.header,
                           ),
                         ),
-                        child: AcpMarkdown(
-                          data: content,
-                          onTapLink: onTapLink,
-                          machineContent: true,
-                          imageResolver: imageActions?.resolver,
-                          onTapImage: imageActions?.onTap,
+                        // Scrolling moves the page instead of painting it
+                        // again.
+                        child: RepaintBoundary(
+                          child: AcpMarkdown(
+                            data: content,
+                            onTapLink: onTapLink,
+                            machineContent: true,
+                            imageResolver: imageActions?.resolver,
+                            onTapImage: imageActions?.onTap,
+                          ),
                         ),
                       )
                     : AcpPathText(
@@ -1461,12 +1465,16 @@ class _StructuredToolBodyState extends State<_StructuredToolBody> {
                             surfaceContainerHighest: surfaces.header,
                           ),
                         ),
-                        child: AcpMarkdown(
-                          data: outputText,
-                          onTapLink: widget.onTapLink,
-                          machineContent: true,
-                          imageResolver: imageActions?.resolver,
-                          onTapImage: imageActions?.onTap,
+                        // Scrolling moves the output instead of painting it
+                        // again.
+                        child: RepaintBoundary(
+                          child: AcpMarkdown(
+                            data: outputText,
+                            onTapLink: widget.onTapLink,
+                            machineContent: true,
+                            imageResolver: imageActions?.resolver,
+                            onTapImage: imageActions?.onTap,
+                          ),
                         ),
                       )
                     else

@@ -577,21 +577,25 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
             horizontal,
             widget.padding.bottom + mediaPadding.bottom,
           ),
-          child: MediaQuery.removePadding(
-            context: context,
-            removeBottom: true,
-            child: _MarkdownColumnWidth(
-              width: columnWidth,
-              child: SelectionArea(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (widget.header != null) widget.header!,
-                    if (widget.data.trim().isEmpty)
-                      const _MarkdownEmptyDocument()
-                    else
-                      body,
-                  ],
+          // Without its own layer the whole file is painted again on every
+          // scroll step.
+          child: RepaintBoundary(
+            child: MediaQuery.removePadding(
+              context: context,
+              removeBottom: true,
+              child: _MarkdownColumnWidth(
+                width: columnWidth,
+                child: SelectionArea(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (widget.header != null) widget.header!,
+                      if (widget.data.trim().isEmpty)
+                        const _MarkdownEmptyDocument()
+                      else
+                        body,
+                    ],
+                  ),
                 ),
               ),
             ),
