@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -37,6 +38,9 @@ func newHeldLoadTest(t *testing.T) *heldLoadTest {
 	provider := heldLoadProvider{lines: make(chan string, 64)}
 	bridge := newTestAcpBridge()
 	bridge.stdin = provider
+	// The tests that need a pause of the agent set their own.
+	bridge.holdQuiet = time.Hour
+	bridge.heldReplays = &atomic.Int64{}
 	t.Cleanup(bridge.closeSpills)
 	test := &heldLoadTest{t: t, bridge: bridge, asked: provider.lines}
 	hello := test.attach(0)
@@ -126,6 +130,62 @@ func (h *heldLoadTest) readRelease(reason string) {
 	if frame := h.read(); frame.Type != "hold" || frame.State != reason {
 		h.t.Fatalf("frame = %s %q %d %s, want a hold that ends as %q",
 			frame.Type, frame.State, frame.Sequence, frame.Data, reason)
+	}
+}
+
+// useClock stops the bridge's clock. The returned function moves it on.
+func (h *heldLoadTest) useClock() func(time.Duration) {
+	now := time.Now()
+	h.bridge.mu.Lock()
+	h.bridge.now = func() time.Time { return now }
+	h.bridge.mu.Unlock()
+	return func(d time.Duration) {
+		h.bridge.mu.Lock()
+		now = now.Add(d)
+		h.bridge.mu.Unlock()
+	}
+}
+
+func (h *heldLoadTest) identity() string {
+	return (&acpBridgeClient{token: testTokenMac}).identity()
+}
+
+// view returns the bridge's side of the view, and the load it has held.
+func (h *heldLoadTest) view() (*acpBridgeClient, *acpLoadHold) {
+	h.bridge.mu.Lock()
+	defer h.bridge.mu.Unlock()
+	for _, client := range h.bridge.clients {
+		if client.token == testTokenMac {
+			return client, client.hold
+		}
+	}
+	return nil, nil
+}
+
+// leave closes the view's connection, and returns once the bridge noticed.
+func (h *heldLoadTest) leave() {
+	h.t.Helper()
+	_ = h.conn.Close()
+	h.until("the view is gone", func() bool {
+		client, _ := h.view()
+		return client == nil
+	})
+}
+
+func (h *heldLoadTest) until(what string, done func() bool) {
+	h.t.Helper()
+	for deadline := time.Now().Add(testHangGuard); !done(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			h.t.Fatalf("waited in vain until %s", what)
+		}
+	}
+}
+
+func (h *heldLoadTest) readHeldAnswer() {
+	h.t.Helper()
+	if frame := h.read(); frame.Held == 0 || !strings.Contains(string(frame.Data), `"id":"load"`) {
+		h.t.Fatalf("frame = %s %q %d %.80s, want the answer alone",
+			frame.Type, frame.State, frame.Sequence, frame.Data)
 	}
 }
 
@@ -390,15 +450,7 @@ func TestAcpHeldLoadIsOnlyForAViewThatAsks(t *testing.T) {
 func TestAcpHeldLoadTellsThatItGoesOn(t *testing.T) {
 	t.Parallel()
 	h := newHeldLoadTest(t)
-	now := time.Now()
-	h.bridge.mu.Lock()
-	h.bridge.now = func() time.Time { return now }
-	h.bridge.mu.Unlock()
-	pass := func(d time.Duration) {
-		h.bridge.mu.Lock()
-		now = now.Add(d)
-		h.bridge.mu.Unlock()
-	}
+	pass := h.useClock()
 	h.load(64)
 	publishHistoryTurns(t, h.bridge, 0, 5, 100)
 	pass(acpHoldNoticeInterval)
@@ -412,8 +464,336 @@ func TestAcpHeldLoadTellsThatItGoesOn(t *testing.T) {
 			t.Fatalf("frame = %+v, want a notice", frame)
 		}
 	}
-	if frame := h.read(); frame.Held == 0 || !strings.Contains(string(frame.Data), `"id":"load"`) {
-		t.Fatalf("frame = %+v, want the answer", frame)
+	h.readHeldAnswer()
+}
+
+const heldLoadQuestion = `{"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"root","options":[]}}`
+
+// An agent may answer long after it has sent a short conversation. The view
+// does not wait for that, and gets the rest as it comes.
+func TestAcpHeldLoadIsSentOnceTheAgentPauses(t *testing.T) {
+	t.Parallel()
+	h := newHeldLoadTest(t)
+	h.bridge.holdQuiet = 10 * time.Millisecond
+	h.load(1 << 20)
+	publishHistoryTurns(t, h.bridge, 0, 5, 100)
+	publishTranscriptTest(t, h.bridge, heldLoadNotifications[1])
+	h.readRelease(acpHoldSlow)
+	publishTranscriptTest(t, h.bridge, heldLoadQuestion)
+	publishHistoryTurns(t, h.bridge, 5, 5, 100)
+	h.answer()
+	frames := h.readReplay(1)
+	if len(frames) != 10*4+2 || string(frames[5*4]) != heldLoadNotifications[1] ||
+		string(frames[5*4+1]) != heldLoadQuestion {
+		t.Fatalf("the view got %q", frames)
+	}
+	if held := h.bridge.heldReplays.Load(); held != 0 {
+		t.Fatalf("%d bytes still count as held", held)
+	}
+}
+
+// One that is still sending does not count as one that paused, nor does one
+// that has sent more than the view wants.
+func TestAcpHeldLoadWaitsForAPauseOfAShortReplay(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		limit, steps int
+		held         bool
+	}{
+		"sends":  {limit: 1 << 20, steps: 3, held: true},
+		"pauses": {limit: 1 << 20, steps: 4},
+		"long":   {limit: 64, steps: 4, held: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHeldLoadTest(t)
+			h.bridge.holdQuiet = acpHoldPatience
+			pass := h.useClock()
+			h.load(test.limit)
+			publishHistoryTurns(t, h.bridge, 0, 1, 100)
+			pass(acpHoldPatience / 2)
+			publishHistoryTurns(t, h.bridge, 1, 1, 100)
+			client, hold := h.view()
+			for range test.steps {
+				pass(h.bridge.holdQuiet / 4)
+			}
+			h.bridge.watchHold(client, hold)
+			if _, now := h.view(); (now != nil) != test.held {
+				t.Fatalf("held = %t", now != nil)
+			}
+		})
+	}
+}
+
+// An agent that sends little by little is not held for long.
+func TestAcpHeldLoadIsSentWhenTheAgentIsSlow(t *testing.T) {
+	t.Parallel()
+	const step = 100 * time.Millisecond
+	h := newHeldLoadTest(t)
+	pass := h.useClock()
+	h.load(1 << 20)
+	// What comes before the conversation does not count.
+	publishTranscriptTest(t, h.bridge, heldLoadNotifications[0])
+	pass(time.Minute)
+	for turn := range 20 {
+		publishHistoryTurns(t, h.bridge, turn, 1, 100)
+		if _, hold := h.view(); (hold != nil) != (time.Duration(turn)*step < acpHoldPatience) {
+			t.Fatalf("held = %t after %v", hold != nil, time.Duration(turn)*step)
+		}
+		pass(step)
+	}
+	h.answer()
+	if frame := h.read(); frame.Type != "hold" || frame.State != "" {
+		t.Fatalf("frame = %+v, want a notice", frame)
+	}
+	h.readRelease(acpHoldSlow)
+	if frames := h.readReplay(1); len(frames) != 1+20*4 {
+		t.Fatalf("the view got %d frames", len(frames))
+	}
+}
+
+func TestAcpHeldLoadThatGetsLongAtTheLastMoment(t *testing.T) {
+	t.Parallel()
+	for name, late := range map[string]bool{"in time": false, "too late": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHeldLoadTest(t)
+			pass := h.useClock()
+			h.load(64 * 1024)
+			publishHistoryTurns(t, h.bridge, 0, 10, 100)
+			pass(acpHoldPatience - 1)
+			if late {
+				pass(1)
+			}
+			publishHistoryTurns(t, h.bridge, 10, 1, 64*1024)
+			pass(1)
+			publishHistoryTurns(t, h.bridge, 11, 10, 100)
+			h.answer()
+			if !late {
+				h.readHeldAnswer()
+				return
+			}
+			h.readRelease(acpHoldSlow)
+			if frames := h.readReplay(1); len(frames) != 21*4 {
+				t.Fatalf("the view got %d frames", len(frames))
+			}
+		})
+	}
+}
+
+func TestAcpHeldLoadEndsWithTheAgent(t *testing.T) {
+	t.Parallel()
+	h := newHeldLoadTest(t)
+	h.load(64)
+	publishHistoryTurns(t, h.bridge, 0, 10, 100)
+	h.bridge.publish("state", nil, "exited", nil)
+	h.readRelease(acpHoldOther)
+	for sequence := range uint64(10 * 4) {
+		if frame := h.read(); frame.Type != "output" || frame.Sequence != sequence+1 {
+			t.Fatalf("frame = %+v, want output %d", frame, sequence+1)
+		}
+	}
+	if frame := h.read(); frame.Type != "state" || frame.State != "exited" {
+		t.Fatalf("frame = %+v, want the end of the agent", frame)
+	}
+	if held := h.bridge.heldReplays.Load(); held != 0 {
+		t.Fatalf("%d bytes still count as held", held)
+	}
+}
+
+// A view that goes away while its load is held leaves nothing behind.
+func TestAcpHeldLoadEndsWithItsView(t *testing.T) {
+	t.Parallel()
+	h := newHeldLoadTest(t)
+	pass := h.useClock()
+	h.load(1 << 20)
+	publishHistoryTurns(t, h.bridge, 0, 10, 100)
+	client, hold := h.view()
+	if h.bridge.heldReplays.Load() == 0 {
+		t.Fatal("nothing counts as held")
+	}
+	h.leave()
+	pass(h.bridge.holdQuiet)
+	h.bridge.watchHold(client, hold)
+	if held := h.bridge.heldReplays.Load(); held != 0 {
+		t.Fatalf("%d bytes still count as held", held)
+	}
+	h.attach(0)
+	for h.read().Type != "replay_end" {
+	}
+}
+
+// What a second device sees of a load does not depend on whether the first
+// has it held, however that ends.
+func TestAcpHeldLoadShowsAnotherDeviceTheSame(t *testing.T) {
+	t.Parallel()
+	seen := func(limit int, slow bool) (frames []string) {
+		h := newHeldLoadTest(t)
+		pass := h.useClock()
+		h.load(limit)
+		publishHistoryTurns(t, h.bridge, 0, 10, 100)
+		other, reader := attachTestClient(t, h.bridge, acpWireMessage{
+			Capabilities: []string{
+				acpWriterLeaseCapability, acpSharedAttachCapability,
+				acpHistoryPagesCapability, "transcript_tail",
+			},
+			ClientToken: testTokenIPhone,
+			ReplayMode:  "adaptive",
+		})
+		read := func() acpWireMessage { return readTestAcpFrame(t, reader, other) }
+		for end := false; !end; {
+			frame := read()
+			frame.Bridge, frame.ClientID = nil, ""
+			end = frame.Type == "replay_end"
+			frames = append(frames, fmt.Sprintf("%+v", frame))
+		}
+		if slow {
+			pass(acpHoldPatience)
+		}
+		publishHistoryTurns(t, h.bridge, 10, 10, 100)
+		h.answer()
+		publishTranscriptTest(t, h.bridge, historyTestText("agent_message_chunk", "new", "new"))
+		for range 10*4 + 2 {
+			frames = append(frames, fmt.Sprintf("%+v", read()))
+		}
+		return frames
+	}
+	today := seen(0, false)
+	for name, got := range map[string][]string{
+		"long": seen(64, false), "short": seen(1<<20, false), "slow": seen(1<<20, true),
+	} {
+		if !slices.Equal(got, today) {
+			t.Errorf("%s: the other device got\n%s\nwant\n%s", name,
+				strings.Join(got, "\n"), strings.Join(today, "\n"))
+		}
+	}
+}
+
+// The loads that a process holds at the same time share one bound. One that
+// finds no room is sent as ever.
+func TestAcpHeldLoadsShareABound(t *testing.T) {
+	t.Parallel()
+	h := newHeldLoadTest(t)
+	const others = acpHeldReplaysMaxBytes - 100_000
+	h.bridge.heldReplays.Store(others)
+	h.load(64)
+	publishHistoryTurns(t, h.bridge, 0, 10, 1000)
+	if _, hold := h.view(); hold == nil {
+		t.Fatal("the hold ended though there was room")
+	}
+	publishHistoryTurns(t, h.bridge, 10, 100, 1000)
+	h.readRelease(acpHoldMemory)
+	if held := h.bridge.heldReplays.Load(); held != others {
+		t.Fatalf("%d bytes count as held besides the %d of others", held-others, others)
+	}
+	h.answer()
+	if frames := h.readReplay(1); len(frames) != 110*4 {
+		t.Fatalf("the view got %d frames", len(frames))
+	}
+}
+
+// answered returns a view that has the answer to a held load, and had one
+// event before it.
+func answeredHeldLoad(t *testing.T) *heldLoadTest {
+	t.Helper()
+	h := newHeldLoadTest(t)
+	publishTranscriptTest(t, h.bridge, `{"jsonrpc":"2.0","method":"_hello","params":{}}`)
+	_ = h.read()
+	h.load(64)
+	publishHistoryTurns(t, h.bridge, 0, 10, 100)
+	h.answer()
+	h.readHeldAnswer()
+	return h
+}
+
+// The view says where it was when it comes back for the end of the
+// conversation. The bridge brings that only if nothing is missing then.
+func TestAcpHeldLoadAnsweredBringsAllOrTheEnd(t *testing.T) {
+	t.Parallel()
+	const last = 1 + 10*4 + 1
+	big := historyTestText("agent_message_chunk", "big", strings.Repeat("x", acpTranscriptEntryMaxBytes))
+	flood := fmt.Sprintf(`{"jsonrpc":"2.0","method":"_x/update","params":{"text":%q}}`,
+		strings.Repeat("x", acpHoldAsideMaxBytes/2))
+	for name, test := range map[string]struct {
+		after []string
+		then  func(h *heldLoadTest)
+		end   bool
+	}{
+		"nothing":      {end: true},
+		"notification": {after: heldLoadNotifications[2:], end: true},
+		"message":      {after: []string{historyTestText("agent_message_chunk", "new", "new")}, end: true},
+		"flood":        {after: []string{flood, flood, heldLoadNotifications[2]}},
+		"too large":    {after: []string{big, historyTestText("agent_message_chunk", "new", "new")}},
+		"much later": {then: func(h *heldLoadTest) {
+			h.bridge.mu.Lock()
+			h.bridge.asides[h.identity()].expiry.Reset(0)
+			h.bridge.mu.Unlock()
+			h.until("the view is given up", func() bool {
+				h.bridge.mu.Lock()
+				defer h.bridge.mu.Unlock()
+				return len(h.bridge.asides) == 0
+			})
+		}},
+		"flood and a gap": {after: []string{flood, flood}, end: true, then: func(h *heldLoadTest) {
+			h.bridge.mu.Lock()
+			h.bridge.replay = h.bridge.replay[4:]
+			h.bridge.mu.Unlock()
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := answeredHeldLoad(t)
+			for _, data := range test.after {
+				publishTranscriptTest(t, h.bridge, data)
+			}
+			h.leave()
+			if h.bridge.heldReplays.Load() == 0 {
+				t.Fatal("nothing counts as held before the view is back")
+			}
+			if test.then != nil {
+				test.then(h)
+			}
+			hello := h.attachAs(acpReplayModeHeld, 1)
+			if end := hello.ReplayMode == "pending"; end != test.end {
+				t.Fatalf("replay mode = %q", hello.ReplayMode)
+			}
+			if test.end {
+				for h.read().Type != "replay_end" {
+				}
+			} else {
+				if frames := h.readReplay(2); len(frames) != 10*4 {
+					t.Fatalf("the view got %d frames", len(frames))
+				}
+				for index, data := range test.after {
+					frame := h.read()
+					if frame.Sequence != last+1+uint64(index) || string(frame.Data) != data {
+						t.Fatalf("frame = %d %.80s, want %.80s", frame.Sequence, frame.Data, data)
+					}
+				}
+			}
+			ackShared(t, h.bridge, h.conn, testTokenMac, last+uint64(len(test.after)))
+			if held := h.bridge.heldReplays.Load(); held != 0 || len(h.bridge.asides) != 0 {
+				t.Fatalf("%d bytes still count as held, for %d views", held, len(h.bridge.asides))
+			}
+		})
+	}
+}
+
+// A bridge that ends holds nothing, whoever was still to come back.
+func TestAcpHeldLoadEndsWithTheBridge(t *testing.T) {
+	t.Parallel()
+	for name, h := range map[string]*heldLoadTest{"answered": answeredHeldLoad(t), "held": newHeldLoadTest(t)} {
+		if name == "held" {
+			h.load(64)
+			publishHistoryTurns(t, h.bridge, 0, 10, 100)
+		}
+		if h.bridge.heldReplays.Load() == 0 {
+			t.Fatalf("%s: nothing counts as held", name)
+		}
+		h.bridge.beginStop()
+		if held := h.bridge.heldReplays.Load(); held != 0 {
+			t.Fatalf("%s: %d bytes still count as held", name, held)
+		}
 	}
 }
 

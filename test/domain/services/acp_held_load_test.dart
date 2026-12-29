@@ -109,6 +109,13 @@ class _Host {
   /// The last sequence the app had, at each attach.
   final attaches = <int>[];
 
+  /// The replay that each attach asked for.
+  final replayModes = <Object?>[];
+
+  /// Whether the end of the chat would leave out something that came after the
+  /// load.
+  bool endMissesSome = false;
+
   /// The limit that came with each load.
   final loads = <Object?>[];
   final prompts = <String>[];
@@ -212,14 +219,17 @@ class _Host {
 
   Future<void> _attach(_Channel channel, Map<String, Object?> hello) async {
     final last = hello['lastAck'] as int? ?? 0;
+    final mode = hello['replayMode'];
+    final fresh = last == 0 || mode == 'held' && !endMissesSome;
     attaches.add(last);
+    replayModes.add(mode);
     _heldFrom = null;
     channel.send({
       'type': 'hello',
       'clientId': 'fedcba9876543210fedcba9876543210',
       'canSend': true,
       if (isLoading || _hasChat) 'openSessions': [_sessionId],
-      if (last == 0) 'replayMode': 'pending',
+      if (fresh) 'replayMode': 'pending',
       'capabilities': [
         'transcript_tail',
         monkeyMuxAcpHistoryPagesCapability,
@@ -238,7 +248,7 @@ class _Host {
         },
       });
     }
-    if (last > 0) {
+    if (!fresh) {
       if (!isLoading && !_hasChat) {
         channel.send({'type': 'overflow', 'retainedFrom': _published.length});
         return _send(_published.length);
@@ -493,7 +503,8 @@ void main() {
     expect(await opened, isA<AcpSessionLaunchStarted>());
     expectTail(key);
     // The first attach was before the load.
-    expect(host.attaches, [0, 0]);
+    expect(host.replayModes, ['adaptive', 'held']);
+    expect(host.attaches.last, greaterThan(0));
     expect(host.loads, hasLength(1));
     expect(logged(), [('long', _limit + 1)]);
   });
@@ -648,7 +659,7 @@ void main() {
     expect(host.loads, [_limit, null]);
     host.answer();
     expect(await other, isA<AcpSessionLaunchStarted>());
-    expect(host.attaches, [0, 0]);
+    expect(host.replayModes, ['adaptive', 'held']);
   });
 
   group('a prompt that waits goes out once, and nothing shows twice', () {
@@ -730,8 +741,44 @@ void main() {
         ..channel.drop();
       await opened;
       await expectAnswered(host, key);
-      expect(host.attaches, [0, 0, 0]);
+      expect(host.replayModes, ['adaptive', 'held', 'held']);
       expectTail(key, then: then);
+    });
+
+    test('when the end of the chat would leave something out', () async {
+      final host = _Host()..endMissesSome = true;
+      final (:opened, :key) = await openAndAsk(host);
+      host.answer();
+      await opened;
+      await expectAnswered(host, key);
+      expectWhole(key, then: then);
+      // From then on it is a chat like any other.
+      host
+        ..endMissesSome = false
+        ..channel.drop();
+      await until(
+        () =>
+            host.attaches.length == 3 &&
+            stateOf(key).status == AcpConnectionStatus.ready,
+      );
+      await pumpEventQueue();
+      expect(host.replayModes, ['adaptive', 'held', null]);
+      expectWhole(key, then: then);
+    });
+
+    test('when it would only by the second attach', () async {
+      final host = _Host()..tailGate = Completer();
+      final (:opened, :key) = await openAndAsk(host);
+      host.answer();
+      await until(() => host.attaches.length == 2);
+      await pumpEventQueue();
+      host
+        ..endMissesSome = true
+        ..channel.drop();
+      await opened;
+      await expectAnswered(host, key);
+      expect(host.replayModes, ['adaptive', 'held', 'held']);
+      expectWhole(key, then: then);
     });
   });
 

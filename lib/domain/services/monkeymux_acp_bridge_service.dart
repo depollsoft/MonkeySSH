@@ -2705,11 +2705,7 @@ final class MonkeyMuxAcpTransport
   void _handleHeldLoadAnswer(AcpDecodedFrame answer, Object? bytes) {
     final alone = _besideHeldLoad?.isEmpty ?? false;
     _logHeldLoad(alone ? 'long' : 'request', bytes);
-    if (alone) {
-      _heldLoadAnswer = answer;
-      _lastDeliveredSequence = 0;
-      _freshBaselineEstablished = false;
-    }
+    if (alone) _heldLoadAnswer = answer;
     // Otherwise another answer is still to come, which a fresh attach would
     // leave out. The bridge then sends all that this channel missed.
     _reopenChannel();
@@ -3030,6 +3026,7 @@ final class MonkeyMuxAcpTransport
         ),
       );
       _pendingOnlyHandshakeRequested =
+          _heldLoadAnswer != null ||
           !_freshBaselineEstablished && _lastDeliveredSequence == 0;
       _acceptsPendingFrames = false;
       if (_pendingOnlyHandshakeRequested) {
@@ -3041,7 +3038,8 @@ final class MonkeyMuxAcpTransport
         'type': 'hello',
         'bridgeId': _bridgeId,
         'lastAck': _lastDeliveredSequence,
-        if (_pendingOnlyHandshakeRequested) 'replayMode': 'adaptive',
+        if (_pendingOnlyHandshakeRequested)
+          'replayMode': _heldLoadAnswer != null ? 'held' : 'adaptive',
         // Bridges without the writer lease ignore these fields.
         'capabilities': [
           monkeyMuxAcpWriterLeaseCapability,
@@ -3897,6 +3895,12 @@ final class MonkeyMuxAcpTransport
         ),
       );
       return;
+    }
+    if (_heldLoadAnswer != null && replayMode == null) {
+      // The end of the conversation would leave something out. The bridge
+      // sends all that this transport missed, with the load and its answer.
+      _heldLoadAnswer = null;
+      _pendingOnlyHandshakeRequested = false;
     }
     final legacyEmptyPendingBaseline =
         _pendingOnlyHandshakeRequested &&

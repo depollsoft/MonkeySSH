@@ -531,14 +531,23 @@ wants all of the replay. Until the provider answers, the client is sent only
 
 - If the replay stayed within the limit, a `hold` frame with
   `"state":"short"` comes next, then the replay and the answer as without
-  `holdReplay`.
+  `holdReplay`. The same goes, without a wait for the answer, for a replay that
+  pauses for 250 ms before it passes the limit, or has not passed it 1.5
+  seconds after its first message (`slow`). What the provider sends from then on
+  comes as it does.
 - If it did not, the answer comes alone, with no `sequence` and with the size
-  of the replay as `held`. The client then attaches again as if it were new,
-  and gets the end of the conversation.
+  of the replay as `held`. The client then attaches again with the `lastAck` it
+  has and `"replayMode":"held"`. If the hello says `"replayMode":"pending"`, it
+  gets the end of the conversation, as a new client does. Otherwise the end
+  would leave out something that came since, and the client gets all that came
+  after `lastAck`, with the replay and the answer. That is also the case when
+  it stays away for more than 2 minutes.
 - The bridge sends all of the replay as soon as the end of the conversation
   would not make up for it: another request or other output comes in between
   (`request`, `other_output`), the load fails (`failed`), or the bridge's
-  record of the conversation lacks a part (`left_out`).
+  record of the conversation lacks a part (`left_out`). It also does so when
+  the replays held at the same time by all bridges of the server take more than
+  48 MB (`memory`). Each bridge holds up to 40 MB.
 
 Notifications that are not part of the conversation wait on the host, up to
 256 KB, and come with the next attach. Loads of other clients are not affected.

@@ -497,6 +497,7 @@ func (b *acpBridge) promotePrimaryLocked(now time.Time) {
 func (b *acpBridge) removeClientLocked(client *acpBridgeClient, now time.Time, keepPlace bool) {
 	b.rememberAcceptedInputsLocked(client)
 	delete(b.clients, client.id)
+	client.dropHoldLocked()
 	if b.writerClientID == client.id {
 		b.writerClientID = ""
 	}

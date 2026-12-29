@@ -462,6 +462,9 @@ type acpBridge struct {
 	loadClientStall        time.Duration     // acpLoadClientStall unless set
 	transcript             acpTranscriptState
 	asides                 map[string]*acpAside // by client identity, see acp_held_load.go
+	holdQuiet              time.Duration        // acpHoldQuiet unless set
+	asideLife              time.Duration        // acpAsideLife unless set
+	heldReplays            *atomic.Int64        // acpHeldReplays unless set
 	spillClosed            bool
 	sessionSetupRequests   map[string]string
 	openSessions           map[string]struct{}
@@ -3687,6 +3690,7 @@ func (b *acpBridge) publishRouted(
 	detached := make([]*acpBridgeClient, 0)
 	published := acpPublished{
 		kept:       transcriptKind != "" || child != nil,
+		said:       acpKindSays(transcriptKind),
 		responseID: providerResponseID,
 		failed:     len(envelope.Error) > 0,
 	}
@@ -4166,6 +4170,9 @@ func (b *acpBridge) handleAttach(
 		replayIncomplete,
 		replayContainsClientRequest(replay),
 	)
+	if hello.ReplayMode == acpReplayModeHeld && b.bringsHeldEndLocked(client, hello.LastAck, replayIncomplete) {
+		replayMode = "pending"
+	}
 	pendingOnly := replayMode == "pending"
 	takesTranscript := pendingOnly && slices.Contains(hello.Capabilities, "transcript_tail")
 	primed := []acpWireMessage{{
@@ -5204,6 +5211,7 @@ func (b *acpBridge) beginStop() {
 		for _, client := range b.clients {
 			clients = append(clients, client)
 		}
+		b.dropHoldsLocked()
 		b.clients = map[string]*acpBridgeClient{}
 		b.mu.Unlock()
 		b.closeProviderInput()

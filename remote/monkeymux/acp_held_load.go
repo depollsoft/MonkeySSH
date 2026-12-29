@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"slices"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,12 +16,18 @@ import (
 // again, which brings the end of the conversation, and the rest in pages; see
 // acp_transcript_pages.go.
 //
+// Agents send a conversation in one burst, and some answer only once they have
+// started up. So a replay that stops while it is short, or takes long to get
+// long, is not held any longer: the view gets it while the agent goes on.
+//
 // Nothing is lost while a load is held: its frames are in the retained replay
 // and the conversation is in the transcript. A notification that the transcript
 // has no place for, such as a notice or the state of the account, is put aside
 // and sent when the view attaches again. Whatever else is not part of the
 // replay ends the hold, and so does a part the transcript cannot keep. The
-// frames held so far go out then, and the rest of the load as it comes.
+// frames held so far go out then, and the rest of the load as it comes. If
+// something is left out only after the answer, the view that attaches again is
+// sent the load as after any lost connection.
 
 const (
 	// acpHeldLoadCapability says in a hello that the bridge can hold a load.
@@ -30,7 +37,26 @@ const (
 	acpHoldNoticeInterval = 2 * time.Second
 	// acpHoldAsideMaxBytes bounds what is put aside.
 	acpHoldAsideMaxBytes = 256 * 1024
+	// acpHoldQuiet is the pause after which a replay within the limit is
+	// taken to be all there is, and acpHoldPatience how long it may take to
+	// pass the limit. Both count from what the agent sent of the
+	// conversation, not from the request.
+	acpHoldQuiet    = 250 * time.Millisecond
+	acpHoldPatience = 1500 * time.Millisecond
+	// acpHeldReplaysMaxBytes bounds what the bridges of a process retain
+	// together because of held loads. One of them retains up to
+	// acpReplayMaxBytes. A load that would exceed it is sent as ever.
+	acpHeldReplaysMaxBytes = 48 * 1024 * 1024
+	// acpAsideLife is how long a view that has the answer to a held load may
+	// take to attach again. After that it resumes as after any lost
+	// connection, and is sent the whole load.
+	acpAsideLife = 2 * time.Minute
+	// acpReplayModeHeld is the replayMode in the hello of such a view.
+	acpReplayModeHeld = "held"
 )
+
+// acpHeldReplays counts the retained bytes that acpHeldReplaysMaxBytes bounds.
+var acpHeldReplays atomic.Int64
 
 // Reasons for which a held load's replay is sent after all, for the view's
 // diagnostics.
@@ -40,6 +66,8 @@ const (
 	acpHoldRequest = "request"
 	acpHoldLeftOut = "left_out"
 	acpHoldFailed  = "failed"
+	acpHoldSlow    = "slow"
+	acpHoldMemory  = "memory"
 )
 
 // acpLoadHold keeps the replay of one load from the client that asked for it.
@@ -53,7 +81,10 @@ type acpLoadHold struct {
 	after uint64
 	bytes int
 	told  time.Time
-	aside *acpAside
+	// began is when the agent first sent a part of the conversation, and last
+	// when it last did.
+	began, last time.Time
+	aside       *acpAside
 	// answered is set once the client has the answer without the replay. It
 	// attaches again, so what is published until then is not sent.
 	answered bool
@@ -63,8 +94,15 @@ type acpLoadHold struct {
 // after it, and that no attach brings by itself. They are for its next attach.
 // Guarded by the bridge's mu.
 type acpAside struct {
-	data  []json.RawMessage
-	bytes int
+	sessionID string
+	data      []json.RawMessage
+	bytes     int
+	// lost is set once one of them did not fit.
+	lost bool
+	// retained is the load's share of heldReplays.
+	retained    int
+	heldReplays *atomic.Int64
+	expiry      *time.Timer
 	// sentThrough is the last sequence before the attach that sent them, or 0
 	// before one did. The view has them once it acknowledges that.
 	sentThrough uint64
@@ -72,6 +110,7 @@ type acpAside struct {
 
 func (a *acpAside) add(data json.RawMessage) bool {
 	if a.bytes+len(data) > acpHoldAsideMaxBytes {
+		a.lost = true
 		return false
 	}
 	a.data = append(a.data, data)
@@ -81,11 +120,23 @@ func (a *acpAside) add(data json.RawMessage) bool {
 
 // acpPublished says what an event is to a held load.
 type acpPublished struct {
-	// kept is set for what an attach brings again.
-	kept bool
+	// kept is set for what an attach brings again, and said for what the user
+	// or the agent said or did.
+	kept, said bool
 	// responseID is the request the event answers, and failed how.
 	responseID string
 	failed     bool
+}
+
+// acpKindSays reports whether a session update of this kind is a part of the
+// conversation itself.
+func acpKindSays(kind string) bool {
+	switch kind {
+	case "user_message", "user_message_chunk", "agent_message", "agent_message_chunk",
+		"agent_thought", "agent_thought_chunk", "tool_call", "tool_call_update":
+		return true
+	}
+	return false
 }
 
 // acpNotification reports whether message has a JSON-RPC notification.
@@ -138,7 +189,54 @@ func (b *acpBridge) holdLoadLocked(client *acpBridgeClient, id string) {
 		limit:     client.holdLimit,
 		after:     b.nextSequence,
 		told:      b.clock(),
-		aside:     &acpAside{},
+		aside: &acpAside{
+			sessionID:   load.sessionID,
+			heldReplays: cmp.Or(b.heldReplays, &acpHeldReplays),
+		},
+	}
+}
+
+// retain counts what the bridge retains now. It reports false if that is too
+// much for the process.
+func (a *acpAside) retain(bytes int) bool {
+	more := bytes - a.retained
+	if more <= 0 {
+		return true
+	}
+	a.retained = bytes
+	return a.heldReplays.Add(int64(more)) <= acpHeldReplaysMaxBytes
+}
+
+// letGo gives back what retain counted.
+func (a *acpAside) letGo() {
+	a.heldReplays.Add(-int64(a.retained))
+	a.retained = 0
+}
+
+// dropHoldLocked forgets the hold of a client that goes away.
+func (c *acpBridgeClient) dropHoldLocked() {
+	if c.hold != nil && !c.hold.answered {
+		c.hold.aside.letGo()
+	}
+	c.hold = nil
+}
+
+// watchHold ends hold once the agent pauses while its replay is within the
+// limit. It looks again until then.
+func (b *acpBridge) watchHold(client *acpBridgeClient, hold *acpLoadHold) {
+	b.mu.Lock()
+	kept := true
+	if b.clients[client.id] == client && client.hold == hold && hold.bytes <= hold.limit {
+		quiet := cmp.Or(b.holdQuiet, acpHoldQuiet)
+		if left := quiet - b.clock().Sub(hold.last); left > 0 {
+			time.AfterFunc(left, func() { b.watchHold(client, hold) })
+		} else {
+			kept = b.releaseHoldLocked(client, acpHoldSlow)
+		}
+	}
+	b.mu.Unlock()
+	if !kept {
+		b.detachClient(client.id)
 	}
 }
 
@@ -169,10 +267,7 @@ func (b *acpBridge) sendEventLocked(
 			return b.releaseHoldLocked(client, acpHoldLeftOut)
 		}
 		hold.answered = true
-		if b.asides == nil {
-			b.asides = make(map[string]*acpAside)
-		}
-		b.asides[client.identity()] = hold.aside
+		b.keepAsideLocked(client.identity(), hold.aside)
 		frame.Sequence = 0
 		frame.Held = hold.bytes
 		return tryEnqueueAcpClient(client, frame)
@@ -185,7 +280,20 @@ func (b *acpBridge) sendEventLocked(
 		return b.releaseHoldLocked(client, acpHoldLeftOut)
 	}
 	hold.bytes += len(frame.Data)
+	if !hold.aside.retain(b.replayBytes) {
+		return b.releaseHoldLocked(client, acpHoldMemory)
+	}
 	now := b.clock()
+	if published.said {
+		hold.last = now
+		if hold.began.IsZero() {
+			hold.began = now
+			time.AfterFunc(cmp.Or(b.holdQuiet, acpHoldQuiet), func() { b.watchHold(client, hold) })
+		}
+		if hold.bytes <= hold.limit && now.Sub(hold.began) >= acpHoldPatience {
+			return b.releaseHoldLocked(client, acpHoldSlow)
+		}
+	}
 	if now.Sub(hold.told) < acpHoldNoticeInterval {
 		return true
 	}
@@ -210,6 +318,7 @@ func (b *acpBridge) holdNotice(hold *acpLoadHold, state string) acpWireMessage {
 func (b *acpBridge) releaseHoldLocked(client *acpBridgeClient, reason string) bool {
 	hold := client.hold
 	client.hold = nil
+	hold.aside.letGo()
 	if client.writerDone || replayHasGap(b.replay, hold.after, b.nextSequence) {
 		return false
 	}
@@ -274,6 +383,50 @@ func (b *acpBridge) endClientWriter(client *acpBridgeClient) {
 	b.mu.Unlock()
 }
 
+// keepAsideLocked keeps aside until the view that identity names is back.
+func (b *acpBridge) keepAsideLocked(identity string, aside *acpAside) {
+	b.forgetAsideLocked(identity)
+	if b.asides == nil {
+		b.asides = make(map[string]*acpAside)
+	}
+	b.asides[identity] = aside
+	aside.expiry = time.AfterFunc(cmp.Or(b.asideLife, acpAsideLife), func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.asides[identity] == aside {
+			b.forgetAsideLocked(identity)
+		}
+	})
+}
+
+func (b *acpBridge) forgetAsideLocked(identity string) {
+	if aside := b.asides[identity]; aside != nil {
+		aside.expiry.Stop()
+		aside.letGo()
+		delete(b.asides, identity)
+	}
+}
+
+// dropHoldsLocked forgets every held load of a bridge that ends.
+func (b *acpBridge) dropHoldsLocked() {
+	for _, client := range b.clients {
+		client.dropHoldLocked()
+	}
+	for identity := range b.asides {
+		b.forgetAsideLocked(identity)
+	}
+}
+
+// bringsHeldEndLocked reports whether client, which has the answer to a held
+// load, is to get the end of the conversation. That needs all the rest of what
+// it missed in the transcript or put aside. Otherwise the client resumes from
+// lastAck, if the bridge still has everything since.
+func (b *acpBridge) bringsHeldEndLocked(client *acpBridgeClient, lastAck uint64, replayIncomplete bool) bool {
+	aside := b.asides[client.identity()]
+	return lastAck == 0 || replayIncomplete ||
+		aside != nil && !aside.lost && slices.Contains(b.wholeSessionsLocked(), aside.sessionID)
+}
+
 // putAsideLocked keeps a notification for the views that have the answer to a
 // held load and may not be back yet.
 func (b *acpBridge) putAsideLocked(message acpWireMessage, route acpEventRoute, published acpPublished) {
@@ -296,7 +449,7 @@ func (b *acpBridge) primedAsideLocked(client *acpBridgeClient, takesTranscript b
 		return nil
 	}
 	if !takesTranscript {
-		delete(b.asides, client.identity())
+		b.forgetAsideLocked(client.identity())
 		return nil
 	}
 	aside.sentThrough = b.nextSequence
@@ -319,6 +472,6 @@ func (b *acpBridge) dropAsideLocked(client *acpBridgeClient) bool {
 	if aside == nil || aside.sentThrough == 0 || client.ackedSequence < aside.sentThrough {
 		return false
 	}
-	delete(b.asides, client.identity())
+	b.forgetAsideLocked(client.identity())
 	return true
 }
