@@ -314,7 +314,11 @@ resolveAcpRemoteProviderLaunch({
       probeFailed = error.probeFailed;
     }
   } else {
-    found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
+    found = await loadAcpRemoteExecutables(
+      session,
+      monkeyMux: monkeyMux,
+      launching: provider,
+    );
     if (!context.mounted) return null;
     final missing = provider.executableProbe.requiredExecutableNames
         .where((name) => !found.containsKey(name))

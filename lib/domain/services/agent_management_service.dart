@@ -18,6 +18,7 @@ import '../models/agent_usage.dart';
 import '../models/agent_version.dart';
 import '../models/monetization.dart';
 import '../models/terminal_transcript.dart';
+import 'acp_executable_probe.dart';
 import 'agent_runtime_cache.dart';
 import 'agent_session_discovery_service.dart';
 import 'agent_usage_parser.dart';
@@ -1342,12 +1343,13 @@ class AgentManagementService {
     return next;
   }
 
-  /// Clears the cached POSIX login PATH, package ownership cache, and
-  /// upstream version reuse for [session], advancing its probe revision so
-  /// in-flight probes from before the change are neither reused nor allowed to
-  /// write back stale snapshots.
+  /// Clears the cached POSIX login PATH, native chat executables, package
+  /// ownership cache, and upstream version reuse for [session], advancing its
+  /// probe revision so in-flight probes from before the change are neither
+  /// reused nor allowed to write back stale snapshots.
   void invalidateResolvedPath(SshSession session) {
     _resolvedPathCache[session] = null;
+    invalidateAcpRemoteExecutables(session);
     _bypassLatestCacheOnce[session] = true;
     _ownershipCache.removeWhere((key, _) => key.$1 == session.connectionId);
     _installedVersionCache.removeWhere(
