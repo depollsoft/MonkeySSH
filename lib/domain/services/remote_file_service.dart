@@ -851,7 +851,8 @@ class RemoteFileService {
   /// before the first byte. [staging] is only for private temporary names
   /// under a verified parent. [replacing] binds a batch replacement to its
   /// observed target. A missing or changed target fails without a retry.
-  /// [onCleanupFailed] is told when a temporary name of either may be left.
+  /// [onCleanupFailed] receives the cleanup error, or null when removing a
+  /// temporary name would be unsafe because its parent could not be verified.
   ///
   /// [expectNew] saves the check for an existing file by trying to create
   /// [remotePath] first. The result is the same when something is there, but
@@ -866,7 +867,7 @@ class RemoteFileService {
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
-    void Function()? onCleanupFailed,
+    void Function(Object? error)? onCleanupFailed,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) => _replaceFile(
     sftp: sftp,
@@ -1249,7 +1250,7 @@ class RemoteFileService {
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
-    void Function()? onCleanupFailed,
+    void Function(Object? error)? onCleanupFailed,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
     Future<SftpFile> createFile(String path) => sftp.open(
@@ -1337,7 +1338,7 @@ class RemoteFileService {
         if (verifiedParent) {
           await _batchCleanup(() => sftp.remove(remotePath), onCleanupFailed);
         } else {
-          onCleanupFailed?.call();
+          onCleanupFailed?.call(null);
         }
         rethrow;
       }
@@ -1830,7 +1831,7 @@ class RemoteFileService {
   // error. Cleanup after a successful publication cannot undo it either.
   Future<void> _batchCleanup(
     Future<void> Function() action, [
-    void Function()? onFailed,
+    void Function(Object error)? onFailed,
   ]) => _cleanUpQuietly(
     Future<void>.sync(action).timeout(_cancelDrainTimeout),
     published: true,
@@ -1840,12 +1841,12 @@ class RemoteFileService {
   Future<void> _cleanUpQuietly(
     Future<void> removal, {
     bool published = false,
-    void Function()? onFailed,
+    void Function(Object error)? onFailed,
   }) async {
     try {
       await removal;
     } on Object catch (error) {
-      onFailed?.call();
+      onFailed?.call(error);
       if (!published &&
           error is! Exception &&
           !isExpectedSshOperationError(error)) {

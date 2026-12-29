@@ -1322,6 +1322,8 @@ void registerPresentationScreensSftpBatchPoolTests() {
       final took = _timeFor(() async {
         final report = await upload(sftp, [local('a', 'one')]);
         expect(report.allDone, isTrue);
+        expect(report.unanswered, isTrue);
+        expect(report.unconfirmed, isFalse);
         expect(contentOf(host)['/to/a'], 'one');
       });
       expect(took, lessThanOrEqualTo(const Duration(seconds: 2)));
@@ -1791,6 +1793,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
       ]);
       expect(report.allDone, isTrue);
       expect(report.warning, contains('hidden'));
+      expect(report.unanswered, isFalse);
       final content = contentOf(host);
       for (var i = 0; i < 40; i++) {
         expect(content.remove('/to/$i.txt'), '$i');
@@ -1798,6 +1801,36 @@ void registerPresentationScreensSftpBatchPoolTests() {
       // Only those of the first group stay behind.
       expect(content, hasLength(16));
       expect(content.keys, everyElement(startsWith('/to/.monkeyssh-upload-')));
+    });
+
+    test('stalled replacement cleanup stops staging later files', () {
+      final host = emptyHost()
+        ..writeFile('/to/a', [1])
+        ..writeFile('/to/b', [2]);
+      final sftp = DistantSftpClient(host)..hangRmdir = true;
+      _timeFor(() async {
+        final report = await upload(sftp, [
+          for (final name in ['a', 'b', 'c', 'd']) local(name, name),
+        ], width: 2);
+        expect(report.allDone, isTrue);
+        expect(report.unanswered, isTrue);
+        expect(report.warning, contains('hidden'));
+        expect(sftp.linksAttempted, 0);
+        expect(contentOf(host)['/to/d'], 'd');
+      });
+    });
+
+    test('a lost cleanup reply leaves published files confirmed', () async {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host);
+      sftp.onRemove = () async => sftp.drop();
+      final report = await upload(sftp, [local('a', 'one'), local('b', 'two')]);
+      expect(report.allDone, isTrue);
+      expect(report.unconfirmed, isFalse);
+      expect(report.unanswered, isTrue);
+      expect(report.warning, contains('hidden'));
+      expect(contentOf(host)['/to/a'], 'one');
+      expect(contentOf(host)['/to/b'], 'two');
     });
 
     test('a removal that is never answered does not hold up the batch', () {
@@ -1811,6 +1844,8 @@ void registerPresentationScreensSftpBatchPoolTests() {
           local('b.txt', 'b'),
         ]);
         expect(report.allDone, isTrue);
+        expect(report.unanswered, isTrue);
+        expect(report.unconfirmed, isFalse);
       });
       expect(took, const Duration(seconds: 10));
       expect(contentOf(host), containsPair('/to/a.txt', 'a'));

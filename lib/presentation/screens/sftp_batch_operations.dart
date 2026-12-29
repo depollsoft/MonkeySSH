@@ -738,12 +738,22 @@ Future<SftpBatchReport> uploadSftpFiles({
   }
 
   var cleanupFailed = false;
+  var cleanupUnanswered = false;
   var unconfirmed = false;
   final sizes = await Future.wait(files.map(sizeOf));
   // Only a hard link publishes the finished file without relying on a
   // server's plain rename refusing existing names. Otherwise create one
   // file at a time, exclusively. Never retry an uncertain publication.
   var stage = false;
+  // A published file stays confirmed. Stop staging more files if cleanup
+  // failed, and reduce the next batch only when an answer was lost.
+  void cleanupFailure(Object? error) {
+    stage = false;
+    cleanupFailed = true;
+    cleanupUnanswered |=
+        sftp.isClosed || (error != null && _isUnanswered(error));
+  }
+
   int? stagingOwner;
   final createOnly = <int>{};
   // Files that a refused first try would have replaced, as they were then.
@@ -809,7 +819,7 @@ Future<SftpBatchReport> uploadSftpFiles({
           begun = true;
           if (found == null) progress.throwIfCancelled();
         },
-        onCleanupFailed: () => cleanupFailed = true,
+        onCleanupFailed: cleanupFailure,
         onProgress: (uploadedBytes) {
           wroteBytes = uploadedBytes > 0;
           if (found == null &&
@@ -855,11 +865,8 @@ Future<SftpBatchReport> uploadSftpFiles({
         } finally {
           try {
             await withSftpOperationTimeout(sftp.remove(stagedPath));
-          } on Object {
-            // A successful publication still counts. Further files run
-            // serially to avoid accumulating hidden aliases.
-            cleanupFailed = true;
-            stage = false;
+          } on Object catch (error) {
+            cleanupFailure(error);
           }
         }
       }
@@ -923,7 +930,7 @@ Future<SftpBatchReport> uploadSftpFiles({
       if (cleanupFailed) 'Temporary files may remain. Check for hidden names that start with .monkeyssh-.',
     ].join(' '),
     unconfirmed: unconfirmed,
-    unanswered: report.unanswered || unconfirmed,
+    unanswered: report.unanswered || unconfirmed || cleanupUnanswered,
   );
 }
 

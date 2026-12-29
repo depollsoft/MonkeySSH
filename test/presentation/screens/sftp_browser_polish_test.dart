@@ -203,7 +203,7 @@ class _TransferService extends RemoteFileService {
     SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
-    void Function()? onCleanupFailed,
+    void Function(Object? error)? onCleanupFailed,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
     uploads.add(remotePath);
