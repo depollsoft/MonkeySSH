@@ -936,4 +936,181 @@ void main() {
     await tester.pumpAndSettle();
     expect(host.prompt, contains('in /repo.worktrees/feat-a):'));
   });
+
+  testWidgets(
+    'defaults to base branch view, toggles to uncommitted, and switches base branch',
+    (tester) async {
+      const mergeBase = '0123456789abcdef0123456789abcdef01234567';
+      const branchFile = GitChangedFile(
+        path: 'lib/feature.dart',
+        group: GitChangeGroup.branch,
+        kind: GitChangeKind.modified,
+        counts: GitLineCounts(added: 14, removed: 2),
+      );
+      const releaseOnlyFile = GitChangedFile(
+        path: 'lib/release_note.dart',
+        group: GitChangeGroup.branch,
+        kind: GitChangeKind.added,
+        counts: GitLineCounts(added: 5, removed: 0),
+      );
+      final service = FakeGitWorkingTreeService(
+        snapshots: [
+          GitWorkingTreeSnapshot(
+            state: GitWorkingTreeState.ready,
+            refreshedAt: refreshedAt,
+            repositoryRoot: '/home/dev/monkeyssh',
+            branch: 'feat/base-ui',
+            baseBranch: 'origin/main',
+            baseMergeBase: mergeBase,
+            baseBranchCandidates: const [
+              'origin/main',
+              'main',
+              'origin/release-2.0',
+            ],
+            baseFiles: const [branchFile, untrackedFile],
+          ),
+          GitWorkingTreeSnapshot(
+            state: GitWorkingTreeState.ready,
+            refreshedAt: refreshedAt,
+            repositoryRoot: '/home/dev/monkeyssh',
+            branch: 'feat/base-ui',
+            baseBranch: 'origin/release-2.0',
+            baseMergeBase: mergeBase,
+            baseBranchCandidates: const [
+              'origin/release-2.0',
+              'origin/main',
+              'main',
+            ],
+            baseFiles: const [releaseOnlyFile],
+          ),
+        ],
+        diffs: {'lib/feature.dart': twoHunkDiff()},
+      );
+
+      final host = await _pumpSheet(tester, service: service);
+
+      // Defaults to base branch view even when uncommitted is empty.
+      expect(service.statusBaseRefs, [null]);
+      expect(find.text('monkeyssh · feat/base-ui'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'vs origin/main'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'Uncommitted'), findsOneWidget);
+      expect(find.text('changed · 1'), findsOneWidget);
+      expect(find.text('untracked · 1'), findsOneWidget);
+      expect(find.text('feature.dart'), findsOneWidget);
+
+      // Switching to Uncommitted is instant (no extra status query) and shows clean state.
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Uncommitted'));
+      await tester.pumpAndSettle();
+      expect(service.statusDirectories.length, 1);
+      expect(find.text('nothing to commit'), findsOneWidget);
+
+      // Switch back to vs origin/main and open the base-branch picker.
+      await tester.tap(find.widgetWithText(ChoiceChip, 'vs origin/main'));
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Change base branch'));
+      await tester.pumpAndSettle();
+      expect(find.text('Base branch'), findsOneWidget);
+      await tester.tap(find.text('origin/release-2.0'));
+      await tester.pumpAndSettle();
+
+      expect(service.statusBaseRefs, [null, 'origin/release-2.0']);
+      expect(
+        find.widgetWithText(ChoiceChip, 'vs origin/release-2.0'),
+        findsOneWidget,
+      );
+      expect(find.text('release_note.dart'), findsOneWidget);
+
+      // Re-opening the picker now offers Auto-detect reset.
+      await tester.tap(findTooltip('Change base branch'));
+      await tester.pumpAndSettle();
+      expect(find.text('Auto-detect base branch'), findsOneWidget);
+      await tester.tap(find.text('Auto-detect base branch'));
+      await tester.pumpAndSettle();
+      expect(service.statusBaseRefs, [null, 'origin/release-2.0', null]);
+      expect(host.prompt, isNull);
+    },
+  );
+
+  testWidgets(
+    'loads branch diff against merge-base and names base branch in Ask agent prompt',
+    (tester) async {
+      const mergeBase = '0123456789abcdef0123456789abcdef01234567';
+      const branchFile = GitChangedFile(
+        path: 'lib/feature.dart',
+        group: GitChangeGroup.branch,
+        kind: GitChangeKind.modified,
+        counts: GitLineCounts(added: 6, removed: 2),
+      );
+      final service = FakeGitWorkingTreeService(
+        snapshots: [
+          GitWorkingTreeSnapshot(
+            state: GitWorkingTreeState.ready,
+            refreshedAt: refreshedAt,
+            repositoryRoot: '/home/dev/monkeyssh',
+            branch: 'feat/base-ui',
+            baseBranch: 'origin/main',
+            baseMergeBase: mergeBase,
+            baseBranchCandidates: const ['origin/main'],
+            baseFiles: const [branchFile],
+          ),
+        ],
+        diffs: {'lib/feature.dart': twoHunkDiff()},
+      );
+      final host = await _pumpSheet(tester, service: service);
+      await tester.tap(find.text('feature.dart'));
+      await tester.pumpAndSettle();
+      expect(service.diffRequests, ['branch:lib/feature.dart']);
+      expect(service.diffBaseCommits, [mergeBase]);
+      expect(find.text('vs origin/main · lib'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'vs origin/main'), findsNothing);
+
+      await tester.tap(askAgent.first);
+      await tester.pumpAndSettle();
+      expect(
+        host.prompt,
+        contains(
+          'About this hunk in lib/feature.dart (a change vs origin/main in the '
+          'working tree):',
+        ),
+      );
+    },
+  );
+
+  testWidgets('shows empty state when branch matches base', (tester) async {
+    const mergeBase = '0123456789abcdef0123456789abcdef01234567';
+    final matchingService = FakeGitWorkingTreeService(
+      snapshots: [
+        GitWorkingTreeSnapshot(
+          state: GitWorkingTreeState.ready,
+          refreshedAt: refreshedAt,
+          repositoryRoot: '/home/dev/monkeyssh',
+          branch: 'feat/clean',
+          baseBranch: 'origin/main',
+          baseMergeBase: mergeBase,
+          baseBranchCandidates: const ['origin/main'],
+        ),
+      ],
+    );
+    await _pumpSheet(tester, service: matchingService);
+    expect(find.text('no changes vs origin/main'), findsOneWidget);
+  });
+
+  testWidgets('shows empty state when base branch has unrelated history', (
+    tester,
+  ) async {
+    final orphanService = FakeGitWorkingTreeService(
+      snapshots: [
+        GitWorkingTreeSnapshot(
+          state: GitWorkingTreeState.ready,
+          refreshedAt: refreshedAt,
+          repositoryRoot: '/home/dev/monkeyssh',
+          branch: 'orphan',
+          baseBranch: 'origin/main',
+          baseBranchCandidates: const ['origin/main'],
+        ),
+      ],
+    );
+    await _pumpSheet(tester, service: orphanService);
+    expect(find.text('no common history'), findsOneWidget);
+  });
 }

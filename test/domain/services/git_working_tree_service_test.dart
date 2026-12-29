@@ -1236,5 +1236,266 @@ void main() {
             : '$loginShell is not installed',
       );
     }
+
+    test('computes combined branch diff vs merge-base alongside uncommitted status', () async {
+      final repo = Directory('${temp.path}/base-diff')..createSync();
+      await _git(repo, ['init', '-q']);
+      _write(repo, 'keep.txt', 'one\ntwo\n');
+      _write(repo, 'move.txt', 'moved body\n');
+      _write(repo, 'drop.txt', 'gone\n');
+      await _git(repo, ['add', '.']);
+      await _git(repo, ['commit', '-qm', 'base']);
+
+      // Feature branch off main with committed + uncommitted + untracked edits.
+      await _git(repo, ['checkout', '-qb', 'feat/work']);
+      _write(repo, 'keep.txt', 'one\ntwo-committed\n');
+      _write(repo, 'added.txt', 'brand new\n');
+      await _git(repo, ['mv', 'move.txt', 'moved.txt']);
+      await _git(repo, ['rm', '-q', 'drop.txt']);
+      await _git(repo, ['add', 'keep.txt', 'added.txt']);
+      await _git(repo, ['commit', '-qm', 'feature commit']);
+      // Also advance main so merge-base differs from main tip.
+      await _git(repo, ['checkout', '-q', 'main']);
+      _write(repo, 'main-only.txt', 'on main\n');
+      await _git(repo, ['add', 'main-only.txt']);
+      await _git(repo, ['commit', '-qm', 'main advances']);
+      await _git(repo, ['checkout', '-q', 'feat/work']);
+
+      // Unstaged edit on already-committed file + untracked file.
+      _write(repo, 'keep.txt', 'one\ntwo-committed\nthree-unstaged\n');
+      _write(repo, 'scratch.txt', 'untracked\n');
+
+      final snapshot = await service.loadStatus(repo.path);
+      expect(snapshot.state, GitWorkingTreeState.ready);
+      expect(snapshot.branch, 'feat/work');
+      expect(snapshot.baseBranch, 'main');
+      expect(snapshot.baseMergeBase, matches(RegExp(r'^[0-9a-f]{40,64}$')));
+      expect(snapshot.baseBranchCandidates, contains('main'));
+      expect(snapshot.baseBranchCandidates, isNot(contains('feat/work')));
+
+      // Uncommitted list shows only unstaged + untracked.
+      expect(
+        [for (final f in snapshot.files) '${f.group.name}:${f.path}'],
+        ['unstaged:keep.txt', 'untracked:scratch.txt'],
+      );
+
+      // Base-branch list shows combined branch changes + untracked, NOT main-only.txt.
+      expect(
+        [
+          for (final f in snapshot.baseFiles)
+            '${f.group.name}:${f.kind.name}:${f.path}',
+        ],
+        [
+          'branch:added:added.txt',
+          'branch:deleted:drop.txt',
+          'branch:modified:keep.txt',
+          'branch:renamed:moved.txt',
+          'untracked:untracked:scratch.txt',
+        ],
+      );
+      final keepBranch = snapshot.baseFiles.singleWhere(
+        (f) => f.path == 'keep.txt',
+      );
+      expect(keepBranch.counts, const GitLineCounts(added: 2, removed: 1));
+      final movedBranch = snapshot.baseFiles.singleWhere(
+        (f) => f.path == 'moved.txt',
+      );
+      expect(movedBranch.originalPath, 'move.txt');
+
+      // Per-file diff for branch file combines committed + unstaged edits from merge-base.
+      final diff = await service.loadDiff(
+        snapshot.repositoryRoot!,
+        keepBranch,
+        baseCommit: snapshot.baseMergeBase,
+      );
+      expect(diff.failed, isFalse);
+      expect(
+        diff.hunks.single.lines,
+        containsAllInOrder(['-two', '+two-committed', '+three-unstaged']),
+      );
+
+      // loadDiff refuses missing or invalid baseCommit for branch files.
+      final rejected = await service.loadDiff(
+        snapshot.repositoryRoot!,
+        keepBranch,
+        baseCommit: '--not-a-sha',
+      );
+      expect(rejected.failed, isTrue);
+    });
+
+    test('auto-detects worktree creation branch from reflog, monkeyssh-base, gh-merge-base, and upstream', () async {
+      final repo = Directory('${temp.path}/detect-base')..createSync();
+      await _git(repo, ['init', '-q']);
+      _write(repo, 'app.txt', 'v1\n');
+      await _git(repo, ['add', '.']);
+      await _git(repo, ['commit', '-qm', 'init']);
+
+      // Create a non-default release branch ahead of main.
+      await _git(repo, ['checkout', '-qb', 'release-2.0']);
+      _write(repo, 'release.txt', 'r2\n');
+      await _git(repo, ['add', '.']);
+      await _git(repo, ['commit', '-qm', 'release 2.0']);
+      await _git(repo, ['checkout', '-q', 'main']);
+
+      // 1. Worktree branched with --no-track off release-2.0 -> reflog detects release-2.0.
+      final wtReflog = Directory('${temp.path}/wt-reflog');
+      await _git(repo, [
+        'worktree',
+        'add',
+        '--no-track',
+        '-b',
+        'feat/from-release',
+        wtReflog.path,
+        'release-2.0',
+      ]);
+      _write(wtReflog, 'feat.txt', 'hello\n');
+      await _git(wtReflog, ['add', '.']);
+      await _git(wtReflog, ['commit', '-qm', 'work']);
+
+      final reflogSnap = await service.loadStatus(wtReflog.path);
+      expect(reflogSnap.baseBranch, 'release-2.0');
+      // Diff vs release-2.0 shows only feat.txt, NOT release.txt.
+      expect(reflogSnap.baseFiles.map((f) => f.path), ['feat.txt']);
+
+      // Explicit baseRef override compares against main instead (includes release.txt).
+      final overrideSnap = await service.loadStatus(
+        wtReflog.path,
+        baseRef: 'main',
+      );
+      expect(overrideSnap.baseBranch, 'main');
+      expect(
+        overrideSnap.baseFiles.map((f) => f.path),
+        containsAll(['feat.txt', 'release.txt']),
+      );
+
+      // 2. gh-merge-base overrides reflog detection.
+      await _git(wtReflog, [
+        'config',
+        'branch.feat/from-release.gh-merge-base',
+        'main',
+      ]);
+      final ghSnap = await service.loadStatus(wtReflog.path);
+      expect(ghSnap.baseBranch, 'main');
+
+      // 3. Worktree created from a raw commit SHA with monkeyssh-base marker
+      // detects release-2.0 from the marker.
+      final relSha = (await Process.run('git', [
+        'rev-parse',
+        'release-2.0',
+      ], workingDirectory: repo.path)).stdout.toString().trim();
+      final wtMarker = Directory('${temp.path}/wt-marker');
+      await _git(repo, [
+        'worktree',
+        'add',
+        '-b',
+        'feat/from-sha',
+        wtMarker.path,
+        relSha,
+      ]);
+      final gitDir = (await Process.run('git', [
+        'rev-parse',
+        '--absolute-git-dir',
+      ], workingDirectory: wtMarker.path)).stdout.toString().trim();
+      File('$gitDir/monkeyssh-base').writeAsStringSync('release-2.0\n');
+      final markerSnap = await service.loadStatus(wtMarker.path);
+      expect(markerSnap.baseBranch, 'release-2.0');
+    });
+
+    test('handles unrelated base branch history cleanly', () async {
+      final repo = Directory('${temp.path}/orphan')..createSync();
+      await _git(repo, ['init', '-q']);
+      _write(repo, 'a.txt', 'a\n');
+      await _git(repo, ['add', '.']);
+      await _git(repo, ['commit', '-qm', 'main']);
+      await _git(repo, ['checkout', '--orphan', 'docs-orphan']);
+      await _git(repo, ['rm', '-rfq', '.']);
+      _write(repo, 'doc.txt', 'doc\n');
+      await _git(repo, ['add', '.']);
+      await _git(repo, ['commit', '-qm', 'orphan']);
+
+      final snap = await service.loadStatus(repo.path, baseRef: 'main');
+      expect(snap.state, GitWorkingTreeState.ready);
+      expect(snap.baseBranch, 'main');
+      expect(snap.baseMergeBase, isNull);
+      expect(snap.baseFiles, isEmpty);
+    });
   }, skip: Platform.isWindows ? 'Needs /bin/sh and git' : false);
+
+  group('base branch helpers', () {
+    test('validateGitBaseRef rejects options, blanks, and control chars', () {
+      expect(validateGitBaseRef('origin/main'), 'origin/main');
+      expect(validateGitBaseRef(' release/2.0 '), 'release/2.0');
+      expect(validateGitBaseRef(''), isNull);
+      expect(validateGitBaseRef('   '), isNull);
+      expect(validateGitBaseRef('--all'), isNull);
+      expect(validateGitBaseRef('main;rm'), 'main;rm');
+      expect(validateGitBaseRef('main\nfoo'), isNull);
+      expect(validateGitBaseRef('main foo'), isNull);
+    });
+
+    test('parseGitBaseBranchCandidates filters HEAD and current branch', () {
+      expect(
+        parseGitBaseBranchCandidates(
+          'origin/HEAD\nHEAD\nfeat/x\nmain\norigin/main\nmain\ndevelop\n',
+          currentBranch: 'feat/x',
+          activeBaseBranch: 'origin/main',
+        ),
+        ['origin/main', 'main', 'develop'],
+      );
+    });
+
+    test('parseGitDiffRawZ reads modified, renamed, submodule, and truncation', () {
+      const oid = '0000000000000000000000000000000000000000';
+      final parsed = parseGitDiffRawZ(
+        [
+          ':100644 100644 $oid $oid M',
+          'lib/a.dart',
+          ':100644 100644 $oid $oid R100',
+          'old.dart',
+          'new.dart',
+          ':160000 160000 $oid $oid M',
+          'third_party/sub',
+          ':000000 000000 $oid $oid U',
+          'conflict.dart',
+          '',
+        ].join('\u0000'),
+      );
+      expect(parsed.truncated, isFalse);
+      expect(
+        [
+          for (final f in parsed.files)
+            '${f.kind.name}:${f.path}:${f.originalPath ?? ""}:${f.isSubmodule}',
+        ],
+        [
+          'modified:lib/a.dart::false',
+          'renamed:new.dart:old.dart:false',
+          'modified:third_party/sub::true',
+        ],
+      );
+    });
+
+    test('buildGitHunkPrompt names base branch for branch changes', () {
+      const file = GitChangedFile(
+        path: 'lib/app.dart',
+        group: GitChangeGroup.branch,
+        kind: GitChangeKind.modified,
+      );
+      final hunk = GitDiffHunk(
+        header: '@@ -1,1 +1,1 @@',
+        lines: const ['-a', '+b'],
+      );
+      final prompt = buildGitHunkPrompt(
+        file: file,
+        hunk: hunk,
+        baseBranch: 'origin/main',
+      );
+      expect(
+        prompt,
+        startsWith(
+          'About this hunk in lib/app.dart (a change vs origin/main in the '
+          'working tree):',
+        ),
+      );
+    });
+  });
 }

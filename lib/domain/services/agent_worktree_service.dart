@@ -326,6 +326,7 @@ final class AgentWorktreePlan {
     required this.baseCommit,
     required this.repository,
     required this.subdirectory,
+    this.baseBranch,
   });
 
   /// Branch to create.
@@ -336,6 +337,10 @@ final class AgentWorktreePlan {
 
   /// Commit the branch starts at.
   final String baseCommit;
+
+  /// Branch ref name the worktree was created from (such as `origin/main` or
+  /// the main checkout's branch when `baseRef` was `HEAD`), when known.
+  final String? baseBranch;
 
   /// Top-level directory of the repository, without symlinks.
   final String repository;
@@ -520,6 +525,20 @@ while :; do
 done
 commit=$(git -C "$top" rev-parse --verify --quiet "$base^{commit}" 2>/dev/null) || mssh_fail invalid_base ''
 [ -n "$commit" ] || mssh_fail invalid_base ''
+base_branch=
+if [ "$base" = HEAD ]; then
+  base_branch=$(git -C "$top" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+else
+  mssh_b=$base
+  case "$mssh_b" in
+    refs/heads/*) mssh_b=${mssh_b#refs/heads/} ;;
+    refs/remotes/*) mssh_b=${mssh_b#refs/remotes/} ;;
+  esac
+  if git -C "$top" show-ref --verify --quiet "refs/heads/$mssh_b" 2>/dev/null ||
+     git -C "$top" show-ref --verify --quiet "refs/remotes/$mssh_b" 2>/dev/null; then
+    base_branch=$mssh_b
+  fi
+fi
 '''
       'wt=$worktree\n'
       r'''
@@ -536,7 +555,7 @@ while '''
   cand_wt="$wt-$n"
 done
 git check-ref-format --branch "$cand_branch" >/dev/null 2>&1 || mssh_fail invalid_branch ''
-mssh_emit plan "$cand_branch" "$cand_wt" "$commit" "$toplevel" "$prefix"
+mssh_emit plan "$cand_branch" "$cand_wt" "$commit" "$toplevel" "$prefix" "$base_branch"
 ''';
 }
 
@@ -551,6 +570,7 @@ String buildAgentWorktreeAddScript(
     'cand_branch=${quoteAgentWorktreeShellWord(plan.branch)}\n'
     'cand_wt=${quoteAgentWorktreeShellWord(plan.path)}\n'
     'commit=${quoteAgentWorktreeShellWord(plan.baseCommit)}\n'
+    'base_branch=${quoteAgentWorktreeShellWord(plan.baseBranch ?? '')}\n'
     'prefix=${quoteAgentWorktreeShellWord(plan.subdirectory)}\n'
     'launch=${quoteAgentWorktreeShellWord(launchId ?? '')}\n'
     r'''
@@ -569,8 +589,8 @@ phys=$(cd -P -- "$cand_wt" >/dev/null 2>&1 && pwd -P) || phys=$cand_wt
 logical=$(cd -- "$cand_wt" >/dev/null 2>&1 && pwd) || logical=$cand_wt
 start=$phys
 if [ -n "$prefix" ] && [ -d "$phys/${prefix%/}" ]; then start=$phys/${prefix%/}; fi
+mssh_admin=$(git -C "$cand_wt" rev-parse --absolute-git-dir 2>/dev/null || true)
 if [ -n "$launch" ]; then
-  mssh_admin=$(git -C "$cand_wt" rev-parse --absolute-git-dir 2>/dev/null)
   if [ -z "$mssh_admin" ] || ! printf '%s\n' "$launch" > "$mssh_admin/monkeyssh-launch" 2>/dev/null; then
     # Without the marker nothing could later prove this worktree is ours, so
     # removal would never be offered: undo the fresh, unchanged checkout.
@@ -578,6 +598,9 @@ if [ -n "$launch" ]; then
       git -C "$top" update-ref -d "refs/heads/$cand_branch" "$commit" >/dev/null 2>&1
     mssh_fail add_failed 'MonkeySSH could not write its launch marker in it.'
   fi
+fi
+if [ -n "$base_branch" ] && [ -n "$mssh_admin" ]; then
+  printf '%s\n' "$base_branch" > "$mssh_admin/monkeyssh-base" 2>/dev/null || true
 fi
 mssh_emit ok "$phys" "$logical" "$start"
 ''';
@@ -706,14 +729,18 @@ class AgentWorktreeService {
       final commit,
       final top,
       final prefix,
-      ...,
+      ...final rest,
     ]) {
+      final resolvedBaseBranch = rest.isEmpty || rest.first.trim().isEmpty
+          ? null
+          : rest.first.trim();
       return AgentWorktreePlan(
         branch: branch,
         path: path,
         baseCommit: commit,
         repository: top,
         subdirectory: prefix,
+        baseBranch: resolvedBaseBranch,
       );
     }
     throw _errorFrom(fields);
