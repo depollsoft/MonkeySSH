@@ -20546,19 +20546,25 @@ final class _ResolvedWorkspace {
 final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
   final bridgeService = ref.watch(monkeyMuxAcpBridgeServiceProvider);
   final sshService = ref.watch(sshServiceProvider);
+  Future<SshSession> resolve(int hostId, [String? bridgeId]) async {
+    final session = MonkeyMuxService.nativeChatSession(
+      sshService.getSessionsForHost(hostId),
+      bridgeId: bridgeId,
+    );
+    if (session == null) {
+      throw StateError('No active SSH session for host $hostId.');
+    }
+    return session;
+  }
+
   return MonkeyMuxAcpBridgeConnector(
     bridgeService: bridgeService,
     monkeyMux: ref.watch(monkeyMuxServiceProvider),
     orchestratorPolicyCoordinator: ref.watch(
       hostOrchestratorPolicyCoordinatorProvider,
     ),
-    sessionResolver: (hostId) async {
-      final session = sshService.getSessionsForHost(hostId).firstOrNull;
-      if (session == null) {
-        throw StateError('No active SSH session for host $hostId.');
-      }
-      return session;
-    },
+    sessionResolver: resolve,
+    bridgeSessionResolver: resolve,
     connectionSessionResolver: (connectionId) async {
       final session = sshService.getSession(connectionId);
       if (session == null) {

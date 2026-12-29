@@ -1423,6 +1423,31 @@ void main() {
     );
   }
 
+  test(
+    'an install on one connection lets its siblings use the helper',
+    () async {
+      final harness = _InstallHarness();
+      final session = harness.session;
+      final sibling = SshSession(
+        connectionId: session.connectionId + 100000,
+        hostId: session.hostId,
+        client: harness.client,
+        config: session.config,
+      );
+      addTearDown(() => harness.installer.clearCache(sibling.connectionId));
+      await expectLater(
+        harness.installer.ensureInstalled(sibling),
+        throwsA(isA<MonkeyMuxInstallConfirmationRequiredException>()),
+      );
+      await harness.installer.ensureInstalled(
+        session,
+        confirmInstall: (_) async => true,
+      );
+      final found = await harness.installer.ensureInstalled(sibling);
+      expect(found.installedDuringCall, isFalse);
+    },
+  );
+
   test('disconnect clears passive install failure', () async {
     final harness = _InstallHarness();
     await expectLater(

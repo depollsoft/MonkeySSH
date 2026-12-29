@@ -2540,6 +2540,47 @@ class MonkeyMuxService
     return null;
   }
 
+  /// The connection among [sessions], all to one host, that should carry
+  /// native chat traffic, or `null` when there are none.
+  ///
+  /// Any workspace server on the host can relay any of its bridges, while a
+  /// connection without one needs an SSH channel per chat and runs out after
+  /// two. One whose helper install awaits approval cannot reach a bridge.
+  static SshSession? nativeChatSession(
+    Iterable<SshSession> sessions, {
+    String? bridgeId,
+  }) {
+    int rank(SshSession session) {
+      final id = session.connectionId;
+      final helperReady = MonkeyMuxInstallerService.helperReady(id);
+      if (session.isClosing || helperReady == false) return -1;
+      final workspace = bridgeId == null
+          ? workspaceName(session)
+          : acpStreamWorkspaceName(session, bridgeId);
+      final observer = workspace == null
+          ? null
+          : _states[_MonkeyMuxWatchKey(id, workspace)]?.observer;
+      final relays =
+          observer != null &&
+          observer.isControlChannelReady &&
+          (observer.connectionStatus?.supportsAcpStreams ?? false);
+      return (relays ? 4 : 0) +
+          (workspace != null ? 2 : 0) +
+          (helperReady ?? false ? 1 : 0);
+    }
+
+    SshSession? best;
+    var bestRank = 0;
+    for (final session in sessions) {
+      final sessionRank = rank(session);
+      if (best == null || sessionRank > bestRank) {
+        best = session;
+        bestRank = sessionRank;
+      }
+    }
+    return best;
+  }
+
   /// Whether native chats on [session] attach over its workspace control
   /// connection, as far as its server has said yet. Each other chat needs an
   /// SSH channel of its own.

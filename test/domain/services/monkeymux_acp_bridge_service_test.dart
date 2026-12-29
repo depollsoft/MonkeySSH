@@ -7,7 +7,7 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart'
-    show AsyncData, AsyncError;
+    show AsyncData, AsyncError, ProviderContainer;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
@@ -25,6 +25,7 @@ import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
@@ -5838,6 +5839,37 @@ touch "$HOME/installed"
         await windows.cancel();
         await _waitUntil(() => h.controls.single.localCloseCount == 1);
         expect(await h.mux.openAcpStream(h.session, _bridgeId), isNull);
+      },
+    );
+
+    test(
+      'a chat skips an earlier connection that has no workspace to relay it',
+      () async {
+        final h = harness(connectionId: 1822);
+        // An earlier connection to the host, with nothing attached yet.
+        final first = _sshSession(MockSshClient(), connectionId: 1821);
+        final ssh = MockSshService();
+        when(() => ssh.getSessionsForHost(h.session.hostId))
+            .thenReturn([first, h.session]);
+        final container = ProviderContainer(
+          overrides: [
+            sshServiceProvider.overrideWithValue(ssh),
+            monkeyMuxServiceProvider.overrideWithValue(h.mux),
+            monkeyMuxAcpBridgeServiceProvider.overrideWithValue(h.bridge),
+          ],
+        );
+        addTearDown(container.dispose);
+        final attached = container
+            .read(acpBridgeConnectorProvider)
+            .connect(
+              hostId: h.session.hostId,
+              bridgeId: _bridgeId,
+              providerId: 'copilot',
+            );
+        addTearDown(attached.close);
+        await _waitUntil(() => attached.isTransportConnected);
+        expect(h.sshAttaches, isEmpty);
+        expect(framesOfType(h.streamFrames, 'acp_stream_open'), hasLength(1));
       },
     );
 
