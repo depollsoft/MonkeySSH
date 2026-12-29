@@ -126,6 +126,12 @@ final routerProvider = Provider<GoRouter>((ref) {
         name: Routes.hostEdit,
         builder: (context, state) {
           final hostId = int.tryParse(state.pathParameters['hostId'] ?? '');
+          if (hostId == null) {
+            return const _RouteFallbackScreen(
+              title: 'Invalid Host',
+              message: 'Choose a saved host on Home to edit it.',
+            );
+          }
           return HostEditScreen(hostId: hostId);
         },
       ),

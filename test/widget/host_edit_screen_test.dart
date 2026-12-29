@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
@@ -391,6 +392,66 @@ void main() {
   });
 
   group('HostEditScreen', () {
+    group('editing a missing host', () {
+      late HostEditFixture fixture;
+      late HostRepository repository;
+
+      setUp(() {
+        fixture = HostEditFixture(
+          host: _testHost(
+            id: 1,
+            label: 'Original',
+            autoConnectRequiresConfirmation: false,
+          ),
+        );
+        repository = HostRepository(
+          fixture.database,
+          fixture.encryptionService,
+        );
+      });
+
+      testWidgets('a stale edit link never offers a blank form', (
+        tester,
+      ) async {
+        await fixture.pump(tester, hostRepository: repository);
+
+        expect(find.textContaining('no longer exists'), findsOneWidget);
+        expect(find.byKey(const Key('host-label-field')), findsNothing);
+        expect(
+          find.byKey(const Key('host-save-button'), skipOffstage: false),
+          findsNothing,
+        );
+        await tester.pageBack();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.byType(HostEditScreen), findsNothing);
+      });
+
+      testWidgets('deletion during an edit keeps the unsaved draft', (
+        tester,
+      ) async {
+        final db = fixture.database;
+        await db.into(db.hosts).insert(fixture.host);
+        await fixture.pump(tester, hostRepository: repository);
+        expect(find.text('Original'), findsOneWidget);
+        await tester.enterText(
+          find.byKey(const Key('host-label-field')),
+          'Edited',
+        );
+        expect(await db.delete(db.hosts).go(), 1);
+        await _tapBottomSave(tester);
+
+        expect(find.textContaining('no longer exists'), findsOneWidget);
+        expect(find.text('Host updated'), findsNothing);
+        expect(find.text('Edited', skipOffstage: false), findsOneWidget);
+        expect(await repository.getAll(), isEmpty);
+        await tester.pageBack();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('Discard changes?'), findsOneWidget);
+      });
+    });
+
     testWidgets(
       'scrolls to the first base field and summarizes validation errors',
       (tester) async {

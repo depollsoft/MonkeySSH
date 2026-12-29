@@ -6760,6 +6760,139 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       verify(client.close).called(1);
     });
 
+    test(
+      'silent recovery adds the missing projects to the login of an open one',
+      () async {
+        final host = _automaticForwardHost(enabled: false).copyWith(
+          projectDirectories: const Value(
+            '[{"name":"app","directory":"/app"},{"name":"api","directory":"/api"}]',
+          ),
+        );
+        final hosts = MockHostRepository();
+        when(() => hosts.getById(host.id)).thenAnswer((_) async => host);
+        when(() => hosts.updateLastConnected(host.id))
+            .thenAnswer((_) async => true);
+        final service = _CapturingSshService(
+          hostRepository: hosts,
+          keyRepository: null,
+        );
+        final client = MockSshClient();
+        when(client.close).thenAnswer((_) async {});
+        when(() => client.isClosed).thenReturn(false);
+        when(() => client.done).thenAnswer((_) => Completer<void>().future);
+        service.result = SshConnectionResult(success: true, client: client);
+        final local = ProviderContainer.test(
+          overrides: [
+            sshServiceProvider.overrideWithValue(service),
+            telemetryServiceProvider.overrideWithValue(telemetry),
+            hostRepositoryProvider.overrideWithValue(hosts),
+            portForwardRepositoryProvider.overrideWithValue(
+              _emptyPortForwardRepository(),
+            ),
+            localNotificationServiceProvider.overrideWithValue(
+              notificationService,
+            ),
+            appReviewPromptServiceProvider.overrideWithValue(
+              _RecordingAppReviewPromptService(),
+            ),
+          ],
+        );
+        final notifier = local.read(activeSessionsProvider.notifier);
+        addTearDown(() async {
+          await notifier.disconnectAll();
+          await pumpEventQueue();
+        });
+        final opened = await notifier.connect(
+          host.id,
+          forceNew: true,
+          cancellationToken: SshConnectionCancellationToken(projectName: 'app'),
+        );
+        expect(opened.success, isTrue);
+        // A second login would fail.
+        service.result = const SshConnectionResult(success: false);
+
+        Future<SshConnectionResult> restore() => notifier.connect(
+          host.id,
+          cancellationToken: SshConnectionCancellationToken.forAutoRestore(
+            expectedHostIdentity: computeOpenHostRestoreIdentity(host),
+            restoreProjects: {
+              for (final project in host.projects)
+                projectRestoreIdentity(project, null),
+            },
+          ),
+        );
+        final restored = await restore();
+        expect(restored.success, isTrue);
+        final sessions = service.getSessionsForHost(host.id);
+        expect(sessions.map((s) => s.project!.name), ['app', 'api']);
+        expect(sessions.every((s) => s.client == client), isTrue);
+        expect(sessions.last.isUnopenedRestore, isTrue);
+
+        // With every project open there is nothing left to add.
+        final again = await restore();
+        expect(again.reusedConnection, isTrue);
+        expect(service.getSessionsForHost(host.id), hasLength(2));
+      },
+    );
+
+    test(
+      'silent recovery does not settle for a login to the old address',
+      () async {
+        var host = _automaticForwardHost(enabled: false);
+        final hosts = MockHostRepository();
+        when(() => hosts.getById(host.id)).thenAnswer((_) async => host);
+        when(() => hosts.updateLastConnected(host.id))
+            .thenAnswer((_) async => true);
+        final service = _CapturingSshService(
+          hostRepository: hosts,
+          keyRepository: null,
+        );
+        SshConnectionResult login() {
+          final client = MockSshClient();
+          when(client.close).thenAnswer((_) async {});
+          when(() => client.isClosed).thenReturn(false);
+          when(() => client.done).thenAnswer((_) => Completer<void>().future);
+          return SshConnectionResult(success: true, client: client);
+        }
+
+        service.result = login();
+        final local = ProviderContainer.test(
+          overrides: [
+            sshServiceProvider.overrideWithValue(service),
+            telemetryServiceProvider.overrideWithValue(telemetry),
+            hostRepositoryProvider.overrideWithValue(hosts),
+            portForwardRepositoryProvider.overrideWithValue(
+              _emptyPortForwardRepository(),
+            ),
+            localNotificationServiceProvider.overrideWithValue(
+              notificationService,
+            ),
+            appReviewPromptServiceProvider.overrideWithValue(
+              _RecordingAppReviewPromptService(),
+            ),
+          ],
+        );
+        final notifier = local.read(activeSessionsProvider.notifier);
+        addTearDown(() async {
+          await notifier.disconnectAll();
+          await pumpEventQueue();
+        });
+        final old = await notifier.connect(host.id);
+        host = host.copyWith(hostname: 'new.example.com');
+        service.result = login();
+        final restored = await notifier.connect(
+          host.id,
+          cancellationToken: SshConnectionCancellationToken.forAutoRestore(
+            expectedHostIdentity: computeOpenHostRestoreIdentity(host),
+          ),
+        );
+        expect(restored.success, isTrue);
+        expect(restored.reusedConnection, isFalse);
+        expect(restored.connectionId, isNot(old.connectionId));
+        expect(service.capturedConfig!.hostname, 'new.example.com');
+      },
+    );
+
     test('a cancelled share cannot overwrite the newer same-host connection progress', () async {
       final service = _CancellableConnectSshService(expectedAttempts: 2);
       final hosts = MockHostRepository();
@@ -8646,6 +8779,23 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         expect(notifier.getActiveConnections(), isEmpty);
         expect(notifier.getConnectionAttempt(42), isNull);
         expect(container.read(activeSessionsProvider), isEmpty);
+      },
+    );
+
+    test(
+      'remembers which connections dropped while the app was away',
+      () async {
+        final notifier = container.read(activeSessionsProvider.notifier);
+        final ids = [
+          for (final host in [41, 42, 43])
+            (await notifier.connect(host, forceNew: true)).connectionId!,
+        ];
+        await notifier.handleUnexpectedDisconnect(ids[0], message: 'Lost');
+        notifier.isAway = true;
+        await notifier.handleUnexpectedDisconnect(ids[1], message: 'Lost');
+        await notifier.disconnect(ids[2]);
+        notifier.isAway = false;
+        expect(ids.where(notifier.wasLostWhileAway), [ids[1]]);
       },
     );
 
@@ -11229,6 +11379,43 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(fixture.socketCount, 2);
       expect(sentPasswords, ['late-secret']);
     });
+
+    for (final (label, reason, unreachable) in [
+      ('the connection drops', null, true),
+      ('the socket fails', SSHSocketError('reset'), true),
+      (
+        'the server gives a reason',
+        SSHDisconnectError(2, 'Too many authentication failures'),
+        false,
+      ),
+      ('the host key is rejected', SSHHostkeyError('Mismatch'), false),
+    ]) {
+      test(
+        'while signing in, unreachable is $unreachable when $label',
+        () async {
+          Future<void> fail(
+            SSHPasswordRequestHandler? _,
+            SSHUserInfoRequestHandler? _,
+          ) => Future<void>.error(
+            SSHAuthAbortError(
+              'Connection closed before authentication',
+              reason,
+            ),
+          );
+          final fixture = await _ReconnectFixture.create(steps: [fail, fail]);
+          final result = await fixture.service.connect(
+            const SshConnectionConfig(
+              hostname: 'reconnect.example.com',
+              port: 22,
+              username: 'tester',
+              password: 'stored-pass',
+            ),
+          );
+          expect(result.success, isFalse);
+          expect(result.unreachable, unreachable);
+        },
+      );
+    }
 
     test('reconnects a host with a stored password', () async {
       final sentPasswords = <String?>[];

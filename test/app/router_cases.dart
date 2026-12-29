@@ -378,6 +378,7 @@ void registerRouterTests() {
             ),
           );
           for (final (location, expectedTitle) in const [
+            ('/hosts/edit/not-an-id', 'Invalid Host'),
             ('/sftp/not-an-id', 'Invalid Host'),
             ('/agents/chat', 'Invalid Agent Session'),
             ('/port-forwards/browser', 'Invalid Browser URL'),

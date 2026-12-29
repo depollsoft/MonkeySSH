@@ -233,6 +233,55 @@ void registerDomainCommandsSaveHostCommandTests() {
       });
 
       group('SaveHostCommand – update', () {
+        test('rejects an edit without an original host', () async {
+          await expectLater(
+            command.execute(input: _minimalInput(), existingHostId: 1),
+            throwsA(isA<HostNotFoundException>()),
+          );
+          expect(await hostRepo.getAll(), isEmpty);
+        });
+
+        test('rejects a mismatched or missing edit ID', () async {
+          final id = await command.execute(input: _minimalInput());
+          final original = (await hostRepo.getById(id))!;
+          for (final requestedId in [id + 1, null]) {
+            await expectLater(
+              command.execute(
+                input: _minimalInput(label: 'Edited'),
+                existingHostId: requestedId,
+                existingHost: original,
+              ),
+              throwsA(isA<HostNotFoundException>()),
+            );
+          }
+          expect(await hostRepo.getAll(), [original]);
+        });
+
+        test('a deleted host leaves no preset or CLI preferences', () async {
+          final id = await command.execute(input: _minimalInput());
+          final original = (await hostRepo.getById(id))!;
+          expect(await hostRepo.delete(id), 1);
+
+          await expectLater(
+            command.execute(
+              input: _minimalInput(label: 'Edited'),
+              existingHostId: id,
+              existingHost: original,
+              presetAction: const SaveAgentPreset(
+                AgentLaunchPreset(tool: AgentLaunchTool.codex),
+              ),
+              cliPreferences: const HostCliLaunchPreferences(
+                startInYoloMode: true,
+              ),
+            ),
+            throwsA(isA<HostNotFoundException>()),
+          );
+          expect(await hostRepo.getAll(), isEmpty);
+          expect(await presetService.getPresetForHost(id), isNull);
+          final prefs = await cliPrefsService.getPreferencesForHost(id);
+          expect(prefs.startInYoloMode, isFalse);
+        });
+
         test('modifies an existing host', () async {
           final id = await command.execute(input: _minimalInput());
           final existingHost = await hostRepo.getById(id);
