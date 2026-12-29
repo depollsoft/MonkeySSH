@@ -156,7 +156,7 @@ import '../widgets/incoming_share.dart';
 import '../widgets/key_install_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/keyboard_toolbar.dart';
-import '../widgets/linked_artifact_pill.dart';
+import '../widgets/linked_artifact_floating_bar.dart';
 import '../widgets/linked_artifacts_sheet.dart';
 import '../widgets/monkey_terminal_view.dart';
 import '../widgets/monkeymux_offer_sheet.dart';
@@ -1021,6 +1021,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   List<WindowLinkedArtifact> _activeWindowLinkedArtifacts =
       const <WindowLinkedArtifact>[];
   String? _activeArtifactsWindowId;
+  bool? _terminalArtifactsCollapsedOverride;
   bool _keyboardVisibilityRebuildScheduled = false;
   int _terminalFocusRestoreGeneration = 0;
   final _toolbarController = KeyboardToolbarController();
@@ -10195,114 +10196,144 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Widget _overlayUploadProgressStrip(
     Widget terminalView, {
     required bool applyBottomSafeArea,
-  }) => Stack(
-    fit: StackFit.expand,
-    children: [
-      terminalView,
-      Positioned(
-        left: 0,
-        right: 0,
-        bottom: FluttyTheme.spacingMd,
-        child: SafeArea(
-          top: false,
-          bottom: applyBottomSafeArea,
-          child: Center(
-            child: ValueListenableBuilder<bool>(
-              valueListenable: _creatingWorktree,
-              builder: (context, creating, _) {
-                final disableAnimations =
-                    MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-                return AnimatedSwitcher(
-                  duration: disableAnimations
-                      ? Duration.zero
-                      : const Duration(milliseconds: 150),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeOutCubic,
-                  child: creating
-                      ? const AgentWorktreeCreatingIndicator(
-                          key: Key('terminal-worktree-creating'),
-                        )
-                      : const SizedBox.shrink(),
-                );
-              },
+  }) {
+    final showsTerminalFloatingArtifacts =
+        _activeNativeAcpSessionKey == null &&
+        _nativeAcpLaunchState == null &&
+        _activeWindowLinkedArtifacts.isNotEmpty &&
+        _scrollbackSearch == null &&
+        _readCurrentConnectionState() == SshConnectionState.connected;
+    final terminalArtifactsCollapsed =
+        _terminalArtifactsCollapsedOverride ?? _isUsingAltBuffer;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        terminalView,
+        if (showsTerminalFloatingArtifacts)
+          Positioned(
+            top: 4,
+            left: 0,
+            right: 0,
+            child: SafeArea(
+              top: false,
+              bottom: false,
+              child: LinkedArtifactFloatingBar(
+                barKey: const ValueKey('terminal-floating-artifacts'),
+                artifacts: _activeWindowLinkedArtifacts,
+                collapsed: terminalArtifactsCollapsed,
+                onToggleCollapsed: () => setState(
+                  () => _terminalArtifactsCollapsedOverride =
+                      !terminalArtifactsCollapsed,
+                ),
+                onOpenSheet: () => unawaited(_openActiveLinkedArtifactsSheet()),
+              ),
+            ),
+          ),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: FluttyTheme.spacingMd,
+          child: SafeArea(
+            top: false,
+            bottom: applyBottomSafeArea,
+            child: Center(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _creatingWorktree,
+                builder: (context, creating, _) {
+                  final disableAnimations =
+                      MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+                  return AnimatedSwitcher(
+                    duration: disableAnimations
+                        ? Duration.zero
+                        : const Duration(milliseconds: 150),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeOutCubic,
+                    child: creating
+                        ? const AgentWorktreeCreatingIndicator(
+                            key: Key('terminal-worktree-creating'),
+                          )
+                        : const SizedBox.shrink(),
+                  );
+                },
+              ),
             ),
           ),
         ),
-      ),
-      Positioned(
-        left: 0,
-        right: 0,
-        bottom: 0,
-        child: ListenableBuilder(
-          listenable: _uploadProgressListenable,
-          builder: (context, _) {
-            final strip = _currentUploadProgressStrip();
-            final outdatedOffer = strip == null && !_creatingWorktree.value
-                ? _currentTerminalOutdatedRestartOffer()
-                : null;
-            final disableAnimations =
-                MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-            return AnimatedSwitcher(
-              duration: disableAnimations
-                  ? Duration.zero
-                  : const Duration(milliseconds: 150),
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeOutCubic,
-              child: strip != null
-                  ? SafeArea(
-                      key: const ValueKey<String>(
-                        'terminal-paste-upload-strip',
-                      ),
-                      top: false,
-                      left: false,
-                      right: false,
-                      bottom: applyBottomSafeArea,
-                      child: strip,
-                    )
-                  : outdatedOffer != null
-                  ? SafeArea(
-                      key: ValueKey<String>(
-                        'terminal-outdated-restart:${outdatedOffer.dismissalKey}',
-                      ),
-                      top: false,
-                      bottom: applyBottomSafeArea,
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(
-                          FluttyTheme.spacingSm,
-                          0,
-                          FluttyTheme.spacingSm,
-                          FluttyTheme.spacingSm,
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: ListenableBuilder(
+            listenable: _uploadProgressListenable,
+            builder: (context, _) {
+              final strip = _currentUploadProgressStrip();
+              final outdatedOffer = strip == null && !_creatingWorktree.value
+                  ? _currentTerminalOutdatedRestartOffer()
+                  : null;
+              final disableAnimations =
+                  MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+              return AnimatedSwitcher(
+                duration: disableAnimations
+                    ? Duration.zero
+                    : const Duration(milliseconds: 150),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeOutCubic,
+                child: strip != null
+                    ? SafeArea(
+                        key: const ValueKey<String>(
+                          'terminal-paste-upload-strip',
                         ),
-                        child: Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 640),
-                            child: AgentOutdatedRestartBanner(
-                              offer: outdatedOffer,
-                              restarting: _isRestartingActiveTerminalWindow,
-                              onRestart: () => unawaited(
-                                _restartOutdatedTerminalWindow(outdatedOffer),
+                        top: false,
+                        left: false,
+                        right: false,
+                        bottom: applyBottomSafeArea,
+                        child: strip,
+                      )
+                    : outdatedOffer != null
+                    ? SafeArea(
+                        key: ValueKey<String>(
+                          'terminal-outdated-restart:${outdatedOffer.dismissalKey}',
+                        ),
+                        top: false,
+                        bottom: applyBottomSafeArea,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(
+                            FluttyTheme.spacingSm,
+                            0,
+                            FluttyTheme.spacingSm,
+                            FluttyTheme.spacingSm,
+                          ),
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 640),
+                              child: AgentOutdatedRestartBanner(
+                                offer: outdatedOffer,
+                                restarting: _isRestartingActiveTerminalWindow,
+                                onRestart: () => unawaited(
+                                  _restartOutdatedTerminalWindow(outdatedOffer),
+                                ),
+                                onDismiss: () {
+                                  setState(
+                                    () => _dismissedTerminalOutdatedOfferKey =
+                                        outdatedOffer.dismissalKey,
+                                  );
+                                  _focusKeyboardInput();
+                                },
                               ),
-                              onDismiss: () {
-                                setState(
-                                  () => _dismissedTerminalOutdatedOfferKey =
-                                      outdatedOffer.dismissalKey,
-                                );
-                                _focusKeyboardInput();
-                              },
                             ),
                           ),
                         ),
+                      )
+                    : const SizedBox.shrink(
+                        key: ValueKey<String>('terminal-paste-upload-hidden'),
                       ),
-                    )
-                  : const SizedBox.shrink(
-                      key: ValueKey<String>('terminal-paste-upload-hidden'),
-                    ),
-            );
-          },
+              );
+            },
+          ),
         ),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 
   TerminalPasteUploadStrip? _currentUploadProgressStrip() {
     final pasteProgress = _pasteUploadProgress.value;
@@ -10512,6 +10543,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (listEquals(_activeWindowLinkedArtifacts, nextArtifacts) &&
         _activeArtifactsWindowId == nextWindowId) {
       return;
+    }
+    if (_activeArtifactsWindowId != nextWindowId) {
+      _terminalArtifactsCollapsedOverride = null;
     }
     _activeArtifactsWindowId = nextWindowId;
     _activeWindowLinkedArtifacts = nextArtifacts;
@@ -13647,6 +13681,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       deferPreview: _deferNativeAcpPreview,
       initialScrollState: _nativeAcpScrollStates[key.value],
       onScrollChanged: _updateNativeAcpScroll,
+      linkedArtifacts: _activeWindowLinkedArtifacts,
+      onOpenLinkedArtifacts: () => unawaited(_openActiveLinkedArtifactsSheet()),
     );
   }
 
@@ -16326,39 +16362,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _isTmuxActive &&
         (!_showTmuxBar || _proppedNavigatorCovered) &&
         connectionState == SshConnectionState.connected;
-    final showsArtifactsInBottomHandle =
-        isTmuxBarOverlay && !_isTmuxOverlayExpanded && !_isTmuxBarArranging;
-    final showsShellArtifactsAction =
-        _activeWindowLinkedArtifacts.isNotEmpty &&
-        !showsArtifactsInBottomHandle &&
-        connectionState == SshConnectionState.connected;
-    final linkedArtifactsAppBarAction = showsShellArtifactsAction
-        ? Padding(
-            padding: const EdgeInsets.only(right: 4),
-            child: LinkedArtifactPill(
-              pillKey: const ValueKey('terminal-appbar-artifact-pill'),
-              artifacts: _activeWindowLinkedArtifacts,
-              compact: screenSize.width < 430,
-              surfaceColor: theme.colorScheme.surfaceContainerHighest,
-              minTouchHeight:
-                  isMobile && theme.platform == TargetPlatform.android
-                  ? 48
-                  : 44,
-              onOpenSheet: () => unawaited(_openActiveLinkedArtifactsSheet()),
-            ),
-          )
-        : null;
-    final linkedArtifactsKeyButton = showsShellArtifactsAction
-        ? LinkedArtifactPill(
-            pillKey: const ValueKey('terminal-bar-artifact-pill'),
-            artifacts: _activeWindowLinkedArtifacts,
-            compact: true,
-            surfaceColor: theme.colorScheme.surfaceContainerHighest,
-            minTouchHeight: 44,
-            minTouchWidth: 44,
-            onOpenSheet: () => unawaited(_openActiveLinkedArtifactsSheet()),
-          )
-        : null;
     final muxWindowsButton = IconButton(
       icon: const Icon(Icons.window_outlined),
       onPressed: _connectionId == null || isOpeningTmuxNavigator
@@ -16429,7 +16432,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       TerminalVerticalBarControl.files,
       if (isMobile) TerminalVerticalBarControl.keyboard,
       if (impliesBack) TerminalVerticalBarControl.back,
-      if (showsShellArtifactsAction) TerminalVerticalBarControl.linkedArtifacts,
       if (showsMuxWindowsControl) TerminalVerticalBarControl.muxWindows,
     };
     // Propped up like a laptop, the top page tilts away, so the title bar
@@ -16572,9 +16574,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (keyControls != null) ...[
         if (keyControls.contains(TerminalVerticalBarControl.muxWindows))
           muxWindowsButton,
-        if (keyControls.contains(TerminalVerticalBarControl.linkedArtifacts) &&
-            linkedArtifactsKeyButton != null)
-          linkedArtifactsKeyButton,
         if (keyControls.contains(TerminalVerticalBarControl.files))
           browseFilesButton,
         if (keyControls.contains(TerminalVerticalBarControl.extraKeys))
@@ -16784,7 +16783,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               actions: showsProppedControls
                   ? null
                   : [
-                      ?linkedArtifactsAppBarAction,
                       if (showsMuxWindowsControl) muxWindowsButton,
                       browseFilesButton,
                       if (isMobile) keyboardButton,

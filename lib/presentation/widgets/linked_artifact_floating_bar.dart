@@ -1,0 +1,514 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../../app/theme.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../../domain/models/window_linked_artifact.dart';
+import 'acp_floating_surface.dart';
+import 'linked_artifact_icon.dart';
+import 'scroll_edge_fade.dart';
+
+/// Launches a validated HTTPS linked artifact URI in the external browser.
+typedef LinkedArtifactUrlLauncher = Future<void> Function(Uri uri);
+
+/// Default external URL opener for linked artifacts.
+Future<void> launchLinkedArtifactUrl(Uri uri) async {
+  await launchUrl(uri, mode: LaunchMode.externalApplication);
+}
+
+/// Top clearance reserved in scrollable chat transcripts while
+/// [LinkedArtifactFloatingBar] floats over the viewport top.
+const double kLinkedArtifactFloatingBarHeight = 46;
+
+/// Maximum number of individual artifact pills shown before collapsing the
+/// remainder into a `+N` pill that opens the full sheet.
+const int kMaxFloatingLinkedArtifactPills = 4;
+
+/// Floating row of quiet capsule pills showing the current chat or terminal's
+/// linked pull requests and other agent-reported artifacts.
+///
+/// Built with [AcpFloatingSurface] and [ScrollEdgeFade] so no boxed bar or
+/// divider cuts across the screen and open space beside the pills stays
+/// interactive for the transcript or terminal underneath.
+class LinkedArtifactFloatingBar extends StatelessWidget {
+  /// Creates a top-floating linked artifacts pill bar.
+  const LinkedArtifactFloatingBar({
+    required this.artifacts,
+    required this.onOpenSheet,
+    this.onOpenUrl = launchLinkedArtifactUrl,
+    this.horizontalPadding = 12,
+    this.collapsed = false,
+    this.onToggleCollapsed,
+    this.barKey,
+    super.key,
+  });
+
+  /// Artifacts linked to the active window or conversation.
+  final List<WindowLinkedArtifact> artifacts;
+
+  /// Opens the linked-artifacts sheet for inspection, copying, or hiding.
+  final VoidCallback onOpenSheet;
+
+  /// Launches a recognized pull request directly in the external browser.
+  final LinkedArtifactUrlLauncher onOpenUrl;
+
+  /// Horizontal inset aligning the pills with the content column.
+  final double horizontalPadding;
+
+  /// When true (used on PTY terminals to keep row 1 clear for TUIs), shrinks
+  /// to an unobtrusive corner button that restores the full row on tap.
+  final bool collapsed;
+
+  /// Optional toggle enabling collapse/expand on PTY terminal viewports.
+  final VoidCallback? onToggleCollapsed;
+
+  /// Optional test key applied to the floating bar root.
+  final Key? barKey;
+
+  @override
+  Widget build(BuildContext context) {
+    final sorted = sortWindowLinkedArtifacts(artifacts);
+    if (sorted.isEmpty) return const SizedBox.shrink();
+
+    if (collapsed && onToggleCollapsed != null) {
+      return Padding(
+        key: barKey ?? const ValueKey('linked-artifact-floating-bar'),
+        padding: EdgeInsets.fromLTRB(
+          horizontalPadding,
+          2,
+          horizontalPadding,
+          2,
+        ),
+        child: Align(
+          alignment: AlignmentDirectional.topEnd,
+          child: _CollapsedFloatingArtifactToggle(
+            primary: sorted.first,
+            count: sorted.length,
+            onTap: onToggleCollapsed!,
+            onLongPress: onOpenSheet,
+          ),
+        ),
+      );
+    }
+
+    final visible = sorted.length > kMaxFloatingLinkedArtifactPills
+        ? sorted.take(kMaxFloatingLinkedArtifactPills).toList(growable: false)
+        : sorted;
+    final overflowCount = sorted.length - visible.length;
+
+    return Padding(
+      key: barKey ?? const ValueKey('linked-artifact-floating-bar'),
+      padding: EdgeInsets.fromLTRB(horizontalPadding, 2, horizontalPadding, 2),
+      child: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: ScrollEdgeFade(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < visible.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 8),
+                        _LinkedArtifactFloatingChip(
+                          chipKey: ValueKey('linked-artifact-floating-pill-$i'),
+                          artifact: visible[i],
+                          onOpenSheet: onOpenSheet,
+                          onOpenUrl: onOpenUrl,
+                        ),
+                      ],
+                      if (overflowCount > 0) ...[
+                        const SizedBox(width: 8),
+                        _OverflowFloatingChip(
+                          extraCount: overflowCount,
+                          totalCount: sorted.length,
+                          onTap: onOpenSheet,
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            if (onToggleCollapsed != null) ...[
+              const SizedBox(width: 6),
+              _CollapseFloatingBarButton(onTap: onToggleCollapsed!),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _LinkedArtifactFloatingChip extends StatelessWidget {
+  const _LinkedArtifactFloatingChip({
+    required this.artifact,
+    required this.onOpenSheet,
+    required this.onOpenUrl,
+    this.chipKey,
+  });
+
+  final WindowLinkedArtifact artifact;
+  final VoidCallback onOpenSheet;
+  final LinkedArtifactUrlLauncher onOpenUrl;
+  final Key? chipKey;
+
+  String get _primaryLabel {
+    if (artifact.isMonoCompactLabel) return artifact.compactLabel;
+    final title = artifact.title;
+    if (title != null && title.isNotEmpty) return title;
+    return artifact.compactLabel;
+  }
+
+  String? get _secondaryStatusLabel {
+    final status = artifact.statusLabel;
+    if (status == null) return null;
+    if (artifact.isMonoCompactLabel) return status;
+    final hasTitle = artifact.title != null && artifact.title!.isNotEmpty;
+    if (!hasTitle) return status;
+    if (artifact.status == LinkedArtifactStatus.failed ||
+        artifact.status == LinkedArtifactStatus.running) {
+      return status;
+    }
+    return null;
+  }
+
+  String get _tooltip {
+    final status = artifact.statusLabel;
+    final statusPart = status == null ? '' : ' · $status';
+    final title = artifact.title;
+    final titlePart = title != null && title.isNotEmpty ? ' — $title' : '';
+    final header =
+        '${artifact.kind.displayLabel} ${artifact.compactLabel}$statusPart$titlePart';
+    return artifact.isRecognizedDirectOpenPr
+        ? '$header (tap to open, hold for details)'
+        : '$header (tap to inspect)';
+  }
+
+  String get _semanticsLabel {
+    final status = artifact.statusLabel;
+    final statusPart = status == null ? '' : ', $status';
+    return '${artifact.kind.displayLabel} $_primaryLabel$statusPart';
+  }
+
+  String get _semanticsHint => artifact.isRecognizedDirectOpenPr
+      ? 'Double tap to open in browser, or long press for details'
+      : 'Double tap to show linked artifacts';
+
+  void _handleTap() {
+    if (artifact.isRecognizedDirectOpenPr) {
+      final uri = artifact.parsedUri;
+      if (uri != null) {
+        unawaited(onOpenUrl(uri));
+        return;
+      }
+    }
+    onOpenSheet();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final fill = resolveAcpFloatingSurfaceColor(scheme);
+    final fg = legibleColor(scheme.onSurface, background: fill);
+    final muted = legibleColor(scheme.onSurfaceVariant, background: fill);
+    final primaryText = _primaryLabel;
+    final statusText = _secondaryStatusLabel;
+    final useMono = artifact.isMonoCompactLabel;
+
+    final capsule = AcpFloatingSurface(
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        key: chipKey,
+        onTap: _handleTap,
+        onLongPress: onOpenSheet,
+        onSecondaryTap: onOpenSheet,
+        borderRadius: BorderRadius.circular(999),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 30),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LinkedArtifactIcon(artifact: artifact, size: 15, color: muted),
+                const SizedBox(width: 5),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 168),
+                  child: Text(
+                    primaryText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    softWrap: false,
+                    style: useMono
+                        ? FluttyTheme.monoStyle.copyWith(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            height: 1.2,
+                            letterSpacing: 0,
+                            color: fg,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          )
+                        : (theme.textTheme.labelMedium ?? const TextStyle())
+                              .copyWith(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                height: 1.2,
+                                letterSpacing: 0,
+                                color: fg,
+                              ),
+                  ),
+                ),
+                if (statusText != null) ...[
+                  Text(
+                    ' · $statusText',
+                    maxLines: 1,
+                    softWrap: false,
+                    style: (theme.textTheme.labelSmall ?? const TextStyle())
+                        .copyWith(
+                          fontSize: 11.5,
+                          height: 1.2,
+                          letterSpacing: 0,
+                          color: muted,
+                        ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    return Semantics(
+      container: true,
+      button: true,
+      label: _semanticsLabel,
+      hint: _semanticsHint,
+      child: Tooltip(
+        message: _tooltip,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _handleTap,
+          onLongPress: onOpenSheet,
+          onSecondaryTap: onOpenSheet,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 40, minWidth: 44),
+            child: Center(
+              widthFactor: 1,
+              heightFactor: 1,
+              child: ExcludeSemantics(child: capsule),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _OverflowFloatingChip extends StatelessWidget {
+  const _OverflowFloatingChip({
+    required this.extraCount,
+    required this.totalCount,
+    required this.onTap,
+  });
+
+  final int extraCount;
+  final int totalCount;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final fill = resolveAcpFloatingSurfaceColor(scheme);
+    final muted = legibleColor(scheme.onSurfaceVariant, background: fill);
+    final capsule = AcpFloatingSurface(
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        key: const ValueKey('linked-artifact-floating-more'),
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 30),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            child: Center(
+              widthFactor: 1,
+              heightFactor: 1,
+              child: Text(
+                '+$extraCount',
+                maxLines: 1,
+                softWrap: false,
+                style: FluttyTheme.monoStyle.copyWith(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  height: 1.2,
+                  letterSpacing: 0,
+                  color: muted,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    return Semantics(
+      container: true,
+      button: true,
+      label: 'Show all $totalCount linked artifacts',
+      child: Tooltip(
+        message: 'Show all $totalCount linked artifacts',
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 40, minWidth: 44),
+            child: Center(
+              widthFactor: 1,
+              heightFactor: 1,
+              child: ExcludeSemantics(child: capsule),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CollapseFloatingBarButton extends StatelessWidget {
+  const _CollapseFloatingBarButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final fill = resolveAcpFloatingSurfaceColor(scheme);
+    final muted = legibleColor(scheme.onSurfaceVariant, background: fill);
+    final capsule = AcpFloatingSurface(
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        key: const ValueKey('linked-artifact-floating-collapse'),
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: SizedBox(
+          width: 30,
+          height: 30,
+          child: Center(
+            child: Icon(Icons.close_rounded, size: 15, color: muted),
+          ),
+        ),
+      ),
+    );
+    return Semantics(
+      container: true,
+      button: true,
+      label: 'Collapse linked artifacts bar',
+      child: Tooltip(
+        message: 'Collapse linked artifacts',
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 40, minWidth: 40),
+            child: Center(
+              widthFactor: 1,
+              heightFactor: 1,
+              child: ExcludeSemantics(child: capsule),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CollapsedFloatingArtifactToggle extends StatelessWidget {
+  const _CollapsedFloatingArtifactToggle({
+    required this.primary,
+    required this.count,
+    required this.onTap,
+    required this.onLongPress,
+  });
+
+  final WindowLinkedArtifact primary;
+  final int count;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final fill = resolveAcpFloatingSurfaceColor(scheme);
+    final muted = legibleColor(scheme.onSurfaceVariant, background: fill);
+    final capsule = AcpFloatingSurface(
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        key: const ValueKey('linked-artifact-floating-expand'),
+        onTap: onTap,
+        onLongPress: onLongPress,
+        onSecondaryTap: onLongPress,
+        borderRadius: BorderRadius.circular(999),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 30, minWidth: 30),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LinkedArtifactIcon(artifact: primary, size: 15, color: muted),
+                if (count > 1) ...[
+                  const SizedBox(width: 4),
+                  Text(
+                    '$count',
+                    style: FluttyTheme.monoStyle.copyWith(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      height: 1.2,
+                      color: muted,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    return Semantics(
+      container: true,
+      button: true,
+      label: count == 1
+          ? 'Show linked artifact'
+          : 'Show $count linked artifacts',
+      child: Tooltip(
+        message: count == 1
+            ? 'Show linked artifact'
+            : 'Show $count linked artifacts',
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          onLongPress: onLongPress,
+          onSecondaryTap: onLongPress,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 40, minWidth: 44),
+            child: Center(
+              widthFactor: 1,
+              heightFactor: 1,
+              child: ExcludeSemantics(child: capsule),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

@@ -7,9 +7,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/models/window_linked_artifact.dart';
-import 'linked_artifact_icon.dart';
-import 'linked_artifact_pill.dart'
+import 'linked_artifact_floating_bar.dart'
     show LinkedArtifactUrlLauncher, launchLinkedArtifactUrl;
+import 'linked_artifact_icon.dart';
 import 'terminal_overlay_focus.dart';
 
 /// Callback that hides/removes an artifact from its chat window.

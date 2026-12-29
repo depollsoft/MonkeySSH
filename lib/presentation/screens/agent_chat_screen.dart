@@ -145,8 +145,8 @@ import '../widgets/display_fold.dart';
 import '../widgets/image_viewer_screen.dart';
 import '../widgets/incoming_share.dart';
 import '../widgets/keyboard_toolbar.dart';
+import '../widgets/linked_artifact_floating_bar.dart';
 import '../widgets/linked_artifact_icon.dart';
-import '../widgets/linked_artifact_pill.dart';
 import '../widgets/linked_artifacts_sheet.dart';
 import '../widgets/scroll_edge_fade.dart';
 import '../widgets/system_vertical_bar.dart';
@@ -325,6 +325,8 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.hostsActivityInBottomBar = false,
     this.suppressStatusBanner = false,
     this.reattaching = false,
+    this.linkedArtifacts,
+    this.onOpenLinkedArtifacts,
     super.key,
   });
 
@@ -426,6 +428,14 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   /// Whether the enclosing terminal shell is about to reattach this chat, so
   /// a detached one has nothing to ask of the user.
   final bool reattaching;
+
+  /// Linked artifacts provided by an embedding shell (e.g. [TerminalScreen]).
+  /// When null on a standalone chat, artifacts are synced directly from
+  /// [MonkeyMuxService].
+  final List<WindowLinkedArtifact>? linkedArtifacts;
+
+  /// Opens the linked-artifacts sheet for an embedded chat.
+  final VoidCallback? onOpenLinkedArtifacts;
 
   @override
   ConsumerState<AgentChatScreen> createState() => _AgentChatScreenState();
@@ -3434,6 +3444,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                     gutter: gutter,
                                     bottomInset: bottomInset,
                                     verticalBarFreeBand: verticalBarFreeBand,
+                                    showTopFloatingArtifacts:
+                                        constraints.maxHeight >= 220,
                                   ),
                                 ),
                           ),
@@ -3586,23 +3598,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         ),
       ),
       actions: [
-        if (!widget.embedded && _standaloneLinkedArtifacts.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(right: 4),
-            child: LinkedArtifactPill(
-              pillKey: const ValueKey('agent-chat-appbar-artifact-pill'),
-              artifacts: _standaloneLinkedArtifacts,
-              compact:
-                  !isWide || SystemVerticalBarScope.maybeOf(context) != null,
-              surfaceColor: colorScheme.surfaceContainerHighest,
-              minTouchHeight:
-                  Theme.of(context).platform == TargetPlatform.android
-                  ? 48
-                  : 44,
-              onOpenSheet: () =>
-                  unawaited(_openStandaloneLinkedArtifactsSheet()),
-            ),
-          ),
         IconButton(
           tooltip: 'Search chat',
           icon: const Icon(Icons.search),
@@ -3754,6 +3749,20 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
   }
 
+  List<WindowLinkedArtifact> get _effectiveLinkedArtifacts =>
+      widget.linkedArtifacts ??
+      (widget.embedded
+          ? const <WindowLinkedArtifact>[]
+          : _standaloneLinkedArtifacts);
+
+  void _openEffectiveLinkedArtifactsSheet() {
+    if (widget.onOpenLinkedArtifacts case final open?) {
+      open();
+      return;
+    }
+    unawaited(_openStandaloneLinkedArtifactsSheet());
+  }
+
   Widget _buildTranscript(
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
@@ -3764,148 +3773,195 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     required double gutter,
     required double bottomInset,
     required Rect? verticalBarFreeBand,
-  }) => Stack(
-    children: [
-      if (showsStartingEmptyView)
-        Padding(
-          padding: EdgeInsets.only(bottom: bottomInset),
-          child: _buildStartingView(session),
-        )
-      // Providers such as Antigravity emit an initial usage_update before any
-      // turn begins; usage alone is not conversation history.
-      else if (entries.every((entry) => entry is ui.AcpUsageEntry))
-        Padding(
-          padding: EdgeInsets.only(bottom: bottomInset),
-          child: _AcpEmptyConversation(
-            providerLabel: session.providerLabel,
-            cwd: acpCwdSummary(session.cwd),
-            embedded: widget.embedded,
-            enterSends: _enterSends,
-          ),
-        )
-      else
-        NotificationListener<ScrollMetricsNotification>(
-          onNotification: (notification) {
-            _scheduleAutoScroll();
-            // A resize moves the offset by correcting it, which notifies no
-            // scroll listener.
-            if (notification.depth == 0) _publishScrollState();
-            return false;
-          },
-          child: NotificationListener<ScrollNotification>(
-            onNotification: _handleTranscriptScroll,
-            child: VerticalBarRailSpaceScope(
-              freeBand: verticalBarFreeBand,
-              child: AcpMessageThread(
-                entries: entries,
-                // Kept while a steer is in flight, so queued headers keep their
-                // layout; Steer is disabled instead.
-                onSteerQueuedPrompt: session.initialization != null
-                    ? (id) => unawaited(_steerQueuedPrompt(session.key, id))
-                    : null,
-                canSteerQueuedPrompt: session.canSteerQueuedPrompt,
-                steeringMessageId: session.steeringMessageId,
-                editingQueuedMessageId: session.editingQueuedMessageId,
-                onEditQueuedPrompt: (id) {
-                  if (_composer.beginEditingQueuedPrompt(id)) {
-                    widget.composerFocusController?.showKeyboard();
-                  }
-                },
-                onCancelQueuedPrompt: _composer.cancelQueuedPrompt,
-                controller: _scroll,
-                maxContentWidth: measure,
-                bottomOverlayInset: bottomInset,
-                earlierMessages: history.needsAgent
-                    ? _earlierMessages(session)
-                    : null,
-                history: _threadHistory(session, history),
-                followTail: _autoScroll,
-                // Search steers the scroll position while it is open.
-                showsPromptRail: !_search.isOpen,
-                awayFromLatest: _awayFromLatest,
-                onJumpToLatest: _handleJumpToLatest,
-                searchFocus: _summaryFocus(
-                  entries,
-                  _search.isOpen
-                      ? _search.focus
-                      : (_activitySession == _key ? _activityFocus : null),
-                ),
-                onStickyPromptTap: _handleStickyPromptTap,
-                footer:
-                    session.promptStatus == AcpPromptStatus.idle &&
-                        !session.backgroundWork.agentTurn
-                    ? null
-                    : IgnorePointer(
-                        key: const ValueKey('acp-running-cursor'),
-                        child: CursorBlock(
-                          color: Theme.of(context).colorScheme.primary,
-                          size: 12,
+    bool showTopFloatingArtifacts = true,
+  }) {
+    final linkedArtifacts = _effectiveLinkedArtifacts;
+    final showsFloatingArtifacts =
+        showTopFloatingArtifacts &&
+        linkedArtifacts.isNotEmpty &&
+        !_search.isOpen;
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final floatingBarTop = _stickyPromptVisible
+        ? kAcpThreadStickyPromptHeight + 4
+        : 4.0;
+    return Stack(
+      children: [
+        if (showsStartingEmptyView)
+          Padding(
+            padding: EdgeInsets.only(bottom: bottomInset),
+            child: _buildStartingView(session),
+          )
+        // Providers such as Antigravity emit an initial usage_update before any
+        // turn begins; usage alone is not conversation history.
+        else if (entries.every((entry) => entry is ui.AcpUsageEntry))
+          Padding(
+            padding: EdgeInsets.only(
+              top: showsFloatingArtifacts
+                  ? kLinkedArtifactFloatingBarHeight
+                  : 0,
+              bottom: bottomInset,
+            ),
+            child: _AcpEmptyConversation(
+              providerLabel: session.providerLabel,
+              cwd: acpCwdSummary(session.cwd),
+              embedded: widget.embedded,
+              enterSends: _enterSends,
+            ),
+          )
+        else
+          NotificationListener<ScrollMetricsNotification>(
+            onNotification: (notification) {
+              _scheduleAutoScroll();
+              // A resize moves the offset by correcting it, which notifies no
+              // scroll listener.
+              if (notification.depth == 0) _publishScrollState();
+              return false;
+            },
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _handleTranscriptScroll,
+              child: VerticalBarRailSpaceScope(
+                freeBand: verticalBarFreeBand,
+                child: AcpMessageThread(
+                  entries: entries,
+                  padding: showsFloatingArtifacts
+                      ? kAcpMessageThreadPadding.copyWith(
+                          top:
+                              kAcpMessageThreadPadding.top +
+                              kLinkedArtifactFloatingBarHeight,
+                        )
+                      : kAcpMessageThreadPadding,
+                  // Kept while a steer is in flight, so queued headers keep their
+                  // layout; Steer is disabled instead.
+                  onSteerQueuedPrompt: session.initialization != null
+                      ? (id) => unawaited(_steerQueuedPrompt(session.key, id))
+                      : null,
+                  canSteerQueuedPrompt: session.canSteerQueuedPrompt,
+                  steeringMessageId: session.steeringMessageId,
+                  editingQueuedMessageId: session.editingQueuedMessageId,
+                  onEditQueuedPrompt: (id) {
+                    if (_composer.beginEditingQueuedPrompt(id)) {
+                      widget.composerFocusController?.showKeyboard();
+                    }
+                  },
+                  onCancelQueuedPrompt: _composer.cancelQueuedPrompt,
+                  controller: _scroll,
+                  maxContentWidth: measure,
+                  bottomOverlayInset: bottomInset,
+                  earlierMessages: history.needsAgent
+                      ? _earlierMessages(session)
+                      : null,
+                  history: _threadHistory(session, history),
+                  followTail: _autoScroll,
+                  // Search steers the scroll position while it is open.
+                  showsPromptRail: !_search.isOpen,
+                  awayFromLatest: _awayFromLatest,
+                  onJumpToLatest: _handleJumpToLatest,
+                  searchFocus: _summaryFocus(
+                    entries,
+                    _search.isOpen
+                        ? _search.focus
+                        : (_activitySession == _key ? _activityFocus : null),
+                  ),
+                  onStickyPromptTap: _handleStickyPromptTap,
+                  footer:
+                      session.promptStatus == AcpPromptStatus.idle &&
+                          !session.backgroundWork.agentTurn
+                      ? null
+                      : IgnorePointer(
+                          key: const ValueKey('acp-running-cursor'),
+                          child: CursorBlock(
+                            color: Theme.of(context).colorScheme.primary,
+                            size: 12,
+                          ),
                         ),
-                      ),
-                imageResolver: _resolveChatImage,
-                onTapImage: _openImageViewer,
-                onOpenResource: _openResource,
-                onCopyResource: _copyResource,
-                mcpAppActions: _mcpAppActions(context),
-                onTapLink: _openMarkdownLink,
-                onCopyCode: _copyCode,
-                onOpenLocation: _openLocation,
-                onOpenSubagent: _openSubagentFromThread,
-                onOpenLinkedMessage: _openLinkedMessage,
-                initialTargetAtTop: _targetAtTop,
-                onTargetAtTopChanged: _handleTargetAtTopChanged,
-                initialScrollAnchor: _scrollAnchor,
-                onReaderMoved: _handleReaderMoved,
-                initialExpandedActivities: _expandedActivities,
-                onExpandedActivitiesChanged: _handleExpandedActivitiesChanged,
-                onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
-                unreadDivider: _unreadDivider(unread, entries),
-                unreadJumpSerial: _unread.jumpSerial,
-                onUnreadDividerPositionChanged:
-                    _handleUnreadDividerPositionChanged,
-                onStickyPromptVisibilityChanged:
-                    _handleStickyPromptVisibilityChanged,
-                entryActions: AcpEntryActions(
-                  forkPoints: _forkPointsOf(session, history),
-                  onCopy: _copyToClipboard,
-                  onFork: _handleForkAtPoint,
-                  rewindCursors: _rewindCursorsOf(session, history),
-                  onEdit: (edit) => unawaited(_editSentMessage(edit)),
+                  imageResolver: _resolveChatImage,
+                  onTapImage: _openImageViewer,
+                  onOpenResource: _openResource,
+                  onCopyResource: _copyResource,
+                  mcpAppActions: _mcpAppActions(context),
+                  onTapLink: _openMarkdownLink,
+                  onCopyCode: _copyCode,
+                  onOpenLocation: _openLocation,
+                  onOpenSubagent: _openSubagentFromThread,
+                  onOpenLinkedMessage: _openLinkedMessage,
+                  initialTargetAtTop: _targetAtTop,
+                  onTargetAtTopChanged: _handleTargetAtTopChanged,
+                  initialScrollAnchor: _scrollAnchor,
+                  onReaderMoved: _handleReaderMoved,
+                  initialExpandedActivities: _expandedActivities,
+                  onExpandedActivitiesChanged: _handleExpandedActivitiesChanged,
+                  onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
+                  unreadDivider: _unreadDivider(unread, entries),
+                  unreadJumpSerial: _unread.jumpSerial,
+                  onUnreadDividerPositionChanged:
+                      _handleUnreadDividerPositionChanged,
+                  onStickyPromptVisibilityChanged:
+                      _handleStickyPromptVisibilityChanged,
+                  entryActions: AcpEntryActions(
+                    forkPoints: _forkPointsOf(session, history),
+                    onCopy: _copyToClipboard,
+                    onFork: _handleForkAtPoint,
+                    rewindCursors: _rewindCursorsOf(session, history),
+                    onEdit: (edit) => unawaited(_editSentMessage(edit)),
+                  ),
                 ),
               ),
             ),
           ),
-        ),
-      // Floating unread pill at the top of the transcript (below the sticky
-      // prompt when shown). Automatically hidden while the unread divider is
-      // already visible on screen or scrolled below the viewport.
-      if (unread != null &&
-          !_unread.digestDismissed &&
-          !_search.isOpen &&
-          (unread.dividerEntryIndex == null ||
-              _unreadDividerPosition == AcpUnreadDividerPosition.aboveViewport))
-        AnimatedPositioned(
-          duration: MediaQuery.maybeDisableAnimationsOf(context) ?? false
-              ? Duration.zero
-              : const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          top: _stickyPromptVisible ? kAcpThreadStickyPromptHeight + 4 : 4,
-          // The transcript runs on behind the floating dock; the pill's room
-          // ends at the dock's top.
-          bottom: bottomInset + 4,
-          left: gutter + kAcpMessageThreadPadding.left,
-          right: gutter + kAcpMessageThreadPadding.right,
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: AcpUnreadDigestBar(
-              state: unread,
-              onJump: () => setState(_unread.jumpToDivider),
-              onDismiss: () => setState(_unread.dismissDigest),
+        // Floating linked-artifact pills at the top of the transcript (below
+        // the sticky prompt when shown). Keeps titles untouched everywhere.
+        if (showsFloatingArtifacts)
+          AnimatedPositioned(
+            duration: disableAnimations
+                ? Duration.zero
+                : const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            top: floatingBarTop,
+            left: 0,
+            right: 0,
+            child: LinkedArtifactFloatingBar(
+              barKey: const ValueKey('agent-chat-floating-artifacts'),
+              artifacts: linkedArtifacts,
+              horizontalPadding: gutter + kAcpMessageThreadPadding.left,
+              onOpenSheet: _openEffectiveLinkedArtifactsSheet,
             ),
           ),
-        ),
-    ],
-  );
+        // Floating unread pill at the top of the transcript (below the sticky
+        // prompt and linked-artifact pills when shown). Automatically hidden
+        // while the unread divider is already visible on screen or scrolled
+        // below the viewport.
+        if (unread != null &&
+            !_unread.digestDismissed &&
+            !_search.isOpen &&
+            (unread.dividerEntryIndex == null ||
+                _unreadDividerPosition ==
+                    AcpUnreadDividerPosition.aboveViewport))
+          AnimatedPositioned(
+            duration: disableAnimations
+                ? Duration.zero
+                : const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            top:
+                floatingBarTop +
+                (showsFloatingArtifacts ? kLinkedArtifactFloatingBarHeight : 0),
+            // The transcript runs on behind the floating dock; the pill's room
+            // ends at the dock's top.
+            bottom: bottomInset + 4,
+            left: gutter + kAcpMessageThreadPadding.left,
+            right: gutter + kAcpMessageThreadPadding.right,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: AcpUnreadDigestBar(
+                state: unread,
+                onJump: () => setState(_unread.jumpToDivider),
+                onDismiss: () => setState(_unread.dismissDigest),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 
   Widget _withChatZoom(Widget child) {
     final size = widget.preferredFontSize;

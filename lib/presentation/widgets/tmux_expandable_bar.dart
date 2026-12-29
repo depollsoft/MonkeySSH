@@ -78,103 +78,6 @@ Widget buildNativeAcpHandleIcon({
   );
 }
 
-/// Resolves how much space the collapsed MonkeyMux handle bar grants to an
-/// active ongoing-activity chip and a linked-artifact pill without starving
-/// the window title or clipping PR references.
-@visibleForTesting
-({
-  bool showActivity,
-  double activityMaxWidth,
-  bool showArtifact,
-  bool compactArtifact,
-})
-resolveTmuxHandleTrailingLayout({
-  required double rowWidth,
-  required double leadingWidth,
-  required double leadingGap,
-  required double chevronExtent,
-  required bool hasActivity,
-  required bool activityNeedsInput,
-  required bool hasArtifact,
-  required double fullArtifactWidth,
-  required double compactArtifactWidth,
-  double gap = FluttyTheme.spacingSm,
-}) {
-  final defaultActivityMax = (rowWidth * 0.48).clamp(88.0, 190.0);
-  if (!hasArtifact) {
-    return (
-      showActivity: hasActivity,
-      activityMaxWidth: defaultActivityMax,
-      showArtifact: false,
-      compactArtifact: false,
-    );
-  }
-  final minTitleWidth = hasActivity ? 60.0 : 88.0;
-  final trailingBudget = max<double>(
-    0,
-    rowWidth - leadingWidth - leadingGap - chevronExtent - minTitleWidth,
-  );
-  if (!hasActivity) {
-    if (fullArtifactWidth + gap <= trailingBudget) {
-      return (
-        showActivity: false,
-        activityMaxWidth: 0,
-        showArtifact: true,
-        compactArtifact: false,
-      );
-    }
-    if (compactArtifactWidth + gap <= trailingBudget) {
-      return (
-        showActivity: false,
-        activityMaxWidth: 0,
-        showArtifact: true,
-        compactArtifact: true,
-      );
-    }
-    return (
-      showActivity: false,
-      activityMaxWidth: 0,
-      showArtifact: false,
-      compactArtifact: false,
-    );
-  }
-  const interChipGap = 4.0;
-  final activityMin = activityNeedsInput ? 114.0 : 96.0;
-  if (fullArtifactWidth + interChipGap + activityMin + gap <= trailingBudget) {
-    final activityMax =
-        (trailingBudget - fullArtifactWidth - interChipGap - gap).clamp(
-          activityMin,
-          190.0,
-        );
-    return (
-      showActivity: true,
-      activityMaxWidth: activityMax,
-      showArtifact: true,
-      compactArtifact: false,
-    );
-  }
-  if (compactArtifactWidth + interChipGap + activityMin + gap <=
-      trailingBudget) {
-    final activityMax =
-        (trailingBudget - compactArtifactWidth - interChipGap - gap).clamp(
-          activityMin,
-          190.0,
-        );
-    return (
-      showActivity: true,
-      activityMaxWidth: activityMax,
-      showArtifact: true,
-      compactArtifact: true,
-    );
-  }
-  return (
-    showActivity: true,
-    activityMaxWidth: defaultActivityMax,
-    showArtifact: false,
-    compactArtifact: false,
-  );
-}
-
 /// Builds the persistent bar in isolation for widget tests.
 @visibleForTesting
 Widget buildTmuxExpandableBarTestHost({
@@ -2426,15 +2329,6 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     }
   }
 
-  TmuxWindow? _activeArtifactWindow() {
-    final windows = _displayedWindows;
-    if (windows == null || windows.isEmpty) return null;
-    for (final window in windows) {
-      if (_isWindowShown(window)) return window;
-    }
-    return activeTmuxWindow(windows);
-  }
-
   void _openLinkedArtifactsForWindow(TmuxWindow window) {
     if (window.linkedArtifacts.isEmpty) return;
     final muxService = widget.remoteMultiplexerService is MonkeyMuxService
@@ -2470,28 +2364,19 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     );
   }
 
-  ({
-    String label,
-    String title,
-    String titleWithoutStatus,
-    String tooltip,
-    Widget icon,
-  })
+  ({String label, String title, String tooltip, Widget icon})
   _resolveHandlePresentation(ThemeData theme) {
     final displayedWindows = _displayedWindows;
     final activeNative = _activeNativeAcpEntry;
     final String label;
-    final String titleWithoutStatus;
     if (activeNative == null) {
       label = resolveTmuxBarHandleLabel(
         widget.tmuxSessionName,
         activeWindowTitle: resolveTmuxBarActiveWindowTitle(displayedWindows),
       );
-      titleWithoutStatus = label;
     } else {
       // The expanded list already shows each window's state beside its title.
       final title = _projection.sessionTitle(activeNative);
-      titleWithoutStatus = title;
       label = _expanded
           ? title
           : '$title · ${acpSessionActivityDisplay(activeNative).label}';
@@ -2518,16 +2403,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final title = _expanded || widget.pinnedOpen
         ? widget.tmuxSessionName
         : label;
-    final compactTitle = _expanded || widget.pinnedOpen
-        ? widget.tmuxSessionName
-        : titleWithoutStatus;
-    return (
-      label: label,
-      title: title,
-      titleWithoutStatus: compactTitle,
-      tooltip: tooltip,
-      icon: icon,
-    );
+    return (label: label, title: title, tooltip: tooltip, icon: icon);
   }
 
   TextStyle? _handleTitleStyle(ThemeData theme) =>
@@ -2567,12 +2443,6 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
             horizontal: kAcpMessageThreadPadding.left + AcpCardMetrics.inset,
           );
     final showArrangeAction = _expanded && (_arranging || _canArrangeWindows);
-    final activeArtifactWindow = !_expanded && !_arranging
-        ? _activeArtifactWindow()
-        : null;
-    final linkedArtifacts =
-        activeArtifactWindow?.linkedArtifacts ?? const <WindowLinkedArtifact>[];
-    final artifactSummary = LinkedArtifactsSummary.from(linkedArtifacts);
 
     Widget buildRow(AcpChatActivityChip? activityChip) => GestureDetector(
       key: const ValueKey('tmux-handle-bar'),
@@ -2585,36 +2455,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
           padding: padding,
           child: LayoutBuilder(
             builder: (context, constraints) {
-              final hasActivity = activityChip != null && !_arranging;
-              final fullArtifactWidth = artifactSummary == null
-                  ? 0.0
-                  : LinkedArtifactPill.measureWidth(
-                      context,
-                      artifactSummary,
-                      compact: false,
-                    );
-              final compactArtifactWidth = artifactSummary == null
-                  ? 0.0
-                  : LinkedArtifactPill.measureWidth(
-                      context,
-                      artifactSummary,
-                      compact: true,
-                    );
-              final trailingLayout = resolveTmuxHandleTrailingLayout(
-                rowWidth: constraints.maxWidth,
-                leadingWidth: leadingWidth,
-                leadingGap: leadingGap,
-                chevronExtent:
-                    AcpCardMetrics.disclosureSize + FluttyTheme.spacingSm,
-                hasActivity: hasActivity,
-                activityNeedsInput: activityChip?.needsInput ?? false,
-                hasArtifact: artifactSummary != null && !showArrangeAction,
-                fullArtifactWidth: fullArtifactWidth,
-                compactArtifactWidth: compactArtifactWidth,
+              final maxChipWidth = (constraints.maxWidth * 0.48).clamp(
+                88.0,
+                190.0,
               );
-              final visibleTitle = trailingLayout.showActivity
-                  ? presentation.titleWithoutStatus
-                  : presentation.title;
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -2647,7 +2491,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                             Expanded(
                               child: ExcludeSemantics(
                                 child: Text(
-                                  visibleTitle,
+                                  presentation.title,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: _handleTitleStyle(theme),
@@ -2659,12 +2503,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                       ),
                     ),
                   ),
-                  if (trailingLayout.showActivity && activityChip != null) ...[
+                  if (activityChip != null && !_arranging) ...[
                     const SizedBox(width: FluttyTheme.spacingSm),
                     ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: trailingLayout.activityMaxWidth,
-                      ),
+                      constraints: BoxConstraints(maxWidth: maxChipWidth),
                       child: _TmuxHandleActivityChip(
                         chip: activityChip,
                         onTap: () {
@@ -2672,22 +2514,6 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                           activityChip.onTap();
                         },
                       ),
-                    ),
-                  ],
-                  if (trailingLayout.showArtifact &&
-                      activeArtifactWindow != null) ...[
-                    SizedBox(
-                      width: trailingLayout.showActivity
-                          ? 4
-                          : FluttyTheme.spacingSm,
-                    ),
-                    LinkedArtifactPill(
-                      pillKey: const ValueKey('tmux-handle-artifact-pill'),
-                      artifacts: linkedArtifacts,
-                      compact: trailingLayout.compactArtifact,
-                      surfaceColor: theme.colorScheme.surfaceContainerLow,
-                      onOpenSheet: () =>
-                          _openLinkedArtifactsForWindow(activeArtifactWindow),
                     ),
                   ],
                   if (showArrangeAction) ...[

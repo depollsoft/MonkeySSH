@@ -766,10 +766,6 @@ enum TerminalVerticalBarControl {
   /// Opens the file browser.
   files,
 
-  /// Opens or inspects artifacts (such as pull requests) linked to the active
-  /// window when no bottom MonkeyMux handle hosts the pill.
-  linkedArtifacts,
-
   /// Opens the window navigator while its bar is hidden.
   muxWindows,
 }
