@@ -19,19 +19,20 @@ import '../presentation/providers/continue_session.dart' show canContinue;
 /// Maximum number of open hosts persisted for unexpected-close recovery.
 const maxPersistedOpenHosts = 16;
 
-/// Maximum number of startup auto-reconnect attempts that work in parallel.
-const _maxConcurrentStartupReconnects = 4;
+/// Maximum number of auto-reconnect attempts that work in parallel.
+const _maxConcurrentReconnects = 4;
 
 /// How long opening a socket counts as work. Hosts that nobody answers for
 /// would otherwise hold back the reachable ones until they time out.
-const _startupReconnectSocketAllowance = Duration(seconds: 1);
+const _reconnectSocketAllowance = Duration(seconds: 1);
 
-/// Maximum number of startup auto-reconnect attempts that sign in to one server
+/// Maximum number of auto-reconnect attempts that sign in to one server
 /// at a time, stalled ones included. OpenSSH starts to refuse them at 10.
-const _maxStartupLoginsPerServer = 8;
+const _maxLoginsPerServer = 8;
 
-/// Coordinates persisting currently open hosts and reconnecting them on launch
-/// when the app closed without an explicit disconnect or app exit.
+/// Coordinates persisting currently open hosts and reconnecting them when the
+/// app comes back, on launch or from the background, unless the user
+/// disconnected them or closed the app.
 final openHostsRestoreControllerProvider = Provider<OpenHostsRestoreController>(
   (ref) {
     final controller = OpenHostsRestoreController(ref);
@@ -45,14 +46,40 @@ typedef _StoredOpenHost = ({int hostId, String identity, Set<String> projects});
 class _TrackedConnection {
   _TrackedConnection({
     required this.forwardingHeld,
+    this.connectionId,
     this.identity,
     this.projectIdentity,
   });
 
+  /// Null for a connection of an earlier process.
+  final int? connectionId;
   final String? projectIdentity;
 
   String? identity;
   bool forwardingHeld;
+}
+
+/// The connections of one host that the app brings back.
+class _LostHost {
+  final connections = <_TrackedConnection>[];
+
+  /// Whether to bring them back now. False while the app is away and until the
+  /// surviving connections have been checked.
+  bool ready = false;
+
+  /// Whether a reconnect waits for its turn.
+  bool queued = false;
+
+  /// Attempts since the app came back that could not reach the host.
+  int failures = 0;
+  Timer? retry;
+
+  /// Whether the user or a terminal is connecting to this host. What is still
+  /// missing afterwards comes back then.
+  bool takenOver = false;
+
+  /// Whether a terminal that lost its connection made that attempt.
+  bool takenOverByTerminal = false;
 }
 
 class _InFlightRestore {
@@ -60,6 +87,14 @@ class _InFlightRestore {
 
   final SshConnectionCancellationToken token;
   Object? owner;
+
+  /// Whether this controller cancelled it, rather than the user.
+  bool interrupted = false;
+
+  void interrupt() {
+    interrupted = true;
+    token.cancel();
+  }
 }
 
 /// Computes an opaque identity digest for [host] so a restored entry never
@@ -68,8 +103,12 @@ class _InFlightRestore {
 String openHostRestoreIdentity(Host host) =>
     computeOpenHostRestoreIdentity(host);
 
-/// Tracks open SSH hosts and restores them on cold start after an unexpected
-/// close (OS background kill, crash, or reboot).
+/// Tracks open SSH hosts and brings them back.
+///
+/// On a cold start after an unexpected close (OS background kill, crash, or
+/// reboot) those are the hosts that were open. When the app returns from the
+/// background, they are the connections that dropped in the meantime, except
+/// those of open terminals, which reconnect themselves.
 class OpenHostsRestoreController {
   /// Creates an [OpenHostsRestoreController] bound to [ref].
   OpenHostsRestoreController(this._ref) {
@@ -80,6 +119,7 @@ class OpenHostsRestoreController {
     _authSubscription = _ref.listen<AuthState>(authStateProvider, (_, next) {
       if (canContinue(next)) {
         _scheduleStartupRestoreIfReady();
+        _restoreAllLost();
       } else if (next == AuthState.locked) {
         _cancelInFlightRestores();
       }
@@ -91,7 +131,7 @@ class OpenHostsRestoreController {
         if (!next) {
           _startupRestoreGeneration++;
           _cancelInFlightRestores();
-          _backgroundLosses.clear();
+          _forgetAllLost();
           _trackedHostOrder.clear();
           unawaited(_clearPersistedHosts());
         } else if (!_isExplicitExit && _connectedConnectionsByHost.isNotEmpty) {
@@ -104,11 +144,13 @@ class OpenHostsRestoreController {
       settingsGenerationProvider,
       (_, _) {
         if (_connectedConnectionsByHost.isEmpty) {
-          _backgroundLosses.clear();
+          _forgetAllLost();
           _trackedHostOrder.clear();
         }
       },
     );
+    _openTerminals = _ref.read(openTerminalsProvider)
+      ..addListener(_handleOpenTerminalsChanged);
     _scheduleStartupRestoreIfReady();
   }
 
@@ -124,35 +166,42 @@ class OpenHostsRestoreController {
   final Map<int, Map<int, _TrackedConnection>> _connectedConnectionsByHost = {};
   final List<int> _trackedHostOrder = [];
 
-  /// Keep all projects when a shared transport drops in the background.
+  /// Keep all projects when a shared transport drops while the app is away.
   /// The disconnect callbacks arrive one logical session at a time.
-  final Map<int, List<_TrackedConnection>> _backgroundLosses = {};
+  final Map<int, _LostHost> _lost = {};
   final Map<int, _InFlightRestore> _inFlightRestores = {};
 
-  /// Hosts touched by a manual connect or explicit disconnect during startup
-  /// recovery so queued restore workers never reconnect them afterward.
-  final Set<int> _supersededRestoreHostIds = {};
+  /// Hosts that the user connected to or closed. The startup restore leaves
+  /// them alone, as this can happen while it still reads what was open.
+  final Set<int> _touchedHostIds = {};
+  final _queue = _RestoreQueue();
+  final Set<Future<void>> _runningRestores = {};
 
   late final VoidCallback _removeLifecycleListener;
   late final ProviderSubscription<AuthState> _authSubscription;
   late final ProviderSubscription<bool> _settingSubscription;
   late final ProviderSubscription<Object> _settingsGenerationSubscription;
+  late final ConnectionViewers _openTerminals;
 
   int? _startingRestoreHostId;
   int _persistRevision = 0;
   int _startupRestoreGeneration = 0;
-  bool _isBackgrounded = false;
+  bool _isOffScreen = false;
   bool _isExplicitExit = false;
   bool _startupRestoreTriggered = false;
   bool _disposed = false;
   Future<void>? _startupRestoreFuture;
 
-  /// Waits for any in-flight startup restore and queued storage writes.
+  /// Waits for the startup restore, every reconnect that is not waiting for
+  /// its next attempt, and queued storage writes.
   @visibleForTesting
   Future<void> flushForTesting() async {
     final startup = _startupRestoreFuture;
     if (startup != null) {
       await startup;
+    }
+    while (_runningRestores.isNotEmpty) {
+      await Future.wait(_runningRestores.toList());
     }
     await _writes.run(() async {});
   }
@@ -163,6 +212,8 @@ class OpenHostsRestoreController {
     _disposed = true;
     _startupRestoreGeneration++;
     _cancelInFlightRestores();
+    _forgetAllLost();
+    _openTerminals.removeListener(_handleOpenTerminalsChanged);
     _removeLifecycleListener();
     _authSubscription.close();
     _settingSubscription.close();
@@ -170,11 +221,17 @@ class OpenHostsRestoreController {
   }
 
   /// Updates tracking for an [AppLifecycleState] transition.
+  ///
+  /// After [AppLifecycleState.resumed], call [settleAfterReturn] once the
+  /// connections have been checked.
   void handleLifecycleStateChanged(AppLifecycleState state) {
     if (_disposed) return;
+    if (state != AppLifecycleState.resumed) {
+      _ref.read(activeSessionsProvider.notifier).isAway = true;
+    }
     switch (state) {
       case AppLifecycleState.resumed:
-        _isBackgrounded = false;
+        _isOffScreen = false;
         if (_isExplicitExit) {
           _isExplicitExit = false;
           if (_connectedConnectionsByHost.isNotEmpty) {
@@ -184,14 +241,14 @@ class OpenHostsRestoreController {
         }
         return;
       case AppLifecycleState.inactive:
-        _isBackgrounded = false;
+        _isOffScreen = false;
         return;
       case AppLifecycleState.hidden:
       case AppLifecycleState.paused:
-        _isBackgrounded = true;
+        _pauseRetries();
         return;
       case AppLifecycleState.detached:
-        _isBackgrounded = true;
+        _pauseRetries();
         // On Android, the shared cached FlutterEngine detaches whenever the
         // activity view is torn down even without a user-requested close.
         // Android reports explicit closes through MainActivity.onDestroy
@@ -204,48 +261,164 @@ class OpenHostsRestoreController {
     }
   }
 
-  /// Prunes hosts that dropped while backgrounded once resume liveness probes
-  /// have completed, unless they have reconnected or are actively reconnecting.
-  void syncAfterResumeProbe() {
-    if (_disposed ||
-        _isBackgrounded ||
-        _isExplicitExit ||
-        _backgroundLosses.isEmpty) {
+  /// Nothing new starts off screen. Coming back begins a new round, once
+  /// [settleAfterReturn] says that the surviving connections were checked.
+  void _pauseRetries() {
+    _isOffScreen = true;
+    for (final lost in _lost.values) {
+      lost
+        ..ready = false
+        ..retry?.cancel()
+        ..retry = null
+        ..failures = 0;
+    }
+  }
+
+  /// Starts to bring back the connections that dropped while the app was away.
+  ///
+  /// Call it when the app is in the foreground again and the liveness probes
+  /// have completed: a socket the system closed in the background often turns
+  /// out to be dead only then.
+  void settleAfterReturn() {
+    if (_disposed || _isOffScreen) return;
+    _ref.read(activeSessionsProvider.notifier).isAway = false;
+    if (_isExplicitExit || _lost.isEmpty) return;
+    if (!_ref.read(autoReconnectOpenHostsNotifierProvider)) {
+      _lost.keys.toList(growable: false).forEach(_forgetLost);
       return;
     }
-    var changed = false;
-    for (final hostId in _backgroundLosses.keys.toList(growable: false)) {
-      if (_reconcileBackgroundLostHost(hostId)) {
-        changed = true;
-      }
+    for (final lost in _lost.values) {
+      lost.ready = true;
     }
-    if (changed) {
-      _schedulePersist();
+    _restoreAllLost();
+  }
+
+  void _handleOpenTerminalsChanged() {
+    if (_lost.isEmpty) return;
+    // Terminals close and connect while widgets build.
+    scheduleMicrotask(_restoreAllLost);
+  }
+
+  bool _isInOpenTerminal(_TrackedConnection connection) =>
+      connection.connectionId != null &&
+      _openTerminals.contains(connection.connectionId!);
+
+  /// Drops what is left to bring back for [hostId].
+  void _forgetLost(int hostId) {
+    final lost = _lost.remove(hostId);
+    if (lost == null) return;
+    lost.retry?.cancel();
+    if (!_connectedConnectionsByHost.containsKey(hostId)) {
+      _trackedHostOrder.remove(hostId);
+    }
+    _schedulePersist();
+  }
+
+  void _forgetAllLost() {
+    for (final lost in _lost.values) {
+      lost.retry?.cancel();
+    }
+    _lost.clear();
+  }
+
+  /// Drops the lost connections of [hostId] that match [test].
+  void _removeLost(int hostId, bool Function(_TrackedConnection) test) {
+    final lost = _lost[hostId];
+    if (lost == null) return;
+    lost.connections.removeWhere(test);
+    if (lost.connections.isEmpty) _forgetLost(hostId);
+  }
+
+  void _restoreAllLost() {
+    // The most recently opened host first. The others are from a cold start.
+    for (final hostId in {
+      ..._trackedHostOrder.where(_lost.containsKey),
+      ..._lost.keys,
+    }) {
+      _restoreLost(hostId);
     }
   }
 
-  bool _reconcileBackgroundLostHost(int hostId) {
-    if (!_backgroundLosses.containsKey(hostId)) return false;
-    if (_connectedConnectionsByHost.containsKey(hostId)) {
-      _backgroundLosses.remove(hostId);
-      return true;
+  /// Queues a reconnect of the lost connections of [hostId], unless something
+  /// else has to happen first.
+  void _restoreLost(int hostId) {
+    final lost = _lost[hostId];
+    if (lost == null ||
+        lost.queued ||
+        lost.retry != null ||
+        _inFlightRestores.containsKey(hostId) ||
+        !_canRestore(hostId, lost)) {
+      return;
     }
-    final sessions = _ref.read(activeSessionsProvider.notifier);
-    if (sessions.getConnectionAttempt(hostId)?.isInProgress == true) {
+    lost.queued = true;
+    late final Future<void> restore;
+    restore = _queue
+        .run((pacer) => _reconnectHost(hostId, lost, pacer: pacer))
+        .catchError((Object error, StackTrace stackTrace) {
+          DiagnosticsLogService.instance.warning(
+            'session.restore',
+            'host_restore_error',
+            fields: {'hostId': hostId, 'errorType': error.runtimeType},
+          );
+          FlutterError.reportError(
+            FlutterErrorDetails(
+              exception: error,
+              stack: stackTrace,
+              library: 'open_hosts_restore',
+              context: ErrorDescription('while reconnecting an open host'),
+            ),
+          );
+        })
+        .whenComplete(() => _runningRestores.remove(restore));
+    _runningRestores.add(restore);
+  }
+
+  /// Whether [lost] is still wanted and nothing else brings it back.
+  bool _canRestore(int hostId, _LostHost lost) {
+    if (_disposed ||
+        _isExplicitExit ||
+        _isOffScreen ||
+        !lost.ready ||
+        lost.takenOver ||
+        !identical(_lost[hostId], lost) ||
+        !canContinue(_ref.read(authStateProvider)) ||
+        !_ref.read(autoReconnectOpenHostsNotifierProvider)) {
       return false;
     }
-    _backgroundLosses.remove(hostId);
-    return _trackedHostOrder.remove(hostId);
+    if (_ref.read(activeSessionsProvider.notifier).isConnecting(hostId)) {
+      _takeOver(lost);
+      return false;
+    }
+    return !lost.connections.every(_isInOpenTerminal);
   }
 
-  /// Marks an explicit whole-app close, cancelling in-flight startup restores
+  void _takeOver(_LostHost lost) => lost
+    ..retry?.cancel()
+    ..retry = null
+    ..takenOver = true
+    ..takenOverByTerminal = lost.connections.any(_isInOpenTerminal);
+
+  /// Tries an unreachable host again later, or gives up on it.
+  void _retryLater(int hostId, _LostHost lost) {
+    if (lost.failures >= lostConnectionRetryDelays.length) {
+      _forgetLost(hostId);
+      return;
+    }
+    if (_isOffScreen) return;
+    lost.retry = Timer(lostConnectionRetryDelays[lost.failures++], () {
+      lost.retry = null;
+      _restoreLost(hostId);
+    });
+  }
+
+  /// Marks an explicit whole-app close, cancelling in-flight restores
   /// and clearing the persisted open-hosts list before exit.
   Future<void> handleExplicitAppExit() async {
     if (_disposed) return;
     _isExplicitExit = true;
     _startupRestoreGeneration++;
     _cancelInFlightRestores();
-    _backgroundLosses.clear();
+    _forgetAllLost();
     _trackedHostOrder.clear();
     DiagnosticsLogService.instance.info('session.restore', 'explicit_app_exit');
     await _clearPersistedHosts();
@@ -263,14 +436,39 @@ class OpenHostsRestoreController {
         if (inFlight != null && identical(inFlight.owner, owner)) {
           return;
         }
-        _supersededRestoreHostIds.add(hostId);
-        inFlight?.token.cancel();
+        _touchedHostIds.add(hostId);
+        inFlight?.interrupt();
+        if (_lost[hostId] case final lost?) _takeOver(lost);
         return;
       case ActiveSessionAttemptSettledEvent(:final hostId):
-        if (_isBackgrounded || _isExplicitExit) return;
-        if (_reconcileBackgroundLostHost(hostId)) {
-          _schedulePersist();
+        final lost = _lost[hostId];
+        final sessions = _ref.read(activeSessionsProvider.notifier);
+        if (lost == null || !lost.takenOver || sessions.isConnecting(hostId)) {
+          return;
         }
+        lost.takenOver = false;
+        final attempt = sessions.getConnectionAttempt(hostId);
+        // Leaving a terminal cancels its attempt, not the wish to reconnect.
+        if ((attempt?.cancelled ?? false)
+            ? lost.takenOverByTerminal
+            : attempt?.state != SshConnectionState.error) {
+          _restoreLost(hostId);
+        } else if (!(attempt?.unreachable ?? false)) {
+          _forgetLost(hostId);
+        } else if (!lost.connections.any(_isInOpenTerminal)) {
+          _retryLater(hostId, lost);
+        }
+        // An open terminal that cannot reach the host tries again by itself.
+        return;
+      case ActiveSessionLossDismissedEvent(:final connectionId):
+        for (final hostId in _lost.keys.toList(growable: false)) {
+          _removeLost(hostId, (lost) => lost.connectionId == connectionId);
+        }
+        return;
+      case ActiveSessionHostDismissedEvent(:final hostId):
+        _touchedHostIds.add(hostId);
+        _inFlightRestores[hostId]?.interrupt();
+        _forgetLost(hostId);
         return;
       case ActiveSessionForwardingHoldReleasedEvent(:final hostId):
         final connections = _connectedConnectionsByHost[hostId];
@@ -300,20 +498,26 @@ class OpenHostsRestoreController {
         :final forwardingHeld,
       ):
         if (isDemo) return;
-        if (!_inFlightRestores.containsKey(hostId)) {
-          _supersededRestoreHostIds.add(hostId);
-        }
         final connections = _connectedConnectionsByHost.putIfAbsent(
           hostId,
           () => <int, _TrackedConnection>{},
         );
         connections[connectionId] = _TrackedConnection(
+          connectionId: connectionId,
           identity: hostIdentity,
           projectIdentity: projectIdentity,
           forwardingHeld: forwardingHeld,
         );
         if (_isExplicitExit) return;
-        _backgroundLosses.remove(hostId);
+        _touchedHostIds.add(hostId);
+        // Any connection to the host stands for one without a project.
+        _removeLost(
+          hostId,
+          (lost) =>
+              (hostIdentity == null || lost.identity == hostIdentity) &&
+              (lost.projectIdentity == null ||
+                  lost.projectIdentity == projectIdentity),
+        );
         _trackedHostOrder
           ..remove(hostId)
           ..insert(0, hostId);
@@ -334,37 +538,30 @@ class OpenHostsRestoreController {
         :final connectionId,
         :final explicit,
       ):
-        if (explicit) {
-          _supersededRestoreHostIds.add(hostId);
-        }
         final connections = _connectedConnectionsByHost[hostId];
         final removed = connections?.remove(connectionId);
         if (connections != null && connections.isEmpty) {
           _connectedConnectionsByHost.remove(hostId);
         }
         if (_isExplicitExit) return;
-        if (!explicit &&
-            _isBackgrounded &&
+        if (explicit) {
+          _touchedHostIds.add(hostId);
+          _removeLost(hostId, (lost) => lost.projectIdentity == null);
+        } else if (_ref.read(activeSessionsProvider.notifier).isAway &&
             _trackedHostOrder.contains(hostId) &&
             removed != null &&
-            !removed.forwardingHeld) {
-          (_backgroundLosses[hostId] ??= []).add(removed);
+            !removed.forwardingHeld &&
+            !_hasLiveCounterpart(hostId, removed)) {
+          (_lost[hostId] ??= _LostHost())
+            ..connections.add(removed)
+            ..ready = false;
         }
         if (_connectedConnectionsByHost.containsKey(hostId)) {
           // A surviving sibling connection may belong to an older identity or
           // carry a forwarding hold; re-evaluate and re-persist immediately.
           _schedulePersist();
-          return;
-        }
-        if (!explicit && _isBackgrounded) {
-          if (!_backgroundLosses.containsKey(hostId) &&
-              _trackedHostOrder.remove(hostId)) {
-            _schedulePersist();
-          }
-          return;
-        }
-        _backgroundLosses.remove(hostId);
-        if (_trackedHostOrder.remove(hostId)) {
+        } else if (!_lost.containsKey(hostId) &&
+            _trackedHostOrder.remove(hostId)) {
           _schedulePersist();
         }
         return;
@@ -372,7 +569,7 @@ class OpenHostsRestoreController {
         _startupRestoreGeneration++;
         _cancelInFlightRestores();
         _connectedConnectionsByHost.clear();
-        _backgroundLosses.clear();
+        _forgetAllLost();
         if (_trackedHostOrder.isNotEmpty) {
           _trackedHostOrder.clear();
           _schedulePersist();
@@ -381,6 +578,19 @@ class OpenHostsRestoreController {
         }
         return;
     }
+  }
+
+  /// Whether a live connection of [hostId] makes [removed] redundant.
+  bool _hasLiveCounterpart(int hostId, _TrackedConnection removed) {
+    final live = _connectedConnectionsByHost[hostId];
+    if (live == null) return false;
+    // One that was opened before the host was edited leads somewhere else.
+    return live.values.any(
+      (connection) =>
+          connection.identity == removed.identity &&
+          (removed.projectIdentity == null ||
+              connection.projectIdentity == removed.projectIdentity),
+    );
   }
 
   /// Fallback for test doubles that emit [ActiveSessionConnectedEvent] without
@@ -405,7 +615,7 @@ class OpenHostsRestoreController {
                 tracked.identity = identity;
               } else {
                 for (final loss
-                    in _backgroundLosses[hostId] ??
+                    in _lost[hostId]?.connections ??
                         const <_TrackedConnection>[]) {
                   loss.identity ??= identity;
                 }
@@ -432,7 +642,7 @@ class OpenHostsRestoreController {
           projects: {
             for (final connection in [
               ...?_connectedConnectionsByHost[hostId]?.values,
-              ...?_backgroundLosses[hostId],
+              ...?_lost[hostId]?.connections,
             ])
               if (!connection.forwardingHeld &&
                   connection.identity == identity &&
@@ -443,17 +653,19 @@ class OpenHostsRestoreController {
   ];
 
   String? _establishedIdentityForHost(int hostId) {
-    final connections = _connectedConnectionsByHost[hostId];
-    if (connections != null && connections.isNotEmpty) {
-      for (final connection
-          in connections.values.toList(growable: false).reversed) {
-        if (!connection.forwardingHeld && connection.identity != null) {
-          return connection.identity;
-        }
+    // The newest connection has the latest address of an edited host.
+    _TrackedConnection? newest;
+    for (final connection in [
+      ...?_connectedConnectionsByHost[hostId]?.values,
+      ...?_lost[hostId]?.connections,
+    ]) {
+      if (!connection.forwardingHeld &&
+          connection.identity != null &&
+          (connection.connectionId ?? 0) >= (newest?.connectionId ?? 0)) {
+        newest = connection;
       }
-      return null;
     }
-    return _backgroundLosses[hostId]?.lastOrNull?.identity;
+    return newest?.identity;
   }
 
   void _restoreTrackedOrderFromConnected() {
@@ -463,10 +675,9 @@ class OpenHostsRestoreController {
   }
 
   void _cancelInFlightRestores() {
-    for (final restore in _inFlightRestores.values.toList(growable: false)) {
-      restore.token.cancel();
+    for (final restore in _inFlightRestores.values) {
+      restore.interrupt();
     }
-    _inFlightRestores.clear();
   }
 
   void _schedulePersist() {
@@ -646,84 +857,68 @@ class OpenHostsRestoreController {
     final consumed = await _consumeStartupSnapshot(generation);
     if (!consumed || !_isStartupRestoreActive(generation)) return;
 
-    final hostRepository = _ref.read(hostRepositoryProvider);
     final sessions = _ref.read(activeSessionsProvider.notifier);
-    final entriesToReconnect = <_StoredOpenHost>[];
     for (final entry in stored) {
-      if (!_isStartupRestoreActive(generation)) return;
-      if (_supersededRestoreHostIds.contains(entry.hostId) ||
+      if (_touchedHostIds.contains(entry.hostId) ||
           sessions.isHostRouteInUse(entry.hostId)) {
         continue;
       }
-      final host = await hostRepository.getById(entry.hostId);
-      if (host == null ||
-          isAppReviewDemoHost(host) ||
-          computeOpenHostRestoreIdentity(host) != entry.identity) {
-        continue;
-      }
-      entriesToReconnect.add(entry);
+      _lost[entry.hostId] = _LostHost()
+        ..ready = true
+        ..connections.addAll([
+          for (final String? project
+              in entry.projects.isEmpty ? const [null] : entry.projects)
+            _TrackedConnection(
+              identity: entry.identity,
+              projectIdentity: project,
+              forwardingHeld: false,
+            ),
+        ]);
     }
-
-    if (entriesToReconnect.isEmpty || !_isStartupRestoreActive(generation)) {
-      return;
-    }
+    if (_lost.isEmpty) return;
 
     DiagnosticsLogService.instance.info(
       'session.restore',
       'startup_restore_start',
-      fields: {'hostCount': entriesToReconnect.length},
+      fields: {'hostCount': _lost.length},
     );
-
-    final monetizationState =
-        _ref.read(monetizationStateProvider).asData?.value ??
-        _ref.read(monetizationServiceProvider).currentState;
-    final useHostThemeOverrides = monetizationState.allowsFeature(
-      MonetizationFeature.hostSpecificThemes,
-    );
-
-    final queue = _RestoreQueue();
-    await Future.wait([
-      for (final entry in entriesToReconnect)
-        queue.run(
-          (pacer) => _reconnectHost(
-            entry,
-            generation: generation,
-            useHostThemeOverrides: useHostThemeOverrides,
-            pacer: pacer,
-          ),
-        ),
-    ]);
+    _restoreAllLost();
   }
 
   Future<void> _reconnectHost(
-    _StoredOpenHost entry, {
-    required int generation,
-    required bool useHostThemeOverrides,
+    int hostId,
+    _LostHost lost, {
     required SshConnectionPacer pacer,
   }) async {
-    if (!_isStartupRestoreActive(generation)) return;
-    final hostId = entry.hostId;
-    if (_supersededRestoreHostIds.contains(hostId)) return;
-    final sessions = _ref.read(activeSessionsProvider.notifier);
-    if (sessions.isHostRouteInUse(hostId)) return;
+    lost.queued = false;
+    if (!_canRestore(hostId, lost)) return;
 
-    // Revalidate immediately before connecting so a host edited while queued
+    // Validate immediately before connecting so a host edited while queued
     // behind slower workers is skipped before opening any socket. The token
     // also carries expectedHostIdentity so SshService.connectToHost rechecks
     // the exact row it loads.
     final host = await _ref.read(hostRepositoryProvider).getById(hostId);
-    if (!_isStartupRestoreActive(generation) ||
-        _supersededRestoreHostIds.contains(hostId) ||
-        sessions.isHostRouteInUse(hostId) ||
-        host == null ||
-        isAppReviewDemoHost(host) ||
-        computeOpenHostRestoreIdentity(host) != entry.identity) {
+    if (!_canRestore(hostId, lost)) return;
+    if (host == null || isAppReviewDemoHost(host)) {
+      _forgetLost(hostId);
       return;
     }
+    final identity = computeOpenHostRestoreIdentity(host);
+    _removeLost(hostId, (connection) => connection.identity != identity);
+    final wanted = lost.connections
+        .where((connection) => !_isInOpenTerminal(connection))
+        .toList(growable: false);
+    if (wanted.isEmpty) return;
 
+    final monetizationState =
+        _ref.read(monetizationStateProvider).asData?.value ??
+        _ref.read(monetizationServiceProvider).currentState;
+    final sessions = _ref.read(activeSessionsProvider.notifier);
     final token = SshConnectionCancellationToken.forAutoRestore(
-      expectedHostIdentity: entry.identity,
-      restoreProjects: entry.projects,
+      expectedHostIdentity: identity,
+      restoreProjects: {
+        for (final connection in wanted) ?connection.projectIdentity,
+      },
       pacer: pacer,
     );
     final restore = _InFlightRestore(token: token);
@@ -735,20 +930,18 @@ class OpenHostsRestoreController {
       pending = sessions.connect(
         hostId,
         cancellationToken: token,
-        useHostThemeOverrides: useHostThemeOverrides,
+        useHostThemeOverrides: monetizationState.allowsFeature(
+          MonetizationFeature.hostSpecificThemes,
+        ),
       );
     } finally {
       _startingRestoreHostId = null;
     }
     restore.owner ??= sessions.connectionProgressOwner(hostId);
 
+    SshConnectionResult? result;
     try {
-      final result = await pending;
-      if (_disposed) return;
-      if (!result.success &&
-          identical(sessions.connectionProgressOwner(hostId), restore.owner)) {
-        sessions.clearConnectionAttempt(hostId);
-      }
+      result = await pending;
       DiagnosticsLogService.instance.info(
         'session.restore',
         'host_reconnect_finished',
@@ -756,22 +949,39 @@ class OpenHostsRestoreController {
           'hostId': hostId,
           'success': result.success,
           'cancelled': result.cancelled,
+          'unreachable': result.unreachable,
         },
       );
     } on Object catch (error) {
-      if (!_disposed &&
-          identical(sessions.connectionProgressOwner(hostId), restore.owner)) {
-        sessions.clearConnectionAttempt(hostId);
-      }
       DiagnosticsLogService.instance.warning(
         'session.restore',
         'host_reconnect_failed',
         fields: {'hostId': hostId, 'errorType': error.runtimeType},
       );
-    } finally {
-      if (identical(_inFlightRestores[hostId], restore)) {
-        _inFlightRestores.remove(hostId);
+    }
+    _inFlightRestores.remove(hostId);
+    if (_disposed) return;
+    final success = result?.success ?? false;
+    if (!success &&
+        identical(sessions.connectionProgressOwner(hostId), restore.owner)) {
+      sessions.clearConnectionAttempt(hostId);
+    }
+    if (!identical(_lost[hostId], lost)) return;
+    if (success) {
+      _removeLost(hostId, wanted.contains);
+      _restoreLost(hostId);
+    } else if (restore.interrupted) {
+      _restoreLost(hostId);
+    } else if (result?.unreachable ?? false) {
+      // The attempt ran to its end, so it is safe to store the host again.
+      if (!_trackedHostOrder.contains(hostId) &&
+          _trackedHostOrder.length < maxPersistedOpenHosts) {
+        _trackedHostOrder.add(hostId);
+        _schedulePersist();
       }
+      _retryLater(hostId, lost);
+    } else {
+      _forgetLost(hostId);
     }
   }
 
@@ -811,7 +1021,7 @@ enum _RestorePhase {
   /// Preparing, or opening a socket.
   starting,
 
-  /// Has waited for its socket longer than [_startupReconnectSocketAllowance],
+  /// Has waited for its socket longer than [_reconnectSocketAllowance],
   /// or waits for others that sign in to the same server.
   stalled,
 
@@ -820,8 +1030,7 @@ enum _RestorePhase {
   handshaking,
 }
 
-/// Lets [_maxConcurrentStartupReconnects] startup reconnects work at a time,
-/// in order.
+/// Lets [_maxConcurrentReconnects] reconnects work at a time, in order.
 ///
 /// A stalled attempt does not count. The handshakes, which cost CPU time, have
 /// the same limit of their own, so sockets that open late on a slow link do
@@ -850,7 +1059,7 @@ class _RestoreQueue {
 
   bool get _isFull =>
       _count((attempt) => attempt._phase != _RestorePhase.stalled) >=
-      _maxConcurrentStartupReconnects;
+      _maxConcurrentReconnects;
 
   int _count(bool Function(_RestoreAttempt attempt) test) =>
       _attempts.where(test).length;
@@ -877,7 +1086,7 @@ class _RestoreAttempt implements SshConnectionPacer {
     _server = null;
     bool isServerFull() =>
         _queue._count((attempt) => attempt._server == server) >=
-        _maxStartupLoginsPerServer;
+        _maxLoginsPerServer;
     if (isServerFull()) {
       _enter(_RestorePhase.stalled);
       do {
@@ -891,7 +1100,7 @@ class _RestoreAttempt implements SshConnectionPacer {
   @override
   Future<void> beforeHandshake(Future<void> opening) async {
     final allowance = Timer(
-      _startupReconnectSocketAllowance,
+      _reconnectSocketAllowance,
       () => _enter(_RestorePhase.stalled),
     );
     try {
@@ -910,7 +1119,7 @@ class _RestoreAttempt implements SshConnectionPacer {
 
   bool get _isNextToShakeHands =>
       _queue._count((attempt) => attempt._phase == _RestorePhase.handshaking) <
-          _maxConcurrentStartupReconnects &&
+          _maxConcurrentReconnects &&
       _queue._attempts.firstWhere(
             (attempt) => attempt._phase == _RestorePhase.waiting,
           ) ==

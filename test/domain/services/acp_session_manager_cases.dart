@@ -5538,6 +5538,29 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(server.listedCwds, ['/repo', '/nowhere', null]);
       });
 
+      test(
+        'reports a pending continuation at the stored session page limit',
+        () async {
+          const limit = AcpSessionManager.maxStoredSessions;
+          final custom = resumeConnector(
+            storedSessions: [
+              for (var i = 0; i <= limit; i++)
+                {'sessionId': 's$i', 'cwd': '/repo'},
+            ],
+          );
+          final target = buildManagerWith(custom);
+          final key = await start(target);
+          var incomplete = false;
+          final rows = await target.listStoredSessions(
+            key,
+            max: limit + 1,
+            onPageLimitReached: () => incomplete = true,
+          );
+          expect(rows, hasLength(limit));
+          expect(incomplete, isTrue);
+        },
+      );
+
       test('listing fails when the agent does not list sessions', () async {
         final key = await startCopilot();
         await expectLater(

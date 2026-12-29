@@ -51,7 +51,7 @@ class TerminalSettingsBody extends ConsumerWidget {
               provider: autoReconnectOpenHostsNotifierProvider,
               icon: Icons.sync_rounded,
               title: 'Reconnect open hosts',
-              subtitle: 'Reconnect hosts that were still open after an unexpected close',
+              subtitle: 'When the app comes back, reconnect the hosts that were still open',
               setEnabled: (notifier, {required enabled}) =>
                   notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.autoReconnectOpenHosts),

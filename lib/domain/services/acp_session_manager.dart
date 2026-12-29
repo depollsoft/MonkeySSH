@@ -4635,7 +4635,9 @@ class AcpSessionManager {
   ///
   /// The agent answers from its own store, so every id is one it can load.
   /// Sessions for [cwd] are preferred; when the agent knows none there, all
-  /// of its sessions are listed. Reads at most [max] sessions.
+  /// of its sessions are listed. Reads at most [max] sessions. If the page
+  /// limit stops the search before [max] with a pending continuation,
+  /// [onPageLimitReached] tells callers that the result is incomplete.
   ///
   /// Throws [AcpUnsupportedCapabilityException] when the agent does not list
   /// sessions, and [StateError] when the session is not attached.
@@ -4644,6 +4646,7 @@ class AcpSessionManager {
     required int max,
     String? cwd,
     AcpSessionArchiveFilter? archived,
+    void Function()? onPageLimitReached,
     Duration timeout = const Duration(seconds: 8),
   }) async {
     final controller = _controllerFor(key);
@@ -4664,6 +4667,7 @@ class AcpSessionManager {
     final effectiveArchived = supportsArchive ? archived : null;
     final client = controller.attachment.client;
     final pageCache = controller.attachment.sessionPageCache;
+    var hitPageLimit = false;
     Future<List<AcpSessionInfo>> read(String? scope) async {
       final sessions = <AcpSessionInfo>[];
       final seen = <String>{};
@@ -4684,8 +4688,12 @@ class AcpSessionManager {
           if (seen.add(session.sessionId)) sessions.add(session);
         }
         cursor = result.nextCursor;
-        if (cursor == null || cursor.isEmpty || sessions.length >= max) break;
+        if (cursor == null || cursor.isEmpty || sessions.length >= max) {
+          return sessions;
+        }
       }
+      hitPageLimit = true;
+      onPageLimitReached?.call();
       return sessions;
     }
 
@@ -4693,11 +4701,15 @@ class AcpSessionManager {
     var sessions = scope == null || scope.isEmpty
         ? const <AcpSessionInfo>[]
         : await read(scope);
-    if (sessions.isEmpty) sessions = await read(null);
+    if (sessions.isEmpty && !hitPageLimit) sessions = await read(null);
     return sessions.take(max).toList(growable: false);
   }
 
   static const _maxStoredSessionPages = 8;
+
+  /// Upper bound on rows in a bounded multi-page session listing.
+  static const maxStoredSessions =
+      _maxStoredSessionPages * kAcpMaxListedSessions;
 
   /// A live, ready session matching [matches] whose agent advertises the
   /// session capability [advertises], for read-only requests on its client.

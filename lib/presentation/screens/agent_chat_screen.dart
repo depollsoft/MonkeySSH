@@ -6072,6 +6072,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   static const _resumeCommand = AcpAvailableCommand(
     name: 'resume',
     description: 'Switch this chat to an earlier session',
+    input: AcpCommandInput(hint: '[session ID or name]'),
   );
 
   static const _restartCommand = AcpAvailableCommand(
@@ -6213,9 +6214,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       if (canResume) _resumeCommand,
       if (canRestart) _restartCommand,
     ];
-    _composer.setClientCommands(commands, (command) {
+    _composer.setClientCommands(commands, (command, arguments) {
       if (command.name == _resumeCommand.name) {
-        unawaited(_resumeStoredSession());
+        unawaited(_resumeStoredSession(target: arguments));
       } else if (command.name == _restartCommand.name) {
         unawaited(_restartSession());
       }
@@ -6366,13 +6367,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
   }
 
-  /// Lets the user pick one of this agent's stored sessions and loads it
-  /// into this chat, keeping the same agent process and window.
-  Future<void> _resumeStoredSession() async {
+  /// Loads a stored session in this window, asking the user to choose if
+  /// they didn't give an ID or name, or if several names match.
+  Future<void> _resumeStoredSession({String target = ''}) async {
     if (_sessionChanging) return;
     final manager = ref.read(acpSessionManagerProvider);
-    final session = manager.state.byKeyValue(_key.value);
+    final original = _key;
+    final session = manager.state.byKeyValue(original.value);
     if (session == null) return;
+    if (target.isNotEmpty && target == original.acpSessionId) {
+      _showSnack('This session is already open.');
+      return;
+    }
     final tool = builtinNativeAcpProvidersByTool().entries
         .where((entry) => entry.value == _key.providerId)
         .map((entry) => entry.key)
@@ -6400,39 +6406,51 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                   toolName: toolName,
                 ),
     );
-    final selected = await showAiSessionPickerDialog(
-      context: context,
-      toolName: toolName,
-      tool: tool,
-      title: 'Resume $toolName session',
-      currentSessionId: _key.acpSessionId,
-      supportsArchive: pickerConfig.supportsArchive,
-      querySessionStatus: pickerConfig.querySessionStatus,
-      loadSessions: pickerConfig.loadSessions,
-      loadSessionsWithArchiveFilter: pickerConfig.loadSessionsWithArchiveFilter,
-      onArchiveSession: pickerConfig.onArchiveSession,
-      onUnarchiveSession: pickerConfig.onUnarchiveSession,
-      canArchiveSession: pickerConfig.canArchiveSession,
-    );
-    if (!mounted || selected == null || _sessionChanging) return;
-    await _loadStoredSession(selected);
-  }
+    ToolSessionInfo? picked;
+    if (target.isEmpty) {
+      picked = await showAiSessionPickerDialog(
+        context: context,
+        toolName: toolName,
+        tool: tool,
+        title: 'Resume $toolName session',
+        currentSessionId: original.acpSessionId,
+        supportsArchive: pickerConfig.supportsArchive,
+        querySessionStatus: pickerConfig.querySessionStatus,
+        loadSessions: pickerConfig.loadSessions,
+        loadSessionsWithArchiveFilter:
+            pickerConfig.loadSessionsWithArchiveFilter,
+        onArchiveSession: pickerConfig.onArchiveSession,
+        onUnarchiveSession: pickerConfig.onUnarchiveSession,
+        canArchiveSession: pickerConfig.canArchiveSession,
+      );
+      if (!mounted || _key != original || picked == null || _sessionChanging) {
+        return;
+      }
+    }
 
-  Future<void> _loadStoredSession(ToolSessionInfo selected) async {
-    final manager = ref.read(acpSessionManagerProvider);
-    final title = selected.summary?.trim();
-    setState(() {
-      _resumingSessionId = selected.sessionId;
-      _resumingSessionTitle = title == null || title.isEmpty
-          ? 'session'
-          : title;
-    });
-    // A prompt sent now would go to the session being replaced.
+    // A prompt sent during lookup or loading would go to the old session.
     _composer.sendingPaused = true;
     AcpSessionLaunchResult result;
     try {
+      if (picked == null) {
+        setState(() => _resumingSessionTitle = 'session');
+      }
+      final selected =
+          picked ?? await _resolveResumeTarget(pickerConfig, toolName, target);
+      if (!mounted || _key != original || selected == null) return;
+      if (selected.sessionId == original.acpSessionId) {
+        _showSnack('This session is already open.');
+        return;
+      }
+      final title = selected.summary?.trim();
+      setState(() {
+        _resumingSessionId = selected.sessionId;
+        _resumingSessionTitle = title == null || title.isEmpty
+            ? 'session'
+            : title;
+      });
       result = await manager.resumeSessionInPlace(
-        _key,
+        original,
         acpSessionId: selected.sessionId,
         cwd: selected.workingDirectory,
         // The picked session's own directories, even when it has none: it
@@ -6472,6 +6490,46 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       case AcpSessionLaunchBlocked():
         break;
     }
+  }
+
+  Future<ToolSessionInfo?> _resolveResumeTarget(
+    AcpResumableSessionPickerConfig picker,
+    String toolName,
+    String target,
+  ) async {
+    final original = _key;
+    List<ToolSessionInfo>? matches;
+    try {
+      matches = await picker.findResumeTargets(target);
+    } on Object {
+      matches = null;
+    }
+    if (!mounted || _key != original) return null;
+    if (matches == null || matches.isEmpty) {
+      // An agent may load an opaque ID even if discovery failed or the
+      // session falls outside its recent list.
+      if (!target.contains(RegExp(r'\s'))) {
+        return ToolSessionInfo(toolName: toolName, sessionId: target);
+      }
+      _showSnack(
+        matches == null
+            ? 'Couldn’t load sessions. Try a session ID or browse with /resume.'
+            : 'No matching session found. Use /resume to browse.',
+      );
+      return null;
+    }
+    if (matches.length == 1) return matches.single;
+    final result = DiscoveredSessionsResult(sessions: matches);
+    return showAiSessionPickerDialog(
+      context: context,
+      toolName: toolName,
+      title: 'Choose a matching session',
+      currentSessionId: original.acpSessionId,
+      querySessionStatus: picker.querySessionStatus,
+      // The entire result is here. Don't offer to fetch another page.
+      initialMaxSessions: matches.length + 1,
+      loadSessions: (_) => Stream.value(result),
+    );
   }
 
   Future<void> _steerQueuedPrompt(
