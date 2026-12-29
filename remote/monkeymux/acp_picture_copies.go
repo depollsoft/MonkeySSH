@@ -15,10 +15,10 @@ import (
 // acpPictureCopyMinBytes is the smallest frame searched for a second copy.
 const acpPictureCopyMinBytes = 16 * 1024
 
-// withoutPictureCopies empties each rawOutput[].source.data of a tool call that
-// is also the data of a picture in the content of the same update, and keeps
-// every other byte of frame, which is valid JSON. Where it cannot be sure of
-// the place, the copy stays.
+// withoutPictureCopies empties the data of each picture in the rawOutput of a
+// tool call that is also the data of a picture in the content of the same
+// update, and keeps every other byte of frame, which is valid JSON. Where it
+// cannot be sure of the place, the copy stays.
 func withoutPictureCopies(frame json.RawMessage) json.RawMessage {
 	if len(frame) < acpPictureCopyMinBytes || !bytes.Contains(frame, []byte(`"base64"`)) {
 		return frame
@@ -29,7 +29,8 @@ func withoutPictureCopies(frame json.RawMessage) json.RawMessage {
 		!slices.Contains([]string{`"tool_call"`, `"tool_call_update"`}, string(update["sessionUpdate"])) {
 		return frame
 	}
-	var content, output []map[string]json.RawMessage
+	var content []map[string]json.RawMessage
+	var output []json.RawMessage
 	if json.Unmarshal(update["content"], &content) != nil || json.Unmarshal(update["rawOutput"], &output) != nil {
 		return frame
 	}
@@ -39,21 +40,35 @@ func withoutPictureCopies(frame json.RawMessage) json.RawMessage {
 			shown[string(block["data"])] = true
 		}
 	}
-	emptied := update["rawOutput"]
-	for _, block := range output {
-		data := acpFields(block["source"])["data"]
-		if !shown[string(data)] {
-			continue
-		}
-		if at := onlyIndex(emptied, data); at >= 0 {
-			emptied = slices.Concat(emptied[:at], []byte(`""`), emptied[at+len(data):])
-		}
-	}
-	at := onlyIndex(frame, update["rawOutput"])
-	if at < 0 || len(emptied) == len(update["rawOutput"]) {
+	end := onlyIndex(frame, update["rawOutput"])
+	if end < 0 || len(shown) == 0 {
 		return frame
 	}
-	return slices.Concat(frame[:at], emptied, frame[at+len(update["rawOutput"]):])
+	var parts [][]byte
+	kept := 0
+	for _, raw := range output {
+		// Only commas and spaces lie between two blocks, so the next match is
+		// this block.
+		next := bytes.Index(frame[end:], raw)
+		if next < 0 {
+			return frame
+		}
+		start := end + next
+		end = start + len(raw)
+		block := acpFields(raw)
+		source := acpFields(block["source"])
+		if string(block["type"]) != `"image"` || string(source["type"]) != `"base64"` || !shown[string(source["data"])] {
+			continue
+		}
+		if at := onlyIndex(raw, source["data"]); at >= 0 {
+			parts = append(parts, frame[kept:start+at], []byte(`""`))
+			kept = start + at + len(source["data"])
+		}
+	}
+	if len(parts) == 0 {
+		return frame
+	}
+	return slices.Concat(append(parts, frame[kept:])...)
 }
 
 // onlyIndex returns where part is in data, or -1 if it is not there or there

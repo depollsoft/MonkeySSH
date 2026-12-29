@@ -50,22 +50,29 @@ func TestWithoutPictureCopies(t *testing.T) {
 	a, b := strings.Repeat("QUJD", 5000), strings.Repeat("REVG", 5000)
 	quoted, _ := json.Marshal(claudePictureOutput(a))
 	text := fmt.Sprintf(`{"type":"text","text":%s}`, quoted)
-	inContent := func(block string) string { return `{"type":"content","content":` + block + `}` }
-	seen := `{"type":"image","annotations":{"audience":["assistant"]}, "source" : {"media_type":"image/png","data":"%s","type":"base64"}}`
+	// <a> and <b> are where the copies go.
 	for name, update := range map[string]string{
-		"alone":            claudePictureUpdate(claudePictureContent(a), claudePictureOutput("%s")),
-		"beside text":      claudePictureUpdate(inContent(text)+", "+claudePictureContent(a), text+" , "+claudePictureOutput("%s")+","+text),
-		"with annotations": claudePictureUpdate(claudePictureContent(a), seen),
-		"two pictures":     claudePictureUpdate(claudePictureContent(a)+","+claudePictureContent(b), claudePictureOutput("%s")+","+claudePictureOutput("%s")),
-		"one without twin": claudePictureUpdate(claudePictureContent(a), claudePictureOutput(b)+","+claudePictureOutput("%s")),
+		"alone": claudePictureUpdate(claudePictureContent(a), claudePictureOutput("<a>")),
+		"beside text": claudePictureUpdate(`{"type":"content","content":`+text+`}, `+claudePictureContent(a),
+			text+" , "+claudePictureOutput("<a>")+","+text),
+		"with annotations": claudePictureUpdate(claudePictureContent(a),
+			`{"type":"image","annotations":{"audience":["assistant"]}, "source" : {"media_type":"image/png","data":"<a>","type":"base64"}}`),
+		"two pictures": claudePictureUpdate(claudePictureContent(a)+","+claudePictureContent(b),
+			claudePictureOutput("<b>")+","+claudePictureOutput("<a>")),
+		"one without a twin": claudePictureUpdate(claudePictureContent(a),
+			claudePictureOutput(b)+","+claudePictureOutput("<a>")),
+		"twice, after one in another block": claudePictureUpdate(claudePictureContent(a),
+			`{"type":"tool_result","content":`+claudePictureOutput(a)+`},`+claudePictureOutput("<a>")+","+claudePictureOutput("<a>")),
+		"beside a file with the same data": claudePictureUpdate(claudePictureContent(a),
+			strings.Replace(claudePictureOutput(a), "image", "document", 1)+","+claudePictureOutput("<a>")),
 		"new tool call": historyTestUpdate("root", "tool_call",
-			`"content":[`+claudePictureContent(a)+`],"_meta":{"rawOutput":[]},"rawOutput":[ `+claudePictureOutput("%s")+` ]`),
+			`"content":[`+claudePictureContent(a)+`],"_meta":{"rawOutput":[]},"rawOutput":[ `+claudePictureOutput("<a>")+` ]`),
 		"last of two outputs": historyTestUpdate("root", "tool_call_update",
-			`"rawOutput":[`+claudePictureOutput(a)+`,1],"content":[`+claudePictureContent(a)+`],"rawOutput":[`+claudePictureOutput("%s")+`]`),
+			`"rawOutput":[`+claudePictureOutput(a)+`,1],"content":[`+claudePictureContent(a)+`],"rawOutput":[`+claudePictureOutput("<a>")+`]`),
 	} {
 		t.Run(name, func(t *testing.T) {
-			sent, want := strings.Replace(update, "%s", a, 1), strings.Replace(update, "%s", "", 1)
-			sent, want = strings.Replace(sent, "%s", b, 1), strings.Replace(want, "%s", "", 1)
+			sent := strings.NewReplacer("<a>", a, "<b>", b).Replace(update)
+			want := strings.NewReplacer("<a>", "", "<b>", "").Replace(update)
 			if got := string(withoutPictureCopies(json.RawMessage(sent))); got != want {
 				t.Fatalf("got %d bytes, want %d of %d", len(got), len(want), len(sent))
 			}
@@ -94,8 +101,13 @@ func TestWithoutPictureCopiesKeepsAnythingElse(t *testing.T) {
 			fmt.Sprintf(`{"type":"content","content":{"type":"text","data":"%s","text":"%s"}}`, a, a), claudePictureOutput(a)),
 		"a file": claudePictureUpdate(claudePictureContent(b),
 			fmt.Sprintf(`{"type":"document","source":{"type":"base64","data":"%s","media_type":"application/pdf"}}`, a)),
-		"escaped otherwise":  claudePictureUpdate(claudePictureContent(a+`/`), claudePictureOutput(a+`\/`)),
-		"twice in rawOutput": claudePictureUpdate(claudePictureContent(a), claudePictureOutput(a)+","+claudePictureOutput(a)),
+		"a file with the same data": claudePictureUpdate(claudePictureContent(a),
+			strings.Replace(claudePictureOutput(a), "image", "document", 1)),
+		"another source": claudePictureUpdate(claudePictureContent(a),
+			strings.Replace(claudePictureOutput(a), `"type":"base64"`, `"type":"text","encoding":"base64"`, 1)),
+		"escaped otherwise": claudePictureUpdate(claudePictureContent(a+`/`), claudePictureOutput(a+`\/`)),
+		"twice in one block": claudePictureUpdate(claudePictureContent(a),
+			strings.Replace(claudePictureOutput(a), `"type":"base64"`, `"type":"base64","data":"`+a+`"`, 1)),
 		"rawOutput twice": historyTestUpdate("root", "tool_call_update",
 			`"rawOutput":[`+claudePictureOutput(a)+`],"rawOutput":[`+claudePictureOutput(a)+`],"content":[`+claudePictureContent(a)+`]`),
 		"content replaced": historyTestUpdate("root", "tool_call_update",
