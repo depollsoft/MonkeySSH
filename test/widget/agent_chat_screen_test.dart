@@ -7385,6 +7385,45 @@ void registerAgentChatScreenTests({required int slice}) {
         .widget<AcpPromptRail>(find.byType(AcpPromptRail))
         .onSelected(stop);
 
+    testWidgets('goes to another agent with what was not loaded', (
+      tester,
+    ) async {
+      start();
+      manager = _PagingAcpSessionManager(host, [
+        state().sessions.single.copyWith(
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              currentValue: 'sonnet',
+              category: 'model',
+              options: [AcpConfigValue(value: 'sonnet', name: 'Sonnet')],
+            ),
+          ],
+        ),
+      ]);
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: FakeHistoryHost.key,
+          overrides: _handoffOverrides(manager, _handoffAgents),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _openComposer(tester);
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Codex'));
+      await tester.pumpAndSettle();
+
+      final note = manager.handOffPendingContexts.single!.note;
+      for (var turn = 0; turn < 90; turn++) {
+        expect(note, contains('User:\nPrompt $turn\n'));
+        expect(note, contains('Claude Code:\nAnswer $turn\n'));
+      }
+    });
+
     testWidgets('has all its prompts on the rail', (tester) async {
       start();
       await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));

@@ -343,6 +343,9 @@ MCP task delegation only).
    The conversation context carries forward into the next real agent chat.
 8. A chat nobody has written in yet hands off cleanly too: the new agent opens
    empty with no handoff context banner.
+9. Restart the app and open a chat of several hundred messages, so that only its
+   end is loaded, then hand it off without scrolling up. The new agent also
+   knows about messages from before those on screen, and how the chat began.
 
 ## Audio
 

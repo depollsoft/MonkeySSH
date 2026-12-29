@@ -257,6 +257,67 @@ void main() {
       expect(handoff.note, isNot(contains('User message 3')));
     });
 
+    test('says where messages are missing, however little it has room for', () {
+      AcpTimeline timeline(List<String> prompts) {
+        final builder = AcpTimelineBuilder();
+        for (final (index, text) in prompts.indexed) {
+          builder.apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'u$index',
+              'content': {'type': 'text', 'text': text},
+            }),
+          );
+        }
+        return builder.snapshot();
+      }
+
+      List<String> itemsOf(AcpTimeline timeline, {int budgetBytes = 1200}) => [
+        for (final item in acpHandoffTranscript(
+          parseAcpHandoffContextBlocks([
+            AcpTextContent(
+              buildAcpHandoffContext(
+                timeline: timeline,
+                sourceAgentLabel: 'Claude Code',
+                missingBefore: timeline.entries[1].order,
+                budgetBytes: budgetBytes,
+              )!.note,
+            ),
+          ])!,
+        ).items)
+          if (item.who == 'User') item.body else item.who,
+      ];
+
+      expect(itemsOf(timeline(['One', 'Two', 'Three'])), [
+        'One',
+        'Missing messages',
+        'Two',
+        'Three',
+      ]);
+      expect(
+        itemsOf(timeline(['One', for (var i = 0; i < 50; i++) 'x' * 100])),
+        containsAllInOrder(['One', 'Missing messages', 'x' * 100]),
+      );
+      // Nothing from before is missing in a chat that started over.
+      expect(itemsOf(timeline(['One', 'Two', '/clear', 'Three'])), ['Three']);
+
+      final empty = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_thought_chunk',
+            'content': {'type': 'text', 'text': 'Hm'},
+          }),
+        );
+      expect(
+        buildAcpHandoffContext(
+          timeline: empty.snapshot(),
+          sourceAgentLabel: 'Claude Code',
+          missingBefore: 0,
+        ),
+        isNull,
+      );
+    });
+
     test('flattens large prior handoffs into separately budgeted items on multi-hop switch', () {
       final firstTimeline = AcpTimelineBuilder();
       for (var i = 1; i <= 5; i++) {

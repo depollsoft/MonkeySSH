@@ -620,6 +620,13 @@ final _handoffOmittedLinePattern = RegExp(
 // A label may itself hold a colon, as in the model name `llama3:8b`.
 final _handoffItemHeaderPattern = RegExp(r'(?:^|\n\n)#\d+ · ([^\n]+):\n');
 
+/// Stands where messages are missing that could not be read.
+const _missingMessages = AcpHandoffItem(
+  kind: AcpHandoffItemKind.priorContext,
+  who: 'Missing messages',
+  body: 'The chat has more messages here. They are not in this note.',
+);
+
 AcpHandoffItemKind _handoffItemKindForWho(String who) {
   if (who == 'User') return AcpHandoffItemKind.user;
   if (who.endsWith(' ran a command')) return AcpHandoffItemKind.command;
@@ -628,6 +635,7 @@ AcpHandoffItemKind _handoffItemKindForWho(String who) {
     return AcpHandoffItemKind.files;
   }
   if (who.endsWith("'s plan")) return AcpHandoffItemKind.plan;
+  if (who == _missingMessages.who) return AcpHandoffItemKind.priorContext;
   return AcpHandoffItemKind.agent;
 }
 
@@ -707,6 +715,9 @@ List<AcpHandoffItem> _flattenPriorHandoffItems(
 /// skipped so cleared context is never resurrected. Returns [previousHandoff]
 /// unchanged when [timeline] has no recorded turns yet (and was not reset), or
 /// `null` when there is no conversation context to carry over.
+///
+/// When [timeline] lacks messages before the entry with the order
+/// [missingBefore], the note says so in that place.
 AcpPendingHandoffContext? buildAcpHandoffContext({
   required AcpTimeline timeline,
   required String sourceAgentLabel,
@@ -714,6 +725,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
   List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
   AcpPendingHandoffContext? previousHandoff,
   int? resetAfterOrder,
+  int? missingBefore,
   int budgetBytes = kAcpHandoffContextBudgetBytes,
 }) {
   final cleanAgent = sourceAgentLabel.trim().isEmpty
@@ -731,9 +743,14 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
   var sawDeliveredHandoff = false;
   var sawReset = resetAfterOrder != null;
   var awaitingPostResetTurn = false;
+  var toldMissing = missingBefore == null;
 
   for (final entry in timeline.entries) {
     if (resetAfterOrder != null && entry.order <= resetAfterOrder) continue;
+    if (toldMissing case false when entry.order >= missingBefore!) {
+      toldMissing = true;
+      items.add(_missingMessages);
+    }
     if (entry is AcpMessageEntry) {
       if (entry.queued || entry.parentToolCallId != null) continue;
       switch (entry.role) {
@@ -876,6 +893,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
     }
   }
 
+  if (items.length == 1) items.remove(_missingMessages);
+
   if (plan.isNotEmpty && (!sawReset || items.isNotEmpty)) {
     final planLines = [
       for (final entry in plan)
@@ -954,8 +973,9 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
     return -1;
   }
 
-  // Prioritize the latest user message, latest agent answer, first user
-  // message, then the newest of everything else.
+  // Prioritize the word of missing messages, the latest user message, latest
+  // agent answer, first user message, then the newest of everything else.
+  take(items.indexOf(_missingMessages));
   take(lastOf(AcpHandoffItemKind.user));
   take(lastOf(AcpHandoffItemKind.agent));
   take(items.indexWhere((item) => item.kind == AcpHandoffItemKind.user));
