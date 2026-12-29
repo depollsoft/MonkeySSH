@@ -1065,6 +1065,8 @@ void registerPresentationScreensSftpBatchPoolTests() {
 
     group('into a folder that its group can write to', () {
       const u = 'u:x:1000:1000::/home/u:/bin/sh';
+      // With its comment, this makes a list of 256 KB, one byte too long.
+      final full = 'u:x:1000:\n#${'\ng:x:1:' * 37446}';
       SftpFileAttrs folder(int mode, {int user = 1000, int group = 1000}) =>
           SftpFileAttrs(
             mode: SftpFileMode.value(0x4000 | mode),
@@ -1150,6 +1152,39 @@ void registerPresentationScreensSftpBatchPoolTests() {
         expect(await owner(sftp, '/to/sub'), 1000);
       });
 
+      test('the lists have the usual system accounts', () async {
+        final sftp = server(
+          passwd:
+              'root:x:0:0:root:/root:/bin/bash\n'
+              'nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n'
+              '_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n'
+              'systemd-network:!*:998:998:Network Management:/:/sbin/nologin\n'
+              'Debian-exim:x:101:103::/var/spool/exim4:/usr/sbin/nologin\n'
+              'pc\$:x:1001:1001:A computer:/dev/null:/bin/false\n'
+              'first.last@example.com:x:1002:1002::/:\n'
+              'u:x:1000:1000:J\xc3\xbcrgen,Room 1,,:/home/u:/bin/zsh\n',
+          group:
+              'root:x:0:\n'
+              'sudo:x:27:u,first.last@example.com\n'
+              'systemd-journal:!*:999:\n'
+              'sync:*:4:\n\n'
+              'nogroup:x:65534:\n'
+              'u:x:1000:u',
+          nsswitch:
+              '#\tThe order matters.\n\n'
+              'passwd:         files systemd\n'
+              'group:          files systemd \n'
+              'hosts:  mymachines resolve [!UNAVAIL=return] files dns\n'
+              'netgroup:       nis',
+        );
+        expect(await owner(sftp), 1000);
+      });
+
+      test('a list of just under 256 KB is read', () async {
+        final sftp = server(group: full.replaceFirst('#', ''));
+        expect(await owner(sftp), 1000);
+      });
+
       final others = {
         'another account has it as its main group': server(
           passwd: '$u\nv:x:1001:1000::/home/v:/bin/sh',
@@ -1203,8 +1238,50 @@ void registerPresentationScreensSftpBatchPoolTests() {
         'the sources cannot be read': server(nsswitch: null),
         'the sources are not named': server(nsswitch: 'hosts: files dns'),
         'a list makes no sense': server(group: 'u:x:1000:\nu'),
-        'a list is too long to read': server(
-          group: 'u:x:1000:\n${':::\n' * 70000}w:x:1000:v',
+        'a list is too long to read': server(group: '$full\nw:x:1000:v'),
+        'a list is just as long as may be read': server(group: full),
+        'a list ends within a line': server()
+          ..host.writeFile('/etc/group', 'u:x:1000:'.codeUnits),
+        // Systems end the name of a member there, and see `v`.
+        'a zero byte hides another member': server(
+          passwd:
+              '$u\nv:x:1001:2000::/:/bin/sh\n'
+              'v\x00w:x:1000:2000::/:/bin/sh',
+          group: 'u:x:1000:u,v\x00w',
+        ),
+        // Systems end a line there, and see the number 1000.
+        'the accounts have a zero byte': server(
+          passwd: '$u\nv:x:1001:1000\x00:/:/bin/sh',
+        ),
+        'the groups have a zero byte': server(group: 'u:x:1000:\nv:x:1\x00:'),
+        'the sources have a zero byte': server(
+          nsswitch: 'passwd: files\ngroup: files\ninitgroups\x00: files',
+        ),
+        'a comment about an account has a zero byte': server(
+          passwd: 'u:x:1000:1000:U\x00:/home/u:/bin/sh',
+        ),
+        // Only a line feed ends a line.
+        'a carriage return hides another member': server(
+          group: 'u:x:1000:\r#,v',
+        ),
+        'a number has a control character': server(
+          passwd: '$u\nv:x:1001:1000\x01::/:/bin/sh',
+        ),
+        // Some systems keep only the lower 32 bits, which are 1000.
+        'a number is too large': server(
+          passwd: '$u\nv:x:1001:${0x100000000 + 1000}::/:/bin/sh',
+        ),
+        for (final number in ['0x3e8', '+1000', ' 1000', '1000 ', '01000'])
+          'a number is written as "$number"': server(
+            passwd: '$u\nv:x:$number:2000::/:/bin/sh',
+            group: 'u:x:1000:v',
+          ),
+        // Systems also take a space for the colon.
+        'the sources have no colon': server(
+          nsswitch: 'passwd: files\ngroup: files\ninitgroups sss',
+        ),
+        'others can join it with a password': server(
+          group: r'u:$6$salt$hash:1000:',
         ),
         'everybody can write to it': server(to: folder(0x1FF)),
         'everybody can write to it, but remove only their own': server(

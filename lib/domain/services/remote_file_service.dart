@@ -183,18 +183,29 @@ Future<bool> _isAloneInGroup(
 }) async {
   // The group of `nobody`, whom systemd knows without any list.
   if (gid == 65534) return false;
+  // Null stands for anything unclear. Systems read odd lines in their own ways:
+  // they end a name at a zero byte, skip spaces or cut large numbers short. So
+  // each line must have the plain form that leaves no doubt.
   const maxBytes = 256 * 1024;
-  Future<List<List<String>>> read(String path) async {
+  const name = r'[A-Za-z0-9_][A-Za-z0-9_.@$-]*';
+  const number = r'0|[1-9]\d{0,8}';
+  Future<List<RegExpMatch>?> read(String path, String form) async {
     final file = await sftp.open(path);
     try {
       final bytes = await file.readBytes(length: maxBytes);
-      return [
-        if (bytes.length < maxBytes)
-          // Unlike UTF-8, this keeps any two names apart.
-          for (final line in const LineSplitter().convert(latin1.decode(bytes)))
-            if (line.trim().isNotEmpty && !line.startsWith('#'))
-              line.split(':'),
+      // Unlike UTF-8, this takes any bytes. Real names can be in any encoding.
+      final text = latin1.decode(bytes);
+      if (bytes.length >= maxBytes ||
+          !text.endsWith('\n') ||
+          text.contains(RegExp(r'[\x00-\x08\x0B-\x1F\x7F]'))) {
+        return null;
+      }
+      final plain = RegExp('^$form\$');
+      final lines = [
+        for (final line in text.split('\n'))
+          if (line.isNotEmpty && !line.startsWith('#')) plain.firstMatch(line),
       ];
+      return lines.contains(null) ? null : lines.nonNulls.toList();
     } finally {
       unawaited(file.close().then<void>((_) {}, onError: (_) {}));
     }
@@ -212,29 +223,32 @@ Future<bool> _isAloneInGroup(
     'io.systemd.NameServiceSwitch',
     'io.systemd.NamespaceResource',
   };
-  Future<List<List<String>>> find(String path) async => [
-    if (await RemoteFileService.exists(sftp, path)) [path],
-  ];
-  Future<List<List<String>>> findServices(String path) async {
+  Future<List<RegExpMatch>?> find(String path) async =>
+      await RemoteFileService.exists(sftp, path) ? null : const [];
+  Future<List<RegExpMatch>?> findServices(String path) async {
     try {
-      return [
-        for (final entry in await sftp.listdir(path))
-          if (!services.contains(entry.filename)) [entry.filename],
-      ];
+      final entries = await sftp.listdir(path);
+      return entries.every((entry) => services.contains(entry.filename))
+          ? const []
+          : null;
     } on SftpStatusError catch (error) {
       if (error.code == SftpStatusCode.noSuchFile) return const [];
       rethrow;
     }
   }
 
-  final List<List<List<String>>> lists;
+  final List<List<RegExpMatch>?> lists;
   try {
     lists = await SftpClient.withRequestTimeout(
       _uploadReplyLimit,
       () => Future.wait([
-        read('/etc/passwd'),
-        read('/etc/group'),
-        read('/etc/nsswitch.conf'),
+        read(
+          '/etc/passwd',
+          '($name):[^:]*:($number):($number):[^:]*:[^:]*:[^:]*',
+        ),
+        // With a password in the second field, others could join the group.
+        read('/etc/group', '($name):[x*!]*:($number):((?:$name(?:,$name)*)?)'),
+        read('/etc/nsswitch.conf', r'([a-z_]+):([\t -~]*)'),
         find('/etc/userdb'),
         find('/run/userdb'),
         find('/run/host/userdb'),
@@ -248,40 +262,34 @@ Future<bool> _isAloneInGroup(
   } on TimeoutException {
     return false;
   }
-  final [accounts, groups, sources, ...more] = lists;
-  if (more.any((found) => found.isNotEmpty)) return false;
-  // A directory service could put others in the group, and `+` includes one.
+  if (lists.contains(null)) return false;
+  final [accounts, groups, sources, ...] = lists.nonNulls.toList();
+  // A directory service could put others in the group.
   final lookups = sources.where(
-    (fields) =>
-        const {'passwd', 'group', 'initgroups'}.contains(fields.first.trim()),
+    (line) => const {'passwd', 'group', 'initgroups'}.contains(line[1]),
   );
-  if (!{for (final fields in lookups) fields.first.trim()}
+  if (!{for (final line in lookups) line[1]}
           .containsAll(const {'passwd', 'group'}) ||
       !lookups
-          .expand(
-            (fields) => fields.skip(1).join(':').trim().split(RegExp(r'\s+')),
-          )
-          .every(const {'files', 'systemd'}.contains) ||
-      accounts
-          .followedBy(groups)
-          .any((fields) => fields.length < 4 || fields.first.startsWith('+'))) {
+          .expand((line) => line[2]!.trim().split(RegExp(r'\s+')))
+          .every(const {'files', 'systemd'}.contains)) {
     return false;
   }
   final own = {
     for (final account in accounts)
-      if (int.tryParse(account[2]) == uid) account.first,
+      if (account[2] == '$uid') account[1],
   };
   // A name that is listed twice can also belong to another account.
   for (final account in accounts) {
-    if (int.tryParse(account[2]) != uid) own.remove(account.first);
+    if (account[2] != '$uid') own.remove(account[1]);
   }
-  final entries = groups.where((group) => int.tryParse(group[2]) == gid);
+  final entries = groups.where((group) => group[2] == '$gid');
   final members = {
     for (final account in accounts)
-      if (int.tryParse(account[3]) == gid) account.first,
+      if (account[3] == '$gid') account[1],
     for (final group in entries)
-      for (final name in group[3].split(','))
-        if (name.isNotEmpty) name,
+      for (final member in group[3]!.split(','))
+        if (member.isNotEmpty) member,
   };
   return entries.isNotEmpty && members.isNotEmpty && own.containsAll(members);
 }
