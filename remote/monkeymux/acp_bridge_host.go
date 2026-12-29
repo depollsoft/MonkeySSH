@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,10 +36,10 @@ const (
 )
 
 var (
-	// acpHostQuietPeriod is how long a session with a client attached must
-	// have had no turn or session setup in flight before the bridge prompts
-	// it. A client sends its own queued prompt the moment a turn ends; the
-	// pause lets that go first.
+	// acpHostQuietPeriod is how long a session must have had no turn or
+	// session setup in flight before the bridge prompts it, while a client
+	// that keeps its own queue is attached. Such a client sends its queued
+	// prompt the moment a turn ends; the pause lets that go first.
 	acpHostQuietPeriod = 750 * time.Millisecond
 	acpHostIdlePoll    = 100 * time.Millisecond
 	// acpHostExitGrace is how long a request waits for an answer the
@@ -422,6 +423,41 @@ func (b *acpBridge) hostSessionBusyLocked(sessionID string) bool {
 		len(b.sessionSetupRequests) > 0
 }
 
+// hostPromptWaitsLocked reports whether a prompt of the bridge's own has to
+// wait: sessionID is busy, or the user has a prompt in its queue, which goes
+// first. One that is being edited, or that the agent did not take, holds
+// nothing up.
+func (b *acpBridge) hostPromptWaitsLocked(sessionID string) bool {
+	queue := b.queues[sessionID]
+	return b.hostSessionBusyLocked(sessionID) ||
+		queue != nil && queue.sending && len(queue.prompts) > 0 && queue.prompts[0].heldBy == ""
+}
+
+// clientKeepsQueueLocked reports whether a client is attached that does not
+// queue in the bridge. It sends from its own queue the moment a turn ends.
+func (b *acpBridge) clientKeepsQueueLocked() bool {
+	for _, client := range b.clients {
+		if !client.sharedQueue {
+			return true
+		}
+	}
+	return false
+}
+
+// countWaitingPrompt counts a prompt the bridge has taken but not sent yet as
+// work, so that an agent that waits for the chat does not find it idle. The
+// function it returns ends that, and may be called more than once.
+func (b *acpBridge) countWaitingPrompt() func() {
+	b.mu.Lock()
+	b.waitingPrompts++
+	b.mu.Unlock()
+	return sync.OnceFunc(func() {
+		b.mu.Lock()
+		b.waitingPrompts--
+		b.mu.Unlock()
+	})
+}
+
 func (b *acpBridge) hostPromptSlot(sessionID string) chan struct{} {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -469,8 +505,9 @@ func (b *acpBridge) acquireHostPromptSlot(
 }
 
 // waitHostIdle waits until the bridge may prompt sessionID: no prompt of that
-// session and no session setup is in flight, and with a client attached that
-// has been so for acpHostQuietPeriod.
+// session and no session setup is in flight, no prompt of the user is next in
+// its queue, and with a client attached that keeps its own queue that has been
+// so for acpHostQuietPeriod.
 func (b *acpBridge) waitHostIdle(ctx context.Context, sessionID string) error {
 	return b.waitHostIdleWithGate(ctx, sessionID, nil)
 }
@@ -489,15 +526,15 @@ func (b *acpBridge) waitHostIdleWithGate(
 		}
 		b.mu.Lock()
 		running := b.state == "running"
-		busy := b.hostSessionBusyLocked(sessionID)
-		attached := len(b.clients) > 0
+		busy := b.hostPromptWaitsLocked(sessionID)
+		quiet := b.clientKeepsQueueLocked()
 		b.mu.Unlock()
 		switch {
 		case !running:
 			return errAcpHostProviderGone
 		case busy:
 			idleSince = time.Time{}
-		case !attached:
+		case !quiet:
 			return nil
 		case idleSince.IsZero():
 			idleSince = time.Now()
@@ -1004,7 +1041,7 @@ func (b *acpBridge) hostPromptWithDispatchContext(
 			b.mu.Unlock()
 			return acpHostTurnResult{}, errAcpHostProviderGone
 		}
-		if b.hostSessionBusyLocked(sessionID) {
+		if b.hostPromptWaitsLocked(sessionID) {
 			b.mu.Unlock()
 			continue
 		}
