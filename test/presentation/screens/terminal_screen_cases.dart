@@ -34161,7 +34161,7 @@ void registerTerminalScreenTests({
         expect(scrolledTerminalView.inlineUnderlines, [initialUnderline]);
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
-      testWidgets('path underlines follow a resize without new output', (
+      testWidgets('path underlines follow a resize in the same frame', (
         tester,
       ) async {
         addTearDown(tester.view.reset);
@@ -34189,8 +34189,11 @@ void registerTerminalScreenTests({
 
         final columns = terminal.viewWidth;
         final size = tester.view.physicalSize;
+        // Output that came just before must not delay them.
+        terminal.write(' and then');
+        await tester.pump();
         tester.view.physicalSize = Size(size.width / 2, size.height);
-        await _settle(tester);
+        await tester.pump();
         expect(terminal.viewWidth, lessThan(columns));
         expect(underlined(), ['~/Code/flutty']);
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
