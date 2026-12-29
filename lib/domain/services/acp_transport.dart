@@ -89,8 +89,11 @@ abstract interface class AcpResendingTransport implements AcpTransport {
 
 /// The requests of one connection that have no answer yet.
 abstract interface class AcpOpenRequests {
+  /// Whether [requestId] still waits for its answer.
+  bool isWaiting(Object requestId);
+
   /// Whether [requestId] still waits for its answer, and the one who made it
-  /// still wants it sent.
+  /// still wants it sent although a break in the network took it.
   bool maySendAgain(Object requestId);
 
   /// Ends [requestId], which gets no answer: a break in the network took it.

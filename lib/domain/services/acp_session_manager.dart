@@ -16738,6 +16738,7 @@ class _SessionController {
         final result = await steerAttachment.client.steer(
           sessionId: sessionId,
           content: queued.content,
+          maySendAgain: () => _maySendAgain(queued),
           onSent: () => sent = true,
         );
         outcome = result.outcome;

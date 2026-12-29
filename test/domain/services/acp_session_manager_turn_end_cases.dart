@@ -108,6 +108,8 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
     late _Connector connector;
     late AcpSessionManager manager;
     late List<Object> promptIds;
+    // Those of the input for a running turn, which the agent takes if set.
+    List<Object>? steerIds;
     var turnsInFlight = 0;
     var statusReadsFail = false;
     var protocolVersion = 1;
@@ -140,6 +142,7 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       duringSetup = null;
       onLoad = null;
       promptIds = [];
+      steerIds = null;
       connector = _Connector(
         metadataBuilder: (bridgeId) {
           if (statusReadsFail) throw StateError('connection lost');
@@ -161,6 +164,22 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
                   },
                 });
                 return true;
+              }
+              if (steerIds case final ids?) {
+                if (method == 'initialize') {
+                  wire.reply(id, const {
+                    'protocolVersion': 1,
+                    'agentCapabilities': {'loadSession': true},
+                    '_meta': {
+                      'steering': {'supported': true},
+                    },
+                  });
+                  return true;
+                }
+                if (method == '_session/steering') {
+                  ids.add(id);
+                  return true;
+                }
               }
               if (method == 'session/load') onLoad?.call(wire);
               if (method != 'session/prompt') return false;
@@ -767,6 +786,38 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
         });
       });
     }
+
+    test('input for a running turn that a break in the network took does not '
+        'go out once the user stopped the turn', () async {
+      final steers = steerIds = [];
+      final key = await start(providerId: AcpBuiltinProviderIds.codex);
+      final turn = manager.prompt(key, const [AcpTextContent('one')]);
+      final queued = manager.prompt(key, const [AcpTextContent('two')]);
+      await _pump();
+      final steering = manager.steerQueuedPrompt(
+        key,
+        manager.state
+            .byKeyValue(key.value)!
+            .timeline
+            .queuedPrompts
+            .single
+            .messageId!,
+      );
+      await _pump();
+      final link = (wireOf(key) as _BreakingLink).openRequests;
+      expect(link.maySendAgain(steers.single), isTrue);
+      await manager.cancelPrompt(key);
+      expect(link.maySendAgain(steers.single), isFalse);
+      link.lost(steers.single, maybeDelivered: false);
+      // It waits for its own turn again.
+      expect(await steering, AcpSteeringOutcome.declined);
+      wireOf(key).reply(promptIds.single, const {'stopReason': 'cancelled'});
+      await turn;
+      await _pump();
+      wireOf(key).reply(promptIds.last, _endTurn);
+      expect((await queued).stopReason, AcpStopReason.endTurn);
+      expect(promptIds, hasLength(2));
+    });
 
     test('a turn that ends while a reattach sets up ends as soon as that is '
         'done', () async {

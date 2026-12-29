@@ -5,6 +5,7 @@ import '../models/acp_peer.dart';
 import 'acp_json_rpc_connection.dart' show acpCancelRequestMethod;
 
 const _promptMethod = 'session/prompt';
+const _steerMethod = '_session/steering';
 const _cancelMethod = 'session/cancel';
 
 /// One input frame for a MonkeyMux bridge, with what its message is about.
@@ -79,8 +80,8 @@ final class MonkeyMuxAcpInputFrame {
   bool get dependsOnTurn =>
       isCancel ||
       method == _promptMethod ||
-      method == 'session/rewind' ||
-      method == '_session/steering';
+      method == _steerMethod ||
+      method == 'session/rewind';
 
   /// The session and JSON-RPC request id of the prompt this carries, if any.
   ({String sessionId, Object requestId})? get prompt =>
@@ -170,7 +171,6 @@ final class MonkeyMuxAcpInputLog {
     String? endedSession,
   }) {
     final method = message['method'];
-    if (method == 'session/update') return;
     void outdate(bool Function(MonkeyMuxAcpInputFrame frame) concerns) {
       for (final frame in _written.followedBy(_untaken).followedBy(waiting)) {
         if (concerns(frame)) frame.outdated = true;
@@ -193,6 +193,13 @@ final class MonkeyMuxAcpInputLog {
                 frame.isCancel &&
                 (endedSession == null || frame.sessionId == endedSession),
           );
+        }
+      case 'session/update':
+        // The end of a turn whose prompt was answered as soon as it was taken.
+        if (params case {
+          'update': {'sessionUpdate': 'state_update', 'state': 'idle'},
+        }) {
+          outdate((frame) => frame.isCancel && frame.sessionId == session);
         }
       case kAcpPeerPromptMethod:
         // Someone else's turn begins, or a queued message's. A prompt written
@@ -223,12 +230,14 @@ final class MonkeyMuxAcpInputLog {
   /// did not take that still mean the same, then the [waiting] ones, which were
   /// never written.
   ///
-  /// [stillWanted] tells whether a request still waits for its answer and may
-  /// be sent. [hasOpenTurn] tells whether the bridge has a prompt of a session
-  /// that is not answered. [onDropped] gets each request that is not sent.
+  /// [isWaiting] tells whether a request still waits for its answer, and
+  /// [maySendAgain] whether one that was lost may go out as well.
+  /// [hasOpenTurn] tells whether a turn of a session runs that the bridge
+  /// knows. [onDropped] gets each request that is not sent.
   List<MonkeyMuxAcpInputFrame> release(
     Iterable<MonkeyMuxAcpInputFrame> waiting, {
-    required bool Function(Object requestId) stillWanted,
+    required bool Function(Object requestId) isWaiting,
+    required bool Function(Object requestId) maySendAgain,
     required bool Function(String sessionId) hasOpenTurn,
     required void Function(Object requestId) onDropped,
   }) {
@@ -247,12 +256,23 @@ final class MonkeyMuxAcpInputLog {
         continue;
       }
       // One that was never written still waits for its first try.
-      if (!untaken) continue;
-      final stops = frame.prompt == null ? null : laterCancels[frame.sessionId];
-      if (stops != null && !hasOpenTurn(frame.sessionId!)) {
-        dropped.addAll(stops);
+      var isDropped = !isWaiting(frame.id!);
+      if (untaken) {
+        final isPrompt = frame.prompt != null;
+        final stops = isPrompt || frame.method == _steerMethod
+            ? laterCancels[frame.sessionId]
+            : null;
+        // Nothing is left to stop, unless a turn ran before that prompt.
+        if (stops != null && isPrompt && !hasOpenTurn(frame.sessionId!)) {
+          dropped.addAll(stops);
+        }
+        isDropped =
+            isDropped ||
+            stops != null ||
+            frame.outdated ||
+            !maySendAgain(frame.id!);
       }
-      if (stops != null || frame.outdated || !stillWanted(frame.id!)) {
+      if (isDropped) {
         dropped.add(frame);
         droppedRequests.add(frame.id!);
       }

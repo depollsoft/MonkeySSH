@@ -548,6 +548,9 @@ final class AcpJsonRpcConnection implements AcpOpenRequests {
   }
 
   @override
+  bool isWaiting(AcpRequestId requestId) => _pending.containsKey(requestId);
+
+  @override
   bool maySendAgain(AcpRequestId requestId) {
     final pending = _pending[requestId];
     return pending != null && (pending.maySendAgain?.call() ?? true);

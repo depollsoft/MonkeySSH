@@ -985,10 +985,13 @@ final class AcpClient {
   }
 
   /// Offers input to the running turn, leaving idle fallback to the local queue.
+  ///
+  /// [maySendAgain] is asked as in [prompt].
   Future<AcpSteeringResult> steer({
     required String sessionId,
     required List<AcpContentBlock> content,
     required void Function() onSent,
+    bool Function()? maySendAgain,
   }) async {
     _requireCapability(
       '_session/steering',
@@ -1004,6 +1007,7 @@ final class AcpClient {
         },
       },
       onWriteStarted: onSent,
+      maySendAgain: maySendAgain,
     );
     final object = _requireObject(result);
     final reason = AcpJson.string(object, 'reason');

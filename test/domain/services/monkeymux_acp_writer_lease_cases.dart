@@ -265,8 +265,9 @@ final class _CountingBridge {
         replay?.call(channel);
         replay = null;
         channel.send({'type': 'status', 'bridge': _bridge});
-        behindStatus?.call(channel);
+        final behind = behindStatus;
         behindStatus = null;
+        behind?.call(channel);
     }
   }
 
@@ -305,6 +306,13 @@ final class _CountingBridge {
         id: id,
         noTimeout: true,
         params: {'sessionId': session, 'prompt': <Object?>[]},
+      )
+      .then<Object?>((result) => result, onError: (Object error) => error);
+
+  Future<Object?> steer() => connection
+      .request(
+        '_session/steering',
+        params: {'sessionId': 'chat', 'prompt': <Object?>[]},
       )
       .then<Object?>((result) => result, onError: (Object error) => error);
 
@@ -1119,6 +1127,40 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         expect(bridge.got, isEmpty);
       });
 
+      test('nor does input for a running turn, but the stop does', () async {
+        final bridge = await connected();
+        unawaited(bridge.prompt(1));
+        await _settle();
+        bridge.losing = true;
+        final outcome = bridge.steer();
+        await bridge.cancel();
+        await _settle();
+        await bridge.breakLink();
+        expect(_fate(await outcome), _neverArrived);
+        expect(bridge.got, [1, 'session/cancel']);
+      });
+
+      test('a stop still ends a turn whose prompt has its answer', () async {
+        final bridge = await connected();
+        final running = bridge.prompt(1);
+        await _settle();
+        // As an agent of ACP v2 does.
+        bridge
+          ..turns.add('chat')
+          ..output({
+            'id': 1,
+            'result': {'messageId': 'm1'},
+          });
+        await running;
+        bridge.losing = true;
+        final outcome = bridge.prompt(2);
+        await bridge.cancel();
+        await _settle();
+        await bridge.breakLink();
+        expect(_fate(await outcome), _neverArrived);
+        expect(bridge.got, [1, 'session/cancel']);
+      });
+
       test('a request that nobody waits for does not go out', () async {
         final bridge = await connected();
         bridge.losing = true;
@@ -1139,6 +1181,33 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         expect(_fate(await refused), _neverArrived);
         expect(bridge.got, isEmpty);
       });
+
+      test('nor does one from during the break', () async {
+        final bridge = await connected();
+        bridge.losing = true;
+        unawaited(bridge.prompt(1));
+        await _settle();
+        await bridge.breakLink(() async {
+          for (final id in ['late', 'mode']) {
+            bridge.connection
+                // Asked only of what was lost.
+                .request('session/set_mode', id: id, maySendAgain: () => false)
+                .ignore();
+          }
+          await _settle();
+          bridge.connection.cancelRequest('late');
+        });
+        expect(bridge.got, [1, 'session/set_mode']);
+        expect(bridge.messages.last['id'], 'mode');
+      });
+
+      Map<String, Object?> state(String state, {String session = 'chat'}) => {
+        'method': 'session/update',
+        'params': {
+          'sessionId': session,
+          'update': {'sessionUpdate': 'state_update', 'state': state},
+        },
+      };
 
       test('a stop goes out again only while its turn runs', () async {
         for (final (ending, resent) in <(Map<String, Object?>?, bool)>[
@@ -1167,6 +1236,18 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
             },
             true,
           ),
+          // An agent of ACP v2 took the prompt, and its turn runs.
+          (
+            {
+              'id': 1,
+              'result': {'messageId': 'm1'},
+            },
+            true,
+          ),
+          // Such a turn goes on, ends, and ends in another chat.
+          (state('running'), true),
+          (state('idle'), false),
+          (state('idle', session: 'other'), true),
         ]) {
           final bridge = await connected();
           unawaited(bridge.prompt(1));
@@ -1318,6 +1399,38 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         }, to: channel);
         await bridge.breakLink();
         expect(await outcome, {'stopReason': 'end_turn'});
+      });
+
+      test('also when that was asked twice at once', () async {
+        final bridge = await connected(givesCount: false);
+        final outcome = bridge.prompt(1);
+        await _settle();
+        // As the chat does as soon as it is connected again.
+        unawaited(
+          bridge.transport.states
+              .firstWhere(
+                (state) =>
+                    state.status == MonkeyMuxAcpTransportStatus.connected,
+              )
+              .then((_) => bridge.transport.readStatus()),
+        );
+        var answers = 0;
+        void answer(_Channel channel) {
+          answers += 1;
+          if (answers == 1) {
+            bridge.behindStatus = answer;
+          } else {
+            bridge.output({
+              'id': 1,
+              'result': {'stopReason': 'end_turn'},
+            }, to: channel);
+          }
+        }
+
+        bridge.behindStatus = answer;
+        await bridge.breakLink();
+        expect(await outcome, {'stopReason': 'end_turn'});
+        expect(answers, 2);
       });
 
       test('it is handed back when the agent has exited', () async {
