@@ -85,6 +85,9 @@ List<(String, AgentListAnswer?)> _run(
   return answers;
 }
 
+/// The process that answers in [_onRealHost].
+late ProcessExecSession _realHost;
+
 /// Runs [body] on a channel to a real shell, [executable] with [arguments] and
 /// the command line, and checks that the process ends when the channel closes.
 Future<void> _onRealHost(
@@ -103,7 +106,7 @@ Future<void> _onRealHost(
           call.positionalArguments.first as String,
         ], environment: environment);
         hosts.add(process.pid);
-        return ProcessExecSession(process);
+        return _realHost = ProcessExecSession(process);
       });
   final session = _session(client);
   if (windows) {
@@ -495,6 +498,15 @@ void registerDomainServicesAgentListCommandChannelTests() {
           sleep = int.parse(hung!.output);
         });
         await _expectGone(sleep);
+      });
+
+      test('a command asked about just after its end harms no other', () async {
+        await onSh((channel) async {
+          final slow = channel.run('sleep 1; echo slow');
+          expect((await channel.run('echo ok'))?.output, 'ok\n');
+          _realHost.write(utf8.encode('__flutty_send 1 +\n__flutty_end\n'));
+          expect((await slow)?.output, 'slow\n');
+        });
       });
 
       test('a list that is cut off leaves nothing behind', () async {

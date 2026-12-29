@@ -38,7 +38,8 @@ const _maxCommandLineLength = 8000;
 /// A command runs in the login shell, as it does in a channel of its own, and
 /// writes to a file, because others run beside it. The first pipe holds a line
 /// for each command that may still start, the second one for the right to send
-/// an answer. `__flutty_send 3 +` sends what command 3 wrote so far.
+/// an answer. `__flutty_send 3 +` sends what command 3 wrote so far, or nothing
+/// when its answer was sent before.
 ///
 /// When stdin ends, the folder goes, and with it every `__flutty_run` that waits
 /// for a pipe: a line in each pipe wakes them one after another. Commands that
@@ -64,10 +65,13 @@ __flutty_take() {
 }
 __flutty_send() {
   __flutty_take 5
-  __flutty_size=\$((\$(wc -c <"\$__flutty_dir/\$1")))
-  printf '%s %s%s\\n' "\$1" "\$__flutty_size" "\$2"
-  [ "\$__flutty_size" = 0 ] ||
-    dd if="\$__flutty_dir/\$1" bs="\$__flutty_size" count=1
+  if [ -f "\$__flutty_dir/\$1" ]; then
+    __flutty_size=\$((\$(wc -c <"\$__flutty_dir/\$1")))
+    printf '%s %s%s\\n' "\$1" "\$__flutty_size" "\$2"
+    [ "\$__flutty_size" = 0 ] ||
+      dd if="\$__flutty_dir/\$1" bs="\$__flutty_size" count=1
+    [ "\$2" ] || rm "\$__flutty_dir/\$1"
+  fi
   echo >&5
 }
 __flutty_run() {
@@ -75,7 +79,6 @@ __flutty_run() {
   __flutty_take 4
   "\${SHELL:-sh}" -c "\$2" >"\$__flutty_dir/\$1" </dev/null 4>&- 5>&-
   __flutty_send "\$1"
-  rm -f "\$__flutty_dir/\$1"
   echo >&4
 }
 printf '${r'\n' * _parallelCommands}' >&4
