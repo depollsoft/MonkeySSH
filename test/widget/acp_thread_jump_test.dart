@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
@@ -553,6 +554,56 @@ void main() {
         await tester.pumpAndSettle();
         expectAtTop(tester, 'prompt-30');
       }
+    });
+
+    testWidgets('a jump ends at its target while the rest of the chat loads', (
+      tester,
+    ) async {
+      await openLong(tester);
+      await tester.pumpWidget(const SizedBox());
+      final start = entries.indexWhere((entry) => entry.id == 'prompt-40');
+      await open(tester, entries.sublist(0, start));
+      select(tester, 3);
+      for (var end = start; end < entries.length; end += 25) {
+        chat.currentState!.change(
+          () => chat.currentState!.entries = entries.sublist(0, end),
+        );
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      await tester.pumpAndSettle();
+      expectAtTop(tester, 'prompt-3');
+    });
+
+    testWidgets('the arrow keys and a screen reader go on from a jump', (
+      tester,
+    ) async {
+      final semantics = tester.ensureSemantics();
+      await openLong(tester);
+      final rail = find.byKey(const ValueKey('acp-user-prompt-navigation'));
+      final focus = Focus.of(tester.element(rail))..requestFocus();
+      for (final stop in [110, 20, 90]) {
+        select(tester, stop);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.pumpAndSettle();
+        expectAtTop(tester, 'prompt-${stop - 1}');
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        // The next one comes before that jump has ended.
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        expectAtTop(tester, 'prompt-${stop + 1}');
+        expect(focus.hasPrimaryFocus, isTrue);
+        expect([
+          for (final row in find.semantics.byLabel('Your message').evaluate())
+            row.value.split('.').first,
+        ], contains('Prompt ${stop + 1}'));
+        expect(
+          find.semantics.byLabel('Your messages').evaluate().single.value,
+          startsWith('Message ${stop + 2} of '),
+        );
+      }
+      semantics.dispose();
     });
 
     testWidgets('sending ends a jump', (tester) async {
