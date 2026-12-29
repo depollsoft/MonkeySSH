@@ -198,6 +198,9 @@ abstract final class SettingKeys {
   /// on launch after an unexpected close or from the background.
   static const autoReconnectOpenHosts = 'auto_reconnect_open_hosts';
 
+  /// Whether Home's Hosts tab groups hosts and windows by project.
+  static const homeGroupsByProject = 'home_groups_by_project';
+
   /// Device-local list of hosts to reconnect after an unexpected app close.
   static const openHostsRestore = 'open_hosts_restore';
 
@@ -1411,6 +1414,12 @@ final chatEnterSendsNotifierProvider = _booleanSettingsProvider(
 final autoReconnectOpenHostsNotifierProvider = _booleanSettingsProvider(
   SettingKeys.autoReconnectOpenHosts,
   defaultValue: true,
+);
+
+/// Provider for grouping Home's Hosts tab by project.
+final homeGroupsByProjectNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.homeGroupsByProject,
+  defaultValue: false,
 );
 
 /// User preference for covering the app window in the OS app switcher.

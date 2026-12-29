@@ -170,6 +170,26 @@ final connectionProjectProvider = Provider.autoDispose
       );
     });
 
+/// The project or workspace a connection has open, or null while unknown.
+///
+/// A terminal can switch between saved workspaces, so the one it is attached
+/// to wins over the project it was opened for.
+final connectionWorkspaceProvider = Provider.autoDispose.family<String?, int>((
+  ref,
+  id,
+) {
+  final assignment = ref.watch(connectionProjectProvider(id));
+  final attached = ref.watch(
+    activeConnectionProvider(id)
+        .select((c) => (c?.remoteMuxBackend, c?.remoteMuxSessionName?.trim())),
+  );
+  final name = attached.$2 == null || attached.$2!.isEmpty ? null : attached.$2;
+  if (assignment == null) return name;
+  return assignment.backend != null && assignment.backend == attached.$1
+      ? name ?? assignment.project.name
+      : assignment.project.name;
+});
+
 /// Attachments whose workspace is already visible on a newer connection.
 /// The window list and waiting queue must share the owner. A configured
 /// default cannot tell us which workspace is actually open.
