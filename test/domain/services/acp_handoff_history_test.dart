@@ -92,6 +92,24 @@ void main() {
     ]);
   });
 
+  test('nothing is missing if only the first turn was not loaded', () async {
+    final host = FakeHistoryHost(turns: 3);
+    for (final turn in [1, 2]) {
+      host.replaceUpdate(turn * 3 + 2, {
+        'sessionUpdate': 'agent_message_chunk',
+        'messageId': 'answer-$turn',
+        'content': {'type': 'text', 'text': '$turn' * 50000},
+      });
+    }
+    final note = await loadAcpHandoffContext(
+      chat(host, loaded: 2),
+      request: host.request,
+    );
+    expect(host.pageRequests.single, containsPair('from', 0));
+    expect(note!.note, whole(host)!.note);
+    expect(itemsOf(note).first, 'Prompt 0');
+  });
+
   test('a chat that starts with a repeated prompt misses nothing', () async {
     final host = FakeHistoryHost(turns: 3);
     for (final turn in [1, 2]) {

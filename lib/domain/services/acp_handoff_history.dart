@@ -220,7 +220,7 @@ final class _HandoffHistory {
     if (opening == null || opening.from != first.start) return;
     // The list may be too long to have the first prompt of all.
     if (begin == null && !(opening.first && opening.complete)) return;
-    missingBefore = entries.firstOrNull?.order;
+    missingBefore = opening.to < before ? entries.firstOrNull?.order : null;
     entries = _join(opening.timeline.entries, entries);
   }
 
