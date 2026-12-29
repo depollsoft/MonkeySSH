@@ -203,6 +203,9 @@ func (w *muxWindow) applyPiIdentityPayloadLocked(value string) {
 	w.agentTool = "pi"
 	w.agentToolConfirmed = true
 	w.resetWheelGovernorIfInactiveLocked()
+	if s := w.agentIdentityServer; s != nil {
+		s.scheduleWindowSessionWorktreeSyncLocked(w)
+	}
 }
 
 // piSessionEntry is the resumable metadata stored in a primary Pi JSONL file.

@@ -1594,22 +1594,26 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
 
 /// Resolves where Open should land for [item].
 ///
-/// Always opens inside the connected MonkeyMux workspace whose window hosts
-/// [item]'s bridge (whether tracked or untracked), using the same lookup a
-/// notification tap uses. When no live window lookup matches, still opens the
-/// host's terminal route with the native target so the terminal attaches and
-/// selects the MonkeyMux window rather than opening a standalone chat without
-/// the MonkeyMux bar.
-Future<String> resolveWaitingOnYouLocation(
+/// A restored project's first shell needs the same workspace name that
+/// verified the bridge. Without a match, keep the host fallback for a single
+/// workspace, but never let host-wide reuse choose between projects.
+Future<String?> resolveWaitingOnYouLocation(
   WaitingOnYouItem item, {
   required Iterable<SshSession> sessions,
   required Future<List<TmuxWindow>> Function(SshSession, String) listWindows,
 }) async {
+  final workspaces = <String>{};
   final resolved = await resolveAcpNotificationTarget(
     target: item.key,
     sessions: sessions,
-    listWindows: listWindows,
+    includeRestoredProjects: true,
+    listWindows: (session, workspace) {
+      workspaces.add(workspace);
+      return listWindows(session, workspace);
+    },
   );
+  // Saved focus alone can refer to a chat from a different project.
+  if (resolved?.tmuxWindowIndex == null && workspaces.length > 1) return null;
   return resolved == null
       ? item.terminalLocation()
       : item.terminalLocation(

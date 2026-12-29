@@ -143,6 +143,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   bool _disableAgentTmuxStatusBar = false;
   bool _startClisInYoloMode = false;
   bool _autoForwardPorts = false;
+  bool _connectOnLaunch = false;
   HostNotificationPrefs _notificationPrefs = const HostNotificationPrefs();
   HostAgentFeatures _agentFeatures = const HostAgentFeatures();
 
@@ -295,6 +296,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       _disableAgentTmuxStatusBar = preset?.tmuxDisableStatusBar ?? false;
       _startClisInYoloMode = cliLaunchPreferences.startInYoloMode;
       _autoForwardPorts = host.autoForwardPorts;
+      _connectOnLaunch = host.connectOnLaunch;
       _notificationPrefs = HostNotificationPrefs.fromHost(host);
       _agentFeatures = HostAgentFeatures.fromHost(host);
       _portProxyNameController.text = host.portProxyName ?? '';
@@ -414,6 +416,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     disableAgentTmuxStatusBar: _disableAgentTmuxStatusBar,
     startClisInYoloMode: _startClisInYoloMode,
     autoForwardPorts: _autoForwardPorts,
+    connectOnLaunch: _connectOnLaunch,
     notificationPrefs: _notificationPrefs,
     agentFeatures: _agentFeatures,
   );
@@ -762,6 +765,20 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                               ),
                             ),
                           ],
+                        ),
+                        const SizedBox(height: 12),
+                        SwitchListTile.adaptive(
+                          key: const Key('host-connect-on-launch-switch'),
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Connect when the app opens'),
+                          subtitle: const Text(
+                            'Works when signing in needs nothing from you, such as with a saved key or password.',
+                          ),
+                          value: _connectOnLaunch,
+                          onChanged: (value) {
+                            setState(() => _connectOnLaunch = value);
+                            _updateDirtyState();
+                          },
                         ),
                         const SizedBox(height: 24),
 
