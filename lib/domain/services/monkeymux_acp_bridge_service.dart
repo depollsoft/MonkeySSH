@@ -2654,6 +2654,7 @@ final class MonkeyMuxAcpTransport
   // The answer to a held load, until a new attach has brought the end of the
   // conversation it loaded.
   AcpDecodedFrame? _heldLoadAnswer;
+  String? _heldLoadSession;
 
   /// Asks the bridge to keep the replay on the host if the next load of
   /// [sessionId] brings more than [limitBytes].
@@ -2678,7 +2679,9 @@ final class MonkeyMuxAcpTransport
       return null;
     }
     _heldLoadOffer = null;
-    return _bridgeHoldsLoads ? offer.limitBytes : null;
+    if (!_bridgeHoldsLoads) return null;
+    _heldLoadSession = offer.sessionId;
+    return offer.limitBytes;
   }
 
   void _handleHold(Map<String, Object?> message) {
@@ -2709,6 +2712,26 @@ final class MonkeyMuxAcpTransport
     // Otherwise another answer is still to come, which a fresh attach would
     // leave out. The bridge then sends all that this channel missed.
     _reopenChannel();
+  }
+
+  /// Delivers the answer to a held load after the end of its conversation.
+  ///
+  /// The attach also brought the [settings] that hold now. They can be newer
+  /// than the answer, which must not undo them.
+  void _deliverHeldLoadAnswer(AcpDecodedFrame answer, AcpJsonMap? settings) {
+    _heldLoadAnswer = null;
+    final result = answer.message['result'];
+    _deliverOutput(
+      settings == null || result is! AcpJsonMap
+          ? answer
+          : AcpDecodedFrame(
+              message: {
+                ...answer.message,
+                'result': {...result, ...settings},
+              },
+              byteLength: answer.byteLength,
+            ),
+    );
   }
 
   /// Replaces the channel at once, without the wait after a failure.
@@ -4061,8 +4084,18 @@ final class MonkeyMuxAcpTransport
     );
     _pendingHandshakeRequestCount = 0;
     _replayedBytes = _bytesBySession(_pendingReplayFrames);
+    AcpJsonMap? settings;
     while (_pendingReplayFrames.isNotEmpty && !_closed && !_terminalFailure) {
-      _deliverOutput(_pendingReplayFrames.removeFirst());
+      final frame = _pendingReplayFrames.removeFirst();
+      if (frame.message
+          case {
+            'method': monkeyMuxAcpSessionSetupMethod,
+            'params': final AcpJsonMap params,
+          }
+          when params['sessionId'] == _heldLoadSession) {
+        settings = params;
+      }
+      _deliverOutput(frame);
     }
     if (message['wholeSessions'] case final List<Object?> sessions) {
       _wholeSessions = sessions.whereType<String>().toSet();
@@ -4071,8 +4104,7 @@ final class MonkeyMuxAcpTransport
       _earlierSessions = sessions.whereType<String>().toSet();
     }
     if (_heldLoadAnswer case final answer?) {
-      _heldLoadAnswer = null;
-      _deliverOutput(answer);
+      _deliverHeldLoadAnswer(answer, settings);
     }
     if (_handshakeMetadata?.drainingExit ?? false) {
       _finishExitedHandshake(MonkeyMuxAcpProviderState.exited);

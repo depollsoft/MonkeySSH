@@ -188,13 +188,15 @@ class _Host {
     }
   }
 
+  /// The settings of the chat.
+  Map<String, Object?> settings = {'configOptions': <Object?>[]};
+
+  /// Those of chats that other devices have open on the bridge.
+  final otherSettings = <String, Map<String, Object?>>{};
+
   /// Has the agent answer the load.
   void answer() {
-    final data = {
-      'jsonrpc': '2.0',
-      'id': _loadId,
-      'result': const <String, Object?>{},
-    };
+    final data = {'jsonrpc': '2.0', 'id': _loadId, 'result': settings};
     _loadId = null;
     _hasChat = true;
     if (_heldFrom == null) return _publish(data);
@@ -239,14 +241,19 @@ class _Host {
     });
     final loaded = _hasChat;
     if (loaded) {
-      channel.send({
-        'type': 'output',
-        'data': {
-          'jsonrpc': '2.0',
-          'method': kAcpBridgeSessionSetupMethod,
-          'params': {'sessionId': _sessionId, 'configOptions': <Object?>[]},
-        },
-      });
+      for (final MapEntry(key: sessionId, value: settings) in {
+        _sessionId: settings,
+        ...otherSettings,
+      }.entries) {
+        channel.send({
+          'type': 'output',
+          'data': {
+            'jsonrpc': '2.0',
+            'method': kAcpBridgeSessionSetupMethod,
+            'params': {'sessionId': sessionId, ...settings},
+          },
+        });
+      }
     }
     if (!fresh) {
       if (!isLoading && !_hasChat) {
@@ -519,6 +526,30 @@ void main() {
     expectWhole(key);
     expect(host.attaches, [0]);
     expect(logged(), [('short', _limit)]);
+  });
+
+  test('settings that change after the answer are kept', () async {
+    Map<String, Object?> mode(String current) => {
+      'modes': {
+        'currentModeId': current,
+        'availableModes': [
+          for (final id in ['ask', 'plan']) {'id': id, 'name': id},
+        ],
+      },
+    };
+    final host = _Host()..settings = mode('ask');
+    final (:opened, :key) = await open(host);
+    host
+      ..refusedAttaches = 1
+      ..answer();
+    await until(() => host.refusedAttaches == 0);
+    // Another device does that.
+    host
+      ..settings = mode('plan')
+      ..otherSettings['other'] = mode('ask');
+    await opened;
+    expectTail(key);
+    expect(stateOf(key).modeState?.currentModeId, 'plan');
   });
 
   test('either way the chat is seen to open once, in the same steps', () async {
