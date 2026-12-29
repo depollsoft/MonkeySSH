@@ -374,6 +374,36 @@ final class KeyboardPanelRefresherTests: XCTestCase {
   }
 
   @available(iOS 27.0, *)
+  func testFirstFrameRefreshesOnNextMainQueueTurnAndDebouncesLaterChanges() async {
+    var refreshes: [Bool] = []
+    let refresher = KeyboardPanelRefresher(delay: 60) { refreshSelection in
+      refreshes.append(refreshSelection)
+      return true
+    }
+    func drainQueue() async {
+      await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+      }
+    }
+
+    post(UIResponder.keyboardDidShowNotification, frame: banded)
+    post(UIResponder.keyboardDidChangeFrameNotification, frame: banded)
+    XCTAssertTrue(refreshes.isEmpty)
+    await drainQueue()
+    XCTAssertEqual(refreshes, [true])
+
+    post(UIResponder.keyboardDidChangeFrameNotification, frame: short)
+    await drainQueue()
+    XCTAssertEqual(refreshes, [true])
+
+    post(UIResponder.keyboardDidHideNotification)
+    post(UIResponder.keyboardDidShowNotification, frame: short)
+    await drainQueue()
+    XCTAssertEqual(refreshes, [true, true])
+    withExtendedLifetime(refresher) {}
+  }
+
+  @available(iOS 27.0, *)
   func testRefreshesSelectionBeforeReloadingTheClipboardStrip() async {
     let input = RecordingInput()
     input.inputDelegate = input

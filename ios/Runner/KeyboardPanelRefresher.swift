@@ -80,7 +80,14 @@ final class KeyboardPanelRefresher: NSObject {
       self.refreshedFrame = frame
     }
     pending = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + (wait ?? delay), execute: work)
+    // iOS 27 decides whether to keep the Paste strip while opening the
+    // keyboard. Refresh once on the next main queue turn so the field can
+    // settle before the full keyboard appears. Later resizes still debounce.
+    if #available(iOS 27.0, *), frame != nil, refreshedFrame == nil, wait == nil {
+      DispatchQueue.main.async(execute: work)
+    } else {
+      DispatchQueue.main.asyncAfter(deadline: .now() + (wait ?? delay), execute: work)
+    }
   }
 
   /// Reloads the focused text input. Returns false when there is none, or when
