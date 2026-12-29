@@ -1753,7 +1753,7 @@ func (b *acpBridge) readProviderOutput(stdout io.Reader) {
 		if len(raw) > 0 {
 			if json.Valid(raw) {
 				b.waitForLoadClients(raw)
-				if !b.publish("output", raw, "", nil) {
+				if !b.publish("output", withoutPictureCopies(raw), "", nil) {
 					b.failProviderProtocol()
 					return
 				}
