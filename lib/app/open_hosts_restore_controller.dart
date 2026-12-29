@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/database/database.dart';
 import '../data/repositories/host_repository.dart';
+import '../domain/models/host_project.dart';
 import '../domain/models/monetization.dart';
 import '../domain/services/app_review_demo_service.dart';
 import '../domain/services/auth_service.dart';
@@ -49,7 +50,12 @@ class _TrackedConnection {
     this.connectionId,
     this.identity,
     this.projectIdentity,
+    this.isForLaunch = false,
   });
+
+  /// Whether it was not open before, and is wanted only because the host
+  /// connects on launch.
+  final bool isForLaunch;
 
   /// Null for a connection of an earlier process.
   final int? connectionId;
@@ -245,6 +251,8 @@ class OpenHostsRestoreController {
         if (_isExplicitExit) {
           _isExplicitExit = false;
           _isReopening = true;
+          // What the user does from here on counts for this launch.
+          _touchedHostIds.clear();
           if (_connectedConnectionsByHost.isNotEmpty) {
             _restoreTrackedOrderFromConnected();
             _schedulePersist();
@@ -296,7 +304,6 @@ class OpenHostsRestoreController {
     if (_isExplicitExit) return;
     if (_isReopening) {
       _isReopening = false;
-      _touchedHostIds.clear();
       _startupRestoreTriggered = false;
       _scheduleStartupRestoreIfReady();
     }
@@ -838,11 +845,10 @@ class OpenHostsRestoreController {
     unawaited(future);
   }
 
+  /// Whether the startup restore still collects hosts. Locking the app does
+  /// not end that: the hosts then wait in [_lost] for the unlock.
   bool _isStartupActive(int generation) =>
-      !_disposed &&
-      !_isExplicitExit &&
-      generation == _startupRestoreGeneration &&
-      canContinue(_ref.read(authStateProvider));
+      !_disposed && !_isExplicitExit && generation == _startupRestoreGeneration;
 
   bool _isStartupRestoreActive(int generation) =>
       _isStartupActive(generation) &&
@@ -890,7 +896,11 @@ class OpenHostsRestoreController {
         );
       if (lost.connections.isEmpty) {
         lost.connections.add(
-          _TrackedConnection(identity: identity, forwardingHeld: false),
+          _TrackedConnection(
+            identity: identity,
+            forwardingHeld: false,
+            isForLaunch: true,
+          ),
         );
       }
     }
@@ -952,7 +962,17 @@ class OpenHostsRestoreController {
       _forgetLost(hostId);
       return;
     }
+    if (lost.onLaunch && !host.connectOnLaunch) {
+      // Turned off since, by the user or because a synced jump host changed.
+      lost.onLaunch = false;
+      if (!_ref.read(autoReconnectOpenHostsNotifierProvider)) {
+        _forgetLost(hostId);
+        return;
+      }
+      _removeLost(hostId, (connection) => connection.isForLaunch);
+    }
     final identity = computeOpenHostRestoreIdentity(host);
+    if (lost.onLaunch) _replaceObsoleteProjects(lost, host, identity);
     _removeLost(hostId, (connection) => connection.identity != identity);
     final wanted = lost.connections
         .where((connection) => !_isInOpenTerminal(connection))
@@ -1031,6 +1051,31 @@ class OpenHostsRestoreController {
       _retryLater(hostId, lost);
     } else {
       _forgetLost(hostId);
+    }
+  }
+
+  /// Drops projects of an earlier process that [host] no longer has. A host
+  /// that connects on launch then still connects, without a project.
+  void _replaceObsoleteProjects(_LostHost lost, Host host, String identity) {
+    final current = {
+      for (final project in host.projects)
+        projectRestoreIdentity(project, host.projectBackend),
+    };
+    lost.connections.removeWhere(
+      (connection) =>
+          connection.connectionId == null &&
+          connection.identity == identity &&
+          connection.projectIdentity != null &&
+          !current.contains(connection.projectIdentity),
+    );
+    if (lost.connections.isEmpty) {
+      lost.connections.add(
+        _TrackedConnection(
+          identity: identity,
+          forwardingHeld: false,
+          isForLaunch: true,
+        ),
+      );
     }
   }
 

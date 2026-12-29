@@ -57,6 +57,22 @@ class _ConnectCall {
   final SshConnectionCancellationToken? cancellationToken;
 }
 
+/// Holds back the hosts that connect on launch until [gate] completes.
+class _GatedHostRepository extends HostRepository {
+  _GatedHostRepository(AppDatabase db)
+    : super(db, SecretEncryptionService.forTesting());
+
+  final reading = Completer<void>();
+  final gate = Completer<void>();
+
+  @override
+  Future<List<Host>> getConnectOnLaunchHosts() async {
+    reading.complete();
+    await gate.future;
+    return super.getConnectOnLaunchHosts();
+  }
+}
+
 class _FailingDeleteSettingsService extends SettingsService {
   _FailingDeleteSettingsService(super.db);
 
@@ -1575,6 +1591,118 @@ void registerOpenHostsRestoreControllerTests() {
           expect(calls(run.sessions), hasLength(2));
         },
       );
+
+      test('stay closed when closed right after the app reopened', () async {
+        final host = await insertHost(
+          label: 'A',
+          hostname: 'a.local',
+          connectOnLaunch: true,
+        );
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        await run.controller.handleExplicitAppExit();
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+        // The connections are still being checked.
+        run.sessions.simulateDisconnect(
+          host.id,
+          run.sessions.state.keys.single,
+          explicit: true,
+        );
+        run.controller.settleAfterReturn();
+        await run.controller.flushForTesting();
+        expect(calls(run.sessions), [host.id]);
+      });
+
+      for (final reconnectOpenHosts in [true, false]) {
+        test('stop when turned off before a retry, with Reconnect open hosts '
+            '${reconnectOpenHosts ? 'on' : 'off'}', () async {
+          final host = await insertHost(
+            label: 'A',
+            hostname: 'a.local',
+            connectOnLaunch: true,
+          );
+          await settings.setBool(
+            SettingKeys.autoReconnectOpenHosts,
+            value: reconnectOpenHosts,
+          );
+          final attempt = Completer<SshConnectionResult>();
+          final run = createHarness(onConnect: (_, _) => attempt.future);
+          addTearDown(run.container.dispose);
+          await pumpEventQueue();
+          expect(calls(run.sessions), [host.id]);
+
+          await (db.update(db.hosts)..where((row) => row.id.equals(host.id)))
+              .write(const HostsCompanion(connectOnLaunch: Value(false)));
+          attempt.complete(
+            const SshConnectionResult(success: false, unreachable: true),
+          );
+          await run.controller.flushForTesting();
+          // Coming back starts the next attempt without the delay.
+          run.controller
+            ..handleLifecycleStateChanged(AppLifecycleState.paused)
+            ..handleLifecycleStateChanged(AppLifecycleState.resumed)
+            ..settleAfterReturn();
+          await run.controller.flushForTesting();
+          expect(calls(run.sessions), [host.id]);
+        });
+      }
+
+      test(
+        'connect after an unlock when the app locked during startup',
+        () async {
+          final open = await insertHost(label: 'A', hostname: 'a.local');
+          final host = await insertHost(
+            label: 'B',
+            hostname: 'b.local',
+            connectOnLaunch: true,
+          );
+          await settings.setJson(SettingKeys.openHostsRestore, {
+            'v': 1,
+            'hosts': [
+              {'id': open.id, 'identity': openHostRestoreIdentity(open)},
+            ],
+          });
+          final repo = _GatedHostRepository(db);
+          hostRepo = repo;
+          final run = createHarness(initialAuth: AuthState.unlocked);
+          addTearDown(run.container.dispose);
+          await repo.reading.future;
+          run.auth.authState = AuthState.locked;
+          repo.gate.complete();
+          await run.controller.flushForTesting();
+          expect(calls(run.sessions), isEmpty);
+          run.auth.authState = AuthState.unlocked;
+          await run.controller.flushForTesting();
+          expect(calls(run.sessions), unorderedEquals([open.id, host.id]));
+        },
+      );
+
+      test('connect without a project when the open one is gone', () async {
+        final host = await insertHost(
+          label: 'A',
+          hostname: 'a.local',
+          connectOnLaunch: true,
+        );
+        await settings.setJson(SettingKeys.openHostsRestore, {
+          'v': 1,
+          'hosts': [
+            {
+              'id': host.id,
+              'identity': openHostRestoreIdentity(host),
+              'projects': ['b' * 64],
+            },
+          ],
+        });
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        expect(calls(run.sessions), [host.id]);
+        expect(
+          run.sessions.connectCalls.single.cancellationToken!.restoreProjects,
+          isEmpty,
+        );
+      });
     });
 
     test('editing a connected host omits it instead of overwriting its persisted digest', () async {
