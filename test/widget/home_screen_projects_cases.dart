@@ -161,6 +161,12 @@ class ProjectSessions extends ActiveSessionsNotifier {
     state = {...state};
   }
 
+  /// Moves the terminal to another workspace.
+  void switchTo(int connectionId, String workspace) {
+    sessions[connectionId]!.remoteMuxSessionName = workspace;
+    state = {...state};
+  }
+
   /// Hosts asked for a connection of their own.
   final connected = <int>[];
 
@@ -296,7 +302,7 @@ void registerHomeProjectsCases() {
           projectHost(2, 'Linux', projects: [project('API'), project('docs')]),
           projectHost(3, 'Router'),
         ],
-        connections: [(id: 7, hostId: 1, project: 'zeta')],
+        connections: [(id: 7, hostId: 1, project: 'zeta', detached: false)],
       );
       expect(_shape(overview.open), {
         'zeta': ['Studio'],
@@ -313,8 +319,8 @@ void registerHomeProjectsCases() {
       final overview = groupByProject(
         hosts: [projectHost(1, 'Studio', workspace: 'main')],
         connections: [
-          (id: 1, hostId: 1, project: null),
-          (id: 2, hostId: 1, project: 'scratch'),
+          (id: 1, hostId: 1, project: null, detached: false),
+          (id: 2, hostId: 1, project: 'scratch', detached: false),
         ],
       );
       expect(_shape(overview.open), {
@@ -332,9 +338,9 @@ void registerHomeProjectsCases() {
           projectHost(2, 'Router'),
         ],
         connections: [
-          (id: 1, hostId: 9, project: 'gone'),
-          (id: 2, hostId: 1, project: null),
-          (id: 3, hostId: 2, project: null),
+          (id: 1, hostId: 9, project: 'gone', detached: false),
+          (id: 2, hostId: 1, project: null, detached: false),
+          (id: 3, hostId: 2, project: null, detached: false),
         ],
       );
       expect(_shape(overview.open), {
@@ -353,7 +359,7 @@ void registerHomeProjectsCases() {
       ];
       final overview = groupByProject(
         hosts: hosts,
-        connections: [(id: 4, hostId: 2, project: null)],
+        connections: [(id: 4, hostId: 2, project: null, detached: false)],
       );
       Map<String, List<String>> saved(String query) =>
           _shape(filterProjects(overview, query, hosts: hosts).saved);
@@ -642,6 +648,71 @@ void registerHomeProjectsCases() {
       await tester.tap(find.text('Disconnect project'));
       await tester.pumpAndSettle();
       expect(home.sessions.disconnected, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a detached terminal leaves its default workspace', (
+      tester,
+    ) async {
+      final home = await pump(
+        tester,
+        hosts: [projectHost(1, 'Studio', workspace: 'app')],
+        live: [
+          LiveProject(1, 'app', [_window(0, 'shell')], isAssigned: false),
+        ],
+      );
+      expect(find.text('open'), findsNothing);
+      expect(find.text('no project'), findsNothing);
+      home.sessions.detach(1);
+      await tester.pumpAndSettle();
+      expect(find.text('no project'), findsOneWidget);
+      expect(find.text('shell'), findsNothing);
+      await tester.tap(find.text('app'));
+      await tester.pumpAndSettle();
+      expect(home.sessions.connected, [1]);
+      expect(home.routes, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final shellProject in ['app', 'docs']) {
+      testWidgets('a newer $shellProject shell in the workspace keeps its '
+          'windows listed', (tester) async {
+        await pump(
+          tester,
+          live: [
+            LiveProject(1, 'app', [_window(0, 'agent')]),
+            LiveProject(
+              1,
+              'app',
+              [_window(0, 'nested')],
+              assigned: null,
+              openedAs: shellProject,
+            ),
+          ],
+        );
+        expect(find.text('agent'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('Resume skips a terminal that switched under the menu', (
+      tester,
+    ) async {
+      final home = await pump(
+        tester,
+        hosts: [projectHost(1, 'Studio', workspace: 'app')],
+        live: [
+          for (var i = 0; i < 2; i++)
+            LiveProject(1, 'app', [_window(0, 'shell')], isAssigned: false),
+        ],
+      );
+      await tester.longPress(find.text('Studio'));
+      await tester.pumpAndSettle();
+      home.sessions.switchTo(2, 'scratch');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Resume').last);
+      await tester.pumpAndSettle();
+      expect(home.routes, ['/terminal/1?connectionId=1']);
       await tester.pumpWidget(const SizedBox());
     });
 

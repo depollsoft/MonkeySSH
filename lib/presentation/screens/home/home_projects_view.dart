@@ -37,6 +37,8 @@ class _ProjectsView extends ConsumerWidget {
               id: id,
               hostId: hostId,
               project: ref.watch(connectionWorkspaceProvider(id)),
+              // Leaving a workspace also changes the provider above.
+              detached: sessions.getSession(id)?.hasLeftMux ?? false,
             ),
       ],
     );
@@ -251,20 +253,9 @@ class _ProjectHeader extends StatelessWidget {
   }
 }
 
-/// The connection that speaks for [ids]: the newest one that is connected
-/// and shows its own windows.
-int? _leadConnection(
-  Iterable<int> ids,
-  Map<int, SshConnectionState> states,
-  Set<int> secondary,
-) =>
-    ids
-        .where(
-          (id) =>
-              states[id] == SshConnectionState.connected &&
-              !secondary.contains(id),
-        )
-        .lastOrNull ??
+/// The connection that speaks for [ids]: the newest one that is connected.
+int? _leadConnection(Iterable<int> ids, Map<int, SshConnectionState> states) =>
+    ids.where((id) => states[id] == SshConnectionState.connected).lastOrNull ??
     ids.lastOrNull;
 
 /// A host inside an open project, with the project's windows below it.
@@ -275,13 +266,14 @@ class _ProjectHostSection extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final secondary = ref.watch(secondaryMuxAttachmentsProvider);
     final ids = entry.connectionIds;
     // Plain shells have no window list, so each connection is a window, even
     // once the user starts tmux inside one of them.
     final shells = <int>[];
     // Attachments of one login and multiplexer show the same windows. An
     // edited host can still have its old ones open, with their own windows.
+    // The newest attachment listed here wins. One shown as a shell, or under
+    // another project, must not take the windows away from this project.
     final lists =
         <(String, RemoteMuxBackend?), ({int id, RemoteMuxBackend? backend})>{};
     for (final id in ids) {
@@ -303,9 +295,7 @@ class _ProjectHostSection extends ConsumerWidget {
         continue;
       }
       final backend = live.backend ?? assignment?.backend;
-      if (live.connected &&
-          !secondary.contains(id) &&
-          (backend != null || assignment == null)) {
+      if (live.connected && (backend != null || assignment == null)) {
         lists[(live.endpoint, backend)] = (id: id, backend: backend);
       }
     }
@@ -358,7 +348,7 @@ class _ProjectHostSection extends ConsumerWidget {
                     child: _TmuxConnectionBadge(
                       windowsOnly: true,
                       initiallyExpanded: false,
-                      secondaryAttachments: secondary,
+                      secondaryAttachments: const {},
                       connectionId: id,
                       preferredSessionName: entry.project.name,
                       configuredMuxBackend:
@@ -394,7 +384,6 @@ void _openProjectEntry(
   final lead = _leadConnection(
     entry.connectionIds,
     ref.read(activeSessionsProvider),
-    ref.read(secondaryMuxAttachmentsProvider),
   );
   if (lead != null) {
     _openProjectConnection(context, entry.hostId, lead);
@@ -617,7 +606,7 @@ Future<void> _showProjectEntryMenu(
   final sessions = ref.read(activeSessionsProvider.notifier);
   final live = [for (final id in entry.connectionIds) ?sessions.getSession(id)];
   // A terminal can switch or leave its project while the menu is open or
-  // during cache cleanup. Only close what the menu was opened for.
+  // during cache cleanup. Only act on what the menu was opened for.
   final container = ProviderScope.containerOf(context, listen: false);
   final opened = {
     for (final session in live)
@@ -625,6 +614,10 @@ Future<void> _showProjectEntryMenu(
         connectionWorkspaceProvider(session.connectionId),
       ),
   };
+  bool stillOpen(SshSession session) =>
+      identical(sessions.getSession(session.connectionId), session) &&
+      container.read(connectionWorkspaceProvider(session.connectionId)) ==
+          opened[session];
   final name = entry.project.name;
   final title = name.isEmpty ? hostName : '$name · $hostName';
   Widget item(IconData icon, String label) => ListTile(
@@ -680,7 +673,21 @@ Future<void> _showProjectEntryMenu(
   if (!context.mounted) return;
   switch (selection) {
     case 'open':
-      _openProjectEntry(context, ref, entry);
+      final current = [
+        for (final session in live)
+          if (stillOpen(session)) session.connectionId,
+      ];
+      if (live.isNotEmpty && current.isEmpty) return;
+      _openProjectEntry(
+        context,
+        ref,
+        ProjectHostEntry(
+          hostId: entry.hostId,
+          host: entry.host,
+          project: entry.project,
+          connectionIds: current,
+        ),
+      );
     case 'edit':
       unawaited(context.push('/hosts/edit/${entry.hostId}'));
     case final SshSession session:
@@ -688,9 +695,7 @@ Future<void> _showProjectEntryMenu(
       await disconnectConnectionAndClearMuxCaches(
         ref,
         id,
-        stillOwnsConnection: () =>
-            identical(sessions.getSession(id), session) &&
-            container.read(connectionWorkspaceProvider(id)) == opened[session],
+        stillOwnsConnection: () => stillOpen(session),
       );
   }
 }

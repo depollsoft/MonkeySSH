@@ -5,7 +5,15 @@ import '../../domain/models/host_project.dart';
 import '../../domain/models/tmux_state.dart';
 
 /// A live connection and the project it has open, when that is known.
-typedef ProjectConnection = ({int id, int hostId, String? project});
+///
+/// [detached] is whether it left its workspace for a plain shell. Without a
+/// project, any other connection has yet to attach.
+typedef ProjectConnection = ({
+  int id,
+  int hostId,
+  String? project,
+  bool detached,
+});
 
 /// One host's copy of a project.
 @immutable
@@ -91,7 +99,8 @@ String? _defaultWorkspace(Host host) => resolvePreferredTmuxSessionName(
 /// Groups [hosts] and [connections] by project name.
 ///
 /// Open projects come first. A connection that has yet to attach counts
-/// towards its host's default workspace.
+/// towards its host's default workspace. One that has left its workspace has no
+/// project.
 ProjectOverview groupByProject({
   required List<Host> hosts,
   required List<ProjectConnection> connections,
@@ -103,7 +112,8 @@ ProjectOverview groupByProject({
   for (final connection in connections) {
     final host = hostById[connection.hostId];
     final name =
-        connection.project ?? (host == null ? null : _defaultWorkspace(host));
+        connection.project ??
+        (host == null || connection.detached ? null : _defaultWorkspace(host));
     if (name == null) {
       loose.add(connection);
       continue;
