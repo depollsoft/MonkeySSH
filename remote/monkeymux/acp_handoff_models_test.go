@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -2304,8 +2305,129 @@ func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
 		if err := b.applyOrchestratorInheritedPermissions(context.Background(), "s-legacy", acpPermissionPolicyAsk, handoffTurnOptions{}); err == nil || !strings.Contains(err.Error(), "offers no restrictive fallback") {
 			t.Fatalf("orchestrator legacy mode missing fallback err = %v", err)
 		}
+
+		// Dedicated permission option locked in acceptEdits fails closed under ask,
+		// while non-dedicated Codex mode keeps its intentional ask exception.
+		b.sessionOptions["s-ded-edits"] = handoffSessionOptions{
+			configOptions: []handoffConfigOption{{
+				id:         "approval_policy",
+				name:       "Approval",
+				category:   "permissions",
+				kind:       "select",
+				currentStr: "acceptEdits",
+				options:    []handoffModelOption{{id: "acceptEdits", name: "Accept Edits"}},
+			}},
+		}
+		if err := b.applyOrchestratorInheritedPermissions(context.Background(), "s-ded-edits", acpPermissionPolicyAsk, handoffTurnOptions{}); err == nil || !strings.Contains(err.Error(), "offers no restrictive fallback") {
+			t.Fatalf("dedicated acceptEdits missing ask fallback err = %v", err)
+		}
+		b.sessionOptions["s-codex-mode"] = handoffSessionOptions{
+			configOptions: []handoffConfigOption{{
+				id:         "mode",
+				name:       "Mode",
+				category:   "mode",
+				kind:       "select",
+				currentStr: "auto",
+				options: []handoffModelOption{
+					{id: "read-only", name: "Read Only"},
+					{id: "auto", name: "Agent"},
+					{id: "full-access", name: "Full Access"},
+				},
+			}},
+		}
+		if err := b.applyOrchestratorInheritedPermissions(context.Background(), "s-codex-mode", acpPermissionPolicyAsk, handoffTurnOptions{}); err != nil {
+			t.Fatalf("Codex mode auto under ask should keep its exception, got err = %v", err)
+		}
+	})
+
+	t.Run("queued permission approval behind blocked stdin is replaced with denial after readOnly downgrade", func(t *testing.T) {
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var mu sync.Mutex
+		var written []string
+		blockingStdin := &blockedTestWriteCloser{
+			onWrite: func(chunk string) {
+				mu.Lock()
+				first := len(written) == 0
+				written = append(written, chunk)
+				mu.Unlock()
+				if first {
+					close(firstEntered)
+					<-releaseFirst
+				}
+			},
+		}
+		b := newTestAcpBridge()
+		b.stdin = blockingStdin
+
+		// Publish an edit permission request under Ask.
+		reqRaw := `{"jsonrpc":"2.0","id":"q-ro-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc-q1","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`
+		if !b.publish("output", json.RawMessage(reqRaw), "", nil) {
+			t.Fatal("publish reqRaw failed")
+		}
+
+		// Block writeProviderInput on an earlier frame.
+		if err := b.queueProviderInput(json.RawMessage(`{"jsonrpc":"2.0","id":"blocker","method":"ping"}`), nil); err != nil {
+			t.Fatalf("queue blocker failed: %v", err)
+		}
+		<-firstEntered
+
+		// Claim and queue a client approval behind the blocked write.
+		approveRaw := json.RawMessage(`{"jsonrpc":"2.0","id":"q-ro-1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)
+		approveEnv := parseAcpEnvelope(approveRaw)
+		if claim := b.claimClientResponseFrom(nil, approveEnv); claim != acpClaimForward {
+			t.Fatalf("claim = %v, want acpClaimForward", claim)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- b.forwardInputFromClient("client-1", approveRaw, approveEnv)
+		}()
+		// Wait until the approval frame is sitting in b.providerInput.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			b.mu.Lock()
+			queued := len(b.providerInput)
+			b.mu.Unlock()
+			if queued > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Downgrade s1 to readOnly while the approval is queued.
+		b.mu.Lock()
+		b.hostPermissionPolicyBySession = map[string]string{"s1": acpPermissionPolicyReadOnly}
+		b.mu.Unlock()
+
+		// Release the blocked first write and confirm the provider gets reject, not allow.
+		close(releaseFirst)
+		if err := <-done; err != nil {
+			t.Fatalf("forwardInputFromClient err = %v", err)
+		}
+		mu.Lock()
+		all := strings.Join(written, "")
+		mu.Unlock()
+		if strings.Contains(all, `"optionId":"allow"`) {
+			t.Fatalf("queued approval leaked to stdin after readOnly downgrade: %s", all)
+		}
+		if !strings.Contains(all, `"optionId":"reject"`) {
+			t.Fatalf("expected queued approval to be replaced with reject_once denial, got: %s", all)
+		}
 	})
 }
+
+type blockedTestWriteCloser struct {
+	onWrite func(string)
+}
+
+func (w *blockedTestWriteCloser) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite(string(p))
+	}
+	return len(p), nil
+}
+
+func (w *blockedTestWriteCloser) Close() error { return nil }
 
 func sendChildPermissionAndReadOutcome(
 	t *testing.T,

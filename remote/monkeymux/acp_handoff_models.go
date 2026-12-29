@@ -1575,7 +1575,7 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 		currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
 		desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
 		if !ok {
-			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy) {
+			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, isHandoffPermissionConfigOption(opt)) {
 				return fmt.Sprintf("%s config option %q starts in a broader permission tier and offers no restrictive fallback.",
 					label, handoffClip(opt.id, handoffMaxModelLabelClip))
 			}
@@ -1669,7 +1669,7 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 		currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
 		desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
 		if !ok {
-			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy) {
+			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, false) {
 				return fmt.Sprintf("%s mode %q starts in a broader permission tier and offers no restrictive fallback.",
 					label, handoffClip(modeSpec.current, handoffMaxModelLabelClip))
 			}

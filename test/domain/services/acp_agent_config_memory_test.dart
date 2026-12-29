@@ -2794,6 +2794,25 @@ void main() {
           permissionPolicy: AcpPermissionPolicy.readOnly,
         );
         expect(noFallbackResult, isA<AcpSessionLaunchFailed>());
+
+        // 5. Dedicated permission option locked in acceptEdits with no ask
+        //    fallback fails closed under ask, while non-dedicated Codex mode
+        //    auto keeps its intentional ask exception.
+        expect(
+          acpPermissionPolicyCannotRemainUnchanged(
+            currentPolicy: AcpPermissionPolicy.autoAcceptEdits,
+            targetPolicy: AcpPermissionPolicy.ask,
+            dedicated: true,
+          ),
+          isTrue,
+        );
+        expect(
+          acpPermissionPolicyCannotRemainUnchanged(
+            currentPolicy: AcpPermissionPolicy.autoAcceptEdits,
+            targetPolicy: AcpPermissionPolicy.ask,
+          ),
+          isFalse,
+        );
       },
     );
   });

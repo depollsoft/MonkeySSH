@@ -867,7 +867,7 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 		currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
 		desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
 		if !ok {
-			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy) {
+			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, isHandoffPermissionConfigOption(opt)) {
 				return fmt.Errorf("config option %q starts in a broader permission tier and offers no restrictive fallback", opt.id)
 			}
 			continue
@@ -898,7 +898,7 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 		currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
 		desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
 		if !ok {
-			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy) {
+			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, false) {
 				return fmt.Errorf("mode %q starts in a broader permission tier and offers no restrictive fallback", modeSpec.current)
 			}
 		} else if desiredMode != modeSpec.current {

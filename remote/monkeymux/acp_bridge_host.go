@@ -1380,7 +1380,7 @@ func (b *acpBridge) hostApprovePermission(request acpEnvelope) {
 			b.unclaimClientResponse(acpEnvelope{ID: request.ID})
 			return
 		}
-		_ = b.forwardInput(response, parseAcpEnvelope(response))
+		_ = b.forwardHostApproveInput(response, parseAcpEnvelope(response))
 	case acpHostPermissionDeny:
 		delete(b.pendingPermissions, key)
 		delete(b.pendingRequests, key)

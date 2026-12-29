@@ -101,13 +101,19 @@ var acpRequestTimeout = 500 * time.Millisecond
 var (
 	errAcpProviderInputClosed = errors.New("closed")
 	errAcpProviderInputFull   = errors.New("ACP provider input queue is full")
+	errAcpHostApproveAborted  = errors.New("host auto-approval aborted after permission downgrade")
 )
 
 // acpProviderInput is one frame queued for the provider's stdin; done, when
-// set, receives the result of writing it.
+// set, receives the result of writing it. Permission approvals carry permKey
+// and permMeta so writeProviderInput can recheck live readOnly/YOLO policy
+// immediately before writing to stdin if a downgrade happened while queued.
 type acpProviderInput struct {
-	data json.RawMessage
-	done chan<- error
+	data          json.RawMessage
+	done          chan<- error
+	permKey       string
+	permMeta      *acpPendingPermissionMeta
+	isHostApprove bool
 }
 
 // acpWireMessage is the versioned NDJSON protocol spoken over an SSH exec
@@ -4518,10 +4524,23 @@ func (b *acpBridge) forwardInput(data json.RawMessage, envelope acpEnvelope) err
 	return b.forwardInputFromClient("", data, envelope)
 }
 
+func (b *acpBridge) forwardHostApproveInput(data json.RawMessage, envelope acpEnvelope) error {
+	return b.forwardInputInternal("", data, envelope, true)
+}
+
 func (b *acpBridge) forwardInputFromClient(
 	clientID string,
 	data json.RawMessage,
 	envelope acpEnvelope,
+) error {
+	return b.forwardInputInternal(clientID, data, envelope, false)
+}
+
+func (b *acpBridge) forwardInputInternal(
+	clientID string,
+	data json.RawMessage,
+	envelope acpEnvelope,
+	isHostApprove bool,
 ) error {
 	if route := b.takeHostRoute(envelope); route != nil {
 		// The answer belongs to another bridge's provider.
@@ -4563,7 +4582,27 @@ func (b *acpBridge) forwardInputFromClient(
 	} else if envelope.method == acpPromptMethod {
 		providerData = b.injectCustomInstructionsForPrompt(data, envelope, requestID)
 	}
-	if err := b.writeProvider(providerData); err != nil {
+	var permKey string
+	var permMeta *acpPendingPermissionMeta
+	if len(envelope.ID) > 0 && len(envelope.Method) == 0 {
+		key := acpRequestKey(envelope.ID)
+		b.mu.Lock()
+		if meta, ok := b.pendingPermissions[key]; ok && acpResponseApprovesPermission(envelope.Result, meta.params) {
+			copied := meta
+			permKey = key
+			permMeta = &copied
+		}
+		b.mu.Unlock()
+	}
+	if err := b.writeProviderEntry(acpProviderInput{
+		data:          providerData,
+		permKey:       permKey,
+		permMeta:      permMeta,
+		isHostApprove: isHostApprove,
+	}); err != nil {
+		if errors.Is(err, errAcpHostApproveAborted) {
+			return nil
+		}
 		if rollbackMcpServers != nil {
 			rollbackMcpServers()
 		}
@@ -5007,8 +5046,13 @@ func (b *acpBridge) recordAck(clientID string, sequence uint64) {
 // writeProvider writes one frame to the provider's stdin, in order behind any
 // queued frame, and returns the result.
 func (b *acpBridge) writeProvider(data json.RawMessage) error {
+	return b.writeProviderEntry(acpProviderInput{data: data})
+}
+
+func (b *acpBridge) writeProviderEntry(entry acpProviderInput) error {
 	done := make(chan error, 1)
-	if err := b.queueProviderInput(data, done); err != nil {
+	entry.done = done
+	if err := b.queueProviderInputEntry(entry); err != nil {
 		return err
 	}
 	return <-done
@@ -5017,17 +5061,21 @@ func (b *acpBridge) writeProvider(data json.RawMessage) error {
 // queueProviderInput queues data for the provider's stdin and starts the
 // writer if it is idle. done, when set, receives the write's result.
 func (b *acpBridge) queueProviderInput(data json.RawMessage, done chan<- error) error {
+	return b.queueProviderInputEntry(acpProviderInput{data: data, done: done})
+}
+
+func (b *acpBridge) queueProviderInputEntry(entry acpProviderInput) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.stdin == nil {
 		return errAcpProviderInputClosed
 	}
 	if len(b.providerInput) >= acpProviderInputMaxFrames ||
-		b.providerInputBytes+len(data)+1 > acpProviderInputMaxBytes {
+		b.providerInputBytes+len(entry.data)+1 > acpProviderInputMaxBytes {
 		return errAcpProviderInputFull
 	}
-	b.providerInput = append(b.providerInput, acpProviderInput{data: data, done: done})
-	b.providerInputBytes += len(data) + 1
+	b.providerInput = append(b.providerInput, entry)
+	b.providerInputBytes += len(entry.data) + 1
 	if !b.providerInputWriting {
 		b.providerInputWriting = true
 		go b.writeProviderInput()
@@ -5050,9 +5098,54 @@ func (b *acpBridge) writeProviderInput() {
 		b.providerInput = b.providerInput[1:]
 		b.providerInputBytes -= len(frame.data) + 1
 		stdin := b.stdin
+		var resolvedNoticeID json.RawMessage
+		abortedHostApprove := false
+		if frame.permMeta != nil {
+			decision := b.hostPermissionDecisionForSessionLocked(frame.permMeta.sessionID, frame.permMeta.params)
+			if decision == acpHostPermissionDeny {
+				// Policy downgraded to readOnly (or a tool_call_update marked
+				// the call unsafe) while this approval sat queued. Replace it
+				// with a host denial before writing to stdin.
+				delete(b.pendingPermissions, frame.permKey)
+				delete(b.claimedRequests, frame.permKey)
+				b.rememberCancelledRequestLocked(frame.permKey)
+				if denyResp := buildAcpHostDenyPermissionResponse(acpEnvelope{
+					ID:     frame.permMeta.rawID,
+					Params: frame.permMeta.params,
+				}); denyResp != nil {
+					frame.data = denyResp
+					resolvedNoticeID = frame.permMeta.rawID
+				} else {
+					frame.data = nil
+				}
+			} else if frame.isHostApprove && decision != acpHostPermissionApprove {
+				// Policy downgraded from YOLO while this host auto-approval sat
+				// queued. Restore the request to pending for the user instead.
+				delete(b.claimedRequests, frame.permKey)
+				if _, cancelled := b.cancelledRequests[frame.permKey]; !cancelled && b.state == "running" {
+					b.pendingRequests[frame.permKey] = struct{}{}
+					if b.pendingPermissions == nil {
+						b.pendingPermissions = map[string]acpPendingPermissionMeta{}
+					}
+					b.pendingPermissions[frame.permKey] = *frame.permMeta
+				}
+				abortedHostApprove = true
+				frame.data = nil
+			}
+		}
 		b.mu.Unlock()
-		err := errAcpProviderInputClosed
-		if stdin != nil {
+		if resolvedNoticeID != nil {
+			b.publishNotice(acpRequestResolvedNotice(resolvedNoticeID), acpEventRoute{})
+		}
+		var err error
+		switch {
+		case abortedHostApprove:
+			err = errAcpHostApproveAborted
+		case len(frame.data) == 0:
+			err = nil
+		case stdin == nil:
+			err = errAcpProviderInputClosed
+		default:
 			if _, err = stdin.Write(frame.data); err == nil {
 				_, err = stdin.Write([]byte{'\n'})
 			}

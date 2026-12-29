@@ -9095,6 +9095,13 @@ class _SessionController {
       .._childDirectories.addAll(chat.childDirectories)
       .._childPermissionOverrides.addAll({
         for (final child in chat.askingChildren) child: AcpPermissionPolicy.ask,
+        for (final MapEntry(:key, :value)
+            in chat.childPermissionPolicies.entries)
+          key:
+              chat.askingChildren.contains(key) &&
+                  AcpPermissionPolicy.ask.index < value.index
+              ? AcpPermissionPolicy.ask
+              : value,
       })
       .._rewoundChildren.addAll(chat.rewoundChildren)
       .._childLabels.addAll(timeline.childLabels)
@@ -9264,6 +9271,7 @@ class _SessionController {
                 in _childPermissionOverrides.entries)
               if (value == AcpPermissionPolicy.ask) key,
           ],
+          childPermissionPolicies: Map.of(_childPermissionOverrides),
           rewoundChildren: _rewoundChildren.toList(growable: false),
           localUserMessageIds: Map.of(_remoteToLocalUserMessageIds),
         ),
@@ -18567,6 +18575,7 @@ class _SessionController {
           if (acpPermissionPolicyCannotRemainUnchanged(
             currentPolicy: currentPolicy,
             targetPolicy: targetPolicy,
+            dedicated: isAcpPermissionConfigOption(option),
           )) {
             throw _LaunchException(
               _key,

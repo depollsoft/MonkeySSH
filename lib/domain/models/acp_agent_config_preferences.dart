@@ -725,15 +725,21 @@ bool isAcpReadOnlyModeToken(String value) => _kWorkflowReadOnlyPermissionTokens
 bool acpPermissionPolicyCannotRemainUnchanged({
   required AcpPermissionPolicy? currentPolicy,
   required AcpPermissionPolicy targetPolicy,
+  bool dedicated = false,
 }) {
   if (currentPolicy == null) return false;
   if (currentPolicy == AcpPermissionPolicy.yolo &&
       targetPolicy.index < AcpPermissionPolicy.yolo.index) {
     return true;
   }
-  if (currentPolicy == AcpPermissionPolicy.autoAcceptEdits &&
-      targetPolicy == AcpPermissionPolicy.readOnly) {
-    return true;
+  if (currentPolicy == AcpPermissionPolicy.autoAcceptEdits) {
+    if (targetPolicy == AcpPermissionPolicy.readOnly) {
+      return true;
+    }
+    if (dedicated &&
+        targetPolicy.index < AcpPermissionPolicy.autoAcceptEdits.index) {
+      return true;
+    }
   }
   return false;
 }
