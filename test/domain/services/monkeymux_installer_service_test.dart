@@ -1448,6 +1448,53 @@ void main() {
     },
   );
 
+  test(
+    'a check that began before a sibling install does not block the helper',
+    () async {
+      final harness = _InstallHarness();
+      final session = harness.session;
+      final siblingClient = MockSshClient();
+      final checked = Completer<void>();
+      final release = Completer<void>();
+      when(siblingClient.sftp).thenAnswer((_) async => harness.sftp);
+      when(() => siblingClient.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.single as String;
+            // Read the host now, but deliver a helper check only on release.
+            final output = _outputForCommand(
+              command,
+              expectedSha: harness.digest,
+              remoteFileService: harness.remote,
+            );
+            if (!command.contains('uname -s') && !checked.isCompleted) {
+              checked.complete();
+              await release.future;
+            }
+            return _execSession(output);
+          });
+      final sibling = SshSession(
+        connectionId: session.connectionId + 100000,
+        hostId: session.hostId,
+        client: siblingClient,
+        config: session.config,
+      );
+      addTearDown(() => harness.installer.clearCache(sibling.connectionId));
+      final stale = expectLater(
+        harness.installer.ensureInstalled(sibling),
+        throwsA(isA<MonkeyMuxInstallConfirmationRequiredException>()),
+      );
+      await checked.future;
+      await harness.installer.ensureInstalled(
+        session,
+        confirmInstall: (_) async => true,
+      );
+      release.complete();
+      await stale;
+      final found = await harness.installer.ensureInstalled(sibling);
+      expect(found.installedDuringCall, isFalse);
+    },
+  );
+
   test('disconnect clears passive install failure', () async {
     final harness = _InstallHarness();
     await expectLater(

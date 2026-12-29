@@ -333,6 +333,10 @@ class MonkeyMuxInstallerService {
   static final _installRequests = <int, _MonkeyMuxInstallInFlight>{};
   static final _passiveInstallFailures =
       <int, ({int hostId, Object error, StackTrace stackTrace})>{};
+
+  /// How many times a helper was installed or found on each host, so a check
+  /// that started earlier cannot record a failure from before it was there.
+  static final _hostHelperGenerations = <int, int>{};
   static final _uploadProgress =
       ValueNotifier<Map<int, MonkeyMuxInstallProgress>>(const {});
 
@@ -399,6 +403,7 @@ class MonkeyMuxInstallerService {
       );
     }
 
+    final helperGeneration = _hostHelperGenerations[session.hostId];
     final request = _MonkeyMuxInstallInFlight(
       canPrompt: confirmInstall != null,
     );
@@ -421,6 +426,11 @@ class MonkeyMuxInstallerService {
               _installCache[connectionId] = installation;
               // The host has a helper now, so its other connections can find it
               // instead of failing on what they saw before.
+              _hostHelperGenerations.update(
+                session.hostId,
+                (generation) => generation + 1,
+                ifAbsent: () => 1,
+              );
               _passiveInstallFailures.removeWhere(
                 (_, failure) => failure.hostId == session.hostId,
               );
@@ -432,6 +442,7 @@ class MonkeyMuxInstallerService {
             // Keep transient probe/channel failures retryable when no install
             // was attempted, so an existing helper can recover automatically.
             if (identical(_installRequests[connectionId], request) &&
+                _hostHelperGenerations[session.hostId] == helperGeneration &&
                 (request.canPrompt ||
                     error is MonkeyMuxInstallConfirmationRequiredException ||
                     error is MonkeyMuxInstallDeclinedException)) {
