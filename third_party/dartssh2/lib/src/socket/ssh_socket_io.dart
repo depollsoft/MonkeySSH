@@ -143,6 +143,14 @@ class _SocketSink extends SSHPacedSink {
   final SSHNativeSocket _socket;
 
   @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    await Future.any([super.addStream(stream), done]);
+    // A connection that ends meanwhile either leaves the stream paused or
+    // cancels it, which by itself is no error.
+    if (!_socket._outgoing.hasListener) await done;
+  }
+
+  @override
   Future<void> close() => _socket.close();
 
   @override

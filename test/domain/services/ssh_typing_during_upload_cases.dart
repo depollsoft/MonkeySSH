@@ -490,6 +490,15 @@ void registerDomainServicesSshTypingDuringUploadTests() {
         await expectLater(socket.sink.close(), throwsA(isA<SocketException>()));
         expect(SSHPacedSink.drained(socket.sink), isNull);
 
+        // A stream that is being added fails with it.
+        final third = await _Link.open();
+        final adding = SSHNativeSocket(third.near).sink
+            .addStream(Stream.value(_bytes));
+        third
+          ..send([1])
+          ..hangUp();
+        await expectLater(adding, throwsA(isA<SocketException>()));
+
         // Nobody listens to this one.
         final other = await _Link.open();
         SSHNativeSocket(other.near).sink.add(_bytes);
