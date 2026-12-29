@@ -19,6 +19,7 @@ FrameTiming _frame({required int buildMicros, required int rasterMicros}) {
     rasterStart: rasterStart,
     rasterFinish: rasterFinish,
     rasterFinishWallTime: rasterFinish,
+    frameNumber: PlatformDispatcher.instance.frameData.frameNumber,
   );
 }
 
@@ -58,6 +59,41 @@ void registerDomainServicesPerformanceDiagnosticsServiceTests() {
         expect(logger.events, hasLength(1));
         expect(logger.events.single.fields['bound'], 'raster');
         expect(logger.events.single.fields['rasterMs'], 900);
+      });
+
+      test('sums up frames that paint a terminal, by the way it draws', () {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        service.start();
+        logger.events.clear();
+        void frames(int count, {required int? textureRowsPercent}) {
+          for (var i = 1; i <= count; i++) {
+            service
+              ..noteTerminalFrame(textureRowsPercent: textureRowsPercent)
+              ..handleTimings([_frame(buildMicros: i * 10, rasterMicros: i)]);
+          }
+        }
+
+        // Other frames do not count, nor does a sum that the switch cuts short.
+        for (var i = 0; i < 400; i++) {
+          service.handleTimings([_frame(buildMicros: 100, rasterMicros: 100)]);
+        }
+        frames(299, textureRowsPercent: null);
+        expect(logger.events, isEmpty);
+        frames(300, textureRowsPercent: 90);
+        frames(300, textureRowsPercent: null);
+
+        expect(logger.events, hasLength(2));
+        expect(logger.events.first.message, 'terminal');
+        expect(logger.events.first.fields, {
+          'glyphTexture': true,
+          'textureRowsPercent': 90,
+          'frames': 300,
+          'buildMedianUs': 1510,
+          'buildP90Us': 2710,
+          'rasterMedianUs': 151,
+          'rasterP90Us': 271,
+        });
+        expect(logger.events.last.fields['glyphTexture'], isFalse);
       });
     });
   });

@@ -18134,6 +18134,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           : null,
       searchHits: _scrollbackSearch,
       bottomScrollClearance: _scrollbackSearchClearance,
+      useGlyphTexture:
+          ref.watch(terminalGlyphTextureSupportedProvider) &&
+          ref.watch(terminalGlyphTextureNotifierProvider),
       keyboardAppearance: keyboardAppearance,
       padding: terminalViewportPadding,
       resizeTerminalToViewport: !clipsMonkeyMuxSharedGrid,

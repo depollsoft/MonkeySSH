@@ -32,7 +32,17 @@ class PerformanceDiagnosticsService {
   // (not-fully-frozen) periods while still ignoring the odd hitch.
   static const _jankThreshold = Duration(milliseconds: 32);
 
+  // How many frames with a terminal go into one entry.
+  static const _terminalFramesPerEntry = 300;
+
   bool _started = false;
+
+  // The part of the rows that came from the glyph texture, null if it was off,
+  // by the number of a frame that painted a terminal and is not timed yet.
+  final _terminalFrames = <int, int?>{};
+  final _terminalTimings = <FrameTiming>[];
+  bool _terminalTimingsWithTexture = false;
+  int _textureRowsPercents = 0;
 
   /// Registers the frame-timings callback. Safe to call more than once.
   void start() {
@@ -44,10 +54,63 @@ class PerformanceDiagnosticsService {
     _logger.info('perf.frame', 'monitor_started');
   }
 
+  /// Notes that a terminal is painted in the current frame, and how many of its
+  /// rows came from the texture of glyphs. Null when that is switched off.
+  void noteTerminalFrame({required int? textureRowsPercent}) {
+    if (_started) {
+      _terminalFrames[PlatformDispatcher.instance.frameData.frameNumber] =
+          textureRowsPercent;
+    }
+  }
+
+  /// Logs the median and slow times of the frames that painted a terminal, so
+  /// that two settings can be compared on a real device.
+  void _addTerminalFrame(FrameTiming timing) {
+    _terminalFrames.removeWhere((frame, _) => frame < timing.frameNumber);
+    if (!_terminalFrames.containsKey(timing.frameNumber)) {
+      return;
+    }
+    final textureRowsPercent = _terminalFrames.remove(timing.frameNumber);
+    final glyphTexture = textureRowsPercent != null;
+    if (glyphTexture != _terminalTimingsWithTexture) {
+      _terminalTimings.clear();
+      _textureRowsPercents = 0;
+      _terminalTimingsWithTexture = glyphTexture;
+    }
+    _terminalTimings.add(timing);
+    _textureRowsPercents += textureRowsPercent ?? 0;
+    if (_terminalTimings.length < _terminalFramesPerEntry) {
+      return;
+    }
+    int at(double part, Duration Function(FrameTiming) duration) {
+      final sorted = [
+        for (final timing in _terminalTimings) duration(timing).inMicroseconds,
+      ]..sort();
+      return sorted[(sorted.length * part).floor()];
+    }
+
+    _logger.info(
+      'perf.frame',
+      'terminal',
+      fields: {
+        'glyphTexture': glyphTexture,
+        'textureRowsPercent': _textureRowsPercents ~/ _terminalTimings.length,
+        'frames': _terminalTimings.length,
+        'buildMedianUs': at(0.5, (timing) => timing.buildDuration),
+        'buildP90Us': at(0.9, (timing) => timing.buildDuration),
+        'rasterMedianUs': at(0.5, (timing) => timing.rasterDuration),
+        'rasterP90Us': at(0.9, (timing) => timing.rasterDuration),
+      },
+    );
+    _terminalTimings.clear();
+    _textureRowsPercents = 0;
+  }
+
   /// Processes [timings] and logs any janky frame.
   @visibleForTesting
   void handleTimings(List<FrameTiming> timings) {
     for (final timing in timings) {
+      _addTerminalFrame(timing);
       final build = timing.buildDuration;
       final raster = timing.rasterDuration;
       final total = timing.totalSpan;

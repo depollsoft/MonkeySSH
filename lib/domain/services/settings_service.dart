@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show ImageFilter;
 
 import 'package:drift/drift.dart'
     show
@@ -14,6 +15,7 @@ import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/app_metadata.dart';
 import '../../data/database/database.dart';
 import '../models/host_cli_launch_preferences.dart';
 import '../models/terminal_theme.dart';
@@ -275,6 +277,12 @@ abstract final class SettingKeys {
   /// When enabled, Shift+Enter and Alt/Option+Enter add a line instead. Only
   /// desktop platforms offer it; see [supportsChatEnterSends].
   static const chatEnterSends = 'chat_enter_sends';
+
+  /// Whether terminals draw their text from a texture of glyphs; see
+  /// [terminalGlyphTextureSupportedProvider].
+  ///
+  /// Device-local because it is a trial on one device's graphics hardware.
+  static const terminalGlyphTexture = 'terminal_glyph_texture';
 
   /// Whether anonymous analytics and crash reporting are enabled.
   static const telemetryCollection = 'telemetry_collection';
@@ -1088,6 +1096,26 @@ final agentUpdateNotificationsNotifierProvider = _booleanSettingsProvider(
 /// Provider for terminal wake lock with write capability.
 final terminalWakeLockNotifierProvider = _booleanSettingsProvider(
   SettingKeys.terminalWakeLock,
+  defaultValue: false,
+);
+
+/// Whether this build and device offer to draw terminal text from a texture of
+/// glyphs: phones with Impeller, in builds with a diagnostics log.
+///
+/// Desktop is left out because Flutter draws the edges of its letters heavier
+/// or lighter by the colour of the text, which one image cannot do.
+final terminalGlyphTextureSupportedProvider = Provider<bool>(
+  (ref) =>
+      isDiagnosticsLoggingEnabled &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS) &&
+      // True when Impeller draws.
+      ImageFilter.isShaderFilterSupported,
+);
+
+/// Provider for drawing terminal text from a texture of glyphs.
+final terminalGlyphTextureNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.terminalGlyphTexture,
   defaultValue: false,
 );
 

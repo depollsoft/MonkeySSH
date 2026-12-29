@@ -28,6 +28,7 @@ import 'package:flutter/services.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/kitty_placeholder_runs.dart';
+import 'package:monkeyssh/domain/services/performance_diagnostics_service.dart';
 import 'package:xterm/src/core/buffer/cell_offset.dart';
 import 'package:xterm/src/core/buffer/cell_flags.dart';
 import 'package:xterm/src/core/buffer/line.dart';
@@ -63,6 +64,7 @@ import 'package:xterm/src/ui/themes.dart';
 
 import 'monkey_terminal_gesture_handler.dart';
 import 'monkey_terminal_scroll_gesture_handler.dart';
+import 'terminal_glyph_texture.dart';
 import 'terminal_key_input.dart';
 import 'terminal_scroll_mouse_input.dart';
 import 'terminal_selection_text.dart';
@@ -536,6 +538,7 @@ class MonkeyTerminalView extends StatefulWidget {
     this.inlineUnderlinesListenable,
     this.searchHits,
     this.bottomScrollClearance = 0,
+    this.useGlyphTexture = false,
   }) : _liveOutputAutoScroll = liveOutputAutoScroll,
        _inlineUnderlines = inlineUnderlines;
 
@@ -717,6 +720,9 @@ class MonkeyTerminalView extends StatefulWidget {
   /// scrolling belongs to the program. What overlays it covers its bottom
   /// rows instead.
   final double bottomScrollClearance;
+
+  /// Whether to draw rows of text from a [TerminalGlyphTexture] where possible.
+  final bool useGlyphTexture;
 
   @override
   State<MonkeyTerminalView> createState() => MonkeyTerminalViewState();
@@ -1336,6 +1342,9 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
           onEditableRect: _onEditableRect,
           composingText: _composingText,
           selectionRegistrar: SelectionContainer.maybeOf(context),
+          glyphTexturePixelRatio: widget.useGlyphTexture
+              ? MediaQuery.devicePixelRatioOf(context)
+              : null,
         );
         return Builder(builder: buildTerminalLeaf);
       },
@@ -2149,6 +2158,7 @@ class _TerminalView extends LeafRenderObjectWidget {
     this.onEditableRect,
     this.composingText,
     this.selectionRegistrar,
+    this.glyphTexturePixelRatio,
   });
 
   final Terminal terminal;
@@ -2194,6 +2204,8 @@ class _TerminalView extends LeafRenderObjectWidget {
 
   final SelectionRegistrar? selectionRegistrar;
 
+  final double? glyphTexturePixelRatio;
+
   @override
   MonkeyRenderTerminal createRenderObject(BuildContext context) {
     return MonkeyRenderTerminal(
@@ -2218,7 +2230,7 @@ class _TerminalView extends LeafRenderObjectWidget {
       onEditableRect: onEditableRect,
       composingText: composingText,
       selectionRegistrar: selectionRegistrar,
-    );
+    )..glyphTexturePixelRatio = glyphTexturePixelRatio;
   }
 
   @override
@@ -2247,11 +2259,13 @@ class _TerminalView extends LeafRenderObjectWidget {
       ..focusNode = focusNode
       ..onEditableRect = onEditableRect
       ..composingText = composingText
-      ..selectionRegistrar = selectionRegistrar;
+      ..selectionRegistrar = selectionRegistrar
+      ..glyphTexturePixelRatio = glyphTexturePixelRatio;
   }
 }
 
-class MonkeyTerminalPainter extends TerminalPainter {
+class MonkeyTerminalPainter extends TerminalPainter
+    implements TerminalGlyphSource {
   MonkeyTerminalPainter({
     required super.theme,
     required super.textStyle,
@@ -2447,6 +2461,45 @@ class MonkeyTerminalPainter extends TerminalPainter {
     }
     _backgroundPaintColorCache.clear();
     _cellForegroundColorCache.clear();
+    glyphTexture?.reset();
+  }
+
+  /// What rows of text are drawn from where possible, or null to draw every
+  /// row on its own.
+  TerminalGlyphTexture? glyphTexture;
+
+  @override
+  bool isRectPaintedBlockElement(int charCode) =>
+      _isRectPaintedBlockElement(charCode);
+
+  @override
+  Paragraph? layOutGlyph(
+    int charCode, {
+    required bool bold,
+    required bool italic,
+  }) {
+    const color = Color(0xFFFFFFFF);
+    final inRun = _isBatchableForegroundCodePoint(charCode);
+    final style = inRun
+        ? _resolveRunTextStyle(
+            color: color,
+            bold: bold,
+            italic: italic,
+            overline: false,
+            strikethrough: false,
+            decorationColor: null,
+          )
+        : textStyle.toTextStyle(color: color, bold: bold, italic: italic);
+    final builder = ParagraphBuilder(style.getParagraphStyle())
+      ..pushStyle(style.getTextStyle(textScaler: textScaler))
+      ..addText(String.fromCharCode(charCode));
+    final paragraph = builder.build()
+      ..layout(const ParagraphConstraints(width: double.infinity));
+    if (inRun && (paragraph.maxIntrinsicWidth - cellSize.width).abs() > 0.001) {
+      paragraph.dispose();
+      return null;
+    }
+    return paragraph;
   }
 
   // Memoised results of the WCAG contrast resolvers below. Backgrounds are
@@ -2483,6 +2536,7 @@ class MonkeyTerminalPainter extends TerminalPainter {
   @override
   void dispose() {
     _clearCaches();
+    glyphTexture?.dispose();
     super.dispose();
   }
 
@@ -3464,6 +3518,7 @@ class MonkeyTerminalPainter extends TerminalPainter {
     return false;
   }
 
+  @override
   @visibleForTesting
   Color resolveMonkeyTerminalCellForegroundColor(CellData cellData) {
     final cellFlags = cellData.flags;
@@ -3575,6 +3630,10 @@ int _cellColorType(int cellColor) => cellColor & CellColor.typeMask;
 
 int _cellBackgroundColorType(CellData cellData) =>
     _cellColorType(cellData.background);
+
+/// Where the terminal is on the screen, and how much it is stretched sideways
+/// to fill the width that whole cells leave over.
+typedef _GlyphOrigin = (Offset, double);
 
 class MonkeyRenderTerminal extends RenderBox
     with RelayoutWhenSystemFontsChangeMixin, Selectable, SelectionRegistrant {
@@ -3778,6 +3837,71 @@ class MonkeyRenderTerminal extends RenderBox
     if (_terminalThemesEqual(value, _painter.theme)) return;
     _painter.theme = value;
     markNeedsPaint();
+  }
+
+  /// The texture that text is drawn from, if any.
+  @visibleForTesting
+  TerminalGlyphTexture? get glyphTexture => _painter.glyphTexture;
+
+  /// The physical pixels per logical one to draw text from a texture of glyphs
+  /// for, or null to draw every row of text on its own.
+  set glyphTexturePixelRatio(double? value) {
+    final texture = _painter.glyphTexture;
+    if (value == texture?.pixelRatio) return;
+    texture?.dispose();
+    _painter.glyphTexture = value == null
+        ? null
+        : TerminalGlyphTexture(_painter, value, markNeedsPaint);
+    markNeedsPaint();
+  }
+
+  // The place on the screen that the texture's glyphs were last drawn for, and
+  // the one seen in the last frame.
+  _GlyphOrigin? _glyphOrigin;
+  _GlyphOrigin? _seenOrigin;
+  bool _isWatchingGlyphOrigin = false;
+
+  /// Null under any other scale, or a rotation.
+  _GlyphOrigin? _originOnScreen() {
+    final storage = getTransformTo(null).storage;
+    final stretch = storage[0];
+    storage[0] = 1;
+    final at = MatrixUtils.getAsTranslation(Matrix4.fromFloat64List(storage));
+    return at == null || stretch < 1 || stretch > 1.05 ? null : (at, stretch);
+  }
+
+  /// Repaints once the terminal has come to rest elsewhere on the screen, such
+  /// as after a page transition. Its layer moves without a repaint, which
+  /// leaves the glyphs between the physical pixels.
+  void _watchGlyphOrigin() {
+    if (_isWatchingGlyphOrigin) return;
+    _isWatchingGlyphOrigin = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _isWatchingGlyphOrigin = false;
+      if (!attached || _painter.glyphTexture == null) return;
+      final origin = _originOnScreen();
+      if (origin != _glyphOrigin) {
+        if (origin == _seenOrigin) {
+          markNeedsPaint();
+        } else {
+          SchedulerBinding.instance.scheduleFrame();
+        }
+      }
+      _seenOrigin = origin;
+      _watchGlyphOrigin();
+    });
+  }
+
+  /// The texture to draw this frame's text from, if there is one and nothing
+  /// scales it.
+  TerminalGlyphTexture? _beginGlyphs(Canvas canvas, Offset offset) {
+    final texture = _painter.glyphTexture;
+    if (texture == null) return null;
+    _watchGlyphOrigin();
+    final origin = _glyphOrigin = _originOnScreen();
+    final (at, stretch) = origin ?? (Offset.zero, 1.0);
+    texture.beginFrame(canvas, at - offset.scale(stretch, 1), stretch);
+    return origin == null ? null : texture;
   }
 
   List<TerminalTextUnderline> _inlineUnderlines;
@@ -5269,6 +5393,9 @@ class MonkeyRenderTerminal extends RenderBox
     final stopwatch = Stopwatch()..start();
     _paint(context, offset);
     _maybeLogTerminalPaint(stopwatch.elapsedMicroseconds);
+    PerformanceDiagnosticsService.instance.noteTerminalFrame(
+      textureRowsPercent: _painter.glyphTexture?.rowsDrawnPercent,
+    );
     context.setWillChangeHint();
   }
 
@@ -5382,13 +5509,16 @@ class MonkeyRenderTerminal extends RenderBox
     final foregroundStopwatch = _measureTerminalPaintPhases
         ? (Stopwatch()..start())
         : null;
+    final glyphs = _beginGlyphs(canvas, offset);
     for (var i = effectFirstLine; i <= effectLastLine; i++) {
-      _painter.paintLineForegrounds(
-        canvas,
-        _linePaintOffset(offset, i),
-        lines[i],
-      );
+      final lineOffset = _linePaintOffset(offset, i);
+      if (glyphs != null) {
+        if (glyphs.addLine(lines[i], lineOffset)) continue;
+        glyphs.flush();
+      }
+      _painter.paintLineForegrounds(canvas, lineOffset, lines[i]);
     }
+    glyphs?.flush();
     if (foregroundStopwatch != null) {
       _lastForegroundPaintMicros = foregroundStopwatch.elapsedMicroseconds;
     }

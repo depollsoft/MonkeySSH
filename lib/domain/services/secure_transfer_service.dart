@@ -284,6 +284,7 @@ class SecureTransferService {
     SettingKeys.openHostsRestore,
     SettingKeys.pushAwaitingHosts,
     SettingKeys.showKeyboardToolbar,
+    SettingKeys.terminalGlyphTexture,
   };
 
   /// Whether [key] is a setting that stays on this device: onboarding state
