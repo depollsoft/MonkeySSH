@@ -3,7 +3,7 @@ import 'package:monkeyssh/domain/models/window_linked_artifact.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 
 void main() {
-  group('WindowLinkedArtifact URL validation & recognition', () {
+  group('WindowLinkedArtifact URL & path validation', () {
     test('accepts normalized HTTPS URLs and rejects unsafe schemes', () {
       expect(
         normalizeSafeHttpsArtifactUrl(
@@ -33,25 +33,91 @@ void main() {
       );
     });
 
-    test('restricts direct-open PRs to recognized code-hosting paths', () {
+    test('validates remote file paths and extracts filenames', () {
+      expect(
+        normalizeSafeRemoteArtifactPath('/Users/dev/MonkeySSH/docs/spec.md'),
+        '/Users/dev/MonkeySSH/docs/spec.md',
+      );
+      expect(
+        normalizeSafeRemoteArtifactPath('~/reports/perf.md'),
+        '~/reports/perf.md',
+      );
+      expect(
+        normalizeSafeRemoteArtifactPath(r'C:\Users\dev\report.md'),
+        r'C:\Users\dev\report.md',
+      );
+      expect(normalizeSafeRemoteArtifactPath(''), isNull);
+      expect(normalizeSafeRemoteArtifactPath('/'), isNull);
+      expect(normalizeSafeRemoteArtifactPath('~'), isNull);
+      expect(normalizeSafeRemoteArtifactPath('https://example.com/a'), isNull);
+      expect(normalizeSafeRemoteArtifactPath('/tmp/bad\nname.md'), isNull);
+
+      const posixFile = WindowLinkedArtifact(
+        kind: LinkedArtifactKind.file,
+        path: '/Users/dev/MonkeySSH/docs/reconnect-spec.md',
+      );
+      expect(posixFile.isLocalFile, isTrue);
+      expect(posixFile.fileName, 'reconnect-spec.md');
+      expect(posixFile.compactLabel, 'reconnect-spec.md');
+      expect(posixFile.displayTitle, 'reconnect-spec.md');
+      expect(
+        posixFile.copyValue,
+        '/Users/dev/MonkeySSH/docs/reconnect-spec.md',
+      );
+      expect(posixFile.parsedUri, isNull);
+
+      const winFile = WindowLinkedArtifact(
+        kind: LinkedArtifactKind.file,
+        path: r'C:\Users\dev\Report.PDF',
+      );
+      expect(winFile.fileName, 'Report.PDF');
+      expect(winFile.canonicalKey, r'file:c:\users\dev\report.pdf');
+    });
+
+    test('restricts direct-open URLs to recognized PR and issue paths', () {
       const recognized = [
-        'https://github.com/depollsoft/MonkeySSH/pull/482',
-        'https://www.github.com/depollsoft/MonkeySSH/pull/482/files',
-        'https://gitlab.com/group/sub/repo/-/merge_requests/91',
-        'https://bitbucket.org/team/repo/pull-requests/12',
-        'https://codeberg.org/dev/app/pulls/7',
-        'https://dev.azure.com/org/proj/_git/repo/pullrequest/55',
-        'https://acme.visualstudio.com/proj/_git/repo/pullrequest/19',
+        (
+          LinkedArtifactKind.pullRequest,
+          'https://github.com/depollsoft/MonkeySSH/pull/482',
+        ),
+        (
+          LinkedArtifactKind.pullRequest,
+          'https://www.github.com/depollsoft/MonkeySSH/pull/482/files',
+        ),
+        (
+          LinkedArtifactKind.pullRequest,
+          'https://gitlab.com/group/sub/repo/-/merge_requests/91',
+        ),
+        (
+          LinkedArtifactKind.pullRequest,
+          'https://bitbucket.org/team/repo/pull-requests/12',
+        ),
+        (
+          LinkedArtifactKind.pullRequest,
+          'https://codeberg.org/dev/app/pulls/7',
+        ),
+        (
+          LinkedArtifactKind.pullRequest,
+          'https://dev.azure.com/org/proj/_git/repo/pullrequest/55',
+        ),
+        (
+          LinkedArtifactKind.pullRequest,
+          'https://acme.visualstudio.com/proj/_git/repo/pullrequest/19',
+        ),
+        (
+          LinkedArtifactKind.issue,
+          'https://github.com/depollsoft/MonkeySSH/issues/87',
+        ),
+        (LinkedArtifactKind.issue, 'https://gitlab.com/org/repo/-/issues/14'),
+        (LinkedArtifactKind.issue, 'https://bitbucket.org/team/repo/issues/9'),
+        (LinkedArtifactKind.issue, 'https://codeberg.org/dev/app/issues/3'),
       ];
-      for (final url in recognized) {
-        final artifact = WindowLinkedArtifact(
-          kind: LinkedArtifactKind.pullRequest,
-          url: url,
-        );
+      for (final (kind, url) in recognized) {
+        final artifact = WindowLinkedArtifact(kind: kind, url: url);
         expect(
-          artifact.isRecognizedDirectOpenPr,
+          artifact.isRecognizedDirectOpenUrl,
           isTrue,
-          reason: 'Expected direct open for $url',
+          reason: 'Expected direct open for $kind $url',
         );
       }
 
@@ -68,16 +134,13 @@ void main() {
           LinkedArtifactKind.pullRequest,
           'https://github.com/depollsoft/MonkeySSH',
         ),
-        (
-          LinkedArtifactKind.issue,
-          'https://github.com/depollsoft/MonkeySSH/issues/482',
-        ),
-        (LinkedArtifactKind.preview, 'https://preview.example.com/pr-482'),
+        (LinkedArtifactKind.issue, 'https://jira.internal.corp/browse/APP-42'),
+        (LinkedArtifactKind.link, 'https://example.com/some-link'),
       ];
       for (final (kind, url) in requiresSheet) {
         final artifact = WindowLinkedArtifact(kind: kind, url: url);
         expect(
-          artifact.isRecognizedDirectOpenPr,
+          artifact.isRecognizedDirectOpenUrl,
           isFalse,
           reason: 'Expected sheet inspection before opening $url',
         );
@@ -105,22 +168,14 @@ void main() {
       );
       expect(gl.compactLabel, '!91');
       expect(gl.referenceLabel, 'org/repo!91');
-
-      const preview = WindowLinkedArtifact(
-        kind: LinkedArtifactKind.preview,
-        url: 'https://preview.example.com/build-4',
-        status: LinkedArtifactStatus.ready,
-      );
-      expect(preview.compactLabel, 'Preview');
-      expect(preview.isMonoCompactLabel, isFalse);
     });
   });
 
-  group('Sorting and LinkedArtifactsSummary', () {
-    test('prefers active PRs over merged PRs and other artifacts', () {
-      const preview = WindowLinkedArtifact(
-        kind: LinkedArtifactKind.preview,
-        url: 'https://preview.example.com/1',
+  group('Sorting and MonkeyMux snapshot parsing', () {
+    test('orders active PRs, open issues, local files, then closed/merged', () {
+      const file = WindowLinkedArtifact(
+        kind: LinkedArtifactKind.file,
+        path: '/Users/dev/MonkeySSH/docs/spec.md',
         createdAtEpochSeconds: 300,
       );
       const mergedPr = WindowLinkedArtifact(
@@ -129,6 +184,13 @@ void main() {
         number: 400,
         status: LinkedArtifactStatus.merged,
         createdAtEpochSeconds: 250,
+      );
+      const openIssue = WindowLinkedArtifact(
+        kind: LinkedArtifactKind.issue,
+        url: 'https://github.com/depollsoft/MonkeySSH/issues/87',
+        number: 87,
+        status: LinkedArtifactStatus.open,
+        createdAtEpochSeconds: 150,
       );
       const openPrOlder = WindowLinkedArtifact(
         kind: LinkedArtifactKind.pullRequest,
@@ -146,37 +208,26 @@ void main() {
       );
 
       final summary = LinkedArtifactsSummary.from([
-        preview,
+        file,
         mergedPr,
+        openIssue,
         openPrOlder,
         draftPrNewer,
       ])!;
       expect(summary.primary, draftPrNewer);
-      expect(summary.ordered, [draftPrNewer, openPrOlder, mergedPr, preview]);
-      expect(summary.extraCount, 3);
+      expect(summary.ordered, [
+        draftPrNewer,
+        openPrOlder,
+        openIssue,
+        file,
+        mergedPr,
+      ]);
+      expect(summary.extraCount, 4);
       expect(summary.opensDirectly, isFalse);
       expect(summary.isGenericCountOnly, isFalse);
     });
 
-    test('condenses multiple non-PR links into generic count summary', () {
-      const preview = WindowLinkedArtifact(
-        kind: LinkedArtifactKind.preview,
-        url: 'https://preview.example.com/1',
-        createdAtEpochSeconds: 100,
-      );
-      const doc = WindowLinkedArtifact(
-        kind: LinkedArtifactKind.document,
-        url: 'https://docs.example.com/design',
-        createdAtEpochSeconds: 200,
-      );
-
-      final summary = LinkedArtifactsSummary.from([preview, doc])!;
-      expect(summary.isGenericCountOnly, isTrue);
-      expect(summary.count, 2);
-      expect(summary.opensDirectly, isFalse);
-    });
-
-    test('parses linkedArtifacts from MonkeyMux window snapshot JSON', () {
+    test('parses PR, issue, and file linkedArtifacts from window JSON', () {
       final window = parseMonkeyMuxWindowSnapshotForTesting(<String, Object?>{
         'id': '@3',
         'index': 2,
@@ -193,7 +244,15 @@ void main() {
             'createdAt': 1700000100,
             'updatedAt': 1700000200,
           },
+          {
+            'kind': 'file',
+            'path': '/Users/dev/MonkeySSH/docs/plan.md',
+            'title': 'Implementation plan',
+            'status': 'draft',
+            'createdAt': 1700000150,
+          },
           {'kind': 'pull_request', 'url': 'javascript:alert(1)'},
+          {'kind': 'file', 'path': 'https://example.com/not-a-path'},
           {
             'kind': 'future_kind',
             'url': 'https://example.com/future',
@@ -202,13 +261,18 @@ void main() {
         ],
       });
       expect(window, isNotNull);
-      expect(window!.linkedArtifacts, hasLength(2));
+      expect(window!.linkedArtifacts, hasLength(3));
       expect(window.linkedArtifacts[0].kind, LinkedArtifactKind.pullRequest);
       expect(window.linkedArtifacts[0].number, 1447);
-      expect(window.linkedArtifacts[0].status, LinkedArtifactStatus.open);
-      // Forward-compatibility fallback for unknown future kind.
-      expect(window.linkedArtifacts[1].kind, LinkedArtifactKind.link);
-      expect(window.linkedArtifacts[1].rawKind, 'future_kind');
+      expect(window.linkedArtifacts[1].kind, LinkedArtifactKind.file);
+      expect(
+        window.linkedArtifacts[1].path,
+        '/Users/dev/MonkeySSH/docs/plan.md',
+      );
+      expect(window.linkedArtifacts[1].isLocalFile, isTrue);
+      // Forward-compatibility fallback for unknown future URL kind.
+      expect(window.linkedArtifacts[2].kind, LinkedArtifactKind.link);
+      expect(window.linkedArtifacts[2].rawKind, 'future_kind');
     });
   });
 }

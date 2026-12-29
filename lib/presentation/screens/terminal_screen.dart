@@ -10226,6 +10226,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                       !terminalArtifactsCollapsed,
                 ),
                 onOpenSheet: () => unawaited(_openActiveLinkedArtifactsSheet()),
+                onOpenFile: _openLinkedArtifactFile,
               ),
             ),
           ),
@@ -10584,6 +10585,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       context: context,
       artifacts: _activeWindowLinkedArtifacts,
       artifactsListenable: _activeLinkedArtifactsNotifier,
+      onOpenFile: _openLinkedArtifactFile,
       onRemove:
           muxService != null &&
               session != null &&
@@ -10593,7 +10595,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               session,
               sessionName,
               windowId: windowId,
-              url: artifact.url,
+              artifact: artifact,
             )
           : null,
       onRestore:
@@ -10608,6 +10610,42 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               artifact: artifact,
             )
           : null,
+    );
+  }
+
+  Future<void> _openLinkedArtifactFile(WindowLinkedArtifact artifact) async {
+    final path = artifact.path?.trim();
+    final connectionId = _connectionId;
+    if (path == null || path.isEmpty || connectionId == null || !mounted) {
+      return;
+    }
+    await _runExclusiveTerminalAction(
+      _TerminalExclusiveAction.sftpBrowser,
+      () async {
+        final cwd = _currentTerminalPaneWorkingDirectory;
+        final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
+        try {
+          _pathVerifier.disposeTerminalPathVerificationSftp();
+          final error = await context.pushNamed<String>(
+            Routes.sftp,
+            pathParameters: {'hostId': widget.hostId.toString()},
+            queryParameters: _buildSftpBrowserQueryParameters(
+              connectionId: connectionId,
+              initialPath: path,
+              workingDirectory: cwd,
+            ),
+          );
+          if (error != null && mounted) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text(error)));
+          }
+        } finally {
+          _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
+          _resetTerminalScrollAfterSftpBrowserClosed(
+            focusAlreadyRestored: shouldRestoreKeyboard,
+          );
+        }
+      },
     );
   }
 
@@ -13683,6 +13721,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       onScrollChanged: _updateNativeAcpScroll,
       linkedArtifacts: _activeWindowLinkedArtifacts,
       onOpenLinkedArtifacts: () => unawaited(_openActiveLinkedArtifactsSheet()),
+      onOpenLinkedArtifactFile: _openLinkedArtifactFile,
     );
   }
 

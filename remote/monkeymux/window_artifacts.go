@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	posixpath "path"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,17 +20,18 @@ const (
 
 	maxWindowLinkedArtifacts = 24
 	maxArtifactURLBytes      = 2048
+	maxArtifactPathBytes     = 2048
 	maxArtifactTitleBytes    = 256
 	maxArtifactRepoBytes     = 160
 	maxArtifactRefBytes      = 64
 )
 
-// windowLinkedArtifact is a durable external artifact (such as a pull request,
-// issue, CI run, preview, deployment, or document) reported by an agent for a
-// MonkeyMux window.
+// windowLinkedArtifact is a durable artifact (pull request, issue, or remote
+// file on disk) reported by an agent for a MonkeyMux window.
 type windowLinkedArtifact struct {
 	Kind      string `json:"kind"`
-	URL       string `json:"url"`
+	URL       string `json:"url,omitempty"`
+	Path      string `json:"path,omitempty"`
 	Title     string `json:"title,omitempty"`
 	Repo      string `json:"repo,omitempty"`
 	Number    int    `json:"number,omitempty"`
@@ -52,11 +54,7 @@ type acpOrchestratorSessionScopeResponse struct {
 var validArtifactStatusesByKind = map[string][]string{
 	"pull_request": {"open", "draft", "merged", "closed"},
 	"issue":        {"open", "closed"},
-	"ci_run":       {"queued", "running", "passed", "failed", "cancelled"},
-	"preview":      {"building", "ready", "failed"},
-	"deployment":   {"pending", "running", "ready", "failed"},
-	"document":     {"draft", "ready", "archived"},
-	"link":         {"ready", "archived"},
+	"file":         {"draft", "ready"},
 }
 
 func isValidArtifactKind(kind string) bool {
@@ -137,12 +135,136 @@ func normalizeArtifactURL(raw string) (normalized string, canonicalKey string, p
 	return normalized, canonicalKey, u, nil
 }
 
+func isWindowsDrivePath(p string) bool {
+	if len(p) < 3 {
+		return false
+	}
+	ch := p[0]
+	isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+	return isLetter && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
+}
+
+func isWindowsUNCPath(p string) bool {
+	return strings.HasPrefix(p, `\\`) && len(p) > 2
+}
+
+func cleanWindowsPath(p string) string {
+	if isWindowsUNCPath(p) {
+		rest := strings.ReplaceAll(strings.TrimPrefix(p, `\\`), `\`, `/`)
+		cleaned := posixpath.Clean("/" + rest)
+		cleaned = strings.TrimPrefix(cleaned, "/")
+		if cleaned == "" || cleaned == "." {
+			return ""
+		}
+		return `\\` + strings.ReplaceAll(cleaned, `/`, `\`)
+	}
+	drive := strings.ToUpper(p[:2])
+	rest := strings.ReplaceAll(p[2:], `\`, `/`)
+	cleaned := posixpath.Clean("/" + rest)
+	if cleaned == "/" {
+		return drive + `\`
+	}
+	return drive + strings.ReplaceAll(cleaned, `/`, `\`)
+}
+
+func normalizeArtifactPath(raw string, cwd string) (normalized string, canonicalKey string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", errors.New("path is required for file artifacts")
+	}
+	if len(trimmed) > maxArtifactPathBytes {
+		return "", "", fmt.Errorf("path exceeds %d bytes", maxArtifactPathBytes)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "", "", errors.New("path must not contain control characters")
+		}
+	}
+	if strings.Contains(trimmed, "://") {
+		return "", "", errors.New("file path must be a filesystem path, not a URL")
+	}
+
+	cwd = strings.TrimSpace(cwd)
+	isWin := isWindowsDrivePath(trimmed) || isWindowsUNCPath(trimmed)
+	if !isWin && !strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "~") &&
+		(isWindowsDrivePath(cwd) || isWindowsUNCPath(cwd)) {
+		isWin = true
+		trimmed = strings.TrimRight(cwd, `\/`) + `\` + trimmed
+	}
+
+	if isWin {
+		cleaned := cleanWindowsPath(trimmed)
+		if cleaned == "" || (len(cleaned) == 3 && cleaned[1] == ':' && cleaned[2] == '\\') {
+			return "", "", errors.New("path must point to a file")
+		}
+		if len(cleaned) > maxArtifactPathBytes {
+			return "", "", fmt.Errorf("path exceeds %d bytes", maxArtifactPathBytes)
+		}
+		return cleaned, "file:" + strings.ToLower(cleaned), nil
+	}
+
+	candidate := trimmed
+	if strings.HasPrefix(candidate, "~/") {
+		rest := posixpath.Clean(strings.TrimPrefix(candidate, "~/"))
+		if rest == "." || rest == "" || rest == ".." || strings.HasPrefix(rest, "../") {
+			return "", "", errors.New("path must point to a file")
+		}
+		candidate = "~/" + rest
+	} else if candidate == "~" {
+		return "", "", errors.New("path must point to a file")
+	} else if strings.HasPrefix(candidate, "/") {
+		candidate = posixpath.Clean(candidate)
+		if candidate == "/" || candidate == "." {
+			return "", "", errors.New("path must point to a file")
+		}
+	} else {
+		if cwd != "" && (strings.HasPrefix(cwd, "/") || strings.HasPrefix(cwd, "~/")) {
+			if strings.HasPrefix(cwd, "~/") {
+				joined := posixpath.Clean(strings.TrimPrefix(cwd, "~/") + "/" + candidate)
+				if joined == "." || joined == "" || joined == ".." || strings.HasPrefix(joined, "../") {
+					return "", "", errors.New("path must point to a file")
+				}
+				candidate = "~/" + joined
+			} else {
+				candidate = posixpath.Clean(cwd + "/" + candidate)
+				if candidate == "/" || candidate == "." {
+					return "", "", errors.New("path must point to a file")
+				}
+			}
+		} else {
+			candidate = posixpath.Clean(candidate)
+			if candidate == "." || candidate == ".." || candidate == "" {
+				return "", "", errors.New("path must point to a file")
+			}
+		}
+	}
+	if len(candidate) > maxArtifactPathBytes {
+		return "", "", fmt.Errorf("path exceeds %d bytes", maxArtifactPathBytes)
+	}
+	return candidate, "file:" + candidate, nil
+}
+
 func canonicalArtifactURLKey(raw string) string {
 	_, key, _, err := normalizeArtifactURL(raw)
 	if err != nil {
 		return strings.TrimSpace(raw)
 	}
 	return key
+}
+
+func canonicalArtifactPathKey(raw string, cwd string) string {
+	_, key, err := normalizeArtifactPath(raw, cwd)
+	if err != nil {
+		return "file:" + strings.TrimSpace(raw)
+	}
+	return key
+}
+
+func canonicalArtifactKey(a windowLinkedArtifact, cwd string) string {
+	if a.Kind == "file" || (strings.TrimSpace(a.Path) != "" && strings.TrimSpace(a.URL) == "") {
+		return canonicalArtifactPathKey(a.Path, cwd)
+	}
+	return canonicalArtifactURLKey(a.URL)
 }
 
 func inferArtifactRepoAndNumber(kind string, u *url.URL) (repo string, number int) {
@@ -162,7 +284,7 @@ func inferArtifactRepoAndNumber(kind string, u *url.URL) (repo string, number in
 
 	switch host {
 	case "github.com":
-		// /<owner>/<repo>/pull/<n> | /issues/<n> | /actions/runs/<n>
+		// /<owner>/<repo>/pull/<n> | /issues/<n>
 		if len(segments) >= 4 && segments[0] != "" && segments[1] != "" {
 			if (kind == "pull_request" && (segments[2] == "pull" || segments[2] == "pulls")) ||
 				(kind == "issue" && segments[2] == "issues") {
@@ -170,22 +292,16 @@ func inferArtifactRepoAndNumber(kind string, u *url.URL) (repo string, number in
 					return segments[0] + "/" + segments[1], n
 				}
 			}
-			if kind == "ci_run" && len(segments) >= 5 && segments[2] == "actions" && segments[3] == "runs" {
-				if n := parsePositive(segments[4]); n > 0 {
-					return segments[0] + "/" + segments[1], n
-				}
-			}
 		}
 	case "gitlab.com":
-		// /<group...>/<project>/-/merge_requests/<n> | /-/issues/<n> | /-/pipelines/<n>
+		// /<group...>/<project>/-/merge_requests/<n> | /-/issues/<n>
 		dashIdx := slices.Index(segments, "-")
 		if dashIdx >= 2 && dashIdx+2 < len(segments) {
 			repoPath := strings.Join(segments[:dashIdx], "/")
 			section := segments[dashIdx+1]
 			n := parsePositive(segments[dashIdx+2])
 			if n > 0 && ((kind == "pull_request" && section == "merge_requests") ||
-				(kind == "issue" && section == "issues") ||
-				(kind == "ci_run" && section == "pipelines")) {
+				(kind == "issue" && section == "issues")) {
 				return repoPath, n
 			}
 		}
@@ -228,14 +344,10 @@ func cleanBoundedArtifactText(raw string, maxBytes int) string {
 	return cleaned
 }
 
-func normalizeWindowLinkedArtifact(raw windowLinkedArtifact) (windowLinkedArtifact, string, error) {
+func normalizeWindowLinkedArtifact(raw windowLinkedArtifact, cwd string) (windowLinkedArtifact, string, error) {
 	kind := strings.ToLower(strings.TrimSpace(raw.Kind))
 	if !isValidArtifactKind(kind) {
-		return windowLinkedArtifact{}, "", errors.New("kind must be pull_request, issue, ci_run, preview, deployment, document, or link")
-	}
-	normalizedURL, canonicalKey, parsedURL, err := normalizeArtifactURL(raw.URL)
-	if err != nil {
-		return windowLinkedArtifact{}, "", err
+		return windowLinkedArtifact{}, "", errors.New("kind must be pull_request, issue, or file")
 	}
 	if raw.Number < 0 {
 		return windowLinkedArtifact{}, "", errors.New("number must be a positive integer")
@@ -248,6 +360,33 @@ func normalizeWindowLinkedArtifact(raw windowLinkedArtifact) (windowLinkedArtifa
 		}
 	}
 
+	if kind == "file" {
+		if strings.TrimSpace(raw.URL) != "" {
+			return windowLinkedArtifact{}, "", errors.New("file artifacts use path, not url")
+		}
+		normalizedPath, canonicalKey, err := normalizeArtifactPath(raw.Path, cwd)
+		if err != nil {
+			return windowLinkedArtifact{}, "", err
+		}
+		return windowLinkedArtifact{
+			Kind:      kind,
+			Path:      normalizedPath,
+			Title:     cleanBoundedArtifactText(raw.Title, maxArtifactTitleBytes),
+			Ref:       cleanBoundedArtifactText(raw.Ref, maxArtifactRefBytes),
+			Status:    status,
+			CreatedAt: raw.CreatedAt,
+			UpdatedAt: raw.UpdatedAt,
+			SessionID: strings.TrimSpace(raw.SessionID),
+		}, canonicalKey, nil
+	}
+
+	if strings.TrimSpace(raw.Path) != "" {
+		return windowLinkedArtifact{}, "", fmt.Errorf("%s artifacts use url, not path", kind)
+	}
+	normalizedURL, canonicalKey, parsedURL, err := normalizeArtifactURL(raw.URL)
+	if err != nil {
+		return windowLinkedArtifact{}, "", err
+	}
 	inferredRepo, inferredNumber := inferArtifactRepoAndNumber(kind, parsedURL)
 	repo := cleanBoundedArtifactText(raw.Repo, maxArtifactRepoBytes)
 	if repo == "" {
@@ -279,7 +418,7 @@ func sanitizeRestoredLinkedArtifacts(in []windowLinkedArtifact) []windowLinkedAr
 	seen := make(map[string]struct{}, len(in))
 	out := make([]windowLinkedArtifact, 0, min(len(in), maxWindowLinkedArtifacts))
 	for _, raw := range in {
-		normalized, key, err := normalizeWindowLinkedArtifact(raw)
+		normalized, key, err := normalizeWindowLinkedArtifact(raw, "")
 		if err != nil {
 			continue
 		}
@@ -391,10 +530,6 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 	if request.Artifact == nil {
 		return windowSnapshot{}, windowLinkedArtifact{}, false, errors.New("artifact payload is required")
 	}
-	incoming, key, err := normalizeWindowLinkedArtifact(*request.Artifact)
-	if err != nil {
-		return windowSnapshot{}, windowLinkedArtifact{}, false, err
-	}
 	sessionID := strings.TrimSpace(request.AgentSessionID)
 	now := orchestratorNow().Unix()
 
@@ -414,6 +549,12 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		s.mu.Unlock()
 		return windowSnapshot{}, windowLinkedArtifact{}, false, err
 	}
+	windowCwd := strings.TrimSpace(window.cwd)
+	incoming, key, err := normalizeWindowLinkedArtifact(*request.Artifact, windowCwd)
+	if err != nil {
+		s.mu.Unlock()
+		return windowSnapshot{}, windowLinkedArtifact{}, false, err
+	}
 	if window.nativeAcpBridgeID != "" {
 		if sessionID != "" && window.nativeAcpSessionID != "" && window.nativeAcpSessionID != sessionID {
 			s.mu.Unlock()
@@ -428,7 +569,7 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 	var result windowLinkedArtifact
 	matchedIdx := -1
 	for i, existing := range window.linkedArtifacts {
-		if canonicalArtifactURLKey(existing.URL) == key {
+		if canonicalArtifactKey(existing, windowCwd) == key {
 			matchedIdx = i
 			break
 		}
@@ -441,6 +582,10 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		}
 		if incoming.URL != merged.URL {
 			merged.URL = incoming.URL
+			changed = true
+		}
+		if incoming.Path != merged.Path {
+			merged.Path = incoming.Path
 			changed = true
 		}
 		if incoming.Title != "" && incoming.Title != merged.Title {
@@ -520,9 +665,13 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 }
 
 func (s *muxServer) removeWindowArtifact(request controlMessage) (windowSnapshot, bool, error) {
-	_, key, _, err := normalizeArtifactURL(request.ArtifactURL)
-	if err != nil {
-		return windowSnapshot{}, false, err
+	rawURL := strings.TrimSpace(request.ArtifactURL)
+	rawPath := strings.TrimSpace(request.ArtifactPath)
+	if rawURL == "" && rawPath == "" {
+		return windowSnapshot{}, false, errors.New("url or path is required")
+	}
+	if rawURL != "" && rawPath != "" {
+		return windowSnapshot{}, false, errors.New("specify either url or path, not both")
 	}
 	sessionID := strings.TrimSpace(request.AgentSessionID)
 
@@ -546,10 +695,25 @@ func (s *muxServer) removeWindowArtifact(request controlMessage) (windowSnapshot
 		s.mu.Unlock()
 		return windowSnapshot{}, false, errors.New("artifact removal does not match the window's active session")
 	}
+	windowCwd := strings.TrimSpace(window.cwd)
+	var key string
+	if rawPath != "" {
+		_, key, err = normalizeArtifactPath(rawPath, windowCwd)
+		if err != nil {
+			s.mu.Unlock()
+			return windowSnapshot{}, false, err
+		}
+	} else {
+		_, key, _, err = normalizeArtifactURL(rawURL)
+		if err != nil {
+			s.mu.Unlock()
+			return windowSnapshot{}, false, err
+		}
+	}
 
 	removedIdx := -1
 	for i, existing := range window.linkedArtifacts {
-		if canonicalArtifactURLKey(existing.URL) == key {
+		if canonicalArtifactKey(existing, windowCwd) == key {
 			removedIdx = i
 			break
 		}
@@ -678,6 +842,7 @@ func (c *orchestratorClient) toolReportArtifact(ctx context.Context, rawArgs jso
 	var args struct {
 		Kind   string `json:"kind"`
 		URL    string `json:"url"`
+		Path   string `json:"path"`
 		Title  string `json:"title"`
 		Repo   string `json:"repo"`
 		Number int    `json:"number"`
@@ -687,15 +852,18 @@ func (c *orchestratorClient) toolReportArtifact(ctx context.Context, rawArgs jso
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
+	// Pre-validate shape before round-tripping; relative file paths are
+	// resolved against the owning window's cwd on the server.
 	artifact, _, err := normalizeWindowLinkedArtifact(windowLinkedArtifact{
 		Kind:   args.Kind,
 		URL:    args.URL,
+		Path:   args.Path,
 		Title:  args.Title,
 		Repo:   args.Repo,
 		Number: args.Number,
 		Ref:    args.Ref,
 		Status: args.Status,
-	})
+	}, "")
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -729,14 +897,33 @@ func (c *orchestratorClient) toolReportArtifact(ctx context.Context, rawArgs jso
 
 func (c *orchestratorClient) toolRemoveArtifact(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		URL string `json:"url"`
+		URL  string `json:"url"`
+		Path string `json:"path"`
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
-	normalizedURL, _, _, err := normalizeArtifactURL(args.URL)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	rawURL := strings.TrimSpace(args.URL)
+	rawPath := strings.TrimSpace(args.Path)
+	if rawURL == "" && rawPath == "" {
+		return orchestratorErrorOutcome("url or path is required")
+	}
+	if rawURL != "" && rawPath != "" {
+		return orchestratorErrorOutcome("specify either url or path, not both")
+	}
+	var normalizedURL, normalizedPath string
+	if rawPath != "" {
+		var err error
+		normalizedPath, _, err = normalizeArtifactPath(rawPath, "")
+		if err != nil {
+			return orchestratorErrorOutcome("%v", err)
+		}
+	} else {
+		var err error
+		normalizedURL, _, _, err = normalizeArtifactURL(rawURL)
+		if err != nil {
+			return orchestratorErrorOutcome("%v", err)
+		}
 	}
 	bridgeID, windowToken, sessionID, err := c.resolveCallerArtifactScope(ctx)
 	if err != nil {
@@ -748,6 +935,7 @@ func (c *orchestratorClient) toolRemoveArtifact(ctx context.Context, rawArgs jso
 		WindowToken:    windowToken,
 		AgentSessionID: sessionID,
 		ArtifactURL:    normalizedURL,
+		ArtifactPath:   normalizedPath,
 	})
 	if err != nil {
 		return orchestratorErrorOutcome("failed to remove artifact: %v", err)
@@ -758,11 +946,16 @@ func (c *orchestratorClient) toolRemoveArtifact(ctx context.Context, rawArgs jso
 		windowID = resp.Window.ID
 		count = len(resp.Window.LinkedArtifacts)
 	}
-	return orchestratorJSONOutcome(map[string]any{
+	out := map[string]any{
 		"workspace":     resp.Session,
 		"window":        windowID,
-		"url":           normalizedURL,
 		"removed":       resp.ArtifactRemoved,
 		"artifactCount": count,
-	})
+	}
+	if normalizedPath != "" {
+		out["path"] = normalizedPath
+	} else {
+		out["url"] = normalizedURL
+	}
+	return orchestratorJSONOutcome(out)
 }

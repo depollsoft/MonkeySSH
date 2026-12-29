@@ -8,7 +8,10 @@ import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/models/window_linked_artifact.dart';
 import 'linked_artifact_floating_bar.dart'
-    show LinkedArtifactUrlLauncher, launchLinkedArtifactUrl;
+    show
+        LinkedArtifactFileOpener,
+        LinkedArtifactUrlLauncher,
+        launchLinkedArtifactUrl;
 import 'linked_artifact_icon.dart';
 import 'terminal_overlay_focus.dart';
 
@@ -25,6 +28,7 @@ Future<void> showLinkedArtifactsSheet({
   required List<WindowLinkedArtifact> artifacts,
   ValueListenable<List<WindowLinkedArtifact>>? artifactsListenable,
   LinkedArtifactUrlLauncher onOpenUrl = launchLinkedArtifactUrl,
+  LinkedArtifactFileOpener? onOpenFile,
   LinkedArtifactMutationCallback? onRemove,
   LinkedArtifactMutationCallback? onRestore,
 }) => showModalBottomSheet<void>(
@@ -37,6 +41,12 @@ Future<void> showLinkedArtifactsSheet({
     artifacts: artifacts,
     artifactsListenable: artifactsListenable,
     onOpenUrl: onOpenUrl,
+    onOpenFile: onOpenFile == null
+        ? null
+        : (artifact) async {
+            Navigator.of(sheetContext).pop();
+            await onOpenFile(artifact);
+          },
     onRemove: onRemove,
     onRestore: onRestore,
   ),
@@ -49,6 +59,7 @@ class LinkedArtifactsSheet extends StatefulWidget {
     required this.artifacts,
     this.artifactsListenable,
     this.onOpenUrl = launchLinkedArtifactUrl,
+    this.onOpenFile,
     this.onRemove,
     this.onRestore,
     super.key,
@@ -62,6 +73,9 @@ class LinkedArtifactsSheet extends StatefulWidget {
 
   /// Opens a validated artifact URL externally.
   final LinkedArtifactUrlLauncher onOpenUrl;
+
+  /// Opens a remote-host `file` artifact inside MonkeySSH's SFTP viewer.
+  final LinkedArtifactFileOpener? onOpenFile;
 
   /// Optional handler to hide an artifact from the current window.
   final LinkedArtifactMutationCallback? onRemove;
@@ -101,13 +115,26 @@ class _LinkedArtifactsSheetState extends State<LinkedArtifactsSheet> {
     });
   }
 
-  Future<void> _copyUrl(WindowLinkedArtifact artifact) async {
-    await Clipboard.setData(ClipboardData(text: artifact.url));
+  Future<void> _copyTarget(WindowLinkedArtifact artifact) async {
+    final text = artifact.copyValue;
+    if (text.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: text));
     unawaited(HapticFeedback.selectionClick());
-    _showFeedback('Copied URL to clipboard');
+    _showFeedback(
+      artifact.isLocalFile
+          ? 'Copied path to clipboard'
+          : 'Copied URL to clipboard',
+    );
   }
 
   Future<void> _openArtifact(WindowLinkedArtifact artifact) async {
+    if (artifact.isLocalFile) {
+      final openFile = widget.onOpenFile;
+      if (openFile == null) return;
+      unawaited(HapticFeedback.selectionClick());
+      await openFile(artifact);
+      return;
+    }
     final uri = artifact.parsedUri;
     if (uri == null) return;
     unawaited(HapticFeedback.selectionClick());
@@ -248,8 +275,10 @@ class _LinkedArtifactsSheetState extends State<LinkedArtifactsSheet> {
                   artifact: ordered[index],
                   surface: surface,
                   minTouchTarget: minTouchTarget,
+                  canOpen:
+                      !ordered[index].isLocalFile || widget.onOpenFile != null,
                   onOpen: () => unawaited(_openArtifact(ordered[index])),
-                  onCopyUrl: () => unawaited(_copyUrl(ordered[index])),
+                  onCopyTarget: () => unawaited(_copyTarget(ordered[index])),
                   onHide: widget.onRemove == null
                       ? null
                       : () => unawaited(_hideArtifact(ordered[index])),
@@ -309,16 +338,18 @@ class _LinkedArtifactSheetRow extends StatelessWidget {
     required this.artifact,
     required this.surface,
     required this.minTouchTarget,
+    required this.canOpen,
     required this.onOpen,
-    required this.onCopyUrl,
+    required this.onCopyTarget,
     this.onHide,
   });
 
   final WindowLinkedArtifact artifact;
   final Color surface;
   final double minTouchTarget;
+  final bool canOpen;
   final VoidCallback onOpen;
-  final VoidCallback onCopyUrl;
+  final VoidCallback onCopyTarget;
   final VoidCallback? onHide;
 
   @override
@@ -329,6 +360,7 @@ class _LinkedArtifactSheetRow extends StatelessWidget {
     final titleColor = legibleColor(scheme.onSurface, background: surface);
     final repoLabel = artifact.repo;
     final hasRepoAndNumber =
+        !artifact.isLocalFile &&
         repoLabel != null &&
         repoLabel.isNotEmpty &&
         artifact.number != null &&
@@ -337,6 +369,15 @@ class _LinkedArtifactSheetRow extends StatelessWidget {
     final refSuffix = hasRepoAndNumber ? artifact.compactLabel : null;
     final statusLabel = artifact.statusLabel;
     final reportedAge = artifact.reportedAgeLabel();
+    final destinationText = artifact.isLocalFile
+        ? artifact.compactPathDisplay
+        : artifact.hostDisplay;
+    final destinationSemantic = artifact.isLocalFile
+        ? (artifact.path ?? '')
+        : artifact.hostDisplay;
+    final destinationIcon = artifact.isLocalFile
+        ? Icons.folder_open_outlined
+        : Icons.open_in_new_rounded;
     final refSemantic = [
       if (artifact.referenceLabel case final fullRef? when fullRef.isNotEmpty)
         fullRef,
@@ -347,15 +388,17 @@ class _LinkedArtifactSheetRow extends StatelessWidget {
       children: [
         Expanded(
           child: Semantics(
-            button: true,
+            button: canOpen,
             label:
                 '${artifact.displayTitle}'
                 '${refSemantic.isNotEmpty ? ', $refSemantic' : ''}'
-                '${artifact.hostDisplay.isNotEmpty ? ', ${artifact.hostDisplay}' : ''}',
-            hint: 'Double tap to open in browser',
+                '${destinationSemantic.isNotEmpty ? ', $destinationSemantic' : ''}',
+            hint: artifact.isLocalFile
+                ? (canOpen ? 'Double tap to open in file viewer' : null)
+                : 'Double tap to open in browser',
             child: InkWell(
               key: ValueKey('linked-artifact-row-${artifact.canonicalKey}'),
-              onTap: onOpen,
+              onTap: canOpen ? onOpen : null,
               child: Padding(
                 padding: const EdgeInsetsDirectional.fromSTEB(20, 10, 4, 10),
                 child: Row(
@@ -442,15 +485,15 @@ class _LinkedArtifactSheetRow extends StatelessWidget {
                               ],
                             ),
                           ],
-                          if (artifact.hostDisplay.isNotEmpty ||
+                          if (destinationText.isNotEmpty ||
                               reportedAge != null) ...[
                             const SizedBox(height: 2),
                             Row(
                               children: [
-                                if (artifact.hostDisplay.isNotEmpty) ...[
+                                if (destinationText.isNotEmpty) ...[
                                   Flexible(
                                     child: Text(
-                                      artifact.hostDisplay,
+                                      destinationText,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: FluttyTheme.monoStyle.copyWith(
@@ -462,14 +505,14 @@ class _LinkedArtifactSheetRow extends StatelessWidget {
                                   ),
                                   const SizedBox(width: 3),
                                   Icon(
-                                    Icons.open_in_new_rounded,
+                                    destinationIcon,
                                     size: 11.5,
                                     color: muted,
                                   ),
                                 ],
                                 if (reportedAge != null)
                                   Text(
-                                    artifact.hostDisplay.isNotEmpty
+                                    destinationText.isNotEmpty
                                         ? ' · $reportedAge'
                                         : 'reported $reportedAge',
                                     maxLines: 1,
@@ -494,13 +537,13 @@ class _LinkedArtifactSheetRow extends StatelessWidget {
         ),
         IconButton(
           key: ValueKey('linked-artifact-copy-${artifact.canonicalKey}'),
-          tooltip: 'Copy URL',
+          tooltip: artifact.isLocalFile ? 'Copy path' : 'Copy URL',
           icon: Icon(Icons.copy_rounded, size: 18, color: muted),
           constraints: BoxConstraints.tightFor(
             width: minTouchTarget,
             height: minTouchTarget,
           ),
-          onPressed: onCopyUrl,
+          onPressed: onCopyTarget,
         ),
         if (onHide != null)
           IconButton(

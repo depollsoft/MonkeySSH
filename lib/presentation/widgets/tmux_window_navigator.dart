@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/rendering.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -2112,12 +2113,31 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
               showLinkedArtifactsSheet(
                 context: context,
                 artifacts: window.linkedArtifacts,
+                onOpenFile: (artifact) async {
+                  final path = artifact.path?.trim();
+                  final router = GoRouter.maybeOf(context);
+                  final messenger = ScaffoldMessenger.maybeOf(context);
+                  if (path == null || path.isEmpty || router == null) return;
+                  final cwd = nativeSession?.cwd ?? window.currentPath;
+                  final location = Uri(
+                    path: '/sftp/${widget.session.hostId}',
+                    queryParameters: {
+                      'path': path,
+                      'cwd': ?cwd,
+                      'connectionId': '${widget.session.connectionId}',
+                    },
+                  ).toString();
+                  final error = await router.push<String>(location);
+                  if (error != null && mounted) {
+                    messenger?.showSnackBar(SnackBar(content: Text(error)));
+                  }
+                },
                 onRemove: muxService != null && window.id != null
                     ? (artifact) => muxService.removeWindowArtifact(
                         widget.session,
                         widget.tmuxSessionName,
                         windowId: window.id!,
-                        url: artifact.url,
+                        artifact: artifact,
                       )
                     : null,
                 onRestore: muxService != null && window.id != null

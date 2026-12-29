@@ -13,6 +13,11 @@ import 'scroll_edge_fade.dart';
 /// Launches a validated HTTPS linked artifact URI in the external browser.
 typedef LinkedArtifactUrlLauncher = Future<void> Function(Uri uri);
 
+/// Opens a remote-host `file` artifact inside MonkeySSH's SFTP viewer.
+typedef LinkedArtifactFileOpener = Future<void> Function(
+  WindowLinkedArtifact artifact,
+);
+
 /// Default external URL opener for linked artifacts.
 Future<void> launchLinkedArtifactUrl(Uri uri) async {
   await launchUrl(uri, mode: LaunchMode.externalApplication);
@@ -38,6 +43,7 @@ class LinkedArtifactFloatingBar extends StatelessWidget {
     required this.artifacts,
     required this.onOpenSheet,
     this.onOpenUrl = launchLinkedArtifactUrl,
+    this.onOpenFile,
     this.horizontalPadding = 12,
     this.collapsed = false,
     this.onToggleCollapsed,
@@ -51,8 +57,11 @@ class LinkedArtifactFloatingBar extends StatelessWidget {
   /// Opens the linked-artifacts sheet for inspection, copying, or hiding.
   final VoidCallback onOpenSheet;
 
-  /// Launches a recognized pull request directly in the external browser.
+  /// Launches a recognized pull request or issue directly in the browser.
   final LinkedArtifactUrlLauncher onOpenUrl;
+
+  /// Opens a local remote-host `file` artifact over SFTP in MonkeySSH's viewer.
+  final LinkedArtifactFileOpener? onOpenFile;
 
   /// Horizontal inset aligning the pills with the content column.
   final double horizontalPadding;
@@ -120,6 +129,7 @@ class LinkedArtifactFloatingBar extends StatelessWidget {
                           artifact: visible[i],
                           onOpenSheet: onOpenSheet,
                           onOpenUrl: onOpenUrl,
+                          onOpenFile: onOpenFile,
                         ),
                       ],
                       if (overflowCount > 0) ...[
@@ -151,15 +161,29 @@ class _LinkedArtifactFloatingChip extends StatelessWidget {
     required this.artifact,
     required this.onOpenSheet,
     required this.onOpenUrl,
+    this.onOpenFile,
     this.chipKey,
   });
 
   final WindowLinkedArtifact artifact;
   final VoidCallback onOpenSheet;
   final LinkedArtifactUrlLauncher onOpenUrl;
+  final LinkedArtifactFileOpener? onOpenFile;
   final Key? chipKey;
 
+  bool get _usesMonoPrimary {
+    if (artifact.isLocalFile) {
+      return artifact.title == null || artifact.title!.isEmpty;
+    }
+    return artifact.isMonoCompactLabel;
+  }
+
   String get _primaryLabel {
+    if (artifact.isLocalFile) {
+      final title = artifact.title;
+      if (title != null && title.isNotEmpty) return title;
+      return artifact.compactLabel;
+    }
     if (artifact.isMonoCompactLabel) return artifact.compactLabel;
     final title = artifact.title;
     if (title != null && title.isNotEmpty) return title;
@@ -169,24 +193,32 @@ class _LinkedArtifactFloatingChip extends StatelessWidget {
   String? get _secondaryStatusLabel {
     final status = artifact.statusLabel;
     if (status == null) return null;
+    if (artifact.isLocalFile) {
+      return artifact.status == LinkedArtifactStatus.draft ? status : null;
+    }
     if (artifact.isMonoCompactLabel) return status;
     final hasTitle = artifact.title != null && artifact.title!.isNotEmpty;
     if (!hasTitle) return status;
-    if (artifact.status == LinkedArtifactStatus.failed ||
-        artifact.status == LinkedArtifactStatus.running) {
-      return status;
-    }
     return null;
   }
 
   String get _tooltip {
     final status = artifact.statusLabel;
     final statusPart = status == null ? '' : ' · $status';
+    if (artifact.isLocalFile) {
+      final label = artifact.displayTitle;
+      final pathPart = artifact.path != null && artifact.path != label
+          ? ' (${artifact.path})'
+          : '';
+      return onOpenFile != null
+          ? '$label$statusPart$pathPart (tap to view over SFTP, hold for details)'
+          : '$label$statusPart$pathPart (tap to inspect)';
+    }
     final title = artifact.title;
     final titlePart = title != null && title.isNotEmpty ? ' — $title' : '';
     final header =
         '${artifact.kind.displayLabel} ${artifact.compactLabel}$statusPart$titlePart';
-    return artifact.isRecognizedDirectOpenPr
+    return artifact.isRecognizedDirectOpenUrl
         ? '$header (tap to open, hold for details)'
         : '$header (tap to inspect)';
   }
@@ -197,12 +229,27 @@ class _LinkedArtifactFloatingChip extends StatelessWidget {
     return '${artifact.kind.displayLabel} $_primaryLabel$statusPart';
   }
 
-  String get _semanticsHint => artifact.isRecognizedDirectOpenPr
-      ? 'Double tap to open in browser, or long press for details'
-      : 'Double tap to show linked artifacts';
+  String get _semanticsHint {
+    if (artifact.isLocalFile && onOpenFile != null) {
+      return 'Double tap to open in file viewer, or long press for details';
+    }
+    if (artifact.isRecognizedDirectOpenUrl) {
+      return 'Double tap to open in browser, or long press for details';
+    }
+    return 'Double tap to show linked artifacts';
+  }
 
   void _handleTap() {
-    if (artifact.isRecognizedDirectOpenPr) {
+    if (artifact.isLocalFile) {
+      final openFile = onOpenFile;
+      if (openFile != null) {
+        unawaited(openFile(artifact));
+        return;
+      }
+      onOpenSheet();
+      return;
+    }
+    if (artifact.isRecognizedDirectOpenUrl) {
       final uri = artifact.parsedUri;
       if (uri != null) {
         unawaited(onOpenUrl(uri));
@@ -221,7 +268,7 @@ class _LinkedArtifactFloatingChip extends StatelessWidget {
     final muted = legibleColor(scheme.onSurfaceVariant, background: fill);
     final primaryText = _primaryLabel;
     final statusText = _secondaryStatusLabel;
-    final useMono = artifact.isMonoCompactLabel;
+    final useMono = _usesMonoPrimary;
 
     final capsule = AcpFloatingSurface(
       borderRadius: BorderRadius.circular(999),

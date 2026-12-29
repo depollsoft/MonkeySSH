@@ -792,10 +792,11 @@ type controlMessage struct {
 	AgentTool      string `json:"agentTool,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
 
-	// Artifact and ArtifactURL configure report_artifact and remove_artifact
-	// (window-artifacts-v1).
-	Artifact    *windowLinkedArtifact `json:"artifact,omitempty"`
-	ArtifactURL string                `json:"artifactUrl,omitempty"`
+	// Artifact, ArtifactURL, and ArtifactPath configure report_artifact and
+	// remove_artifact (window-artifacts-v1).
+	Artifact     *windowLinkedArtifact `json:"artifact,omitempty"`
+	ArtifactURL  string                `json:"artifactUrl,omitempty"`
+	ArtifactPath string                `json:"artifactPath,omitempty"`
 }
 
 type controlResponse struct {

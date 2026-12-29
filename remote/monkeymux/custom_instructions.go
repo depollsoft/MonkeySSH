@@ -48,10 +48,10 @@ func (b customInstructionsBundle) HasInstructions() bool {
 // Many agents see an MCP tool schema without acting on initialize instructions.
 // Deliver this rule through their native instruction channel alongside any
 // custom instruction files when MonkeyMux MCP is enabled.
-const linkedArtifactGuidance = "When your MonkeyMux workspace provides `report_artifact`, call it immediately after creating a pull request with its canonical HTTPS URL, title, repository, number, and current status (`draft` or `open`). " +
+const linkedArtifactGuidance = "When your MonkeyMux workspace provides `report_artifact`, call it immediately after creating a pull request or issue with its canonical HTTPS URL, title, repository, number, and current status (`draft` or `open`). " +
 	"Call `report_artifact` again with the same URL when you observe a status change (`draft`, `open`, `merged`, or `closed`). " +
-	"Also report other durable user-facing links you create, such as previews, deployments, issues, CI runs, or documents. " +
-	"Do not report incidental links, repeat unchanged reports, or poll solely to refresh artifacts. Call `remove_artifact` if you reported a URL in error."
+	"Also report durable local files you create specifically for the user to inspect (such as specs, plans, reports, or generated images) with `kind: \"file\"` and `path`, not routine source edits. " +
+	"Do not report incidental links, repeat unchanged reports, or poll solely to refresh artifacts. Call `remove_artifact` if you reported an artifact in error."
 
 func (b customInstructionsBundle) withLinkedArtifacts(env []string) customInstructionsBundle {
 	if !customInstructionsEnabled(env) || strings.Contains(b.Combined, linkedArtifactGuidance) {

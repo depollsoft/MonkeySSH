@@ -5193,6 +5193,37 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               showLinkedArtifactsSheet(
                 context: context,
                 artifacts: presentation.linkedArtifacts,
+                onOpenFile: (activeSession?.hostId ?? key?.hostId) == null
+                    ? null
+                    : (artifact) async {
+                        final path = artifact.path?.trim();
+                        final targetHostId =
+                            activeSession?.hostId ?? key?.hostId;
+                        if (path == null ||
+                            path.isEmpty ||
+                            targetHostId == null ||
+                            !context.mounted) {
+                          return;
+                        }
+                        final cwd = window?.currentPath ?? session?.cwd;
+                        final router = GoRouter.of(context);
+                        final messenger = ScaffoldMessenger.of(context);
+                        final location = Uri(
+                          path: '/sftp/$targetHostId',
+                          queryParameters: {
+                            'path': path,
+                            'cwd': ?cwd,
+                            if (activeSession != null)
+                              'connectionId': '${activeSession.connectionId}',
+                          },
+                        ).toString();
+                        final error = await router.push<String>(location);
+                        if (error != null && mounted) {
+                          messenger.showSnackBar(
+                            SnackBar(content: Text(error)),
+                          );
+                        }
+                      },
                 onRemove:
                     muxService != null &&
                         activeSession != null &&
@@ -5202,7 +5233,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         activeSession,
                         muxSessionName,
                         windowId: windowId,
-                        url: artifact.url,
+                        artifact: artifact,
                       )
                     : null,
                 onRestore:

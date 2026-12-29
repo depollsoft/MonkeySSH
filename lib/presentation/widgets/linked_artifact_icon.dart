@@ -5,8 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../domain/models/window_linked_artifact.dart';
 
 /// Cohesive stroke-aligned vector glyph for [WindowLinkedArtifact] kinds and
-/// states (open PR, draft PR, merged PR, closed PR, issue, CI run, preview,
-/// deployment, document, and generic link).
+/// states (open PR, draft PR, merged PR, closed PR, open/closed issue, local
+/// file, and generic fallback link).
 ///
 /// Drawn on a normalized 16x16 grid with uniform 1.5px stroke weight so status
 /// and kind read by shape alone without relying on color or Unicode symbols.
@@ -51,15 +51,7 @@ class LinkedArtifactIcon extends StatelessWidget {
         LinkedArtifactStatus.closed => _ArtifactGlyphKind.issueClosed,
         _ => _ArtifactGlyphKind.issueOpen,
       },
-      LinkedArtifactKind.ciRun => switch (a.status) {
-        LinkedArtifactStatus.passed => _ArtifactGlyphKind.ciPassed,
-        LinkedArtifactStatus.failed => _ArtifactGlyphKind.ciFailed,
-        LinkedArtifactStatus.cancelled => _ArtifactGlyphKind.ciCancelled,
-        _ => _ArtifactGlyphKind.ciRunning,
-      },
-      LinkedArtifactKind.preview => _ArtifactGlyphKind.preview,
-      LinkedArtifactKind.deployment => _ArtifactGlyphKind.deployment,
-      LinkedArtifactKind.document => _ArtifactGlyphKind.document,
+      LinkedArtifactKind.file => _ArtifactGlyphKind.document,
       LinkedArtifactKind.link => _ArtifactGlyphKind.link,
     };
   }
@@ -82,12 +74,6 @@ enum _ArtifactGlyphKind {
   prClosed,
   issueOpen,
   issueClosed,
-  ciRunning,
-  ciPassed,
-  ciFailed,
-  ciCancelled,
-  preview,
-  deployment,
   document,
   link,
 }
@@ -132,18 +118,6 @@ class _LinkedArtifactGlyphPainter extends CustomPainter {
         _paintIssueOpen(canvas, stroke, fill);
       case _ArtifactGlyphKind.issueClosed:
         _paintCircleCheck(canvas, stroke);
-      case _ArtifactGlyphKind.ciRunning:
-        _paintCiRunning(canvas, stroke, fill);
-      case _ArtifactGlyphKind.ciPassed:
-        _paintCircleCheck(canvas, stroke);
-      case _ArtifactGlyphKind.ciFailed:
-        _paintCiFailed(canvas, stroke);
-      case _ArtifactGlyphKind.ciCancelled:
-        _paintCiCancelled(canvas, stroke);
-      case _ArtifactGlyphKind.preview:
-        _paintPreview(canvas, stroke);
-      case _ArtifactGlyphKind.deployment:
-        _paintDeployment(canvas, stroke);
       case _ArtifactGlyphKind.document:
         _paintDocument(canvas, stroke);
       case _ArtifactGlyphKind.link:
@@ -229,58 +203,6 @@ class _LinkedArtifactGlyphPainter extends CustomPainter {
       ..lineTo(7.3, 9.8)
       ..lineTo(10.7, 6.2);
     canvas.drawPath(check, stroke);
-  }
-
-  void _paintCiRunning(Canvas canvas, Paint stroke, Paint fill) {
-    canvas.drawCircle(const Offset(8, 8), 5.6, stroke);
-    final play = Path()
-      ..moveTo(6.8, 5.7)
-      ..lineTo(10.6, 8)
-      ..lineTo(6.8, 10.3)
-      ..close();
-    canvas.drawPath(play, fill);
-  }
-
-  void _paintCiFailed(Canvas canvas, Paint stroke) {
-    canvas
-      ..drawCircle(const Offset(8, 8), 5.6, stroke)
-      ..drawLine(const Offset(6, 6), const Offset(10, 10), stroke)
-      ..drawLine(const Offset(10, 6), const Offset(6, 10), stroke);
-  }
-
-  void _paintCiCancelled(Canvas canvas, Paint stroke) {
-    canvas
-      ..drawCircle(const Offset(8, 8), 5.6, stroke)
-      ..drawLine(const Offset(5.6, 10.4), const Offset(10.4, 5.6), stroke);
-  }
-
-  void _paintPreview(Canvas canvas, Paint stroke) {
-    canvas
-      ..drawCircle(const Offset(8, 8), 5.6, stroke)
-      ..drawLine(const Offset(2.6, 8), const Offset(13.4, 8), stroke)
-      ..drawOval(
-        Rect.fromCenter(center: const Offset(8, 8), width: 5.4, height: 11.2),
-        stroke,
-      );
-  }
-
-  void _paintDeployment(Canvas canvas, Paint stroke) {
-    final arrow = Path()
-      ..moveTo(8, 11.2)
-      ..lineTo(8, 3.2)
-      ..moveTo(5.1, 6)
-      ..lineTo(8, 3.1)
-      ..lineTo(10.9, 6);
-    final tray = Path()
-      ..moveTo(3.2, 10.4)
-      ..lineTo(3.2, 12.2)
-      ..quadraticBezierTo(3.2, 13, 4, 13)
-      ..lineTo(12, 13)
-      ..quadraticBezierTo(12.8, 13, 12.8, 12.2)
-      ..lineTo(12.8, 10.4);
-    canvas
-      ..drawPath(arrow, stroke)
-      ..drawPath(tray, stroke);
   }
 
   void _paintDocument(Canvas canvas, Paint stroke) {

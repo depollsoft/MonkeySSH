@@ -1139,11 +1139,12 @@ const orchestratorMcpInstructions = "A MonkeyMux workspace holds terminal and na
 	"By default tools target the current MonkeyMux workspace (omit `workspace`), and `create_window` opens new windows " +
 	"in the background (`background: true`) so you do not disrupt the user's active view unless you set `background: false` " +
 	"or call `select_window`. Call `list_windows` first to orient yourself and see which window is yours (`isSelf: true`). " +
-	"After creating a pull request, immediately call `report_artifact` with its canonical HTTPS URL, title, repository, " +
-	"number, and current status (`draft` or `open`). Report the same URL again when you observe a status change " +
-	"(`draft`, `open`, `merged`, or `closed`). Also report other durable links you create for the user, such as previews, " +
-	"deployments, issues, CI runs, or documents. Do not report incidental links, repeat unchanged reports, or poll solely " +
-	"to refresh artifacts. Call `remove_artifact` if you reported a URL in error."
+	"After creating a pull request or issue, immediately call `report_artifact` with its canonical HTTPS URL, title, " +
+	"repository, number, and current status (`draft` or `open`). Report the same URL again when you observe a status " +
+	"change (`draft`, `open`, `merged`, or `closed`). Also call `report_artifact` with `kind: \"file\"` and `path` " +
+	"for durable local files you create specifically for the user to inspect (such as specs, plans, reports, or " +
+	"generated images), not routine source edits. Do not report incidental links, repeat unchanged reports, or poll " +
+	"solely to refresh artifacts. Call `remove_artifact` if you reported an artifact in error."
 
 func orchestratorObjectSchema(required []string, properties map[string]any) map[string]any {
 	if required == nil {
@@ -1795,25 +1796,29 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 	},
 	{
 		Name:  "report_artifact",
-		Title: "Link a PR or artifact to this window",
-		Description: "Attach or update a durable external artifact (such as a pull request, issue, CI run, " +
-			"preview, deployment, document, or link) on your own MonkeyMux window so MonkeySSH can surface a " +
-			"quick jump pill for the user. Call immediately after creating a pull request, and call again with " +
-			"the same URL when its status changes (draft, open, merged, or closed). Upserts idempotently by " +
-			"canonical URL and preserves omitted fields.",
-		InputSchema: orchestratorObjectSchema([]string{"kind", "url"}, map[string]any{
+		Title: "Link a PR, issue, or local file to this window",
+		Description: "Attach or update a pull request, issue, or durable local file on your own MonkeyMux " +
+			"window so MonkeySSH can surface a quick jump pill for the user (opening PRs/issues in the browser " +
+			"and local files over SFTP in MonkeySSH's viewer). Call immediately after creating a PR or issue, " +
+			"and call again with the same URL when its status changes. Upserts idempotently by canonical URL " +
+			"or path and preserves omitted fields.",
+		InputSchema: orchestratorObjectSchema([]string{"kind"}, map[string]any{
 			"kind": map[string]any{
 				"type":        "string",
-				"enum":        []string{"pull_request", "issue", "ci_run", "preview", "deployment", "document", "link"},
+				"enum":        []string{"pull_request", "issue", "file"},
 				"description": "Artifact category.",
 			},
 			"url": map[string]any{
 				"type":        "string",
-				"description": "Canonical HTTPS URL of the artifact (no embedded credentials).",
+				"description": "Canonical HTTPS URL (required for pull_request and issue; no embedded credentials).",
+			},
+			"path": map[string]any{
+				"type":        "string",
+				"description": "Remote filesystem path on this host to open over SFTP (required for file; relative paths resolve against the window working directory).",
 			},
 			"title": map[string]any{
 				"type":        "string",
-				"description": "Short human-readable title (e.g. the pull request title).",
+				"description": "Short human-readable title (e.g. the pull request title or document name).",
 			},
 			"repo": map[string]any{
 				"type":        "string",
@@ -1822,7 +1827,7 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"number": map[string]any{
 				"type":        "integer",
 				"minimum":     1,
-				"description": "Optional pull request, issue, or CI run number. Inferred automatically from recognized URLs when omitted.",
+				"description": "Optional pull request or issue number. Inferred automatically from recognized URLs when omitted.",
 			},
 			"ref": map[string]any{
 				"type":        "string",
@@ -1830,7 +1835,7 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			},
 			"status": map[string]any{
 				"type":        "string",
-				"description": "Optional status for the kind: pull_request (open, draft, merged, closed), issue (open, closed), ci_run (queued, running, passed, failed, cancelled), preview (building, ready, failed), deployment (pending, running, ready, failed), document (draft, ready, archived), link (ready, archived).",
+				"description": "Optional status for the kind: pull_request (open, draft, merged, closed), issue (open, closed), file (draft, ready).",
 			},
 		}),
 	},
@@ -1838,11 +1843,15 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Name:  "remove_artifact",
 		Title: "Remove a linked artifact from this window",
 		Description: "Unlink an artifact previously attached to your own MonkeyMux window with `report_artifact`, " +
-			"such as an erroneous URL. Do not call this when a PR merges or closes; update its status with `report_artifact` instead.",
-		InputSchema: orchestratorObjectSchema([]string{"url"}, map[string]any{
+			"such as an erroneous URL or path. Do not call this when a PR or issue merges or closes; update its status with `report_artifact` instead.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
 			"url": map[string]any{
 				"type":        "string",
-				"description": "Canonical HTTPS URL of the artifact to remove.",
+				"description": "Canonical HTTPS URL of the pull_request or issue artifact to remove.",
+			},
+			"path": map[string]any{
+				"type":        "string",
+				"description": "Filesystem path of the file artifact to remove.",
 			},
 		}),
 	},

@@ -2344,12 +2344,29 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       showLinkedArtifactsSheet(
         context: context,
         artifacts: window.linkedArtifacts,
+        onOpenFile: (artifact) async {
+          final path = artifact.path?.trim();
+          if (path == null || path.isEmpty || !mounted) return;
+          final location = Uri(
+            path: '/sftp/${widget.session.hostId}',
+            queryParameters: {
+              'path': path,
+              'cwd': ?window.currentPath,
+              'connectionId': '${widget.session.connectionId}',
+            },
+          ).toString();
+          final error = await context.push<String>(location);
+          if (error != null && mounted) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text(error)));
+          }
+        },
         onRemove: canMutate
             ? (artifact) => muxService.removeWindowArtifact(
                 widget.session,
                 widget.tmuxSessionName,
                 windowId: windowId,
-                url: artifact.url,
+                artifact: artifact,
               )
             : null,
         onRestore: canMutate

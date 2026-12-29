@@ -1579,22 +1579,38 @@ class MonkeyMuxService
     SshSession session,
     String sessionName, {
     required String windowId,
-    required String url,
+    required WindowLinkedArtifact artifact,
   }) async {
     final trimmedId = windowId.trim();
-    final normalizedUrl = normalizeSafeHttpsArtifactUrl(url);
-    if (trimmedId.isEmpty || normalizedUrl == null) return false;
+    if (trimmedId.isEmpty) return false;
     if (isAppReviewDemoSession(session)) return false;
-    final response = await _runControlCommand(session, sessionName, {
-      'type': 'remove_artifact',
-      'windowId': trimmedId,
-      'artifactUrl': normalizedUrl,
-    });
+    final Map<String, Object?> payload;
+    if (artifact.isLocalFile) {
+      final normalizedPath = normalizeSafeRemoteArtifactPath(
+        artifact.path ?? '',
+      );
+      if (normalizedPath == null) return false;
+      payload = {
+        'type': 'remove_artifact',
+        'windowId': trimmedId,
+        'artifactPath': normalizedPath,
+      };
+    } else {
+      final normalizedUrl = normalizeSafeHttpsArtifactUrl(artifact.url ?? '');
+      if (normalizedUrl == null) return false;
+      payload = {
+        'type': 'remove_artifact',
+        'windowId': trimmedId,
+        'artifactUrl': normalizedUrl,
+      };
+    }
+    final response = await _runControlCommand(session, sessionName, payload);
     DiagnosticsLogService.instance.info(
       'monkeymux.artifacts',
       'remove_completed',
       fields: {
         'connectionId': session.connectionId,
+        'kind': artifact.rawKind,
         'removed': response.status == 'ok',
       },
     );

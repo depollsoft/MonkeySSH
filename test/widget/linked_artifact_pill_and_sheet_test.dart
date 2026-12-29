@@ -44,30 +44,30 @@ const _draftPr = WindowLinkedArtifact(
   updatedAtEpochSeconds: 1700000350,
 );
 
-const _preview = WindowLinkedArtifact(
-  kind: LinkedArtifactKind.preview,
-  url: 'https://preview.example.com/android-482',
-  title: 'Android preview build',
+const _openIssue = WindowLinkedArtifact(
+  kind: LinkedArtifactKind.issue,
+  url: 'https://github.com/depollsoft/MonkeySSH/issues/87',
+  title: 'Wake reconnect drops active mux session',
+  repo: 'depollsoft/MonkeySSH',
+  number: 87,
+  status: LinkedArtifactStatus.open,
+  createdAtEpochSeconds: 1700000180,
+  updatedAtEpochSeconds: 1700000180,
+);
+
+const _localSpecFile = WindowLinkedArtifact(
+  kind: LinkedArtifactKind.file,
+  path: '/Users/dev/MonkeySSH/docs/reconnect-spec.md',
+  title: 'Reconnect spec',
   status: LinkedArtifactStatus.ready,
-  createdAtEpochSeconds: 1700000100,
+  createdAtEpochSeconds: 1700000150,
   updatedAtEpochSeconds: 1700000150,
 );
 
-const _ciRun = WindowLinkedArtifact(
-  kind: LinkedArtifactKind.ciRun,
-  url: 'https://github.com/depollsoft/MonkeySSH/actions/runs/9104',
-  title: 'Flutter & Go CI',
-  repo: 'depollsoft/MonkeySSH',
-  number: 9104,
-  status: LinkedArtifactStatus.passed,
-  createdAtEpochSeconds: 1700000050,
-);
-
-const _doc = WindowLinkedArtifact(
-  kind: LinkedArtifactKind.document,
-  url: 'https://docs.example.com/specs/linked-artifacts',
-  title: 'Design spec',
-  createdAtEpochSeconds: 1700000020,
+const _localUntitledFile = WindowLinkedArtifact(
+  kind: LinkedArtifactKind.file,
+  path: '/Users/dev/MonkeySSH/reports/bench-2026.csv',
+  createdAtEpochSeconds: 1700000100,
 );
 
 const _unfamiliarPr = WindowLinkedArtifact(
@@ -162,43 +162,62 @@ void main() {
       );
     });
 
-    testWidgets('recognized PR pill opens externally on tap, sheet on hold', (
-      tester,
-    ) async {
-      Uri? launched;
-      var sheetOpened = 0;
+    testWidgets(
+      'recognized PR and issue open externally, local file opens via SFTP, hold opens sheet',
+      (tester) async {
+        final launchedUrls = <Uri>[];
+        final openedFiles = <String>[];
+        var sheetOpened = 0;
 
-      await tester.pumpWidget(
-        _wrap(
-          SizedBox(
-            width: 390,
-            child: LinkedArtifactFloatingBar(
-              artifacts: const [_openPr],
-              onOpenUrl: (uri) async => launched = uri,
-              onOpenSheet: () => sheetOpened++,
+        await tester.pumpWidget(
+          _wrap(
+            SizedBox(
+              width: 600,
+              child: LinkedArtifactFloatingBar(
+                artifacts: const [_openPr, _openIssue, _localSpecFile],
+                onOpenUrl: (uri) async => launchedUrls.add(uri),
+                onOpenFile: (artifact) async => openedFiles.add(artifact.path!),
+                onOpenSheet: () => sheetOpened++,
+              ),
             ),
           ),
-        ),
-      );
+        );
 
-      expect(find.text('#482'), findsOneWidget);
-      expect(find.text(' · Open'), findsOneWidget);
+        expect(find.text('#482'), findsOneWidget);
+        expect(find.text('#87'), findsOneWidget);
+        expect(find.text('Reconnect spec'), findsOneWidget);
 
-      await tester.tap(
-        find.byKey(const ValueKey('linked-artifact-floating-pill-0')),
-      );
-      await tester.pump();
-      expect(launched, Uri.parse(_openPr.url));
-      expect(sheetOpened, 0);
+        await tester.tap(
+          find.byKey(const ValueKey('linked-artifact-floating-pill-0')),
+        );
+        await tester.pump();
+        expect(launchedUrls, [Uri.parse(_openPr.url!)]);
 
-      await tester.longPress(
-        find.byKey(const ValueKey('linked-artifact-floating-pill-0')),
-      );
-      await tester.pump();
-      expect(sheetOpened, 1);
-    });
+        await tester.tap(
+          find.byKey(const ValueKey('linked-artifact-floating-pill-1')),
+        );
+        await tester.pump();
+        expect(launchedUrls, [
+          Uri.parse(_openPr.url!),
+          Uri.parse(_openIssue.url!),
+        ]);
 
-    testWidgets('unfamiliar-host PR and non-PR pills open sheet on tap', (
+        await tester.tap(
+          find.byKey(const ValueKey('linked-artifact-floating-pill-2')),
+        );
+        await tester.pump();
+        expect(openedFiles, [_localSpecFile.path]);
+        expect(sheetOpened, 0);
+
+        await tester.longPress(
+          find.byKey(const ValueKey('linked-artifact-floating-pill-2')),
+        );
+        await tester.pump();
+        expect(sheetOpened, 1);
+      },
+    );
+
+    testWidgets('unfamiliar-host PR opens sheet before external navigation', (
       tester,
     ) async {
       Uri? launched;
@@ -209,7 +228,7 @@ void main() {
           SizedBox(
             width: 390,
             child: LinkedArtifactFloatingBar(
-              artifacts: const [_unfamiliarPr, _preview],
+              artifacts: const [_unfamiliarPr],
               onOpenUrl: (uri) async => launched = uri,
               onOpenSheet: () => sheetOpened++,
             ),
@@ -223,13 +242,6 @@ void main() {
       await tester.pump();
       expect(launched, isNull);
       expect(sheetOpened, 1);
-
-      await tester.tap(
-        find.byKey(const ValueKey('linked-artifact-floating-pill-1')),
-      );
-      await tester.pump();
-      expect(launched, isNull);
-      expect(sheetOpened, 2);
     });
 
     testWidgets('caps visible pills at 4 and renders +N overflow pill', (
@@ -241,19 +253,24 @@ void main() {
           SizedBox(
             width: 800,
             child: LinkedArtifactFloatingBar(
-              artifacts: const [_openPr, _draftPr, _preview, _ciRun, _doc],
+              artifacts: const [
+                _openPr,
+                _draftPr,
+                _openIssue,
+                _localSpecFile,
+                _localUntitledFile,
+              ],
               onOpenSheet: () => sheetOpened++,
             ),
           ),
         ),
       );
 
-      // Active PRs sort ahead of CI and preview/doc links.
       expect(find.text('#483'), findsOneWidget);
       expect(find.text('#482'), findsOneWidget);
-      expect(find.text('Android preview build'), findsOneWidget);
-      expect(find.text('#9104'), findsOneWidget);
-      expect(find.text('Design spec'), findsNothing);
+      expect(find.text('#87'), findsOneWidget);
+      expect(find.text('Reconnect spec'), findsOneWidget);
+      expect(find.text('bench-2026.csv'), findsNothing);
       expect(find.text('+1'), findsOneWidget);
 
       await tester.ensureVisible(
@@ -278,7 +295,7 @@ void main() {
               SizedBox(
                 width: 390,
                 child: LinkedArtifactFloatingBar(
-                  artifacts: const [_openPr, _preview],
+                  artifacts: const [_openPr, _localSpecFile],
                   collapsed: collapsed,
                   onToggleCollapsed: () =>
                       setState(() => collapsed = !collapsed),
@@ -323,7 +340,7 @@ void main() {
             SizedBox(
               width: 390,
               child: LinkedArtifactFloatingBar(
-                artifacts: const [_openPr, _preview, _ciRun],
+                artifacts: const [_openPr, _openIssue, _localUntitledFile],
                 onOpenSheet: () {},
               ),
             ),
@@ -336,83 +353,100 @@ void main() {
   });
 
   group('LinkedArtifactsSheet', () {
-    testWidgets('lists items, copies URL, opens link, and supports hide/undo', (
-      tester,
-    ) async {
-      final opened = <Uri>[];
-      final removed = <String>[];
-      final restored = <String>[];
-      String? copiedText;
+    testWidgets(
+      'lists PR, issue, and file items; opens URL/SFTP; copies URL/path; hides and undoes',
+      (tester) async {
+        final openedUrls = <Uri>[];
+        final openedFiles = <String>[];
+        final removedKeys = <String>[];
+        final restoredKeys = <String>[];
+        String? copiedText;
 
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            copiedText =
-                (call.arguments as Map<Object?, Object?>)['text'] as String?;
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
           SystemChannels.platform,
-          null,
-        ),
-      );
-
-      await tester.pumpWidget(
-        _wrap(
-          LinkedArtifactsSheet(
-            artifacts: const [_openPr, _preview],
-            onOpenUrl: (uri) async => opened.add(uri),
-            onRemove: (artifact) async {
-              removed.add(artifact.url);
-              return true;
-            },
-            onRestore: (artifact) async {
-              restored.add(artifact.url);
-              return true;
-            },
+          (call) async {
+            if (call.method == 'Clipboard.setData') {
+              copiedText =
+                  (call.arguments as Map<Object?, Object?>)['text'] as String?;
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
           ),
-        ),
-      );
+        );
 
-      expect(find.text('linked artifacts'), findsOneWidget);
-      expect(find.text('Fix reconnect after sleep'), findsOneWidget);
-      expect(find.text('depollsoft/MonkeySSH'), findsOneWidget);
-      expect(find.text('#482'), findsOneWidget);
-      expect(find.text(' · Open'), findsOneWidget);
-      expect(find.text('Android preview build'), findsOneWidget);
-      expect(find.text('Preview'), findsOneWidget);
-      expect(find.text(' · Ready'), findsOneWidget);
+        await tester.pumpWidget(
+          _wrap(
+            LinkedArtifactsSheet(
+              artifacts: const [_openPr, _openIssue, _localSpecFile],
+              onOpenUrl: (uri) async => openedUrls.add(uri),
+              onOpenFile: (artifact) async => openedFiles.add(artifact.path!),
+              onRemove: (artifact) async {
+                removedKeys.add(artifact.canonicalKey);
+                return true;
+              },
+              onRestore: (artifact) async {
+                restoredKeys.add(artifact.canonicalKey);
+                return true;
+              },
+            ),
+          ),
+        );
 
-      await tester.tap(
-        find.byKey(ValueKey('linked-artifact-row-${_openPr.canonicalKey}')),
-      );
-      await tester.pump();
-      expect(opened, [Uri.parse(_openPr.url)]);
+        expect(find.text('linked artifacts'), findsOneWidget);
+        expect(find.text('Fix reconnect after sleep'), findsOneWidget);
+        expect(find.text('#482'), findsOneWidget);
+        expect(
+          find.text('Wake reconnect drops active mux session'),
+          findsOneWidget,
+        );
+        expect(find.text('#87'), findsOneWidget);
+        expect(find.text('Reconnect spec'), findsOneWidget);
+        expect(find.text('…/docs/reconnect-spec.md'), findsOneWidget);
 
-      await tester.tap(
-        find.byKey(ValueKey('linked-artifact-copy-${_openPr.canonicalKey}')),
-      );
-      await tester.pump();
-      expect(copiedText, _openPr.url);
-      expect(find.text('Copied URL to clipboard'), findsOneWidget);
+        await tester.tap(
+          find.byKey(ValueKey('linked-artifact-row-${_openPr.canonicalKey}')),
+        );
+        await tester.pump();
+        expect(openedUrls, [Uri.parse(_openPr.url!)]);
 
-      await tester.tap(
-        find.byKey(ValueKey('linked-artifact-hide-${_preview.canonicalKey}')),
-      );
-      await tester.pumpAndSettle();
-      expect(removed, [_preview.url]);
-      expect(find.text('Android preview build'), findsNothing);
-      expect(find.text('Hidden from this chat'), findsOneWidget);
+        await tester.tap(
+          find.byKey(
+            ValueKey('linked-artifact-row-${_localSpecFile.canonicalKey}'),
+          ),
+        );
+        await tester.pump();
+        expect(openedFiles, [_localSpecFile.path]);
 
-      await tester.tap(find.byKey(const ValueKey('linked-artifacts-undo')));
-      await tester.pumpAndSettle();
-      expect(restored, [_preview.url]);
-      expect(find.text('Android preview build'), findsOneWidget);
-    });
+        await tester.tap(
+          find.byKey(
+            ValueKey('linked-artifact-copy-${_localSpecFile.canonicalKey}'),
+          ),
+        );
+        await tester.pump();
+        expect(copiedText, _localSpecFile.path);
+        expect(find.text('Copied path to clipboard'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(
+            ValueKey('linked-artifact-hide-${_localSpecFile.canonicalKey}'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(removedKeys, [_localSpecFile.canonicalKey]);
+        expect(find.text('Reconnect spec'), findsNothing);
+        expect(find.text('Hidden from this chat'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('linked-artifacts-undo')));
+        await tester.pumpAndSettle();
+        expect(restoredKeys, [_localSpecFile.canonicalKey]);
+        expect(find.text('Reconnect spec'), findsOneWidget);
+      },
+    );
   });
 
   group('Window rows and untouched bottom handle', () {
@@ -425,7 +459,7 @@ void main() {
           index: 0,
           name: 'Codex',
           isActive: true,
-          linkedArtifacts: [_openPr, _preview],
+          linkedArtifacts: [_openPr, _localSpecFile],
         );
 
         await tester.pumpWidget(

@@ -1,8 +1,7 @@
 import 'package:flutter/foundation.dart';
 
-/// Category of an external artifact reported by an agent for a MonkeyMux
-/// window (for example a pull request, issue, CI run, preview, deployment, or
-/// document).
+/// Category of a durable artifact reported by an agent for a MonkeyMux window
+/// (pull request, issue, or remote file on disk).
 enum LinkedArtifactKind {
   /// A pull request or merge request.
   pullRequest('pull_request'),
@@ -10,19 +9,10 @@ enum LinkedArtifactKind {
   /// An issue or ticket.
   issue('issue'),
 
-  /// A CI/CD pipeline or workflow run.
-  ciRun('ci_run'),
+  /// A local file on the remote host to open in MonkeySSH's SFTP viewer.
+  file('file'),
 
-  /// A preview build or environment URL.
-  preview('preview'),
-
-  /// A deployment URL.
-  deployment('deployment'),
-
-  /// A design doc, spec, or external document.
-  document('document'),
-
-  /// A generic external link or unrecognized future artifact kind.
+  /// Forward-compatible fallback for unrecognized future URL artifact kinds.
   link('link');
 
   const LinkedArtifactKind(this.wireValue);
@@ -44,21 +34,15 @@ enum LinkedArtifactKind {
   String get displayLabel => switch (this) {
     LinkedArtifactKind.pullRequest => 'Pull request',
     LinkedArtifactKind.issue => 'Issue',
-    LinkedArtifactKind.ciRun => 'CI run',
-    LinkedArtifactKind.preview => 'Preview',
-    LinkedArtifactKind.deployment => 'Deployment',
-    LinkedArtifactKind.document => 'Document',
+    LinkedArtifactKind.file => 'File',
     LinkedArtifactKind.link => 'Link',
   };
 
-  /// Short fallback label used when no numeric reference or short ref applies.
+  /// Short fallback label used when no numeric reference or filename applies.
   String get compactFallbackLabel => switch (this) {
     LinkedArtifactKind.pullRequest => 'PR',
     LinkedArtifactKind.issue => 'Issue',
-    LinkedArtifactKind.ciRun => 'CI',
-    LinkedArtifactKind.preview => 'Preview',
-    LinkedArtifactKind.deployment => 'Deploy',
-    LinkedArtifactKind.document => 'Doc',
+    LinkedArtifactKind.file => 'File',
     LinkedArtifactKind.link => 'Link',
   };
 }
@@ -68,7 +52,7 @@ enum LinkedArtifactStatus {
   /// Open PR or issue.
   open('open', 'Open'),
 
-  /// Draft PR or document.
+  /// Draft PR or file.
   draft('draft', 'Draft'),
 
   /// Merged PR.
@@ -77,32 +61,8 @@ enum LinkedArtifactStatus {
   /// Closed PR or issue.
   closed('closed', 'Closed'),
 
-  /// Queued CI run.
-  queued('queued', 'Queued'),
-
-  /// Running CI run or deployment.
-  running('running', 'Running'),
-
-  /// Passed CI run.
-  passed('passed', 'Passed'),
-
-  /// Failed CI run, preview, or deployment.
-  failed('failed', 'Failed'),
-
-  /// Cancelled CI run.
-  cancelled('cancelled', 'Cancelled'),
-
-  /// Building preview.
-  building('building', 'Building'),
-
-  /// Ready preview, deployment, document, or link.
-  ready('ready', 'Ready'),
-
-  /// Pending deployment.
-  pending('pending', 'Pending'),
-
-  /// Archived document or link.
-  archived('archived', 'Archived');
+  /// Ready file or fallback link.
+  ready('ready', 'Ready');
 
   const LinkedArtifactStatus(this.wireValue, this.label);
 
@@ -123,18 +83,18 @@ enum LinkedArtifactStatus {
   }
 }
 
-/// Durable external artifact attached to a MonkeyMux window by an agent.
+/// Durable artifact attached to a MonkeyMux window by an agent.
 ///
-/// Agent-supplied URLs are untrusted input: [fromJson] accepts only absolute
-/// HTTPS URLs without embedded credentials or control characters, and
-/// [isRecognizedDirectOpenPr] restricts single-tap external launching to
-/// validated pull-request paths on recognized code-hosting providers.
+/// Pull requests and issues carry an absolute HTTPS [url] (never credentials or
+/// unsafe schemes). Remote host files carry a filesystem [path] that MonkeySSH
+/// opens over SFTP in its built-in viewer rather than launching externally.
 @immutable
 class WindowLinkedArtifact {
   /// Creates a [WindowLinkedArtifact].
   const WindowLinkedArtifact({
     required this.kind,
-    required this.url,
+    this.url,
+    this.path,
     String? rawKind,
     this.title,
     this.repo,
@@ -147,159 +107,237 @@ class WindowLinkedArtifact {
   }) : _rawKind = rawKind;
 
   /// Parses an artifact snapshot from MonkeyMux JSON, returning `null` if the
-  /// URL is missing, unsafe, or malformed.
+  /// target URL or path is missing, unsafe, or malformed.
   static WindowLinkedArtifact? fromJson(Object? value) {
     if (value is! Map<String, Object?>) return null;
+    final rawKind = _trimmedOrNull(value['kind']);
+    final kind = LinkedArtifactKind.parse(rawKind);
+    final rawStatus = _trimmedOrNull(value['status'])?.toLowerCase();
+    final rawNumber = value['number'];
+    final number = rawNumber is num && rawNumber.toInt() > 0
+        ? rawNumber.toInt()
+        : null;
+    final rawCreatedAt = value['createdAt'];
+    final createdAt = rawCreatedAt is num && rawCreatedAt.toInt() > 0
+        ? rawCreatedAt.toInt()
+        : null;
+    final rawUpdatedAt = value['updatedAt'];
+    final updatedAt = rawUpdatedAt is num && rawUpdatedAt.toInt() > 0
+        ? rawUpdatedAt.toInt()
+        : null;
+
+    if (kind == LinkedArtifactKind.file) {
+      final rawPath = value['path'];
+      if (rawPath is! String) return null;
+      final normalizedPath = normalizeSafeRemoteArtifactPath(rawPath);
+      if (normalizedPath == null) return null;
+      return WindowLinkedArtifact(
+        kind: kind,
+        rawKind: rawKind?.toLowerCase() ?? kind.wireValue,
+        path: normalizedPath,
+        title: _trimmedOrNull(value['title']),
+        ref: _trimmedOrNull(value['ref']),
+        status: LinkedArtifactStatus.tryParse(rawStatus),
+        rawStatus: rawStatus,
+        createdAtEpochSeconds: createdAt,
+        updatedAtEpochSeconds: updatedAt,
+      );
+    }
+
     final rawUrl = value['url'];
     if (rawUrl is! String) return null;
     final normalizedUrl = normalizeSafeHttpsArtifactUrl(rawUrl);
     if (normalizedUrl == null) return null;
-
-    final rawKind = _trimmedOrNull(value['kind']);
-    final kind = LinkedArtifactKind.parse(rawKind);
-    final rawStatus = _trimmedOrNull(value['status'])?.toLowerCase();
-    final status = LinkedArtifactStatus.tryParse(rawStatus);
-    final rawNumber = value['number'];
-    final number = rawNumber is int && rawNumber > 0 ? rawNumber : null;
-    final rawCreated = value['createdAt'];
-    final createdAt = rawCreated is int && rawCreated > 0 ? rawCreated : null;
-    final rawUpdated = value['updatedAt'];
-    final updatedAt = rawUpdated is int && rawUpdated > 0 ? rawUpdated : null;
-
     return WindowLinkedArtifact(
       kind: kind,
-      rawKind: rawKind ?? kind.wireValue,
+      rawKind: rawKind?.toLowerCase() ?? kind.wireValue,
       url: normalizedUrl,
       title: _trimmedOrNull(value['title']),
       repo: _trimmedOrNull(value['repo']),
       number: number,
       ref: _trimmedOrNull(value['ref']),
-      status: status,
+      status: LinkedArtifactStatus.tryParse(rawStatus),
       rawStatus: rawStatus,
       createdAtEpochSeconds: createdAt,
       updatedAtEpochSeconds: updatedAt,
     );
   }
 
-  /// Parses a list of MonkeyMux artifact snapshots, dropping malformed entries.
+  /// Parses a list of artifact JSON entries, dropping invalid or unsafe items.
   static List<WindowLinkedArtifact> listFromJson(Object? value) {
-    if (value is! List) return const <WindowLinkedArtifact>[];
+    if (value is! List<Object?> || value.isEmpty) {
+      return const <WindowLinkedArtifact>[];
+    }
     final parsed = <WindowLinkedArtifact>[];
+    final seen = <String>{};
     for (final entry in value) {
       final artifact = fromJson(entry);
-      if (artifact != null) parsed.add(artifact);
+      if (artifact == null) continue;
+      if (seen.add(artifact.canonicalKey)) {
+        parsed.add(artifact);
+      }
     }
     return parsed.isEmpty
         ? const <WindowLinkedArtifact>[]
         : List<WindowLinkedArtifact>.unmodifiable(parsed);
   }
 
-  /// Artifact category.
+  /// Parsed artifact category.
   final LinkedArtifactKind kind;
 
   final String? _rawKind;
 
-  /// Raw wire kind preserved for forward compatibility when re-sending.
+  /// Original wire kind string (preserved for round-tripping Undo restores).
   String get rawKind => _rawKind ?? kind.wireValue;
 
-  /// Normalized absolute HTTPS URL.
-  final String url;
+  /// Normalized absolute HTTPS URL for web artifacts (`pull_request`, `issue`).
+  final String? url;
 
-  /// Optional human-readable title (for example the PR title).
+  /// Normalized remote filesystem path for `file` artifacts opened over SFTP.
+  final String? path;
+
+  /// Optional human-readable title.
   final String? title;
 
-  /// Optional repository name (for example `owner/repo`).
+  /// Optional repository identifier (e.g. `owner/repo`).
   final String? repo;
 
-  /// Optional positive pull-request, issue, or CI run number.
+  /// Optional PR or issue number.
   final int? number;
 
-  /// Optional short reference label when no numeric ID applies.
+  /// Optional short reference string when no numeric ID applies.
   final String? ref;
 
-  /// Parsed known status, if recognized.
+  /// Known parsed status, if present.
   final LinkedArtifactStatus? status;
 
-  /// Raw lowercase status wire string, if reported.
+  /// Original lowercased wire status string.
   final String? rawStatus;
 
-  /// Unix epoch seconds when this artifact was first reported.
+  /// Unix epoch seconds when the artifact was first reported.
   final int? createdAtEpochSeconds;
 
-  /// Unix epoch seconds when this artifact was most recently updated.
+  /// Unix epoch seconds when the artifact was last updated.
   final int? updatedAtEpochSeconds;
 
-  /// Parsed HTTPS [Uri], or `null` if invalid.
-  Uri? get parsedUri => parseSafeHttpsArtifactUri(url);
+  /// Whether this artifact points to a local file on the remote host to be
+  /// opened via SFTP.
+  bool get isLocalFile =>
+      kind == LinkedArtifactKind.file && (path?.trim().isNotEmpty ?? false);
 
-  /// Lowercase destination hostname (without leading `www.`).
-  String get hostDisplay {
-    final host = parsedUri?.host.toLowerCase() ?? '';
-    return host.startsWith('www.') ? host.substring(4) : host;
-  }
+  /// Parsed safe HTTPS [Uri], or `null` for local files or malformed URLs.
+  Uri? get parsedUri =>
+      isLocalFile || url == null ? null : parseSafeHttpsArtifactUri(url!);
 
-  /// Canonical identity key matching MonkeyMux's URL deduplication key.
+  /// Canonical deduplication key matching MonkeyMux's identity semantics.
   String get canonicalKey {
+    if (isLocalFile) {
+      final normalized = normalizeSafeRemoteArtifactPath(path!) ?? path!.trim();
+      final keyPath = _isWindowsArtifactPath(normalized)
+          ? normalized.toLowerCase()
+          : normalized;
+      return 'file:$keyPath';
+    }
     final uri = parsedUri;
-    if (uri == null) return url;
+    if (uri == null) return (url ?? '').trim();
     return uri.removeFragment().toString();
   }
 
-  /// Whether this is an active (open, draft, or unspecified-status) PR.
+  /// Value copied to the clipboard by the sheet's Copy action.
+  String get copyValue => isLocalFile ? (path ?? '') : (url ?? '');
+
+  /// Lowercased destination hostname (without `www.`) for web links, or empty
+  /// for local files.
+  String get hostDisplay {
+    final host = parsedUri?.host.toLowerCase() ?? '';
+    if (host.startsWith('www.')) return host.substring(4);
+    return host;
+  }
+
+  /// Basename of [path] for local file artifacts.
+  String get fileName {
+    final raw = path?.trim() ?? '';
+    if (raw.isEmpty) return '';
+    final normalized = raw.replaceAll(r'\', '/');
+    final trimmed = normalized.endsWith('/')
+        ? normalized.substring(0, normalized.length - 1)
+        : normalized;
+    final slash = trimmed.lastIndexOf('/');
+    return slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
+  }
+
+  /// Tail-preserving compact path for sheet display (e.g.
+  /// `…/docs/reconnect-spec.md`) so the filename and parent directory stay
+  /// visible instead of ellipsizing down to `/Users/dev/...`.
+  String get compactPathDisplay {
+    final raw = path?.trim() ?? '';
+    if (raw.isEmpty) return '';
+    final sep = _isWindowsArtifactPath(raw) && !raw.contains('/') ? r'\' : '/';
+    final segments = raw
+        .replaceAll(r'\', '/')
+        .split('/')
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    if (segments.length <= 2) return raw;
+    final tail = segments.sublist(segments.length - 2).join(sep);
+    return '…$sep$tail';
+  }
+
+  /// Whether this artifact is an active (open or draft) pull request.
   bool get isActivePullRequest =>
       kind == LinkedArtifactKind.pullRequest &&
       (status == null ||
           status == LinkedArtifactStatus.open ||
           status == LinkedArtifactStatus.draft);
 
-  /// Whether this artifact uses GitLab's `!123` merge-request prefix.
-  bool get _usesGitLabMrPrefix =>
-      kind == LinkedArtifactKind.pullRequest && hostDisplay == 'gitlab.com';
+  /// Whether this artifact is an open issue.
+  bool get isOpenIssue =>
+      kind == LinkedArtifactKind.issue &&
+      (status == null || status == LinkedArtifactStatus.open);
 
-  /// Compact pill text (for example `#482`, `!482`, `Preview`, or `Doc`).
+  /// Whether this artifact's compact label should use monospace tabular text.
+  bool get isMonoCompactLabel =>
+      isLocalFile ||
+      (number != null && number! > 0) ||
+      (ref != null && ref!.isNotEmpty);
+
+  /// Compact pill text (e.g. `#482`, `!91`, `spec.md`).
   String get compactLabel {
-    final num = number;
-    if (num != null && num > 0) {
-      return _usesGitLabMrPrefix ? '!$num' : '#$num';
+    if (isLocalFile) {
+      if (ref != null && ref!.isNotEmpty) return ref!;
+      final name = fileName;
+      return name.isNotEmpty ? name : kind.compactFallbackLabel;
     }
-    final shortRef = ref;
-    if (shortRef != null && shortRef.isNotEmpty) return shortRef;
+    if (number != null && number! > 0) {
+      if (kind == LinkedArtifactKind.pullRequest &&
+          hostDisplay == 'gitlab.com') {
+        return '!$number';
+      }
+      return '#$number';
+    }
+    if (ref != null && ref!.isNotEmpty) return ref!;
     return kind.compactFallbackLabel;
   }
 
-  /// Whether [compactLabel] is a machine identifier (mono) rather than a
-  /// descriptive category word (Inter).
-  bool get isMonoCompactLabel =>
-      (number != null && number! > 0) || (ref != null && ref!.isNotEmpty);
-
-  /// Best primary title for the linked-artifacts sheet and tooltips.
+  /// Primary title shown in the linked-artifacts sheet.
   String get displayTitle {
-    final t = title;
-    if (t != null && t.isNotEmpty) return t;
-    final refLine = referenceLabel;
-    if (refLine != null && refLine.isNotEmpty) return refLine;
-    return hostDisplay.isNotEmpty ? hostDisplay : compactLabel;
+    if (title != null && title!.isNotEmpty) return title!;
+    if (isLocalFile) {
+      final name = fileName;
+      if (name.isNotEmpty) return name;
+      return path ?? kind.displayLabel;
+    }
+    if (repo != null && repo!.isNotEmpty && number != null && number! > 0) {
+      return '$repo$compactLabel';
+    }
+    if (number != null && number! > 0) {
+      return '${kind.displayLabel} $compactLabel';
+    }
+    if (ref != null && ref!.isNotEmpty) return ref!;
+    return hostDisplay.isNotEmpty ? hostDisplay : kind.displayLabel;
   }
 
-  /// Secondary monospace reference (for example `owner/repo#482` or `Preview`).
-  String? get referenceLabel {
-    final r = repo;
-    final num = number;
-    if (r != null && r.isNotEmpty && num != null && num > 0) {
-      return _usesGitLabMrPrefix ? '$r!$num' : '$r#$num';
-    }
-    if (num != null && num > 0) {
-      return _usesGitLabMrPrefix ? '!$num' : '#$num';
-    }
-    if (r != null && r.isNotEmpty && ref != null && ref!.isNotEmpty) {
-      return '$r · ${ref!}';
-    }
-    if (ref != null && ref!.isNotEmpty) return ref;
-    if (r != null && r.isNotEmpty) return r;
-    return kind.displayLabel;
-  }
-
-  /// Human-readable status text, if reported.
+  /// Explicit human-readable status label (e.g. `Open`, `Draft`, `Merged`).
   String? get statusLabel {
     if (status != null) return status!.label;
     final raw = rawStatus;
@@ -307,14 +345,32 @@ class WindowLinkedArtifact {
     return '${raw[0].toUpperCase()}${raw.substring(1)}';
   }
 
-  /// Whether tapping a single pill for this artifact may open [url] directly
+  /// Secondary repository/reference line shown in the linked-artifacts sheet.
+  String? get referenceLabel {
+    if (isLocalFile) return kind.displayLabel;
+    if (repo != null && repo!.isNotEmpty && number != null && number! > 0) {
+      return '$repo$compactLabel';
+    }
+    if (repo != null && repo!.isNotEmpty) return repo;
+    if (number != null && number! > 0) {
+      return '${kind.displayLabel} $compactLabel';
+    }
+    if (ref != null && ref!.isNotEmpty) return ref;
+    return kind.displayLabel;
+  }
+
+  /// Whether tapping a pill for this web artifact may open [url] directly
   /// without previewing the destination hostname in the sheet first.
   ///
-  /// Only pull-request URLs matching recognized code-hosting provider paths
-  /// qualify for direct open; unfamiliar hosts and generic links open in the
+  /// Only pull-request and issue URLs matching recognized code-hosting provider
+  /// paths qualify for direct external launch; unfamiliar hosts open in the
   /// sheet first so the user inspects the destination host before navigating.
-  bool get isRecognizedDirectOpenPr {
-    if (kind != LinkedArtifactKind.pullRequest) return false;
+  bool get isRecognizedDirectOpenUrl {
+    if (isLocalFile) return false;
+    if (kind != LinkedArtifactKind.pullRequest &&
+        kind != LinkedArtifactKind.issue) {
+      return false;
+    }
     final uri = parsedUri;
     if (uri == null) return false;
     final host = hostDisplay;
@@ -324,38 +380,35 @@ class WindowLinkedArtifact {
       return n != null && n > 0 && '$n' == s;
     }
 
+    final isPr = kind == LinkedArtifactKind.pullRequest;
     switch (host) {
       case 'github.com':
-        // /<owner>/<repo>/pull/<n>[/...]
         return segments.length >= 4 &&
-            segments[2] == 'pull' &&
+            segments[2] == (isPr ? 'pull' : 'issues') &&
             isPositiveInt(segments[3]);
       case 'gitlab.com':
-        // /<group...>/<project>/-/merge_requests/<n>[/...]
         final dash = segments.indexOf('-');
         return dash >= 2 &&
             dash + 2 < segments.length &&
-            segments[dash + 1] == 'merge_requests' &&
+            segments[dash + 1] == (isPr ? 'merge_requests' : 'issues') &&
             isPositiveInt(segments[dash + 2]);
       case 'bitbucket.org':
-        // /<workspace>/<repo>/pull-requests/<n>[/...]
         return segments.length >= 4 &&
-            segments[2] == 'pull-requests' &&
+            segments[2] == (isPr ? 'pull-requests' : 'issues') &&
             isPositiveInt(segments[3]);
       case 'codeberg.org':
-        // /<owner>/<repo>/pulls/<n>[/...]
         return segments.length >= 4 &&
-            segments[2] == 'pulls' &&
+            segments[2] == (isPr ? 'pulls' : 'issues') &&
             isPositiveInt(segments[3]);
       case 'dev.azure.com':
-        // /<org>/<project>/_git/<repo>/pullrequest/<n>[/...]
-        return segments.length >= 6 &&
+        return isPr &&
+            segments.length >= 6 &&
             segments[2] == '_git' &&
             segments[4] == 'pullrequest' &&
             isPositiveInt(segments[5]);
       default:
-        // <org>.visualstudio.com/<project>/_git/<repo>/pullrequest/<n>
-        if (host.endsWith('.visualstudio.com') &&
+        if (isPr &&
+            host.endsWith('.visualstudio.com') &&
             host.length > '.visualstudio.com'.length) {
           final gitIdx = segments.indexOf('_git');
           return gitIdx >= 1 &&
@@ -383,7 +436,8 @@ class WindowLinkedArtifact {
   /// Encodes this artifact for MonkeyMux control commands (such as Undo).
   Map<String, Object?> toJson() => <String, Object?>{
     'kind': rawKind,
-    'url': url,
+    if (url != null && url!.isNotEmpty) 'url': url,
+    if (path != null && path!.isNotEmpty) 'path': path,
     if (title != null && title!.isNotEmpty) 'title': title,
     if (repo != null && repo!.isNotEmpty) 'repo': repo,
     if (number != null && number! > 0) 'number': number,
@@ -402,6 +456,7 @@ class WindowLinkedArtifact {
           kind == other.kind &&
           rawKind == other.rawKind &&
           url == other.url &&
+          path == other.path &&
           title == other.title &&
           repo == other.repo &&
           number == other.number &&
@@ -416,6 +471,7 @@ class WindowLinkedArtifact {
     kind,
     rawKind,
     url,
+    path,
     title,
     repo,
     number,
@@ -431,6 +487,34 @@ class WindowLinkedArtifact {
     final trimmed = raw.trim();
     return trimmed.isEmpty ? null : trimmed;
   }
+}
+
+bool _isWindowsArtifactPath(String p) {
+  if (p.startsWith(r'\\') && p.length > 2) return true;
+  if (p.length < 3) return false;
+  final c = p.codeUnitAt(0);
+  final isLetter = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A);
+  return isLetter && p[1] == ':' && (p[2] == r'\' || p[2] == '/');
+}
+
+/// Validates and normalizes a remote filesystem path for a `file` artifact.
+String? normalizeSafeRemoteArtifactPath(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || trimmed.length > 2048) return null;
+  for (var i = 0; i < trimmed.length; i++) {
+    final code = trimmed.codeUnitAt(i);
+    if (code < 0x20 || code == 0x7f) return null;
+  }
+  if (trimmed.contains('://')) return null;
+  if (trimmed == '/' || trimmed == '~' || trimmed == '.' || trimmed == '..') {
+    return null;
+  }
+  if (trimmed.length == 3 &&
+      _isWindowsArtifactPath(trimmed) &&
+      (trimmed[2] == r'\' || trimmed[2] == '/')) {
+    return null;
+  }
+  return trimmed;
 }
 
 /// Validates and parses an absolute HTTPS artifact URI with no credentials,
@@ -473,13 +557,18 @@ String? normalizeSafeHttpsArtifactUrl(String raw) {
 
 int _artifactPriorityGroup(WindowLinkedArtifact artifact) {
   if (artifact.isActivePullRequest) return 0;
-  if (artifact.kind == LinkedArtifactKind.pullRequest) return 1;
-  return 2;
+  if (artifact.isOpenIssue) return 1;
+  if (artifact.isLocalFile) return 2;
+  if (artifact.kind == LinkedArtifactKind.pullRequest ||
+      artifact.kind == LinkedArtifactKind.issue) {
+    return 3;
+  }
+  return 4;
 }
 
-/// Sorts [artifacts] with active PRs first, then historical PRs, then other
-/// links. Within each group, the most recently created artifact leads so
-/// status updates never reshuffle equivalent items.
+/// Sorts [artifacts] with active PRs first, then open issues, then local files,
+/// then merged/closed PRs and issues. Within each group, the most recently
+/// created artifact leads so status updates never reshuffle equivalent items.
 List<WindowLinkedArtifact> sortWindowLinkedArtifacts(
   Iterable<WindowLinkedArtifact> artifacts,
 ) {
@@ -498,7 +587,7 @@ List<WindowLinkedArtifact> sortWindowLinkedArtifacts(
   return List<WindowLinkedArtifact>.unmodifiable(sorted);
 }
 
-/// Resolved presentation summary for a chat or window's linked artifacts pill.
+/// Resolved presentation summary for a chat or window's linked artifacts.
 @immutable
 class LinkedArtifactsSummary {
   /// Creates a [LinkedArtifactsSummary].
@@ -516,32 +605,37 @@ class LinkedArtifactsSummary {
     final ordered = sortWindowLinkedArtifacts(artifacts);
     final primary = ordered.first;
     final extraCount = ordered.length - 1;
-    final hasAnyPr = ordered.any(
-      (a) => a.kind == LinkedArtifactKind.pullRequest,
+    final hasTypedPrimary = ordered.any(
+      (a) =>
+          a.kind == LinkedArtifactKind.pullRequest ||
+          a.kind == LinkedArtifactKind.issue ||
+          a.kind == LinkedArtifactKind.file,
     );
     return LinkedArtifactsSummary(
       ordered: ordered,
       primary: primary,
       extraCount: extraCount,
-      opensDirectly: ordered.length == 1 && primary.isRecognizedDirectOpenPr,
-      isGenericCountOnly: ordered.length > 1 && !hasAnyPr,
+      opensDirectly:
+          ordered.length == 1 &&
+          (primary.isLocalFile || primary.isRecognizedDirectOpenUrl),
+      isGenericCountOnly: ordered.length > 1 && !hasTypedPrimary,
     );
   }
 
-  /// Artifacts sorted for display in the sheet.
+  /// Artifacts sorted for display.
   final List<WindowLinkedArtifact> ordered;
 
-  /// Representative artifact shown on the pill.
+  /// Representative artifact shown first.
   final WindowLinkedArtifact primary;
 
   /// Number of additional artifacts beyond [primary].
   final int extraCount;
 
-  /// Whether tapping the pill directly launches [primary.url] externally.
+  /// Whether tapping a single item opens directly (SFTP viewer or recognized
+  /// PR/issue URL).
   final bool opensDirectly;
 
-  /// True when there are multiple non-PR links and the pill condenses to the
-  /// generic link icon + total count (e.g. `3`).
+  /// True when all items are unrecognized fallback links.
   final bool isGenericCountOnly;
 
   /// Total number of linked artifacts.

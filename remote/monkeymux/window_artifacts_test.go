@@ -20,7 +20,7 @@ func TestNormalizeWindowLinkedArtifactValidationAndInference(t *testing.T) {
 			URL:    "HTTPS://GitHub.com:443/depollsoft/MonkeySSH/pull/482/#discussion_r1",
 			Title:  "Fix reconnect after sleep",
 			Status: "Open",
-		})
+		}, "")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -35,7 +35,7 @@ func TestNormalizeWindowLinkedArtifactValidationAndInference(t *testing.T) {
 		}
 	})
 
-	t.Run("infers GitLab, Bitbucket, Codeberg, and Azure DevOps PRs", func(t *testing.T) {
+	t.Run("infers GitLab, Bitbucket, Codeberg, and Azure DevOps PRs and issues", func(t *testing.T) {
 		cases := []struct {
 			kind   string
 			url    string
@@ -44,7 +44,7 @@ func TestNormalizeWindowLinkedArtifactValidationAndInference(t *testing.T) {
 		}{
 			{"pull_request", "https://gitlab.com/org/sub/repo/-/merge_requests/91", "org/sub/repo", 91},
 			{"issue", "https://gitlab.com/org/repo/-/issues/14", "org/repo", 14},
-			{"ci_run", "https://github.com/org/repo/actions/runs/555123", "org/repo", 555123},
+			{"issue", "https://github.com/org/repo/issues/87", "org/repo", 87},
 			{"pull_request", "https://bitbucket.org/team/app/pull-requests/33", "team/app", 33},
 			{"pull_request", "https://codeberg.org/dev/tool/pulls/7", "dev/tool", 7},
 			{"pull_request", "https://dev.azure.com/myorg/myproj/_git/myrepo/pullrequest/128", "myproj/myrepo", 128},
@@ -53,7 +53,7 @@ func TestNormalizeWindowLinkedArtifactValidationAndInference(t *testing.T) {
 			got, _, err := normalizeWindowLinkedArtifact(windowLinkedArtifact{
 				Kind: tc.kind,
 				URL:  tc.url,
-			})
+			}, "")
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", tc.url, err)
 			}
@@ -63,7 +63,44 @@ func TestNormalizeWindowLinkedArtifactValidationAndInference(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects unsafe URLs, invalid kinds, negative numbers, and bad statuses", func(t *testing.T) {
+	t.Run("normalizes POSIX, tilde, relative, and Windows file paths", func(t *testing.T) {
+		got, key, err := normalizeWindowLinkedArtifact(windowLinkedArtifact{
+			Kind:   "file",
+			Path:   "docs/../docs/spec.md",
+			Title:  "Design spec",
+			Status: "draft",
+		}, "/Users/dev/MonkeySSH")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got.Path != "/Users/dev/MonkeySSH/docs/spec.md" || key != "file:/Users/dev/MonkeySSH/docs/spec.md" {
+			t.Fatalf("unexpected POSIX file normalization: path=%q key=%q", got.Path, key)
+		}
+
+		tilde, tildeKey, err := normalizeWindowLinkedArtifact(windowLinkedArtifact{
+			Kind: "file",
+			Path: "~/reports/bench.md",
+		}, "/tmp")
+		if err != nil {
+			t.Fatalf("unexpected tilde error: %v", err)
+		}
+		if tilde.Path != "~/reports/bench.md" || tildeKey != "file:~/reports/bench.md" {
+			t.Fatalf("unexpected tilde normalization: path=%q key=%q", tilde.Path, tildeKey)
+		}
+
+		win, winKey, err := normalizeWindowLinkedArtifact(windowLinkedArtifact{
+			Kind: "file",
+			Path: `reports\summary.md`,
+		}, `C:\Users\dev\MonkeySSH`)
+		if err != nil {
+			t.Fatalf("unexpected windows error: %v", err)
+		}
+		if win.Path != `C:\Users\dev\MonkeySSH\reports\summary.md` || winKey != `file:c:\users\dev\monkeyssh\reports\summary.md` {
+			t.Fatalf("unexpected windows normalization: path=%q key=%q", win.Path, winKey)
+		}
+	})
+
+	t.Run("rejects unsafe URLs, invalid paths, unsupported kinds, negative numbers, and bad statuses", func(t *testing.T) {
 		invalid := []windowLinkedArtifact{
 			{Kind: "pull_request", URL: "http://github.com/a/b/pull/1"},
 			{Kind: "pull_request", URL: "javascript:alert(1)"},
@@ -72,14 +109,22 @@ func TestNormalizeWindowLinkedArtifactValidationAndInference(t *testing.T) {
 			{Kind: "pull_request", URL: "https://github.com/a/b/pull/1 with space"},
 			{Kind: "pull_request", URL: "https://"},
 			{Kind: "pull_request", URL: "https://example.com/" + strings.Repeat("a", maxArtifactURLBytes)},
+			{Kind: "pull_request", Path: "/tmp/spec.md"},
+			{Kind: "file", URL: "https://example.com/spec.md"},
+			{Kind: "file", Path: ""},
+			{Kind: "file", Path: "/"},
+			{Kind: "file", Path: "~"},
+			{Kind: "file", Path: "https://example.com/spec.md"},
+			{Kind: "file", Path: "/tmp/bad\npath.md"},
+			{Kind: "file", Path: "/tmp/spec.md", Status: "merged"},
 			{Kind: "unknown_kind", URL: "https://github.com/a/b/pull/1"},
+			{Kind: "preview", URL: "https://preview.example.com/1"},
 			{Kind: "pull_request", URL: "https://github.com/a/b/pull/1", Number: -5},
 			{Kind: "pull_request", URL: "https://github.com/a/b/pull/1", Status: "passed"},
 			{Kind: "issue", URL: "https://github.com/a/b/issues/1", Status: "merged"},
-			{Kind: "ci_run", URL: "https://github.com/a/b/actions/runs/1", Status: "draft"},
 		}
 		for _, tc := range invalid {
-			if _, _, err := normalizeWindowLinkedArtifact(tc); err == nil {
+			if _, _, err := normalizeWindowLinkedArtifact(tc, ""); err == nil {
 				t.Errorf("expected error for %+v", tc)
 			}
 		}
@@ -97,6 +142,7 @@ func TestWindowArtifactsUpsertRemoveEvictAndSessionScoping(t *testing.T) {
 				id:       "@1",
 				index:    0,
 				name:     "Claude",
+				cwd:      "/Users/dev/MonkeySSH",
 				envToken: "tok-term-1",
 			},
 			{
@@ -236,6 +282,29 @@ func TestWindowArtifactsUpsertRemoveEvictAndSessionScoping(t *testing.T) {
 		t.Fatalf("second remove should be no-op: removed=%v err=%v", removed, err)
 	}
 
+	// Local file artifact resolves relative path against window cwd, upserts,
+	// and removes by path.
+	snap, art, changed, err = srv.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-term-1",
+		Artifact: &windowLinkedArtifact{
+			Kind:  "file",
+			Path:  "docs/reconnect-spec.md",
+			Title: "Reconnect spec",
+		},
+	})
+	if err != nil || !changed || art.Path != "/Users/dev/MonkeySSH/docs/reconnect-spec.md" || len(snap.LinkedArtifacts) != 1 {
+		t.Fatalf("file report failed: changed=%v err=%v art=%+v", changed, err, art)
+	}
+	snap, removed, err = srv.removeWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-term-1",
+		ArtifactPath: "docs/reconnect-spec.md",
+	})
+	if err != nil || !removed || len(snap.LinkedArtifacts) != 0 {
+		t.Fatalf("file remove failed: removed=%v err=%v artifacts=%+v", removed, err, snap.LinkedArtifacts)
+	}
+
 	// Restore round-trip preserves linked artifacts.
 	srv.mu.Lock()
 	srv.windows[0].linkedArtifacts = []windowLinkedArtifact{{
@@ -269,8 +338,8 @@ func TestWindowArtifactsUpsertRemoveEvictAndSessionScoping(t *testing.T) {
 	}}
 	for i := 1; i < maxWindowLinkedArtifacts; i++ {
 		artifacts = append(artifacts, windowLinkedArtifact{
-			Kind:      "link",
-			URL:       "https://example.com/item/" + string(rune('a'+(i%26))) + strings.Repeat("x", i),
+			Kind:      "file",
+			Path:      "/tmp/report-" + string(rune('a'+(i%26))) + strings.Repeat("x", i) + ".md",
 			CreatedAt: base.Add(time.Duration(i) * time.Second).Unix(),
 			UpdatedAt: base.Add(time.Duration(i) * time.Second).Unix(),
 		})

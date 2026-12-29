@@ -327,6 +327,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.reattaching = false,
     this.linkedArtifacts,
     this.onOpenLinkedArtifacts,
+    this.onOpenLinkedArtifactFile,
     super.key,
   });
 
@@ -436,6 +437,10 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
   /// Opens the linked-artifacts sheet for an embedded chat.
   final VoidCallback? onOpenLinkedArtifacts;
+
+  /// Opens a remote-host `file` artifact in the SFTP viewer for an embedded
+  /// chat. When null, falls back to [_openRemotePath].
+  final LinkedArtifactFileOpener? onOpenLinkedArtifactFile;
 
   @override
   ConsumerState<AgentChatScreen> createState() => _AgentChatScreenState();
@@ -3763,6 +3768,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     unawaited(_openStandaloneLinkedArtifactsSheet());
   }
 
+  Future<void> _openEffectiveLinkedArtifactFile(
+    WindowLinkedArtifact artifact,
+  ) async {
+    if (widget.onOpenLinkedArtifactFile case final openFile?) {
+      await openFile(artifact);
+      return;
+    }
+    final path = artifact.path?.trim();
+    if (path == null || path.isEmpty) return;
+    await _openRemotePath(path);
+  }
+
   Widget _buildTranscript(
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
@@ -3925,6 +3942,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               artifacts: linkedArtifacts,
               horizontalPadding: gutter + kAcpMessageThreadPadding.left,
               onOpenSheet: _openEffectiveLinkedArtifactsSheet,
+              onOpenFile: _openEffectiveLinkedArtifactFile,
             ),
           ),
         // Floating unread pill at the top of the transcript (below the sticky
@@ -5485,12 +5503,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       context: context,
       artifacts: _standaloneLinkedArtifacts,
       artifactsListenable: _standaloneLinkedArtifactsNotifier,
+      onOpenFile: _openEffectiveLinkedArtifactFile,
       onRemove: muxService != null && owner != null && sshSession != null
           ? (artifact) => muxService.removeWindowArtifact(
               sshSession,
               owner.sessionName,
               windowId: owner.windowId,
-              url: artifact.url,
+              artifact: artifact,
             )
           : null,
       onRestore: muxService != null && owner != null && sshSession != null
