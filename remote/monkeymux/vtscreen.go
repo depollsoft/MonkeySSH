@@ -648,7 +648,7 @@ func (s *terminalScreen) Clone() *terminalScreen {
 	c.scrollback = s.scrollback.clone()
 	c.tabs = append([]bool(nil), s.tabs...)
 	c.parser = s.parser.clone()
-	c.links.targets = slices.Clip(s.links.targets)
+	c.links.all = slices.Clone(s.links.all)
 	c.kittyPlaceholderOrder = append([]string(nil), s.kittyPlaceholderOrder...)
 	c.kittyDirect = append([]vtKittyPlacement(nil), s.kittyDirect...)
 	c.kittyCommands = append([]vtKittyCommand(nil), s.kittyCommands...)
@@ -1092,10 +1092,8 @@ func (s *terminalScreen) pushScrollback(row []vtCell, wrapped bool, prompt uint8
 
 func (s *terminalScreen) appendScrollback(row []vtCell, wrapped bool, prompt uint8) {
 	s.trail.pushed++
-	s.trail.linkCut = vtLinkAtEnd(row)
-	if len(s.links.targets) > 0 && slices.ContainsFunc(row, func(c vtCell) bool { return c.link != 0 }) {
-		// The scrollback does not keep hyperlinks.
-		s.trail.barriers++
+	if len(s.links.all) > 0 {
+		s.noteScrolledLinks(row)
 	}
 	s.scrollbackScratch = renderVTCells(s.scrollbackScratch[:0], row)
 	s.scrollback.push(vtScrollbackLine{
@@ -1363,6 +1361,7 @@ func (s *terminalScreen) printASCIIRun(data []byte) int {
 		for j := 0; j < count; j++ {
 			row[col+j] = vtCell{r: rune(data[i+j]), width: 1, sem: sem, link: s.links.open, attrs: s.attrs}
 		}
+		s.links.noteLinked(count)
 		if col+count < len(row) && row[col+count].width == 0 {
 			row[col+count] = blankedHalf(row[col+count])
 		}
@@ -2209,6 +2208,7 @@ func (s *terminalScreen) print(r rune) {
 	}
 	sem := s.semantic().content
 	row[col] = vtCell{r: r, width: uint8(width), sem: sem, link: s.links.open, attrs: s.attrs}
+	s.links.noteLinked(1)
 	s.lastPrinted = r
 	// A one-column screen has no room for the second half.
 	if width == 2 && col+1 < len(row) {
@@ -2216,6 +2216,7 @@ func (s *terminalScreen) print(r rune) {
 			row[col+2] = blankedHalf(row[col+2])
 		}
 		row[col+1] = vtCell{width: 0, sem: sem, link: s.links.open, attrs: s.attrs}
+		s.links.noteLinked(1)
 	}
 	if col+width >= s.width {
 		g.cursorCol = s.width - 1

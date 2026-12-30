@@ -113,6 +113,7 @@ func (s *terminalScreen) joinCluster(r rune) bool {
 			row[half+1] = blankedHalf(row[half+1])
 		}
 		row[half] = vtCell{width: 0, sem: s.semantic().content, link: s.links.open, attrs: s.attrs}
+		s.links.noteLinked(1)
 		if half == s.width-1 {
 			g.cursorCol, g.pendingWrap = half, true
 		} else {

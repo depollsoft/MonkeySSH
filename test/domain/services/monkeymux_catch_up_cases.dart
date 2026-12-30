@@ -20,12 +20,16 @@ void registerDomainServicesMonkeyMuxCatchUpTests() {
       test('ends as the output does: ${entry['name']}', () {
         final size = (entry['size'] as List<dynamic>).cast<int>();
         final before = entry['before'] as String;
+        // Prints the program's last glyph again, wherever that was.
+        const repeat = '\x1b[2b';
         final want = _App(size)
           ..terminal.write(before)
-          ..terminal.write(entry['after'] as String);
+          ..terminal.write(entry['after'] as String)
+          ..terminal.write(repeat);
         final got = _App(size)
           ..terminal.write(before)
-          ..terminal.write(entry['catchUp'] as String);
+          ..terminal.write(entry['catchUp'] as String)
+          ..terminal.write(repeat);
         expect(got.describe(), want.describe());
         final top = got.terminal.buffer.scrollBack;
         for (final link

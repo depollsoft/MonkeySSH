@@ -28,7 +28,8 @@ func screenDifference(gotScreen, wantScreen *terminalScreen) string {
 		if c.link == 0 {
 			return ""
 		}
-		return s.links.targets[c.link-1]
+		opened := s.links.all[c.link-1]
+		return fmt.Sprintf("%s (%d cells)", opened.target, opened.cells)
 	}
 	lines := func(s *terminalScreen) (out []vtLine) {
 		var decoder vtLineDecoder
@@ -88,6 +89,7 @@ func screenDifference(gotScreen, wantScreen *terminalScreen) string {
 		Content                  uint8
 		Shell                    vtShellState
 		DecoderInString          bool
+		LastPrinted              rune
 	}
 	of := func(s *terminalScreen) state {
 		g := s.grid()
@@ -95,7 +97,7 @@ func screenDifference(gotScreen, wantScreen *terminalScreen) string {
 			g.cursorRow, g.cursorCol, g.pendingWrap, s.altActive, s.attrs, s.savedMain, s.savedAlt, s.top, s.bottom,
 			s.originMode, s.autowrap, s.insertMode, s.g0Graphics, s.g1Graphics, s.shiftOut, s.graphemeCluster,
 			s.tabs, string(s.trail.title), string(s.trail.icon), s.trail.cursor, s.trail.syncOpen, s.trail.linkOpen,
-			s.trail.pushed - s.trail.clearedAt, s.semantic().content, s.shell, s.decoderInString,
+			s.trail.pushed - s.trail.clearedAt, s.semantic().content, s.shell, s.decoderInString, s.lastPrinted,
 		}
 	}
 	if a, b := of(gotScreen), of(wantScreen); !reflect.DeepEqual(a, b) {
@@ -145,7 +147,7 @@ func (s *terminalStream) barrier() string {
 		"\x1b[3g", "\x1bH", "\x1bc", "\x1b[!p", "\x1b#8", "\x1b=", "\x1b>", "\x05", "\x07", "\x1b[6n", "\x1b[c", "\x1b[8;5;9t",
 		"\x1b]8;;https://example.com\x07", "\x1b]8;;https://example.com/"+strings.Repeat("long", 200)+"\x07", "\x1b]7;file://host/tmp\x07", "\x1b]133;A\x07", "\x1b]133;B\x07",
 		"\x1b]133;C\x07", "\x1b]133;D;0\x07", "\x1b]9;4;1;50\x07", "\x1b]52;c;aGk=\x07", "\x1bPq#0\x1b\\", "\x1b_Gi=1;AAAA\x1b\\",
-		"\x1b[12\x18", "\x1b[1\x1b[2m", "\xff", "\x9b1m", "\xe6\x20", "\x1b[99m", "\x1b[>4;2m", "\x1b[20h", "\x1b(A")
+		"\x1b[?25l\x1bc\x1b[?25l", "\x1b[?25l\x1b[!p", "\x1b[?2026h\x1bc", "\x1b]0;"+strings.Repeat("name", 200)+"\x07\x1b]0;idle\x07", "\x1b[12\x18", "\x1b[1\x1b[2m", "\xff", "\x9b1m", "\xe6\x20", "\x1b[99m", "\x1b[>4;2m", "\x1b[20h", "\x1b(A")
 }
 
 func (s *terminalStream) piece() string {
@@ -155,7 +157,7 @@ func (s *terminalStream) piece() string {
 	}
 	n := strconv.Itoa(1 + s.IntN(s.height+1))
 	column := strconv.Itoa(1 + s.IntN(s.width+1))
-	switch s.IntN(28) {
+	switch s.IntN(31) {
 	case 0, 1, 2, 3:
 		// An inline agent draws its block again.
 		var b strings.Builder
@@ -214,10 +216,21 @@ func (s *terminalStream) piece() string {
 	case 25, 26:
 		return fmt.Sprintf("\x1b[%s;%sH\x1b]8;%s;https://example.com/%d\x07%s\x1b]8;;\x07", n, column,
 			s.pick("", "", "id=a", "id="+n), s.IntN(400), s.pick("", s.sgr())+s.text(s.width))
+	case 27:
+		// A hyperlink that loses its first or its last cells.
+		first, text := 1+s.IntN(s.width), strings.Repeat("l", 1+s.IntN(s.width))
+		at := func(column int) string { return fmt.Sprintf("\x1b[%s;%dH", n, column) }
+		return at(first) + "\x1b]8;;https://example.com/cut\x07" + text + "\x1b]8;;\x07" + at(s.pickInt(first, first+len(text)-1)) +
+			s.pick("\x1b[X", "\x1b[K", "\x1b[1K", "\x1b[P", "\x1b[2@", "x", "漢", "\x1b]8;;https://example.com/cut\x07l\x1b]8;;\x07")
+	case 28:
+		// A repeat of what was printed before it moved on.
+		return s.sgr() + s.pick("", "\r", "\x1b[H") + "\x1b[" + column + "b"
 	default:
 		return s.text(6)
 	}
 }
+
+func (s *terminalStream) pickInt(options ...int) int { return options[s.IntN(len(options))] }
 
 func TestCatchUpEndsWhereTheOutputDoes(t *testing.T) {
 	widths, heights := []int{2, 3, 7, 20, 80, 100}, []int{1, 2, 5, 24, 40}
@@ -273,7 +286,7 @@ func TestCatchUpEndsWhereTheOutputDoes(t *testing.T) {
 		}
 	}
 	t.Logf("%d catch-ups of %d bytes for %d bytes of output, %d refused", caughtUp, sent, read, refused)
-	if caughtUp < refused {
+	if 2*caughtUp < refused {
 		t.Fatalf("only %d of %d cuts had a catch-up", caughtUp, caughtUp+refused)
 	}
 }
@@ -329,20 +342,77 @@ func TestCatchUpParityWithClient(t *testing.T) {
 	}
 }
 
+// What a barrier changed is known afterwards, so a change back is not lost.
+func TestCatchUpAfterABarrier(t *testing.T) {
+	longName := "\x1b]0;" + strings.Repeat("a", 600) + "\x07"
+	for name, c := range map[string]struct{ before, after, want string }{
+		"a name longer than is kept": {"\x1b]0;idle\x07" + longName, "\x1b]0;idle\x07", "\x1b]2;idle\x07\x1b]1;idle\x07"},
+		"a cursor shown by RIS":      {"\x1b[?25l\x1bc", "\x1b[?25l", "\x1b[?25l"},
+		"a cursor shown by DECSTR":   {"\x1b[?25l\x1b[!p", "\x1b[?25l", "\x1b[?25l"},
+		"a block ended by RIS":       {"\x1b[?2026h\x1bc", "notes\r", "notes"},
+		"an image cleared by RIS":    {"\x1b]1337;File=inline=1:aGVsbG8=\x07\x1bc", "notes\r", "notes"},
+	} {
+		screen := newTerminalScreen(20, 5)
+		screen.Write([]byte(c.before))
+		mark := screen.Mark()
+		screen.Write([]byte(c.after))
+		if catchUp, ok := screen.CatchUp(mark); !ok || !strings.Contains(string(catchUp), c.want) {
+			t.Errorf("%s: the catch-up is %q, want one with %q", name, catchUp, c.want)
+		}
+	}
+}
+
+// A repeat (REP) prints what the program printed last, not the catch-up.
+func TestCatchUpEndsWithTheLastGlyph(t *testing.T) {
+	for _, output := range []string{
+		"ab\x1b[1;1Hz\x1b[0m", "\x1b[3;1H漢字\x1b[1;4H\x1b[44m \x1b[0m\x1b[2Hq\r", "\x1b[2;1Hfirst\x1b[1;1H" + strings.Repeat("w", 19) + "e\x1b[0m",
+	} {
+		program, client := newTerminalScreen(20, 5), newTerminalScreen(20, 5)
+		mark := program.Mark()
+		program.Write([]byte(output))
+		catchUp, ok := program.CatchUp(mark)
+		if !ok {
+			t.Fatalf("no catch-up for %q", output)
+		}
+		client.Write(catchUp)
+		for _, screen := range []*terminalScreen{program, client} {
+			screen.Write([]byte("\x1b[3b"))
+		}
+		if difference := screenDifference(client, program); difference != "" {
+			t.Errorf("after %q and a repeat: %s", output, difference)
+		}
+	}
+	screen := newTerminalScreen(20, 5)
+	mark := screen.Mark()
+	screen.Write([]byte("a glyph\x1b[1;7H\x1b[X"))
+	if catchUp, ok := screen.CatchUp(mark); ok {
+		t.Errorf("the glyph printed last is gone, but the output is replaced by %q", catchUp)
+	}
+}
+
 // What a catch-up cannot stand in for ends it, and output is not cut inside
 // anything it would have to finish.
 func TestCatchUpRefusesWhatItCannotCarry(t *testing.T) {
 	const link = "\x1b]8;;https://example.com\x07"
+	// The glyph printed last has to stay on the screen, or that is the reason.
+	const last = "\x1b[5;9Hz\x1b[0m"
 	for name, c := range map[string]struct{ before, after string }{
 		"a hyperlink open at the first cut":  {link + "no", "tes\x1b]8;;\x07\x1b[0m"},
 		"a hyperlink open at the second cut": {"", link + "notes\x1b[0m"},
-		"a hyperlink that scrolls off":       {"", link + "notes\x1b]8;;\x07" + strings.Repeat("\r\n", 30)},
-		"a hyperlink that starts above":      {link + strings.Repeat("a", 110) + "\x1b]8;;\x07\x1b[0m", "\x1b[1;1Hnotes\x1b[0m"},
-		"an address longer than is kept":     {"", "\x1b]8;;https://example.com/" + strings.Repeat("a", 600) + "\x07notes\x1b]8;;\x07"},
+		"a hyperlink that scrolls off":       {"", link + "notes\x1b]8;;\x07" + strings.Repeat("\r\n", 30) + last},
+		"a hyperlink that starts above":      {link + strings.Repeat("a", 110) + "\x1b]8;;\x07\x1b[0m", "\x1b[1;1Hnotes" + last},
+		"a hyperlink begun in the history":   {strings.Repeat("\r\n", 4) + link + strings.Repeat("a", 30) + "\x1b]8;;\x07" + strings.Repeat("\r\n", 4), "\x1b[1;1Hnotes and more\x1b[5;1H\r\n" + last},
+		"a title longer than is kept":        {"", "\x1b]0;" + strings.Repeat("a", 600) + "\x07"},
+		"an address longer than is kept":     {"", "\x1b]8;;https://example.com/" + strings.Repeat("a", 600) + "\x07notes\x1b]8;;\x07" + last},
+		"a row with such an address":         {"\x1b]8;;https://example.com/" + strings.Repeat("a", 600) + "\x07notes\x1b]8;;\x07\x1b[0m", "\x1b[1;9Hmore" + last},
+		"a hyperlink without its first cell": {link + "notes\x1b]8;;\x07\x1b[0m", "\x1b[1;1H\x1b[X" + last},
+		"a hyperlink without its last cell":  {link + "notes\x1b]8;;\x07\x1b[0m", "\x1b[1;5Hx" + last},
+		"a hyperlink opened elsewhere":       {"", link + "\x1b[2;2Hnotes\x1b]8;;\x07" + last},
+		"output after an iTerm2 image":       {"\x1b]1337;File=inline=1:aGVsbG8=\x07", "notes" + last},
 		"a glyph that may go on":             {"", "e"},
 		"half a sequence":                    {"", "\x1b[3"},
 		"a synchronized block":               {"", "\x1b[?2026h"},
-		"a scroll region":                    {"\x1b[2;5r", "x\r"},
+		"a scroll region":                    {"\x1b[2;5r", last},
 		"a bell":                             {"", "\x07"},
 		"a mode":                             {"", "\x1b[?1h"},
 		"the alternate screen":               {"", "\x1b[?1049h"},

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"regexp"
@@ -406,6 +407,51 @@ func TestSuspendedPhoneKeepsASmallQueue(t *testing.T) {
 	t.Logf("at most %d bytes queued", largest)
 	if largest > 2*awayOutputMinBytes {
 		t.Fatalf("%d bytes waited for a phone that does not read", largest)
+	}
+}
+
+// A connection may end between output being queued and being shortened.
+func TestClosedClientIsNotShortened(t *testing.T) {
+	lab := newAwayLab(t, 100, 40)
+	for tick := range 800 {
+		lab.output(inlineFrame(tick, ""))
+	}
+	lab.phoneClient.queueMu.Lock()
+	from := lab.phoneClient.pace.stretch.from
+	lab.phoneClient.queueMu.Unlock()
+	if from == 0 {
+		t.Fatal("nothing was queued before the stretch")
+	}
+	lab.phoneClient.close()
+	lab.phoneClient.failQueuedWrites(io.ErrClosedPipe)
+	lab.server.mu.Lock()
+	defer lab.server.mu.Unlock()
+	if lab.server.attachClients[lab.phone] != lab.phoneClient {
+		t.Fatal("the server has let go of the client")
+	}
+	lab.server.shortenAwayOutputLocked(lab.window, 100)
+	if lab.server.keepsAwayOutput {
+		t.Error("shortening the output of a closed client failed")
+	}
+}
+
+// A mistake in this code costs the redraws it would have saved, no more.
+func TestShorteningThatFailsIsSwitchedOff(t *testing.T) {
+	lab := newAwayLab(t, 100, 40)
+	for tick := range 1600 {
+		if tick == 800 {
+			lab.phoneClient.queueMu.Lock()
+			lab.phoneClient.pace.stretch.mark.rows = nil
+			lab.phoneClient.queueMu.Unlock()
+		}
+		lab.output(inlineFrame(tick, ""))
+	}
+	if !lab.server.keepsAwayOutput {
+		t.Error("the server goes on shortening output")
+	}
+	phone, desk := lab.comeBack()
+	if phone*10 < desk*4 {
+		t.Errorf("the phone received %d of %d bytes, though nothing was shortened after half of them", phone, desk)
 	}
 }
 

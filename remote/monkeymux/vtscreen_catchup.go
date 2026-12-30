@@ -31,12 +31,20 @@ type vtTrail struct {
 	// syncOpen is DEC private mode 2026, and linkOpen an OSC 8 hyperlink that
 	// what is printed next belongs to.
 	syncOpen, linkOpen bool
-	// linkCut is set while the line that scrolled off last ends in a
-	// hyperlink, which may go on in the first row of the screen.
-	linkCut bool
+	// cutLink is a hyperlink of the line that scrolled off last with cells
+	// elsewhere, or 0, and cutCells how many of them scrolled off.
+	cutLink  uint16
+	cutCells int
+	// linkMoved is set once more than text and colours came in a hyperlink.
+	// The app's terminal takes everything from where one opens to where it
+	// closes as part of it, or drops it.
+	linkMoved bool
 	// afterGlyph is set while a glyph is the last thing read. A repeat (REP)
 	// or a combining mark that follows needs it on the terminal too.
 	afterGlyph bool
+	// strayed is set once the app's terminal has what the model does not, such
+	// as an iTerm2 image, which moves its cursor and its lines.
+	strayed bool
 }
 
 // isTitleOSC reports an OSC payload that sets the title or the icon name.
@@ -61,7 +69,9 @@ func (s *terminalScreen) noteOSC(payload []byte) {
 	// The parser may have cut a longer one short.
 	whole := len(payload) < vtSemanticOSCLimit
 	switch {
-	case isTitleOSC(payload) && whole:
+	case isTitleOSC(payload):
+		// What is kept of a longer one still differs from every whole name, so
+		// the next one is set again.
 		name := payload[2:]
 		if payload[0] != '1' && !bytes.Equal(t.title, name) {
 			t.title = bytes.Clone(name)
@@ -69,21 +79,36 @@ func (s *terminalScreen) noteOSC(payload []byte) {
 		if payload[0] != '2' && !bytes.Equal(t.icon, name) {
 			t.icon = bytes.Clone(name)
 		}
+		if !whole {
+			t.barriers++
+		}
 	case isLinkOSC(payload):
+		if t.linkMoved && s.links.open != 0 {
+			s.links.all[s.links.open-1].target = ""
+		}
+		t.linkMoved = false
 		target := payload[2:]
 		_, uri, _ := bytes.Cut(target, []byte{';'})
 		t.linkOpen = len(uri) > 0
 		s.links.open = 0
-		if t.linkOpen && !(whole && s.openLink(target)) {
-			t.barriers++
+		if !whole {
+			// Its cells belong to a hyperlink that cannot be printed again.
+			target = nil
+		}
+		if t.linkOpen {
+			s.openLink(target)
+			if !whole {
+				t.barriers++
+			}
 		}
 	default:
 		t.barriers++
+		t.strayed = t.strayed || bytes.HasPrefix(payload, []byte("1337;File="))
 	}
 }
 
 func (t *vtTrail) noteControl(b byte, ground bool) {
-	t.afterGlyph = false
+	t.afterGlyph, t.linkMoved = false, true
 	// A bell rings, and ENQ asks for an answer. Inside a sequence the app's
 	// terminal does not read a control the way the model does.
 	if b == 0x07 || b == 0x05 || !ground {
@@ -92,9 +117,12 @@ func (t *vtTrail) noteControl(b byte, ground bool) {
 }
 
 func (t *vtTrail) noteEscape(intermediates []byte, final byte) {
-	t.afterGlyph = false
+	t.afterGlyph, t.linkMoved = false, true
 	switch string(intermediates) {
 	case "":
+		if final == 'c' {
+			t.cursor, t.syncOpen, t.strayed, t.cutLink = 'h', false, false, 0
+		}
 		// Save and restore the cursor, index, next line, reverse index and a
 		// stray string terminator.
 		if bytes.IndexByte([]byte("78DEM\\"), final) >= 0 {
@@ -109,8 +137,11 @@ func (t *vtTrail) noteEscape(intermediates []byte, final byte) {
 }
 
 func (t *vtTrail) noteCSI(p *vtParser, final byte) {
-	t.afterGlyph = false
+	t.afterGlyph, t.linkMoved = false, t.linkMoved || final != 'm'
 	if len(p.intermediates) > 0 || p.truncated {
+		if string(p.intermediates) == "!" && final == 'p' {
+			t.cursor = 'h'
+		}
 		t.barriers++
 		return
 	}
@@ -147,40 +178,107 @@ func (t *vtTrail) noteCSI(p *vtParser, final byte) {
 	}
 }
 
-// vtLinks are the hyperlinks (OSC 8) of the cells on both screens.
+// vtLinks are the hyperlinks (OSC 8) of the cells on both screens, one for
+// each time that the program opened one.
 type vtLinks struct {
-	// targets holds the parameters and address of each, and open is the one
-	// that what is printed next belongs to: its place in targets, from 1.
-	targets []string
-	open    uint16
+	all []vtLink
+	// open is the one that what is printed next belongs to: its place in all,
+	// from 1.
+	open uint16
 	// limit is how many there may be before the unused ones are dropped.
 	limit int
 }
 
-func (s *terminalScreen) openLink(target []byte) bool {
-	l := &s.links
-	if n := len(l.targets); n == 0 || l.targets[n-1] != string(target) {
-		if n >= max(l.limit, 256) {
-			s.dropUnusedLinks()
+type vtLink struct {
+	// target holds the parameters and the address, or nothing if it cannot be
+	// printed again.
+	target string
+	// cells is how many cells were printed in it.
+	cells int
+}
+
+func (s *terminalScreen) openLink(target []byte) {
+	if len(s.links.all) >= max(s.links.limit, 256) {
+		s.dropUnusedLinks()
+	}
+	if len(s.links.all) == math.MaxUint16 {
+		s.trail.strayed = true
+		return
+	}
+	s.links.all = append(s.links.all, vtLink{target: string(target)})
+	s.links.open = uint16(len(s.links.all))
+}
+
+// noteLinked counts cells printed in the open hyperlink.
+func (l *vtLinks) noteLinked(cells int) {
+	if l.open != 0 {
+		l.all[l.open-1].cells += cells
+	}
+}
+
+// vtLinkCells counts the cells of each hyperlink in rows.
+func vtLinkCells(rows ...[]vtCell) map[uint16]int {
+	cells := map[uint16]int{}
+	for _, row := range rows {
+		for i := range row {
+			if link := row[i].link; link != 0 {
+				cells[link]++
+			}
 		}
-		if len(l.targets) == math.MaxUint16 {
+	}
+	return cells
+}
+
+// noteScrolledLinks notes the hyperlinks of a line that scrolls off. The
+// scrollback does not keep them.
+func (s *terminalScreen) noteScrolledLinks(row []vtCell) {
+	t, cells := &s.trail, vtLinkCells(row)
+	if len(cells) > 0 {
+		t.barriers++
+	}
+	if cells[t.cutLink] > 0 {
+		cells[t.cutLink] += t.cutCells
+	}
+	t.cutLink = 0
+	for link, n := range cells {
+		if n != s.links.all[link-1].cells {
+			t.cutLink, t.cutCells = link, n
+		}
+	}
+}
+
+// linksWhole reports whether no hyperlink on the screen has lost cells. The
+// app's terminal drops one when its first or its last cell is erased, and
+// after others were printed over them nothing tells where those are.
+func (s *terminalScreen) linksWhole() bool {
+	if len(s.links.all) == 0 {
+		return true
+	}
+	cells := vtLinkCells(s.grid().rows...)
+	if s.trail.cutLink != 0 && !s.altActive {
+		cells[s.trail.cutLink] += s.trail.cutCells
+	}
+	for link, n := range cells {
+		if n != s.links.all[link-1].cells {
 			return false
 		}
-		l.targets = append(l.targets, string(target))
 	}
-	l.open = uint16(len(l.targets))
 	return true
 }
 
 func (s *terminalScreen) dropUnusedLinks() {
-	moved := make([]uint16, len(s.links.targets)+1)
-	var used []string
+	moved := make([]uint16, len(s.links.all)+1)
+	var used []vtLink
+	if cut := s.trail.cutLink; cut != 0 {
+		used = append(used, s.links.all[cut-1])
+		moved[cut], s.trail.cutLink = 1, 1
+	}
 	for _, g := range []*vtGrid{&s.main, &s.alt} {
 		for _, row := range g.rows {
 			for i := range row {
 				if link := row[i].link; link != 0 {
 					if moved[link] == 0 {
-						used = append(used, s.links.targets[link-1])
+						used = append(used, s.links.all[link-1])
 						moved[link] = uint16(len(used))
 					}
 					row[i].link = moved[link]
@@ -188,7 +286,7 @@ func (s *terminalScreen) dropUnusedLinks() {
 			}
 		}
 	}
-	s.links = vtLinks{targets: used, limit: 2 * len(used)}
+	s.links = vtLinks{all: used, limit: 2 * len(used)}
 }
 
 // vtLinkAtEnd reports whether a hyperlink may go on in the row below. A wide
@@ -197,19 +295,24 @@ func vtLinkAtEnd(row []vtCell) bool {
 	return row[len(row)-1].link != 0 || len(row) > 1 && row[len(row)-2].link != 0
 }
 
-// appendLinks prints the cells of row r that belong to hyperlinks again, as
-// part of them. A hyperlink that wraps goes on into the rows below, for the
-// app's terminal takes one that ends at the edge for a cell shorter.
+// appendLinks prints the hyperlinks that start in row r again, with their
+// cells in the rows below. One that starts above the screen cannot be.
 func (s *terminalScreen) appendLinks(out []byte, r int) ([]byte, bool) {
 	g := s.grid()
-	for i := 0; i < s.width; {
+	var before uint16
+	if r > 0 && g.wrapped[r] {
+		before = g.rows[r-1][s.width-1].link
+	}
+	for i := range g.rows[r] {
 		link := g.rows[r][i].link
-		if link == 0 {
-			i++
+		if link == 0 || link == before {
+			before = link
 			continue
 		}
+		before = link
+		opened, cells := s.links.all[link-1], 0
 		out = appendVTCursorPosition(out, r, i)
-		out = append(append(append(out, "\x1b]8;"...), s.links.targets[link-1]...), 0x07)
+		out = append(append(append(out, "\x1b]8;"...), opened.target...), 0x07)
 		current, left := vtAttrs{}, vtGlyphBefore(g.rows[r], i)
 		for row, col := r, i; ; col++ {
 			if col == s.width && row+1 < s.height && g.wrapped[row+1] {
@@ -218,9 +321,7 @@ func (s *terminalScreen) appendLinks(out []byte, r int) ([]byte, bool) {
 			if col == s.width || g.rows[row][col].link != link {
 				break
 			}
-			if row == r {
-				i = col + 1
-			}
+			cells++
 			cell := g.rows[row][col]
 			if cell.width == 0 {
 				continue
@@ -235,6 +336,9 @@ func (s *terminalScreen) appendLinks(out []byte, r int) ([]byte, bool) {
 			}
 			out = appendVTGlyph(out, cell, plan, true, vtGlyphHalf(g.rows[row], col), nil)
 			left = cell
+		}
+		if opened.target == "" || cells != opened.cells {
+			return nil, false
 		}
 		out = append(out, "\x1b]8;;\x07\x1b[0m"...)
 	}
@@ -265,8 +369,9 @@ func (s *terminalScreen) markRow(line vtScrollbackLine, row []vtCell) vtRowMark 
 	_, _ = h.Write(line.sem)
 	for i := range row {
 		if link := row[i].link; link != 0 {
-			_, _ = h.Write([]byte{0xff, byte(i), byte(i >> 8)})
-			_, _ = h.WriteString(s.links.targets[link-1])
+			opened := s.links.all[link-1]
+			_, _ = h.Write([]byte{0xff, byte(i), byte(i >> 8), byte(opened.cells), byte(opened.cells >> 8)})
+			_, _ = h.WriteString(opened.target)
 		}
 	}
 	return vtRowMark{hash: h.Sum64(), wrapped: line.wrapped, prompt: line.prompt != vtPromptNone}
@@ -289,15 +394,52 @@ func (s *terminalScreen) Settled() bool {
 		s.top == 0 && s.bottom == s.height-1 && !s.originMode && s.autowrap && !s.insertMode &&
 		!s.g0Graphics && !s.g1Graphics && !s.shiftOut && s.graphemeCluster &&
 		// The app's terminal may have another size, or put a cursor elsewhere.
-		!s.sizeUnsynced && !s.absoluteUntrusted &&
+		!s.sizeUnsynced && !s.absoluteUntrusted && !s.trail.strayed &&
 		sem.content == vtSemOutput && !sem.eolInput &&
 		// Images stay on the cells they were placed on, which move.
 		len(s.kittyDirect) == 0 && !s.kittyPending.valid
 }
 
+// Paintable reports whether a painting can end here: settled, with whole
+// hyperlinks and with the glyph that was printed last still there.
+func (s *terminalScreen) Paintable() bool {
+	if !s.Settled() || !s.linksWhole() {
+		return false
+	}
+	_, ok := s.appendLastGlyph(nil)
+	return ok
+}
+
+// appendLastGlyph prints the glyph that was printed last again, where it is on
+// the screen, for a repeat (REP) that follows. A cursor waiting to wrap prints
+// the one at the edge of its row itself. ok is false when it is gone.
+func (s *terminalScreen) appendLastGlyph(out []byte) (_ []byte, ok bool) {
+	if s.lastPrinted == 0 {
+		return out, true
+	}
+	g := s.grid()
+	for r, row := range g.rows {
+		for c, cell := range row {
+			if cell.r != s.lastPrinted || cell.r == kittyPlaceholderRune || cell.link != 0 || cell.sem != vtSemOutput ||
+				g.pendingWrap && (r != g.cursorRow || c+int(cell.width) != s.width) {
+				continue
+			}
+			plan := planVTGlyph(cell, vtGlyphBefore(row, c), true, vtColumnAt(s.width, c))
+			if plan.whole(cell) {
+				out = appendVTCursorPosition(out, r, c)
+				out = renderVTGlyph(out, row, c, plan, true, nil)
+				return append(out, "\x1b[0m"...), true
+			}
+		}
+	}
+	return out, false
+}
+
 // Mark records the current state, or nil where output cannot be cut.
 func (s *terminalScreen) Mark() *vtMark {
-	if !s.Settled() {
+	// A hyperlink that starts above the screen would lose its end if the rows
+	// were painted.
+	if !s.Settled() || s.trail.cutLink != 0 && !s.altActive {
 		return nil
 	}
 	g := s.grid()
@@ -327,7 +469,7 @@ func (s *terminalScreen) ScrolledSince(mark *vtMark) int {
 // what does not fit on the screen is printed below its last row, which
 // scrolls the terminal as the program did and leaves its scrollback whole.
 func (s *terminalScreen) CatchUp(mark *vtMark) (out []byte, ok bool) {
-	if !s.Follows(mark) || !s.Settled() {
+	if !s.Follows(mark) || !s.Paintable() {
 		return nil, false
 	}
 	g, height := s.grid(), s.height
@@ -349,9 +491,6 @@ func (s *terminalScreen) CatchUp(mark *vtMark) (out []byte, ok bool) {
 		}
 		return g.rows[i-scrolled]
 	}
-	// cut is set when the first marked row may belong to a hyperlink that
-	// starts above it, where it cannot be painted.
-	cut := mark.trail.linkCut && !s.altActive
 	// painted holds the rows of the screen that need their hyperlinks again.
 	painted := make([]bool, height)
 	// softWrap wraps the row above onto line i, which it clears.
@@ -382,7 +521,7 @@ func (s *terminalScreen) CatchUp(mark *vtMark) (out []byte, ok bool) {
 				continue
 			}
 			switch {
-			case shown.prompt || i == 0 && (cut || line.wrapped && !shown.wrapped):
+			case shown.prompt || i == 0 && line.wrapped && !shown.wrapped:
 				return nil, false
 			case line.wrapped && !shown.wrapped:
 				out = appendVTCursorPosition(out, i-1, 0)
@@ -423,9 +562,6 @@ func (s *terminalScreen) CatchUp(mark *vtMark) (out []byte, ok bool) {
 	for r := 1; r < height; r++ {
 		painted[r] = painted[r] || painted[r-1] && joined(r)
 	}
-	if cut && scrolled == 0 && painted[0] {
-		return nil, false
-	}
 	for r := range painted {
 		if painted[r] {
 			if out, ok = s.appendLinks(out, r); !ok {
@@ -433,19 +569,14 @@ func (s *terminalScreen) CatchUp(mark *vtMark) (out []byte, ok bool) {
 			}
 		}
 	}
-	// A cursor waiting to wrap prints the last glyph of its row again.
-	unlinks := func(row int, pendingWrap bool) bool {
-		return pendingWrap && g.rows[row][s.width-1].link != 0
-	}
-	if unlinks(g.cursorRow, g.pendingWrap) {
-		return nil, false
-	}
 	if saved := *s.saved(); saved != mark.saved {
-		if saved.originMode || saved.untouched() || unlinks(saved.row, saved.pendingWrap) {
+		// One waiting to wrap prints the last glyph of its row again.
+		if saved.originMode || saved.untouched() || saved.pendingWrap && g.rows[saved.row][s.width-1].link != 0 {
 			return nil, false
 		}
 		out = s.appendSavedCursor(out, g, saved, nil)
 	}
+	out, _ = s.appendLastGlyph(out)
 	out = s.appendVTCursor(out, g.rows[g.cursorRow], g.cursorRow, g.cursorCol, g.pendingWrap, nil, g.cursorRow)
 	out = appendVTSGR(out, s.attrs)
 	if s.trail.cursor != mark.trail.cursor {

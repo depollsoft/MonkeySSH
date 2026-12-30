@@ -61,18 +61,36 @@ func (s *muxServer) shortenAwayOutputLocked(window *muxWindow, written int) {
 		return
 	}
 	for _, client := range s.attachClients {
-		client.queueMu.Lock()
-		if client.pace.interval >= awayOutputPace && s.activeID == window.id && !window.redrawForwardingPaused {
-			client.pace.stretch.bytes += written
-			screen := window.screenLocked()
-			width, height := screen.Size()
-			if len(window.secondaryQueryCarry) == 0 &&
-				(client.clipViewport || client.width == width && client.height == height) {
-				client.shortenLocked(screen)
-			}
+		if !s.shortenClientLocked(client, window, written) {
+			// For good: every redraw is better than no workspace.
+			s.keepsAwayOutput = true
+			return
 		}
-		client.queueMu.Unlock()
 	}
+}
+
+// shortenClientLocked does it for one client, and reports false if that
+// failed. A mistake here must cost no more than the redraws it would have
+// saved: the queue is only changed once the catch-up is complete.
+func (s *muxServer) shortenClientLocked(client *attachClient, window *muxWindow, written int) (ok bool) {
+	client.queueMu.Lock()
+	defer client.queueMu.Unlock()
+	defer func() {
+		if recover() != nil {
+			client.pace.stretch = awayStretch{}
+		}
+	}()
+	// The queue of a closed client is emptied without its stretch.
+	if !client.queueClosed && client.pace.interval >= awayOutputPace && s.activeID == window.id && !window.redrawForwardingPaused {
+		client.pace.stretch.bytes += written
+		screen := window.screenLocked()
+		width, height := screen.Size()
+		if len(window.secondaryQueryCarry) == 0 &&
+			(client.clipViewport || client.width == width && client.height == height) {
+			client.shortenLocked(screen)
+		}
+	}
+	return true
 }
 
 // shortenLocked replaces the end of the queue by a catch-up when that is worth
@@ -80,7 +98,7 @@ func (s *muxServer) shortenAwayOutputLocked(window *muxWindow, written int) {
 func (c *attachClient) shortenLocked(screen *terminalScreen) {
 	stretch := &c.pace.stretch
 	bytes := 0
-	extends := stretch.mark != nil && screen.Follows(stretch.mark)
+	extends := stretch.from <= len(c.queue) && screen.Follows(stretch.mark)
 	if extends {
 		for _, write := range c.queue[stretch.from:] {
 			bytes += len(write.data)
@@ -95,7 +113,7 @@ func (c *attachClient) shortenLocked(screen *terminalScreen) {
 	}
 	full := screen.ScrolledSince(stretch.mark) >= awayOutputMaxLines
 	if !full && (c.queuedBytes < awayOutputMinBytes || bytes < 2*stretch.caughtUp+awayOutputStepBytes) ||
-		!screen.Settled() {
+		!screen.Paintable() {
 		return
 	}
 	catchUp, ok := screen.CatchUp(stretch.mark)
