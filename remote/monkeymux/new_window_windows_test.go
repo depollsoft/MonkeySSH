@@ -246,7 +246,7 @@ func TestConPtysQuestionIsAnsweredForAPausedTerminal(t *testing.T) {
 
 // The name of a new window's agent is known before the agent reads anything,
 // and ConPTY writes before it. The prompt waits until the agent has turned on
-// bracketed paste.
+// bracketed paste and drawn something.
 func TestInitialPromptWaitsUntilTheAgentReads(t *testing.T) {
 	f := newForegroundTest(t)
 	f.processes = map[int]processInfo{
@@ -287,12 +287,39 @@ func TestInitialPromptWaitsUntilTheAgentReads(t *testing.T) {
 	if got := cleanProcessCommandName(w.foregroundCommand); got != "openclaw" {
 		t.Fatalf("the window shows %q, want the agent", got)
 	}
-	f.server.handleWindowOutput(w.id, []byte("\x1b[?2004h> "))
+	f.server.handleWindowOutput(w.id, []byte("\x1b[?2004h\x1b[2J\x1b[H"))
+	if err := client.deliverInitialPromptWithTimeout(t.Context(), "", w.id, "openclaw", "hello", time.Second); err == nil {
+		t.Fatal("the prompt was typed before the agent drew anything")
+	}
+	f.server.handleWindowOutput(w.id, []byte("> "))
 	if err := client.deliverInitialPromptWithTimeout(t.Context(), "", w.id, "openclaw", "hello", 4*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if got := w.pty.(*recordingPty).String(); !strings.Contains(got, "hello") {
 		t.Fatalf("the agent was typed %q, want the prompt", got)
+	}
+}
+
+// Copilot CLI turned on bracketed paste 3.1 s after its start and drew its
+// first text at 5.8 s. It gets the prompt at the limit, not in between.
+func TestAgentMayReadPromptOnceItHasDrawn(t *testing.T) {
+	text := []string{"> "}
+	for _, look := range []struct {
+		after   time.Duration
+		content windowContentSnapshot
+		want    bool
+	}{
+		{3 * time.Second, windowContentSnapshot{}, false},
+		{3100 * time.Millisecond, windowContentSnapshot{BracketedPaste: true}, false},
+		{4900 * time.Millisecond, windowContentSnapshot{BracketedPaste: true}, false},
+		{processCommandRecheckInterval, windowContentSnapshot{BracketedPaste: true}, true},
+		{time.Second, windowContentSnapshot{BracketedPaste: true, Lines: text}, true},
+		{4900 * time.Millisecond, windowContentSnapshot{Lines: text}, false},
+		{processCommandRecheckInterval, windowContentSnapshot{Lines: text}, true},
+	} {
+		if got := agentMayReadPrompt(&look.content, look.after); got != look.want {
+			t.Errorf("after %v with %+v = %v, want %v", look.after, look.content, got, look.want)
+		}
 	}
 }
 
