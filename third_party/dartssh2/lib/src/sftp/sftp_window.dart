@@ -144,8 +144,9 @@ class _TransferWindow {
       // The link may have stood still while it was measured.
       _roundTrip = took;
     }
-    _roomForLong =
+    final enough =
         (_bestRate * (_roundTrip! + _reserve).inMicroseconds).round();
+    _roomForLong = min(_most, enough);
   }
 
   /// Calls [send] once there is room for [transfer].
