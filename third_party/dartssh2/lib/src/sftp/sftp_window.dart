@@ -118,6 +118,9 @@ class _TransferWindow {
     }
   }
 
+  /// Takes out what [file] still waits to send.
+  Iterable<_Transfer> drop(SftpFile file) => _waiting.remove(file) ?? const [];
+
   /// Gives the room of [transfer] to others, or forgets it if it still waits.
   void remove(_Transfer transfer) {
     if (transfer._sent != null) {

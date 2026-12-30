@@ -178,8 +178,7 @@ class _ReadAhead {
     } finally {
       _silence?.cancel();
       for (final id in [..._waiting.values, ..._probes]) {
-        _client._replyWaiters.cancel(id);
-        _client._movedUpAt.remove(id);
+        _client._forget(id);
       }
     }
     return [for (final page in _pages) ...page];

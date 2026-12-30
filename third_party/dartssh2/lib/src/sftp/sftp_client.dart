@@ -410,6 +410,7 @@ class SftpClient {
     if (!didTerminate) return;
 
     _buffer.clear();
+    _places.clear();
     if (!_handshake.isCompleted) {
       _handshake.completeError(_terminalState.error, _terminalState.stackTrace);
     }
@@ -507,17 +508,11 @@ class SftpClient {
   ) async {
     final timeout = Zone.current[_requestTimeoutKey] as Duration?;
     await _handshakeWithin(timeout);
+    file._mustNotBeClosed();
     final id = request.requestId;
     final reply = _waitReply(id);
     final transfer = _Transfer(id, file, bytes);
-    window.add(transfer, () {
-      if (file.isClosed) {
-        // The server may have given the handle to another file by now.
-        _replyWaiters.fail(id, SftpError('File is closed'));
-      } else {
-        _sendOrFail(request);
-      }
-    });
+    window.add(transfer, () => _sendOrFail(request));
     try {
       final answer = await (timeout == null
           ? reply
@@ -530,6 +525,16 @@ class SftpClient {
       return answer;
     } finally {
       window.remove(transfer);
+    }
+  }
+
+  /// Ends the reads and writes of a closed [file] that still wait for their
+  /// turn. The server may give its handle to another file.
+  void _dropWaiting(SftpFile file) {
+    for (final window in [_uploads, _downloads]) {
+      for (final transfer in window.drop(file)) {
+        _replyWaiters.fail(transfer.id, SftpError('File is closed'));
+      }
     }
   }
 
@@ -571,9 +576,15 @@ class SftpClient {
         if (answer != null) return answer;
       }
     } finally {
-      _movedUpAt.remove(id);
-      _replyWaiters.cancel(id);
+      _forget(id);
     }
+  }
+
+  /// Stops waiting for the reply to request [id].
+  void _forget(int id) {
+    _movedUpAt.remove(id);
+    _places.remove(id);
+    _replyWaiters.cancel(id);
   }
 
   Future<SftpResponsePacket> _sendOpen(
@@ -719,7 +730,7 @@ class SftpClient {
 
   bool _dispatchReply(SftpResponsePacket packet) {
     final place = _places.remove(packet.requestId);
-    // The server can't know a request that was not sent.
+    // Nobody waits for it any more, or it was not even sent.
     if (place == null) return false;
     final now = _clock.elapsed;
     _movedUpAt.updateAll((id, at) => (_places[id] ?? 0) > place ? now : at);

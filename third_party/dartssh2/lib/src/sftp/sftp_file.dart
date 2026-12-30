@@ -29,6 +29,7 @@ class SftpFile {
   Future<void> close() async {
     if (_isClosed) return;
     _isClosed = true;
+    _client._dropWaiting(this);
     await _client._close(_handle);
   }
 

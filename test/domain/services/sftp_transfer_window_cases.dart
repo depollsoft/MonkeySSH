@@ -195,6 +195,32 @@ void registerDomainServicesSftpTransferWindowTests() {
       });
     });
 
+    test('ends at once for a closed file although no answers come', () {
+      fakeAsync((async) {
+        final server = _Server(async, bytesPerSecond: 64 * _kib);
+        late final SftpFile picture;
+        server.client
+            .open('/home/demo/picture')
+            .then((opened) => picture = opened);
+        async.elapse(const Duration(seconds: 1));
+        server
+          ..upload(4 * _mib).ignore()
+          ..download('big').ignore();
+        async.elapse(const Duration(seconds: 25));
+        server.silent = true;
+        async.elapse(const Duration(seconds: 5));
+        Object? result;
+        picture
+            .readBytes(length: 128 * _kib)
+            .then<void>((_) {}, onError: (Object error) => result = error);
+        async.elapse(const Duration(seconds: 5));
+        expect(result, isNull);
+        picture.close().ignore();
+        async.flushMicrotasks();
+        expect(result, isA<SftpError>());
+      });
+    });
+
     test('is not sent for a file that was closed meanwhile', () {
       fakeAsync((async) {
         final server = _Server(async, bytesPerSecond: 64 * _kib);
