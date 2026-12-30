@@ -357,7 +357,10 @@ type pushPresence struct {
 	// turned records when the device last began to show each window or chat
 	// because its user opened the app, or a chat in it, or left one.
 	turned map[pushViewedTarget]time.Time
-	chat   pushNativeChat
+	// chat is the native chat the device shows, or zero for the terminal, and
+	// since is when it began to.
+	chat  pushNativeChat
+	since time.Time
 }
 
 type pushCoalesceKey struct {
@@ -1160,7 +1163,11 @@ func (n *pushNotifier) recordPresence(
 	viewing := foreground && clientID != "" && view.attached[clientID]
 	wasViewing := presence.foreground && n.presentLocked(presence, view, now)
 	if viewing {
-		record(chat, !wasViewing || chat != presence.chat)
+		turned := !wasViewing || chat != presence.chat
+		if turned {
+			presence.since = now
+		}
+		record(chat, turned)
 	} else if wasViewing {
 		record(presence.chat, false)
 	}
@@ -1344,9 +1351,15 @@ func (n *pushNotifier) unseenLocked(
 func (n *pushNotifier) staleLocked(event pushDeferred, view pushServerView, now time.Time) bool {
 	target := event.target()
 	since := func(at time.Time) bool { return !at.IsZero() && !at.Before(event.at) }
+	selected := view.selected[target.windowID]
 	for deviceID, presence := range n.presence {
-		present := presence.foreground && n.presentLocked(presence, view, now)
-		if since(presence.turned[target]) || present && since(view.selected[target.windowID]) {
+		if since(presence.turned[target]) {
+			return true
+		}
+		// The choice of a window tells of a look only where the terminal was on
+		// screen at that moment. An agent can choose one too.
+		if since(selected) && !selected.Before(presence.since) && presence.chat.BridgeID == "" &&
+			presence.foreground && n.presentLocked(presence, view, now) {
 			return true
 		}
 		if deviceID == event.deviceID &&

@@ -15,6 +15,9 @@ const (
 	pushHeldApprove = "state=blocked:app=claude-code:kind=permission"
 )
 
+// pushHeldOtherChat is a chat that covers the terminal.
+var pushHeldOtherChat = pushNativeChat{BridgeID: pushTestBridgeID, SessionRef: acpPushSessionIDRef("chat-b")}
+
 // pushHeldTest has a phone that shows a window whose agent works on a prompt.
 type pushHeldTest struct {
 	*pushTestHarness
@@ -354,6 +357,22 @@ func TestPushAfterLockIsForgottenOnceSomebodyLooks(t *testing.T) {
 			h.after(5 * time.Second)
 			h.selectWindow("@1")
 		}, "input"},
+		{"nobody, but an agent chooses the window before another device opens another one", func(h *pushHeldTest, tablet pushTestDevice) {
+			h.selectWindow("@2")
+			h.selectWindow("@1")
+			h.clock.Advance(time.Second)
+			h.selectWindow("@2")
+			h.clock.Advance(time.Second)
+			h.look(tablet)
+		}, "input"},
+		{"nobody, but an agent chooses the window behind a chat", func(h *pushHeldTest, tablet pushTestDevice) {
+			h.selectWindow("@2")
+			h.presenceReport(h.t, tablet, tablet.id, pushControlRequest{Foreground: true, pushNativeChat: pushHeldOtherChat})
+			h.clock.Advance(time.Second)
+			h.selectWindow("@1")
+			h.clock.Advance(time.Second)
+			h.selectWindow("@2")
+		}, "input"},
 		{"the phone, at another window", func(h *pushHeldTest, _ pushTestDevice) {
 			h.selectWindow("@2")
 			h.look(h.phone)
@@ -420,8 +439,7 @@ func TestPushAfterLockCountsLeavingAChat(t *testing.T) {
 	h := newPushHeldTest(t, false)
 	tablet := newPushTestDevice(t, 2)
 	registerTestAttachClient(t, h.server, &recordingConn{}, tablet.id, 80, 24)
-	chat := pushNativeChat{BridgeID: pushTestBridgeID, SessionRef: acpPushSessionRef(json.RawMessage(`{"sessionId":"chat-a"}`))}
-	h.presenceReport(t, tablet, tablet.id, pushControlRequest{Foreground: true, pushNativeChat: chat})
+	h.presenceReport(t, tablet, tablet.id, pushControlRequest{Foreground: true, pushNativeChat: pushHeldOtherChat})
 	h.lock(h.phone)
 	h.after(5 * time.Second)
 	h.report("@1", pushHeldAsks)

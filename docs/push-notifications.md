@@ -616,7 +616,9 @@ over, with the time at which it happened, unless by then:
 - the device shows that window or chat again, or somebody has turned to it on
   another device, by opening the app or the chat or by choosing the window. One
   that shows it all along does not count, as for later events, and neither does
-  one that only followed the shared active window before the event;
+  one that only followed the shared active window before the event. Choosing a
+  window counts only where the terminal was on screen, because an agent can
+  choose one while nobody looks;
 - the request was answered, or the window's program no longer reports the
   finished turn, or another turn has begun in that chat;
 - the window closed, or the device no longer wants the event.
