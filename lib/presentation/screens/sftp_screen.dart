@@ -696,15 +696,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
-  /// The client for a new action: the old one if no new one can be opened.
+  /// The client for a new action, never one that was given up.
   Future<SftpClient> _sftpForAction() async {
     final (sftp, session) = (_sftp!, _session);
     if (!sftp.isGivenUp || session == null) return sftp;
-    try {
-      return _sftp = await _openSftpClient(session);
-    } on Object {
-      return sftp;
-    }
+    return _sftp = await _openSftpClient(session);
   }
 
   void _handleConnectFailure(
@@ -914,8 +910,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (!mounted || request != _directoryRequest) {
         return false;
       }
+      if (_shouldReconnectSftpAfterDirectoryError(e)) {
+        _session?.discardSftpClient(sftp, timedOut: e is TimeoutException);
+      }
       if (rethrowTimeout && e is TimeoutException) {
-        _session?.discardSftpClient(sftp, timedOut: true);
         rethrow;
       }
       return _handleLoadDirectoryFailure(
@@ -941,9 +939,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   }) async {
     if (!mounted || request != _directoryRequest) {
       return false;
-    }
-    if (_shouldReconnectSftpAfterDirectoryError(error)) {
-      _session?.discardSftpClient(_sftp, timedOut: error is TimeoutException);
     }
     if (allowReconnect && _shouldReconnectSftpAfterDirectoryError(error)) {
       final reconnected = await _reconnectSftpAndLoadDirectory(
@@ -3450,7 +3445,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (!mounted || _sftp == null) {
       return;
     }
-    final sftp = await _sftpForAction();
+    final SftpClient sftp;
+    try {
+      sftp = await _sftpForAction();
+    } on Object catch (e) {
+      if (e is! Exception && !isExpectedSshOperationError(e)) rethrow;
+      return _showMessage('Upload failed. Check the connection and try again.');
+    }
     if (!mounted) return;
     unawaited(
       telemetryService.logSftpTransferStarted(

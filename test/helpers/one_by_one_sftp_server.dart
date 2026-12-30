@@ -109,6 +109,18 @@ class OneByOneSftpServer {
         ]);
       case SftpStatPacket.packetType:
         return SftpAttrsPacket(id, SftpFileAttrs(size: 1));
+      case SftpFStatPacket.packetType:
+        // A file that only its owner may use.
+        return SftpAttrsPacket(
+          id,
+          SftpFileAttrs(mode: const SftpFileMode.value(0x8180)),
+        );
+      case SftpLStatPacket.packetType:
+        return SftpStatusPacket(
+          requestId: id,
+          code: SftpStatusCode.noSuchFile,
+          message: '',
+        );
       case SftpOpenPacket.packetType || SftpOpenDirPacket.packetType:
         return SftpHandlePacket(id, Uint8List(1));
       case SftpReadDirPacket.packetType:

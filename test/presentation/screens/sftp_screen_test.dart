@@ -1693,10 +1693,6 @@ void main() {
       await tester.tap(find.text('/'));
       await tester.pump(const Duration(seconds: 11));
       await tester.pump(const Duration(seconds: 11));
-      expect(
-        find.text(sftpTimeoutMessage('listing this directory')),
-        findsOneWidget,
-      );
       expect(upload, isNull);
 
       await tester.pump(const Duration(seconds: 30));
@@ -1791,12 +1787,85 @@ void main() {
       expect(failure, findsNothing);
       expect(find.text('Retry'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 30));
+      expect(servers.first.client.isClosed, isTrue);
     });
 
     for (final action in ['New folder', 'Upload files']) {
-      testWidgets('$action does not wait for a client that was given up', (
-        tester,
-      ) async {
+      for (final opens in [true, false]) {
+        testWidgets('$action does not use a client that was given up'
+            '${opens ? '' : ', nor without another one'}', (tester) async {
+          final previous = FilePickerPlatform.instance;
+          FilePickerPlatform.instance = _SftpFilePicker()
+            ..files = [AppPlatformFile(name: 'a.txt', bytes: Uint8List(10))];
+          addTearDown(() => FilePickerPlatform.instance = previous);
+          final sshClient = ClosableMockSshClient();
+          final servers = <OneByOneSftpServer>[];
+          when(sshClient.sftp).thenAnswer((_) async {
+            if (servers.isNotEmpty && !opens) {
+              return Future.error(SSHStateError('closed'));
+            }
+            final server = OneByOneSftpServer();
+            servers.add(server);
+            return server.client;
+          });
+          final session = _sftpSession(sshClient);
+          addTearDown(session.close);
+          await tester.pumpWidget(
+            _buildSftpTestApp(
+              session: session,
+              child: const SftpScreen(hostId: 1, connectionId: 7),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          // The terminal finds out that the server is stuck.
+          final stuck = servers.single..hang();
+          stuck.client.stat('/tmp').ignore();
+          await tester.pump(const Duration(seconds: 5));
+          session.discardSftpClient(stuck.client, timedOut: true);
+          final before = stuck.requests;
+
+          await tester.tap(findTooltip('Add to folder'));
+          await tester.pumpAndSettle();
+          // An empty folder offers them as well, behind the sheet.
+          await tester.tap(find.text(action).last);
+          await tester.pumpAndSettle();
+          if (action == 'New folder') {
+            await tester.enterText(_dialogTextField, 'new-folder');
+            await tester.pumpAndSettle();
+            await tester.tap(find.widgetWithText(FilledButton, 'Create'));
+            await tester.pumpAndSettle();
+          }
+          expect(stuck.requests, before);
+          expect(stuck.client.isClosed, isFalse);
+          if (opens) {
+            expect(servers, hasLength(2));
+            expect(servers.last.written, action == 'New folder' ? 0 : 10);
+          }
+          expect(
+            find.text(switch ((action, opens)) {
+              ('New folder', true) => sftpCreatedDirectorySnackBarMessage(
+                '/home/new-folder',
+              ),
+              ('New folder', false) =>
+                'Could not create folder. Check permissions and try again.',
+              (_, true) => 'Uploaded "a.txt"',
+              (_, false) =>
+                'Upload failed. Check the connection and try again.',
+            }),
+            findsOneWidget,
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(seconds: 30));
+          expect(stuck.client.isClosed, isTrue);
+        });
+      }
+    }
+
+    testWidgets(
+      'a folder that fails on an old client leaves the new one alone',
+      (tester) async {
         final previous = FilePickerPlatform.instance;
         FilePickerPlatform.instance = _SftpFilePicker()
           ..files = [AppPlatformFile(name: 'a.txt', bytes: Uint8List(10))];
@@ -1804,7 +1873,7 @@ void main() {
         final sshClient = ClosableMockSshClient();
         final servers = <OneByOneSftpServer>[];
         when(sshClient.sftp).thenAnswer((_) async {
-          final server = OneByOneSftpServer();
+          final server = OneByOneSftpServer(pace: const Duration(seconds: 8));
           servers.add(server);
           return server.client;
         });
@@ -1818,35 +1887,30 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // The terminal finds out that the server is stuck.
         final stuck = servers.single..hang();
-        stuck.client.stat('/tmp').ignore();
+        await tester.tap(findTooltip('Refresh'));
         await tester.pump(const Duration(seconds: 5));
         session.discardSftpClient(stuck.client, timedOut: true);
-        final before = stuck.requests;
-
         await tester.tap(findTooltip('Add to folder'));
-        await tester.pumpAndSettle();
-        // An empty folder offers them as well, behind the sheet.
-        await tester.tap(find.text(action).last);
-        await tester.pumpAndSettle();
-        if (action == 'New folder') {
-          await tester.enterText(_dialogTextField, 'new-folder');
-          await tester.pumpAndSettle();
-          await tester.tap(find.widgetWithText(FilledButton, 'Create'));
-          await tester.pumpAndSettle();
-          expect(
-            find.text(sftpCreatedDirectorySnackBarMessage('/home/new-folder')),
-            findsOneWidget,
-          );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tap(find.text('Upload files').last);
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
         }
-        expect(stuck.requests, before);
-        expect(stuck.client.isClosed, isFalse);
+        // The refresh has timed out while the upload waits for its first answer.
         expect(servers, hasLength(2));
-        expect(servers.last.requests, greaterThan(1));
+        expect(await session.sftp(), same(servers.last.client));
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(servers.last.written, 10);
+        expect(servers, hasLength(2));
         await tester.pumpWidget(const SizedBox.shrink());
-      });
-    }
+        await tester.pump(const Duration(seconds: 30));
+        expect(stuck.client.isClosed, isTrue);
+      },
+    );
 
     testWidgets('a refresh during a failing reconnect clears the bar', (
       tester,
