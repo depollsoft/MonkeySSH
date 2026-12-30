@@ -253,6 +253,31 @@ void registerDomainServicesShellCompletionServiceTests() {
       });
     });
 
+    test('opening the history channel is part of the time for the load', () {
+      fakeAsync((async) {
+        final client = MockSshClient();
+        final session = _buildShellCompletionSession(
+          client,
+          connectionId: 109,
+          hostId: 109,
+        );
+        final history = _PendingHistoryExec(client);
+        final opening = Completer<ssh.SSHSession>();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) => opening.future);
+        ShellCompletionService().primeHistory(
+          session,
+          _commandInvocation('g', '/repo'),
+        );
+        async.elapse(const Duration(seconds: 9));
+        opening.complete(history.exec);
+        async.flushMicrotasks();
+        verifyNever(history.exec.close);
+        async.elapse(const Duration(seconds: 1));
+        verify(history.exec.close).called(1);
+      });
+    });
+
     for (final lateResult in ['never', 'channel', 'error']) {
       test(
         'history and completion opens time out with late $lateResult',
@@ -1325,10 +1350,15 @@ void registerDomainServicesShellCompletionServiceTests() {
             ]),
             ['echo \ufffd', ...commands],
           );
-          final many = [for (var i = 0; i < 1500; i++) 'echo $i ${'x' * 100}'];
-          final loaded = await load(utf8.encode('${many.join('\n')}\n'));
-          expect(loaded.last, many.last);
-          expect(loaded.length, greaterThan(600));
+          // The byte limit cuts a command at a different place for each length.
+          for (final length in [100, 101, 102]) {
+            final many = [
+              for (var i = 0; i < 1500; i++) 'echo $i ${'x' * length}',
+            ];
+            final loaded = await load(utf8.encode('${many.join('\n')}\n'));
+            expect(loaded, many.sublist(many.length - loaded.length));
+            expect(loaded.length, greaterThan(600));
+          }
         },
         skip: Platform.isWindows,
       );
