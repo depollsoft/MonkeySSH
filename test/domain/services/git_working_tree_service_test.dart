@@ -91,8 +91,8 @@ class _FakeSshClient extends Fake implements SSHClient {}
 class _RecordingSshSession extends Fake implements SshSession {
   _RecordingSshSession(this.reply);
 
-  /// Builds stdout for a script.
-  final String Function(String script) reply;
+  /// Builds stdout for a script, or null for a command that never ends.
+  final String? Function(String script) reply;
   final commandLines = <String>[];
   final scripts = <String>[];
   final priorities = <SshExecPriority>[];
@@ -110,7 +110,13 @@ class _RecordingSshSession extends Fake implements SshSession {
   }) {
     priorities.add(priority);
     final gate = this.gate;
-    return gate == null ? operation() : gate.future.then((_) => operation());
+    return gate == null
+        ? runQueuedSshExec(
+            identityHashCode(this),
+            operation,
+            priority: priority,
+          )
+        : gate.future.then((_) => operation());
   }
 
   @override
@@ -128,7 +134,9 @@ class _RecordingSshSession extends Fake implements SshSession {
       onDone: () {
         final script = utf8.decode(received.takeBytes());
         scripts.add(script);
-        stdout.add(Uint8List.fromList(utf8.encode(reply(script))));
+        final output = reply(script);
+        if (output == null) return;
+        stdout.add(Uint8List.fromList(utf8.encode(output)));
         unawaited(stdout.close());
         done.complete();
       },
@@ -782,6 +790,31 @@ void main() {
       await expectLater(stopped, throwsA(isA<SshExecStoppedException>()));
       expect(await next, isNotEmpty);
       expect(session.scripts, hasLength(2));
+    });
+
+    test('a count stopped halfway makes room for the next at once', () async {
+      var answers = false;
+      final session = _RecordingSshSession(
+        (script) => answers || script.contains('--porcelain')
+            ? _trackedChangeReply(script)
+            : null,
+      );
+      final service = GitWorkingTreeService.ssh(session);
+      final list = await service.loadStatus('/srv/x');
+
+      final stopped = expectLater(
+        service.loadTrackedCounts(list, list.files),
+        throwsA(isA<SshExecStoppedException>()),
+      );
+      await pumpEventQueue();
+      expect(session.scripts, hasLength(2));
+      service.stopCounts();
+      answers = true;
+      // The host never closes the first channel, and one command at a time
+      // runs at low priority.
+      final next = service.loadTrackedCounts(list, list.files);
+      expect(await next.timeout(const Duration(seconds: 2)), isNotEmpty);
+      await stopped;
     });
 
     test('reads untracked line counts at low priority', () async {
