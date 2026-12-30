@@ -13485,9 +13485,6 @@ func TestCommandNameForProcessGroupUsesCachedProcessTable(t *testing.T) {
 	if got := commandNameForProcessGroup(-1); got != "" {
 		t.Fatalf("invalid pid = %q", got)
 	}
-	if got := commandNameForProcessGroup(99999999); got != "" {
-		t.Fatalf("missing pid = %q", got)
-	}
 	if got := cachedProcessTable(now.Add(499 * time.Millisecond))[42].comm; got != "node" {
 		t.Fatalf("cache refreshed early: %q", got)
 	}
@@ -13497,6 +13494,16 @@ func TestCommandNameForProcessGroupUsesCachedProcessTable(t *testing.T) {
 	}
 	if got, want := commandNameForProcessGroup(42), commandNameFromProcessFields(table[42].comm, table[42].args); got != want {
 		t.Fatalf("refreshed command = %q, want %q", got, want)
+	}
+	// A list without the group is read again, however new it is.
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '43 1 43 43 vim vim\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := commandNameForProcessGroup(43); got != "vim" {
+		t.Fatalf("command started after the cached list = %q", got)
+	}
+	if got := commandNameForProcessGroup(99999999); got != "" {
+		t.Fatalf("missing pid = %q", got)
 	}
 }
 

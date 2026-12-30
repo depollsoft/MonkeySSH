@@ -258,6 +258,17 @@ func (s *muxServer) skipsRefreshLocked(client *controlClient, id string) bool {
 	return client.away || client.titlesHidden && id != s.activeID
 }
 
+// windowShownLocked is whether a connected app shows the window with id or its
+// name. Callers hold s.mu.
+func (s *muxServer) windowShownLocked(id string) bool {
+	for client := range s.controls {
+		if client.conn != nil && !client.deliveryOnly.Load() && !s.skipsRefreshLocked(client, id) {
+			return true
+		}
+	}
+	return false
+}
+
 // releaseClientPacesLocked restores live output for the clients control paced.
 func (s *muxServer) releaseClientPacesLocked(control *controlClient) {
 	for id, state := range s.clientPaces {
