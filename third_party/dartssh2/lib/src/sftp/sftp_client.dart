@@ -616,59 +616,48 @@ class SftpClient {
   ) async {
     final timeout = Zone.current[_requestTimeoutKey] as Duration?;
     await _handshakeWithin(timeout);
-    return await _sendPieces(file, offset, length, timeout);
-  }
-
-  /// Reads in one request, or in several if [_downloads] asks for less.
-  Future<SftpResponsePacket> _sendPieces(
-    SftpFile file,
-    int offset,
-    int length,
-    Duration? timeout, {
-    bool isRest = false,
-  }) async {
     final zone = Zone.current;
-    Future<SftpResponsePacket>? rest;
-    final transfer = _Transfer(
-      _requestId.next,
-      file,
-      length,
-      isRest: isRest,
-      onCut: (bytes) => zone.run(() {
-        rest = _sendPieces(
-          file,
-          offset + bytes,
-          length - bytes,
-          timeout,
-          isRest: true,
-        );
-        rest!.ignore();
-      }),
-    );
-    final reply = await _sendInTurn(
-      transfer,
-      _downloads,
-      timeout,
-      () => SftpReadPacket(
-        requestId: transfer.id,
-        handle: file._handle,
-        offset: offset,
-        length: transfer.bytes,
-      ),
-    );
-    if (reply is! SftpDataPacket) return reply;
-    file._received += reply.data.length;
-    // The caller asks for the rest of a short answer itself.
-    if (rest == null || reply.data.length != transfer.bytes) return reply;
-    final more = await rest!;
-    if (more is SftpStatusPacket && more.code == SftpStatusCode.eof) {
-      return reply;
+    // By offset. There are several if [_downloads] asks for less.
+    final pieces = <int, Future<SftpResponsePacket>>{};
+    void send(int offset, int length, {bool isRest = false}) {
+      final transfer = _Transfer(
+        _requestId.next,
+        file,
+        length,
+        isRest: isRest,
+        onCut: (bytes) => zone.run(
+          () => send(offset + bytes, length - bytes, isRest: true),
+        ),
+      );
+      pieces[offset] = _sendInTurn(
+        transfer,
+        _downloads,
+        timeout,
+        () => SftpReadPacket(
+          requestId: transfer.id,
+          handle: file._handle,
+          offset: offset,
+          length: transfer.bytes,
+        ),
+      )..ignore();
     }
-    if (more is! SftpDataPacket) return more;
-    final both = BytesBuilder(copy: false)
-      ..add(reply.data)
-      ..add(more.data);
-    return SftpDataPacket(reply.requestId, both.takeBytes());
+
+    send(offset, length);
+    final data = BytesBuilder(copy: false);
+    SftpResponsePacket reply;
+    do {
+      reply = await pieces[offset + data.length]!;
+      if (reply is! SftpDataPacket || reply.data.isEmpty) {
+        final isEnd =
+            reply is SftpStatusPacket && reply.code == SftpStatusCode.eof;
+        if (data.isEmpty || !isEnd) return reply;
+        break;
+      }
+      data.add(reply.data);
+      file._received += reply.data.length;
+      // The caller asks again for what a short answer leaves out.
+    } while (pieces.containsKey(offset + data.length));
+    return SftpDataPacket(reply.requestId, data.takeBytes());
   }
 
   Future<SftpResponsePacket> _sendWrite(

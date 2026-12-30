@@ -466,48 +466,56 @@ void registerDomainServicesSftpTransferWindowTests() {
         }
       });
 
-      test('reports it when a piece is refused only once', () {
-        fakeAsync((async) {
-          final server = _Server(
-            async,
-            bytesPerSecond: 256 * _kib,
-            downloadsLeaveRoom: () => isUsed,
-          );
-          var refusals = 0;
-          server.answersRead = (request) {
-            const refused = 3 * _mib + 40000;
-            final SftpReadPacket(:requestId, :offset, :length) = request;
-            if (offset <= refused &&
-                refused < offset + length &&
-                refusals++ == 0) {
-              return SftpStatusPacket(
-                requestId: requestId,
-                code: SftpStatusCode.permissionDenied,
-                message: '',
-              );
-            }
-            return SftpDataPacket(requestId, Uint8List(length));
-          };
-          Object? result;
-          server.client
-              .open('/home/demo/big')
-              .then((file) => file.readBytes())
-              .then<void>(
-                (bytes) => result = bytes,
-                onError: (Object error) => result = error,
-              );
-          async.elapse(const Duration(seconds: 60));
-          expect(refusals, 1);
-          expect(
-            result,
-            isA<SftpStatusError>().having(
-              (error) => error.code,
-              'code',
-              SftpStatusCode.permissionDenied,
-            ),
-          );
+      for (final (what, reply, error) in [
+        (
+          'refused',
+          (int id) => SftpStatusPacket(
+            requestId: id,
+            code: SftpStatusCode.permissionDenied,
+            message: '',
+          ),
+          isA<SftpStatusError>().having(
+            (error) => error.code,
+            'code',
+            SftpStatusCode.permissionDenied,
+          ),
+        ),
+        (
+          'answered with nothing',
+          (int id) => SftpDataPacket(id, Uint8List(0)),
+          isA<SftpError>(),
+        ),
+      ]) {
+        test('reports it when a piece is $what only once', () {
+          fakeAsync((async) {
+            final server = _Server(
+              async,
+              bytesPerSecond: 256 * _kib,
+              downloadsLeaveRoom: () => isUsed,
+            );
+            var times = 0;
+            server.answersRead = (request) {
+              const place = 3 * _mib + 40000;
+              final SftpReadPacket(:requestId, :offset, :length) = request;
+              final isHere = offset <= place && place < offset + length;
+              return isHere && times++ == 0
+                  ? reply(requestId)
+                  : SftpDataPacket(requestId, Uint8List(length));
+            };
+            Object? result;
+            server.client
+                .open('/home/demo/big')
+                .then((file) => file.readBytes())
+                .then<void>(
+                  (bytes) => result = bytes,
+                  onError: (Object error) => result = error,
+                );
+            async.elapse(const Duration(seconds: 60));
+            expect(times, 1);
+            expect(result, error);
+          });
         });
-      });
+      }
 
       test('starts once its first MiB has arrived, not once asked for', () {
         fakeAsync((async) {
