@@ -5025,9 +5025,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   }
 
   /// Refuses to change windows that the host has yet to list again. Their IDs
-  /// can belong to other windows by now.
-  bool _rejectsChange() {
-    if (!_badge.isRestored) return false;
+  /// can belong to other windows by now. [isRemembered] tells whether the row
+  /// was built from such a window, which its open menu can outlast.
+  bool _rejectsChange({required bool isRemembered}) {
+    if (!isRemembered && !_badge.isRestored) return false;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         content: Text(
@@ -5038,8 +5039,12 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     return true;
   }
 
-  Future<void> _closeWindow(TmuxWindow window, String title) async {
-    if (_rejectsChange()) return;
+  Future<void> _closeWindow(
+    TmuxWindow window,
+    String title, {
+    required bool isRemembered,
+  }) async {
+    if (_rejectsChange(isRemembered: isRemembered)) return;
     final confirmed = await confirmMuxWindowClose(
       context: context,
       ref: ref,
@@ -5443,8 +5448,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         false;
   }
 
-  Future<void> _togglePin(TmuxWindow window) async {
-    if (_rejectsChange()) return;
+  Future<void> _togglePin(
+    TmuxWindow window, {
+    required bool isRemembered,
+  }) async {
+    if (_rejectsChange(isRemembered: isRemembered)) return;
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
@@ -5509,10 +5517,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .getSession(widget.connectionId);
     final muxSessionName = _badge.sessionName;
     final windowId = window?.id?.trim();
+    final isRemembered = _badge.isRestored;
     // The sheet can outlast remembered windows, so it opens without changes.
     final muxService =
         _badge.muxBackend == RemoteMuxBackend.monkeyMux &&
-            !_badge.isRestored &&
+            !isRemembered &&
             activeSession != null &&
             muxSessionName != null &&
             windowId != null &&
@@ -5526,7 +5535,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       presentation: presentation,
       connectionStatus: ConnectionWindowStatusChip(entry: entry),
       canEditLayout: canEdit,
-      onTogglePin: canEdit ? () => unawaited(_togglePin(window)) : null,
+      onTogglePin: canEdit
+          ? () => unawaited(_togglePin(window, isRemembered: isRemembered))
+          : null,
       onOpenLinkedArtifacts: presentation.linkedArtifacts.isNotEmpty
           ? () => unawaited(
               showLinkedArtifactsSheet(
@@ -5615,7 +5626,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       // Closing a bound session goes through the remote window's normal
       // confirmation and cleanup. Only an unbound session stops directly.
       onClose: window != null
-          ? () => unawaited(_closeWindow(window, presentation.actionTitle))
+          ? () => unawaited(
+              _closeWindow(
+                window,
+                presentation.actionTitle,
+                isRemembered: isRemembered,
+              ),
+            )
           : () => unawaited(
               _closeUnboundSession(session!, presentation.actionTitle),
             ),

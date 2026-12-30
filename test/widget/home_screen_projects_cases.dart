@@ -1254,6 +1254,41 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    testWidgets('a menu opened on a remembered window cannot change it later', (
+      tester,
+    ) async {
+      final pinned = <String>[];
+      await pump(
+        tester,
+        listDelay: const Duration(seconds: 5),
+        onPinWindow: pinned.add,
+      );
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      final header = find.widgetWithText(InkWell, 'app');
+      for (final action in ['Pin to top', 'Close window']) {
+        await tester.tap(header);
+        await tester.pumpAndSettle();
+        await tester.tap(header);
+        await tester.pump();
+        await tester.pump();
+        await tester.longPress(find.text('window 1'));
+        await tester.pump(const Duration(milliseconds: 300));
+        // The host answers while the menu is open. Its window with this ID can
+        // be another one than the menu was opened for.
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(action));
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(pinned, isEmpty, reason: action);
+        expect(find.byType(AlertDialog), findsNothing, reason: action);
+        expect(find.textContaining('still loading'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+      }
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('artifacts of remembered windows are only for viewing', (
       tester,
     ) async {

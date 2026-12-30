@@ -131,8 +131,11 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       // News of one window says nothing about the others.
       final listed = Completer<List<TmuxWindow>>();
       final started = Completer<void>();
+      var calls = 0;
+      const latest = [TmuxWindow(index: 0, name: 'latest', isActive: true)];
       when(() => mux.listWindows(session, 'work', extraFlags: '-L test'))
           .thenAnswer((_) {
+            if (++calls > 1) return Future.value(latest);
             started.complete();
             return listed.future;
           });
@@ -158,6 +161,25 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       await query;
       expect(updated.windows, windows);
       expect(updated.isRestored, isFalse);
+      // The list may also have been newer than the answer, so ask once more.
+      await pumpEventQueue();
+      expect(updated.windows, latest);
+      expect(calls, 2);
+
+      // A list that agrees with the answer needs no second request.
+      calls = 0;
+      when(() => mux.listWindows(session, 'work', extraFlags: '-L test'))
+          .thenAnswer((_) async {
+            calls++;
+            events.add(const TmuxWindowListEvent(latest));
+            return latest;
+          });
+      final agreed = rebuilt()..restore(session, work);
+      await agreed.queryTmux();
+      await pumpEventQueue();
+      expect(agreed.windows, latest);
+      expect(agreed.isRestored, isFalse);
+      expect(calls, 1);
 
       // An ended workspace leaves nothing to restore.
       events.add(const TmuxWindowListEvent([]));

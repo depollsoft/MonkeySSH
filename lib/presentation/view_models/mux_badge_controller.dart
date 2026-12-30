@@ -404,9 +404,14 @@ class MuxBadgeController extends ChangeNotifier {
       if (reloadGeneration < _windowReloadGeneration && !confirmsRestored) {
         return;
       }
-      // Until now a snapshot could describe an old window from a cache. It
-      // could also be news, so ask once more instead of replaying it.
-      if (confirmsRestored && snapshots.isNotEmpty) _pendingWindowReload = true;
+      // Until now an event could describe old windows from a cache. It could
+      // also be news, so ask once more if this answer disagrees with it.
+      if (confirmsRestored &&
+          (snapshots.isNotEmpty ||
+              reloadGeneration < _windowReloadGeneration) &&
+          !listEquals(listed, this.windows)) {
+        _pendingWindowReload = true;
+      }
       final windows = confirmsRestored
           ? listed
           : snapshots.fold(listed, applyTmuxWindowChangeEvent);
