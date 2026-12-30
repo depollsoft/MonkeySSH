@@ -1605,17 +1605,28 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   AcpSessionKey? _shownChat;
   Terminal? _shownTerminal;
 
-  /// Whether an automatic reconnect goes on that returns to what is on screen.
-  /// The user may have chosen another window meanwhile.
+  /// The [_pendingInitialTarget] that [_shownChat] is the chat of, if this
+  /// connect opens it from a notification.
+  Object? _notificationChatTarget;
+
+  /// What the connect opens, once the host has named its windows.
+  Object get _pendingInitialTarget => (
+    _pendingInitialNativeAcpSessionKey,
+    _pendingInitialNativeAcpBridgeId,
+    _pendingInitialNativeAcpSessionRef,
+    _pendingInitialTmuxWindowTarget,
+  );
+
+  /// Whether a connect goes on that returns to what is on screen. The user may
+  /// have chosen another window meanwhile.
   bool get _returnsToShownView =>
-      _isAutomaticReconnect &&
+      (_isAutomaticReconnect || _notificationChatTarget != null) &&
       (_isConnecting || _initialMonkeyMuxWindowWait != null) &&
-      _pendingInitialNativeAcpBridgeId == null &&
-      _pendingInitialTmuxWindowTarget == null &&
-      (_pendingInitialNativeAcpSessionKey == _shownChat ||
+      (_pendingInitialTarget ==
+              (_notificationChatTarget ?? (_shownChat, null, null, null)) ||
           // The chat can be open again before the shell is.
           _isConnecting &&
-              _pendingInitialNativeAcpSessionKey == null &&
+              _pendingInitialTarget == (null, null, null, null) &&
               _activeNativeAcpSessionKey == _shownChat);
 
   bool get _returnsToShownChat => _shownChat != null && _returnsToShownView;
@@ -4549,6 +4560,55 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return true;
   }
 
+  /// Shows the chat of the notification that opened this screen as this device
+  /// has it, until the host is there.
+  void _showNotificationChat() {
+    final key = _pendingInitialNativeAcpSessionKey;
+    final bridgeId = key?.bridgeId ?? _pendingInitialNativeAcpBridgeId;
+    final reference = _pendingInitialNativeAcpSessionRef;
+    if (!widget.openedFromNotification ||
+        !_isConnecting ||
+        _shownChat != null ||
+        bridgeId == null ||
+        (key == null && reference == null)) {
+      return;
+    }
+    bool isWanted(String sessionId) => key != null
+        ? sessionId == key.acpSessionId
+        : pushNativeChat(bridgeId, sessionId)?.sessionRef == reference;
+    final manager = ref.read(acpSessionManagerProvider);
+    final chat =
+        manager.state.sessions
+            .where(
+              (chat) =>
+                  chat.key.hostId == widget.hostId &&
+                  chat.key.bridgeId == bridgeId &&
+                  (key == null || chat.key.providerId == key.providerId) &&
+                  isWanted(chat.key.acpSessionId),
+            )
+            .firstOrNull ??
+        manager.showSavedChat(
+          hostId: widget.hostId,
+          providerId: key?.providerId,
+          bridgeId: bridgeId,
+          matches: isWanted,
+        );
+    if (chat == null || !_onlyLostConnection(chat)) return;
+    setState(() {
+      _shownChat = chat.key;
+      _notificationChatTarget = _pendingInitialTarget;
+      _keepsBarSpace = true;
+    });
+  }
+
+  /// Whether [chat] still has its conversation and can show that while it
+  /// reattaches.
+  bool _onlyLostConnection(AcpSessionState chat) =>
+      chat.status == AcpConnectionStatus.detached &&
+      chat.detachReason == AcpDetachReason.connectionLost &&
+      chat.remoteWriter == null &&
+      (chat.key == _shownChat || !chat.timeline.isEmpty);
+
   Future<void> _connect({
     int? preferredConnectionId,
     ShareConnect? shareConnect,
@@ -4597,7 +4657,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!widget.openedFromShare) {
       // By the time the host names its windows, their chats are ready to show.
       unawaited(
-        ref.read(acpSessionManagerProvider).loadSavedChats(widget.hostId),
+        ref.read(acpSessionManagerProvider).loadSavedChats(widget.hostId).then((
+          _,
+        ) {
+          if (isCurrentConnect()) _showNotificationChat();
+        }),
       );
     }
 
@@ -12937,16 +13001,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _nativeAcpWindowCancellation = cancellation;
     final generation = ++_nativeAcpLaunchGeneration;
     final previousKey = _activeNativeAcpSessionKey;
-    // A chat that only lost its connection still has its conversation: show
-    // that while it reattaches, rather than a launch.
+    // Show the conversation while it reattaches, rather than a launch.
     final retained =
         !showNow &&
             share == null &&
             tracked != null &&
-            tracked.status == AcpConnectionStatus.detached &&
-            tracked.detachReason == AcpDetachReason.connectionLost &&
-            tracked.remoteWriter == null &&
-            (tracked.key == _shownChat || !tracked.timeline.isEmpty)
+            _onlyLostConnection(tracked)
         ? tracked.key
         : null;
     if (retained != null) {
@@ -13836,6 +13896,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       setState(() {
         _shownChat = null;
         _pendingInitialNativeAcpSessionKey = null;
+        _clearPendingInitialMuxWindowTargets();
       });
     }
     _showTerminalViewport();
@@ -15774,6 +15835,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         widget.shareId == null &&
         !widget.openedFromShare &&
         !widget.openedFromLink;
+    _notificationChatTarget = null;
     final generation = ++_connectGeneration;
     bool current() =>
         mounted && !_connectionCancelled && generation == _connectGeneration;
@@ -18367,7 +18429,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                     children: [
                       Flexible(
                         child: Text(
-                          'reconnecting…',
+                          _isAutomaticReconnect
+                              ? 'reconnecting…'
+                              : 'connecting…',
                           style: FluttyTheme.monoStyle.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),

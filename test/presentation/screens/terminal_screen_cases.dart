@@ -244,11 +244,12 @@ class _ParsingPauseRecordingSshSession extends SshSession {
 }
 
 /// A chat with a conversation, which is not attached to its bridge.
-AcpSessionState _unattachedChat(AcpSessionKey key) => fakeAcpSession(
-  key: key,
-  status: AcpConnectionStatus.detached,
-  timeline: _chatTimeline(),
-).copyWith(attached: false, detachReason: AcpDetachReason.connectionLost);
+AcpSessionState _unattachedChat(AcpSessionKey key, {int olderMessages = 0}) =>
+    fakeAcpSession(
+      key: key,
+      status: AcpConnectionStatus.detached,
+      timeline: _chatTimeline(olderMessages: olderMessages),
+    ).copyWith(attached: false, detachReason: AcpDetachReason.connectionLost);
 
 /// A conversation that ends in 'Kept reply'.
 AcpTimeline _chatTimeline({int olderMessages = 0}) => AcpTimeline(
@@ -1245,7 +1246,7 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   /// The session the next [connect] returns. A test can swap it so a retry
   /// gets a fresh session, as a real reconnect does.
   SshSession reconnectSession;
-  final Completer<void>? connectCompleter;
+  Completer<void>? connectCompleter;
   final Future<void> Function({required int hostId, int? connectionId})?
   onWaitForResumeLivenessProbe;
   final bool reuseExistingOnConnect;
@@ -19210,6 +19211,351 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(manager.reconnects.single.acpSessionId, key.acpSessionId);
           expect(session.activeNativeAcpSessionKey, key);
+        });
+
+        group('a notification opens a chat this device has saved', () {
+          late Completer<void> connected;
+          late _TestActiveSessionsNotifier sessions;
+
+          /// Taps a notification about [chat] with nothing connected. A pushed
+          /// one names it [byReference].
+          Future<void> openChat(
+            WidgetTester tester, {
+            AcpSessionKey? chat,
+            bool byReference = false,
+            bool byBridgeAlone = false,
+            bool fromNotification = true,
+            int shellOpensAfter = 0,
+          }) async {
+            final target = chat ?? key;
+            final installer = _MockMonkeyMuxInstallerService();
+            when(
+              () => installer.ensureInstalled(
+                session,
+                priority: any(named: 'priority'),
+                confirmInstall: any(named: 'confirmInstall'),
+                reuseInstallation: any(named: 'reuseInstallation'),
+              ),
+            ).thenAnswer(
+              (_) async => const MonkeyMuxInstallation(
+                executablePath: '/tmp/monkeymux',
+                platform: 'darwin-arm64',
+                version: '0.1.279',
+              ),
+            );
+            when(
+              () => mux.selectWindow(
+                session,
+                'work',
+                any(),
+                windowId: any(named: 'windowId'),
+                extraFlags: any(named: 'extraFlags'),
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: any(named: 'suppressReplay'),
+              ),
+            ).thenAnswer((_) async {});
+            when(() => sshClient.execute(any(), pty: _interactivePty()))
+                .thenAnswer(
+                  (_) => Future.delayed(
+                    Duration(milliseconds: shellOpensAfter),
+                    () => shellChannel,
+                  ),
+                );
+            when(() => tmux.clearCache(any())).thenAnswer((_) async {});
+            when(() => mux.clearCache(any())).thenAnswer((_) async {});
+            session
+              ..remoteMuxBackend = null
+              ..remoteMuxSessionName = null;
+            connected = Completer<void>();
+            sessions = _TestActiveSessionsNotifier(
+              session,
+              connectCompleter: connected,
+            )..disconnectedConnectionIds.add(session.connectionId);
+            final withKey = !byReference && !byBridgeAlone;
+            await pumpScreen(
+              tester,
+              activeSessions: sessions,
+              resolveConnection: true,
+              openedFromNotification: fromNotification,
+              initialTmuxSessionName: 'work',
+              initialTmuxWindowIndex: 0,
+              initialTmuxWindowId: '@1',
+              initialTmuxWindowRequiresVisibleSession: true,
+              initialNativeAcpSessionKey: withKey ? target : null,
+              initialNativeAcpBridgeId: withKey ? null : target.bridgeId,
+              initialNativeAcpSessionRef: byReference
+                  ? pushNativeChat(
+                      target.bridgeId,
+                      target.acpSessionId,
+                    )!.sessionRef
+                  : null,
+              tmuxService: tmux,
+              monkeyMuxService: mux,
+              acpSessionManager: manager,
+              overrides: [
+                monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
+              ],
+            );
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+
+          for (final (name, byReference, shellOpensAfter) in [
+            ('its key', false, 0),
+            ('its reference', true, 100),
+          ]) {
+            testWidgets('and shows it by $name until the host is there', (
+              tester,
+            ) async {
+              setUpWindow(bridgeSessionId: 'conversation');
+              // A fork on the same bridge is another chat.
+              final fork = fakeAcpKey(
+                hostId: host.id,
+                providerId: key.providerId,
+                bridgeId: bridgeId,
+                acpSessionId: 'fork',
+              );
+              manager.savedChats.addAll([
+                _unattachedChat(fork),
+                _unattachedChat(key, olderMessages: 60),
+              ]);
+              await openChat(
+                tester,
+                byReference: byReference,
+                shellOpensAfter: shellOpensAfter,
+              );
+              final shown = find.byType(AgentChatScreen);
+              expect(
+                tester.widget<AgentChatScreen>(shown).acpSessionId,
+                'conversation',
+              );
+              expect(find.textContaining('Kept reply'), findsOneWidget);
+              expect(find.text('connecting…'), findsOneWidget);
+              final chat = tester.state(shown);
+              final composer = find.descendant(
+                of: find.byType(AcpComposer),
+                matching: find.byType(EditableText),
+              );
+              await tester.showKeyboard(composer);
+              await tester.enterText(composer, 'and now the docs');
+              await tester.pump(const Duration(milliseconds: 500));
+              final place = tester.getRect(composer);
+              final reply = tester.getRect(find.textContaining('Kept reply'));
+              expect(manager.reconnects, isEmpty);
+              bool canSend() => tester
+                  .widget<AcpComposer>(find.byType(AcpComposer))
+                  .controller
+                  .canSend;
+              expect(canSend(), isFalse);
+
+              connected.complete();
+              final moved = <int>[];
+              for (var frame = 0; frame < 60; frame++) {
+                if (frame == 40) manager.remoteBridgesGate.complete();
+                await tester.pump(const Duration(milliseconds: 16));
+                expect(tester.state(shown), same(chat), reason: '$frame');
+                expect(tester.getRect(composer), place, reason: '$frame');
+                if (frame < 40 &&
+                    tester.getRect(find.textContaining('Kept reply')) !=
+                        reply) {
+                  moved.add(frame);
+                }
+                expect(tester.testTextInput.isVisible, isTrue);
+              }
+              // A chat follows its end one frame after its banner has come.
+              expect(moved.length, lessThan(2), reason: '$moved');
+              expect(find.text('connecting…'), findsNothing);
+              expect(manager.reconnects.single.acpSessionId, 'conversation');
+              expect(session.activeNativeAcpSessionKey, key);
+              expect(find.text('and now the docs'), findsOneWidget);
+              expect(canSend(), isTrue);
+              await tester.pumpWidget(const SizedBox.shrink());
+              await tester.pump();
+            }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+          }
+
+          testWidgets('but no other one', (tester) async {
+            setUpWindow(bridgeSessionId: 'conversation');
+            manager.savedChats.add(_unattachedChat(key));
+            final fork = fakeAcpKey(
+              hostId: host.id,
+              providerId: key.providerId,
+              bridgeId: bridgeId,
+              acpSessionId: 'fork',
+            );
+            for (final (byReference, byBridgeAlone) in [
+              (false, false),
+              (true, false),
+              (false, true),
+            ]) {
+              await openChat(
+                tester,
+                chat: fork,
+                byReference: byReference,
+                byBridgeAlone: byBridgeAlone,
+              );
+              expect(find.text('connecting…'), findsOneWidget);
+              expect(find.byType(AgentChatScreen), findsNothing);
+              await tester.pumpWidget(const SizedBox.shrink());
+              await tester.pump();
+            }
+          }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+          testWidgets('but not when it is opened by hand', (tester) async {
+            setUpWindow(bridgeSessionId: 'conversation');
+            manager.savedChats.add(_unattachedChat(key));
+            await openChat(tester, fromNotification: false);
+            expect(find.text('connecting…'), findsOneWidget);
+            expect(find.byType(AgentChatScreen), findsNothing);
+          }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+          testWidgets('and keeps it when that connection is lost', (
+            tester,
+          ) async {
+            setUpWindow(bridgeSessionId: 'conversation');
+            manager
+              ..savedChats.add(_unattachedChat(key))
+              ..remoteBridgesGate.complete();
+            await openChat(tester);
+            connected.complete();
+            await _settle(tester);
+            final shown = find.byType(AgentChatScreen);
+            final chat = tester.state(shown);
+            expect(find.text('connecting…'), findsNothing);
+
+            manager.emit(
+              AcpSessionManagerState(sessions: [_unattachedChat(key)]),
+            );
+            connected = Completer<void>();
+            sessions
+              ..connectCompleter = connected
+              ..isAway = true
+              ..disconnectedConnectionIds.add(session.connectionId);
+            for (final state in [
+              AppLifecycleState.inactive,
+              AppLifecycleState.hidden,
+              AppLifecycleState.paused,
+              AppLifecycleState.hidden,
+              AppLifecycleState.inactive,
+              AppLifecycleState.resumed,
+            ]) {
+              tester.binding.handleAppLifecycleStateChanged(state);
+            }
+            await sessions.handleUnexpectedDisconnect(
+              session.connectionId,
+              message: 'Connection became unresponsive. Reconnect to continue.',
+            );
+            await tester.pump();
+            expect(find.text('reconnecting…'), findsOneWidget);
+            for (var frame = 0; frame < 60; frame++) {
+              if (frame == 10) connected.complete();
+              await tester.pump(const Duration(milliseconds: 16));
+              expect(tester.state(shown), same(chat), reason: '$frame');
+            }
+            expect(find.text('reconnecting…'), findsNothing);
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump(const Duration(seconds: 15));
+          }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+          for (final byReference in [false, true]) {
+            testWidgets('and leaves it when the host has closed it, '
+                'by reference $byReference', (tester) async {
+              setUpWindow(bridgeSessionId: 'conversation');
+              windows = [shell];
+              manager
+                ..remoteBridges = const []
+                ..savedChats.add(_unattachedChat(key))
+                ..remoteBridgesGate.complete();
+              await openChat(tester, byReference: byReference);
+              expect(find.textContaining('Kept reply'), findsOneWidget);
+              connected.complete();
+              await _settle(tester);
+              await tester.pump(const Duration(seconds: 1));
+              expect(find.byType(AgentChatScreen), findsNothing);
+              expect(find.byType(MonkeyTerminalView), findsOneWidget);
+              expect(manager.reconnects, isEmpty);
+              await tester.pumpWidget(const SizedBox.shrink());
+              await tester.pump(const Duration(seconds: 15));
+            }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+          }
+
+          testWidgets('and shows the new one when it was cleared elsewhere', (
+            tester,
+          ) async {
+            setUpWindow(bridgeSessionId: 'after-clear');
+            windows = [chat(sessionId: 'after-clear')];
+            final cleared = fakeAcpKey(
+              hostId: host.id,
+              providerId: key.providerId,
+              bridgeId: bridgeId,
+              acpSessionId: 'after-clear',
+            );
+            manager
+              ..reconnectSessionResult = AcpSessionLaunchStarted(cleared)
+              ..reconnectSessionState = fakeAcpSession(key: cleared)
+              ..savedChats.add(_unattachedChat(key))
+              ..remoteBridgesGate.complete();
+            await openChat(tester);
+            expect(find.textContaining('Kept reply'), findsOneWidget);
+            connected.complete();
+            await _settle(tester);
+            await tester.pump(const Duration(seconds: 1));
+            expect(find.textContaining('Kept reply'), findsNothing);
+            expect(session.activeNativeAcpSessionKey, isNot(key));
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump(const Duration(seconds: 15));
+          }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+          testWidgets('and can be left', (tester) async {
+            setUpWindow(bridgeSessionId: 'conversation');
+            windows = [shell, chat().copyWith(isActive: false)];
+            manager
+              ..savedChats.add(_unattachedChat(key))
+              ..remoteBridgesGate.complete();
+            await openChat(tester);
+            tester
+                .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                .onExitEmbedded!();
+            await tester.pump();
+            expect(find.byType(AgentChatScreen), findsNothing);
+            connected.complete();
+            await _settle(tester);
+            await tester.pump(const Duration(seconds: 1));
+            expect(find.byType(AgentChatScreen), findsNothing);
+            expect(find.byType(MonkeyTerminalView), findsOneWidget);
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump(const Duration(seconds: 15));
+          }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+          testWidgets('and gives way when the connect ends', (tester) async {
+            setUpWindow(bridgeSessionId: 'conversation');
+            manager.savedChats.add(_unattachedChat(key));
+            await openChat(tester);
+            expect(find.byType(AgentChatScreen), findsOneWidget);
+            sessions.connectFailures.add(
+              const SshConnectionResult(
+                success: false,
+                error: 'Authentication failed: denied',
+              ),
+            );
+            connected.complete();
+            await _settle(tester);
+            expect(find.byType(AgentChatScreen), findsNothing);
+            expect(
+              find.textContaining('Authentication failed'),
+              findsOneWidget,
+            );
+
+            // The chat is open here now, so another try shows it as well.
+            await tester.pumpWidget(const SizedBox.shrink());
+            await openChat(tester);
+            expect(find.byType(AgentChatScreen), findsOneWidget);
+            await tester.tap(find.text('Cancel'));
+            connected.complete();
+            await _settle(tester);
+            expect(find.byType(AgentChatScreen), findsNothing);
+            expect(find.text('Connection Cancelled'), findsOneWidget);
+          }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
         });
 
         group('returns to the window this device showed last', () {

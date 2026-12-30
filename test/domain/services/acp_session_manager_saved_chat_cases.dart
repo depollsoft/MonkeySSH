@@ -409,10 +409,13 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       return result;
     }
 
-    AcpSessionState? showSaved() => manager.showSavedChat(
+    AcpSessionState? showSaved({
+      String? providerId = _provider,
+      String bridgeId = 'bridge',
+    }) => manager.showSavedChat(
       hostId: 1,
-      providerId: _provider,
-      bridgeId: 'bridge',
+      providerId: providerId,
+      bridgeId: bridgeId,
       matches: (_) => true,
     );
 
@@ -1099,11 +1102,21 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       await manager.loadSavedChats(1);
       manager.setAppLocked(locked: true);
       expect(showSaved(), isNull);
+      expect(showSaved(providerId: null), isNull);
       await manager.loadSavedChats(1);
       manager.setAppLocked(locked: false);
       expect(showSaved(), isNull);
       await manager.loadSavedChats(1);
       expect(showSaved(), isNotNull);
+    });
+
+    test('is found by its bridge alone', () async {
+      // A pushed notification does not name the agent.
+      await saved();
+      await manager.loadSavedChats(1);
+      expect(showSaved(providerId: null, bridgeId: 'other'), isNull);
+      expect(showSaved(providerId: 'other'), isNull);
+      expect(showSaved(providerId: null)?.key, key);
     });
 
     test('a saved chat takes no more room than a live one', () async {

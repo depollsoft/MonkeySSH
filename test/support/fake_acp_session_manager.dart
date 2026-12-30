@@ -513,7 +513,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
   @override
   AcpSessionState? showSavedChat({
     required int hostId,
-    required String providerId,
+    required String? providerId,
     required String bridgeId,
     required bool Function(String acpSessionId) matches,
   }) {
@@ -521,7 +521,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
         .where(
           (chat) =>
               chat.key.hostId == hostId &&
-              chat.key.providerId == providerId &&
+              (providerId == null || chat.key.providerId == providerId) &&
               chat.key.bridgeId == bridgeId &&
               matches(chat.key.acpSessionId),
         )

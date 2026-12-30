@@ -1381,20 +1381,21 @@ class AcpSessionManager {
   }
 
   /// Shows the chat of a window on [hostId] as this device saved it, if
-  /// [loadSavedChats] found one that [matches], and returns its state.
+  /// [loadSavedChats] found one that [matches], and returns its state. A null
+  /// [providerId] means any, as a bridge has only one.
   ///
   /// The chat is tracked like one that lost its connection:
   /// [reconnectSession] continues it from where the copy ends.
   AcpSessionState? showSavedChat({
     required int hostId,
-    required String providerId,
+    required String? providerId,
     required String bridgeId,
     required bool Function(String acpSessionId) matches,
   }) {
     final reopened = _readAheadChats.values.firstWhereOrNull(
       (reopened) =>
           reopened.chat.key.hostId == hostId &&
-          reopened.chat.key.providerId == providerId &&
+          (providerId == null || reopened.chat.key.providerId == providerId) &&
           reopened.chat.key.bridgeId == bridgeId &&
           matches(reopened.chat.key.acpSessionId),
     );
