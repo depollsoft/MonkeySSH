@@ -207,6 +207,26 @@ func TestAttachKeepsRedrawThatNeedsItsImages(t *testing.T) {
 	}
 }
 
+// TestAttachKeepsImagesAFrameHasNoRoomFor covers a redraw whose images do not
+// all fit into a frame, since one that has long been on the screen is large.
+func TestAttachKeepsImagesAFrameHasNoRoomFor(t *testing.T) {
+	const size, count = 96 << 10, maxReplayedKittyImages + 1
+	placed := func(id, bytes int) string {
+		return fmt.Sprintf("\x1b[%d;1H\x1b_Ga=T,i=%d,c=2,r=1,C=1,q=2,f=32,s=1,v=1;%s\x1b\\", id, id, strings.Repeat("A", bytes))
+	}
+	server, window, conn := attachDuringRedraw(t, "\x1b[?1049h\x1b[2J\x1b[Hready"+
+		placed(1, maxKittyImageRepairBytes-count*size))
+	for id := 2; id < 2+count; id++ {
+		server.handleWindowOutput(window.id, []byte(placed(id, size)))
+	}
+	resumeHeldRedraw(t, server, window)
+	for id := 2; id < 2+count; id++ {
+		if !strings.Contains(conn.String(), fmt.Sprintf(",i=%d,", id)) {
+			t.Errorf("image %d is missing", id)
+		}
+	}
+}
+
 func TestRedrawWithoutImages(t *testing.T) {
 	const (
 		remove = "\x1b_Ga=d,d=a,q=2\x1b\\"
@@ -223,9 +243,12 @@ func TestRedrawWithoutImages(t *testing.T) {
 		{redraw: "\x1b_Gm=0;/w==\x1b\\one"},
 		{redraw: "one\x1b_Ga=p,i=1"},
 		{redraw: "one\x1b_Ga=T,C=1,q=2;/w==\x1b\\"},
+		{"one\x1b_Ga=p,I=7,C=1,q=2\x1b\\", "one", true},
+		{redraw: "one\x1b_Ga=p,i=2,C=1,q=2\x1b\\"},
 		{redraw: "one\x1b_Ga=c,i=1,C=1,q=2\x1b\\"},
 	} {
-		text, ok := redrawWithoutImages([]byte(test.redraw))
+		window := &muxWindow{kittyImageNumberToID: map[string]string{"7": "1"}}
+		text, ok := window.redrawWithoutImagesLocked([]byte(test.redraw), []string{"1"})
 		if ok != test.ok || ok && string(text) != test.text {
 			t.Errorf("redraw %q left %q, %v, want %q, %v", test.redraw, text, ok, test.text, test.ok)
 		}
@@ -243,7 +266,7 @@ func TestAttachSendsImagesBeforeRedrawThatPlacesThem(t *testing.T) {
 	}{
 		"places both":          {"\x1b[2;2H\x1b_Ga=p,i=1,C=1,q=2\x1b\\\x1b[4;2H\x1b_Ga=p,i=2,C=1,q=2\x1b\\", [2]int{1, 1}},
 		"sends one again":      {placedImage(1, 2, 2) + "\x1b[4;2H\x1b_Ga=p,i=2,C=1,q=2\x1b\\", [2]int{0, 1}},
-		"shows it, then sends": {"\x1b[4;2H\x1b_Ga=p,i=1,c=2,r=1,q=2\x1b\\behind it" + placedImage(1, 2, 2), [2]int{1, 1}},
+		"shows it, then sends": {"\x1b[4;2H\x1b_Ga=p,i=01,c=2,r=1,q=2\x1b\\behind it" + placedImage(1, 2, 2), [2]int{1, 1}},
 		"iTerm2 picture":       {picture, [2]int{1, 1}},
 		"on the other screen":  {"\x1b[?1049l" + placedImage(1, 2, 2) + "\x1b[?1049h\x1b[2;2H\x1b_Ga=p,i=1,C=1,q=2\x1b\\", [2]int{1, 1}},
 	} {

@@ -12961,10 +12961,10 @@ func (s *muxServer) resumePausedAttachForwarding(
 					// The redraw may paint every row anew, as Pi's does, over a
 					// frame that was made for another size. So it goes before the
 					// images too, which are placed where it left them.
-					text, ok := redrawWithoutImages(buffered)
-					failoverText, failoverOk := redrawWithoutImages(failoverBuffered)
-					secondaryText, secondaryOk := redrawWithoutImages(secondaryBuffered)
 					redrawn := s.foregroundHistoryFallbackReplayForClientLocked(window, window.screenLocked(), fallbackClientHas)
+					text, ok := window.redrawWithoutImagesLocked(buffered, redrawn.imageIDs)
+					failoverText, failoverOk := window.redrawWithoutImagesLocked(failoverBuffered, redrawn.imageIDs)
+					secondaryText, secondaryOk := window.redrawWithoutImagesLocked(secondaryBuffered, redrawn.imageIDs)
 					if ok && failoverOk && secondaryOk && redrawn.late && len(redrawn.images) > 0 {
 						frame.images, frame.afterRedraw = redrawn.images, true
 						buffered, failoverBuffered, secondaryBuffered = text, failoverText, secondaryText
@@ -13586,9 +13586,10 @@ func (s *muxServer) foregroundHistoryFallbackReplayForClientLocked(
 	replayHistory = append(replayHistory, frame...)
 	replayHistory = append(replayHistory, placements...)
 	return windowFrame{
-		text:   buildWindowReplay(window, mainScreen, replayHistory, s.keyboardModesUsed),
-		images: screen.appendLateImages(nil, late),
-		late:   len(images)+len(held) == 0,
+		text:     buildWindowReplay(window, mainScreen, replayHistory, s.keyboardModesUsed),
+		images:   screen.appendLateImages(nil, late),
+		imageIDs: replayImageIDs(late),
+		late:     len(images)+len(held) == 0,
 	}
 }
 
