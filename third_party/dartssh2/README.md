@@ -13,8 +13,7 @@ upstream; replace this directory with the released package once it does.
 
 ## Patch
 
-`SftpClient.silenceOf` tells how long the server has sent nothing, so that one
-slow request does not make the app close a client that others still use.
+`SftpClient.silenceOf` tells a slow server from one that is stuck.
 
 The SFTP batch uploader uses two additions in `lib/src/sftp/sftp_client.dart`.
 `createPrivateFile` requests owner-only permissions at exclusive creation.

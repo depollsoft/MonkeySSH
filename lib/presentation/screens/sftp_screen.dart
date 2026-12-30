@@ -2782,8 +2782,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     if (newName != null && newName != file.filename && _sftp != null) {
       try {
-        final sftp = await _sftpForAction();
-        if (!await _renameWithoutReplacing(sftp, file.filename, newName)) {
+        if (!await _renameWithoutReplacing(file.filename, newName)) {
           _showMessage('"$newName" already exists here');
           return;
         }
@@ -2812,12 +2811,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   }
 
   /// Renames an item of the current folder. False when [to] is taken.
-  Future<bool> _renameWithoutReplacing(
-    SftpClient sftp,
-    String from,
-    String to,
-  ) async {
+  Future<bool> _renameWithoutReplacing(String from, String to) async {
     final directory = _currentPath;
+    final sftp = await _sftpForAction();
     final source = joinRemotePath(directory, from);
     final target = joinRemotePath(directory, to);
     final onlyCaseDiffers = from.toLowerCase() == to.toLowerCase();
