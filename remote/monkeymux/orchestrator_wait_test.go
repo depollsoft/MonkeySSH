@@ -2,11 +2,11 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -74,9 +74,41 @@ func TestOrchestratorWaitOnlyEndsForAnAgentKnownToHaveEnded(t *testing.T) {
 	}
 }
 
+// serveOrchestratorRequests lets seen read and change each request to server.
+func serveOrchestratorRequests(t *testing.T, server *muxServer, seen func(request string) string) {
+	t.Helper()
+	listener, err := net.Listen("unix", server.socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	forward := func(client net.Conn) {
+		defer client.Close()
+		relay, peer := net.Pipe()
+		defer relay.Close()
+		go server.handleConnection(peer)
+		go func() { _, _ = io.Copy(client, relay) }()
+		for requests := bufio.NewScanner(client); requests.Scan(); {
+			_, _ = io.WriteString(relay, seen(requests.Text())+"\n")
+		}
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go forward(conn)
+		}
+	}()
+}
+
 // One request reads what every terminal window has written, however many are
 // waited for. An older server does not say, so each window is read there.
 func TestOrchestratorWaitReadsItsWindowsInOneRequest(t *testing.T) {
+	maxAge := orchestratorListMaxAge
+	orchestratorListMaxAge = time.Hour // however busy the machine is
+	t.Cleanup(func() { orchestratorListMaxAge = maxAge })
 	for _, older := range []bool{false, true} {
 		t.Run(fmt.Sprintf("older=%v", older), func(t *testing.T) {
 			setupAcpStartTest(t)
@@ -99,59 +131,37 @@ func TestOrchestratorWaitReadsItsWindowsInOneRequest(t *testing.T) {
 
 			var mu sync.Mutex
 			var lists, reads, counted int
-			forward := func(client net.Conn) {
-				defer client.Close()
-				relay, peer := net.Pipe()
-				defer relay.Close()
-				go server.handleConnection(peer)
-				go func() { _, _ = io.Copy(client, relay) }()
-				for requests := bufio.NewScanner(client); requests.Scan(); {
-					request := requests.Bytes()
-					mu.Lock()
-					switch {
-					case bytes.Contains(request, []byte(`"type":"list_windows"`)):
-						if lists++; lists == 3 {
-							server.handleWindowOutput("@2", []byte("more"))
-						}
-						if bytes.Contains(request, []byte(`"writtenBytes":true`)) {
-							counted++
-						}
-					case bytes.Contains(request, []byte(`"type":"read_window"`)):
-						reads++
+			serveOrchestratorRequests(t, server, func(request string) string {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case strings.Contains(request, `"type":"list_windows"`):
+					if lists++; lists == 3 {
+						server.handleWindowOutput("@2", []byte("more"))
 					}
-					mu.Unlock()
-					if older {
-						request = bytes.ReplaceAll(request, []byte(`"writtenBytes":true`), []byte(`"unknown":true`))
+					if strings.Contains(request, `"writtenBytes":true`) {
+						counted++
 					}
-					_, _ = relay.Write(append(bytes.Clone(request), '\n'))
+				case strings.Contains(request, `"type":"read_window"`):
+					reads++
 				}
-			}
-			listener, err := net.Listen("unix", socket)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = listener.Close() })
-			go func() {
-				for {
-					conn, err := listener.Accept()
-					if err != nil {
-						return
-					}
-					go forward(conn)
+				if older {
+					return strings.Replace(request, `"writtenBytes":true`, `"unknown":true`, 1)
 				}
-			}()
+				return request
+			})
 
 			client := newOrchestratorClient(socket, "wait", "", "")
 			result := client.waitForWindowsInternal(t.Context(), "", targets, "any", "changed", "", 1, 30, false, false, nil)
 			if result.TimedOut || len(result.Windows) != 3 || result.Windows[0].Matched || !result.Windows[1].Matched || result.Windows[2].Matched {
 				t.Fatalf("the wait for new output ended with %+v, want @2 alone", result)
 			}
-			mu.Lock()
 			// The screen of @3, which wrote nothing, is made by the first read.
 			want := 1
 			if older {
-				want = lists * len(targets)
+				want = 3 * len(targets)
 			}
+			mu.Lock()
 			if lists != 3 || reads != want {
 				t.Fatalf("looked %d times with %d reads of a window, want 3 and %d", lists, reads, want)
 			}
@@ -176,7 +186,7 @@ func TestOrchestratorWaitReadsItsWindowsInOneRequest(t *testing.T) {
 
 // A window that starts to write while a chat before it is slow to answer is not
 // idle, although the list from before that answer does not show the new output.
-func TestOrchestratorWaitDoesNotCountTheTimeOfASlowChatAsQuiet(t *testing.T) {
+func TestOrchestratorWaitReadsAWindowAgainAfterASlowChat(t *testing.T) {
 	setupAcpStartTest(t)
 	server := newMuxServer("wait")
 	socket, err := socketPath("wait")
@@ -200,42 +210,39 @@ func TestOrchestratorWaitDoesNotCountTheTimeOfASlowChatAsQuiet(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	const quiet = 2 * time.Second
-	previousTimeout := acpRequestTimeout
+	requestTimeout := acpRequestTimeout
 	acpRequestTimeout = 5 * quiet
-	t.Cleanup(func() { acpRequestTimeout = previousTimeout })
+	t.Cleanup(func() { acpRequestTimeout = requestTimeout })
 	var lists atomic.Int32
 	var slow atomic.Bool
-	serve := func(socket string, handle func(net.Conn)) {
-		listener, err := net.Listen("unix", socket)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
-		go func() {
-			for {
-				conn, err := listener.Accept()
-				if err != nil {
-					return
-				}
-				go handle(conn)
-			}
-		}()
-	}
-	serve(socket, func(conn net.Conn) {
-		if lists.Add(1) == 3 {
+	serveOrchestratorRequests(t, server, func(request string) string {
+		if strings.Contains(request, `"type":"list_windows"`) && lists.Add(1) == 3 {
 			cancel()
 		}
-		server.handleConnection(conn)
+		return request
 	})
-	serve(chatSocket, func(conn net.Conn) {
-		defer conn.Close()
-		// The first question of the second look. The client then checks that
-		// the chat still exists, over a connection of its own.
-		if lists.Load() == 2 && slow.CompareAndSwap(false, true) {
-			time.Sleep(quiet)
-			server.handleWindowOutput("@2", []byte("more"))
+	chat, err := net.Listen("unix", chatSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = chat.Close() })
+	go func() {
+		for {
+			conn, err := chat.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				// The first question of the second look. The client then checks
+				// that the chat still exists, over a connection of its own.
+				if lists.Load() == 2 && slow.CompareAndSwap(false, true) {
+					time.Sleep(quiet)
+					server.handleWindowOutput("@2", []byte("more"))
+				}
+			}()
 		}
-	})
+	}()
 
 	client := newOrchestratorClient(socket, "wait", "", "")
 	result := client.waitForWindowsInternal(ctx, "", []string{"@1", "@2"}, "any", "idle", "", quiet.Seconds(), 30, false, true, nil)

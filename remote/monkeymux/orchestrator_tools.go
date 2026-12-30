@@ -44,6 +44,7 @@ var (
 	orchestratorCallTimeout           = 15 * time.Second
 	orchestratorPasteDelay            = orchestratorPasteSubmitDelay
 	orchestratorWaitPoll              = orchestratorWaitPollInterval
+	orchestratorListMaxAge            = orchestratorWaitPollInterval
 	orchestratorBootWaitMax           = orchestratorInitialPromptBootMax
 	orchestratorBootSettle            = orchestratorInitialPromptSettle
 	orchestratorShellSettle           = orchestratorShellPromptSettle
@@ -3546,6 +3547,7 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		return matches, done
 	}
 
+	var listedAt time.Time
 	// ok is false when the window could not be read this time, which says
 	// nothing about what it is doing. A bridge that has ended is read as nil.
 	readWindowMeta := func(id string, snap windowSnapshot) (written int64, text string, acpInfo *acpBridgeInfo, ok bool) {
@@ -3578,7 +3580,9 @@ func (c *orchestratorClient) waitForWindowsInternal(
 			return written, text, acpInfo, readErr == nil || acpBridgeConfirmedGone(snap.NativeAcpBridgeID, readErr)
 		}
 		needText := condition == "pattern"
-		if snap.WrittenBytes != nil {
+		// A chat that is slow to answer lets the list grow old. What a window
+		// after it has written is then read again.
+		if snap.WrittenBytes != nil && time.Since(listedAt) < orchestratorListMaxAge {
 			return *snap.WrittenBytes, "", nil, true
 		}
 		lines := 1
@@ -3606,8 +3610,8 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		if resolveErr != nil || resolvedSocket == "" {
 			return nil, false
 		}
+		listedAt = time.Now()
 		sess, windows, callerID, err := c.fetchWindowsAtSocket(waitCtx, requestedSession, sessionName, resolvedSocket, condition != "pattern")
-		listedAt := time.Now()
 		if err != nil {
 			if isConfirmedSessionTermination(resolvedSocket, err) {
 				return closedMatches()
@@ -3649,12 +3653,6 @@ func (c *orchestratorClient) waitForWindowsInternal(
 			}
 
 			written, text, acpInfo, ok := readWindowMeta(id, snap)
-			// A chat that is slow to answer lets the list grow old. Output since
-			// then is not in it, so that time does not count as quiet.
-			readAt := time.Now()
-			if snap.WrittenBytes != nil {
-				readAt = listedAt
-			}
 			if !ok {
 				match := orchestratorWaitMatch{WindowID: id, Name: snap.Name}
 				if base != nil {
@@ -3694,7 +3692,7 @@ func (c *orchestratorClient) waitForWindowsInternal(
 				base.name = snap.Name
 				if written != base.writtenBytes {
 					base.writtenBytes = written
-					base.lastChange = readAt
+					base.lastChange = time.Now()
 					base.sawActivity = true
 				}
 			}
@@ -3744,7 +3742,7 @@ func (c *orchestratorClient) waitForWindowsInternal(
 						}
 					}
 				} else if info.Status != "working" && info.Status != "blocked" {
-					quietFor := readAt.Sub(base.lastChange).Seconds()
+					quietFor := time.Since(base.lastChange).Seconds()
 					// Wait at least quietSec after the last observed byte change;
 					// only treat an already-idle window as settled immediately when
 					// we did not just inject input into it.
