@@ -29502,6 +29502,7 @@ void registerTerminalScreenTests({
             find.byType(MonkeyTerminalView),
           );
           final terminal = view().terminal..write('all tests passed');
+          final text = terminal.buffer.getText();
           final state = tester.state(find.byType(MonkeyTerminalView));
           final place = tester.getRect(find.byType(MonkeyTerminalView));
           await sessions.handleUnexpectedDisconnect(
@@ -29513,7 +29514,7 @@ void registerTerminalScreenTests({
           expect(find.text('reconnecting…'), findsOneWidget);
           expect(find.text('connecting…'), findsNothing);
           expect(view().terminal, same(terminal));
-          expect(terminal.buffer.getText(), contains('all tests passed'));
+          expect(terminal.buffer.getText(), text);
           expect(tester.state(find.byType(MonkeyTerminalView)), same(state));
           expect(tester.getRect(find.byType(MonkeyTerminalView)), place);
           expect(container.read(terminalAppThemeOverrideProvider), isNotNull);
@@ -29599,33 +29600,85 @@ void registerTerminalScreenTests({
               ..devicePixelRatio = 1
               ..physicalSize = size;
             addTearDown(tester.view.reset);
+            host = _buildHost(
+              id: host.id,
+              remoteMuxBackend: RemoteMuxBackend.tmux,
+            );
             final tmuxService = _MockTmuxService();
             when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
+            // The host as the next connection finds it.
+            void prepareReconnect({required bool tmuxRuns}) {
+              final client = _MockSshClient();
+              when(() => client.execute(any(), pty: _interactivePty()))
+                  .thenAnswer((_) async => shellChannel);
+              session = SshSession(
+                connectionId: session.connectionId + 1,
+                hostId: host.id,
+                client: client,
+                config: session.config,
+              );
+              stubTmuxWindows(tmuxService, 'work', const [
+                TmuxWindow(index: 0, name: 'shell', isActive: true),
+              ]);
+              when(() => tmuxService.detectInstalledAgentTools(session))
+                  .thenAnswer((_) async => const <AgentLaunchTool>{});
+              when(() => tmuxService.foregroundSessionNameOrThrow(session))
+                  .thenAnswer((_) async => tmuxRuns ? 'work' : null);
+            }
+
+            final bar = find.byKey(const ValueKey('tmux-handle-bar'));
+            Rect place() => tester.getRect(find.byType(MonkeyTerminalView));
+            final gate = Completer<void>();
             final sessions = await comeBack(
               tester,
-              connectCompleter: Completer<void>(),
+              connectCompleter: gate,
               pump: (sessions) =>
                   pumpTmuxScreen(tester, tmuxService, activeSessions: sessions),
             );
-            expect(
-              find.byKey(const ValueKey('tmux-handle-bar')),
-              findsOneWidget,
-            );
-            final place = tester.getRect(find.byType(MonkeyTerminalView));
-            await sessions.handleUnexpectedDisconnect(
-              session.connectionId,
-              message: 'Connection became unresponsive. Reconnect to continue.',
-            );
-            for (var frame = 0; frame < 20; frame++) {
-              await tester.pump(const Duration(milliseconds: 16));
-              expect(
-                tester.getRect(find.byType(MonkeyTerminalView)),
-                place,
-                reason: 'frame $frame',
+            expect(bar, findsOneWidget);
+            final before = place();
+            Future<void> loseConnection({required bool tmuxRuns}) async {
+              final lost = session;
+              prepareReconnect(tmuxRuns: tmuxRuns);
+              sessions
+                ..isAway = true
+                ..session = lost
+                ..reconnectSession = session
+                ..disconnectedConnectionIds.add(session.connectionId);
+              await sessions.handleUnexpectedDisconnect(
+                lost.connectionId,
+                message:
+                    'Connection became unresponsive. Reconnect to continue.',
               );
             }
+
+            Future<void> expectNoMove(int frames) async {
+              for (var frame = 0; frame < frames; frame++) {
+                await tester.pump(const Duration(milliseconds: 16));
+                expect(place(), before, reason: 'frame $frame');
+              }
+            }
+
+            await loseConnection(tmuxRuns: true);
+            await expectNoMove(20);
             expect(find.text('reconnecting…'), findsOneWidget);
-            expect(find.byKey(const ValueKey('tmux-handle-bar')), findsNothing);
+            expect(bar, findsNothing);
+            gate.complete();
+            // The bar comes back once tmux was found again.
+            await expectNoMove(200);
+            expect(find.text('reconnecting…'), findsNothing);
+            expect(bar, findsOneWidget);
+
+            // The next time, tmux has ended meanwhile.
+            await loseConnection(tmuxRuns: false);
+            await tester.pump(const Duration(minutes: 1));
+            await tester.pump(const Duration(seconds: 1));
+            expect(sessions.connectForceNewValues, [true, true]);
+            expect(bar, findsNothing);
+            expect(
+              place().width * place().height,
+              greaterThan(before.width * before.height),
+            );
           }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
         }
 
@@ -29893,8 +29946,8 @@ void registerTerminalScreenTests({
         final reconnectShell = _MockShellChannel();
         final reconnectDone = Completer<void>();
         final reconnectStdout = StreamController<Uint8List>.broadcast();
-        addTearDown(() async {
-          await reconnectStdout.close();
+        addTearDown(() {
+          unawaited(reconnectStdout.close());
           if (!reconnectDone.isCompleted) {
             reconnectDone.complete();
           }
@@ -29918,7 +29971,7 @@ void registerTerminalScreenTests({
           acpSessionId: 'codex-session-1',
         );
         final acpManager =
-            FakeAcpSessionManager(
+            _GatedRemoteBridgesAcpSessionManager(
                 sessions: [
                   fakeAcpSession(key: nativeKey, providerLabel: 'Codex'),
                 ],
@@ -30082,7 +30135,7 @@ void registerTerminalScreenTests({
                 key: nativeKey,
                 providerLabel: 'Codex',
                 status: AcpConnectionStatus.detached,
-              ),
+              ).copyWith(detachReason: AcpDetachReason.connectionLost),
             ],
           ),
         );
@@ -30120,7 +30173,11 @@ void registerTerminalScreenTests({
         expect(tester.testTextInput.isVisible, isTrue);
 
         gate.complete();
-        for (var frame = 0; frame < 20; frame++) {
+        for (var frame = 0; frame < 40; frame++) {
+          if (frame == 20) {
+            expect(acpManager.reconnects, isEmpty);
+            acpManager.remoteBridgesGate.complete();
+          }
           await tester.pump(const Duration(milliseconds: 16));
           expect(tester.testTextInput.isVisible, isTrue);
           expect(tester.getRect(composer), place, reason: 'frame $frame');

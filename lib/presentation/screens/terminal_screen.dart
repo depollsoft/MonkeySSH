@@ -1590,14 +1590,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// was away. What was on screen then stays there meanwhile.
   bool _isAutomaticReconnect = false;
 
-  /// Whether the window bar was there, so that its space stays free until then.
-  /// The text would move otherwise.
+  /// Whether the window bar was there, so that its space stays free until it is
+  /// known whether the bar comes back. The text would move otherwise.
   bool _keepsBarSpace = false;
 
-  bool _hasBarSpace(SshConnectionState connectionState) =>
-      _showTmuxBar &&
-      (_isConnecting && _keepsBarSpace ||
-          _isTmuxActive && connectionState == SshConnectionState.connected);
+  bool _hasBarSpace(SshConnectionState connectionState) {
+    final isConnected = connectionState == SshConnectionState.connected;
+    return _showTmuxBar &&
+        (_isTmuxActive && isConnected ||
+            _keepsBarSpace && _error == null && (_isConnecting || isConnected));
+  }
 
   /// The chat or the terminal that is on screen, if one of them is.
   AcpSessionKey? _shownChat;
@@ -4861,6 +4863,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         !session.isClosing &&
         (_continuationTarget == null || _continuationCurrent);
     if (!stillOwnsSession()) return false;
+    void releaseBarSpace() {
+      if (_keepsBarSpace && stillOwnsSession()) {
+        setState(() => _keepsBarSpace = false);
+      }
+    }
 
     _clearInitialMonkeyMuxWindowWait();
     final hasExplicitInitialTarget =
@@ -5141,6 +5148,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _suppressRemoteMuxDetectionConnectionId = null;
         _completePendingOrchestratorAttach(connectionId: session.connectionId);
         _activateWindowlessInitialNativeTargetIfNeeded(session);
+        releaseBarSpace();
       } else {
         final hasExpectedMuxSession =
             _preferredTmuxSessionName(_host) != null ||
@@ -5151,7 +5159,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             skipDelay:
                 !hasExpectedMuxSession &&
                 _pendingInitialNativeAcpSessionKey != null,
-          ),
+          ).whenComplete(releaseBarSpace),
         );
       }
       return true;
@@ -12903,7 +12911,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             tracked.status == AcpConnectionStatus.detached &&
             tracked.detachReason == AcpDetachReason.connectionLost &&
             tracked.remoteWriter == null &&
-            !tracked.timeline.isEmpty
+            (tracked.key == _shownChat || !tracked.timeline.isEmpty)
         ? tracked.key
         : null;
     if (retained != null) {
@@ -15394,7 +15402,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         !_isConnecting &&
         !suppressAutomaticReconnect &&
         (_sessionsNotifier?.wasLostWhileAway(connectionId) ?? false)) {
-      _reconnectAfterReturn();
+      unawaited(_reconnect(showProgressDialog: false));
       return;
     }
     if (_unconfirmedNotificationReuseConnectionId == connectionId &&
@@ -15470,14 +15478,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     setState(() => _isConnecting = false);
   }
 
-  /// Reconnects a terminal whose connection was lost while the app was away.
-  void _reconnectAfterReturn() {
-    if (widget.shareId == null || _shareHandoff?.isCurrent?.call() == true) {
-      _terminal.write('\r\n[reconnecting...]\r\n');
-    }
-    unawaited(_reconnect(showProgressDialog: false));
-  }
-
   int? get _connectionId => _currentConnectionId;
 
   /// Claims the connection for this screen. A lost one stays claimed while the
@@ -15512,7 +15512,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _clearOwnedTerminalCallbacks(dropHeldInput: true);
     _pathVerifier.disposeTerminalPathVerificationSftp();
     _sessionController.clearObservedSession(session: session);
-    _keepsBarSpace = _isTmuxActive;
+    _keepsBarSpace = _keepsBarSpace || _isTmuxActive;
     _clearTmuxState();
     _detectedSensitiveKeyboardPrompt = false;
   }
@@ -15973,7 +15973,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       if (_connectionLostWhileBackgrounded && mounted) {
         _connectionLostWhileBackgrounded = false;
-        _reconnectAfterReturn();
+        unawaited(_reconnect(showProgressDialog: false));
       } else if (session != null &&
           _activeNativeAcpSessionKey == null &&
           _nativeAcpLaunchState == null) {
@@ -19583,7 +19583,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final anchorContext = _terminalOverflowMenuButtonKey.currentContext;
     await exportTerminalScrollback(
       context: context,
-      terminal: _terminal,
+      terminal: _shownTerminal ?? _terminal,
       sharePositionOrigin: anchorContext == null
           ? null
           : terminalShareOriginFromContext(anchorContext),
