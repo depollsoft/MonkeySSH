@@ -7047,9 +7047,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         attachCommand.sessionName,
         attachCommand.orchestratorLease,
       );
-      session.noteShellInput();
-      shell.write(
-        utf8.encode(formatAutoConnectCommandForShell(attachCommand.command)),
+      session.typeStartupCommand(
+        shell,
+        formatAutoConnectCommandForShell(attachCommand.command),
       );
       return;
     }
@@ -7195,8 +7195,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
 
-    session.noteShellInput();
-    shell.write(utf8.encode(formatAutoConnectCommandForShell(command)));
+    session.typeStartupCommand(
+      shell,
+      formatAutoConnectCommandForShell(command),
+    );
     if (resolvedSnippetId != null) {
       unawaited(
         ref.read(snippetRepositoryProvider).incrementUsage(resolvedSnippetId),
@@ -7225,8 +7227,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // The shell sits at a live prompt for the seconds the probe and the
     // worktree take, so a line kill first drops anything typed meanwhile
     // instead of running it joined to the command.
-    void writeCommand(String command) => shell.write(
-      utf8.encode('\x15${formatAutoConnectCommandForShell(command)}'),
+    void writeCommand(String command) => session.typeStartupCommand(
+      shell,
+      '\x15${formatAutoConnectCommandForShell(command)}',
     );
     if (widget.openedFromLink || widget.continueTarget != null) {
       // The reattach fails rather than create the session, so a link that
@@ -8341,7 +8344,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       command.sessionName,
       command.orchestratorLease,
     );
-    shell.write(utf8.encode(formatAutoConnectCommandForShell(command.command)));
+    session.typeStartupCommand(
+      shell,
+      formatAutoConnectCommandForShell(command.command),
+    );
     _settleWorktreeLaunch(launched: true);
     DiagnosticsLogService.instance.info(
       'terminal.agent_launch',

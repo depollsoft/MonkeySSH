@@ -5781,9 +5781,10 @@ class SshSession {
   /// Writes text to the currently active shell channel.
   void writeToShell(String data) => _runtime.writeToShell(data);
 
-  /// Notes that a command is written to the shell channel itself, past
-  /// [writeToShell].
-  void noteShellInput() => _runtime.noteShellInput();
+  /// Types a startup command into [shell], or into the shell that took its
+  /// place if it did not start.
+  void typeStartupCommand(SSHSession shell, String text) =>
+      _runtime.typeStartupCommand(shell, text);
 
   /// Records a successfully displayed Kitty notification.
   void markTerminalNotificationPresented(TerminalNotificationRequest request) {

@@ -681,7 +681,7 @@ class _FakeRemoteAdbCommandRunner implements RemoteAdbCommandRunner {
 
 class _FakeSshSession extends Fake implements SshSession {}
 
-/// Says whether a startup command was announced to the session.
+/// Says whether a startup command went through the session.
 class _StartupCommandSession extends SshSession {
   _StartupCommandSession({
     required super.connectionId,
@@ -693,9 +693,9 @@ class _StartupCommandSession extends SshSession {
   bool typed = false;
 
   @override
-  void noteShellInput() {
+  void typeStartupCommand(SSHSession shell, String text) {
     typed = true;
-    super.noteShellInput();
+    super.typeStartupCommand(shell, text);
   }
 }
 
@@ -27893,7 +27893,7 @@ void registerTerminalScreenTests({
                     ],
                   ];
             host = _buildHost(id: host.id, autoConnectCommand: 'codex');
-            session = SshSession(
+            final started = session = _StartupCommandSession(
               connectionId: 7,
               hostId: host.id,
               client: sshClient,
@@ -27945,6 +27945,7 @@ void registerTerminalScreenTests({
             );
             expect(worktrees.created, hasLength(1));
             // A line kill first drops anything typed during the setup.
+            expect(started.typed, isTrue);
             expect(written, contains("\x15tmux new-session -A -s 'agents'"));
             expect(written, contains("-c '/work/project.worktrees/agent'"));
             if (agentStays) {
@@ -27972,7 +27973,7 @@ void registerTerminalScreenTests({
               ['/work/project'],
             ];
           host = _buildHost(id: host.id, autoConnectCommand: 'codex');
-          session = SshSession(
+          final started = session = _StartupCommandSession(
             connectionId: 7,
             hostId: host.id,
             client: sshClient,
@@ -28015,6 +28016,7 @@ void registerTerminalScreenTests({
             shellWrites.expand((chunk) => chunk).toList(growable: false),
           );
           expect(worktrees.created, isEmpty);
+          expect(started.typed, isTrue);
           // Attach only: if the session ended after the probe, creating it
           // would start the agent in the shared checkout.
           expect(written, contains("\x15tmux attach-session -t '=agents'"));

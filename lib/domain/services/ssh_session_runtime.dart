@@ -12,6 +12,11 @@ final _knownWindowsShells =
 /// The connections over which a host was asked for its shell.
 final _askedForWindowsShell = Expando<bool>('asked-for-windows-shell');
 
+/// What a terminal sends by itself: answers to queries, and focus reports.
+final _terminalReport = RegExp(
+  r'^\x1b(?:\[(?:[IO]$|[?>]|[\d;]+[Rnt])|[\]P_].)',
+);
+
 class _SshSessionRuntime {
   _SshSessionRuntime(this._session);
 
@@ -33,6 +38,9 @@ class _SshSessionRuntime {
   bool _returnToLoginShell = false;
   ({SSHSession shell, Stopwatch open})? _shellFromMemory;
   bool _typedIntoShell = false;
+
+  /// The remembered shell that did not start, until the terminal is closed.
+  SSHSession? _failedShell;
   bool _isReplacingShell = false;
   int _shellGeneration = 0;
   Future<void>? _shellReplacement;
@@ -287,9 +295,7 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   void writeToShell(String data) {
-    // The terminal's own replies and reports start with an escape. So do keys
-    // such as the arrows, which end no shell.
-    if (!data.startsWith('\x1b')) noteShellInput();
+    if (!_terminalReport.hasMatch(data)) _typedIntoShell = true;
     final output = utf8.encode(_encodeForWin32InputModeIfNeeded(data));
     _recordShellIo(stdinChars: output.length);
     if (_isReplacingShell) {
@@ -524,14 +530,17 @@ if(!$__flResolved){$__flResolved='cmd'}
 
   Future<SSHSession> _openWindowsCapabilityShell(SSHPtyConfig ptyConfig) async {
     final known = _knownWindowsShells[_windowsShellKey];
-    if (known != null && known.server == _windowsServer) {
+    if (known != null &&
+        known.server == _windowsServer &&
+        _failedShell == null) {
+      // Input may already wait for this shell.
+      _typedIntoShell = _pendingReplacementInput.isNotEmpty;
       try {
         final shell = await _session.client.execute(
           _windowsShellCommand(known.kind),
           pty: ptyConfig,
         );
         _shellFromMemory = (shell: shell, open: clock.stopwatch()..start());
-        _typedIntoShell = false;
         DiagnosticsLogService.instance.info(
           'ssh.shell',
           'windows_known_shell',
@@ -585,11 +594,11 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
 
     final detected = await _detectWindowsShellKind();
-    if (detected != null) _rememberWindowsShell(detected);
     final shellKind = detected ?? _WindowsShellKind.cmd;
     final command = _windowsShellCommand(shellKind);
     try {
       final shell = await _session.client.execute(command, pty: ptyConfig);
+      if (detected != null) _rememberWindowsShell(detected);
       DiagnosticsLogService.instance.info(
         'ssh.shell',
         'windows_prefixed_shell',
@@ -649,12 +658,16 @@ if(!$__flResolved){$__flResolved='cmd'}
   Future<void> _checkKnownWindowsShell() async {
     if (_askedForWindowsShell[_session.client] ?? false) return;
     _askedForWindowsShell[_session.client] = true;
+    final known = _knownWindowsShells[_windowsShellKey];
     try {
       final kind = await _session.runQueuedExec(
         _detectWindowsShellKind,
         priority: SshExecPriority.low,
       );
-      if (kind != null) _rememberWindowsShell(kind);
+      // A shell that failed meanwhile was asked for anew.
+      if (kind != null && _knownWindowsShells[_windowsShellKey] == known) {
+        _rememberWindowsShell(kind);
+      }
     } on Object catch (error) {
       DiagnosticsLogService.instance.debug(
         'ssh.shell',
@@ -680,11 +693,28 @@ if(!$__flResolved){$__flResolved='cmd'}
       return false;
     }
     _forgetWindowsShell();
-    return !_typedIntoShell;
+    if (_typedIntoShell) return false;
+    _failedShell = shell;
+    return true;
   }
 
-  /// Notes that the shell was given something to run.
-  void noteShellInput() => _typedIntoShell = true;
+  /// Types a startup command into [shell]. If that is a remembered shell that
+  /// did not start, the command goes to the one that takes its place.
+  void typeStartupCommand(SSHSession shell, String text) {
+    _typedIntoShell = true;
+    final input = utf8.encode(text);
+    if (!identical(shell, _failedShell)) {
+      shell.write(input);
+      return;
+    }
+    unawaited(
+      (_shellReplacement ?? Future<void>.value()).then((_) {
+        if (identical(shell, _failedShell) && !identical(shell, _shell)) {
+          _shell?.write(input);
+        }
+      }),
+    );
+  }
 
   /// The default shell of the host, or null when it does not say.
   Future<_WindowsShellKind?> _detectWindowsShellKind() async {
@@ -908,6 +938,7 @@ if(!$__flResolved){$__flResolved='cmd'}
       _closeShellBestEffort(shell);
     }
     _shell = null;
+    _failedShell = null;
     _shellPty = const SSHPtyConfig();
     _shellHasPty = true;
     _syncKittyGraphicsAvailability();

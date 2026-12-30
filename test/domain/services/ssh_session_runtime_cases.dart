@@ -31,8 +31,10 @@ class _WindowsHost {
   final refused = <String>{};
   final broken = <String>{};
 
-  /// Holds back what the host answers when asked for its default shell.
+  /// Holds back what the host answers when asked for its default shell, and
+  /// what it says to the start of a shell.
   Completer<void>? answering;
+  Completer<void>? starting;
   final requests = <String>[];
 
   /// The requests since the last call.
@@ -50,25 +52,29 @@ class _WindowsHost {
         pty: any(named: 'pty'),
         environment: any(named: 'environment'),
       ),
-    ).thenAnswer((_) async {
-      requests.add('env');
-      if (acceptsEnvironment) return _shell();
+    ).thenAnswer((invocation) async {
+      final plain = invocation.namedArguments[#environment] == null;
+      requests.add(plain ? 'plain' : 'env');
+      if (acceptsEnvironment || plain) return _shell();
       return Future.error(SSHChannelRequestError('env rejected'));
     });
     when(() => client.execute(any(), pty: any(named: 'pty')))
         .thenAnswer((invocation) async {
           if (invocation.namedArguments[#pty] == null) {
             requests.add('ask');
+            final answer = defaultShell;
+            final held = answering;
             return _shell(
               output: () async {
-                await answering?.future;
-                return defaultShell;
+                await held?.future;
+                return answer;
               },
             );
           }
           final command = invocation.positionalArguments.single as String;
           final name = RegExp(r'^\w+').stringMatch(command)!;
           requests.add(name);
+          await starting?.future;
           if (refused.contains(name)) {
             return Future.error(SSHChannelRequestError('exec rejected'));
           }
@@ -291,10 +297,7 @@ void registerDomainServicesSshSessionRuntimeTests() {
           ..broken.add('cmd')
           ..take();
         final session = host.connect();
-        var ended = 0;
         await host.open(session);
-        session.shellDoneStream.listen((_) => ended++);
-        await pumpEventQueue(times: 60);
         expect(host.take(), ['cmd', 'ask', 'env', 'ask', 'cmd']);
         expect(session.resumableShell, isNull);
         expect(
@@ -312,7 +315,17 @@ void registerDomainServicesSshSessionRuntimeTests() {
         ),
         (
           'after a startup command',
-          (SshSession session) => session.noteShellInput(),
+          (SshSession session) => session.typeStartupCommand(
+            session.resumableShell!.channel,
+            'start\r',
+          ),
+          Duration.zero,
+          ['env', 'ask', 'cmd'],
+        ),
+        (
+          'after a paste',
+          (SshSession session) =>
+              session.writeToShell('\x1b[200~exit\x1b[201~'),
           Duration.zero,
           ['env', 'ask', 'cmd'],
         ),
@@ -362,7 +375,15 @@ void registerDomainServicesSshSessionRuntimeTests() {
           host.ending = Completer<void>();
           await host.open(session);
           host.take();
-          session.writeToShell('\x1b[?62c');
+          for (final report in [
+            '\x1b[?62c',
+            '\x1b[I',
+            '\x1b[1;1R',
+            '\x1b]11;rgb:00/00/00\x1b\\',
+            '\x1bP>|kitty\x1b\\',
+          ]) {
+            session.writeToShell(report);
+          }
           final ending = host.ending!;
           host.ending = null;
           ending.complete();
@@ -371,6 +392,110 @@ void registerDomainServicesSshSessionRuntimeTests() {
           expect(session.resumableShell, isNotNull);
         },
       );
+
+      for (final early in [true, false]) {
+        test('that is gone passes a startup command on, '
+            '${early ? 'before' : 'after'} the next one starts', () async {
+          await host.open(host.connect());
+          final session = host.connect();
+          host.ending = Completer<void>();
+          await host.open(session);
+          final gone = session.resumableShell!.channel;
+          final ending = host.ending!;
+          host
+            ..ending = null
+            ..answering = Completer<void>();
+          ending.complete();
+          await pumpEventQueue(times: 60);
+          expect(session.resumableShell, isNull);
+          if (early) session.typeStartupCommand(gone, 'start\r');
+          host.answering!.complete();
+          await pumpEventQueue(times: 60);
+          if (!early) session.typeStartupCommand(gone, 'start\r');
+          await pumpEventQueue();
+          final next = session.resumableShell!.channel;
+          expect(next, isNot(same(gone)));
+          verify(() => next.write(utf8.encode('start\r'))).called(1);
+          verifyNever(() => gone.write(utf8.encode('start\r')));
+
+          await session.closeShell(waitForStreams: false);
+          session.typeStartupCommand(next, 'later\r');
+          verify(() => next.write(utf8.encode('later\r'))).called(1);
+        });
+      }
+
+      test('counts what was typed while it started', () async {
+        await host.open(host.connect());
+        final session = host.connect();
+        final attached = host.ending = Completer<void>();
+        await session.getShell(command: 'attach', returnToLoginShell: true);
+        final starting = host.starting = Completer<void>();
+        final ending = host.ending = Completer<void>();
+        attached.complete();
+        await pumpEventQueue();
+        session.writeToShell('exit\r');
+        starting.complete();
+        await pumpEventQueue();
+        host.take();
+        ending.complete();
+        await pumpEventQueue(times: 60);
+        expect(host.take(), isEmpty);
+        expect(session.resumableShell, isNull);
+      });
+
+      test('that the host does not start by name is not remembered', () async {
+        host.refused.add('cmd');
+        final session = host.connect();
+        await host.open(session);
+        await host.open(session);
+        const requests = ['env', 'ask', 'cmd', 'plain'];
+        expect(host.take(), [...requests, ...requests]);
+      });
+
+      test('that failed does not come back with an earlier answer', () async {
+        host.defaultShell = 'pwsh';
+        await host.open(host.connect());
+        final answering = host.answering = Completer<void>();
+        final ending = host.ending = Completer<void>();
+        await host.open(host.connect());
+        host
+          ..answering = null
+          ..ending = null
+          ..defaultShell = 'cmd'
+          ..take();
+        ending.complete();
+        await pumpEventQueue(times: 60);
+        expect(host.take(), ['env', 'ask', 'cmd']);
+        answering.complete();
+        await pumpEventQueue();
+        await host.open(host.connect());
+        expect(host.take(), ['cmd', 'ask']);
+      });
+
+      test('that failed is not tried again when another terminal learns it at '
+          'that moment', () async {
+        for (var turns = 0; turns < 12; turns++) {
+          host = _WindowsHost();
+          final starting = host.starting = Completer<void>();
+          final other = host.open(host.connect());
+          await pumpEventQueue();
+          host.starting = null;
+          await host.open(host.connect());
+          final ending = host.ending = Completer<void>();
+          await host.open(host.connect());
+          host
+            ..ending = null
+            ..take();
+          ending.complete();
+          for (var turn = 0; turn < turns; turn++) {
+            await null;
+          }
+          starting.complete();
+          await other;
+          await pumpEventQueue(times: 60);
+          expect(host.take(), ['env', 'ask', 'cmd'], reason: '$turns turns');
+        }
+      });
 
       for (final (name, connect) in [
         ('host key', () => host.connect(hostKey: 'SHA256:b')),
