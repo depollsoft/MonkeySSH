@@ -197,6 +197,7 @@ func TestOrchestratorWaitReadsAWindowAgainAfterASlowChat(t *testing.T) {
 	}
 	server.socketPath = socket
 	bridge, _ := newCancelTestBridge(t)
+	bridge.inFlightTurns["turn"] = struct{}{} // until the slow answer
 	chatSocket, err := acpSocketPath(bridge.id)
 	if err != nil {
 		t.Fatal(err)
@@ -244,6 +245,9 @@ func TestOrchestratorWaitReadsAWindowAgainAfterASlowChat(t *testing.T) {
 				if lists.Load() == 2 && slow.CompareAndSwap(false, true) {
 					time.Sleep(quiet)
 					server.handleWindowOutput("@2", []byte("more"))
+					bridge.mu.Lock()
+					delete(bridge.inFlightTurns, "turn")
+					bridge.mu.Unlock()
 				}
 				bridge.handleConnection(conn)
 			}()
