@@ -194,6 +194,7 @@ Widget projectsHome({
   void Function(String workspace)? onListWindows,
   void Function(String windowId)? onPinWindow,
   void Function(String windowId)? onHideArtifact,
+  void Function(String workspace)? onCloseWindow,
   Duration? listDelay,
 }) {
   final mux = MockMonkeyMuxService();
@@ -257,6 +258,11 @@ Widget projectsHome({
     ),
   ).thenAnswer(
     (call) async => onPinWindow?.call(call.namedArguments[#windowId] as String),
+  );
+  when(
+    () => mux.killWindow(any(), any(), any(), windowId: any(named: 'windowId')),
+  ).thenAnswer(
+    (call) async => onCloseWindow?.call(call.positionalArguments[1] as String),
   );
   // A list that was scrolled away asks again without tmux's cache.
   when(() => tmux.freshWindows(any(), any())).thenAnswer((call) async {
@@ -545,6 +551,7 @@ void registerHomeProjectsCases() {
       void Function(String workspace)? onListWindows,
       void Function(String windowId)? onPinWindow,
       void Function(String windowId)? onHideArtifact,
+      void Function(String workspace)? onCloseWindow,
       Duration? listDelay,
       bool byProject = true,
       List<String> pinned = const [],
@@ -591,6 +598,7 @@ void registerHomeProjectsCases() {
           onListWindows: onListWindows,
           onPinWindow: onPinWindow,
           onHideArtifact: onHideArtifact,
+          onCloseWindow: onCloseWindow,
           listDelay: listDelay,
         ),
       );
@@ -836,6 +844,56 @@ void registerHomeProjectsCases() {
       await tester.pumpAndSettle();
       expect(listed.toSet(), {'second'});
       expect(find.text('inner'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('changes spare the workspace a plain shell moves to', (
+      tester,
+    ) async {
+      final closed = <String>[];
+      final pinned = <String>[];
+      final home = await pump(
+        tester,
+        live: [
+          LiveProject(
+            1,
+            'first',
+            [_window(0, 'inner'), _window(1, 'other')],
+            assigned: null,
+            openedAs: 'docs',
+          ),
+        ],
+        onCloseWindow: closed.add,
+        onPinWindow: pinned.add,
+      );
+      // Both workspaces have a window with this ID.
+      await tester.tap(findTooltip('Close window “other”'));
+      await tester.pumpAndSettle();
+      home.sessions.switchTo(1, 'second');
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
+      await tester.pumpAndSettle();
+      expect(closed, isEmpty);
+      expect(find.text('other'), findsOneWidget);
+      expect(find.textContaining('has changed'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      await tester.longPress(find.text('other'));
+      await tester.pumpAndSettle();
+      home.sessions.switchTo(1, 'third');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Pin to top'));
+      await tester.pumpAndSettle();
+      expect(pinned, isEmpty);
+
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Close window “other”'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
+      await tester.pumpAndSettle();
+      expect(closed, ['third']);
       await tester.pumpWidget(const SizedBox());
     });
 

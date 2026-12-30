@@ -4082,6 +4082,15 @@ class _TmuxConnectionBadge extends ConsumerStatefulWidget {
       _TmuxConnectionBadgeState();
 }
 
+/// The workspace a window was listed in, and whether only from memory.
+typedef _WindowOwner = ({
+  SshSession session,
+  RemoteMuxBackend backend,
+  String sessionName,
+  String? extraFlags,
+  bool isRemembered,
+});
+
 class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   static const _monkeyMuxSummaryIconAsset =
       'assets/icons/monkeyssh_icon_monochrome.png';
@@ -5024,15 +5033,36 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     return Icon(Icons.window_outlined, size: 14, color: color);
   }
 
-  /// Refuses to change windows that the host has yet to list again. Their IDs
-  /// can belong to other windows by now. [isRemembered] tells whether the row
-  /// was built from such a window, which its open menu can outlast.
-  bool _rejectsChange({required bool isRemembered}) {
-    if (!isRemembered && !_badge.isRestored) return false;
+  /// Where the listed windows live, or null while that is unknown.
+  _WindowOwner? get _windowOwner {
+    final session = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(widget.connectionId);
+    final sessionName = _badge.sessionName;
+    if (session == null || sessionName == null) return null;
+    final backend = _badge.muxBackend;
+    return (
+      session: session,
+      backend: backend,
+      sessionName: sessionName,
+      extraFlags: backend == RemoteMuxBackend.tmux
+          ? widget.tmuxExtraFlags
+          : null,
+      isRemembered: _badge.isRestored,
+    );
+  }
+
+  /// Refuses to change a window of [owner] that the host has yet to list
+  /// again, or that the connection has left. Its ID can mean another window by
+  /// now. A row's menu and dialogs can stay open until then.
+  bool _rejectsChange(_WindowOwner owner) {
+    if (!owner.isRemembered && owner == _windowOwner) return false;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
+      SnackBar(
         content: Text(
-          'These windows are still loading. Try again in a moment.',
+          owner.isRemembered
+              ? 'These windows are still loading. Try again in a moment.'
+              : 'This window list has changed. Try again.',
         ),
       ),
     );
@@ -5041,25 +5071,23 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
 
   Future<void> _closeWindow(
     TmuxWindow window,
-    String title, {
-    required bool isRemembered,
-  }) async {
-    if (_rejectsChange(isRemembered: isRemembered)) return;
+    String title,
+    _WindowOwner? owner,
+  ) async {
+    if (owner == null || _rejectsChange(owner)) return;
     final confirmed = await confirmMuxWindowClose(
       context: context,
       ref: ref,
       title: title,
       isPinned: window.isPinned,
     );
-    if (!confirmed || !mounted) return;
-    final session = ref
-        .read(activeSessionsProvider.notifier)
-        .getSession(widget.connectionId);
-    if (session == null || _badge.sessionName == null) return;
+    if (!confirmed || !mounted || _rejectsChange(owner)) return;
 
-    final mux = _serviceForBackend(_badge.muxBackend);
+    final (:session, :backend, :sessionName, :extraFlags, isRemembered: _) =
+        owner;
+    final mux = _serviceForBackend(backend);
     final closesLastMonkeyMuxWindow =
-        _badge.muxBackend == RemoteMuxBackend.monkeyMux &&
+        backend == RemoteMuxBackend.monkeyMux &&
         (_badge.windows?.length ?? 0) <= 1;
     final releaseSessionEnd = _badge.holdSessionEnd(session.connectionId);
     final closing = () async {
@@ -5074,12 +5102,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       try {
         await mux.killWindow(
           session,
-          _badge.sessionName!,
+          sessionName,
           window.index,
           windowId: window.id,
-          extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
-              ? widget.tmuxExtraFlags
-              : null,
+          extraFlags: extraFlags,
         );
       } on Object catch (error) {
         // The session ended with its last window and closed the control
@@ -5089,7 +5115,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           rethrow;
         }
       }
-      if (mounted) {
+      // What follows reads the list, which can show another workspace by now.
+      if (mounted && owner == _windowOwner) {
         await offerAgentWorktreeRemoval(
           context: context,
           ref: ref,
@@ -5109,16 +5136,14 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               : () async => [
                   for (final other in await mux.listWindows(
                     session,
-                    _badge.sessionName!,
-                    extraFlags: _badge.muxBackend == RemoteMuxBackend.tmux
-                        ? widget.tmuxExtraFlags
-                        : null,
+                    sessionName,
+                    extraFlags: extraFlags,
                   )) ...[other.currentPath, ...other.effectiveWorktreePaths],
                 ],
         );
       }
       releaseSessionEnd();
-      if (closesLastMonkeyMuxWindow) {
+      if (closesLastMonkeyMuxWindow && (!mounted || owner == _windowOwner)) {
         await _badge.disconnectEndedMonkeyMuxSession(session);
       }
     }();
@@ -5448,30 +5473,17 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         false;
   }
 
-  Future<void> _togglePin(
-    TmuxWindow window, {
-    required bool isRemembered,
-  }) async {
-    if (_rejectsChange(isRemembered: isRemembered)) return;
-    final session = ref
-        .read(activeSessionsProvider.notifier)
-        .getSession(widget.connectionId);
-    final sessionName = _badge.sessionName;
+  Future<void> _togglePin(TmuxWindow window, _WindowOwner? owner) async {
+    if (owner == null || _rejectsChange(owner)) return;
     final windowId = window.id?.trim();
     final layoutService = resolveMuxWindowLayoutService(
-      _serviceForBackend(_badge.muxBackend),
+      _serviceForBackend(owner.backend),
     );
-    if (session == null ||
-        sessionName == null ||
-        windowId == null ||
-        windowId.isEmpty ||
-        layoutService == null) {
-      return;
-    }
+    if (windowId == null || windowId.isEmpty || layoutService == null) return;
     try {
       await layoutService.pinWindow(
-        session,
-        sessionName,
+        owner.session,
+        owner.sessionName,
         windowId: windowId,
         pinned: !window.isPinned,
       );
@@ -5517,11 +5529,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .getSession(widget.connectionId);
     final muxSessionName = _badge.sessionName;
     final windowId = window?.id?.trim();
-    final isRemembered = _badge.isRestored;
+    final owner = _windowOwner;
     // The sheet can outlast remembered windows, so it opens without changes.
     final muxService =
         _badge.muxBackend == RemoteMuxBackend.monkeyMux &&
-            !isRemembered &&
+            !_badge.isRestored &&
             activeSession != null &&
             muxSessionName != null &&
             windowId != null &&
@@ -5535,9 +5547,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       presentation: presentation,
       connectionStatus: ConnectionWindowStatusChip(entry: entry),
       canEditLayout: canEdit,
-      onTogglePin: canEdit
-          ? () => unawaited(_togglePin(window, isRemembered: isRemembered))
-          : null,
+      onTogglePin: canEdit ? () => unawaited(_togglePin(window, owner)) : null,
       onOpenLinkedArtifacts: presentation.linkedArtifacts.isNotEmpty
           ? () => unawaited(
               showLinkedArtifactsSheet(
@@ -5626,13 +5636,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       // Closing a bound session goes through the remote window's normal
       // confirmation and cleanup. Only an unbound session stops directly.
       onClose: window != null
-          ? () => unawaited(
-              _closeWindow(
-                window,
-                presentation.actionTitle,
-                isRemembered: isRemembered,
-              ),
-            )
+          ? () =>
+                unawaited(_closeWindow(window, presentation.actionTitle, owner))
           : () => unawaited(
               _closeUnboundSession(session!, presentation.actionTitle),
             ),
