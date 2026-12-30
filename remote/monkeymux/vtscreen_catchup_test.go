@@ -454,7 +454,7 @@ func TestCatchUpStopsWhereTheAppMayDiffer(t *testing.T) {
 		"\x9b1m", "\x9d0;name\x07", "\xff", "\xe6 ", "\xc0\xaf", "\xed\xa0\x80",
 		"\x1b]8;;https://example.com\x07notes\x1b[1K\x1b]8;;\x07", "\x1b]8;;https://example.com\x07\x1bM\x1b]8;;\x07",
 		"\x1b]8;;https://example.com\x07\x1b[?1049h\x1b]8;;\x07", "\x1b[4h\x1b]8;;https://example.com\x07notes\x1b]8;;\x07\x1b[4l",
-		"\x1b_Ga=T;AAAA\x1b\\", "\x1b]1337;File=inline=1:aGVsbG8=\x07", "\x1b]66;s=2;big\x07", "\x1b]8\x07",
+		"\U0010eeee", "\x1b_Ga=T;AAAA\x1b\\", "\x1b]1337;File=inline=1:aGVsbG8=\x07", "\x1b]66;s=2;big\x07", "\x1b]8\x07",
 	} {
 		screen := newTerminalScreen(20, 5)
 		screen.Write([]byte("notes\r\n" + sequence + "\x1b\\\x1b[0m\r\n"))

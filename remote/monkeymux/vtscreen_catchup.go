@@ -254,7 +254,7 @@ func (s *terminalScreen) closeLink() {
 	}
 	l.open = false
 	if s.insertMode {
-		s.stray()
+		s.trail.strayed = true
 	}
 	start, end := l.row*s.width+l.col, g.cursorRow*s.width+g.cursorCol
 	if end <= start {
@@ -439,7 +439,7 @@ func (s *terminalScreen) appendLastGlyph(out []byte) (_ []byte, ok bool) {
 	g := s.grid()
 	for r, row := range g.rows {
 		for c, cell := range row {
-			if cell.r != s.lastPrinted || cell.r == kittyPlaceholderRune || !plainVTGlyph(row, c) ||
+			if cell.r != s.lastPrinted || !plainVTGlyph(row, c) ||
 				g.pendingWrap && (r != g.cursorRow || c+int(cell.width) != s.width) {
 				continue
 			}

@@ -2285,6 +2285,9 @@ func (s *terminalScreen) trackKittyPlaceholder(r rune) {
 	if r != kittyPlaceholderRune {
 		return
 	}
+	// Which part of the image a cell shows depends on the cell that the program
+	// printed before it.
+	s.stray()
 	pending := vtKittyPlaceholder{valid: true, fg: s.attrs.fg, ul: s.attrs.ul}
 	// A run of placeholder cells with the same colours belongs to the same
 	// image, so the high byte carries over from the previous cell.
@@ -2613,7 +2616,7 @@ func (s *terminalScreen) switchScreen(toAlt bool, savedCursor bool) {
 	}
 	// The client keeps the scroll region and the character sets per screen.
 	if s.top != 0 || s.bottom != s.height-1 || s.g0Graphics || s.g1Graphics || s.shiftOut || s.links.open {
-		s.stray()
+		s.trail.strayed = true
 	}
 	from := s.grid()
 	s.altActive = toAlt
@@ -2894,7 +2897,7 @@ func (s *terminalScreen) applySGR(groups [][]int) {
 			// The client reads one that is incomplete or out of range in its
 			// own way.
 			if color.kind == vtColorDefault || len(group) > 6 || slices.Max(s.parser.values) > 255 {
-				s.stray()
+				s.trail.strayed = true
 			}
 			switch code {
 			case 38:
@@ -2917,7 +2920,7 @@ func (s *terminalScreen) applySGR(groups [][]int) {
 		case code >= 100 && code <= 107:
 			s.attrs.bg = vtColor{kind: vtColorIndexed, index: uint8(code - 100 + 8)}
 		default:
-			s.stray()
+			s.trail.strayed = true
 		}
 	}
 }
