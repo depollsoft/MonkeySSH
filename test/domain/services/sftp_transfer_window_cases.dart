@@ -298,6 +298,32 @@ void registerDomainServicesSftpTransferWindowTests() {
         });
       });
 
+      for (final (link, bytesPerSecond, delay, size) in [
+        ('a slow link', 128 * _kib, 25, 8 * _mib),
+        ('a distant server', _mib, 150, 32 * _mib),
+      ]) {
+        test('costs $link about a round trip after a single touch', () {
+          Duration time({required bool isTouched}) => fakeAsync((async) {
+            isUsed = false;
+            final server = _Server(
+              async,
+              bytesPerSecond: bytesPerSecond,
+              delay: Duration(milliseconds: delay),
+              size: size,
+              downloadsLeaveRoom: () => isUsed,
+            );
+            Timer(const Duration(seconds: 15), () => isUsed = isTouched);
+            Timer(const Duration(seconds: 16), () => isUsed = false);
+            return server.time(() => server.download('big'));
+          });
+
+          expect(
+            time(isTouched: true) - time(isTouched: false),
+            lessThan(Duration(milliseconds: delay * 2 + 100)),
+          );
+        });
+      }
+
       test('is enough when the app is used every few seconds', () {
         fakeAsync((async) {
           final server = _Server(
