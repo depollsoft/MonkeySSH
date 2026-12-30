@@ -1191,6 +1191,25 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
         });
       }
 
+      test(
+        'does not end the one that waits for the chat to catch up',
+        () async {
+          final sent = manager.prompt(key, const [AcpTextContent('one')]);
+          await _pump();
+          link().replays = true;
+          state('running');
+          state('idle');
+          await _pump();
+          link().replays = false;
+          taken();
+          await _pump();
+          expect(statusOf(key), AcpPromptStatus.streaming);
+          state('running');
+          state('idle');
+          expect((await sent).stopReason, AcpStopReason.endTurn);
+        },
+      );
+
       test('ends too when it was not sent from here', () async {
         state('running');
         await _pump();

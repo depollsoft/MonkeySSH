@@ -14327,7 +14327,7 @@ class _SessionController {
     if (notification.sessionId == _key.acpSessionId && isLive) {
       _observeLiveRootSteerUpdate(notification.update);
       if (notification.update case final AcpStateUpdate stateUpdate) {
-        _onLiveRootStateUpdate(stateUpdate);
+        _onLiveRootStateUpdate(stateUpdate, replayed: notification.isReplay);
       }
     }
     final hadAgentTurnBeforeObserve = _backgroundWork.state.agentTurn;
@@ -14457,7 +14457,7 @@ class _SessionController {
     }
   }
 
-  void _onLiveRootStateUpdate(AcpStateUpdate update) {
+  void _onLiveRootStateUpdate(AcpStateUpdate update, {required bool replayed}) {
     _liveRootExecutionState = update.state;
     final pending = _pendingV2Turn;
     final matchesPending =
@@ -14545,6 +14545,9 @@ class _SessionController {
           // that earlier work and must not complete the newly queued prompt
           // awaiting insertion.
           pending.sawPriorForegroundIdle = true;
+        } else if (replayed) {
+          // The agent had not taken the prompt yet. It can still wait here
+          // for the chat to catch up, so another turn ended.
         } else {
           // Genuine fast idle after our prompt left the client (and after any
           // prior foreground work already went idle). Buffer until the async
@@ -14563,7 +14566,7 @@ class _SessionController {
           // Earlier detached foreground work went idle before our steer prompt
           // started its own turn.
           pendingSteer.sawPriorForegroundIdle = true;
-        } else if (pendingSteer.sent) {
+        } else if (pendingSteer.sent && !replayed) {
           pendingSteer.bufferedFastIdleOutcome = outcome;
           return;
         }

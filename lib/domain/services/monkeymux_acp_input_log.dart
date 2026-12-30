@@ -264,21 +264,18 @@ final class MonkeyMuxAcpInputLog {
       final isPrompt = frame.prompt != null;
       // A prompt that was never written still waits for its first try, and
       // makes a turn of its own if another one began.
-      var isDropped = !isWaiting(frame.id!) || (frame.outdated && !isPrompt);
-      if (untaken) {
-        final stops = isPrompt || frame.method == _steerMethod
-            ? laterCancels[frame.sessionId]
-            : null;
-        // Nothing is left to stop, unless a turn ran before that prompt.
-        if (stops != null && isPrompt && !hasOpenTurn(frame.sessionId!)) {
-          dropped.addAll(stops);
-        }
-        isDropped =
-            isDropped ||
-            stops != null ||
-            frame.outdated ||
-            !maySendAgain(frame.id!);
+      final stops = isPrompt || frame.method == _steerMethod
+          ? laterCancels[frame.sessionId]
+          : null;
+      // Nothing is left to stop, unless a turn ran before that prompt.
+      if (stops != null && isPrompt && !hasOpenTurn(frame.sessionId!)) {
+        dropped.addAll(stops);
       }
+      final isDropped =
+          !isWaiting(frame.id!) ||
+          stops != null ||
+          (frame.outdated && (untaken || !isPrompt)) ||
+          (untaken && !maySendAgain(frame.id!));
       if (isDropped) {
         dropped.add(frame);
         droppedRequests.add(frame.id!);

@@ -1305,6 +1305,55 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         expect(bridge.got, [1]);
       });
 
+      /// Loses a request, so that input waits after the next reconnect, and
+      /// has [during] run while it does.
+      Future<void> whileCatchingUp(
+        _CountingBridge bridge,
+        Future<void> Function() during,
+      ) async {
+        bridge.losing = true;
+        bridge.connection.request('session/set_mode', id: 'mode').ignore();
+        await _settle();
+        bridge.silent = true;
+        await bridge.breakLink();
+        await during();
+        await _settle();
+        bridge.channels.last.send({'type': 'status', 'bridge': bridge._bridge});
+        await _settle();
+      }
+
+      test('a prompt typed and stopped while the chat catches up does not go '
+          'out', () async {
+        for (final otherTurnEnded in [false, true]) {
+          final bridge = await connected();
+          late Future<Object?> outcome;
+          await whileCatchingUp(bridge, () async {
+            outcome = bridge.prompt(1);
+            await bridge.cancel();
+            await _settle();
+            if (otherTurnEnded) bridge.output(state('idle'));
+          });
+          expect(bridge.got, ['session/set_mode']);
+          expect(_fate(await outcome), _neverArrived);
+          await bridge.close();
+        }
+      });
+
+      test('nor does input for a running turn, but one typed after the stop '
+          'does', () async {
+        final bridge = await connected();
+        unawaited(bridge.prompt(1));
+        await _settle();
+        late Future<Object?> steered;
+        await whileCatchingUp(bridge, () async {
+          steered = bridge.steer();
+          await bridge.cancel();
+          unawaited(bridge.prompt(2));
+        });
+        expect(bridge.got, [1, 'session/set_mode', 'session/cancel', 2]);
+        expect(_fate(await steered), _neverArrived);
+      });
+
       test('an answer goes out again only while its request is open', () async {
         for (final (ending, resent) in <(Map<String, Object?>?, bool)>[
           (null, true),
@@ -1350,6 +1399,27 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
           }
           await bridge.breakLink();
           expect(bridge.got, [if (resent) 'answer ask'], reason: '$ending');
+          await bridge.close();
+        }
+      });
+
+      test('a question from before a break can be answered during it and '
+          'after it', () async {
+        for (final during in [true, false]) {
+          final bridge = await connected();
+          final asked = bridge.connection.serverRequests.first;
+          bridge.output({
+            'id': 'ask',
+            'method': 'session/request_permission',
+            'params': <String, Object?>{},
+          });
+          final request = await asked;
+          Future<void> answer() => request.respond({'outcome': 'allow'});
+          await bridge.breakLink(during ? answer : null);
+          if (!during) await answer();
+          await _settle();
+          await bridge.breakLink();
+          expect(bridge.got, ['answer ask'], reason: 'during: $during');
           await bridge.close();
         }
       });
