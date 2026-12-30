@@ -309,11 +309,8 @@ final class _CountingBridge {
       )
       .then<Object?>((result) => result, onError: (Object error) => error);
 
-  Future<Object?> steer() => connection
-      .request(
-        '_session/steering',
-        params: {'sessionId': 'chat', 'prompt': <Object?>[]},
-      )
+  Future<Object?> steer({String method = '_session/steering'}) => connection
+      .request(method, params: {'sessionId': 'chat', 'prompt': <Object?>[]})
       .then<Object?>((result) => result, onError: (Object error) => error);
 
   Future<void> cancel({String session = 'chat'}) =>
@@ -1182,6 +1179,30 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         expect(bridge.got, isEmpty);
       });
 
+      test('input for a turn or a rewind typed during the break does not go '
+          "into another device's turn", () async {
+        final bridge = await connected();
+        bridge
+          ..losing = true
+          ..replay = (channel) => bridge.output({
+            'method': 'monkeyssh/peer/prompt',
+            'params': {'sessionId': 'chat', 'requestId': 9},
+          }, to: channel);
+        unawaited(bridge.prompt(1, session: 'other'));
+        await _settle();
+        final outcomes = <Future<Object?>>[];
+        await bridge.breakLink(() {
+          outcomes
+            ..add(bridge.steer())
+            ..add(bridge.steer(method: 'session/rewind'))
+            ..add(bridge.prompt(2));
+        });
+        expect(_fate(await outcomes[0]), _neverArrived);
+        expect(_fate(await outcomes[1]), _neverArrived);
+        // This one waits for its turn at the agent.
+        expect(bridge.got, [1, 2]);
+      });
+
       test('nor does one from during the break', () async {
         final bridge = await connected();
         bridge.losing = true;
@@ -1385,6 +1406,34 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         });
         expect(_fate(await lost), _maybeArrived);
         expect(await running, {'stopReason': 'end_turn'});
+        expect(bridge.got, [1]);
+      });
+
+      test('one that nobody knows of ends once the turn before it does, '
+          'which can be without an answer', () async {
+        final bridge = await connected(givesCount: false);
+        final running = bridge.prompt(1);
+        await _settle();
+        // As an agent of ACP v2 does.
+        bridge
+          ..turns.add('chat')
+          ..output({
+            'id': 1,
+            'result': {'messageId': 'm1'},
+          });
+        await running;
+        bridge.losing = true;
+        final lost = bridge.prompt(2);
+        await _settle();
+        await bridge.breakLink();
+        await _settle();
+        bridge
+          ..turns.clear()
+          ..output(state('idle'));
+        expect(
+          _fate(await lost.timeout(const Duration(seconds: 5))),
+          _maybeArrived,
+        );
         expect(bridge.got, [1]);
       });
 

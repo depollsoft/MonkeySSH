@@ -4254,10 +4254,12 @@ final class MonkeyMuxAcpTransport
   /// cannot inherit the delivery of the turn before it.
   void _forgetAnsweredPrompt(Map<Object?, Object?> data) {
     final id = data['id'];
-    if (id == null || data.containsKey('method')) return;
-    _sentPrompts.remove(id);
+    final isAnswer = id != null && !data.containsKey('method');
+    if (isAnswer) _sentPrompts.remove(id);
     // That turn may be why the bridge was busy when last asked.
-    if (_hasPromptOfUnknownFate) _sendStatusRequest();
+    if (_hasPromptOfUnknownFate && (isAnswer || isAcpIdleUpdate(data))) {
+      _sendStatusRequest();
+    }
   }
 
   /// Tells the input that may have to be sent again what [data] changes.

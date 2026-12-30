@@ -8,6 +8,15 @@ const _promptMethod = 'session/prompt';
 const _steerMethod = '_session/steering';
 const _cancelMethod = 'session/cancel';
 
+/// Whether [message] says that a turn is over whose prompt was answered as soon
+/// as the agent had it.
+bool isAcpIdleUpdate(Map<Object?, Object?> message) =>
+    message['method'] == 'session/update' &&
+    switch (message['params']) {
+      {'update': {'sessionUpdate': 'state_update', 'state': 'idle'}} => true,
+      _ => false,
+    };
+
 /// One input frame for a MonkeyMux bridge, with what its message is about.
 final class MonkeyMuxAcpInputFrame {
   /// Creates a frame encoded as [bytes] or as [text], for [message].
@@ -195,10 +204,7 @@ final class MonkeyMuxAcpInputLog {
           );
         }
       case 'session/update':
-        // The end of a turn whose prompt was answered as soon as it was taken.
-        if (params case {
-          'update': {'sessionUpdate': 'state_update', 'state': 'idle'},
-        }) {
+        if (isAcpIdleUpdate(message)) {
           outdate((frame) => frame.isCancel && frame.sessionId == session);
         }
       case kAcpPeerPromptMethod:
@@ -255,10 +261,11 @@ final class MonkeyMuxAcpInputLog {
         if (frame.outdated) dropped.add(frame);
         continue;
       }
-      // One that was never written still waits for its first try.
-      var isDropped = !isWaiting(frame.id!);
+      final isPrompt = frame.prompt != null;
+      // A prompt that was never written still waits for its first try, and
+      // makes a turn of its own if another one began.
+      var isDropped = !isWaiting(frame.id!) || (frame.outdated && !isPrompt);
       if (untaken) {
-        final isPrompt = frame.prompt != null;
         final stops = isPrompt || frame.method == _steerMethod
             ? laterCancels[frame.sessionId]
             : null;
