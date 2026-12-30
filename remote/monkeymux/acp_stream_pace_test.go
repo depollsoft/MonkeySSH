@@ -162,6 +162,33 @@ func stubAcpPrompts(t *testing.T, session string) *atomic.Pointer[[]string] {
 	return &refs
 }
 
+// A client that shortens either pace gets what waits.
+func TestAcpStreamPaceThatGetsShorterSendsWhatWaits(t *testing.T) {
+	for _, shorter := range []controlMessage{
+		{Type: "acp_stream_pace"},
+		{Type: "acp_stream_pace", PaceMs: 5_000, PromptPaceMs: 120_000},
+		{Type: "acp_stream_pace", PaceMs: 10_000, PromptPaceMs: 60_000},
+		{Type: "acp_stream_pace", PaceMs: 10_000},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			stubAcpPrompts(t, "s")
+			h := newAcpStreamTestHarness(t)
+			h.write(controlMessage{Type: "acp_stream_pace", PaceMs: 10_000, PromptPaceMs: 120_000})
+			bridge := h.open("s1")
+			h.fromBridge(bridge, testAcpChunkLine)
+			h.read()
+			time.Sleep(2 * promptsAnswerTime)
+			h.fromBridge(bridge, testAcpChunkLine)
+			synctest.Wait()
+			sent := time.Now()
+			h.write(shorter)
+			if response := h.read(); response.Data != testAcpChunkLine || time.Since(sent) != 0 {
+				t.Errorf("with %d and %d ms the frame %q came after %v, want the update at once", shorter.PaceMs, shorter.PromptPaceMs, response.Data, time.Since(sent))
+			}
+		})
+	}
+}
+
 // A stream can end while lines have waited for so long that they are to say so.
 func TestAcpStreamPaceEndsWithLinesThatWaited(t *testing.T) {
 	for name, end := range map[string]func(h *acpStreamTestHarness, bridge net.Conn){

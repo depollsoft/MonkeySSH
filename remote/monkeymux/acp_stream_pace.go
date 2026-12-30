@@ -269,7 +269,7 @@ func (s *acpControlStream) askForPromptsLocked() {
 
 func (s *acpControlStream) setPace(interval, promptInterval time.Duration) {
 	s.mu.Lock()
-	shorter := interval < s.pace.interval
+	shorter := interval < s.pace.interval || promptInterval < s.pace.promptInterval
 	s.pace.interval, s.pace.promptInterval = interval, promptInterval
 	s.pace.forgetPrompts()
 	s.askForPromptsLocked()
