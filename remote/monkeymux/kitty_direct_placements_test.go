@@ -94,8 +94,7 @@ func selectWindowReplayReads(t *testing.T, window *muxWindow, stream, redraw str
 
 // TestForegroundReplayPlacesDirectKittyImagesAgain covers a program that
 // placed an image at a cell and never redraws: the frame painted from the
-// screen model places it again on that cell, after its image and the rows,
-// and before the cursor and modes are restored.
+// screen model comes first, and then the image, placed again on that cell.
 func TestForegroundReplayPlacesDirectKittyImagesAgain(t *testing.T) {
 	window := &muxWindow{id: "@2", index: 1, agentTool: "copilot", lastActivity: time.Now()}
 	got := selectWindowReplay(t, window, kittyRelativeDemoStream(), "")
@@ -110,7 +109,7 @@ func TestForegroundReplayPlacesDirectKittyImagesAgain(t *testing.T) {
 	case frame < 0 || image < 0 || clear < 0 || rows < 0 || placed < 0 || saved < 0:
 		t.Fatalf("replay is missing a part (frame %d, image %d, clear %d, rows %d, placement %d, saved cursor %d): %q",
 			frame, image, clear, rows, placed, saved, got)
-	case !(clear < image && image < frame && frame < rows && rows < placed && placed < saved):
+	case !(clear < frame && frame < rows && rows < saved && saved < image && image < placed):
 		t.Fatalf("replay parts out of order (clear %d, image %d, frame %d, rows %d, placement %d, saved cursor %d): %q",
 			clear, image, frame, rows, placed, saved, got)
 	}
@@ -166,7 +165,7 @@ func TestForegroundReplayPlacesImagesOnBothScreens(t *testing.T) {
 	altRows := strings.Index(got, "alternate")
 	altPlaced := strings.Index(got, "\x1b[7;9H\x1b_Ga=p,i=6,p=2,C=1,q=2\x1b\\")
 	if mainPlaced < 0 || altPlaced < 0 ||
-		!(mainPlaced < enter && enter < altImage && altImage < altRows && altRows < altPlaced) {
+		!(mainPlaced < enter && enter < altRows && altRows < altImage && altImage < altPlaced) {
 		t.Fatalf("placements out of place (main %d, 1049h %d, alt image %d, alt rows %d, alt %d): %q",
 			mainPlaced, enter, altImage, altRows, altPlaced, got)
 	}
