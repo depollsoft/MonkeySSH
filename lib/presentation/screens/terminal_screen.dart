@@ -1590,6 +1590,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// was away. What was on screen then stays there meanwhile.
   bool _isAutomaticReconnect = false;
 
+  /// Whether the window bar was there, so that its space stays free until then.
+  /// The text would move otherwise.
+  bool _keepsBarSpace = false;
+
+  bool _hasBarSpace(SshConnectionState connectionState) =>
+      _showTmuxBar &&
+      (_isConnecting && _keepsBarSpace ||
+          _isTmuxActive && connectionState == SshConnectionState.connected);
+
   /// The chat or the terminal that is on screen, if one of them is.
   AcpSessionKey? _shownChat;
   Terminal? _shownTerminal;
@@ -10144,10 +10153,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ThemeData theme,
     SshConnectionState connectionState,
   ) {
-    final showTmux =
-        _isTmuxActive &&
-        _showTmuxBar &&
-        connectionState == SshConnectionState.connected;
+    final showTmux = _hasBarSpace(connectionState);
     final configuredMuxExpected = _reserveMuxChromeBeforeActivation;
 
     return LayoutBuilder(
@@ -10199,12 +10205,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           );
         }
 
-        final keepsBarSpace =
-            configuredMuxExpected &&
-            _isConnecting &&
-            _isAutomaticReconnect &&
-            expectedTmuxBarPlacement == TmuxBarPlacement.bottomOverlay;
-        final targetBottomPadding = showTmux || keepsBarSpace
+        final targetBottomPadding = showTmux
             ? _TmuxExpandableBar.handleHeight + tmuxBarSafeInsets.bottom
             : 0.0;
         final terminalContent = Positioned.fill(
@@ -10218,7 +10219,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                       terminalTheme,
                       isMobile,
                       connectionState,
-                      hostsActivityInBottomBar: showTmux || keepsBarSpace,
+                      hostsActivityInBottomBar: showTmux,
                     ),
                     applyBottomSafeArea: targetBottomPadding <= 0,
                   ),
@@ -15511,6 +15512,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _clearOwnedTerminalCallbacks(dropHeldInput: true);
     _pathVerifier.disposeTerminalPathVerificationSftp();
     _sessionController.clearObservedSession(session: session);
+    _keepsBarSpace = _isTmuxActive;
     _clearTmuxState();
     _detectedSensitiveKeyboardPrompt = false;
   }
@@ -15724,8 +15726,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     _pendingShareReconnect = handoff?.reconnect;
-    // A share stands for what it was opened for, and only while it lasts.
-    _isAutomaticReconnect = !showProgressDialog && widget.shareId == null;
+    // A share or a link stands for what it was opened for.
+    _isAutomaticReconnect =
+        !showProgressDialog &&
+        widget.shareId == null &&
+        !widget.openedFromShare &&
+        !widget.openedFromLink;
     final generation = ++_connectGeneration;
     bool current() =>
         mounted && !_connectionCancelled && generation == _connectGeneration;
@@ -15737,11 +15743,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _nativeAcpWindowRequestGeneration++;
     _nativeAcpLaunchGeneration++;
     _cancelNativeAcpWindowOpen(abandon: true);
-    // The window bar comes back as well. Without its space the text would move.
-    _reserveMuxChromeBeforeActivation =
-        _isAutomaticReconnect &&
-        _showTmuxBar &&
-        _monkeyMuxReconnectSessionName != null;
+    _keepsBarSpace = _isAutomaticReconnect && (_isTmuxActive || _keepsBarSpace);
     if (mounted) {
       setState(() {
         _clearTmuxState();
@@ -16755,10 +16757,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ),
     );
     final showsMuxNavigatorPage =
-        _isTmuxActive &&
-        _showTmuxBar &&
-        connectionState == SshConnectionState.connected &&
-        !showsDisconnectedOverlay;
+        _hasBarSpace(connectionState) && !showsDisconnectedOverlay;
     final terminalFoldLayout = resolveTerminalFoldLayout(
       displayFold,
       showsMuxNavigator: showsMuxNavigatorPage,

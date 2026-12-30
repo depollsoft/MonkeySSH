@@ -7290,6 +7290,7 @@ void registerTerminalScreenTests({
       bool appShortcuts = false,
       SystemVerticalBar? verticalBar,
       ThemeData? theme,
+      ActiveSessionsNotifier? activeSessions,
     }) async {
       const tmuxSessionName = 'work';
       const windows = <TmuxWindow>[
@@ -7374,6 +7375,7 @@ void registerTerminalScreenTests({
                 agentSessionDiscoveryServiceOverride,
               ),
           ],
+          activeSessions: activeSessions,
           initialTmuxSessionName: tmuxSessionName,
           appShortcuts: appShortcuts,
           verticalBar: verticalBar,
@@ -29437,6 +29439,7 @@ void registerTerminalScreenTests({
           WidgetTester tester, {
           Completer<void>? connectCompleter,
           SshSession? reconnectSession,
+          Future<void> Function(ActiveSessionsNotifier sessions)? pump,
         }) async {
           // One made in setUp belongs to the real clock, so completing it would
           // not reach the session while the test pumps.
@@ -29451,7 +29454,8 @@ void registerTerminalScreenTests({
               reconnectSession.connectionId,
             );
           }
-          await pumpScreen(tester, activeSessions: sessions);
+          await (pump?.call(sessions) ??
+              pumpScreen(tester, activeSessions: sessions));
           await _settle(tester);
           sessions
             ..connectForceNewValues.clear()
@@ -29584,6 +29588,47 @@ void registerTerminalScreenTests({
           expect(shapes, [(landscape.columns, landscape.rows)]);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+        for (final (device, size) in [
+          ('phone', const Size(390, 844)),
+          ('tablet', const Size(1200, 800)),
+        ]) {
+          testWidgets('keeps the text in place beside tmux on a $device', (
+            tester,
+          ) async {
+            tester.view
+              ..devicePixelRatio = 1
+              ..physicalSize = size;
+            addTearDown(tester.view.reset);
+            final tmuxService = _MockTmuxService();
+            when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
+            final sessions = await comeBack(
+              tester,
+              connectCompleter: Completer<void>(),
+              pump: (sessions) =>
+                  pumpTmuxScreen(tester, tmuxService, activeSessions: sessions),
+            );
+            expect(
+              find.byKey(const ValueKey('tmux-handle-bar')),
+              findsOneWidget,
+            );
+            final place = tester.getRect(find.byType(MonkeyTerminalView));
+            await sessions.handleUnexpectedDisconnect(
+              session.connectionId,
+              message: 'Connection became unresponsive. Reconnect to continue.',
+            );
+            for (var frame = 0; frame < 20; frame++) {
+              await tester.pump(const Duration(milliseconds: 16));
+              expect(
+                tester.getRect(find.byType(MonkeyTerminalView)),
+                place,
+                reason: 'frame $frame',
+              );
+            }
+            expect(find.text('reconnecting…'), findsOneWidget);
+            expect(find.byKey(const ValueKey('tmux-handle-bar')), findsNothing);
+          }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+        }
+
         testWidgets('tells a screen reader once that it reconnects', (
           tester,
         ) async {
@@ -29652,6 +29697,28 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(find.text('reconnecting…'), findsNothing);
           expect(tester.testTextInput.isVisible, isFalse);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('shows the page again when a link opened it', (
+          tester,
+        ) async {
+          final sessions = await comeBack(
+            tester,
+            connectCompleter: Completer<void>(),
+            pump: (sessions) => pumpScreen(
+              tester,
+              activeSessions: sessions,
+              openedFromLink: true,
+            ),
+          );
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, [true]);
+          expect(find.text('connecting…'), findsOneWidget);
+          expect(find.byType(MonkeyTerminalView), findsNothing);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
         testWidgets('is brought back by hand as before', (tester) async {
@@ -29816,9 +29883,7 @@ void registerTerminalScreenTests({
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
       });
 
-      testWidgets('reloads the active native chat after reconnecting', (
-        tester,
-      ) async {
+      Future<void> reloadsChatAfterReconnecting(WidgetTester tester) async {
         final settingsService = SettingsService(db);
         final presetService = AgentLaunchPresetService(settingsService);
         final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
@@ -30086,7 +30151,33 @@ void registerTerminalScreenTests({
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
-      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }
+
+      for (final (device, size, fold) in [
+        ('phone', const Size(390, 844), null),
+        ('tablet', const Size(1200, 800), null),
+        ('foldable', const Size(951, 669), const Rect.fromLTWH(475, 0, 0, 669)),
+      ]) {
+        testWidgets(
+          'reloads the active native chat after reconnecting on a $device',
+          (tester) async {
+            tester.view
+              ..devicePixelRatio = 1
+              ..physicalSize = size
+              ..displayFeatures = [
+                if (fold != null)
+                  DisplayFeature(
+                    bounds: fold,
+                    type: DisplayFeatureType.fold,
+                    state: DisplayFeatureState.postureHalfOpened,
+                  ),
+              ];
+            addTearDown(tester.view.reset);
+            await reloadsChatAfterReconnecting(tester);
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+      }
 
       testWidgets(
         'reconnect reloads inline approvals after a synced endpoint change',
