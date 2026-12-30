@@ -190,11 +190,16 @@ class FakeAcpSessionManager extends AcpSessionManager {
   AcpSessionManagerState _current;
   List<AcpRecentSessionRef> recents;
 
-  /// Chats this device saved, which [showSavedChat] adds to the sessions.
+  /// Chats this device saved, which [showSavedChat] adds to the sessions once
+  /// [loadSavedChats] has read them.
   final List<AcpSessionState> savedChats = <AcpSessionState>[];
 
   /// Hosts [loadSavedChats] was called for.
   final List<int> savedChatLoads = <int>[];
+
+  /// Holds [loadSavedChats] after the first chat.
+  Completer<void>? otherSavedChats;
+  bool _savedChatsRead = false;
   AcpSessionKey? lastSelected;
   final StreamController<AcpSessionManagerState> _emitter =
       StreamController<AcpSessionManagerState>.broadcast();
@@ -508,20 +513,31 @@ class FakeAcpSessionManager extends AcpSessionManager {
   }
 
   @override
-  Future<void> loadSavedChats(int hostId) async => savedChatLoads.add(hostId);
+  Future<void> loadSavedChats(
+    int hostId, {
+    String? firstBridgeId,
+    void Function()? onRead,
+  }) async {
+    savedChatLoads.add(hostId);
+    await Future<void>.value();
+    _savedChatsRead = true;
+    onRead?.call();
+    await otherSavedChats?.future;
+  }
 
   @override
   AcpSessionState? showSavedChat({
     required int hostId,
-    required String providerId,
+    required String? providerId,
     required String bridgeId,
     required bool Function(String acpSessionId) matches,
   }) {
     final saved = savedChats
         .where(
           (chat) =>
+              _savedChatsRead &&
               chat.key.hostId == hostId &&
-              chat.key.providerId == providerId &&
+              (providerId == null || chat.key.providerId == providerId) &&
               chat.key.bridgeId == bridgeId &&
               matches(chat.key.acpSessionId),
         )
