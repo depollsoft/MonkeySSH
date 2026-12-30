@@ -448,7 +448,10 @@ void registerDomainServicesMonkeymuxControlPauseTests() {
       await host.pass(_seconds * 20);
       // Something arrived since the command went out: the channel works.
       host.send({'type': 'window_list', 'status': 'ok', 'windows': <Object>[]});
-      await host.pass(_seconds * 10);
+      await host.pass(_seconds);
+      // The service notes both moments on the real clock.
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await host.pass(_seconds * 9);
       expect(command.error, isA<TimeoutException>());
       verifyNever(host.channels.single.session.close);
     });
