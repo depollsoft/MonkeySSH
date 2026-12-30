@@ -1593,7 +1593,7 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
 });
 
 /// Why agents wait in the workspaces open on [connectionIds], one reason for
-/// each window, most urgent first.
+/// each window or chat, most urgent first.
 ///
 /// Watching this starts [connectionBridgeMetadataProvider] polling.
 List<AttentionReason> watchWaitingWindows(
@@ -1602,40 +1602,58 @@ List<AttentionReason> watchWaitingWindows(
 ) {
   final ids = connectionIds.toSet();
   final sessions = ref.read(activeSessionsProvider.notifier);
+  (int, String, String)? workspaceOf(int? id, String? name) {
+    final connection = id == null ? null : sessions.getActiveConnection(id);
+    final workspace = name?.trim() ?? '';
+    return connection == null || workspace.isEmpty
+        ? null
+        : (connection.hostId, connection.endpointKey, workspace);
+  }
+
+  // The list credits a workspace to its newest attachment, which can belong
+  // to another project, so match the workspace instead of the connection.
   final secondary = ref.watch(secondaryMuxAttachmentsProvider);
-  final chats = <(int, String, String)>{};
-  // Attachments of one workspace share its windows, so ask only the newest.
-  for (final id in ids.difference(secondary)) {
+  final workspaces = <(int, String, String), (SshSession, String)>{};
+  for (final id in ids) {
     final state = ref.watch(activeSessionsProvider.select((s) => s[id]));
     if (state != SshConnectionState.connected) continue;
     final session = sessions.getSession(id);
     if (session == null || session.isClosing) continue;
-    final (backend, workspace, _) = ref.watch(_terminalSource(session));
-    if (backend != RemoteMuxBackend.monkeyMux ||
-        workspace == null ||
-        workspace.isEmpty) {
-      continue;
-    }
-    final attention = ref
-        .watch(_workspaceAttention((session, workspace)))
-        .asData
-        ?.value;
-    if (attention == null) continue;
-    for (final (bridge, provider) in attention.nativeBridges) {
-      chats.add((session.hostId, bridge, provider));
+    final (backend, name, _) = ref.watch(_terminalSource(session));
+    final workspace = workspaceOf(id, name);
+    if (backend != RemoteMuxBackend.monkeyMux || workspace == null) continue;
+    if (!secondary.contains(id) || !workspaces.containsKey(workspace)) {
+      workspaces[workspace] = (session, name!);
     }
   }
+  final chats = <(int, String, String)>{
+    for (final source in workspaces.values)
+      for (final (bridge, provider)
+          in ref
+                  .watch(_workspaceAttention(source))
+                  .asData
+                  ?.value
+                  .nativeBridges ??
+              const <(String, String)>{})
+        (source.$1.hostId, bridge, provider),
+  };
   final reasons = <Object, AttentionReason>{};
   for (final item in ref.watch(waitingOnYouProvider).items) {
-    final window = switch (item) {
-      WaitingTerminal(:final target) =>
-        ids.contains(target.connectionId) ? target : null,
-      WaitingOnYouItem(:final key) =>
-        chats.contains((key.hostId, key.bridgeId, key.providerId))
-            ? (key.hostId, key.bridgeId, key.providerId)
-            : null,
+    final (Object row, isHere) = switch (item) {
+      WaitingTerminal(:final target) => (
+        target,
+        target.tmuxSessionName == null
+            ? ids.contains(target.connectionId)
+            : workspaces.containsKey(
+                workspaceOf(target.connectionId, target.tmuxSessionName),
+              ),
+      ),
+      WaitingOnYouItem(:final key) => (
+        key,
+        chats.contains((key.hostId, key.bridgeId, key.providerId)),
+      ),
     };
-    if (window != null) reasons.putIfAbsent(window, () => item.reason);
+    if (isHere) reasons.putIfAbsent(row, () => item.reason);
   }
   return [...reasons.values];
 }

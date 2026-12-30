@@ -289,6 +289,17 @@ Map<String, List<String>> _shape(List<ProjectGroup> groups) => {
 TmuxWindow _window(int index, String name) =>
     TmuxWindow(id: '@$index', index: index, name: name, isActive: index == 0);
 
+TmuxWindow _blocked(int index) => TmuxWindow(
+  id: '@$index',
+  index: index,
+  name: 'agent $index',
+  isActive: false,
+  programStatus: const TerminalProgramStatus(
+    state: TerminalProgramState.blocked,
+    kind: TerminalProgramBlockedKind.permission,
+  ),
+);
+
 void registerHomeProjectsCases() {
   group('groupByProject', () {
     test('groups by name without case and puts open projects first', () {
@@ -894,6 +905,32 @@ void registerHomeProjectsCases() {
         expect(find.text('agent'), findsOneWidget);
         await tester.pumpWidget(const SizedBox());
       });
+
+      testWidgets('a newer $shellProject shell in the workspace keeps its '
+          'waiting count', (tester) async {
+        await pump(
+          tester,
+          collapsed: ['app', 'docs'],
+          live: [
+            LiveProject(1, 'app', [_blocked(0)]),
+            LiveProject(
+              1,
+              'app',
+              [_blocked(0)],
+              assigned: null,
+              openedAs: shellProject,
+            ),
+          ],
+        );
+        expect(
+          find.descendant(
+            of: find.widgetWithText(InkWell, 'app'),
+            matching: find.byKey(const ValueKey('connection-attention-count')),
+          ),
+          findsOneWidget,
+        );
+        await tester.pumpWidget(const SizedBox());
+      });
     }
 
     testWidgets('Resume skips a terminal that switched under the menu', (
@@ -1160,65 +1197,60 @@ void registerHomeProjectsCases() {
     testWidgets('a collapsed project counts the windows that wait', (
       tester,
     ) async {
-      TmuxWindow blocked(int index) => TmuxWindow(
-        id: '@$index',
-        index: index,
-        name: 'agent $index',
-        isActive: false,
-        programStatus: const TerminalProgramStatus(
-          state: TerminalProgramState.blocked,
-          kind: TerminalProgramBlockedKind.permission,
-        ),
-      );
-      final key = AcpSessionKey.of(
+      AcpSessionKey chat(String session) => AcpSessionKey.of(
         hostId: 1,
         providerId: 'builtin:claude-code',
         bridgeId: 'bridge-app',
-        acpSessionId: 'session-app',
+        acpSessionId: session,
       );
       await pump(
         tester,
         collapsed: ['app', 'docs'],
         live: [
           LiveProject(1, 'app', [
-            blocked(0),
+            _blocked(0),
             TmuxWindow(
               id: '@1',
               index: 1,
               name: 'chat',
               isActive: true,
-              nativeAcpBridgeId: key.bridgeId,
-              nativeAcpProviderId: key.providerId,
+              nativeAcpBridgeId: chat('main').bridgeId,
+              nativeAcpProviderId: chat('main').providerId,
             ),
           ]),
           LiveProject(1, 'docs', [_window(0, 'shell')]),
         ],
         chats: [
-          fakeAcpSession(
-            key: key,
-            title: 'Ship it',
-            // Two requests in one window count once.
-            pendingPermissions: [
-              for (final request in ['r1', 'r2'])
-                AcpPendingPermission(
-                  requestKey: request,
-                  sessionId: 'session-app',
-                  toolCallId: request,
-                  options: const [],
-                  requestedAt: DateTime(2026),
-                ),
-            ],
-          ),
+          // Forks share a bridge but have a row each. Two requests in one
+          // chat count once.
+          for (final (session, requests) in [
+            ('main', ['r1', 'r2']),
+            ('fork', ['r3']),
+          ])
+            fakeAcpSession(
+              key: chat(session),
+              title: 'Ship it',
+              pendingPermissions: [
+                for (final request in requests)
+                  AcpPendingPermission(
+                    requestKey: request,
+                    sessionId: session,
+                    toolCallId: request,
+                    options: const [],
+                    requestedAt: DateTime(2026),
+                  ),
+              ],
+            ),
         ],
       );
       final count = find.byKey(const ValueKey('connection-attention-count'));
       expect(count, findsOneWidget);
-      expect(find.descendant(of: count, matching: find.text('2')), findsOne);
+      expect(find.descendant(of: count, matching: find.text('3')), findsOne);
       expect(
         tester.getCenter(count).dy,
         closeTo(tester.getCenter(find.text('app')).dy, 2),
       );
-      expect(find.bySemanticsLabel(RegExp('2 windows need')), findsOne);
+      expect(find.bySemanticsLabel(RegExp('3 windows need')), findsOne);
 
       // It stays while a menu covers the page.
       await tester.longPress(find.text('Router'));
@@ -1320,6 +1352,84 @@ void registerHomeProjectsCases() {
       await tester.pumpAndSettle();
       expect(position.pixels, pixels);
       expect(top('delta'), closeTo(viewport + 49, 1));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('collapsing the last project keeps its header in place', (
+      tester,
+    ) async {
+      const names = ['alpha', 'omega'];
+      await pump(
+        tester,
+        size: const Size(390, 500),
+        hosts: [
+          projectHost(
+            1,
+            'Studio',
+            projects: [for (final name in names) project(name)],
+          ),
+        ],
+        live: [
+          for (final name in names)
+            LiveProject(1, name, [
+              for (var i = 0; i < 6; i++) _window(i, '$name $i'),
+            ]),
+        ],
+      );
+      final position = tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: find.byType(CustomScrollView),
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position;
+      final header = find.widgetWithText(InkWell, 'omega');
+      double top() => tester.getTopLeft(header).dy;
+      final viewport = tester.getTopLeft(find.byType(CustomScrollView)).dy;
+      position.jumpTo(position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      final full = position.maxScrollExtent;
+      expect(top(), closeTo(viewport, 0.01));
+      expect(tester.getTopLeft(find.text('omega 0')).dy, lessThan(viewport));
+
+      await tester.tap(header);
+      await tester.pumpAndSettle();
+      expect(top(), closeTo(viewport, 0.01));
+      // The space that holds it there never scrolls further.
+      expect(position.maxScrollExtent, closeTo(position.pixels, 0.01));
+
+      // Scrolling back uses the space up, and the rows follow the finger.
+      position.jumpTo(position.pixels - 100);
+      await tester.pumpAndSettle();
+      expect(top(), closeTo(viewport + 100, 0.01));
+      expect(position.maxScrollExtent, closeTo(position.pixels, 0.01));
+
+      // It holds a header in the middle of the screen as well.
+      await tester.tap(header);
+      await tester.pumpAndSettle();
+      expect(position.maxScrollExtent, closeTo(full, 0.01));
+      await tester.tap(header);
+      await tester.pumpAndSettle();
+      expect(top(), closeTo(viewport + 100, 0.01));
+      position.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(position.maxScrollExtent, lessThan(position.viewportDimension));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a long host name leaves room for the project on a wide '
+        'screen', (tester) async {
+      await pump(
+        tester,
+        size: const Size(2560, 900),
+        hosts: [
+          projectHost(1, 'studio-' * 30, projects: [project('app')]),
+        ],
+        collapsed: ['app'],
+      );
+      expect(tester.takeException(), isNull);
+      expect(tester.getSize(find.text('app')).width, greaterThan(300));
       await tester.pumpWidget(const SizedBox());
     });
 

@@ -6,12 +6,13 @@ const _projectIconSize = 20.0;
 const _projectInset = 18.0;
 const _projectSpine = _projectInset + _projectIconSize / 2;
 const _projectTextGap = 12.0;
+const _projectsFooter = 24.0;
 
 /// Hosts and connections arranged by project, then host, then window.
 ///
 /// Pinned projects come first, then open ones. They hold their place while
 /// agents work. Only pinning, opening or closing a project moves it.
-class _ProjectsView extends ConsumerWidget {
+class _ProjectsView extends ConsumerStatefulWidget {
   const _ProjectsView({
     required this.hosts,
     required this.query,
@@ -25,7 +26,30 @@ class _ProjectsView extends ConsumerWidget {
   final Widget header;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_ProjectsView> createState() => _ProjectsViewState();
+}
+
+class _ProjectsViewState extends ConsumerState<_ProjectsView> {
+  /// Most space that may stay below the list after a project collapses.
+  double _heldSpace = 0;
+
+  /// Collapses the project of [header] without moving that header.
+  ///
+  /// Rows that scrolled under it go away, so the list scrolls back to the
+  /// start of the project. Near the end, space below stands in for the rows.
+  void _holdPlace(BuildContext header) {
+    _heldSpace = double.infinity;
+    final sliver = header
+        .findAncestorRenderObjectOfType<RenderSliverMainAxisGroup>();
+    if (sliver == null) return;
+    final position = Scrollable.of(header).position;
+    final start = sliver.constraints.precedingScrollExtent;
+    if (position.pixels > start) position.jumpTo(start);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final _ProjectsView(:hosts, :query, :header) = widget;
     final sessions = ref.read(activeSessionsProvider.notifier);
     final overview = groupByProject(
       hosts: hosts,
@@ -64,7 +88,7 @@ class _ProjectsView extends ConsumerWidget {
     _ProjectHeader headerOf(ProjectGroup group) => _ProjectHeader(
       group: group,
       isCollapsed: isCollapsed(group),
-      canCollapse: query.isEmpty,
+      onCollapse: query.isEmpty ? _holdPlace : null,
     );
     Widget openProject(ProjectGroup group) => SliverMainAxisGroup(
       key: ValueKey('project-${group.key}'),
@@ -148,7 +172,18 @@ class _ProjectsView extends ConsumerWidget {
             ],
           ),
         ],
-        const SliverToBoxAdapter(child: SizedBox(height: 24)),
+        SliverLayoutBuilder(
+          builder: (context, constraints) {
+            // Only what is on screen is needed, and scrolling back uses it up.
+            _heldSpace = min(
+              _heldSpace,
+              constraints.scrollOffset + constraints.remainingPaintExtent,
+            );
+            return SliverToBoxAdapter(
+              child: SizedBox(height: max(_projectsFooter, _heldSpace)),
+            );
+          },
+        ),
       ],
     );
   }
@@ -192,15 +227,18 @@ class _ProjectHeader extends ConsumerWidget {
   const _ProjectHeader({
     required this.group,
     required this.isCollapsed,
-    required this.canCollapse,
+    required this.onCollapse,
   });
 
   final ProjectGroup group;
   final bool isCollapsed;
-  final bool canCollapse;
+
+  /// Called with the header's context just before it collapses. Null while
+  /// the project has to stay open.
+  final void Function(BuildContext header)? onCollapse;
 
   void _toggle(BuildContext context, WidgetRef ref) {
-    if (!isCollapsed) _holdPlace(context);
+    if (!isCollapsed) onCollapse?.call(context);
     unawaited(
       ref
           .read(homeCollapsedProjectsNotifierProvider.notifier)
@@ -208,18 +246,9 @@ class _ProjectHeader extends ConsumerWidget {
     );
   }
 
-  /// Keeps the header where it is when rows that scrolled under it go away.
-  void _holdPlace(BuildContext context) {
-    final sliver = context
-        .findAncestorRenderObjectOfType<RenderSliverMainAxisGroup>();
-    if (sliver == null) return;
-    final position = Scrollable.of(context).position;
-    final start = sliver.constraints.precedingScrollExtent;
-    if (position.pixels > start) position.jumpTo(start);
-  }
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final canCollapse = onCollapse != null;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     // One host can save names that differ only by case.
@@ -229,7 +258,7 @@ class _ProjectHeader extends ConsumerWidget {
         : isCollapsed
         ? _projectHostName(ref, group.hosts.first)
         : null;
-    final row = Row(
+    Widget buildRow(BuildContext context, BoxConstraints constraints) => Row(
       children: [
         Icon(
           group.isOpen ? Icons.folder_open_rounded : Icons.folder_outlined,
@@ -252,9 +281,7 @@ class _ProjectHeader extends ConsumerWidget {
           const SizedBox(width: 8),
           ConstrainedBox(
             // The project's own name keeps most of the line.
-            constraints: BoxConstraints(
-              maxWidth: MediaQuery.sizeOf(context).width * 0.3,
-            ),
+            constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.35),
             child: Text(
               label,
               maxLines: 1,
@@ -292,7 +319,7 @@ class _ProjectHeader extends ConsumerWidget {
                     padding: const EdgeInsetsDirectional.only(
                       start: _projectInset,
                     ),
-                    child: row,
+                    child: LayoutBuilder(builder: buildRow),
                   ),
                 ),
               ),
