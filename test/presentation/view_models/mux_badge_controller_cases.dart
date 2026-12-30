@@ -663,6 +663,20 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       expect(disconnected, [7]);
     });
 
+    test('an ended workspace spares the shell that had left it', () async {
+      session
+        ..remoteMuxSessionName = 'work'
+        ..remoteMuxSessionName = null;
+      controller.keepsPlainShell = true;
+      await controller.disconnectEndedMonkeyMuxSession(session);
+      expect(disconnected, isEmpty);
+
+      // It went back, so the workspace takes it along again.
+      session.remoteMuxSessionName = 'work';
+      await controller.disconnectEndedMonkeyMuxSession(session);
+      expect(disconnected, [7]);
+    });
+
     test('a hold on another connection does not delay this one', () async {
       holds.hold(8);
 

@@ -195,6 +195,7 @@ Widget projectsHome({
   void Function(String windowId)? onPinWindow,
   void Function(String windowId)? onHideArtifact,
   void Function(String workspace)? onCloseWindow,
+  Future<void>? closeAnswer,
   String? Function()? serverId,
   Duration? listDelay,
 }) {
@@ -264,9 +265,10 @@ Widget projectsHome({
   );
   when(
     () => mux.killWindow(any(), any(), any(), windowId: any(named: 'windowId')),
-  ).thenAnswer(
-    (call) async => onCloseWindow?.call(call.positionalArguments[1] as String),
-  );
+  ).thenAnswer((call) async {
+    onCloseWindow?.call(call.positionalArguments[1] as String);
+    await closeAnswer;
+  });
   // A list that was scrolled away asks again without tmux's cache.
   when(() => tmux.freshWindows(any(), any())).thenAnswer((call) async {
     final session = call.positionalArguments.first as SshSession;
@@ -555,6 +557,7 @@ void registerHomeProjectsCases() {
       void Function(String windowId)? onPinWindow,
       void Function(String windowId)? onHideArtifact,
       void Function(String workspace)? onCloseWindow,
+      Future<void>? closeAnswer,
       String? Function()? serverId,
       Duration? listDelay,
       bool byProject = true,
@@ -603,6 +606,7 @@ void registerHomeProjectsCases() {
           onPinWindow: onPinWindow,
           onHideArtifact: onHideArtifact,
           onCloseWindow: onCloseWindow,
+          closeAnswer: closeAnswer,
           serverId: serverId,
           listDelay: listDelay,
         ),
@@ -899,6 +903,55 @@ void registerHomeProjectsCases() {
       await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
       await tester.pumpAndSettle();
       expect(closed, ['third']);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final moves in [false, true]) {
+      testWidgets('a last window can close after its project collapses '
+          '(${moves ? 'moved on' : 'ended'})', (tester) async {
+        final closed = <String>[];
+        final answer = Completer<void>();
+        final home = await pump(
+          tester,
+          windows: 1,
+          onCloseWindow: closed.add,
+          closeAnswer: answer.future,
+        );
+        await tester.tap(findTooltip('Close window “window 0”'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
+        await tester.pumpAndSettle();
+        expect(closed, ['app']);
+        await tester.tap(find.widgetWithText(InkWell, 'app'));
+        await tester.pumpAndSettle();
+        if (moves) home.sessions.switchTo(1, 'second');
+        answer.complete();
+        await tester.pumpAndSettle();
+        expect(home.sessions.disconnected, moves ? isEmpty : [1]);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('closing a last window spares a terminal that has left it', (
+      tester,
+    ) async {
+      final closed = <String>[];
+      final home = await pump(
+        tester,
+        windows: 1,
+        byProject: false,
+        onCloseWindow: closed.add,
+      );
+      await tester.tap(find.text('Connections').first);
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Close window “window 0”'));
+      await tester.pumpAndSettle();
+      home.sessions.detach(1);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
+      await tester.pumpAndSettle();
+      expect(closed, ['app']);
+      expect(home.sessions.disconnected, isEmpty);
       await tester.pumpWidget(const SizedBox());
     });
 

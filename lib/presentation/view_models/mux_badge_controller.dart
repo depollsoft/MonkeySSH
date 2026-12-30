@@ -200,6 +200,7 @@ class MuxBadgeController extends ChangeNotifier {
     queried = false;
     loadingWindows = false;
     _pendingWindowReload = false;
+    keepsPlainShell = false;
   }
 
   @override
@@ -538,8 +539,12 @@ class MuxBadgeController extends ChangeNotifier {
     return disconnectEndedMonkeyMuxSession(session);
   }
 
+  /// Whether the terminal was already a plain shell when the last window was
+  /// closed here. The shell outlives the workspace that it had left.
+  bool keepsPlainShell = false;
+
   Future<void> disconnectEndedMonkeyMuxSession(SshSession session) async {
-    if (_muxSessionEnding) {
+    if (_muxSessionEnding || (keepsPlainShell && session.hasLeftMux)) {
       return;
     }
     _muxSessionEnding = true;

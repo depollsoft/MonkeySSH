@@ -4170,7 +4170,19 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }
   }
 
-  late final MuxBadgeController _badge = MuxBadgeController(
+  late final MuxBadgeController _badge = _createBadge(
+    tmux: ref.read(tmuxServiceProvider),
+    monkeyMux: ref.read(monkeyMuxServiceProvider),
+    sessions: ref.read(activeSessionsProvider.notifier),
+  );
+
+  /// Takes the services because a close can finish, and disconnect, after its
+  /// list is gone and `ref` with it.
+  MuxBadgeController _createBadge({
+    required TmuxService tmux,
+    required MonkeyMuxService monkeyMux,
+    required ActiveSessionsNotifier sessions,
+  }) => MuxBadgeController(
     getSession: () => ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId),
@@ -4179,8 +4191,14 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     serviceForBackend: _serviceForBackend,
     extraFlags: () => widget.tmuxExtraFlags,
     onWindowsChanged: _syncConnectionSessionTitle,
-    disconnect: (session) =>
-        disconnectConnectionAndClearMuxCaches(ref, session.connectionId),
+    disconnect: (session) => disconnectAndClearMuxCaches(
+      session.connectionId,
+      tmuxService: tmux,
+      monkeyMuxService: monkeyMux,
+      sessions: sessions,
+      stillOwnsConnection: () =>
+          identical(sessions.getSession(session.connectionId), session),
+    ),
     sessionEndHolds: ref.read(muxSessionEndHoldsProvider),
   )..addListener(_badgeChanged);
 
@@ -5119,6 +5137,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         owner.backend == RemoteMuxBackend.monkeyMux &&
         (_badge.windows?.length ?? 0) <= 1;
     final releaseSessionEnd = _badge.holdSessionEnd(session.connectionId);
+    // Ending the workspace can detach the terminal too, so look before that.
+    if (closesLastMonkeyMuxWindow) _badge.keepsPlainShell = session.hasLeftMux;
+    final attached = session.remoteMuxSessionName;
     final closing = () async {
       if (window.isNativeAcp) {
         await ref
@@ -5172,7 +5193,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         );
       }
       releaseSessionEnd();
-      if (closesLastMonkeyMuxWindow && (!mounted || _shows(owner))) {
+      final nowAttached = session.remoteMuxSessionName;
+      final hasMoved = nowAttached != null && nowAttached != attached;
+      if (closesLastMonkeyMuxWindow &&
+          !hasMoved &&
+          (!mounted || _shows(owner))) {
         await _badge.disconnectEndedMonkeyMuxSession(session);
       }
     }();
