@@ -46,6 +46,9 @@ class OneByOneSftpServer {
   /// Whether the server never answers when a path is looked up.
   bool forgetsLookups = false;
 
+  /// Whether the server never answers when a folder is opened.
+  bool forgetsFolders = false;
+
   /// Whether the server gets stuck when a folder is opened.
   bool hangsOnFolders = false;
 
@@ -77,7 +80,10 @@ class OneByOneSftpServer {
       _received.consume(4);
       final request = Uint8List.fromList(_received.consume(length));
       requests++;
-      if (hangsOnFolders && request[0] == SftpOpenDirPacket.packetType) hang();
+      if (request[0] == SftpOpenDirPacket.packetType) {
+        if (forgetsFolders) continue;
+        if (hangsOnFolders) hang();
+      }
       final now = clock.now();
       if (_free.isBefore(now)) _free = now;
       if (request[0] == SftpWritePacket.packetType) _free = _free.add(pace);

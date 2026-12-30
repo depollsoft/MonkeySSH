@@ -1679,6 +1679,7 @@ void main() {
       await tester.pumpAndSettle();
 
       Object? upload;
+      servers.single.forgetsFolders = true;
       unawaited(
         servers.single.client
             .open('/tmp/picture')
@@ -1727,6 +1728,7 @@ void main() {
       await tester.pumpAndSettle();
 
       Object? upload;
+      servers.single.forgetsFolders = true;
       unawaited(
         servers.single.client
             .open('/tmp/picture')
