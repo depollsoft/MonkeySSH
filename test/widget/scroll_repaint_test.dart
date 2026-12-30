@@ -143,7 +143,10 @@ void main() {
       tester,
     ) async {
       await _show(tester, view);
-      await tester.pump(const Duration(seconds: 1));
+      // A Markdown file gets its last blocks some frames after the first ones.
+      for (var frame = 0; frame < 10; frame++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
       final scrollable = Scrollable.of(
         tester.element(find.textContaining(text, findRichText: true).first),
         axis: axis,

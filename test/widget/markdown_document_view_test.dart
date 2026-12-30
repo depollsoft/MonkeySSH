@@ -1,8 +1,10 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/screens/remote_markdown_targets.dart';
@@ -28,6 +30,13 @@ class _Calls {
 final _filler = [for (var i = 0; i < 60; i++) 'Filler paragraph number $i.']
     .join('\n\n');
 
+/// So many sections, of a heading and two paragraphs each, that the view
+/// spreads building them over several frames.
+String _sections(int count, {String text = 'Text'}) => [
+  for (var i = 0; i < count; i++)
+    '## Section $i\n\n$text of section $i.\n\nMore of section $i.',
+].join('\n\n');
+
 Future<_Calls> _pumpDocument(
   WidgetTester tester,
   String data, {
@@ -37,11 +46,15 @@ Future<_Calls> _pumpDocument(
   MarkdownDocumentController? controller,
   EdgeInsets mediaPadding = EdgeInsets.zero,
   TargetPlatform? platform,
+  Brightness brightness = Brightness.light,
+  int imageGeneration = 0,
+  bool settle = true,
 }) async {
   final calls = _Calls();
   await tester.pumpWidget(
     MaterialApp(
-      theme: platform == null ? null : ThemeData(platform: platform),
+      theme: ThemeData(platform: platform, brightness: brightness),
+      themeAnimationDuration: Duration.zero,
       home: MediaQuery(
         data: MediaQueryData(
           size: tester.view.physicalSize / tester.view.devicePixelRatio,
@@ -51,6 +64,7 @@ Future<_Calls> _pumpDocument(
           body: MarkdownDocumentView(
             data: data,
             documentPath: _documentPath,
+            imageGeneration: imageGeneration,
             scrollController: scrollController,
             controller: controller,
             onOpenLink: calls.links.add,
@@ -67,7 +81,9 @@ Future<_Calls> _pumpDocument(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) {
+    await tester.pumpAndSettle();
+  }
   return calls;
 }
 
@@ -742,6 +758,320 @@ void main() {
           );
         },
       );
+    });
+  });
+
+  group('a long document', () {
+    // Its last blocks are missing after the first frame.
+    final document = _sections(200);
+    final last = find.text('More of section 199.');
+
+    int blocks(WidgetTester tester) => find
+        .descendant(
+          of: find.byType(MarkdownDocumentView),
+          matching: find.byType(RichText),
+        )
+        .evaluate()
+        .length;
+
+    void expectAtTop(WidgetTester tester, Finder heading) => expect(
+      tester.getTopLeft(heading).dy,
+      closeTo(tester.getTopLeft(find.byType(MarkdownDocumentView)).dy, 40),
+    );
+
+    testWidgets('shows its start at once and the rest over later frames', (
+      tester,
+    ) async {
+      await _pumpDocument(tester, document, settle: false);
+      expect(find.text('Text of section 0.'), findsOneWidget);
+      expect(last, findsNothing);
+      var before = blocks(tester);
+      expect(before, lessThanOrEqualTo(32));
+
+      // Nobody touches it, and nothing else is moving.
+      while (tester.binding.hasScheduledFrame) {
+        await tester.pump();
+        final now = blocks(tester);
+        expect(now - before, lessThanOrEqualTo(64));
+        before = now;
+      }
+
+      expect(before, 600);
+      expect(last, findsOneWidget);
+    });
+
+    testWidgets('one with much text shows it a frame after its headings', (
+      tester,
+    ) async {
+      final controller = MarkdownDocumentController();
+      addTearDown(controller.dispose);
+      await _pumpDocument(
+        tester,
+        _sections(200, text: 'Many words ' * 20),
+        controller: controller,
+        settle: false,
+      );
+      expect(controller.headings, hasLength(200));
+      expect(controller.currentHeadingIndex(), isNull);
+      expect(blocks(tester), 0);
+
+      await tester.pump();
+      expect(find.text('Section 0'), findsOneWidget);
+      expect(blocks(tester), inInclusiveRange(1, 32));
+
+      await tester.pumpAndSettle();
+      expect(last, findsOneWidget);
+    });
+
+    for (final (missing, text) in [
+      ('its last blocks', 'Text'),
+      ('all of its text', 'Many words ' * 20),
+    ]) {
+      testWidgets('scrolls to a heading while $missing are missing', (
+        tester,
+      ) async {
+        final controller = MarkdownDocumentController();
+        addTearDown(controller.dispose);
+        await _pumpDocument(
+          tester,
+          _sections(200, text: text),
+          controller: controller,
+          settle: false,
+        );
+        expect(find.text('Section 150'), findsNothing);
+
+        var done = false;
+        final scrolled = controller
+            .scrollToHeading(150)
+            .then((_) => done = true);
+        await tester.pumpAndSettle();
+        await scrolled;
+
+        expect(done, isTrue);
+        expectAtTop(tester, find.text('Section 150'));
+      });
+    }
+
+    testWidgets('follows an #anchor link to a heading that is missing', (
+      tester,
+    ) async {
+      final calls = await _pumpDocument(
+        tester,
+        '[Far down](#section-150)\n\n$document',
+        settle: false,
+      );
+      expect(find.text('Section 150'), findsNothing);
+
+      await tester.tapOnText(find.textRange.ofSubstring('Far down'));
+      await tester.pumpAndSettle();
+
+      expectAtTop(tester, find.text('Section 150'));
+      expect(calls.missingAnchors, isEmpty);
+    });
+
+    testWidgets('knows its section while blocks are missing', (tester) async {
+      final controller = MarkdownDocumentController();
+      addTearDown(controller.dispose);
+      final scrollController = _scrollController(tester);
+      await _pumpDocument(
+        tester,
+        document,
+        controller: controller,
+        scrollController: scrollController,
+        settle: false,
+      );
+
+      scrollController.jumpTo(400);
+      await tester.pump();
+      expect(last, findsNothing);
+      final whileMissing = controller.currentHeadingIndex();
+      expect(whileMissing, greaterThan(0));
+
+      await tester.pumpAndSettle();
+      expect(scrollController.offset, 400);
+      expect(controller.currentHeadingIndex(), whileMissing);
+    });
+
+    for (final (change, data, imageGeneration, brightness) in [
+      ('new text', '$document\n\nAdded.', 0, Brightness.light),
+      ('new images', document, 1, Brightness.light),
+      ('a refresh', '$document\n\nAdded.', 1, Brightness.light),
+      ('another theme', document, 0, Brightness.dark),
+    ]) {
+      testWidgets('$change does not move the reader', (tester) async {
+        final scrollController = _scrollController(tester);
+        await _pumpDocument(
+          tester,
+          document,
+          scrollController: scrollController,
+        );
+        final end = scrollController.position.maxScrollExtent;
+        scrollController.jumpTo(end);
+        await tester.pumpAndSettle();
+
+        await _pumpDocument(
+          tester,
+          data,
+          imageGeneration: imageGeneration,
+          brightness: brightness,
+          scrollController: scrollController,
+          settle: false,
+        );
+        expect(scrollController.offset, end);
+        expect(last, findsOneWidget);
+      });
+
+      testWidgets('$change while blocks are missing does not move the reader', (
+        tester,
+      ) async {
+        final scrollController = _scrollController(tester);
+        await _pumpDocument(
+          tester,
+          document,
+          scrollController: scrollController,
+          settle: false,
+        );
+        await tester.pump();
+        expect(last, findsNothing);
+        final end = scrollController.position.maxScrollExtent;
+        scrollController.jumpTo(end);
+
+        await _pumpDocument(
+          tester,
+          data,
+          imageGeneration: imageGeneration,
+          brightness: brightness,
+          scrollController: scrollController,
+          settle: false,
+        );
+        expect(scrollController.offset, end);
+
+        await tester.pumpAndSettle();
+        expect(scrollController.offset, end);
+        expect(last, findsOneWidget);
+      });
+    }
+
+    testWidgets('shorter new text while blocks are missing keeps the place', (
+      tester,
+    ) async {
+      final scrollController = _scrollController(tester);
+      await _pumpDocument(
+        tester,
+        _sections(70, text: 'Many words ' * 30),
+        scrollController: scrollController,
+        settle: false,
+      );
+      await tester.pump();
+      expect(find.text('Section 69'), findsNothing);
+      final end = scrollController.position.maxScrollExtent;
+      scrollController.jumpTo(end);
+
+      // Of these short paragraphs, as many as before do not reach this far.
+      await _pumpDocument(
+        tester,
+        document,
+        scrollController: scrollController,
+        settle: false,
+      );
+      expect(scrollController.offset, end);
+    });
+
+    testWidgets('gives late images their own size, link and source', (
+      tester,
+    ) async {
+      final calls = await _pumpDocument(
+        tester,
+        '<img src="docs/first.png" width="60" height="30">\n\n'
+        '$document\n\n'
+        '<img src="docs/sized.png" width="80" height="40">\n\n'
+        '[![build](docs/badge.png)](docs/ci.md)\n',
+        loadImage: (_) => Completer<Uint8List?>().future,
+        settle: false,
+      );
+      expect(calls.loads, const [
+        MarkdownRemoteImageSource('/home/demo/project/docs/first.png'),
+      ]);
+
+      await tester.pumpAndSettle();
+      expect(calls.loads, const [
+        MarkdownRemoteImageSource('/home/demo/project/docs/first.png'),
+        MarkdownRemoteImageSource('/home/demo/project/docs/sized.png'),
+        MarkdownRemoteImageSource('/home/demo/project/docs/badge.png'),
+      ]);
+      for (final size in const [Size(60, 30), Size(80, 40)]) {
+        expect(
+          find.byWidgetPredicate(
+            (widget) =>
+                widget is Container &&
+                widget.constraints == BoxConstraints.tight(size),
+          ),
+          findsOneWidget,
+        );
+      }
+      await tester.ensureVisible(find.text('build'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('build'));
+      expect(calls.links, const [
+        MarkdownRemotePathTarget('/home/demo/project/docs/ci.md'),
+      ]);
+    });
+
+    testWidgets('can close while a scroll waits for missing blocks', (
+      tester,
+    ) async {
+      final controller = MarkdownDocumentController();
+      addTearDown(controller.dispose);
+      await _pumpDocument(
+        tester,
+        document,
+        controller: controller,
+        settle: false,
+      );
+      unawaited(controller.scrollToHeading(150));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('keeps an early selection, and "select all" takes it all', (
+      tester,
+    ) async {
+      TextSelection? selected(Finder text) => tester
+          .renderObject<RenderParagraph>(
+            find.descendant(of: text, matching: find.byType(RichText)),
+          )
+          .selections
+          .firstOrNull;
+
+      final start = find.text('Text of section 0.');
+      await _pumpDocument(tester, document, settle: false);
+      await tester.longPress(start);
+      expect(last, findsNothing);
+      final early = selected(start);
+      expect(early, isNotNull);
+
+      await tester.pumpAndSettle();
+      expect(selected(start), early);
+      expect(selected(last), isNull);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
+      await tester.pumpAndSettle();
+      expect(selected(start)!.end, 'Text of section 0.'.length);
+      expect(selected(last)!.end, 'More of section 199.'.length);
+    });
+
+    testWidgets('reaches a screen reader as a whole', (tester) async {
+      final semantics = tester.ensureSemantics();
+      await _pumpDocument(tester, document, settle: false);
+      expect(find.semantics.byLabel('Section 0'), findsOne);
+
+      await tester.pumpAndSettle();
+      expect(find.semantics.byLabel('Section 199'), findsOne);
+      semantics.dispose();
     });
   });
 
