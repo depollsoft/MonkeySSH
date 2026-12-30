@@ -6,7 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
-import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/mux_session_end_holds.dart';
 import 'package:monkeyssh/domain/services/remote_multiplexer_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -300,28 +300,32 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         await controller.queryTmux();
         controller.dispose();
         const live = [TmuxWindow(index: 0, name: 'live', isActive: true)];
-        for (final (answers, ended) in <(List<List<TmuxWindow>?>, bool)>[
+        for (final (answers, probes) in <(List<List<TmuxWindow>?>, List<bool>)>[
           // The list came from an ended workspace that has a replacement.
-          ([live], false),
-          // The workspace is gone. One lost answer says nothing yet.
-          ([null, const []], true),
+          ([live], []),
+          // A closed channel alone does not mean that the workspace ended.
+          ([null, live], [false]),
+          ([null], [true]),
         ]) {
+          final ended = probes.contains(true);
           disconnected = 0;
           final started = Completer<void>();
           final heard = Completer<void>();
           final monkeyMux = MockMonkeyMuxService();
           when(() => monkeyMux.watchWindowChanges(session, 'work'))
               .thenAnswer((_) => events.stream);
-          when(() => monkeyMux.refreshWindows(session, 'work')).thenAnswer((
-            _,
-          ) async {
-            if (!started.isCompleted) started.complete();
-            await heard.future;
-            final answer = answers.removeAt(0);
-            if (answer == null) throw StateError('no channel');
-            if (answer.isEmpty) throw const MonkeyMuxSessionMissingException();
-            return answer;
-          });
+          when(() => monkeyMux.refreshWindows(session, 'work'))
+              .thenAnswer((_) async {
+                if (!started.isCompleted) started.complete();
+                await heard.future;
+                final answer = answers.removeAt(0);
+                return answer ??
+                    (throw const MonkeyMuxInstallException(
+                      'MonkeyMux control channel closed.',
+                    ));
+              });
+          when(() => monkeyMux.isWorkspaceMissing(session, 'work'))
+              .thenAnswer((_) async => probes.removeAt(0));
           when(() => monkeyMux.listWindows(session, 'work'))
               .thenAnswer((_) async => live);
           final next = MuxBadgeController(
@@ -346,6 +350,7 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
           await query;
           await Future<void>.delayed(const Duration(milliseconds: 60));
           expect(answers, isEmpty);
+          expect(probes, isEmpty);
           expect(disconnected, ended ? 1 : 0);
           expect(next.windows, ended ? isEmpty : live);
           next.dispose();

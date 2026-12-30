@@ -3004,7 +3004,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     }
     // While the menu is open, the host can give this row's ID to another
     // window. These act on the window that the menu was opened for.
-    final MuxWindowRow(:onTogglePin, :onClose) = widget;
+    final MuxWindowRow(:onOpenLinkedArtifacts, :onTogglePin, :onClose) = widget;
     final action = await showMuxWindowContextMenu(
       context: menuContext,
       globalPosition: position,
@@ -3035,7 +3035,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     if (!mounted || action == null) return;
     switch (action) {
       case MuxWindowContextAction.linkedArtifacts:
-        widget.onOpenLinkedArtifacts?.call();
+        onOpenLinkedArtifacts?.call();
       case MuxWindowContextAction.togglePin:
         onTogglePin?.call();
       case MuxWindowContextAction.arrange:

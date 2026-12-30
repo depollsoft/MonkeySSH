@@ -7,8 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/diagnostics_log_service.dart';
-import '../../domain/services/monkeymux_service.dart'
-    show MonkeyMuxService, MonkeyMuxSessionMissingException;
+import '../../domain/services/monkeymux_service.dart' show MonkeyMuxService;
 import '../../domain/services/mux_session_end_holds.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
 import '../../domain/services/ssh_service.dart';
@@ -473,13 +472,18 @@ class MuxBadgeController extends ChangeNotifier {
         serverId: serverId,
         isListed: true,
       );
-    } on Object catch (error) {
+    } on Object {
       if (!_isCurrentTmuxQuery(queryGeneration)) {
         return;
       }
-      if (_heardEnd && error is MonkeyMuxSessionMissingException) {
-        await _showEnded(session, sessionName, serverId: null);
-        return;
+      final mux = serviceForBackend(muxBackend);
+      if (_heardEnd && mux is MonkeyMuxService) {
+        final hasEnded = await mux.isWorkspaceMissing(session, sessionName);
+        if (!_isCurrentTmuxQuery(queryGeneration)) return;
+        if (hasEnded) {
+          await _showEnded(session, sessionName, serverId: null);
+          return;
+        }
       }
       _scheduleTmuxRetry();
       _change(() {

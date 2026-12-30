@@ -1460,6 +1460,24 @@ void registerHomeProjectsCases() {
       await tester.tap(findTooltip('Hide from this chat'));
       await tester.pumpAndSettle(const Duration(seconds: 1));
       expect(hidden, ['@0']);
+
+      // The host answers while the menu of a remembered window is open.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(195, 20));
+      await tester.pumpAndSettle();
+      await tester.tap(header);
+      await tester.pumpAndSettle();
+      await tester.tap(header);
+      await tester.pump();
+      await tester.pump();
+      await tester.longPress(find.text('agent'));
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Linked artifacts (1)'));
+      await tester.pumpAndSettle();
+      expect(findTooltip('Copy URL'), findsOneWidget);
+      expect(findTooltip('Hide from this chat'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
