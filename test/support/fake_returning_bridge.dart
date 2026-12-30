@@ -18,8 +18,13 @@ import 'fake_history_host.dart';
 /// on. It sends a returning app what the helper sends, see `acp_bridge.go` and
 /// `acp_transcript_pages.go`.
 class FakeReturningBridge {
-  /// Creates a bridge whose chat has [turns] turns.
-  FakeReturningBridge({int turns = 60}) {
+  /// Creates a bridge whose chat has [turns] turns, with an agent that speaks
+  /// [version] of the protocol.
+  FakeReturningBridge({
+    int turns = 60,
+    this.providerId = AcpBuiltinProviderIds.copilotCli,
+    this.version = 1,
+  }) {
     when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_10.2');
     when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
       (_) async => (channel = FakeAcpBridgeChannel(id, _receive)).session,
@@ -30,13 +35,21 @@ class FakeReturningBridge {
   /// The ID of the bridge.
   static const id = '0123456789abcdef0123456789abcdef';
 
-  /// The key of the chat.
-  static final key = AcpSessionKey.of(
+  /// The key of the chat with an agent of [providerId].
+  static AcpSessionKey keyOf([
+    String providerId = AcpBuiltinProviderIds.copilotCli,
+  ]) => AcpSessionKey.of(
     hostId: 1,
-    providerId: AcpBuiltinProviderIds.copilotCli,
+    providerId: providerId,
     bridgeId: id,
     acpSessionId: FakeHistoryHost.sessionId,
   );
+
+  /// Which agent this is.
+  final String providerId;
+
+  /// The version of the protocol that the agent speaks.
+  final int version;
 
   /// How many turns come with a fresh attach, and how many if the app asks for
   /// a shorter end.
@@ -142,21 +155,56 @@ class FakeReturningBridge {
   }
 
   void _say(List<Map<String, Object?>> updates) {
-    _transcript.addAll(updates);
-    updates.map(_notification).forEach(_publish);
+    final said = updates.map(_inVersion).toList();
+    _transcript.addAll(said);
+    said.map(_notification).forEach(_publish);
   }
+
+  /// Has [update] as an agent of [version] says it.
+  Map<String, Object?> _inVersion(Map<String, Object?> update) =>
+      switch (update['sessionUpdate']) {
+        'user_message_chunk' when version == 2 => {
+          'sessionUpdate': 'user_message',
+          'messageId': 'id of ${(update['content']! as Map)['text']}',
+          'content': [update['content']],
+        },
+        'tool_call' when version == 2 => {
+          ...update,
+          'sessionUpdate': 'tool_call_update',
+        },
+        _ => update,
+      };
+
+  /// Says that the turn runs or, with [usage], that it has ended.
+  void _tellState(String state, {Map<String, Object?>? usage}) => _publish(
+    _notification({
+      'sessionUpdate': 'state_update',
+      'state': state,
+      if (state == 'idle') 'stopReason': 'end_turn',
+      'usage': ?usage,
+    }),
+  );
 
   var _rest = <Map<String, Object?>>[];
 
   /// Has the agent begin to answer the prompt.
   void work() => _say([_rest.removeAt(0)]);
 
-  /// Has the agent end the turn that a prompt began.
-  void finish() {
+  /// Has the agent end the turn that a prompt began, for which it used
+  /// [tokens].
+  void finish({int? tokens}) {
     _say(_rest);
     _rest = [];
     final id = turn;
     turn = null;
+    if (version == 2) {
+      return _tellState(
+        'idle',
+        usage: tokens == null
+            ? null
+            : {'totalTokens': tokens, 'inputTokens': tokens, 'outputTokens': 0},
+      );
+    }
     _publish({
       'jsonrpc': '2.0',
       'id': id,
@@ -215,7 +263,7 @@ class FakeReturningBridge {
   /// What the bridge says of itself.
   MonkeyMuxAcpBridgeMetadata get metadata => MonkeyMuxAcpBridgeMetadata(
     id: id,
-    providerId: AcpBuiltinProviderIds.copilotCli,
+    providerId: providerId,
     provider: 'Copilot CLI',
     commandHash: 'a' * 64,
     state: MonkeyMuxAcpProviderState.running,
@@ -231,7 +279,7 @@ class FakeReturningBridge {
 
   Map<String, Object?> get _metadata => {
     'id': id,
-    'providerId': AcpBuiltinProviderIds.copilotCli,
+    'providerId': providerId,
     'provider': 'Copilot CLI',
     'commandHash': 'a' * 64,
     'state': 'running',
@@ -354,6 +402,18 @@ class FakeReturningBridge {
     if (method != 'initialize') asked.add(method as String);
     switch (method) {
       case 'initialize':
+        if (version == 2) {
+          return result({
+            'protocolVersion': 2,
+            'info': {'name': '@agentclientprotocol/claude-agent-acp'},
+            'capabilities': {
+              'session': {
+                'load': <String, Object?>{},
+                'resume': <String, Object?>{},
+              },
+            },
+          });
+        }
         result({
           'protocolVersion': 1,
           'agentCapabilities': {
@@ -368,9 +428,14 @@ class FakeReturningBridge {
         final prompt = (request['params']! as Map)['prompt']! as List;
         prompts.add((prompt.last as Map)['text']! as String);
         final updates = history.addTurn();
+        _rest = updates.skip(1).toList();
+        if (version == 2) {
+          _say([updates.first]);
+          result({'messageId': 'id of ${prompts.last}'});
+          return _tellState('running');
+        }
         // The one that sent it is not told.
         _transcript.add(updates.first);
-        _rest = updates.skip(1).toList();
       default:
         result(const {});
     }

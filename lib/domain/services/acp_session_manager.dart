@@ -9750,6 +9750,7 @@ class _SessionController {
     bool historyGap,
     bool repeatsHistory,
     AcpEarlierMessages earlierMessages,
+    AcpTokenUsage? lastTurnUsage,
     Map<String, String> messageIds,
   })?
   _beforeReopen;
@@ -9804,8 +9805,11 @@ class _SessionController {
       historyGap: _historyGap || _repeatsHistory,
       repeatsHistory: _repeatsHistory,
       earlierMessages: _state.earlierMessages,
+      lastTurnUsage: _state.lastTurnUsage,
       messageIds: Map.of(_remoteToLocalUserMessageIds),
     );
+    // A later turn can end, and say what it used, before all is there.
+    _state = _state.copyWith(clearLastTurnUsage: true);
     // Reserve the local message IDs, which the agent may still name.
     _timelineBuilder = AcpTimelineBuilder(
       clock: _clock,
@@ -9824,11 +9828,8 @@ class _SessionController {
   void _finishReopen() {
     if (_beforeReopen == null) return;
     _beforeReopen = null;
-    // They were about the copy this one replaces.
-    _state = _state.copyWith(
-      clearHandoffContextResetAfterOrder: true,
-      clearLastTurnUsage: true,
-    );
+    // Its place was in the copy this one replaces.
+    _state = _state.copyWith(clearHandoffContextResetAfterOrder: true);
     _finishHistoryReplayPublication();
     if (!_historyGap) _clearReplayOverflowWarning();
     _diagnostics.info('acp.session', 'reopened_from_tail');
@@ -9850,6 +9851,8 @@ class _SessionController {
     _state = _state.copyWith(
       timeline: _timelineBuilder.snapshot(),
       earlierMessages: before.historyGap ? null : before.earlierMessages,
+      lastTurnUsage: before.lastTurnUsage,
+      clearLastTurnUsage: before.lastTurnUsage == null,
     );
     _managerNotificationPending = true;
   }

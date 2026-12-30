@@ -7,6 +7,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -23,7 +24,7 @@ const _turns = FakeReturningBridge.turns;
 void main() {
   setUpAll(() => registerFallbackValue(Uint8List(0)));
 
-  final key = FakeReturningBridge.key;
+  late AcpSessionKey key;
   late RecordingDiagnosticsLogger diagnostics;
   late AcpSessionManager manager;
 
@@ -44,7 +45,7 @@ void main() {
 
   Future<AcpSessionLaunchResult> attach() => manager.reconnectSession(
     hostId: key.hostId,
-    providerId: AcpBuiltinProviderIds.copilotCli,
+    providerId: key.providerId,
     bridgeId: key.bridgeId,
     acpSessionId: key.acpSessionId,
     cwd: '/repo',
@@ -52,6 +53,7 @@ void main() {
 
   /// Opens the chat of [bridge], which then shows at most its last 30 turns.
   Future<void> open(FakeReturningBridge bridge) async {
+    key = FakeReturningBridge.keyOf(bridge.providerId);
     diagnostics = RecordingDiagnosticsLogger();
     manager = AcpSessionManager(
       connector: bridge.connector(diagnostics),
@@ -338,6 +340,117 @@ void main() {
       await until(() => state().promptStatus == AcpPromptStatus.idle);
       expect(shown(), [..._turns(91, 101), 'Answer 60']);
     });
+
+    for (final (agent, providerId, version) in [
+      ('Copilot', AcpBuiltinProviderIds.copilotCli, 1),
+      ('Pi', AcpBuiltinProviderIds.pi, 1),
+      ('Claude Code', AcpBuiltinProviderIds.claudeAgent, 2),
+    ]) {
+      for (final own in [true, false]) {
+        for (final runs in [true, false]) {
+          test('to $agent from ${own ? 'here' : 'another device'} whose turn '
+              '${runs ? 'still runs' : 'ended meanwhile'} brings the end of '
+              'the chat', () async {
+            final bridge = FakeReturningBridge(
+              providerId: providerId,
+              version: version,
+            );
+            await open(bridge);
+            if (own) {
+              await send(bridge);
+              bridge.work();
+            } else {
+              bridge
+                ..askElsewhere()
+                ..turn = 'elsewhere'
+                ..addTurns(1);
+            }
+            final before = shown().length;
+            await until(() => shown().length > before);
+            expect(state().promptStatus, AcpPromptStatus.streaming);
+            await leave();
+            // All of it is of that one turn.
+            bridge.addTurns(40, prompts: false);
+            if (!runs) bridge.finish();
+            await comeBack();
+            expectEnd(bridge);
+            expect(bridge.hellos, hasLength(2));
+            expect(shown(), hasLength(3 * FakeReturningBridge.shortTail));
+            expect(
+              state().promptStatus,
+              runs ? AcpPromptStatus.streaming : AcpPromptStatus.idle,
+            );
+            if (runs) bridge.finish();
+            await until(() => state().promptStatus == AcpPromptStatus.idle);
+            expect(shown(), contains('Answer 100'));
+            if (own) expect(shown().last, 'Answer 60');
+            expect(bridge.asked, isNot(contains('session/load')));
+          });
+        }
+      }
+    }
+
+    for (final up in [true, false]) {
+      test('leaves what it used with its copy of the chat'
+          '${up ? ', also if that comes back' : ''}', () async {
+        final bridge = FakeReturningBridge(
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          version: 2,
+        );
+        await open(bridge);
+        await send(bridge);
+        bridge
+          ..work()
+          ..finish(tokens: 1);
+        await until(() => state().lastTurnUsage?.totalTokens == 1);
+        await leave();
+        bridge
+          ..addTurns(40)
+          ..tailGate = Completer();
+        final back = attach();
+        await until(() => bridge.hellos.length == 2);
+        if (up) manager.setFollowsLatest(key, follows: false);
+        bridge.tailGate!.complete();
+        expect(await back, isA<AcpSessionLaunchStarted>());
+        expect(bridge.hellos, hasLength(up ? 3 : 2));
+        expect(state().lastTurnUsage?.totalTokens, up ? 1 : null);
+      });
+    }
+
+    test(
+      'whose turn ends while the new end comes leaves what it used',
+      () async {
+        final bridge = FakeReturningBridge(
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          version: 2,
+        );
+        await open(bridge);
+        for (final up in [true, false]) {
+          await send(bridge);
+          bridge
+            ..work()
+            ..finish(tokens: 1);
+          await until(() => state().lastTurnUsage?.totalTokens == 1);
+          await send(bridge);
+          bridge.work();
+          await leave();
+          bridge
+            ..addTurns(40, prompts: false)
+            ..tailGate = Completer();
+          final attaches = bridge.hellos.length;
+          final back = attach();
+          await until(() => bridge.hellos.length > attaches);
+          expect(state().lastTurnUsage?.totalTokens, 1);
+          bridge.finish(tokens: 2);
+          if (up) manager.setFollowsLatest(key, follows: false);
+          bridge.tailGate!.complete();
+          bridge.tailGate = null;
+          expect(await back, isA<AcpSessionLaunchStarted>());
+          await until(() => state().lastTurnUsage?.totalTokens == 2);
+          manager.setFollowsLatest(key, follows: true);
+        }
+      },
+    );
 
     for (final lost in [true, false]) {
       test('sent just before the connection went is there once '

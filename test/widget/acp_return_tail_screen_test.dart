@@ -37,7 +37,7 @@ class _Hosts extends Fake implements HostRepository {
 void main() {
   setUpAll(() => registerFallbackValue(Uint8List(0)));
 
-  final key = FakeReturningBridge.key;
+  final key = FakeReturningBridge.keyOf();
   late FakeReturningBridge bridge;
   late AcpSessionManager manager;
   late AcpLastSeenRegistry unread;
