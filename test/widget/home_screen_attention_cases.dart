@@ -16,6 +16,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
@@ -80,7 +81,7 @@ class _Sessions extends ActiveSessionsNotifier {
       state: SshConnectionState.connected,
       createdAt: DateTime(2026, 1, 1, 0, connectionId),
       config: session.config,
-      remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+      remoteMuxBackend: session.remoteMuxBackend,
       remoteMuxSessionName: session.remoteMuxSessionName,
     );
   }
@@ -117,13 +118,15 @@ SshSession _session(
 
 const _shell = TmuxWindow(index: 0, name: 'shell', isActive: true);
 
-TmuxWindow _nativeWindow(String bridgeId, String providerId) => TmuxWindow(
-  index: 1,
-  name: 'agent',
-  isActive: false,
-  nativeAcpBridgeId: bridgeId,
-  nativeAcpProviderId: providerId,
-);
+TmuxWindow _nativeWindow(String bridgeId, String providerId, {String? id}) =>
+    TmuxWindow(
+      index: 1,
+      id: id,
+      name: 'agent',
+      isActive: false,
+      nativeAcpBridgeId: bridgeId,
+      nativeAcpProviderId: providerId,
+    );
 
 Host _host(int id, String label) => Host(
   id: id,
@@ -146,6 +149,7 @@ Host _host(int id, String label) => Host(
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 MonkeyMuxAcpBridgeMetadata _bridge({required int pending}) =>
@@ -285,7 +289,8 @@ void registerWidgetHomeScreenAttentionTests() {
       Size size = const Size(1200, 6000),
     }) async {
       for (final session in sessions) {
-        final workspace = session.remoteMuxSessionName ?? _workspace;
+        final workspace =
+            session.remoteMuxSessionName ?? session.project?.name ?? _workspace;
         when(
           () => monkeyMux.watchWindowChanges(
             session,
@@ -655,6 +660,71 @@ void registerWidgetHomeScreenAttentionTests() {
             'b': 'bridge-b',
             's': 'session-1',
           });
+        },
+      );
+    }
+
+    for (final detached in [false, true]) {
+      testWidgets(
+        'a waiting question opens its restored project before shell attachment '
+        '(detached: $detached)',
+        (tester) async {
+          // A sibling on the same SSH login already has its terminal open.
+          final sibling = sessions[1];
+          sessions[2] = SshSession(
+            connectionId: 9,
+            hostId: sibling.hostId,
+            client: sibling.client,
+            config: sibling.config,
+            project: const HostProject(name: 'side', directory: '/side'),
+            projectBackend: RemoteMuxBackend.monkeyMux,
+            isAutoRestored: true,
+          );
+          windows[9] = [
+            _shell,
+            _nativeWindow('bridge-b', 'builtin:claude-code', id: '@42'),
+          ];
+          if (detached) hostBPending = 1;
+          final question = AcpPendingPermission(
+            requestKey: 'choice',
+            sessionId: 'session-1',
+            toolCallId: 'choose',
+            isInteraction: true,
+            options: const [],
+            requestedAt: DateTime(2026),
+          );
+          final chat = fakeAcpSession(
+            key: fakeAcpKey(
+              hostId: 2,
+              providerId: 'builtin:claude-code',
+              bridgeId: 'bridge-b',
+            ),
+            status: detached
+                ? AcpConnectionStatus.detached
+                : AcpConnectionStatus.ready,
+            pendingPermissions: [question],
+          );
+          manager.emit(AcpSessionManagerState(sessions: [chat]));
+          await pumpHome(tester);
+
+          await tester.tap(find.byType(WaitingOnYouRow));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          await tester.pumpWidget(const SizedBox.shrink());
+
+          expect(Uri.parse(opened.single).queryParameters, {
+            'connectionId': '9',
+            'tmuxSession': 'side',
+            'tmuxWindow': '1',
+            'tmuxWindowId': '@42',
+            'p': chat.key.providerId,
+            'b': chat.key.bridgeId,
+            's': chat.key.acpSessionId,
+          });
+          expect(
+            extras.single,
+            detached ? isNull : AcpRequestFocus.permission(question),
+          );
         },
       );
     }
@@ -1125,6 +1195,35 @@ void registerWidgetHomeScreenAttentionTests() {
           AcpRequestFocus.permission(waiting.pendingPermissions.first),
         );
         semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'an unverified request stays in the queue until its project is found',
+      (tester) async {
+        final waiting = decisions(['r-a']);
+        manager.emit(AcpSessionManagerState(sessions: [waiting]));
+        await pumpHome(tester);
+        final owner = sessions.last;
+        when(() => monkeyMux.listWindows(owner, 'side'))
+            .thenThrow(TimeoutException('lookup'));
+
+        await tester.tap(find.byType(WaitingOnYouRow));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(opened, isEmpty);
+        expect(find.textContaining('find the project'), findsOneWidget);
+
+        when(() => monkeyMux.listWindows(owner, 'side'))
+            .thenAnswer((_) async => windows[9]!);
+        await tester.tap(find.byType(WaitingOnYouRow));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(Uri.parse(opened.single).queryParameters['connectionId'], '9');
+        expect(
+          extras.single,
+          AcpRequestFocus.permission(waiting.pendingPermissions.single),
+        );
       },
     );
 

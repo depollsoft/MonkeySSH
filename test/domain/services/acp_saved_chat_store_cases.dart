@@ -96,6 +96,10 @@ AcpSavedChat _chat(AcpSessionKey key) => AcpSavedChat(
     'child': ['/more'],
   },
   askingChildren: const ['child'],
+  childPermissionPolicies: const {
+    'child': AcpPermissionPolicy.ask,
+    'ro-child': AcpPermissionPolicy.readOnly,
+  },
   rewoundChildren: const ['gone'],
   localUserMessageIds: const {'remote': 'local'},
 );
@@ -162,6 +166,10 @@ void registerDomainServicesAcpSavedChatStoreTests() {
         'child': ['/more'],
       });
       expect(reopened.chat.askingChildren, ['child']);
+      expect(reopened.chat.childPermissionPolicies, const {
+        'child': AcpPermissionPolicy.ask,
+        'ro-child': AcpPermissionPolicy.readOnly,
+      });
       expect(reopened.chat.rewoundChildren, ['gone']);
       expect(reopened.chat.localUserMessageIds, {'remote': 'local'});
       final message =

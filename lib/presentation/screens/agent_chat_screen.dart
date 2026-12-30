@@ -27,6 +27,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_active_model.dart';
+import '../../domain/models/acp_agent_config_preferences.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_background_work.dart'
@@ -36,6 +37,7 @@ import '../../domain/models/acp_content.dart'
     show AcpContentBlock, AcpTextContent;
 import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_native_preview.dart';
+import '../../domain/models/acp_permission_policy.dart';
 import '../../domain/models/acp_protocol.dart'
     show AcpAuthState, AcpSteeringOutcome;
 import '../../domain/models/acp_provider.dart';
@@ -51,6 +53,7 @@ import '../../domain/models/agent_outdated_restart.dart';
 import '../../domain/models/mcp_ui.dart' show McpUiResourcePayload;
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/models/window_linked_artifact.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
 import '../../domain/services/acp_handoff_service.dart';
@@ -62,6 +65,7 @@ import '../../domain/services/git_working_tree_service.dart';
 import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
+import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/user_engagement.dart';
@@ -143,6 +147,9 @@ import '../widgets/display_fold.dart';
 import '../widgets/image_viewer_screen.dart';
 import '../widgets/incoming_share.dart';
 import '../widgets/keyboard_toolbar.dart';
+import '../widgets/linked_artifact_floating_bar.dart';
+import '../widgets/linked_artifact_icon.dart';
+import '../widgets/linked_artifacts_sheet.dart';
 import '../widgets/scroll_edge_fade.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_menu_style.dart';
@@ -322,6 +329,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.hostsActivityInBottomBar = false,
     this.suppressStatusBanner = false,
     this.reattaching = false,
+    this.linkedArtifacts,
+    this.onOpenLinkedArtifacts,
+    this.onOpenLinkedArtifactFile,
     super.key,
   });
 
@@ -431,6 +441,18 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   /// a detached one has nothing to ask of the user.
   final bool reattaching;
 
+  /// Linked artifacts provided by an embedding shell (e.g. [TerminalScreen]).
+  /// When null on a standalone chat, artifacts are synced directly from
+  /// [MonkeyMuxService].
+  final List<WindowLinkedArtifact>? linkedArtifacts;
+
+  /// Opens the linked-artifacts sheet for an embedded chat.
+  final VoidCallback? onOpenLinkedArtifacts;
+
+  /// Opens a remote-host `file` artifact in the SFTP viewer for an embedded
+  /// chat. When null, falls back to [_openRemotePath].
+  final LinkedArtifactFileOpener? onOpenLinkedArtifactFile;
+
   @override
   ConsumerState<AgentChatScreen> createState() => _AgentChatScreenState();
 }
@@ -505,6 +527,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   final AcpTranscriptSearchController _search = AcpTranscriptSearchController();
   MenuController? _permissionMenu;
   var _composerFocused = false;
+  final _standaloneLinkedArtifactsNotifier =
+      ValueNotifier<List<WindowLinkedArtifact>>(const <WindowLinkedArtifact>[]);
+  List<WindowLinkedArtifact> _standaloneLinkedArtifacts =
+      const <WindowLinkedArtifact>[];
+  ({
+    int connectionId,
+    String sessionName,
+    String windowId,
+    String? acpSessionId,
+  })?
+  _standaloneArtifactsWindow;
   Timer? _previewPublishTimer;
   (int?, AcpSessionKey)? _previewTarget;
   AcpSessionState? _pendingPreviewSession;
@@ -585,6 +618,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _autoScroll = _retainedScroll?.autoScroll ?? true;
     _histories = ref.read(acpChatHistoriesProvider);
     _attachHistory();
+    if (!widget.embedded) {
+      MonkeyMuxService.windowArtifactsRevision.addListener(
+        _syncStandaloneLinkedArtifacts,
+      );
+      _syncStandaloneLinkedArtifacts();
+    }
     if (!_hasRetainedPlace()) {
       _retainedScroll = null;
       _scrollAnchor = null;
@@ -812,6 +851,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         ..markSessionViewed(widgetKey);
       _moveTo(widgetKey, manager.state.byKeyValue(widgetKey.value));
     }
+    if (!widget.embedded &&
+        (oldWidget.hostId != widget.hostId ||
+            oldWidget.bridgeId != widget.bridgeId ||
+            oldWidget.acpSessionId != widget.acpSessionId)) {
+      _syncStandaloneLinkedArtifacts();
+    }
   }
 
   /// Whether [key] names the session this view was opened for while that
@@ -953,6 +998,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _detachHistory();
     _key = next;
     _attachHistory();
+    if (!widget.embedded) {
+      _syncStandaloneLinkedArtifacts();
+    }
     _syncProviderChatAdapter();
     _stickyPromptVisible = false;
     _unreadDividerPosition = null;
@@ -1278,6 +1326,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _openChats.remove(_key, _isOnScreen);
     _inlineTerminals.removeListener(_onInlineTerminalsChanged);
     _returnedPrompts.removeListener(_takeReturnedPromptsLater);
+    if (!widget.embedded) {
+      MonkeyMuxService.windowArtifactsRevision.removeListener(
+        _syncStandaloneLinkedArtifacts,
+      );
+    }
+    _standaloneLinkedArtifactsNotifier.dispose();
     _composer.removeListener(_takeReturnedPrompts);
     _composer.removeListener(_consumePendingComposerContext);
     final activitySheetRoute = _ongoingActivitySheetRoute;
@@ -2383,7 +2437,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     ),
   );
 
-  Future<void> _openRemotePath(String path, {String? cwd}) async {
+  Future<void> _openRemotePath(
+    String path, {
+    String? cwd,
+    bool literal = false,
+  }) async {
     final session = ref
         .read(acpSessionManagerProvider)
         .state
@@ -2395,6 +2453,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         'path': path,
         'cwd': ?(cwd ?? session?.cwd),
         if (connectionId != null) 'connectionId': '$connectionId',
+        if (literal) 'literal': '1',
       },
     ).toString();
     // The browser closes with a message when the path cannot be opened.
@@ -3448,6 +3507,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                     gutter: gutter,
                                     bottomInset: bottomInset,
                                     verticalBarFreeBand: verticalBarFreeBand,
+                                    showTopFloatingArtifacts:
+                                        constraints.maxHeight >= 220,
                                   ),
                                 ),
                           ),
@@ -3751,6 +3812,32 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
   }
 
+  List<WindowLinkedArtifact> get _effectiveLinkedArtifacts =>
+      widget.linkedArtifacts ??
+      (widget.embedded
+          ? const <WindowLinkedArtifact>[]
+          : _standaloneLinkedArtifacts);
+
+  void _openEffectiveLinkedArtifactsSheet() {
+    if (widget.onOpenLinkedArtifacts case final open?) {
+      open();
+      return;
+    }
+    unawaited(_openStandaloneLinkedArtifactsSheet());
+  }
+
+  Future<void> _openEffectiveLinkedArtifactFile(
+    WindowLinkedArtifact artifact,
+  ) async {
+    if (widget.onOpenLinkedArtifactFile case final openFile?) {
+      await openFile(artifact);
+      return;
+    }
+    final path = artifact.path?.trim();
+    if (path == null || path.isEmpty) return;
+    await _openRemotePath(path, literal: true);
+  }
+
   Widget _buildTranscript(
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
@@ -3761,154 +3848,203 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     required double gutter,
     required double bottomInset,
     required Rect? verticalBarFreeBand,
-  }) => Stack(
-    children: [
-      if (showsStartingEmptyView)
-        Padding(
-          padding: EdgeInsets.only(bottom: bottomInset),
-          child: _buildStartingView(session),
-        )
-      // Providers such as Antigravity emit an initial usage_update before any
-      // turn begins; usage alone is not conversation history.
-      else if (entries.every((entry) => entry is ui.AcpUsageEntry))
-        Padding(
-          padding: EdgeInsets.only(bottom: bottomInset),
-          child: _AcpEmptyConversation(
-            providerLabel: session.providerLabel,
-            cwd: acpCwdSummary(session.cwd),
-            embedded: widget.embedded,
-            enterSends: _enterSends,
-          ),
-        )
-      else
-        NotificationListener<ScrollMetricsNotification>(
-          onNotification: (notification) {
-            _scheduleAutoScroll();
-            // A resize moves the offset by correcting it, which notifies no
-            // scroll listener.
-            if (notification.depth == 0) _publishScrollState();
-            return false;
-          },
-          child: NotificationListener<ScrollNotification>(
-            onNotification: _handleTranscriptScroll,
-            child: VerticalBarRailSpaceScope(
-              freeBand: verticalBarFreeBand,
-              child: AcpMessageThread(
-                entries: entries,
-                // Kept while a steer is in flight, so queued headers keep their
-                // layout; Steer is disabled instead.
-                onSteerQueuedPrompt: session.initialization != null
-                    ? (id) => unawaited(_steerQueuedPrompt(session.key, id))
-                    : null,
-                canSteerQueuedPrompt: session.canSteerQueuedPrompt,
-                steeringMessageId: session.steeringMessageId,
-                editingQueuedMessageId: session.editingQueuedMessageId,
-                onEditQueuedPrompt: (id) {
-                  if (_composer.beginEditingQueuedPrompt(id)) {
-                    widget.composerFocusController?.showKeyboard();
-                  }
-                },
-                onCancelQueuedPrompt: _composer.cancelQueuedPrompt,
-                controller: _scroll,
-                maxContentWidth: measure,
-                bottomOverlayInset: bottomInset,
-                earlierMessages: history.needsAgent
-                    ? _earlierMessages(session)
-                    : null,
-                history: _threadHistory(session, history),
-                followTail: _autoScroll,
-                // Search steers the scroll position while it is open.
-                showsPromptRail: !_search.isOpen,
-                awayFromLatest: _awayFromLatest,
-                onJumpToLatest: _handleJumpToLatest,
-                searchFocus: _summaryFocus(
-                  entries,
-                  _search.isOpen
-                      ? _search.focus
-                      : (_activitySession == _key ? _activityFocus : null),
-                ),
-                onStickyPromptTap: _handleStickyPromptTap,
-                footer:
-                    session.promptStatus == AcpPromptStatus.idle &&
-                        !session.backgroundWork.agentTurn
-                    ? null
-                    : IgnorePointer(
-                        key: const ValueKey('acp-running-cursor'),
-                        child: CursorBlock(
-                          color: Theme.of(context).colorScheme.primary,
-                          size: 12,
+    bool showTopFloatingArtifacts = true,
+  }) {
+    final linkedArtifacts = _effectiveLinkedArtifacts;
+    final showArtifactPills = ref.watch(
+      showLinkedArtifactPillsNotifierProvider,
+    );
+    final showsFloatingArtifacts =
+        showArtifactPills &&
+        showTopFloatingArtifacts &&
+        linkedArtifacts.isNotEmpty &&
+        !_search.isOpen;
+    final floatingBarHeight = linkedArtifactFloatingBarHeightOf(context);
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final floatingBarTop = _stickyPromptVisible
+        ? kAcpThreadStickyPromptHeight + 4
+        : 4.0;
+    return Stack(
+      children: [
+        if (showsStartingEmptyView)
+          Padding(
+            padding: EdgeInsets.only(bottom: bottomInset),
+            child: _buildStartingView(session),
+          )
+        // Providers such as Antigravity emit an initial usage_update before any
+        // turn begins; usage alone is not conversation history.
+        else if (entries.every((entry) => entry is ui.AcpUsageEntry))
+          Padding(
+            padding: EdgeInsets.only(
+              top: showsFloatingArtifacts ? floatingBarHeight : 0,
+              bottom: bottomInset,
+            ),
+            child: _AcpEmptyConversation(
+              providerLabel: session.providerLabel,
+              cwd: acpCwdSummary(session.cwd),
+              embedded: widget.embedded,
+              enterSends: _enterSends,
+            ),
+          )
+        else
+          NotificationListener<ScrollMetricsNotification>(
+            onNotification: (notification) {
+              _scheduleAutoScroll();
+              // A resize moves the offset by correcting it, which notifies no
+              // scroll listener.
+              if (notification.depth == 0) _publishScrollState();
+              return false;
+            },
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _handleTranscriptScroll,
+              child: VerticalBarRailSpaceScope(
+                freeBand: verticalBarFreeBand,
+                child: AcpMessageThread(
+                  entries: entries,
+                  padding: showsFloatingArtifacts
+                      ? kAcpMessageThreadPadding.copyWith(
+                          top: kAcpMessageThreadPadding.top + floatingBarHeight,
+                        )
+                      : kAcpMessageThreadPadding,
+                  // Kept while a steer is in flight, so queued headers keep their
+                  // layout; Steer is disabled instead.
+                  onSteerQueuedPrompt: session.initialization != null
+                      ? (id) => unawaited(_steerQueuedPrompt(session.key, id))
+                      : null,
+                  canSteerQueuedPrompt: session.canSteerQueuedPrompt,
+                  steeringMessageId: session.steeringMessageId,
+                  editingQueuedMessageId: session.editingQueuedMessageId,
+                  onEditQueuedPrompt: (id) {
+                    if (_composer.beginEditingQueuedPrompt(id)) {
+                      widget.composerFocusController?.showKeyboard();
+                    }
+                  },
+                  onCancelQueuedPrompt: _composer.cancelQueuedPrompt,
+                  controller: _scroll,
+                  maxContentWidth: measure,
+                  bottomOverlayInset: bottomInset,
+                  earlierMessages: history.needsAgent
+                      ? _earlierMessages(session)
+                      : null,
+                  history: _threadHistory(session, history),
+                  followTail: _autoScroll,
+                  // Search steers the scroll position while it is open.
+                  showsPromptRail: !_search.isOpen,
+                  awayFromLatest: _awayFromLatest,
+                  onJumpToLatest: _handleJumpToLatest,
+                  searchFocus: _summaryFocus(
+                    entries,
+                    _search.isOpen
+                        ? _search.focus
+                        : (_activitySession == _key ? _activityFocus : null),
+                  ),
+                  onStickyPromptTap: _handleStickyPromptTap,
+                  footer:
+                      session.promptStatus == AcpPromptStatus.idle &&
+                          !session.backgroundWork.agentTurn
+                      ? null
+                      : IgnorePointer(
+                          key: const ValueKey('acp-running-cursor'),
+                          child: CursorBlock(
+                            color: Theme.of(context).colorScheme.primary,
+                            size: 12,
+                          ),
                         ),
-                      ),
-                imageResolver: _resolveChatImage,
-                onTapImage: _openImageViewer,
-                onOpenResource: _openResource,
-                onCopyResource: _copyResource,
-                mcpAppActions: _mcpAppActions(context),
-                onTapLink: _openMarkdownLink,
-                onCopyCode: _copyCode,
-                onInsertCommand:
-                    _sessionChanging ||
-                        session.remoteWriter != null ||
-                        session.editingQueuedMessageId != null
-                    ? null
-                    : _insertShellCommand,
-                onOpenLocation: _openLocation,
-                onOpenSubagent: _openSubagentFromThread,
-                onOpenLinkedMessage: _openLinkedMessage,
-                initialTargetAtTop: _targetAtTop,
-                onTargetAtTopChanged: _handleTargetAtTopChanged,
-                initialScrollAnchor: _scrollAnchor,
-                onReaderMoved: _handleReaderMoved,
-                initialExpandedActivities: _expandedActivities,
-                onExpandedActivitiesChanged: _handleExpandedActivitiesChanged,
-                onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
-                unreadDivider: _unreadDivider(unread, entries),
-                unreadJumpSerial: _unread.jumpSerial,
-                onUnreadDividerPositionChanged:
-                    _handleUnreadDividerPositionChanged,
-                onStickyPromptVisibilityChanged:
-                    _handleStickyPromptVisibilityChanged,
-                entryActions: AcpEntryActions(
-                  forkPoints: _forkPointsOf(session, history),
-                  onCopy: _copyToClipboard,
-                  onFork: _handleForkAtPoint,
-                  rewindCursors: _rewindCursorsOf(session, history),
-                  onEdit: (edit) => unawaited(_editSentMessage(edit)),
+                  imageResolver: _resolveChatImage,
+                  onTapImage: _openImageViewer,
+                  onOpenResource: _openResource,
+                  onCopyResource: _copyResource,
+                  mcpAppActions: _mcpAppActions(context),
+                  onTapLink: _openMarkdownLink,
+                  onCopyCode: _copyCode,
+                  onInsertCommand:
+                      _sessionChanging ||
+                          session.remoteWriter != null ||
+                          session.editingQueuedMessageId != null
+                      ? null
+                      : _insertShellCommand,
+                  onOpenLocation: _openLocation,
+                  onOpenSubagent: _openSubagentFromThread,
+                  onOpenLinkedMessage: _openLinkedMessage,
+                  initialTargetAtTop: _targetAtTop,
+                  onTargetAtTopChanged: _handleTargetAtTopChanged,
+                  initialScrollAnchor: _scrollAnchor,
+                  onReaderMoved: _handleReaderMoved,
+                  initialExpandedActivities: _expandedActivities,
+                  onExpandedActivitiesChanged: _handleExpandedActivitiesChanged,
+                  onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
+                  unreadDivider: _unreadDivider(unread, entries),
+                  unreadJumpSerial: _unread.jumpSerial,
+                  onUnreadDividerPositionChanged:
+                      _handleUnreadDividerPositionChanged,
+                  onStickyPromptVisibilityChanged:
+                      _handleStickyPromptVisibilityChanged,
+                  entryActions: AcpEntryActions(
+                    forkPoints: _forkPointsOf(session, history),
+                    onCopy: _copyToClipboard,
+                    onFork: _handleForkAtPoint,
+                    rewindCursors: _rewindCursorsOf(session, history),
+                    onEdit: (edit) => unawaited(_editSentMessage(edit)),
+                  ),
                 ),
               ),
             ),
           ),
-        ),
-      // Floating unread pill at the top of the transcript (below the sticky
-      // prompt when shown). Automatically hidden while the unread divider is
-      // already visible on screen or scrolled below the viewport.
-      if (unread != null &&
-          !_unread.digestDismissed &&
-          !_search.isOpen &&
-          (unread.dividerEntryIndex == null ||
-              _unreadDividerPosition == AcpUnreadDividerPosition.aboveViewport))
-        AnimatedPositioned(
-          duration: MediaQuery.maybeDisableAnimationsOf(context) ?? false
-              ? Duration.zero
-              : const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          top: _stickyPromptVisible ? kAcpThreadStickyPromptHeight + 4 : 4,
-          // The transcript runs on behind the floating dock; the pill's room
-          // ends at the dock's top.
-          bottom: bottomInset + 4,
-          left: gutter + kAcpMessageThreadPadding.left,
-          right: gutter + kAcpMessageThreadPadding.right,
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: AcpUnreadDigestBar(
-              state: unread,
-              onJump: () => setState(_unread.jumpToDivider),
-              onDismiss: () => setState(_unread.dismissDigest),
+        // Floating linked-artifact pills at the top of the transcript (below
+        // the sticky prompt when shown). Keeps titles untouched everywhere.
+        if (showsFloatingArtifacts)
+          AnimatedPositioned(
+            duration: disableAnimations
+                ? Duration.zero
+                : const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            top: floatingBarTop,
+            left: 0,
+            right: 0,
+            child: LinkedArtifactFloatingBar(
+              barKey: const ValueKey('agent-chat-floating-artifacts'),
+              artifacts: linkedArtifacts,
+              horizontalPadding: gutter + kAcpMessageThreadPadding.left,
+              onOpenSheet: _openEffectiveLinkedArtifactsSheet,
+              onOpenFile: _openEffectiveLinkedArtifactFile,
             ),
           ),
-        ),
-    ],
-  );
+        // Floating unread pill at the top of the transcript (below the sticky
+        // prompt and linked-artifact pills when shown). Automatically hidden
+        // while the unread divider is already visible on screen or scrolled
+        // below the viewport.
+        if (unread != null &&
+            !_unread.digestDismissed &&
+            !_search.isOpen &&
+            (unread.dividerEntryIndex == null ||
+                _unreadDividerPosition ==
+                    AcpUnreadDividerPosition.aboveViewport))
+          AnimatedPositioned(
+            duration: disableAnimations
+                ? Duration.zero
+                : const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            top:
+                floatingBarTop +
+                (showsFloatingArtifacts ? floatingBarHeight : 0),
+            // The transcript runs on behind the floating dock; the pill's room
+            // ends at the dock's top.
+            bottom: bottomInset + 4,
+            left: gutter + kAcpMessageThreadPadding.left,
+            right: gutter + kAcpMessageThreadPadding.right,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: AcpUnreadDigestBar(
+                state: unread,
+                onJump: () => setState(_unread.jumpToDivider),
+                onDismiss: () => setState(_unread.dismissDigest),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 
   Widget _withChatZoom(Widget child) {
     final size = widget.preferredFontSize;
@@ -5112,6 +5248,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               title: Text('Tasks'),
             ),
           ),
+          if (!widget.embedded && _standaloneLinkedArtifacts.isNotEmpty)
+            PopupMenuItem(
+              value: _ChatAction.linkedArtifacts,
+              child: ListTile(
+                leading: LinkedArtifactIcon(
+                  artifact: LinkedArtifactsSummary.from(
+                    _standaloneLinkedArtifacts,
+                  )?.primary,
+                  genericLink:
+                      LinkedArtifactsSummary.from(_standaloneLinkedArtifacts)
+                          ?.isGenericCountOnly ??
+                      true,
+                  size: 20,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+                title: Text(
+                  'Linked artifacts (${_standaloneLinkedArtifacts.length})',
+                ),
+              ),
+            ),
           const PopupMenuItem(
             value: _ChatAction.workingTreeChanges,
             child: ListTile(
@@ -5375,6 +5531,112 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     return confirmed ?? false;
   }
 
+  void _syncStandaloneLinkedArtifacts() {
+    if (widget.embedded || !mounted) return;
+    final ssh = ref.read(sshServiceProvider);
+    final connectionIds = ssh
+        .getSessionsForHost(_key.hostId)
+        .map((session) => session.connectionId);
+    final cached = MonkeyMuxService.cachedArtifactsForAcpBridge(
+      connectionIds,
+      _key.bridgeId,
+      acpSessionId: _key.acpSessionId,
+      includePrevious: true,
+    );
+    final nextArtifacts = cached?.artifacts ?? const <WindowLinkedArtifact>[];
+    final nextWindow = cached == null
+        ? null
+        : (
+            connectionId: cached.connectionId,
+            sessionName: cached.sessionName,
+            windowId: cached.windowId,
+            acpSessionId: cached.acpSessionId,
+          );
+    if (listEquals(_standaloneLinkedArtifacts, nextArtifacts) &&
+        _standaloneArtifactsWindow == nextWindow) {
+      return;
+    }
+    _standaloneArtifactsWindow = nextWindow;
+    _standaloneLinkedArtifacts = nextArtifacts;
+    _standaloneLinkedArtifactsNotifier.value = nextArtifacts;
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _openStandaloneLinkedArtifactsSheet() async {
+    if (_standaloneLinkedArtifacts.isEmpty || !mounted) return;
+    final initialOwner = _standaloneArtifactsWindow;
+    final initialSession = initialOwner == null
+        ? null
+        : ref.read(sshServiceProvider).getSession(initialOwner.connectionId);
+    final muxService = initialOwner != null && initialSession != null
+        ? ref.read(monkeyMuxServiceProvider)
+        : null;
+    Future<bool> mutateLiveOwner(
+      Future<bool> Function(
+        SshSession sshSession,
+        String sessionName,
+        String windowId,
+        String? agentSessionId,
+      )
+      action,
+      WindowLinkedArtifact artifact,
+    ) async {
+      if (muxService == null || !mounted) return false;
+      final liveOwner = _standaloneArtifactsWindow;
+      if (liveOwner == null) return false;
+      final liveSession = ref
+          .read(sshServiceProvider)
+          .getSession(liveOwner.connectionId);
+      if (liveSession == null) return false;
+      final expectedSessionId = _key.acpSessionId.trim();
+      final agentSessionId =
+          artifact.sessionId ??
+          liveOwner.acpSessionId ??
+          (expectedSessionId.isEmpty ? null : expectedSessionId);
+      return action(
+        liveSession,
+        liveOwner.sessionName,
+        liveOwner.windowId,
+        agentSessionId,
+      );
+    }
+
+    await showLinkedArtifactsSheet(
+      context: context,
+      artifacts: _standaloneLinkedArtifacts,
+      artifactsListenable: _standaloneLinkedArtifactsNotifier,
+      onOpenFile: _openEffectiveLinkedArtifactFile,
+      onRemove: muxService != null
+          ? (artifact) => mutateLiveOwner(
+              (sshSession, sessionName, windowId, agentSessionId) =>
+                  muxService.removeWindowArtifact(
+                    sshSession,
+                    sessionName,
+                    windowId: windowId,
+                    artifact: artifact,
+                    agentSessionId: agentSessionId,
+                  ),
+              artifact,
+            )
+          : null,
+      onRestore: muxService != null
+          ? (artifact) => mutateLiveOwner(
+              (sshSession, sessionName, windowId, agentSessionId) =>
+                  muxService.reportWindowArtifact(
+                    sshSession,
+                    sessionName,
+                    windowId: windowId,
+                    artifact: artifact,
+                    agentSessionId: agentSessionId,
+                  ),
+              artifact,
+            )
+          : null,
+    );
+  }
+
   Future<void> _handleAction(
     _ChatAction action,
     AcpSessionState session,
@@ -5453,6 +5715,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           await _openOngoingActivitySheet(
             initialSection: AcpAgentWorkSection.tasks,
           );
+        case _ChatAction.linkedArtifacts:
+          await _openStandaloneLinkedArtifactsSheet();
         case _ChatAction.workingTreeChanges:
           await _openWorkingTreeChanges(session);
       }
@@ -5759,9 +6023,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final request = _loadingSwitchAgents = Object();
     unawaited(() async {
       try {
+        final effectivePolicy = effectiveAcpPermissionPolicy(
+          localPolicy: session.permissionPolicy,
+          configOptions: session.configOptions,
+          modeState: session.modeState,
+        );
         final config = await service.configFor(
           hostId,
-          autoApprove: session.autoApprovePermissions,
+          autoApprove: effectivePolicy == AcpPermissionPolicy.yolo,
+          permissionPolicy: effectivePolicy,
         );
         if (!mounted ||
             _loadingSwitchAgents != request ||
@@ -5876,10 +6146,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _composer.sendingPaused = true;
     AcpSessionLaunchResult result;
     try {
+      final effectivePolicy = effectiveAcpPermissionPolicy(
+        localPolicy: session.permissionPolicy,
+        configOptions: session.configOptions,
+        modeState: session.modeState,
+      );
+      final effectiveYolo = effectivePolicy == AcpPermissionPolicy.yolo;
       final launchCommandOverride = await _resolveSwitchLaunchCommand(
         hostId: previous.hostId,
         agent: agent,
-        autoApprovePermissions: session.autoApprovePermissions,
+        autoApprovePermissions: effectiveYolo,
       );
       final pendingHandoff = await manager.handoffContext(session);
       if (!mounted) return;
@@ -5888,8 +6164,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         providerId: agent.providerId,
         cwd: session.cwd,
         launchCommandOverride: launchCommandOverride,
-        autoApprovePermissions: session.autoApprovePermissions,
-        permissionPolicy: session.permissionPolicy,
+        autoApprovePermissions: effectiveYolo,
+        permissionPolicy: effectivePolicy,
         pendingHandoffContext: pendingHandoff,
         chooseAuthentication: acpAuthenticationChooser(
           context,
@@ -8051,6 +8327,7 @@ enum _ChatAction {
   signOut,
   workingTreeChanges,
   tasks,
+  linkedArtifacts,
   account,
   usageLimits,
   modelProviders,

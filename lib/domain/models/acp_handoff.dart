@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import 'acp_content.dart';
 import 'acp_json.dart';
+import 'acp_permission_policy.dart';
 import 'acp_provider.dart';
 import 'acp_timeline.dart';
 import 'acp_updates.dart';
@@ -136,9 +137,12 @@ final class AcpHandoffConfig {
   const AcpHandoffConfig({
     required this.enabled,
     this.autoApprove = false,
+    AcpPermissionPolicy? permissionPolicy,
     this.agents = const <AcpHandoffAgent>[],
     this.discoveryFailed = false,
-  });
+  }) : permissionPolicy =
+           permissionPolicy ??
+           (autoApprove ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask);
 
   /// Handoff turned off: the agent's tools answer that it is.
   static const disabled = AcpHandoffConfig(enabled: false);
@@ -149,6 +153,10 @@ final class AcpHandoffConfig {
   /// Whether the calling chat approves permission requests on its own. A
   /// handed-off chat gets the same and never more.
   final bool autoApprove;
+
+  /// Effective permission policy of the calling chat (`ask`,
+  /// `autoAcceptEdits`, or `yolo`).
+  final AcpPermissionPolicy permissionPolicy;
 
   /// The agents a task can go to.
   final List<AcpHandoffAgent> agents;
@@ -168,6 +176,7 @@ final class AcpHandoffConfig {
       <String, Object?>{
         'enabled': enabled,
         'autoApprove': autoApprove,
+        'permissionPolicy': permissionPolicy.name,
         if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
         'initialize': initialize,
         'agents': [for (final agent in agents) agent.toJson()],
@@ -181,8 +190,13 @@ abstract interface class AcpHandoffHost {
   FutureOr<bool> offersHandoffForHost(int hostId);
 
   /// The configuration for a chat on [hostId] that approves permission
-  /// requests on its own exactly when [autoApprove] is set. Must not throw.
-  Future<AcpHandoffConfig> configFor(int hostId, {required bool autoApprove});
+  /// requests on its own exactly when [autoApprove] is set (with optional
+  /// granular [permissionPolicy]). Must not throw.
+  Future<AcpHandoffConfig> configFor(
+    int hostId, {
+    required bool autoApprove,
+    AcpPermissionPolicy? permissionPolicy,
+  });
 }
 
 /// A prompt the bridge sent a session itself: a handed-off task, a reply to

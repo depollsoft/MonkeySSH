@@ -14,6 +14,7 @@ import '../models/acp_authentication.dart';
 import '../models/acp_background_work.dart';
 import '../models/acp_handoff.dart';
 import '../models/acp_json.dart';
+import '../models/acp_permission_policy.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_timeline.dart';
 import '../models/acp_writer_lease.dart';
@@ -3541,6 +3542,10 @@ final class MonkeyMuxAcpTransport
               // A worker told to finish returns the update that asked, and
               // the controller then sees it here.
               if (load.finishing) break;
+              if (query.requireApproval) {
+                _finishHistoryLoad(load);
+                break;
+              }
               final adopt = load.onChildSession(query.parent, query.child);
               if (adopt == null) {
                 _finishHistoryLoad(load);
@@ -5397,7 +5402,16 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     ),
     nextSequence: nextSequence,
     writer: writer is Map ? _parseLeaseHolder(writer) : null,
+    permissionPolicy: _parseBridgePermissionPolicy(map['permissionPolicy']),
   );
+}
+
+AcpPermissionPolicy? _parseBridgePermissionPolicy(Object? raw) {
+  if (raw is! String || raw.isEmpty) return null;
+  for (final candidate in AcpPermissionPolicy.values) {
+    if (candidate.name == raw) return candidate;
+  }
+  return null;
 }
 
 // Match the helper's bounds in acp_session_claim.go. Never truncate an id.

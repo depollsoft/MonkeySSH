@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
+import 'acp_permission_policy.dart';
+
 final _bridgeIdPattern = RegExp(r'^[a-f0-9]{32}$');
 
 /// Returns whether [bridgeId] is a valid opaque MonkeyMux ACP identifier.
@@ -100,6 +102,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.activeSubagentCount = 0,
     this.inFlightSessionRefs,
     this.writer,
+    this.permissionPolicy,
   });
 
   /// Opaque bridge identifier.
@@ -209,6 +212,10 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// Client holding the input lease, when a lease-aware helper reports one.
   final MonkeyMuxAcpLeaseHolder? writer;
+
+  /// Effective permission policy configured on the bridge for its active
+  /// session, when reported by a current helper.
+  final AcpPermissionPolicy? permissionPolicy;
 }
 
 /// The client holding a bridge's input lease, as listed by the helper.
