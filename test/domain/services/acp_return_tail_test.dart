@@ -196,21 +196,25 @@ void main() {
       expectAllThatWasMissed(bridge);
     });
 
-    test('when the bridge lacks a part of the chat after all', () async {
-      final bridge = FakeReturningBridge();
-      await open(bridge);
-      await leave();
-      bridge
-        ..addTurns(40)
-        ..lossy = true;
-      expect(await comeBack(), {
-        _turns(30, 60).join('|'),
-        _turns(30, 100).join('|'),
+    for (final much in [false, true]) {
+      test('when the bridge lacks a part of the chat after all'
+          '${much ? ', though it sends much' : ''}', () async {
+        final bridge = FakeReturningBridge();
+        await open(bridge);
+        await leave();
+        bridge
+          ..addTurns(40)
+          ..lossy = true;
+        if (much) bridge.printMuch();
+        expect(await comeBack(), {
+          _turns(30, 60).join('|'),
+          _turns(30, 100).join('|'),
+        });
+        expect(bridge.hellos, hasLength(3));
+        expectAllThatWasMissed(bridge);
+        expect(bridge.asked, isEmpty);
       });
-      expect(bridge.hellos, hasLength(3));
-      expectAllThatWasMissed(bridge);
-      expect(bridge.asked, isEmpty);
-    });
+    }
   });
 
   for (final (turns, from, earlier) in [
@@ -483,20 +487,25 @@ void main() {
       });
     }
 
-    test('lost while a subagent went on is still there', () async {
-      final bridge = FakeReturningBridge();
-      await open(bridge);
-      bridge.losesPrompts = true;
-      await send(bridge);
-      await until(() => shown().last == 'Prompt 60');
-      bridge.goOnBeside();
-      await until(() => shown().last == 'Beside');
-      await leave();
-      bridge.addTurns(40, prompts: false);
-      await comeBack();
-      expect(bridge.hellos.last['lastAck'], greaterThan(0));
-      expect(shown(), containsAllInOrder(['Prompt 60', 'Beside', 'Answer 99']));
-    });
+    for (final starts in [false, true]) {
+      test(
+        'lost while a subagent ${starts ? 'began' : 'went on'} is still there',
+        () async {
+          final bridge = FakeReturningBridge();
+          await open(bridge);
+          bridge.losesPrompts = true;
+          await send(bridge);
+          await until(() => shown().last == 'Prompt 60');
+          starts ? bridge.startSubagent() : bridge.goOnBeside();
+          await until(() => shown().last != 'Prompt 60');
+          await leave();
+          bridge.addTurns(40, prompts: false);
+          await comeBack();
+          expect(bridge.hellos.last['lastAck'], greaterThan(0));
+          expect(shown(), containsAllInOrder(['Prompt 60', 'Answer 99']));
+        },
+      );
+    }
 
     for (final found in [false, true]) {
       test('lost while the turn that it steers went on is still there'

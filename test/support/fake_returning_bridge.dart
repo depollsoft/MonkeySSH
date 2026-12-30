@@ -248,6 +248,26 @@ class FakeReturningBridge {
     },
   });
 
+  /// Has a tool of the last turn print 2.4 MB.
+  void printMuch() => _say([
+    for (var part = 0; part < 4; part++)
+      {
+        'sessionUpdate': 'tool_call_update',
+        'toolCallId': 'tool-${history.turns - 1}',
+        'content': [
+          {
+            'type': 'content',
+            'content': {'type': 'text', 'text': '$part' * (600 * 1024)},
+          },
+        ],
+      },
+  ]);
+
+  /// Has the agent say that a subagent works.
+  void startSubagent() => _say([
+    {'sessionUpdate': 'subagent_update', 'sessionId': 'child', 'title': 'Side'},
+  ]);
+
   /// Has a subagent of the last turn say something.
   void goOnBeside() => _say([
     {

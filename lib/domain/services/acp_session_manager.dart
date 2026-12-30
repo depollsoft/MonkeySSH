@@ -9680,7 +9680,10 @@ class _SessionController {
         _freshBridge ||
         !_openedBlank ||
         !identical(_openedAttachment, attachment) ||
-        (attachment.replayedBytes(_key.acpSessionId) < _longConversationBytes &&
+        // A short end was asked for, and says nothing of a part it lacks.
+        ((_beforeReopen?.historyGap == false ||
+                attachment.replayedBytes(_key.acpSessionId) <
+                    _longConversationBytes) &&
             // The bridge has the rest, and sends it as the user goes there.
             !attachment.leftEarlierMessages(_key.acpSessionId) &&
             // What this chat held is replaced by all there is.
@@ -9786,7 +9789,9 @@ class _SessionController {
     final recentFrom = bridge.recentFrom;
     // A subagent can go on after a message that the agent never got.
     final last = _state.timeline.entries.lastWhereOrNull(
-      (entry) => acpTimelineEntryOwner(entry) == null,
+      (entry) =>
+          acpTimelineEntryOwner(entry) == null &&
+          !(entry is AcpActivityRecord && entry.kind == 'child'),
     );
     return recentFrom != null &&
         _lastAcknowledgedBridgeSequence > 0 &&
