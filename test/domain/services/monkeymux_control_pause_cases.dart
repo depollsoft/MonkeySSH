@@ -181,6 +181,12 @@ class _Host {
           'status': 'error',
           'error': 'window "@3" not found',
         },
+        {'type': 'list_windows'} => {
+          'id': request['id'],
+          'type': 'window_list',
+          'status': 'ok',
+          'windows': <Object>[],
+        },
         _ => {'id': request['id'], 'type': 'ok', 'status': 'ok'},
       };
 
@@ -310,6 +316,30 @@ void registerDomainServicesMonkeymuxControlPauseTests() {
       host.goOn();
       await host.pass(_seconds);
       expect(beat.worked, isTrue);
+      expect(host.channels, hasLength(1));
+      verifyNever(host.channels.single.session.close);
+    });
+
+    withHost('keep the channel while a window list waits too', (host) async {
+      host.standStill();
+      final start = host.async.elapsed;
+      _Try list() =>
+          host.attempt(() => host.service.listWindows(host.session, 'work'));
+      final first = list();
+      final tap = host.tap();
+      await host.pass(_seconds * 29);
+      expect([first.at, tap.at], [null, null]);
+      // The list has a limit of its own, which leaves the channel alone.
+      await host.pass(_seconds);
+      expect(first.at! - start, _seconds * 30);
+      expect(first.error, isA<TimeoutException>());
+      expect(tap.at, isNull);
+
+      final second = list();
+      await host.pass(_seconds * 5);
+      host.goOn();
+      await host.pass(_seconds);
+      expect([second.worked, tap.worked], [true, true]);
       expect(host.channels, hasLength(1));
       verifyNever(host.channels.single.session.close);
     });
