@@ -50,25 +50,48 @@ func (l *phoneLink) Write(data []byte) (int, error) {
 
 func (l *phoneLink) Close() error { return nil }
 
+// The whole takes longer than the limit, but none of its pieces does.
 func TestWriteWhileTakenKeepsASlowPeer(t *testing.T) {
 	t.Parallel()
-	data := bytes.Repeat([]byte("0123456789"), 10_000)
-	link := &phoneLink{take: 7_000}
-	written, err := writeWhileTaken(link, data, time.Minute)
-	if err != nil || written != len(data) || !bytes.Equal(link.taken.Bytes(), data) {
+	const stall, pieces = time.Second, 8
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	data := bytes.Repeat([]byte("01234567"), pieces*attachWriteChunkBytes/8)
+	received := make(chan []byte, 1)
+	go func() {
+		taken := make([]byte, len(data))
+		for piece := range pieces {
+			time.Sleep(stall / 4)
+			if _, err := io.ReadFull(peer, taken[piece*attachWriteChunkBytes:][:attachWriteChunkBytes]); err != nil {
+				break
+			}
+		}
+		received <- taken
+	}()
+	started := time.Now()
+	written, err := writeWhileTaken(conn, data, stall)
+	if err != nil || written != len(data) {
 		t.Fatalf("wrote %d of %d bytes, %v", written, len(data), err)
 	}
-	if link.expired == 0 {
-		t.Fatal("no write ran into its deadline, the test shows nothing")
+	if took := time.Since(started); took <= stall {
+		t.Fatalf("took %v, within the limit of %v, the test shows nothing", took, stall)
+	}
+	if !bytes.Equal(<-received, data) {
+		t.Fatal("the peer received something else")
 	}
 }
 
-func TestWriteWhileTakenGivesUpOnAPeerThatTakesNothing(t *testing.T) {
+// Nor does the part that a peer took before it stopped start the time again.
+func TestWriteWhileTakenGivesUpOnAPeerThatStopped(t *testing.T) {
 	t.Parallel()
-	link := &phoneLink{}
-	written, err := writeWhileTaken(link, make([]byte, 100_000), time.Minute)
-	if written != 0 || !errors.Is(err, os.ErrDeadlineExceeded) || link.expired != 1 {
-		t.Fatalf("wrote %d bytes in %d tries, %v; want one try and its deadline", written, link.expired, err)
+	for _, take := range []int{0, 7_000} {
+		link := &phoneLink{take: take}
+		written, err := writeWhileTaken(link, make([]byte, 100_000), time.Minute)
+		if written != take || !errors.Is(err, os.ErrDeadlineExceeded) || link.expired != 1 {
+			t.Fatalf("wrote %d bytes in %d tries, %v; want %d in one try and its deadline",
+				written, link.expired, err, take)
+		}
 	}
 }
 

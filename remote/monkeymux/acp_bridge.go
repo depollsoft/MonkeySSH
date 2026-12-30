@@ -1745,7 +1745,9 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 // Only session/update frames wait. A request or a response the bridge has read
 // goes out at once, into the part of the queue kept free for it. A client that
 // takes nothing for acpLoadClientStall is detached, and resumes from its last
-// ACK. Outside a load the agent never waits for a client.
+// ACK. A device that already shows the conversation gets only the number of such
+// an update, see loadOwnerLocked, so the update's size doesn't count for it.
+// Outside a load the agent never waits for a client.
 func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 	stall := b.loadClientStall
 	if stall <= 0 {
@@ -1753,14 +1755,28 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 	}
 	started := time.Now()
 	checked := false
+	var update struct {
+		Method string `json:"method"`
+		Params struct {
+			SessionID string `json:"sessionId"`
+			Update    struct {
+				Kind string `json:"sessionUpdate"`
+			} `json:"update"`
+		} `json:"params"`
+	}
 	for {
 		var behind *acpBridgeClient
 		b.mu.Lock()
 		if len(b.loadingSessions) > 0 {
+			var route acpEventRoute
+			if checked && update.Params.Update.Kind != "state_update" {
+				route.only = b.loadOwnerLocked(update.Params.SessionID)
+			}
 			for _, client := range b.clients {
 				queued := client.queuedBytes.Load()
 				if len(client.send) >= acpLoadQueueHighWater ||
-					queued > 0 && queued+int64(len(frame)) > acpLoadQueueHighWaterBytes {
+					queued > 0 && queued+int64(len(frame)) > acpLoadQueueHighWaterBytes &&
+						!b.passiveForLocked(client, route, "") {
 					behind = client
 					break
 				}
@@ -1771,13 +1787,13 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 			return
 		}
 		if !checked {
-			var update struct {
-				Method string `json:"method"`
-			}
-			if json.Unmarshal(frame, &update) != nil || update.Method != "session/update" {
+			_ = json.Unmarshal(frame, &update)
+			if update.Method != "session/update" {
 				return
 			}
+			// Look again, now that it is known whom the update goes to.
 			checked = true
+			continue
 		}
 		// Every client's time runs from the start of this wait, so that
 		// several stalled ones hold the agent no longer than one.
@@ -4745,9 +4761,9 @@ func replayHasGap(replay []acpReplayEvent, after uint64, highWater uint64) bool 
 	return expected != highWater+1
 }
 
-// acpDeadlineWriter gives up once its peer has taken nothing for timeout, so a
-// stalled one cannot block a bridge writer goroutine indefinitely. The deadline
-// is cleared once a write returns: an idle connection has none.
+// acpDeadlineWriter gives up once its peer stalls for timeout, so it cannot
+// block a bridge writer goroutine indefinitely; see writeWhileTaken. The
+// deadline is cleared once a write returns: an idle connection has none.
 type acpDeadlineWriter struct {
 	conn    net.Conn
 	timeout time.Duration
