@@ -202,6 +202,7 @@ Widget projectsHome({
   List<AcpSessionState> chats = const [],
   Map<String, AgentLaunchPreset> presets = const {},
   void Function(String workspace)? onListWindows,
+  Duration? listDelay,
 }) {
   final mux = MockMonkeyMuxService();
   final tmux = MockTmuxService();
@@ -219,6 +220,7 @@ Widget projectsHome({
   when(() => mux.watchWindowChanges(any(), any())).thenAnswer((_) => idle());
   when(() => mux.listWindows(any(), any())).thenAnswer((call) async {
     onListWindows?.call(call.positionalArguments[1] as String);
+    if (listDelay != null) await Future<void>.delayed(listDelay);
     final session = call.positionalArguments.first as SshSession;
     return sessions.live[session.connectionId - 1].windows;
   });
@@ -399,6 +401,7 @@ void registerHomeProjectsCases() {
       List<AcpSessionState> chats = const [],
       Map<String, AgentLaunchPreset> presets = const {},
       void Function(String workspace)? onListWindows,
+      Duration? listDelay,
       bool byProject = true,
       Size size = const Size(390, 844),
     }) async {
@@ -432,6 +435,7 @@ void registerHomeProjectsCases() {
           chats: chats,
           presets: presets,
           onListWindows: onListWindows,
+          listDelay: listDelay,
         ),
       );
       await tester.pumpAndSettle();
@@ -849,6 +853,74 @@ void registerHomeProjectsCases() {
       );
       expect(find.text('shell'), findsOneWidget);
       expect(find.text('Sibling chat'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('scrolling never moves rows by itself', (tester) async {
+      // Two hosts for each project, whose windows take a while to list.
+      const names = ['alpha', 'beta', 'delta', 'gamma', 'kappa', 'omega'];
+      await pump(
+        tester,
+        hosts: [
+          for (final id in [1, 2])
+            projectHost(
+              id,
+              'Host$id',
+              projects: [for (final name in names) project(name)],
+            ),
+        ],
+        live: [
+          for (final id in [1, 2])
+            for (final name in names)
+              LiveProject(id, name, [
+                for (var i = 0; i < 5; i++) _window(i, '$name $id-$i'),
+              ]),
+        ],
+        listDelay: const Duration(milliseconds: 200),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      final position = tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: find.byType(CustomScrollView),
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position;
+      Map<String, double> rows() => {
+        for (final element
+            in find.textContaining(RegExp(r'^[a-z]+ \d-\d$')).evaluate())
+          (element.widget as Text).data!: tester
+              .getTopLeft(find.byWidget(element.widget))
+              .dy,
+      };
+
+      /// Scrolls until the list ends. Rows may only follow the finger.
+      Future<void> scroll(double step) async {
+        while (true) {
+          final next = position.pixels + step;
+          if (next < 0 || next > position.maxScrollExtent) return;
+          final before = rows();
+          position.jumpTo(next);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          await tester.pump();
+          expect(position.pixels, closeTo(next, 0.01));
+          final after = rows();
+          for (final name in before.keys.where(after.containsKey)) {
+            expect(
+              after[name],
+              closeTo(before[name]! - step, 0.01),
+              reason: name,
+            );
+          }
+        }
+      }
+
+      await scroll(150);
+      expect(position.pixels, greaterThan(1500));
+      await scroll(-150);
+      expect(position.pixels, lessThan(150));
       await tester.pumpWidget(const SizedBox());
     });
 

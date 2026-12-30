@@ -87,6 +87,47 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       },
     );
 
+    test('a new badge restores the last windows of its workspace', () async {
+      const work = (backend: RemoteMuxBackend.tmux, name: 'work');
+      MuxBadgeController rebuilt() {
+        final next = MuxBadgeController(
+          getSession: () => session,
+          resolveBackend: (_) => backend,
+          resolveSessionName: (_, _) async => 'work',
+          serviceForBackend: (_) => mux,
+          extraFlags: () => '-L test',
+          onWindowsChanged: published.add,
+          disconnect: (_) async {},
+        );
+        addTearDown(next.dispose);
+        return next;
+      }
+
+      controller.restore(session, work);
+      expect(controller.queried, isFalse);
+      const windows = [TmuxWindow(index: 0, name: 'editor', isActive: true)];
+      when(() => mux.listWindows(session, 'work', extraFlags: '-L test'))
+          .thenAnswer((_) async => windows);
+      await controller.queryTmux();
+      controller.dispose();
+      published.clear();
+
+      final other = rebuilt()
+        ..restore(session, (backend: RemoteMuxBackend.tmux, name: 'other'));
+      expect(other.windows, isNull);
+      final next = rebuilt()..restore(session, work);
+      expect(next.queried, isTrue);
+      expect(next.windows, windows);
+      expect(published, isEmpty);
+      // The first answer is reported even when nothing changed.
+      await next.queryTmux();
+      expect(published, [windows]);
+
+      // An ended workspace leaves nothing to restore.
+      events.add(const TmuxWindowListEvent([]));
+      expect((rebuilt()..restore(session, work)).windows, isNull);
+    });
+
     test('disposal ignores an in-flight window result', () async {
       final result = Completer<List<TmuxWindow>>();
       final started = Completer<void>();

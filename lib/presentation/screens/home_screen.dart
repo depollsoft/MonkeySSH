@@ -4113,6 +4113,23 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   bool _needsTmuxQuery = true;
 
   @override
+  void initState() {
+    super.initState();
+    final session = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(widget.connectionId);
+    if (session == null) return;
+    final workspace = widget.windowsOnly
+        ? knownMuxWorkspace(
+            session,
+            backend: widget.configuredMuxBackend,
+            name: widget.preferredSessionName,
+          )
+        : knownMuxWorkspace(session);
+    if (workspace != null) _badge.restore(session, workspace);
+  }
+
+  @override
   void didUpdateWidget(covariant _TmuxConnectionBadge oldWidget) {
     super.didUpdateWidget(oldWidget);
     final connectionChanged = oldWidget.connectionId != widget.connectionId;
