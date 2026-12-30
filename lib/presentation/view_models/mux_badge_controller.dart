@@ -477,13 +477,14 @@ class MuxBadgeController extends ChangeNotifier {
         return;
       }
       final mux = serviceForBackend(muxBackend);
-      if (_heardEnd && mux is MonkeyMuxService) {
-        final hasEnded = await mux.isWorkspaceMissing(session, sessionName);
+      if (_restored && mux is MonkeyMuxService) {
+        final isMissing = await mux.isWorkspaceMissing(session, sessionName);
         if (!_isCurrentTmuxQuery(queryGeneration)) return;
-        if (hasEnded) {
+        if (isMissing && _heardEnd) {
           await _showEnded(session, sessionName, serverId: null);
           return;
         }
+        if (isMissing) _forgetRestored(session);
       }
       _scheduleTmuxRetry();
       _change(() {
@@ -508,6 +509,15 @@ class MuxBadgeController extends ChangeNotifier {
         );
       }
     }
+  }
+
+  /// Drops windows whose workspace is gone. No list said that it ended, so
+  /// its server may only be restarting: stay connected and keep looking.
+  void _forgetRestored(SshSession session) {
+    _lastWindows[session] = null;
+    _restored = false;
+    windows = null;
+    onWindowsChanged(null);
   }
 
   Future<void> _showEnded(

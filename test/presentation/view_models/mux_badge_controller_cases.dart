@@ -358,6 +358,48 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       },
     );
 
+    test('windows of a workspace that ended unheard go away', () async {
+      const work = (backend: RemoteMuxBackend.monkeyMux, name: 'work');
+      backend = RemoteMuxBackend.monkeyMux;
+      await controller.queryTmux();
+      controller.dispose();
+      published.clear();
+      final monkeyMux = MockMonkeyMuxService();
+      when(() => monkeyMux.watchWindowChanges(session, 'work'))
+          .thenAnswer((_) => events.stream);
+      when(() => monkeyMux.refreshWindows(session, 'work')).thenThrow(
+        const MonkeyMuxInstallException('MonkeyMux control channel closed.'),
+      );
+      final probes = [false, true];
+      when(() => monkeyMux.isWorkspaceMissing(session, 'work'))
+          .thenAnswer((_) async => probes.removeAt(0));
+      const back = [TmuxWindow(index: 0, name: 'back', isActive: true)];
+      when(() => monkeyMux.listWindows(session, 'work'))
+          .thenAnswer((_) async => back);
+      final next = MuxBadgeController(
+        getSession: () => session,
+        resolveBackend: (_) => backend,
+        resolveSessionName: (_, _) async => 'work',
+        serviceForBackend: (_) => monkeyMux,
+        extraFlags: () => null,
+        onWindowsChanged: published.add,
+        disconnect: (_) async => disconnected++,
+        isAppForeground: () => true,
+        retryInitialDelay: const Duration(milliseconds: 10),
+      )..restore(session, work);
+      addTearDown(next.dispose);
+      await next.queryTmux();
+      // A lost answer says nothing about the workspace.
+      expect(next.windows!.single.name, 'editor');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(probes, isEmpty);
+      // The server may only be restarting, so stay connected and look again.
+      expect(disconnected, 0);
+      expect(published, [null, back]);
+      expect(next.windows, back);
+      expect(next.isRestored, isFalse);
+    });
+
     test('cached news does not relabel the windows a host confirms', () async {
       const work = (backend: RemoteMuxBackend.tmux, name: 'work');
       await controller.queryTmux();
