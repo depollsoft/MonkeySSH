@@ -4,15 +4,14 @@ import '../../data/database/database.dart';
 import '../../domain/models/host_project.dart';
 import '../../domain/models/tmux_state.dart';
 
-/// A live connection and the project it has open, when that is known.
+/// A live connection and the project or workspace it has open, when known.
 ///
-/// [detached] is whether it left its workspace for a plain shell. Without a
-/// project, any other connection has yet to attach.
+/// [agentWorkspace] is the one its host's coding agent starts in, if any.
 typedef ProjectConnection = ({
   int id,
   int hostId,
   String? project,
-  bool detached,
+  String? agentWorkspace,
 });
 
 /// One host's copy of a project.
@@ -38,6 +37,10 @@ final class ProjectHostEntry {
 
   /// Connections with the project open, oldest first.
   final List<int> connectionIds;
+
+  /// Whether the project can be opened without a connection that has it open.
+  bool get isSaved =>
+      host?.projects.any((saved) => saved.name == project.name) ?? false;
 }
 
 /// Every host that has a project of the same name.
@@ -67,7 +70,7 @@ typedef ProjectOverview = ({
   /// The other projects, by name.
   List<ProjectGroup> saved,
 
-  /// Hosts without a project, in the user's order.
+  /// Hosts without a saved project, in the user's order.
   List<Host> hosts,
 
   /// Connections without a project, on hosts not in [hosts].
@@ -76,51 +79,40 @@ typedef ProjectOverview = ({
 
 String _key(String name) => name.trim().toLowerCase();
 
-/// Projects a host offers, including a lone workspace that [HostProjects]
-/// leaves out because the host itself opens it.
-List<HostProject> _projectsOf(Host host) {
-  final projects = host.projects;
-  if (projects.isNotEmpty) return projects;
-  final name = _defaultWorkspace(host);
-  return [
-    if (name != null)
-      HostProject(
-        name: name,
-        directory: host.tmuxWorkingDirectory?.trim() ?? '',
-      ),
-  ];
-}
-
-String? _defaultWorkspace(Host host) => resolvePreferredTmuxSessionName(
-  structuredSessionName: host.tmuxSessionName,
-  autoConnectCommand: host.autoConnectCommand,
-);
+/// Whether [connection] shows the workspace that [host] opens by itself.
+bool _showsDefault(ProjectConnection connection, Host? host) =>
+    connection.project == connection.agentWorkspace ||
+    host != null &&
+        connection.project ==
+            resolvePreferredTmuxSessionName(
+              structuredSessionName: host.tmuxSessionName,
+              autoConnectCommand: host.autoConnectCommand,
+            );
 
 /// Groups [hosts] and [connections] by project name.
 ///
-/// Open projects come first. A connection that has yet to attach counts
-/// towards its host's default workspace. One that has left its workspace has no
-/// project.
+/// Open projects come first. A host's default workspace is no project: it is
+/// usually named after the host, and opening the host opens it.
 ProjectOverview groupByProject({
   required List<Host> hosts,
   required List<ProjectConnection> connections,
 }) {
   final hostById = {for (final host in hosts) host.id: host};
+  final savedByHost = {
+    for (final host in hosts) host.id: host.additionalProjects,
+  };
   final live = <(int, String), List<int>>{};
-  final names = <(int, String), String>{};
   final loose = <ProjectConnection>[];
   for (final connection in connections) {
-    final host = hostById[connection.hostId];
-    final name =
-        connection.project ??
-        (host == null || connection.detached ? null : _defaultWorkspace(host));
-    if (name == null) {
+    final (:hostId, :project, id: _, agentWorkspace: _) = connection;
+    final isSaved =
+        savedByHost[hostId]?.any((saved) => saved.name == project) ?? false;
+    if (project == null ||
+        !isSaved && _showsDefault(connection, hostById[hostId])) {
       loose.add(connection);
-      continue;
+    } else {
+      (live[(hostId, project)] ??= []).add(connection.id);
     }
-    final key = (connection.hostId, name);
-    (live[key] ??= []).add(connection.id);
-    names[key] = name;
   }
 
   final groups = <String, List<ProjectHostEntry>>{};
@@ -129,7 +121,7 @@ ProjectOverview groupByProject({
 
   final withoutProject = <Host>[];
   for (final host in hosts) {
-    final saved = _projectsOf(host);
+    final saved = savedByHost[host.id]!;
     for (final project in saved) {
       add(
         ProjectHostEntry(
@@ -152,7 +144,7 @@ ProjectOverview groupByProject({
         ),
       );
     }
-    if (saved.isEmpty && unsaved.isEmpty) withoutProject.add(host);
+    if (saved.isEmpty) withoutProject.add(host);
   }
   for (final MapEntry(:key, :value) in live.entries) {
     add(

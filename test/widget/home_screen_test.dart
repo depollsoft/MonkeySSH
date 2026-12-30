@@ -1620,7 +1620,7 @@ void main() {
         lessThanOrEqualTo(466 - 84),
       );
       expect(
-        tester.getRect(findTooltip('Add Host')).right,
+        tester.getRect(find.text('Add Host')).right,
         lessThanOrEqualTo(466 - 84),
       );
       // Without a vertical bar, Add Host stays in the panel header.

@@ -37,8 +37,11 @@ class _ProjectsView extends ConsumerWidget {
               id: id,
               hostId: hostId,
               project: ref.watch(connectionWorkspaceProvider(id)),
-              // Leaving a workspace also changes the provider above.
-              detached: sessions.getSession(id)?.hasLeftMux ?? false,
+              agentWorkspace: ref
+                  .watch(hostAgentBadgePreferencesProvider(hostId))
+                  .asData
+                  ?.value
+                  .sessionName,
             ),
       ],
     );
@@ -103,10 +106,7 @@ class _ProjectsView extends ConsumerWidget {
           ),
         ],
         if (hasOthers) ...[
-          if (hasProjects)
-            const _ProjectsHeading('no project')
-          else if (query.isEmpty)
-            const SliverToBoxAdapter(child: _NoProjectsHint()),
+          if (hasProjects) const _ProjectsHeading('no project'),
           SliverList.list(
             children: [
               for (final connection in visible.connections)
@@ -164,32 +164,6 @@ class _ProjectDivider extends StatelessWidget {
   @override
   Widget build(BuildContext context) =>
       Divider(height: 1, color: Theme.of(context).colorScheme.outlineVariant);
-}
-
-class _NoProjectsHint extends StatelessWidget {
-  const _NoProjectsHint();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(_projectInset, 16, _projectInset, 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('No projects yet', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 4),
-          Text(
-            'Edit a host to add its project folders. Projects with the same '
-            'name are listed together across hosts.',
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 }
 
 /// A project's name, pinned while its hosts and windows scroll under it.
@@ -387,7 +361,7 @@ class _ProjectHostSection extends ConsumerWidget {
 void _openProjectConnection(BuildContext context, int hostId, int id) =>
     _openTerminalRoute(context, '/terminal/$hostId?connectionId=$id');
 
-/// Opens a project where it is live, or connects to its host.
+/// Opens a project where it is live, or connects to its host if it is saved.
 void _openProjectEntry(
   BuildContext context,
   WidgetRef ref,
@@ -401,15 +375,7 @@ void _openProjectEntry(
     _openProjectConnection(context, entry.hostId, lead);
     return;
   }
-  final host = entry.host;
-  if (host == null) return;
-  if (host.projects.any((project) => project.name == entry.project.name)) {
-    _openProject(context, host.id, entry.project.name);
-  } else {
-    // Only a host's default workspace gets here. Its connections may have
-    // moved on to other workspaces, so run the host's own startup again.
-    unawaited(_HostRow._openNewConnection(context, ref, host));
-  }
+  if (entry.isSaved) _openProject(context, entry.hostId, entry.project.name);
 }
 
 /// One host's copy of a project.
@@ -466,104 +432,115 @@ class _ProjectHostRow extends ConsumerWidget {
     Future<void> showActions(BuildContext context, Offset position) =>
         _showProjectEntryMenu(context, ref, position, entry, hostName);
 
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: () => _openProjectEntry(context, ref, entry),
-        onLongPress: () => unawaited(
-          _showContextMenuAtCenter(
-            context,
-            (position) => showActions(context, position),
+    void open() => _openProjectEntry(context, ref, entry);
+    void showActionsHere() => unawaited(
+      _showContextMenuAtCenter(
+        context,
+        (position) => showActions(context, position),
+      ),
+    );
+    void showActionsAt(TapUpDetails details) =>
+        unawaited(showActions(context, details.globalPosition));
+    // Without a project, the row sits among the host rows and lines up there.
+    final row = Row(
+      children: [
+        SizedBox(
+          width: unprojected ? 10 : _projectIconSize,
+          child: Center(
+            child: compact
+                ? Icon(
+                    Icons.folder_outlined,
+                    size: _projectIconSize,
+                    color: colors.onSurfaceVariant,
+                  )
+                : ConnectionStatusDot(
+                    isConnected: states.connected,
+                    isConnecting: states.connecting,
+                    size: 10,
+                  ),
           ),
         ),
-        onSecondaryTapUp: (details) =>
-            unawaited(showActions(context, details.globalPosition)),
-        child: Padding(
-          padding: const EdgeInsetsDirectional.fromSTEB(_projectInset, 4, 8, 4),
-          child: Row(
+        SizedBox(width: unprojected ? 14 : _projectTextGap),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SizedBox(
-                width: _projectIconSize,
-                child: Center(
-                  child: compact
-                      ? Icon(
-                          Icons.folder_outlined,
-                          size: _projectIconSize,
-                          color: colors.onSurfaceVariant,
-                        )
-                      : ConnectionStatusDot(
-                          isConnected: states.connected,
-                          isConnecting: states.connecting,
-                          size: 10,
-                        ),
+              Text(
+                compact ? entry.project.name : hostName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FluttyTheme.itemTitle(
+                  theme,
+                  fontSize: compact || unprojected ? 15 : 14,
                 ),
               ),
-              const SizedBox(width: _projectTextGap),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+              SizedBox(height: unprojected ? 4 : 2),
+              Text.rich(
+                TextSpan(
                   children: [
-                    Text(
-                      compact ? entry.project.name : hostName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: FluttyTheme.itemTitle(
-                        theme,
-                        fontSize: compact ? 15 : 14,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text.rich(
+                    if (compact)
                       TextSpan(
-                        children: [
-                          if (compact)
-                            TextSpan(
-                              text: '$hostName  ',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: colors.onSurfaceVariant,
-                              ),
-                            ),
-                          TextSpan(
-                            text: unprojected
-                                ? 'Connection #${ids.last}'
-                                : directory,
-                          ),
-                        ],
+                        text: '$hostName  ',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
                       ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: mono,
+                    TextSpan(
+                      text: unprojected ? 'Connection #${ids.last}' : directory,
                     ),
                   ],
                 ),
-              ),
-              if (status != null) ...[
-                const SizedBox(width: 8),
-                Text(
-                  status,
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: states.connected
-                        ? colors.onPrimaryContainer
-                        : colors.onSurfaceVariant,
-                  ),
-                ),
-              ],
-              Builder(
-                builder: (buttonContext) => _SmallIconButton(
-                  icon: Icons.more_horiz,
-                  tooltip: unprojected
-                      ? 'Actions for $hostName'
-                      : 'Actions for ${entry.project.name} on $hostName',
-                  onTap: () => unawaited(
-                    _showContextMenuAtCenter(
-                      buttonContext,
-                      (position) => showActions(context, position),
-                    ),
-                  ),
-                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: mono,
               ),
             ],
           ),
+        ),
+        if (status != null) ...[
+          const SizedBox(width: 8),
+          Text(
+            status,
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: states.connected
+                  ? colors.onPrimaryContainer
+                  : colors.onSurfaceVariant,
+            ),
+          ),
+        ],
+        Builder(
+          builder: (buttonContext) => _SmallIconButton(
+            icon: Icons.more_horiz,
+            tooltip: unprojected
+                ? 'Actions for $hostName'
+                : 'Actions for ${entry.project.name} on $hostName',
+            onTap: () => unawaited(
+              _showContextMenuAtCenter(
+                buttonContext,
+                (position) => showActions(context, position),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+    if (unprojected) {
+      return _HomeListRow(
+        onTap: open,
+        onLongPress: showActionsHere,
+        onSecondaryTapUp: showActionsAt,
+        child: row,
+      );
+    }
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: open,
+        onLongPress: showActionsHere,
+        onSecondaryTapUp: showActionsAt,
+        child: Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(_projectInset, 4, 8, 4),
+          child: row,
         ),
       ),
     );
@@ -658,7 +635,7 @@ Future<void> _showProjectEntryMenu(
         ),
       ),
       const PopupMenuDivider(height: 8),
-      if (live.isNotEmpty || entry.host != null)
+      if (live.isNotEmpty || entry.isSaved)
         PopupMenuItem(
           value: 'open',
           child: item(Icons.link, live.isEmpty ? 'Connect' : 'Resume'),

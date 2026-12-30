@@ -167,20 +167,6 @@ class ProjectSessions extends ActiveSessionsNotifier {
     state = {...state};
   }
 
-  /// Hosts asked for a connection of their own.
-  final connected = <int>[];
-
-  @override
-  Future<SshConnectionResult> connect(
-    int hostId, {
-    SshConnectionCancellationToken? cancellationToken,
-    bool forceNew = false,
-    bool useHostThemeOverrides = true,
-  }) async {
-    if (forceNew) connected.add(hostId);
-    return const SshConnectionResult.userCancelled();
-  }
-
   @override
   void updateConnectionSessionTitle(int connectionId, String? sessionTitle) {}
 
@@ -196,6 +182,7 @@ Widget projectsHome({
   required AppDatabase db,
   required List<Host> hosts,
   required ProjectSessions sessions,
+  Stream<List<Host>>? hostUpdates,
   List<String>? routes,
   ThemeData? theme,
   HomeScreenTab tab = HomeScreenTab.hosts,
@@ -269,7 +256,9 @@ Widget projectsHome({
       monetizationStateProvider.overrideWith(
         (ref) => Stream.value(freeMonetizationState),
       ),
-      allHostsProvider.overrideWith((ref) => Stream.value(hosts)),
+      allHostsProvider.overrideWith(
+        (ref) => hostUpdates ?? Stream.value(hosts),
+      ),
       activeSessionsProvider.overrideWith(() => sessions),
       monkeyMuxServiceProvider.overrideWithValue(mux),
       tmuxServiceProvider.overrideWithValue(tmux),
@@ -299,13 +288,15 @@ void registerHomeProjectsCases() {
           projectHost(
             1,
             'Studio',
-            workspace: 'zeta',
-            projects: [project('api')],
+            workspace: 'studio',
+            projects: [project('zeta'), project('api')],
           ),
           projectHost(2, 'Linux', projects: [project('API'), project('docs')]),
           projectHost(3, 'Router'),
         ],
-        connections: [(id: 7, hostId: 1, project: 'zeta', detached: false)],
+        connections: [
+          (id: 7, hostId: 1, project: 'zeta', agentWorkspace: null),
+        ],
       );
       expect(_shape(overview.open), {
         'zeta': ['Studio'],
@@ -318,19 +309,58 @@ void registerHomeProjectsCases() {
       expect(overview.open.single.hosts.single.connectionIds, [7]);
     });
 
-    test('lists a lone workspace and an attached one never saved', () {
+    test('leaves out the workspaces hosts open by themselves', () {
       final overview = groupByProject(
-        hosts: [projectHost(1, 'Studio', workspace: 'main')],
+        hosts: [
+          projectHost(1, 'Studio', workspace: 'studio'),
+          projectHost(
+            2,
+            'Linux',
+            workspace: 'linux',
+            projects: [project('api')],
+          ),
+          // Starts an agent in a workspace that only its preset names.
+          projectHost(3, 'Agent'),
+        ],
         connections: [
-          (id: 1, hostId: 1, project: null, detached: false),
-          (id: 2, hostId: 1, project: 'scratch', detached: false),
+          (id: 1, hostId: 1, project: 'studio', agentWorkspace: null),
+          (id: 2, hostId: 2, project: 'linux', agentWorkspace: null),
+          (id: 3, hostId: 3, project: 'agent', agentWorkspace: 'agent'),
+        ],
+      );
+      expect(overview.open, isEmpty);
+      expect(_shape(overview.saved), {
+        'api': ['Linux'],
+      });
+      expect(overview.hosts.map((host) => host.label), ['Studio', 'Agent']);
+      // Host rows already show the other two.
+      expect(overview.connections.map((c) => c.id), [2]);
+    });
+
+    test('lists a saved project that an old agent preset also names', () {
+      final overview = groupByProject(
+        hosts: [
+          projectHost(1, 'Linux', projects: [project('api')]),
+        ],
+        connections: [
+          (id: 1, hostId: 1, project: 'api', agentWorkspace: 'api'),
+        ],
+      );
+      expect(overview.open.single.hosts.single.connectionIds, [1]);
+    });
+
+    test('lists an open workspace never saved beside its host', () {
+      final overview = groupByProject(
+        hosts: [projectHost(1, 'Studio', workspace: 'studio')],
+        connections: [
+          (id: 1, hostId: 1, project: null, agentWorkspace: null),
+          (id: 2, hostId: 1, project: 'scratch', agentWorkspace: null),
         ],
       );
       expect(_shape(overview.open), {
-        'main': ['Studio'],
         'scratch': ['Studio'],
       });
-      expect(overview.hosts, isEmpty);
+      expect(overview.hosts.single.label, 'Studio');
       expect(overview.connections, isEmpty);
     });
 
@@ -341,9 +371,9 @@ void registerHomeProjectsCases() {
           projectHost(2, 'Router'),
         ],
         connections: [
-          (id: 1, hostId: 9, project: 'gone', detached: false),
-          (id: 2, hostId: 1, project: null, detached: false),
-          (id: 3, hostId: 2, project: null, detached: false),
+          (id: 1, hostId: 9, project: 'gone', agentWorkspace: null),
+          (id: 2, hostId: 1, project: null, agentWorkspace: null),
+          (id: 3, hostId: 2, project: null, agentWorkspace: null),
         ],
       );
       expect(_shape(overview.open), {
@@ -362,7 +392,7 @@ void registerHomeProjectsCases() {
       ];
       final overview = groupByProject(
         hosts: hosts,
-        connections: [(id: 4, hostId: 2, project: null, detached: false)],
+        connections: [(id: 4, hostId: 2, project: null, agentWorkspace: null)],
       );
       Map<String, List<String>> saved(String query) =>
           _shape(filterProjects(overview, query, hosts: hosts).saved);
@@ -387,7 +417,12 @@ void registerHomeProjectsCases() {
 
   group('projects view', () {
     final defaultHosts = [
-      projectHost(1, 'Studio', workspace: 'app', projects: [project('docs')]),
+      projectHost(
+        1,
+        'Studio',
+        workspace: 'studio',
+        projects: [project('app'), project('docs')],
+      ),
       projectHost(2, 'Linux', projects: [project('app', '/srv/app')]),
       projectHost(3, 'Router'),
     ];
@@ -397,6 +432,7 @@ void registerHomeProjectsCases() {
       WidgetTester tester, {
       int windows = 2,
       List<Host>? hosts,
+      Stream<List<Host>>? hostUpdates,
       List<LiveProject>? live,
       List<AcpSessionState> chats = const [],
       Map<String, AgentLaunchPreset> presets = const {},
@@ -430,6 +466,7 @@ void registerHomeProjectsCases() {
         projectsHome(
           db: db,
           hosts: hosts,
+          hostUpdates: hostUpdates,
           sessions: sessions,
           routes: routes,
           chats: chats,
@@ -490,6 +527,7 @@ void registerHomeProjectsCases() {
       expect(order.map(top).toList(), order.map(top).toList()..sort());
       expect(find.text('2 hosts'), findsOneWidget);
       expect(find.text('Resume'), findsOneWidget);
+      expect(find.text('studio'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -671,7 +709,6 @@ void registerHomeProjectsCases() {
     ) async {
       final home = await pump(
         tester,
-        hosts: [projectHost(1, 'Studio', workspace: 'app')],
         live: [
           LiveProject(1, 'app', [_window(0, 'shell')], isAssigned: false),
         ],
@@ -686,26 +723,46 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('a detached terminal leaves its default workspace', (
-      tester,
-    ) async {
+    testWidgets('an open default workspace is no project', (tester) async {
       final home = await pump(
         tester,
-        hosts: [projectHost(1, 'Studio', workspace: 'app')],
         live: [
-          LiveProject(1, 'app', [_window(0, 'shell')], isAssigned: false),
+          LiveProject(1, 'studio', [_window(0, 'shell')]),
         ],
       );
+      double top(String text) => tester.getTopLeft(find.text(text)).dy;
       expect(find.text('open'), findsNothing);
-      expect(find.text('no project'), findsNothing);
-      home.sessions.detach(1);
-      await tester.pumpAndSettle();
-      expect(find.text('no project'), findsOneWidget);
+      expect(find.text('studio'), findsNothing);
       expect(find.text('shell'), findsNothing);
-      await tester.tap(find.text('app'));
+      expect(top('no project'), lessThan(top('Connection #1')));
+      // It lines up with the host rows it sits among.
+      double left(String text) => tester.getTopLeft(find.text(text)).dx;
+      expect(left('Connection #1'), left('Router'));
+      await tester.tap(find.text('Connection #1'));
       await tester.pumpAndSettle();
-      expect(home.sessions.connected, [1]);
-      expect(home.routes, isEmpty);
+      expect(home.routes.last, '/terminal/1?connectionId=1');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('the workspace an agent starts in is no project', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        live: [
+          LiveProject(3, 'router', [_window(0, 'agent')], isAssigned: false),
+        ],
+        presets: const {
+          '3': AgentLaunchPreset(
+            tool: AgentLaunchTool.claudeCode,
+            tmuxSessionName: 'router',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          ),
+        },
+      );
+      expect(find.text('open'), findsNothing);
+      expect(find.text('router'), findsNothing);
+      expect(find.text('Router'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -729,15 +786,8 @@ void registerHomeProjectsCases() {
       final listed = <String>[];
       await pump(
         tester,
-        hosts: [projectHost(1, 'Studio', workspace: 'app')],
         live: [
-          LiveProject(
-            1,
-            'app',
-            [_window(0, 'shell')],
-            isAssigned: false,
-            attached: null,
-          ),
+          LiveProject(1, 'app', [_window(0, 'shell')], attached: null),
         ],
         presets: const {
           '1': AgentLaunchPreset(
@@ -778,7 +828,6 @@ void registerHomeProjectsCases() {
     ) async {
       final home = await pump(
         tester,
-        hosts: [projectHost(1, 'Studio', workspace: 'app')],
         live: [
           for (var i = 0; i < 2; i++)
             LiveProject(1, 'app', [_window(0, 'shell')], isAssigned: false),
@@ -794,26 +843,63 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('live projects outlast the last saved host', (tester) async {
-      await pump(tester, hosts: const []);
+    testWidgets('projects are only offered while a host has one', (
+      tester,
+    ) async {
+      final saved = StreamController<List<Host>>();
+      addTearDown(saved.close);
+      final studio = projectHost(1, 'Studio', workspace: 'studio');
+      saved.add([studio]);
+      await pump(
+        tester,
+        hostUpdates: saved.stream,
+        live: [
+          LiveProject(1, 'studio', [_window(0, 'shell')]),
+        ],
+      );
+      expect(find.text('projects'), findsNothing);
+      expect(findTooltip('Search hosts'), findsOneWidget);
+      expect(find.text('Studio'), findsOneWidget);
+
+      saved.add([studio, defaultHosts[1]]);
+      await tester.pumpAndSettle();
+      // The view chosen earlier comes back with the first project.
+      expect(findTooltip('Search projects'), findsOneWidget);
       expect(find.text('app'), findsOneWidget);
-      expect(find.text('window 0'), findsOneWidget);
+
+      saved.add([studio]);
+      await tester.pumpAndSettle();
+      expect(find.text('projects'), findsNothing);
+      expect(find.text('app'), findsNothing);
+      expect(findTooltip('Search hosts'), findsOneWidget);
+
+      saved.add(const []);
+      await tester.pumpAndSettle();
+      expect(find.text('projects'), findsNothing);
+      expect(find.text('no hosts yet'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('search finds an open project of a deleted host', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        live: [
+          LiveProject(9, 'gone', [_window(0, 'shell')]),
+        ],
+      );
+      expect(find.text('gone'), findsOneWidget);
+      expect(find.text('shell'), findsOneWidget);
       await tester.tap(findTooltip('Search projects'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'nothing');
       await tester.pumpAndSettle();
-      expect(find.text('app'), findsNothing);
-      await tester.enterText(find.byType(TextField), 'AP');
+      expect(find.text('gone'), findsNothing);
+      await tester.enterText(find.byType(TextField), 'GO');
       await tester.pumpAndSettle();
-      expect(find.text('app'), findsOneWidget);
-      await tester.tap(findTooltip('Close search'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('hosts'));
-      await tester.pumpAndSettle();
-      expect(find.text('no hosts yet'), findsOneWidget);
-      await tester.tap(find.text('projects'));
-      await tester.pumpAndSettle();
-      expect(find.text('app'), findsOneWidget);
+      expect(find.text('gone'), findsOneWidget);
+      expect(find.text('docs'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -839,23 +925,6 @@ void registerHomeProjectsCases() {
           greaterThanOrEqualTo(48),
         );
       }
-      await tester.pumpWidget(const SizedBox());
-    });
-
-    testWidgets('a default workspace never resumes the one switched to', (
-      tester,
-    ) async {
-      final home = await pump(
-        tester,
-        hosts: [projectHost(1, 'Studio', workspace: 'app')],
-        live: [
-          LiveProject(1, 'scratch', [_window(0, 'busy')], isAssigned: false),
-        ],
-      );
-      await tester.tap(find.text('app'));
-      await tester.pumpAndSettle();
-      expect(home.sessions.connected, [1]);
-      expect(home.routes, isEmpty);
       await tester.pumpWidget(const SizedBox());
     });
 

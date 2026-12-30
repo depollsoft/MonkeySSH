@@ -166,9 +166,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   /// Shows where an opened connection lives once the terminal closes. The
   /// project view already lists it, so it stays put.
   void showOpenedConnection() {
-    if (_selectedIndex == 0 && ref.read(homeGroupsByProjectNotifierProvider)) {
-      return;
-    }
+    if (_selectedIndex == 0 && ref.read(_projectViewProvider).shown) return;
     switchToConnectionsTab();
   }
 
@@ -1315,6 +1313,18 @@ class _TelemetryOptInPromptCard extends ConsumerWidget {
   }
 }
 
+/// Whether the Hosts tab offers its project view, and whether it is shown.
+final _projectViewProvider = Provider.autoDispose<({bool offered, bool shown})>(
+  (ref) {
+    final chosen = ref.watch(homeGroupsByProjectNotifierProvider);
+    final hosts = ref.watch(allHostsProvider).asData?.value;
+    // Choosing the view took a project, so trust that until the hosts load.
+    final offered =
+        hosts?.any((host) => host.additionalProjects.isNotEmpty) ?? chosen;
+    return (offered: offered, shown: offered && chosen);
+  },
+);
+
 /// Panel for displaying and managing hosts inline.
 class HostsPanel extends ConsumerWidget {
   /// Creates a [HostsPanel].
@@ -1336,17 +1346,10 @@ class HostsPanel extends ConsumerWidget {
     final hostsAsync = ref.watch(allHostsProvider);
     final empty = hostsAsync.asData?.value.isEmpty ?? false;
     final bar = SystemVerticalBarScope.maybeOf(context);
-    // Connections outlive their deleted host, and only the project view
-    // lists them here.
-    final liveCount = ref.watch(
-      connectionIdsProvider.select((ids) => ids.length),
-    );
-    final hasProjectView = !empty || liveCount > 0;
-    final byProject =
-        hasProjectView && ref.watch(homeGroupsByProjectNotifierProvider);
+    final (:offered, shown: byProject) = ref.watch(_projectViewProvider);
     return LibraryPanel(
       title: byProject ? 'projects' : 'hosts',
-      views: !hasProjectView
+      views: !offered
           ? null
           : (
               names: const ['hosts', 'projects'],
@@ -1357,14 +1360,13 @@ class HostsPanel extends ConsumerWidget {
                     .setEnabled(enabled: index == 1),
               ),
             ),
-      count:
-          (hostsAsync.asData?.value.length ?? 0) + (byProject ? liveCount : 0),
+      count: hostsAsync.asData?.value.length ?? 0,
       // Projects are sorted by name.
       canArrange: !byProject,
-      add: showsAddButton && (!empty || byProject || bar != null)
+      add: showsAddButton && (!empty || bar != null)
           ? (icon: Icons.add, label: 'Add Host', run: () => _addHost(context))
           : null,
-      secondary: empty && !byProject
+      secondary: empty
           ? null
           : (
               icon: Icons.upload_file_outlined,
@@ -1807,10 +1809,7 @@ class _HostRow extends ConsumerWidget {
 
     // The host opens its primary mux workspace. Plain SSH has only
     // explicitly saved folders, including the first one.
-    final projects = host.projects;
-    final projectRows = host.projectBackend == null
-        ? projects
-        : projects.skip(1);
+    final projectRows = host.additionalProjects;
 
     // Single per-host watch, paused while another route covers Home.
     return _RouteVisibleValue<HostRowData>(
@@ -1857,8 +1856,7 @@ class _HostRow extends ConsumerWidget {
         : null;
     final resumePrimary =
         status?.open.containsKey(host.tmuxSessionName?.trim()) ?? false;
-    void openHostConnection() =>
-        unawaited(_openHostConnection(context, ref, host));
+    void openHostConnection() => unawaited(_openHostConnection(context, ref));
 
     return _HomeListRow(
       onTap: reorderHandle == null ? openHostConnection : null,
@@ -2011,11 +2009,7 @@ class _HostRow extends ConsumerWidget {
     );
   }
 
-  static Future<void> _openHostConnection(
-    BuildContext context,
-    WidgetRef ref,
-    Host host,
-  ) async {
+  Future<void> _openHostConnection(BuildContext context, WidgetRef ref) async {
     if (host.projects case [final primary, ...]) {
       _openProject(context, host.id, primary.name);
       return;
@@ -2024,7 +2018,7 @@ class _HostRow extends ConsumerWidget {
     final connectionIds = sessionsNotifier.getConnectionsForHost(host.id);
 
     if (connectionIds.isEmpty) {
-      await _openNewConnection(context, ref, host);
+      await _openNewConnection(context, ref);
       return;
     }
 
@@ -2080,7 +2074,7 @@ class _HostRow extends ConsumerWidget {
     }
 
     if (selection == 'new') {
-      await _openNewConnection(context, ref, host);
+      await _openNewConnection(context, ref);
       return;
     }
 
@@ -2096,11 +2090,7 @@ class _HostRow extends ConsumerWidget {
     }
   }
 
-  static Future<void> _openNewConnection(
-    BuildContext context,
-    WidgetRef ref,
-    Host host,
-  ) async {
+  Future<void> _openNewConnection(BuildContext context, WidgetRef ref) async {
     final result = await connectToHostWithProgressDialog(context, ref, host);
 
     if (!context.mounted) {
@@ -2284,10 +2274,10 @@ class _HostRow extends ConsumerWidget {
     }
     switch (selection) {
       case _HostContextAction.connect:
-        await _openHostConnection(context, ref, host);
+        await _openHostConnection(context, ref);
         return;
       case _HostContextAction.newConnection:
-        await _openNewConnection(context, ref, host);
+        await _openNewConnection(context, ref);
         return;
       case _HostContextAction.toggleHomeScreen:
         await _toggleHomeScreenShortcut(
