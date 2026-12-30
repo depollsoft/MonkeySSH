@@ -4065,6 +4065,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           hasLater: view.hasLater,
           waitsForConnection:
               !session.attached || session.status != AcpConnectionStatus.ready,
+          onAskAgain: view.stopped ? _history.askAgain : null,
           opened: view.opened,
           onOpenPrompt: _history.open,
           onCancelOpen: _history.cancelOpen,

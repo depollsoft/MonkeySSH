@@ -301,6 +301,7 @@ final class _HistoryBridge {
                   'clientId': _otherBridgeId,
                   'canSend': true,
                   if (fresh) 'replayMode': 'pending',
+                  'capabilities': [monkeyMuxAcpHistoryPagesCapability],
                   'bridge': _metadata(
                     nextSequence: nextSequence,
                     pendingRequestCount: 0,
@@ -528,6 +529,98 @@ void main() {
         expect(failure, isA<AcpRequestTimeoutException>());
         expect(endedAfter!.inSeconds, 60);
         bridge.close(async);
+      });
+    });
+
+    /// Asks for a page at once, has [send] bring what the bridge sends of the
+    /// answer, and returns when, and how, that ended.
+    (Duration?, Object?) pageOutcome(
+      FakeAsync async,
+      void Function(_TestChannel channel, String answer) send,
+    ) {
+      final bridge = _HistoryBridge(
+        nextSequence: 1,
+        play: (bridge, channel, _) {},
+      );
+      async.elapse(const Duration(minutes: 1));
+      final channel = bridge.channels.single;
+      Duration? endedAfter;
+      Object? outcome;
+      final asked = async.elapsed;
+      unawaited(
+        bridge.transport
+            .requestHistory({'op': 'page', 'before': 7})
+            .then<void>(
+              (body) => outcome = body,
+              onError: (Object error) => outcome = error,
+            )
+            .whenComplete(() => endedAfter = async.elapsed - asked),
+      );
+      final request = _decodeFrame(channel.writes.last);
+      expect(request['type'], 'history');
+      send(
+        channel,
+        _frame({
+          'version': 1,
+          'type': 'history',
+          'bridgeId': _bridgeId,
+          'data': {'ref': (request['data']! as Map)['ref'], 'body': 'the page'},
+        }),
+      );
+      async.elapse(const Duration(minutes: 15));
+      expect(bridge.openedAt, hasLength(1));
+      bridge.close(async);
+      return (endedAfter, outcome);
+    }
+
+    test('a page is waited for as long as parts of it arrive', () {
+      fakeAsync((async) {
+        final (endedAfter, outcome) = pageOutcome(async, (channel, answer) {
+          for (var part = 0; part < 10; part++) {
+            Timer(
+              Duration(seconds: 20 * (part + 1)),
+              () => channel.addText(
+                part < 9
+                    ? answer.substring(part, part + 1)
+                    : answer.substring(part),
+              ),
+            );
+          }
+        });
+        expect(outcome, 'the page');
+        expect(endedAfter!.inSeconds, 200);
+      });
+    });
+
+    test('a page fails 30 s after the bridge fell silent', () {
+      fakeAsync((async) {
+        final (endedAfter, outcome) = pageOutcome(async, (channel, answer) {
+          for (final second in [20, 45]) {
+            Timer(
+              Duration(seconds: second),
+              () => channel.addText(answer.substring(second, second + 1)),
+            );
+          }
+        });
+        expect(outcome, isA<TimeoutException>());
+        expect(endedAfter!.inSeconds, 75);
+      });
+    });
+
+    test('a page that never comes is not waited for as long as the agent '
+        'goes on', () {
+      fakeAsync((async) {
+        final (endedAfter, outcome) = pageOutcome(async, (channel, _) {
+          var sequence = 0;
+          Timer.periodic(const Duration(seconds: 5), (timer) {
+            if (sequence == 150) return timer.cancel();
+            channel.addText(
+              _historyOutput(++sequence, {'jsonrpc': '2.0', 'method': 'event'}),
+            );
+          });
+        });
+        expect(outcome, isA<TimeoutException>());
+        expect(endedAfter!.inSeconds, inInclusiveRange(600, 630));
       });
     });
 
