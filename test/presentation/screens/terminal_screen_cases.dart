@@ -30082,7 +30082,10 @@ void registerTerminalScreenTests({
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
       });
 
-      Future<void> reloadsChatAfterReconnecting(WidgetTester tester) async {
+      Future<void> reloadsChatAfterReconnecting(
+        WidgetTester tester, {
+        required Duration shellOpensAfter,
+      }) async {
         final settingsService = SettingsService(db);
         final presetService = AgentLaunchPresetService(settingsService);
         final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
@@ -30193,7 +30196,14 @@ void registerTerminalScreenTests({
               testSession,
               'agents',
             ),
-          ).thenAnswer((_) async => true);
+          ).thenAnswer(
+            (_) => Future.delayed(
+              testSession == session
+                  ? Duration.zero
+                  : const Duration(seconds: 1),
+              () => true,
+            ),
+          );
           when(() => monkeyMuxService.listWindows(testSession, 'agents'))
               .thenAnswer((_) async => windows);
           when(() => monkeyMuxService.watchWindowChanges(testSession, 'agents'))
@@ -30217,7 +30227,9 @@ void registerTerminalScreenTests({
         when(() => sshClient.execute(any(), pty: _interactivePty()))
             .thenAnswer((_) async => shellChannel);
         when(() => reconnectClient.execute(any(), pty: _interactivePty()))
-            .thenAnswer((_) async => reconnectShell);
+            .thenAnswer(
+              (_) => Future.delayed(shellOpensAfter, () => reconnectShell),
+            );
         when(() => reconnectShell.stdout)
             .thenAnswer((_) => reconnectStdout.stream);
         when(() => reconnectShell.stderr)
@@ -30352,14 +30364,30 @@ void registerTerminalScreenTests({
         expect(find.byType(AgentChatScreen), findsOneWidget);
         expect(find.byType(MonkeyTerminalView), findsNothing);
 
+        // Leaving it works at once, though the host has not said yet that this
+        // device is attached. This workspace has no window but the chat.
+        tester
+            .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+            .onExitEmbedded!();
+        await tester.pump();
+        expect(find.text('Open native chat'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 1));
+
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
       }
 
-      for (final (device, size, fold) in [
-        ('phone', const Size(390, 844), null),
-        ('tablet', const Size(1200, 800), null),
-        ('foldable', const Size(951, 669), const Rect.fromLTWH(475, 0, 0, 669)),
+      for (final (device, size, fold, shellOpensAfter) in [
+        ('phone', const Size(390, 844), null, 0),
+        // The host names its windows before the shell is open.
+        ('phone with a slow shell', const Size(390, 844), null, 100),
+        ('tablet', const Size(1200, 800), null, 0),
+        (
+          'foldable',
+          const Size(951, 669),
+          const Rect.fromLTWH(475, 0, 0, 669),
+          0,
+        ),
       ]) {
         testWidgets(
           'reloads the active native chat after reconnecting on a $device',
@@ -30376,7 +30404,10 @@ void registerTerminalScreenTests({
                   ),
               ];
             addTearDown(tester.view.reset);
-            await reloadsChatAfterReconnecting(tester);
+            await reloadsChatAfterReconnecting(
+              tester,
+              shellOpensAfter: Duration(milliseconds: shellOpensAfter),
+            );
           },
           variant: TargetPlatformVariant.only(TargetPlatform.android),
         );

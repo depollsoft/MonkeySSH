@@ -1612,7 +1612,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       (_isConnecting || _initialMonkeyMuxWindowWait != null) &&
       _pendingInitialNativeAcpBridgeId == null &&
       _pendingInitialTmuxWindowTarget == null &&
-      _pendingInitialNativeAcpSessionKey == _shownChat;
+      (_pendingInitialNativeAcpSessionKey == _shownChat ||
+          // The chat can be open again before the shell is.
+          _isConnecting &&
+              _pendingInitialNativeAcpSessionKey == null &&
+              _activeNativeAcpSessionKey == _shownChat);
 
   bool get _returnsToShownChat => _shownChat != null && _returnsToShownView;
 
@@ -5276,7 +5280,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // separate channels. Leave the connecting view in place until the bar
     // chooses the initial surface. Do not block forwarding or detection.
     // A chat that is on screen stays until the search for its window is over.
-    final returnsToChat = _returnsToShownChat;
+    final returnsToChat =
+        _returnsToShownChat && _activeNativeAcpSessionKey == null;
     if (returnsToChat ||
         !reusedTerminal &&
             _isTmuxActive &&
