@@ -122,10 +122,18 @@ func TestAcpHostPromptWaitsForTheUsersQueuedPrompt(t *testing.T) {
 	}
 }
 
-// A prompt that a device sent is on its way before the agent has it.
+// A prompt that a device sent is on its way before the agent has it. Another
+// request that the agent does not answer holds nothing up.
 func TestAcpHostPromptWaitsForAPromptOnItsWay(t *testing.T) {
 	t.Parallel()
 	bridge, _ := newCancelTestBridge(t)
+	option := json.RawMessage(`{"jsonrpc":"2.0","id":"option","method":"session/set_config_option","params":{"sessionId":"s","configId":"model","value":"x"}}`)
+	if err := bridge.forwardInput(option, parseAcpEnvelope(option)); err != nil {
+		t.Fatal(err)
+	}
+	if looks := hostPromptLooks(t, bridge, 5); looks != 1 {
+		t.Fatalf("looked %d times, want it not to wait for a request that is no prompt", looks)
+	}
 	if err := bridge.admitPrompt(parseAcpEnvelope([]byte(testPhonePrompt))); err != nil {
 		t.Fatal(err)
 	}
@@ -326,8 +334,8 @@ func TestOrchestratorWaitCountsAPromptThatIsQueued(t *testing.T) {
 				t.Fatalf("the second prompt = %+v (%v), want it queued", resp, err)
 			}
 			endTestTurn(t, bridge, id)
-			for len(lines) == 0 {
-				if now := status(); !strings.HasPrefix(now, "working") {
+			for deadline := time.Now().Add(testHangGuard); len(lines) == 0; {
+				if now := status(); !strings.HasPrefix(now, "working") || time.Now().After(deadline) {
 					t.Fatalf("between the turns the chat is %q", now)
 				}
 			}

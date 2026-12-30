@@ -428,8 +428,13 @@ func (b *acpBridge) hostSessionBusyLocked(sessionID string) bool {
 // has a prompt in its queue, which goes first. One that is being edited, or
 // that the agent did not take, holds nothing up.
 func (b *acpBridge) hostPromptWaitsLocked(sessionID string) bool {
+	for _, session := range b.inFlightPromptSessions {
+		if session == sessionID {
+			return true
+		}
+	}
 	queue := b.queues[sessionID]
-	return b.hostSessionBusyLocked(sessionID) || b.queueSessionBusyLocked(sessionID) ||
+	return b.hostSessionBusyLocked(sessionID) ||
 		queue != nil && queue.sending && len(queue.prompts) > 0 && queue.prompts[0].heldBy == ""
 }
 
