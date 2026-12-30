@@ -1251,4 +1251,78 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'shows truncation notice rather than no common history when base metadata is truncated',
+    (tester) async {
+      final service = FakeGitWorkingTreeService(
+        snapshots: [
+          GitWorkingTreeSnapshot(
+            state: GitWorkingTreeState.ready,
+            refreshedAt: refreshedAt,
+            repositoryRoot: '/home/dev/monkeyssh',
+            branch: 'feat/huge',
+            baseBranch: 'origin/main',
+            baseBranchCandidates: const ['origin/main'],
+            baseTruncated: true,
+          ),
+        ],
+      );
+
+      await _pumpSheet(tester, service: service);
+      expect(find.text('no common history'), findsNothing);
+      expect(
+        find.text(
+          'Too many changes to read in full, so some files or line counts are '
+          'missing.',
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'shows Compare base picker on single-branch repos with empty candidate lists',
+    (tester) async {
+      const mergeBase = '0123456789abcdef0123456789abcdef01234567';
+      const tagFile = GitChangedFile(
+        path: 'lib/release.dart',
+        group: GitChangeGroup.branch,
+        kind: GitChangeKind.modified,
+      );
+      final service = FakeGitWorkingTreeService(
+        snapshots: [
+          GitWorkingTreeSnapshot(
+            state: GitWorkingTreeState.ready,
+            refreshedAt: refreshedAt,
+            repositoryRoot: '/home/dev/monkeyssh',
+            branch: 'main',
+          ),
+          GitWorkingTreeSnapshot(
+            state: GitWorkingTreeState.ready,
+            refreshedAt: refreshedAt,
+            repositoryRoot: '/home/dev/monkeyssh',
+            branch: 'main',
+            baseBranch: 'v1.0.0',
+            baseMergeBase: mergeBase,
+            baseBranchCandidates: const ['v1.0.0'],
+            baseFiles: const [tagFile],
+          ),
+        ],
+      );
+
+      await _pumpSheet(tester, service: service);
+      expect(find.text('Compare base'), findsOneWidget);
+      await tester.tap(findTooltip('Change base branch'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), 'v1.0.0');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use "v1.0.0"'));
+      await tester.pumpAndSettle();
+
+      expect(service.statusBaseRefs, [null, 'v1.0.0']);
+      expect(find.text('release.dart'), findsOneWidget);
+    },
+  );
 }

@@ -489,15 +489,16 @@ String buildGitWorkingTreeStatusScript(
 cur_branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
 mssh_ok_base() {
   case "$1" in ""|-*) return 1 ;; esac
-  if [ -n "$cur_branch" ] && [ "$1" = "$cur_branch" ]; then return 1; fi
+  if [ -n "$cur_branch" ] && { [ "$1" = "$cur_branch" ] || [ "$1" = "refs/heads/$cur_branch" ]; }; then return 1; fi
   git rev-parse --verify --quiet "$1^{commit}" >/dev/null 2>&1
 }
 mssh_is_self_remote() {
   [ -n "$cur_branch" ] || return 1
-  case "$1" in
+  _mssh_ref=${1#refs/remotes/}
+  case "$_mssh_ref" in
     */"$cur_branch")
-      git show-ref --verify --quiet "refs/remotes/$1" 2>/dev/null || return 1
-      _mssh_remote=${1%/"$cur_branch"}
+      git show-ref --verify --quiet "refs/remotes/$_mssh_ref" 2>/dev/null || return 1
+      _mssh_remote=${_mssh_ref%/"$cur_branch"}
       case "$_mssh_remote" in
         */*) git remote 2>/dev/null | grep -Fxq -- "$_mssh_remote" ;;
         *) return 0 ;;
@@ -521,18 +522,21 @@ if [ -z "$base_ref" ] && [ -n "$cur_branch" ]; then
     'branch: Created from '*)
       cand=${created#'branch: Created from '}
       case "$cand" in
-        refs/heads/*) cand=${cand#refs/heads/} ;;
-        refs/remotes/*) cand=${cand#refs/remotes/} ;;
-        refs/tags/*) cand=${cand#refs/tags/} ;;
-      esac
-      case "$cand" in
         HEAD|"") ;;
+        refs/heads/*|refs/remotes/*|refs/tags/*)
+          if ! mssh_is_self_remote "$cand" &&
+             git show-ref --verify --quiet "$cand" 2>/dev/null &&
+             mssh_ok_base "$cand"; then
+            base_ref=$cand
+          fi
+          ;;
         *)
           if ! mssh_is_self_remote "$cand" && {
              git show-ref --verify --quiet "refs/heads/$cand" 2>/dev/null ||
              git show-ref --verify --quiet "refs/remotes/$cand" 2>/dev/null ||
-             git show-ref --verify --quiet "refs/tags/$cand" 2>/dev/null; }; then
-            if mssh_ok_base "$cand"; then base_ref=$cand; fi
+             git show-ref --verify --quiet "refs/tags/$cand" 2>/dev/null; } &&
+             mssh_ok_base "$cand"; then
+            base_ref=$cand
           fi
           ;;
       esac
@@ -859,8 +863,14 @@ GitWorkingTreeSnapshot parseGitWorkingTreeOutput(
   if (baseBranch != null) {
     if (rawBaseError == 'ref-not-found') {
       baseError = GitBaseComparisonError.refNotFound;
-    } else if (rawBaseError == 'no-common-history' || baseMergeBase == null) {
+    } else if (rawBaseError == 'no-common-history') {
       baseError = GitBaseComparisonError.noCommonHistory;
+    } else if (baseMergeBase == null) {
+      if (outputTruncated) {
+        baseTruncated = true;
+      } else {
+        baseError = GitBaseComparisonError.noCommonHistory;
+      }
     } else {
       final baseRaw = sections['base-raw'];
       final baseRawExit = _sectionExitCode(sections, 'base-raw-exit');

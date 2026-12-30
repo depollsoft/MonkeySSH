@@ -750,6 +750,22 @@ void registerAgentWorktreeShellTests(String shellPath) {
         File('$headGitDir/monkeyssh-base').readAsStringSync().trim(),
         'main',
       );
+
+      final fromQualified = await create(
+        baseRef: 'refs/heads/release-2.0',
+        options: const AgentWorktreeLaunchOptions(
+          branchTemplate: 'agent/{tool}-{id}-qual',
+          pathTemplate: '{repo}.worktrees/{tool}-qual',
+        ),
+      );
+      final qualGitDir = await git(fromQualified.path, [
+        'rev-parse',
+        '--absolute-git-dir',
+      ]);
+      expect(
+        File('$qualGitDir/monkeyssh-base').readAsStringSync().trim(),
+        'refs/heads/release-2.0',
+      );
     });
 
     test('reports bad inputs without creating anything', () async {

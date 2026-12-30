@@ -1478,6 +1478,44 @@ void main() {
         expect([for (final f in snap.files) f.path], ['app.txt']);
       },
     );
+
+    test(
+      'preserves qualified refs/heads base ref when a same-named tag exists',
+      () async {
+        final repo = Directory('${temp.path}/qualified-ref')..createSync();
+        await _git(repo, ['init', '-q']);
+        _write(repo, 'app.txt', 'v1\n');
+        await _git(repo, ['add', '.']);
+        await _git(repo, ['commit', '-qm', 'base']);
+        // Tag "release" points at the old base commit.
+        await _git(repo, ['tag', 'release']);
+
+        // Branch "release" moves forward with release.txt.
+        await _git(repo, ['checkout', '-qb', 'release']);
+        _write(repo, 'release.txt', 'on release branch\n');
+        await _git(repo, ['add', 'release.txt']);
+        await _git(repo, ['commit', '-qm', 'release commit']);
+
+        // Branch off the qualified refs/heads/release and add feature.txt.
+        await _git(repo, [
+          'checkout',
+          '-qb',
+          'feat/qualified',
+          'refs/heads/release',
+        ]);
+        _write(repo, 'feature.txt', 'on feature\n');
+        await _git(repo, ['add', 'feature.txt']);
+        await _git(repo, ['commit', '-qm', 'feature commit']);
+
+        final snap = await service.loadStatus(repo.path);
+        expect(snap.baseBranch, 'refs/heads/release');
+        // Compares against the branch (so only feature.txt changed, not release.txt).
+        expect(
+          [for (final f in snap.baseFiles) '${f.group.name}:${f.path}'],
+          ['branch:feature.txt'],
+        );
+      },
+    );
   }, skip: Platform.isWindows ? 'Needs /bin/sh and git' : false);
 
   group('base branch helpers', () {
@@ -1632,6 +1670,25 @@ void main() {
       expect(cut.baseError, isNull);
       expect(cut.baseFiles, isEmpty);
       expect(cut.baseTruncated, isTrue);
+
+      // Output truncated after base-ref before base-oid completes is truncated,
+      // not noCommonHistory.
+      final cutBeforeBaseOid = [
+        '$marker:root\n/repo',
+        '$marker:status\n# branch.head feat/x\u0000',
+        '$marker:status-exit:0',
+        '$marker:base-ref\norigin/main',
+        '$marker:base-oid\n0123456',
+      ].join('\n');
+      final cutOid = parseGitWorkingTreeOutput(
+        cutBeforeBaseOid,
+        marker: marker,
+        outputTruncated: true,
+        refreshedAt: DateTime(2026),
+      );
+      expect(cutOid.baseMergeBase, isNull);
+      expect(cutOid.baseError, isNull);
+      expect(cutOid.baseTruncated, isTrue);
     });
   });
 }

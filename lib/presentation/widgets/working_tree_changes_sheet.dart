@@ -333,10 +333,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
 
   Future<void> _pickBaseBranch() async {
     final snapshot = _snapshot;
-    if (snapshot == null ||
-        (!snapshot.hasBaseBranch &&
-            snapshot.baseBranchCandidates.isEmpty &&
-            _selectedBaseRef == null)) {
+    if (snapshot == null || snapshot.state != GitWorkingTreeState.ready) {
       return;
     }
     final picked = await showModalBottomSheet<_BaseBranchChoice>(
@@ -557,14 +554,6 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
   @override
   Widget build(BuildContext context) {
     final selected = _selected;
-    final snapshot = _snapshot;
-    final showScopeBar =
-        selected == null &&
-        widget.unavailableMessage == null &&
-        widget.service != null &&
-        snapshot != null &&
-        snapshot.state == GitWorkingTreeState.ready &&
-        (snapshot.hasBaseBranch || snapshot.baseBranchCandidates.isNotEmpty);
     return PopScope(
       canPop: selected == null,
       onPopInvokedWithResult: (didPop, _) {
@@ -580,7 +569,6 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
               widget.unavailableMessage == null &&
               widget.service != null)
             _buildDirectorySwitcher(context),
-          if (showScopeBar) _buildScopeBar(context, snapshot),
           const Divider(height: 1),
           Expanded(
             child: selected == null
@@ -596,16 +584,12 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     final scheme = Theme.of(context).colorScheme;
     final scope = _effectiveScope(snapshot);
     final baseBranch = snapshot.baseBranch;
-    final showBasePicker =
-        snapshot.hasBaseBranch ||
-        snapshot.baseBranchCandidates.isNotEmpty ||
-        _selectedBaseRef != null;
     return Padding(
       padding: const EdgeInsets.fromLTRB(
         FluttyTheme.spacingMd,
-        0,
-        FluttyTheme.spacingMd,
         FluttyTheme.spacingSm,
+        FluttyTheme.spacingMd,
+        FluttyTheme.spacingXs,
       ),
       child: Align(
         alignment: Alignment.centerLeft,
@@ -653,24 +637,23 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
                 },
               ),
             ],
-            if (showBasePicker)
-              ActionChip(
-                tooltip: 'Change base branch',
-                visualDensity: VisualDensity.compact,
-                labelPadding: const EdgeInsets.only(right: 4),
-                avatar: Icon(
-                  Icons.call_split_rounded,
-                  size: 15,
-                  color: scheme.onSurfaceVariant,
-                ),
-                label: Text(
-                  baseBranch != null ? 'Base' : 'Compare base',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: FluttyTheme.monoStyle.copyWith(fontSize: 12),
-                ),
-                onPressed: _loading ? null : _pickBaseBranch,
+            ActionChip(
+              tooltip: 'Change base branch',
+              visualDensity: VisualDensity.compact,
+              labelPadding: const EdgeInsets.only(right: 4),
+              avatar: Icon(
+                Icons.call_split_rounded,
+                size: 15,
+                color: scheme.onSurfaceVariant,
               ),
+              label: Text(
+                baseBranch != null ? 'Base' : 'Compare base',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FluttyTheme.monoStyle.copyWith(fontSize: 12),
+              ),
+              onPressed: _loading ? null : _pickBaseBranch,
+            ),
           ],
         ),
       ),
@@ -969,13 +952,14 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
         break;
     }
     final scope = _effectiveScope(snapshot);
+    final scopeBar = _buildScopeBar(context, snapshot);
     final visibleFiles = _visibleFiles(snapshot);
     final visibleTruncated = _isVisibleTruncated(snapshot);
     if (scope == GitChangesScope.baseBranch && snapshot.hasBaseBranch) {
       final baseBranch = snapshot.baseBranch!;
       final baseError =
           snapshot.baseError ??
-          (snapshot.baseMergeBase == null
+          (snapshot.baseMergeBase == null && !snapshot.baseTruncated
               ? GitBaseComparisonError.noCommonHistory
               : null);
       if (baseError != null) {
@@ -988,6 +972,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
                   'another base branch or switch to Uncommitted.',
               onRetry: _refresh,
             ),
+            topWidget: scopeBar,
           ),
           GitBaseComparisonError.noCommonHistory => _scrollableState(
             BrandEmptyState(
@@ -997,6 +982,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
               primaryIcon: Icons.refresh,
               onPrimary: _refresh,
             ),
+            topWidget: scopeBar,
           ),
           GitBaseComparisonError.diffFailed => _scrollableState(
             BrandErrorState(
@@ -1009,6 +995,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
                         'try again.',
               onRetry: _refresh,
             ),
+            topWidget: scopeBar,
           ),
         };
       }
@@ -1024,6 +1011,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
             primaryIcon: Icons.refresh,
             onPrimary: _refresh,
           ),
+          topWidget: scopeBar,
         );
       }
       return _scrollableState(
@@ -1034,6 +1022,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
           primaryIcon: Icons.refresh,
           onPrimary: _refresh,
         ),
+        topWidget: scopeBar,
       );
     }
     final banner = _refreshFailedBanner(
@@ -1046,6 +1035,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
       ),
     );
     final items = <Object>[
+      scopeBar,
       ?banner,
       if (visibleTruncated) const _TruncatedNotice(),
     ];
@@ -1223,7 +1213,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     },
   );
 
-  Widget _scrollableState(Widget child) {
+  Widget _scrollableState(Widget child, {Widget? topWidget}) {
     final banner = _refreshFailedBanner(
       context,
       const EdgeInsets.fromLTRB(
@@ -1239,6 +1229,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            ?topWidget,
             banner,
             Padding(
               padding: const EdgeInsets.all(FluttyTheme.spacingLg),
@@ -1253,12 +1244,23 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
         controller: widget.scrollController,
         child: ConstrainedBox(
           constraints: BoxConstraints(minHeight: constraints.maxHeight),
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.all(FluttyTheme.spacingLg),
-              child: child,
-            ),
-          ),
+          child: topWidget == null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(FluttyTheme.spacingLg),
+                    child: child,
+                  ),
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    topWidget,
+                    Padding(
+                      padding: const EdgeInsets.all(FluttyTheme.spacingLg),
+                      child: child,
+                    ),
+                  ],
+                ),
         ),
       ),
     );
@@ -2024,7 +2026,9 @@ class _BaseBranchPickerSheetState extends State<_BaseBranchPickerSheet> {
                               FluttyTheme.spacingLg,
                             ),
                             child: Text(
-                              'No matching branches.',
+                              query.isEmpty
+                                  ? 'Enter a branch, tag, or commit ref.'
+                                  : 'No matching branches.',
                               style: theme.textTheme.bodyMedium?.copyWith(
                                 color: scheme.onSurfaceVariant,
                               ),

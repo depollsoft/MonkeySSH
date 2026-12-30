@@ -529,15 +529,19 @@ base_branch=
 if [ "$base" = HEAD ]; then
   base_branch=$(git -C "$top" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
 else
-  mssh_b=$base
-  case "$mssh_b" in
-    refs/heads/*) mssh_b=${mssh_b#refs/heads/} ;;
-    refs/remotes/*) mssh_b=${mssh_b#refs/remotes/} ;;
+  case "$base" in
+    refs/heads/*|refs/remotes/*)
+      if git -C "$top" show-ref --verify --quiet "$base" 2>/dev/null; then
+        base_branch=$base
+      fi
+      ;;
+    *)
+      if git -C "$top" show-ref --verify --quiet "refs/heads/$base" 2>/dev/null ||
+         git -C "$top" show-ref --verify --quiet "refs/remotes/$base" 2>/dev/null; then
+        base_branch=$base
+      fi
+      ;;
   esac
-  if git -C "$top" show-ref --verify --quiet "refs/heads/$mssh_b" 2>/dev/null ||
-     git -C "$top" show-ref --verify --quiet "refs/remotes/$mssh_b" 2>/dev/null; then
-    base_branch=$mssh_b
-  fi
 fi
 '''
       'wt=$worktree\n'
