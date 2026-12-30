@@ -7291,6 +7291,7 @@ void registerTerminalScreenTests({
       SystemVerticalBar? verticalBar,
       ThemeData? theme,
       ActiveSessionsNotifier? activeSessions,
+      bool namesSession = true,
     }) async {
       const tmuxSessionName = 'work';
       const windows = <TmuxWindow>[
@@ -7376,7 +7377,7 @@ void registerTerminalScreenTests({
               ),
           ],
           activeSessions: activeSessions,
-          initialTmuxSessionName: tmuxSessionName,
+          initialTmuxSessionName: namesSession ? tmuxSessionName : null,
           appShortcuts: appShortcuts,
           verticalBar: verticalBar,
           theme: theme,
@@ -29589,9 +29590,11 @@ void registerTerminalScreenTests({
           expect(shapes, [(landscape.columns, landscape.rows)]);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-        for (final (device, size) in [
-          ('phone', const Size(390, 844)),
-          ('tablet', const Size(1200, 800)),
+        for (final (device, size, namesSession) in [
+          ('phone', const Size(390, 844), true),
+          ('tablet', const Size(1200, 800), true),
+          // Someone started tmux by hand, so it is only found after a while.
+          ('phone with an unknown tmux', const Size(390, 844), false),
         ]) {
           testWidgets('keeps the text in place beside tmux on a $device', (
             tester,
@@ -29623,7 +29626,12 @@ void registerTerminalScreenTests({
               when(() => tmuxService.detectInstalledAgentTools(session))
                   .thenAnswer((_) async => const <AgentLaunchTool>{});
               when(() => tmuxService.foregroundSessionNameOrThrow(session))
-                  .thenAnswer((_) async => tmuxRuns ? 'work' : null);
+                  .thenAnswer(
+                    (_) => Future.delayed(
+                      const Duration(milliseconds: 300),
+                      () => tmuxRuns ? 'work' : null,
+                    ),
+                  );
             }
 
             final bar = find.byKey(const ValueKey('tmux-handle-bar'));
@@ -29632,8 +29640,15 @@ void registerTerminalScreenTests({
             final sessions = await comeBack(
               tester,
               connectCompleter: gate,
-              pump: (sessions) =>
-                  pumpTmuxScreen(tester, tmuxService, activeSessions: sessions),
+              pump: (sessions) async {
+                await pumpTmuxScreen(
+                  tester,
+                  tmuxService,
+                  activeSessions: sessions,
+                  namesSession: namesSession,
+                );
+                await tester.pump(const Duration(seconds: 10));
+              },
             );
             expect(bar, findsOneWidget);
             final before = place();
