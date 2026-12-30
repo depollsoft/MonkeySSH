@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
 
 import '../../helpers/acp_test_fakes.dart';
 
@@ -81,6 +82,8 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
     late List<Object> promptIds;
     var turnsInFlight = 0;
     var statusReadsFail = false;
+    // The sessions that the bridge says work on a prompt.
+    Set<String>? prompted;
     var protocolVersion = 1;
     var replayPrefix = false;
     // Runs during the setup of a connection, once the chat listens to it.
@@ -106,6 +109,7 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       addTearDown(database.close);
       turnsInFlight = 0;
       statusReadsFail = false;
+      prompted = null;
       protocolVersion = 1;
       replayPrefix = false;
       duringSetup = null;
@@ -117,6 +121,7 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
           return fakeAcpBridgeMetadata(
             bridgeId,
             inFlightTurnCount: turnsInFlight,
+            promptedSessionRefs: prompted,
           );
         },
         transportFactory: (_, _, _, {required takeOver}) {
@@ -303,6 +308,30 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       turnsInFlight = 0;
       await untilIdle(key);
     }, timeout: const Timeout(Duration(seconds: 20)));
+
+    test('off screen, a turn is checked rarely while the bridge says that it '
+        'is a prompt, whose end still shows at once', () async {
+      final level = UserEngagementMonitor.instance.level;
+      addTearDown(() => level.value = UserEngagement.interacting);
+      build(poll: const Duration(milliseconds: 10));
+      final key = await start();
+      level.value = UserEngagement.away;
+      await joinTurn(key);
+      while (connector.statusCount < 4) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+      prompted = {MonkeyMuxAcpBridgeMetadata.sessionRef(key.acpSessionId)};
+      final before = connector.statusCount;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      // The one that was due already, and at most one more.
+      expect(connector.statusCount, lessThanOrEqualTo(before + 2));
+      turnsInFlight = 0;
+      wireOf(key).reply('prompt-phone', _endTurn);
+      for (var i = 0; statusOf(key) != AcpPromptStatus.idle; i++) {
+        expect(i, lessThan(100));
+        await Future<void>.delayed(Duration.zero);
+      }
+    });
 
     test('responses in one read share a check, and one that comes during a '
         'check is followed by another', () async {

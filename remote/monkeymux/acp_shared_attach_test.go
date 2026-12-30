@@ -1021,6 +1021,39 @@ func TestAcpSharedAttachStatusNamesTheSessionsThatAreBusy(t *testing.T) {
 	}
 }
 
+// Chat pacing holds back what these sessions send until their prompt ends.
+func TestAcpBridgeStatusNamesTheSessionsThatWorkOnAPrompt(t *testing.T) {
+	t.Parallel()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	ipad, _, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	check := func(when string, want ...string) {
+		t.Helper()
+		var refs []string
+		for _, session := range want {
+			refs = append(refs, acpPushSessionIDRef(session))
+		}
+		if got := bridge.snapshot().PromptedSessionRefs; !slices.Equal(got, refs) {
+			t.Fatalf("%s: %v, want %v for %v", when, got, refs, want)
+		}
+	}
+	check("at rest")
+	sendTestClientInput(t, ipad, testPromptInput)
+	nextProviderLine(t, lines)
+	check("during a prompt", "s")
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"running"}}}}`)
+	check("with a subagent", "s", "child")
+	bridge.mu.Lock()
+	bridge.loadingSessions = map[string]string{"load": "s"}
+	bridge.mu.Unlock()
+	check("during a history load")
+	bridge.mu.Lock()
+	bridge.loadingSessions = nil
+	bridge.mu.Unlock()
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"prompt-1","result":{"stopReason":"end_turn"}}`)
+	check("after the prompt")
+}
+
 func TestAcpSharedAttachFailsAProviderThatCannotBeToldItsRequestFailed(t *testing.T) {
 	t.Parallel()
 	bridge := newTestAcpBridge()

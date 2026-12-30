@@ -5441,7 +5441,14 @@ class _MonkeyMuxWindowChangeObserver {
     try {
       controlSession.write(
         utf8.encode(
-          '${jsonEncode({'type': 'acp_stream_pace', if (pace > Duration.zero) 'paceMs': pace.inMilliseconds})}\n',
+          '${jsonEncode({
+            'type': 'acp_stream_pace',
+            if (pace > Duration.zero) ...{
+              'paceMs': pace.inMilliseconds,
+              // Ignored by servers that know only the one pace.
+              'promptPaceMs': chatPromptOutputPace.inMilliseconds,
+            },
+          })}\n',
         ),
       );
     } on Object {

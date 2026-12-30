@@ -2057,6 +2057,16 @@ final class AcpSessionNotification implements AcpExtensible {
   /// Historical bridge output can populate the transcript without confirming activity.
   final bool isReplay;
 
+  /// Key in [meta] of [heldFor], in milliseconds.
+  static const heldMsMetaKey = 'monkeymux/heldMs';
+
+  /// How long MonkeyMux held this update back because nobody could see it. What
+  /// the app times, such as a tool, began or ended that much earlier.
+  Duration get heldFor => switch (meta[heldMsMetaKey]) {
+    final int held when held > 0 => Duration(milliseconds: held),
+    _ => Duration.zero,
+  };
+
   /// Session receiving the update.
   final String sessionId;
 

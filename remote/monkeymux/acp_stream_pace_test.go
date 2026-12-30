@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -25,7 +26,7 @@ func TestAcpLineCanWait(t *testing.T) {
 		`{"type":"output","data":[{"method":"session/update"}]}`:                                           false,
 		`{"type":"output","data":{"method":"session/update","params":{"update":{"sessionUpdate":["x"]}}}}`: false,
 	} {
-		if got := acpLineCanWait([]byte(line)); got != want {
+		if got, _ := acpLineCanWait([]byte(line), nil); got != want {
 			t.Errorf("acpLineCanWait(%s) = %v, want %v", line, got, want)
 		}
 	}
@@ -48,10 +49,120 @@ func TestAcpLineCanWait(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := acpLineCanWait(bytes.TrimSuffix(frame, []byte("\n"))); got != want {
+		if got, _ := acpLineCanWait(bytes.TrimSuffix(frame, []byte("\n")), nil); got != want {
 			t.Errorf("acpLineCanWait(%s) = %v, want %v", frame, got, want)
 		}
 	}
+}
+
+func TestAcpLineOfAPrompt(t *testing.T) {
+	prompted := []string{acpPushSessionIDRef("s")}
+	for data, want := range map[string][2]bool{
+		`{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk"}}}`: {true, true},
+		`{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call"}}}`:           {true, true},
+		// Another chat on the same bridge, whose agent began by itself.
+		`{"method":"session/update","params":{"sessionId":"t","update":{"sessionUpdate":"agent_message_chunk"}}}`: {true, false},
+		`{"method":"session/update","params":{"sessionId":"t","update":{"sessionUpdate":"tool_call"}}}`:           {false, false},
+		`{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call"}}}`:                           {false, false},
+		`{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update"}}}`:        {false, false},
+		`{"id":7,"method":"session/request_permission","params":{"sessionId":"s"}}`:                               {false, false},
+		`{"id":3,"result":{"stopReason":"end_turn"}}`:                                                             {false, false},
+	} {
+		wait, prompt := acpLineCanWait([]byte(`{"type":"output","data":`+data+`}`), prompted)
+		if wait != want[0] || prompt != want[1] {
+			t.Errorf("acpLineCanWait(%s) = %v, %v, want %v", data, wait, prompt, want)
+		}
+	}
+}
+
+// What an agent does for a prompt comes with the end of the prompt, however
+// long that takes. What it does by itself comes at the shorter pace.
+func TestAcpStreamPaceHoldsAPromptUntilItEnds(t *testing.T) {
+	var running atomic.Bool
+	running.Store(true)
+	original := acpControlStreamPrompts
+	acpControlStreamPrompts = func(string) []string {
+		if !running.Load() {
+			return nil
+		}
+		return []string{acpPushSessionIDRef("s")}
+	}
+	t.Cleanup(func() { acpControlStreamPrompts = original })
+	h := newAcpStreamTestHarness(t)
+	const pace = 30 * time.Millisecond
+	h.write(controlMessage{Type: "acp_stream_pace", PaceMs: int(pace / time.Millisecond), PromptPaceMs: 60_000})
+	bridge := h.open("s1")
+	h.fromBridge(bridge, testAcpChunkLine)
+	if response := h.read(); response.Data != testAcpChunkLine {
+		t.Fatalf("first update = %#v", response)
+	}
+	h.waitForPrompts("s1")
+	const (
+		tool = `{"version":1,"type":"output","data":{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call"}}}}` + "\n"
+		end  = `{"version":1,"type":"output","data":{"id":3,"result":{"stopReason":"end_turn"}}}` + "\n"
+	)
+	h.fromBridge(bridge, testAcpChunkLine)
+	h.fromBridge(bridge, tool)
+	time.Sleep(4 * pace)
+	running.Store(false)
+	h.fromBridge(bridge, testAcpChunkLine)
+	h.fromBridge(bridge, end)
+	if response := h.read(); response.Data != testAcpChunkLine+tool+testAcpChunkLine+end {
+		t.Fatalf("frame = %#v, want all of the prompt with its end", response)
+	}
+
+	for range 2 {
+		h.fromBridge(bridge, testAcpChunkLine)
+		if response := h.read(); response.Data != testAcpChunkLine {
+			t.Fatalf("frame after the prompt = %#v, want an update", response)
+		}
+	}
+}
+
+// The app times the tools it hears of, so a line says how late it comes.
+func TestAcpStreamPaceSaysHowLongALineWaited(t *testing.T) {
+	const other = `{"version":1,"type":"output","data":{"id":3,"result":{}}}` + "\n"
+	start := time.Now()
+	for promptPace, want := range map[time.Duration]string{
+		time.Minute: `{"heldMs":5500,` + testAcpChunkLine[1:] + testAcpChunkLine + other,
+		0:           testAcpChunkLine + testAcpChunkLine + other, // an older app
+	} {
+		pace := acpStreamPace{interval: 10 * time.Second, promptInterval: promptPace, lastSentAt: start}
+		for _, line := range []struct {
+			data string
+			at   time.Duration
+			wait bool
+		}{{testAcpChunkLine, 0, true}, {testAcpChunkLine, 5 * time.Second, true}, {other, 5500 * time.Millisecond, false}} {
+			pace.pending = append(pace.pending, line.data...)
+			if wait := pace.waitLocked(start.Add(line.at)); (wait > 0) != line.wait {
+				t.Fatalf("%s may wait %v", line.data, wait)
+			}
+		}
+		if got := string(pace.takeLocked(start.Add(5500 * time.Millisecond))); got != want {
+			t.Errorf("with a pace of %v for prompts the batch is\n%s, want\n%s", promptPace, got, want)
+		}
+	}
+}
+
+// waitForPrompts returns once the bridge's answer about stream arrived.
+func (h *acpStreamTestHarness) waitForPrompts(stream string) {
+	h.t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		h.server.mu.Lock()
+		for client := range h.server.controls {
+			if s := client.acpControlStream(stream); s != nil {
+				s.mu.Lock()
+				known := len(s.pace.prompted) > 0
+				s.mu.Unlock()
+				if known {
+					h.server.mu.Unlock()
+					return
+				}
+			}
+		}
+		h.server.mu.Unlock()
+	}
+	h.t.Fatal("the bridge was not asked for its prompts")
 }
 
 func (h *acpStreamTestHarness) openPaced(stream string, pace time.Duration) net.Conn {

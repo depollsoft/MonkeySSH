@@ -56,6 +56,14 @@ Duration chatOutputPace(UserEngagement engagement) =>
     ? const Duration(seconds: 10)
     : Duration.zero;
 
+/// How long they may wait while the app is away and the agent works on a
+/// prompt.
+///
+/// Only the prompt's end matters then, and MonkeyMux sends that at once. An
+/// agent that works by itself reports no end: a pause in its output means that
+/// it finished, so that output keeps to [chatOutputPace].
+const chatPromptOutputPace = Duration(minutes: 2);
+
 /// Tracks [UserEngagement] for the whole app.
 ///
 /// Work that nobody can see follows [level], so that it does not keep the

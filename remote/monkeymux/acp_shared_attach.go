@@ -927,6 +927,34 @@ func (b *acpBridge) inFlightSessionRefsLocked() []string {
 	return refs
 }
 
+// promptedSessionRefsLocked lists the sessions whose agent works on a prompt,
+// and their latest subagents. It lists none during a history load, which sends
+// updates as well and is waited for.
+func (b *acpBridge) promptedSessionRefsLocked() []string {
+	if len(b.loadingSessions) > 0 {
+		return nil
+	}
+	sessions := map[string]struct{}{}
+	for session := range b.push.activeTurns {
+		sessions[session] = struct{}{}
+	}
+	for _, prompt := range b.push.prompts {
+		if !prompt.settled && prompt.sessionID != "" {
+			sessions[prompt.sessionID] = struct{}{}
+		}
+	}
+	refs := make([]string, 0, len(sessions))
+	for session := range sessions {
+		refs = append(refs, acpPushSessionIDRef(session))
+	}
+	for _, child := range slices.Backward(b.childAssociations) {
+		if _, prompted := sessions[child.root]; prompted && len(refs) < acpInFlightSessionRefsMax {
+			refs = append(refs, acpPushSessionIDRef(child.Update.Child))
+		}
+	}
+	return refs
+}
+
 func acpRequestResolvedNotice(id json.RawMessage) json.RawMessage {
 	data, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
