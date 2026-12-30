@@ -10866,6 +10866,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         final result = await service.connect(config);
 
         expect(result.success, isTrue);
+        expect(
+          result.hostKeyFingerprint,
+          formatSshHostKeyFingerprint(hostKeyBytes),
+        );
         expect(socketIndex, 2);
         expect(promptCount, 1);
         expect(clientFactoryCalls, 1);
@@ -14432,6 +14436,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final session = service.getSession(okResult.connectionId!)!;
       expect(session.isAutoRestored, isTrue);
       expect(session.connectedHostIdentity, originalIdentity);
+      expect(session.hostKeyFingerprint, formatSshHostKeyFingerprint(hostKey));
       await service.disconnect(okResult.connectionId!);
 
       // Editing the host causes a mismatch before opening any socket.

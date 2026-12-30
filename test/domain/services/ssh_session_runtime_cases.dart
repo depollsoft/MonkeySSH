@@ -2,16 +2,128 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+
+/// A Windows host that says which requests its connections made: `env` for a
+/// shell with environment variables, `ask` for the default shell's name, or the
+/// name of the shell that was started.
+class _WindowsHost {
+  static var _hosts = 0;
+  static var _connections = 0;
+  final _name = 'windows-${_hosts++}';
+
+  String defaultShell = 'cmd';
+  bool acceptsEnvironment = false;
+
+  /// Shells that the host refuses to start, or that end at once with an error
+  /// on the screen.
+  final refused = <String>{};
+  final broken = <String>{};
+
+  /// Holds back what the host answers when asked for its default shell.
+  Completer<void>? answering;
+  final requests = <String>[];
+
+  /// The requests since the last call.
+  List<String> take() {
+    final taken = [...requests];
+    requests.clear();
+    return taken;
+  }
+
+  SSHClient client({String version = 'SSH-2.0-OpenSSH_for_Windows_9.5'}) {
+    final client = MockSshClient();
+    when(() => client.remoteVersion).thenReturn(version);
+    when(
+      () => client.shell(
+        pty: any(named: 'pty'),
+        environment: any(named: 'environment'),
+      ),
+    ).thenAnswer((_) async {
+      requests.add('env');
+      if (acceptsEnvironment) return _shell();
+      return Future.error(SSHChannelRequestError('env rejected'));
+    });
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((invocation) async {
+          if (invocation.namedArguments[#pty] == null) {
+            requests.add('ask');
+            return _shell(
+              output: () async {
+                await answering?.future;
+                return defaultShell;
+              },
+            );
+          }
+          final command = invocation.positionalArguments.single as String;
+          final name = RegExp(r'^\w+').stringMatch(command)!;
+          requests.add(name);
+          if (refused.contains(name)) {
+            return Future.error(SSHChannelRequestError('exec rejected'));
+          }
+          return broken.contains(name)
+              ? _shell(output: () async => 'not found', ended: pumpEventQueue())
+              : _shell(ended: ending?.future);
+        });
+    return client;
+  }
+
+  /// Ends the shells that start while it is set.
+  Completer<void>? ending;
+
+  // Like OpenSSH for Windows, which reports 0 for a missing program.
+  SSHSession _shell({Future<String> Function()? output, Future<void>? ended}) {
+    final shell = MockSessionWithChannel();
+    when(() => shell.stdout).thenAnswer(
+      (_) => output == null
+          ? const Stream.empty()
+          : Stream.fromFuture(output()).map(utf8.encode),
+    );
+    when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
+    when(() => shell.exitCode).thenReturn(0);
+    when(() => shell.done).thenAnswer((_) => ended ?? Completer<void>().future);
+    return shell;
+  }
+
+  SshSession connect({
+    SSHClient? over,
+    String? hostKey = 'SHA256:a',
+    HostProject? project,
+  }) {
+    final session = SshSession(
+      connectionId: 88100 + _connections++,
+      hostId: 1,
+      client: over ?? client(),
+      hostKeyFingerprint: hostKey,
+      project: project,
+      config: SshConnectionConfig(
+        hostname: _name,
+        port: 22,
+        username: 'tester',
+      ),
+    );
+    addTearDown(() => session.closeShell(waitForStreams: false));
+    return session;
+  }
+
+  /// Opens a terminal on [session] and waits until nothing goes on.
+  Future<void> open(SshSession session) async {
+    await session.closeShell(waitForStreams: false);
+    await session.getShell();
+    await pumpEventQueue(times: 60);
+  }
+}
 
 /// Registers tests from ssh_session_runtime_test.dart.
 void registerDomainServicesSshSessionRuntimeTests() {
@@ -67,6 +179,297 @@ void registerDomainServicesSshSessionRuntimeTests() {
       // destroys its channel instead of leaving the remote process running.
       await tester.pump(abandonedSshExecCloseGrace);
       verify(shell.channel.destroy).called(1);
+    });
+
+    group('the shell of a Windows host', () {
+      late _WindowsHost host;
+      setUp(() => host = _WindowsHost());
+
+      test('is asked for by the first terminal as before', () async {
+        const pty = SSHPtyConfig(width: 101, height: 33);
+        final session = host.connect();
+        await session.getShell(pty: pty);
+        verifyInOrder([
+          () => session.client.shell(
+            pty: pty,
+            environment: {
+              'COLORTERM': 'truecolor',
+              'TERM_PROGRAM': 'kitty',
+              'KITTY_WINDOW_ID': '1',
+              'FORCE_HYPERLINK': '1',
+              'MONKEYSSH_SHELL_TOKEN': session.shellLineageToken,
+            },
+          ),
+          () => session.client.execute(
+            any(that: startsWith('powershell -NoProfile')),
+          ),
+          () => session.client.execute(
+            'cmd.exe /d /k "set COLORTERM=truecolor&& '
+            'set TERM_PROGRAM=kitty&& '
+            'set KITTY_WINDOW_ID=1&& '
+            'set FORCE_HYPERLINK=1&& '
+            'set MONKEYSSH_SHELL_TOKEN=${session.shellLineageToken}"',
+            pty: pty,
+          ),
+        ]);
+        expect(host.requests, hasLength(3));
+      });
+
+      test('is known from the second terminal on', () async {
+        final first = host.connect();
+        await host.open(first);
+        expect(host.take(), ['env', 'ask', 'cmd']);
+        await host.open(first);
+        expect(host.take(), ['cmd']);
+
+        final reconnected = host.connect();
+        await host.open(reconnected);
+        expect(host.take(), ['cmd', 'ask']);
+        await host.open(reconnected);
+        expect(host.take(), ['cmd']);
+      });
+
+      test('starts a terminal in the directory of a project', () async {
+        await host.open(host.connect());
+        host.take();
+        await host.open(
+          host.connect(
+            project: const HostProject(name: 'api', directory: '~/api'),
+          ),
+        );
+        // Started by the PowerShell that changes the directory.
+        expect(host.take(), ['powershell', 'ask']);
+      });
+
+      test('that changed counts from the next terminal on', () async {
+        await host.open(host.connect());
+        host.defaultShell = 'pwsh';
+        final reconnected = host.connect();
+        host.take();
+        await host.open(reconnected);
+        expect(host.take(), ['cmd', 'ask']);
+        await host.open(reconnected);
+        expect(host.take(), ['pwsh']);
+      });
+
+      for (final ends in [false, true]) {
+        test('that is gone and ${ends ? 'ends at once' : 'is refused'} is '
+            'asked for again', () async {
+          host.defaultShell = 'pwsh';
+          await host.open(host.connect());
+          host
+            ..defaultShell = 'cmd'
+            ..take();
+          (ends ? host.broken : host.refused).add('pwsh');
+          host.answering = Completer<void>();
+
+          final reconnected = host.connect();
+          final opening = host.open(reconnected);
+          await pumpEventQueue();
+          host.answering!.complete();
+          await opening;
+          await pumpEventQueue();
+          expect(
+            host.take(),
+            ends
+                ? ['pwsh', 'ask', 'env', 'ask', 'cmd']
+                : ['pwsh', 'env', 'ask', 'cmd'],
+          );
+          expect(reconnected.resumableShell, isNotNull);
+          expect(
+            reconnected.getOrCreateTerminal().buffer.getText().trim(),
+            isEmpty,
+          );
+          await host.open(reconnected);
+          expect(host.take(), ['cmd']);
+        });
+      }
+
+      test('that ends every terminal gets one more try', () async {
+        await host.open(host.connect());
+        host
+          ..broken.add('cmd')
+          ..take();
+        final session = host.connect();
+        var ended = 0;
+        await host.open(session);
+        session.shellDoneStream.listen((_) => ended++);
+        await pumpEventQueue(times: 60);
+        expect(host.take(), ['cmd', 'ask', 'env', 'ask', 'cmd']);
+        expect(session.resumableShell, isNull);
+        expect(
+          session.getOrCreateTerminal().buffer.getText(),
+          contains('not found'),
+        );
+      });
+
+      for (final (name, use, later, next) in [
+        (
+          'after a command',
+          (SshSession session) => session.writeToShell('exit\r'),
+          Duration.zero,
+          ['env', 'ask', 'cmd'],
+        ),
+        (
+          'after a startup command',
+          (SshSession session) => session.noteShellInput(),
+          Duration.zero,
+          ['env', 'ask', 'cmd'],
+        ),
+        (
+          'after a while',
+          (SshSession session) {},
+          const Duration(seconds: 6),
+          ['cmd', 'ask'],
+        ),
+        (
+          'with its connection',
+          (SshSession session) =>
+              when(() => session.client.isClosed).thenReturn(true),
+          Duration.zero,
+          ['cmd', 'ask'],
+        ),
+      ]) {
+        test('ends a terminal as before $name', () async {
+          await host.open(host.connect());
+          var now = DateTime(2026);
+          await withClock(Clock(() => now), () async {
+            final session = host.connect();
+            host.ending = Completer<void>();
+            await host.open(session);
+            host.take();
+            use(session);
+            now = now.add(later);
+            host.ending!.complete();
+            await pumpEventQueue(times: 60);
+            expect(host.take(), isEmpty);
+            expect(session.resumableShell, isNull);
+          });
+          host.ending = null;
+          await host.open(host.connect());
+          expect(host.take(), next);
+        });
+      }
+
+      test(
+        'that ends after a reply of the terminal is asked for again',
+        () async {
+          await host.open(host.connect());
+          final session = host.connect();
+          await host.open(session);
+          // Typed into the terminal before this one.
+          session.writeToShell('dir\r');
+          host.ending = Completer<void>();
+          await host.open(session);
+          host.take();
+          session.writeToShell('\x1b[?62c');
+          final ending = host.ending!;
+          host.ending = null;
+          ending.complete();
+          await pumpEventQueue(times: 60);
+          expect(host.take(), ['env', 'ask', 'cmd']);
+          expect(session.resumableShell, isNotNull);
+        },
+      );
+
+      for (final (name, connect) in [
+        ('host key', () => host.connect(hostKey: 'SHA256:b')),
+        (
+          'version',
+          () => host.connect(
+            over: host.client(version: 'SSH-2.0-OpenSSH_for_Windows_10.0'),
+          ),
+        ),
+      ]) {
+        test('is asked for as before with another $name', () async {
+          await host.open(host.connect());
+          host.take();
+          await host.open(connect());
+          expect(host.take(), ['env', 'ask', 'cmd']);
+        });
+      }
+
+      test('is not known without a verified host key', () async {
+        await host.open(host.connect(hostKey: null));
+        await host.open(host.connect(hostKey: null));
+        expect(host.take(), ['env', 'ask', 'cmd', 'env', 'ask', 'cmd']);
+      });
+
+      test('is not used for another server at the address', () async {
+        await host.open(host.connect());
+        host
+          ..acceptsEnvironment = true
+          ..take();
+        await host.open(host.connect(hostKey: 'SHA256:b'));
+        expect(host.take(), ['env']);
+      });
+
+      test('is never asked for when it takes environment variables', () async {
+        host.acceptsEnvironment = true;
+        for (final session in [host.connect(), host.connect()]) {
+          await host.open(session);
+          await host.open(session);
+        }
+        expect(host.take(), ['env', 'env', 'env', 'env']);
+      });
+
+      test('is asked for by each terminal until one has the answer', () async {
+        host
+          ..defaultShell = 'pwsh'
+          ..answering = Completer<void>();
+        final opening = [host.open(host.connect()), host.open(host.connect())];
+        await pumpEventQueue();
+        opening.add(host.open(host.connect()));
+        await pumpEventQueue();
+        expect(host.take(), ['env', 'env', 'ask', 'ask', 'env', 'ask']);
+        host.answering!.complete();
+        await Future.wait(opening);
+        expect(host.take(), ['pwsh', 'pwsh', 'pwsh']);
+        await host.open(host.connect());
+        expect(host.take(), ['pwsh', 'ask']);
+      });
+
+      test('is asked for once by two terminals opened together', () async {
+        await host.open(host.connect());
+        host.take();
+        final client = host.client();
+        await Future.wait([
+          host.open(host.connect(over: client)),
+          host.open(host.connect(over: client)),
+        ]);
+        expect(host.take(), unorderedEquals(['cmd', 'cmd', 'ask']));
+      });
+
+      for (final (name, answer) in [('says nothing', ''), ('fails', null)]) {
+        test('stays known when the connection $name while asked', () async {
+          host.defaultShell = 'pwsh';
+          await host.open(host.connect());
+          host.answering = Completer<void>();
+          final reconnected = host.connect();
+          await host.open(reconnected);
+          if (answer == null) {
+            host.answering!.completeError(SSHStateError('Transport is closed'));
+          } else {
+            host
+              ..defaultShell = answer
+              ..answering!.complete();
+          }
+          await pumpEventQueue();
+          host
+            ..answering = null
+            ..take();
+          await host.open(host.connect());
+          expect(host.take(), ['pwsh', 'ask']);
+        });
+      }
+
+      test('is not known after a guess', () async {
+        host.defaultShell = '';
+        final session = host.connect();
+        await host.open(session);
+        await host.open(session);
+        expect(host.take(), ['env', 'ask', 'cmd', 'env', 'ask', 'cmd']);
+      });
     });
 
     group('concurrent shell opens', () {

@@ -7047,6 +7047,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         attachCommand.sessionName,
         attachCommand.orchestratorLease,
       );
+      session.noteShellInput();
       shell.write(
         utf8.encode(formatAutoConnectCommandForShell(attachCommand.command)),
       );
@@ -7194,6 +7195,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
 
+    session.noteShellInput();
     shell.write(utf8.encode(formatAutoConnectCommandForShell(command)));
     if (resolvedSnippetId != null) {
       unawaited(
