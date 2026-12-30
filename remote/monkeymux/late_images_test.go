@@ -243,12 +243,12 @@ func TestRedrawWithoutImages(t *testing.T) {
 		{redraw: "\x1b_Gm=0;/w==\x1b\\one"},
 		{redraw: "one\x1b_Ga=p,i=1"},
 		{redraw: "one\x1b_Ga=T,C=1,q=2;/w==\x1b\\"},
-		{"one\x1b_Ga=p,I=7,C=1,q=2\x1b\\", "one", true},
+		{redraw: "one\x1b_Ga=p,I=7,C=1,q=2\x1b\\"},
+		{redraw: "one\x1b_Ga=p,i=1,p=2,P=1,Q=1,C=1,q=2\x1b\\"},
 		{redraw: "one\x1b_Ga=p,i=2,C=1,q=2\x1b\\"},
 		{redraw: "one\x1b_Ga=c,i=1,C=1,q=2\x1b\\"},
 	} {
-		window := &muxWindow{kittyImageNumberToID: map[string]string{"7": "1"}}
-		text, ok := window.redrawWithoutImagesLocked([]byte(test.redraw), []string{"1"})
+		text, ok := redrawWithoutImages([]byte(test.redraw), []string{"1"})
 		if ok != test.ok || ok && string(text) != test.text {
 			t.Errorf("redraw %q left %q, %v, want %q, %v", test.redraw, text, ok, test.text, test.ok)
 		}

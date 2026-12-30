@@ -124,14 +124,14 @@ func (w *muxWindow) splitLateImagesLocked(
 	return first, late
 }
 
-// redrawWithoutImagesLocked returns redraw without the commands that send and
-// place images, those that come behind it instead, so that its text need not
-// wait for them. It reports false when that would change more: images may lack
-// one that redraw uses, placing an image may move the cursor, the program may
-// wait for the answer to a command, and an animation has to stay in order. The
-// client gives an iTerm2 image an id of its own, which one of images could have
-// too.
-func (w *muxWindow) redrawWithoutImagesLocked(redraw []byte, images []string) (text []byte, ok bool) {
+// redrawWithoutImages returns redraw without the commands that send and place
+// images, those that come behind it instead, so that its text need not wait for
+// them. It reports false when that would change more: images may lack one that
+// redraw uses, placing an image may move the cursor, a placement may hang off
+// another, the program may wait for the answer to a command, and an animation
+// has to stay in order. The client gives an iTerm2 image an id of its own,
+// which one of images could have too.
+func redrawWithoutImages(redraw []byte, images []string) (text []byte, ok bool) {
 	if bytes.Contains(redraw, []byte("\x1b]1337;File=")) {
 		return nil, false
 	}
@@ -154,7 +154,8 @@ func (w *muxWindow) redrawWithoutImagesLocked(redraw []byte, images []string) (t
 			redraw = redraw[end:]
 			continue
 		case action != "t" && action != "T" && action != "p",
-			!slices.Contains(images, w.kittyCommandImageLocked(keys)),
+			!slices.Contains(images, kittyIDValue(keys["i"])),
+			keys["P"] != "",
 			cmp.Or(keys["q"], "0") == "0",
 			action != "t" && keys["C"] != "1" && keys["U"] != "1":
 			return nil, false
@@ -163,11 +164,6 @@ func (w *muxWindow) redrawWithoutImagesLocked(redraw []byte, images []string) (t
 		text = append(text, redraw[:start]...)
 		redraw = redraw[end:]
 	}
-}
-
-// kittyCommandImageLocked returns the id of the image that a command names.
-func (w *muxWindow) kittyCommandImageLocked(keys map[string]string) string {
-	return cmp.Or(kittyIDValue(keys["i"]), w.kittyImageNumberToID[keys["I"]])
 }
 
 // foregroundReplayPartsLocked returns what a window whose program redraws it
@@ -282,7 +278,7 @@ func (w *muxWindow) imagesInRedrawLocked(redraw []byte) map[string]struct{} {
 		end, control, _ := kittyGraphicsControlAt(redraw, start)
 		redraw = redraw[max(end, start+1):]
 		keys := parseKittyControl(control)
-		id := w.kittyCommandImageLocked(keys)
+		id := cmp.Or(kittyIDValue(keys["i"]), w.kittyImageNumberToID[keys["I"]])
 		switch cmp.Or(keys["a"], "t") {
 		case "d":
 			continue

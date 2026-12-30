@@ -12962,9 +12962,9 @@ func (s *muxServer) resumePausedAttachForwarding(
 					// frame that was made for another size. So it goes before the
 					// images too, which are placed where it left them.
 					redrawn := s.foregroundHistoryFallbackReplayForClientLocked(window, window.screenLocked(), fallbackClientHas)
-					text, ok := window.redrawWithoutImagesLocked(buffered, redrawn.imageIDs)
-					failoverText, failoverOk := window.redrawWithoutImagesLocked(failoverBuffered, redrawn.imageIDs)
-					secondaryText, secondaryOk := window.redrawWithoutImagesLocked(secondaryBuffered, redrawn.imageIDs)
+					text, ok := redrawWithoutImages(buffered, redrawn.imageIDs)
+					failoverText, failoverOk := redrawWithoutImages(failoverBuffered, redrawn.imageIDs)
+					secondaryText, secondaryOk := redrawWithoutImages(secondaryBuffered, redrawn.imageIDs)
 					if ok && failoverOk && secondaryOk && redrawn.late && len(redrawn.images) > 0 {
 						frame.images, frame.afterRedraw = redrawn.images, true
 						buffered, failoverBuffered, secondaryBuffered = text, failoverText, secondaryText
