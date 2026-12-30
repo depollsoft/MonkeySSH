@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_activity.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
@@ -33,7 +34,7 @@ Future<void> _pump() => pumpAcpEventLoop();
 const _endTurn = {'stopReason': 'end_turn'};
 
 /// The first session update came from a saved bridge frame, the rest are live.
-class _ReplayedPrefix extends FakeAcpTransport implements AcpDecodedTransport {
+class _ReplayedPrefix extends _BreakingLink {
   _ReplayedPrefix({super.onRequest});
 
   bool _replayed = false;
@@ -70,11 +71,27 @@ class _Notices extends LocalNotificationService {
 }
 
 /// A link that can break under a request.
-class _BreakingLink extends FakeAcpTransport implements AcpResendingTransport {
+class _BreakingLink extends FakeAcpTransport
+    implements AcpResendingTransport, AcpDecodedTransport {
   _BreakingLink({super.onRequest});
 
   @override
   late AcpOpenRequests openRequests;
+
+  /// Whether what arrives now is what the chat missed.
+  bool replays = false;
+
+  @override
+  Stream<AcpDecodedFrame> get incomingFrames => incoming.map((bytes) {
+    final message = AcpJson.immutableObject(
+      (jsonDecode(utf8.decode(bytes)) as Map).cast<String, Object?>(),
+    );
+    return AcpDecodedFrame(
+      message: message,
+      byteLength: bytes.length,
+      isReplay: replays && message['method'] == 'session/update',
+    );
+  });
 }
 
 /// A connector whose status answers can be held back, as by a slow network.
@@ -1120,6 +1137,78 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       done(key.acpSessionId);
       await untilIdle(key);
       expect(connector.statusCount, 1);
+    });
+
+    group('an ACP v2 turn that ends during a break in the network', () {
+      late AcpSessionKey key;
+      _BreakingLink link() => wireOf(key) as _BreakingLink;
+      AcpSessionState chat() => manager.state.byKeyValue(key.value)!;
+      void state(String state) => link().notify('session/update', {
+        'sessionId': key.acpSessionId,
+        'update': {
+          'sessionUpdate': 'state_update',
+          'state': state,
+          if (state == 'idle') 'stopReason': 'end_turn',
+        },
+      });
+      void taken() =>
+          link().reply(promptIds.last, {'messageId': 'm${promptIds.length}'});
+
+      setUp(() async {
+        protocolVersion = 2;
+        key = await start();
+      });
+
+      Future<void> nextTurnEnds() async {
+        link().replays = false;
+        final next = manager.prompt(key, const [AcpTextContent('next')]);
+        await _pump();
+        taken();
+        state('running');
+        await _pump();
+        expect(statusOf(key), AcpPromptStatus.streaming);
+        state('idle');
+        expect((await next).stopReason, AcpStopReason.endTurn);
+        await _pump();
+        expect(statusOf(key), AcpPromptStatus.idle);
+      }
+
+      for (final missed in ['the end', 'all of it']) {
+        test('ends, with $missed missed', () async {
+          final sent = manager.prompt(key, const [AcpTextContent('one')]);
+          await _pump();
+          link().replays = missed == 'all of it';
+          taken();
+          state('running');
+          await _pump();
+          expect(statusOf(key), AcpPromptStatus.streaming);
+          link().replays = true;
+          state('idle');
+          expect((await sent).stopReason, AcpStopReason.endTurn);
+          await _pump();
+          expect(statusOf(key), AcpPromptStatus.idle);
+          await nextTurnEnds();
+        });
+      }
+
+      test('ends too when it was not sent from here', () async {
+        state('running');
+        await _pump();
+        expect(chat().hasActiveWork, isTrue);
+        link().replays = true;
+        state('idle');
+        await _pump();
+        expect(chat().hasActiveWork, isFalse);
+        await nextTurnEnds();
+      });
+
+      test('is history before the agent said anything here', () async {
+        link().replays = true;
+        state('running');
+        await _pump();
+        expect(chat().hasActiveWork, isFalse);
+        await nextTurnEnds();
+      });
     });
 
     test('an ACP v2 agent that reports idle ends the turn', () async {

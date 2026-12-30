@@ -9732,6 +9732,14 @@ class _SessionController {
       _state.childStates.values.any((child) => _isChildWorking(child.status)) ||
       (_copilotBridge?.hasActiveTasks ?? false);
 
+  /// Whether this attachment has heard from the agent whether it works, or
+  /// waits to hear so. What is replayed after that is not history, but what
+  /// came during a break in the connection.
+  bool get _followsRootState =>
+      _liveRootExecutionState != null ||
+      identical(_pendingV2Turn?.attachment, attachment) ||
+      identical(_pendingV2SteerTurn?.attachment, attachment);
+
   bool get _isActivelyLoadingSession =>
       attachment.client.connection.isLoadingSession(_key.acpSessionId);
 
@@ -14309,17 +14317,21 @@ class _SessionController {
             !_isRewoundChild(notification.sessionId)) {
       _recordLiveTool(notification.sessionId, update);
     }
-    if (notification.sessionId == _key.acpSessionId &&
-        !notification.isReplay &&
-        !_isActivelyLoadingSession) {
+    // A turn can end while the connection is broken. The end is then replayed.
+    final isLive =
+        !_isActivelyLoadingSession &&
+        (!notification.isReplay ||
+            (notification.update is AcpStateUpdate &&
+                notification.sessionId == _key.acpSessionId &&
+                _followsRootState));
+    if (notification.sessionId == _key.acpSessionId && isLive) {
       _observeLiveRootSteerUpdate(notification.update);
       if (notification.update case final AcpStateUpdate stateUpdate) {
         _onLiveRootStateUpdate(stateUpdate);
       }
     }
     final hadAgentTurnBeforeObserve = _backgroundWork.state.agentTurn;
-    if (!notification.isReplay &&
-        !_isActivelyLoadingSession &&
+    if (isLive &&
         _backgroundWork.observe(
           scope: _childScope(notification.sessionId),
           sessionId: notification.sessionId,
