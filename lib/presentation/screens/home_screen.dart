@@ -5509,8 +5509,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .getSession(widget.connectionId);
     final muxSessionName = _badge.sessionName;
     final windowId = window?.id?.trim();
+    // The sheet can outlast remembered windows, so it opens without changes.
     final muxService =
         _badge.muxBackend == RemoteMuxBackend.monkeyMux &&
+            !_badge.isRestored &&
             activeSession != null &&
             muxSessionName != null &&
             windowId != null &&

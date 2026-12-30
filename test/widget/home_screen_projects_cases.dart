@@ -19,6 +19,7 @@ import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/models/window_linked_artifact.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -192,6 +193,7 @@ Widget projectsHome({
   Map<String, AgentLaunchPreset> presets = const {},
   void Function(String workspace)? onListWindows,
   void Function(String windowId)? onPinWindow,
+  void Function(String windowId)? onHideArtifact,
   Duration? listDelay,
 }) {
   final mux = MockMonkeyMuxService();
@@ -219,11 +221,27 @@ Widget projectsHome({
   addTearDown(canPin.dispose);
   when(() => mux.windowLayoutSupportListenable(any(), any()))
       .thenReturn(canPin);
-  when(() => mux.listWindows(any(), any())).thenAnswer((call) async {
+  Future<List<TmuxWindow>> listWindows(Invocation call) async {
     onListWindows?.call(call.positionalArguments[1] as String);
     if (listDelay != null) await Future<void>.delayed(listDelay);
     final session = call.positionalArguments.first as SshSession;
     return sessions.live[session.connectionId - 1].windows;
+  }
+
+  when(() => mux.listWindows(any(), any())).thenAnswer(listWindows);
+  // A list that was scrolled away does not join an older request.
+  when(() => mux.refreshWindows(any(), any())).thenAnswer(listWindows);
+  when(
+    () => mux.removeWindowArtifact(
+      any(),
+      any(),
+      windowId: any(named: 'windowId'),
+      artifact: any(named: 'artifact'),
+      agentSessionId: any(named: 'agentSessionId'),
+    ),
+  ).thenAnswer((call) async {
+    onHideArtifact?.call(call.namedArguments[#windowId] as String);
+    return true;
   });
   when(() => tmux.watchWindowChanges(any(), any())).thenAnswer((_) => idle());
   when(() => tmux.listWindows(any(), any())).thenAnswer((call) async {
@@ -308,6 +326,13 @@ Map<String, List<String>> _shape(List<ProjectGroup> groups) => {
 
 TmuxWindow _window(int index, String name) =>
     TmuxWindow(id: '@$index', index: index, name: name, isActive: index == 0);
+
+const _pullRequest = WindowLinkedArtifact(
+  kind: LinkedArtifactKind.pullRequest,
+  url: 'https://github.com/example/app/pull/7',
+  title: 'Add a thing',
+  number: 7,
+);
 
 TmuxWindow _blocked(int index) => TmuxWindow(
   id: '@$index',
@@ -495,6 +520,8 @@ void registerHomeProjectsCases() {
   });
 
   group('projects view', () {
+    setUpAll(() => registerFallbackValue(_pullRequest));
+
     final defaultHosts = [
       projectHost(
         1,
@@ -517,6 +544,7 @@ void registerHomeProjectsCases() {
       Map<String, AgentLaunchPreset> presets = const {},
       void Function(String workspace)? onListWindows,
       void Function(String windowId)? onPinWindow,
+      void Function(String windowId)? onHideArtifact,
       Duration? listDelay,
       bool byProject = true,
       List<String> pinned = const [],
@@ -562,6 +590,7 @@ void registerHomeProjectsCases() {
           presets: presets,
           onListWindows: onListWindows,
           onPinWindow: onPinWindow,
+          onHideArtifact: onHideArtifact,
           listDelay: listDelay,
         ),
       );
@@ -1222,6 +1251,60 @@ void registerHomeProjectsCases() {
       await tester.tap(findTooltip('Close window “window 1”'));
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('artifacts of remembered windows are only for viewing', (
+      tester,
+    ) async {
+      final hidden = <String>[];
+      await pump(
+        tester,
+        live: [
+          const LiveProject(1, 'app', [
+            TmuxWindow(
+              id: '@0',
+              index: 0,
+              name: 'agent',
+              isActive: true,
+              linkedArtifacts: [_pullRequest],
+            ),
+          ]),
+        ],
+        listDelay: const Duration(seconds: 5),
+        onHideArtifact: hidden.add,
+      );
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      final header = find.widgetWithText(InkWell, 'app');
+      await tester.tap(header);
+      await tester.pumpAndSettle();
+      await tester.tap(header);
+      await tester.pump();
+      await tester.pump();
+
+      Future<void> openArtifacts() async {
+        await tester.longPress(find.text('agent'));
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.text('Linked artifacts (1)'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+      }
+
+      await openArtifacts();
+      expect(findTooltip('Copy URL'), findsOneWidget);
+      // The sheet can stay open until the host lists other windows under
+      // these IDs, so it must not offer the change at all.
+      expect(findTooltip('Hide from this chat'), findsNothing);
+
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(195, 20));
+      await tester.pumpAndSettle();
+      await openArtifacts();
+      await tester.tap(findTooltip('Hide from this chat'));
+      await tester.pumpAndSettle(const Duration(seconds: 1));
+      expect(hidden, ['@0']);
       await tester.pumpWidget(const SizedBox());
     });
 

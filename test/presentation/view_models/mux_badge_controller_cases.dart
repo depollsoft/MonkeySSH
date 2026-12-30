@@ -236,6 +236,86 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       expect(next.windows, cached);
     });
 
+    test('MonkeyMux confirms restored windows with a new request', () async {
+      const work = (backend: RemoteMuxBackend.monkeyMux, name: 'work');
+      backend = RemoteMuxBackend.monkeyMux;
+      await controller.queryTmux();
+      final monkeyMux = MockMonkeyMuxService();
+      when(() => monkeyMux.watchWindowChanges(session, 'work'))
+          .thenAnswer((_) => events.stream);
+      // This one can join a request that began before the badge was rebuilt.
+      const joined = [TmuxWindow(index: 0, name: 'joined', isActive: true)];
+      when(() => monkeyMux.listWindows(session, 'work'))
+          .thenAnswer((_) async => joined);
+      const fresh = [TmuxWindow(index: 0, name: 'fresh', isActive: true)];
+      when(() => monkeyMux.refreshWindows(session, 'work'))
+          .thenAnswer((_) async => fresh);
+      final next = MuxBadgeController(
+        getSession: () => session,
+        resolveBackend: (_) => backend,
+        resolveSessionName: (_, _) async => 'work',
+        serviceForBackend: (_) => monkeyMux,
+        extraFlags: () => null,
+        onWindowsChanged: published.add,
+        disconnect: (_) async {},
+      )..restore(session, work);
+      addTearDown(next.dispose);
+      expect(next.isRestored, isTrue);
+      await next.queryTmux();
+      expect(next.windows, fresh);
+      expect(next.isRestored, isFalse);
+      // Later queries may share a request again.
+      await next.queryTmux();
+      expect(next.windows, joined);
+    });
+
+    test('cached news does not relabel the windows a host confirms', () async {
+      const work = (backend: RemoteMuxBackend.tmux, name: 'work');
+      await controller.queryTmux();
+      controller.dispose();
+      final listed = Completer<List<TmuxWindow>>();
+      final started = Completer<void>();
+      var calls = 0;
+      const replaced = [TmuxWindow(index: 0, name: 'replaced', isActive: true)];
+      const latest = [TmuxWindow(index: 0, name: 'latest', isActive: true)];
+      when(() => mux.listWindows(session, 'work', extraFlags: '-L test'))
+          .thenAnswer((_) {
+            if (++calls > 1) return Future.value(latest);
+            started.complete();
+            return listed.future;
+          });
+      final next = MuxBadgeController(
+        getSession: () => session,
+        resolveBackend: (_) => backend,
+        resolveSessionName: (_, _) async => 'work',
+        serviceForBackend: (_) => mux,
+        extraFlags: () => '-L test',
+        onWindowsChanged: published.add,
+        disconnect: (_) async {},
+      )..restore(session, work);
+      addTearDown(next.dispose);
+      published.clear();
+      final query = next.queryTmux();
+      await started.future;
+      // tmux describes the old window from its cache.
+      events.add(
+        const TmuxWindowSnapshotEvent(
+          TmuxWindow(index: 0, name: 'old', isActive: true),
+        ),
+      );
+      listed.complete(replaced);
+      await query;
+      await pumpEventQueue();
+      // The news may also have been real, so the host is asked once more.
+      expect(published.map((windows) => windows!.single.name), [
+        'old',
+        'replaced',
+        'latest',
+      ]);
+      expect(next.isRestored, isFalse);
+      expect(calls, 2);
+    });
+
     test('disposal ignores an in-flight window result', () async {
       final result = Completer<List<TmuxWindow>>();
       final started = Completer<void>();

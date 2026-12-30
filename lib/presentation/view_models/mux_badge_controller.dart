@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../domain/services/monkeymux_service.dart' show MonkeyMuxService;
 import '../../domain/services/mux_session_end_holds.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
 import '../../domain/services/ssh_service.dart';
@@ -378,19 +379,37 @@ class MuxBadgeController extends ChangeNotifier {
     loadingWindows = true;
     final reloadGeneration = ++_windowReloadGeneration;
     final snapshots = _snapshotsDuringReload = <TmuxWindowSnapshotEvent>[];
+    final confirmsRestored = _restored;
     try {
       final mux = serviceForBackend(muxBackend);
       final extraFlags = _flagsFor(muxBackend);
-      // tmux may answer from its cache, which cannot confirm restored windows.
-      final listed = await (_restored && mux is TmuxService
-          ? mux.freshWindows(session, sessionName, extraFlags: extraFlags)
-          : mux.listWindows(session, sessionName, extraFlags: extraFlags));
+      // An older request or tmux's cache cannot confirm restored windows.
+      final listed = await switch (mux) {
+        TmuxService() when confirmsRestored => mux.freshWindows(
+          session,
+          sessionName,
+          extraFlags: extraFlags,
+        ),
+        MonkeyMuxService() when confirmsRestored => mux.refreshWindows(
+          session,
+          sessionName,
+          extraFlags: extraFlags,
+        ),
+        _ => mux.listWindows(session, sessionName, extraFlags: extraFlags),
+      };
       if (!_isCurrentTmuxQuery(queryGeneration)) {
         return;
       }
       // A list event is newer, but only this answer confirms restored windows.
-      if (reloadGeneration < _windowReloadGeneration && !_restored) return;
-      final windows = snapshots.fold(listed, applyTmuxWindowChangeEvent);
+      if (reloadGeneration < _windowReloadGeneration && !confirmsRestored) {
+        return;
+      }
+      // Until now a snapshot could describe an old window from a cache. It
+      // could also be news, so ask once more instead of replaying it.
+      if (confirmsRestored && snapshots.isNotEmpty) _pendingWindowReload = true;
+      final windows = confirmsRestored
+          ? listed
+          : snapshots.fold(listed, applyTmuxWindowChangeEvent);
       if (windows.isEmpty && muxBackend == RemoteMuxBackend.monkeyMux) {
         _tmuxRetryTimer?.cancel();
         _tmuxRetryTimer = null;
