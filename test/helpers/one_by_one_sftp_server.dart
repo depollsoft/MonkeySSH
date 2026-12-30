@@ -1,0 +1,111 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:clock/clock.dart';
+import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/message/msg_channel.dart';
+import 'package:dartssh2/src/sftp/sftp_packet.dart';
+import 'package:dartssh2/src/ssh_channel.dart';
+import 'package:dartssh2/src/ssh_message.dart';
+import 'package:dartssh2/src/utils/chunk_buffer.dart';
+
+/// A real [SftpClient] whose server answers one request after the other, as
+/// OpenSSH does, and takes [pace] for each write.
+class OneByOneSftpServer {
+  /// Connects [client] to a server that is as slow as [pace].
+  OneByOneSftpServer({this.pace = Duration.zero}) {
+    _channel = SSHChannelController(
+      localId: 1,
+      localMaximumPacketSize: 32768,
+      localInitialWindowSize: 1 << 30,
+      remoteId: 2,
+      remoteInitialWindowSize: 1 << 30,
+      remoteMaximumPacketSize: 1 << 20,
+      sendMessage: (message) {
+        if (message is SSH_Message_Channel_Data) _receive(message.data);
+      },
+    );
+    client = SftpClient(_channel.channel);
+  }
+
+  /// How long a write takes.
+  final Duration pace;
+
+  /// The client that this server answers.
+  late final SftpClient client;
+
+  /// Bytes written so far.
+  int written = 0;
+
+  late final SSHChannelController _channel;
+  final _received = ChunkBuffer();
+  final _held = <Uint8List>[];
+  DateTime _free = DateTime(0);
+  bool _hangs = false;
+
+  /// Answers nothing until [resume].
+  void hang() => _hangs = true;
+
+  /// Catches up with everything that was asked meanwhile.
+  void resume() {
+    _hangs = false;
+    _held
+      ..forEach(_send)
+      ..clear();
+  }
+
+  void _receive(Uint8List bytes) {
+    _received.add(bytes);
+    while (_received.length >= 4) {
+      final length = ByteData.sublistView(_received.view(0, 4)).getUint32(0);
+      if (_received.length < 4 + length) return;
+      _received.consume(4);
+      final request = Uint8List.fromList(_received.consume(length));
+      final now = clock.now();
+      if (_free.isBefore(now)) _free = now;
+      if (request[0] == SftpWritePacket.packetType) _free = _free.add(pace);
+      Timer(_free.difference(now), () {
+        final reply = _answer(request).encode();
+        _hangs ? _held.add(reply) : _send(reply);
+      });
+    }
+  }
+
+  SftpPacket _answer(Uint8List request) {
+    if (request[0] == SftpInitPacket.packetType) return SftpVersionPacket(3);
+    final reader = SSHMessageReader(request)..readUint8();
+    final id = reader.readUint32();
+    switch (request[0]) {
+      case SftpRealpathPacket.packetType:
+        return SftpNamePacket(id, [
+          SftpName(filename: '/home', longname: '', attr: SftpFileAttrs()),
+        ]);
+      case SftpStatPacket.packetType:
+        return SftpAttrsPacket(id, SftpFileAttrs(size: 1));
+      case SftpOpenPacket.packetType || SftpOpenDirPacket.packetType:
+        return SftpHandlePacket(id, Uint8List(1));
+      case SftpReadDirPacket.packetType:
+        return SftpStatusPacket(
+          requestId: id,
+          code: SftpStatusCode.eof,
+          message: '',
+        );
+      case SftpWritePacket.packetType:
+        written += SftpWritePacket.decode(request).data.length;
+    }
+    return SftpStatusPacket(
+      requestId: id,
+      code: SftpStatusCode.ok,
+      message: '',
+    );
+  }
+
+  void _send(Uint8List reply) {
+    final writer = SSHMessageWriter()
+      ..writeUint32(reply.length)
+      ..writeBytes(reply);
+    _channel.handleMessage(
+      SSH_Message_Channel_Data(recipientChannel: 1, data: writer.takeBytes()),
+    );
+  }
+}

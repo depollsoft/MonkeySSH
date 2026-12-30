@@ -4839,6 +4839,13 @@ class SshSession {
     Duration(milliseconds: 250),
     Duration(milliseconds: 750),
   ];
+
+  /// A server that answered this recently is at work and not stuck.
+  static const _sftpRecentAnswer = Duration(seconds: 2);
+
+  /// How long a server may be silent before its transfers are given up.
+  static const _sftpSilenceLimit = Duration(seconds: 30);
+
   static const _previewLineCount = 17;
   static const _previewMaxChars = 1700;
   static final _monkeyMuxClientIdRandom = math.Random.secure();
@@ -5238,6 +5245,9 @@ class SshSession {
   bool _muxProgramStatusReporter = false;
   SftpClient? _sftpClient;
   Future<SftpClient>? _sftpClientFuture;
+
+  /// Discarded clients that a transfer may still use, until they close.
+  final _retiredSftpClients = <SftpClient, Timer>{};
 
   /// The persistent terminal for this session. Created on first shell open.
   Terminal? get terminal => _runtime.terminal;
@@ -7540,22 +7550,47 @@ class SshSession {
   /// have left pending requests behind. For an open that timed out before
   /// returning a client, use [discardSftpOpen]. Normal consumers should leave
   /// the session-owned client open so future SFTP work can reuse the channel.
+  ///
+  /// Someone else's transfer may be under way on the shared client. While the
+  /// server answers it, the client stays, as it was only slow. Otherwise the
+  /// next [sftp] opens a new one, and this one closes once the server has been
+  /// silent for [_sftpSilenceLimit].
   void discardSftpClient(SftpClient? sftpClient) {
-    if (sftpClient == null) {
+    if (sftpClient == null || _retiredSftpClients.containsKey(sftpClient)) {
       return;
     }
-    final cachedSftp = _sftpClient;
-    if (!identical(sftpClient, cachedSftp)) {
+    if (!identical(sftpClient, _sftpClient)) {
       // A late timeout callback must release its client without invalidating
       // a newer cached client or an in-flight replacement.
       _closeSftpClientBestEffort(sftpClient);
       return;
     }
+    final silence = _isClosing || sftpClient.isClosed
+        ? null
+        : SftpClient.silenceOf(sftpClient);
+    if (silence != null && silence < _sftpRecentAnswer) return;
     _sftpClient = null;
     _sftpClientFuture = null;
-    if (cachedSftp != null) {
-      _closeSftpClientBestEffort(cachedSftp);
+    if (silence == null) {
+      _closeSftpClientBestEffort(sftpClient);
+    } else {
+      _closeOnceSilent(sftpClient, silence);
     }
+  }
+
+  void _closeOnceSilent(SftpClient sftpClient, Duration silence) {
+    if (silence >= _sftpSilenceLimit) {
+      _retiredSftpClients.remove(sftpClient);
+      _closeSftpClientBestEffort(sftpClient);
+      return;
+    }
+    _retiredSftpClients[sftpClient] = Timer(
+      _sftpSilenceLimit - silence,
+      () => _closeOnceSilent(
+        sftpClient,
+        SftpClient.silenceOf(sftpClient) ?? _sftpSilenceLimit,
+      ),
+    );
   }
 
   void _closeSftpClientBestEffort(SftpClient sftpClient) {
@@ -8471,6 +8506,12 @@ class SshSession {
       kittyClipboard.dispose();
       _sftpClientFuture = null;
       discardSftpClient(_sftpClient);
+      _retiredSftpClients
+        ..forEach((sftpClient, timer) {
+          timer.cancel();
+          _closeSftpClientBestEffort(sftpClient);
+        })
+        ..clear();
       await _portForwardChanges.close();
       await _connectionHealthFailures.close();
       await _terminalNotifications.close();

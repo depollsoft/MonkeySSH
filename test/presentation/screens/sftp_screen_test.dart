@@ -39,6 +39,7 @@ import 'package:url_launcher_platform_interface/url_launcher_platform_interface.
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/one_by_one_sftp_server.dart';
 import '../../helpers/preview_webview.dart';
 import '../../helpers/sftp_folder_server.dart';
 import '../../helpers/test_fixtures.dart';
@@ -1654,6 +1655,54 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }
+
+    testWidgets('a folder that times out leaves an upload alone', (
+      tester,
+    ) async {
+      final sshClient = ClosableMockSshClient();
+      final servers = <OneByOneSftpServer>[];
+      when(sshClient.sftp).thenAnswer((_) async {
+        final server = OneByOneSftpServer(
+          pace: const Duration(milliseconds: 500),
+        );
+        servers.add(server);
+        return server.client;
+      });
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      Object? upload;
+      unawaited(
+        servers.single.client
+            .open('/tmp/picture')
+            .then((file) => file.writeBytes(Uint8List(2 * 1024 * 1024)))
+            .then<void>(
+              (_) => upload = true,
+              onError: (Object e) => upload = e,
+            ),
+      );
+      await tester.pump();
+      await tester.tap(find.text('/'));
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pump(const Duration(seconds: 11));
+      expect(
+        find.text(sftpTimeoutMessage('listing this directory')),
+        findsOneWidget,
+      );
+      expect(upload, isNull);
+
+      await tester.pump(const Duration(seconds: 30));
+      expect(upload, true);
+      expect(servers, hasLength(1));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
 
     testWidgets('a refresh during a failing reconnect clears the bar', (
       tester,

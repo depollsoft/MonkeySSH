@@ -95,6 +95,12 @@ class SftpClient {
   static bool isClientClosed(SftpClient client) =>
       _liveStates[client]?.isTerminated ?? false;
 
+  /// How long the server has sent nothing to [client]. The time starts with
+  /// the first request that it owes an answer, or with its last answer. Null
+  /// for mock/fake implementations.
+  static Duration? silenceOf(SftpClient client) =>
+      isRealClient(client) ? client._silence.elapsed : null;
+
   final SSHChannel _channel;
 
   final SSHPrintHandler? printDebug;
@@ -136,6 +142,11 @@ class SftpClient {
   );
 
   Future<void>? _closeFuture;
+
+  final _silence = clock.stopwatch()..start();
+
+  /// Requests sent without an answer yet, whether anyone waits for it or not.
+  var _unanswered = 0;
 
   /// The handshake information received from the server.
   Future<SftpHandsake> get handshake => _handshake.future;
@@ -434,6 +445,7 @@ class SftpClient {
       _channel.destroy();
       throw error;
     }
+    if (_unanswered++ == 0) _silence.reset();
     printTrace?.call('-> $_channel: $packet');
     final writer = SSHMessageWriter();
     writer.writeUint32(data.length);
@@ -669,6 +681,8 @@ class SftpClient {
 
   void _handlePacket(Uint8List payload) {
     final type = payload[0];
+    _silence.reset();
+    if (_unanswered > 0) _unanswered--;
     switch (type) {
       case SftpVersionPacket.packetType:
         return _handleVersionPacket(payload);
