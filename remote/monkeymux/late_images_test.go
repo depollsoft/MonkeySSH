@@ -227,6 +227,19 @@ func TestAttachKeepsImagesAFrameHasNoRoomFor(t *testing.T) {
 	}
 }
 
+// TestAttachSendsAnImageOnceThatTheFrameNeedsFirst covers a program that uses
+// origin mode, where the image has to go before the text, and leaves it with
+// its redraw.
+func TestAttachSendsAnImageOnceThatTheFrameNeedsFirst(t *testing.T) {
+	server, window, conn := attachDuringRedraw(t, pictureProgramStream(1)+"\x1b[?6h")
+	server.handleWindowOutput(window.id, []byte("\x1b[?6l\x1b[5;1Hmore"))
+	resumeHeldRedraw(t, server, window)
+	if sent := imageSends(conn.String(), 1); sent != 1 {
+		t.Errorf("the image was sent %d times, want once", sent)
+	}
+	assertClientShows(t, window, conn.String())
+}
+
 func TestRedrawWithoutImages(t *testing.T) {
 	const (
 		remove = "\x1b_Ga=d,d=a,q=2\x1b\\"
@@ -240,6 +253,7 @@ func TestRedrawWithoutImages(t *testing.T) {
 		{"one" + remove + "two" + place + "three", "one" + remove + "twothree", true},
 		{"one" + sent + "\x1b_Gm=0;/w==\x1b\\two", "onetwo", true},
 		{redraw: "one" + sent},
+		{redraw: "one" + sent + place},
 		{redraw: "\x1b_Gm=0;/w==\x1b\\one"},
 		{redraw: "one\x1b_Ga=p,i=1"},
 		{redraw: "one\x1b_Ga=T,C=1,q=2;/w==\x1b\\"},

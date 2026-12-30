@@ -148,7 +148,10 @@ func redrawWithoutImages(redraw []byte, images []string) (text []byte, ok bool) 
 		keys := parseKittyControl(control)
 		switch action := cmp.Or(keys["a"], "t"); {
 		case more:
-			// The next part of an image's data.
+			// The next part of an image's data. Any other command abandons it.
+			if !kittyBareContinuation(keys) {
+				return nil, false
+			}
 		case action == "d":
 			text = append(text, redraw[:end]...)
 			redraw = redraw[end:]
