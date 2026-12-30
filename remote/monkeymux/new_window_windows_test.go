@@ -85,6 +85,17 @@ func TestConPtyStartupQuestionIsAnsweredWithoutATerminal(t *testing.T) {
 			t.Cleanup(func() { _ = keys.Close() })
 			attach := func() {
 				go server.handleAttach(terminal, bufio.NewReader(input), controlMessage{Width: 80, Height: 24})
+				for deadline := time.Now().Add(testHangGuard); ; time.Sleep(time.Millisecond) {
+					server.mu.Lock()
+					clients := server.attachCountLocked()
+					server.mu.Unlock()
+					if clients > 0 {
+						return
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("the terminal did not attach")
+					}
+				}
 			}
 			// The terminal answers every question it is sent.
 			answered := 0
