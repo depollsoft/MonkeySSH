@@ -354,7 +354,9 @@ type pushPresence struct {
 	slack time.Duration
 	// viewed records when a report last saw the device viewing each window.
 	viewed map[pushViewedTarget]time.Time
-	chat   pushNativeChat
+	// shown is what the last report saw the device viewing, if anything.
+	shown pushViewedTarget
+	chat  pushNativeChat
 }
 
 type pushCoalesceKey struct {
@@ -392,11 +394,22 @@ type pushPendingSighting struct {
 type pushBridgeBaseline struct {
 	startedAt int64
 	turns     uint64
+	// polledAt is when this was read, and previousAt when the baseline before
+	// it was: what changed since then happened after previousAt.
+	polledAt, previousAt time.Time
+	// busy says that a turn runs, in the sessions busyRefs, or in unknown ones
+	// if that is nil.
+	busy     bool
+	busyRefs []string
 }
 
 // pushDeferred is a one-off event a device's app claimed to raise itself. It
 // is sent if that claim lapses within pushDeferWindow.
 type pushDeferred struct {
+	// held marks a request or a finished turn that came within pushViewGrace
+	// after the device looked at its target. It is sent once the grace is over,
+	// unless somebody has looked at it since or it is no longer current.
+	held     bool
 	deviceID string
 	windowID string
 	chat     pushNativeChat
@@ -1123,17 +1136,30 @@ func (n *pushNotifier) recordPresence(
 	}
 	// A native chat covers the shared terminal. Record just the conversation
 	// the device saw, including when it leaves for the background.
-	record := func(chat pushNativeChat) {
+	record := func(chat pushNativeChat) (target pushViewedTarget) {
 		if chat.BridgeID != "" {
-			presence.viewed[pushViewedTarget{chat: chat}] = now
+			target.chat = chat
 		} else if view.activeID != "" {
-			presence.viewed[pushViewedTarget{windowID: view.activeID}] = now
+			target.windowID = view.activeID
+		} else {
+			return target
 		}
+		presence.viewed[target] = now
+		return target
 	}
 	viewing := foreground && clientID != "" && view.attached[clientID]
+	wasViewing := presence.foreground && n.presentLocked(presence, view, now)
 	if viewing {
-		record(chat)
-	} else if presence.foreground && n.presentLocked(presence, view, now) {
+		// Somebody who turns to a window sees what a push would tell. One that
+		// just stays on screen says nothing about that.
+		target := record(chat)
+		if !wasViewing || presence.shown != target {
+			n.deferred = slices.DeleteFunc(n.deferred, func(event pushDeferred) bool {
+				return event.held && event.target() == target
+			})
+		}
+		presence.shown = target
+	} else if wasViewing {
 		record(presence.chat)
 	}
 	// A new chat supersedes the previous conversation or terminal. Do not
@@ -1244,21 +1270,83 @@ func (n *pushNotifier) attendingLocked(
 	if presence == nil || (chat.BridgeID != "" && chat.SessionRef == "") {
 		return false
 	}
+	if n.viewingLocked(presence, windowID, chat, view, now) {
+		return true
+	}
 	if presence.foreground && n.presentLocked(presence, view, now) {
 		if chat.BridgeID != "" || presence.chat.BridgeID != "" {
 			// A foreground report identifies the exact chat, even when two
 			// conversations share one bridge. Never mask a different chat.
-			return presence.chat == chat
-		}
-		if view.activeID == windowID {
-			return true
+			return false
 		}
 	}
+	at, ok := presence.viewed[pushTarget(windowID, chat)]
+	return ok && now.Sub(at) <= pushViewGrace
+}
+
+// pushTarget is what a device shows when it shows chat, or else windowID.
+func pushTarget(windowID string, chat pushNativeChat) pushViewedTarget {
 	if chat.BridgeID != "" {
 		windowID = ""
 	}
-	at, ok := presence.viewed[pushViewedTarget{windowID, chat}]
-	return ok && now.Sub(at) <= pushViewGrace
+	return pushViewedTarget{windowID, chat}
+}
+
+func (event *pushDeferred) target() pushViewedTarget {
+	return pushTarget(event.windowID, event.chat)
+}
+
+// viewingLocked reports whether the device looks at windowID, or at chat,
+// right now.
+func (n *pushNotifier) viewingLocked(
+	presence *pushPresence,
+	windowID string,
+	chat pushNativeChat,
+	view pushServerView,
+	now time.Time,
+) bool {
+	if !presence.foreground || !n.presentLocked(presence, view, now) {
+		return false
+	}
+	if chat.BridgeID != "" || presence.chat.BridgeID != "" {
+		return presence.chat == chat
+	}
+	return view.activeID == windowID
+}
+
+// unseenLocked reports whether an event for an attending device came after
+// the device looked away. at is when it happened, at the earliest.
+func (n *pushNotifier) unseenLocked(
+	deviceID string,
+	windowID string,
+	chat pushNativeChat,
+	at time.Time,
+	view pushServerView,
+	now time.Time,
+) bool {
+	presence := n.presence[deviceID]
+	return !n.viewingLocked(presence, windowID, chat, view, now) &&
+		presence.viewed[pushTarget(windowID, chat)].Before(at)
+}
+
+// staleLocked reports whether a held event needs no push any more: its device
+// looks at the target again, another one has turned to it since its last
+// report, the request was answered, or another turn has begun.
+func (n *pushNotifier) staleLocked(event pushDeferred, view pushServerView, now time.Time) bool {
+	for deviceID, presence := range n.presence {
+		if (deviceID == event.deviceID || presence.shown != event.target()) &&
+			n.viewingLocked(presence, event.windowID, event.chat, view, now) {
+			return true
+		}
+	}
+	if event.chat.BridgeID != "" {
+		bridge := n.bridges[event.chat.BridgeID]
+		return bridge.busy && (bridge.busyRefs == nil || slices.Contains(bridge.busyRefs, event.chat.SessionRef))
+	}
+	if event.kind == pushKindFinished {
+		return !view.finished[event.windowID]
+	}
+	return view.blocked[event.windowID] != event.kind
 }
 
 // coveredLocallyLocked reports whether the app on that device is alive in the
@@ -1435,7 +1523,7 @@ func (s *muxServer) deliverPushAlertEvent(event pushAlertEvent) {
 		return
 	}
 	if event.kind != "" {
-		s.raiseEligiblePush(event.windowID, event.kind, pushNativeChat{}, 0, eligible)
+		s.raiseEligiblePush(event.windowID, event.kind, pushNativeChat{}, 0, event.at, eligible)
 		return
 	}
 	notifier.mu.Lock()
@@ -1500,7 +1588,7 @@ func (s *muxServer) releaseHeldPushAlertsAt(all bool) time.Duration {
 	}
 	notifier.mu.Unlock()
 	for _, held := range due {
-		s.raiseEligiblePush(held.windowID, pushKindAlert, pushNativeChat{}, held.categories, held.eligible)
+		s.raiseEligiblePush(held.windowID, pushKindAlert, pushNativeChat{}, held.categories, held.at, held.eligible)
 		if counted {
 			notifier.inflight.Done()
 		}
@@ -1892,13 +1980,19 @@ func (n *pushNotifier) forgetStatusLocked(deviceID string, windowID string, kind
 // finished under pushStatusAlertGrace ago and the program still reports done
 // or idle. Anything else (a status the device turned off or never got, a
 // program that works again or exited) leaves the alert as all the device
-// hears.
+// hears. A status that is held for the device goes out in a moment and counts
+// as one that reached it.
 func (n *pushNotifier) alertRedundantLocked(
 	device pushDeviceRecord,
 	windowID string,
 	view pushServerView,
 	now time.Time,
 ) bool {
+	for _, event := range n.deferred {
+		if event.held && event.deviceID == device.DeviceID && event.windowID == windowID && !n.staleLocked(event, view, now) {
+			return true
+		}
+	}
 	sent, ok := n.statusSent[pushDeviceWindow{deviceID: device.DeviceID, windowID: windowID}]
 	if !ok {
 		return false
@@ -1962,10 +2056,12 @@ func (s *muxServer) raisePushAlert(windowID string, categories pushAlertCategori
 }
 
 func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat, alerts pushAlertCategories) {
-	s.raiseEligiblePush(windowID, kind, chat, alerts, nil)
+	s.raiseEligiblePush(windowID, kind, chat, alerts, s.pushNotifier().now(), nil)
 }
 
-func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNativeChat, alerts pushAlertCategories, eligible pushEligibility) {
+// raiseEligiblePush sends an event that happened at at, or later, to the
+// devices that are not watching.
+func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNativeChat, alerts pushAlertCategories, at time.Time, eligible pushEligibility) {
 	notifier := s.pushNotifier()
 	devices, allDevices, salt := notifier.store.deliverySnapshot(s.session)
 	if len(devices) == 0 || windowID == "" {
@@ -1992,7 +2088,8 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 	}
 	admitted := make([]pushDeviceRecord, 0, len(devices))
 	for _, device := range pushRecipients(devices, kind, alerts, now) {
-		if notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) ||
+		held := kind != pushKindAlert && notifier.attendingLocked(device.DeviceID, windowID, chat, view, now)
+		if (held && !notifier.unseenLocked(device.DeviceID, windowID, chat, at, view, now)) ||
 			(kind == pushKindAlert && notifier.alertRedundantLocked(device, windowID, view, now)) {
 			continue
 		}
@@ -2001,9 +2098,13 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 			continue
 		}
 		wanted := device.wantedAlerts(alerts)
-		if notifier.coveredLocallyLocked(allDevices, device.DeviceID, kind, chat.BridgeID, wanted, view, now) {
+		covered := notifier.coveredLocallyLocked(allDevices, device.DeviceID, kind, chat.BridgeID, wanted, view, now)
+		if covered {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
+		}
+		if covered || held {
 			notifier.deferLocked(pushDeferred{
+				held:     held,
 				deviceID: device.DeviceID,
 				windowID: windowID,
 				chat:     chat,
@@ -2749,7 +2850,10 @@ func (s *muxServer) pollPushBridges() {
 			continue
 		}
 		if finished, sessionRef := notifier.observeBridge(target.bridgeID, info); finished {
-			s.raisePush(target.windowID, pushKindFinished, pushNativeChat{target.bridgeID, sessionRef}, 0)
+			notifier.mu.Lock()
+			at := notifier.bridges[target.bridgeID].previousAt
+			notifier.mu.Unlock()
+			s.raiseEligiblePush(target.windowID, pushKindFinished, pushNativeChat{target.bridgeID, sessionRef}, 0, at, nil)
 		}
 		pendingPermission, pendingInput := pushPendingRequests(info)
 		if notifier.pendingHeld(target.bridgeID, pushKindPermission, pendingPermission) {
@@ -2812,8 +2916,11 @@ func (n *pushNotifier) observeBridge(bridgeID string, info acpBridgeInfo) (bool,
 	if n.superseded[bridgeID] {
 		return false, ""
 	}
-	next := pushBridgeBaseline{startedAt: info.StartedAt, turns: info.CompletedTurns}
 	previous, known := n.bridges[bridgeID]
+	next := pushBridgeBaseline{
+		startedAt: info.StartedAt, turns: info.CompletedTurns, polledAt: n.now(), previousAt: previous.polledAt,
+		busy: info.InFlightTurn > 0, busyRefs: info.InFlightSessionRefs,
+	}
 	n.bridges[bridgeID] = next
 	if known && previous.startedAt != next.startedAt {
 		for key := range n.delivered {
@@ -2868,6 +2975,9 @@ func (n *pushNotifier) deferLocked(event pushDeferred, devices []pushDeviceRecor
 			existing.kind == event.kind {
 			existing.eligible.include(event.eligible)
 			n.deferred[index].alerts |= event.alerts
+			if existing.held || event.held {
+				n.deferred[index].at, n.deferred[index].held = event.at, true
+			}
 			if existing.chat != event.chat {
 				n.deferred[index].chat = pushNativeChat{BridgeID: cmp.Or(existing.chat.BridgeID, event.chat.BridgeID)}
 			}
@@ -2881,7 +2991,8 @@ func (n *pushNotifier) deferLocked(event pushDeferred, devices []pushDeviceRecor
 }
 
 // flushPushDeferred sends deferred one-off events whose local coverage lapsed
-// within pushDeferWindow, and forgets the rest once that window passes.
+// within pushDeferWindow, and forgets the rest once that window passes. Held
+// events wait for the end of the grace and are forgotten when stale.
 func (s *muxServer) flushPushDeferred() {
 	notifier := s.pushNotifier()
 	notifier.mu.Lock()
@@ -2900,7 +3011,7 @@ func (s *muxServer) flushPushDeferred() {
 		aliases []pushDeviceRecord
 	}
 	admitted := make([]admittedEvent, 0)
-	kept := notifier.deferred[:0]
+	kept := make([]pushDeferred, 0, len(notifier.deferred))
 	for _, event := range notifier.deferred {
 		if now.Sub(event.at) > pushDeferWindow {
 			continue
@@ -2913,12 +3024,18 @@ func (s *muxServer) flushPushDeferred() {
 			continue
 		}
 		record := pushDevicesByID(eligible)[0]
+		if event.held && notifier.staleLocked(event, view, now) {
+			continue
+		}
 		wanted := record.wantedAlerts(event.alerts)
 		if notifier.coveredLocallyLocked(allDevices, event.deviceID, event.kind, event.chat.BridgeID, wanted, view, now) {
 			kept = append(kept, event)
 			continue
 		}
 		if notifier.attendingLocked(event.deviceID, event.windowID, event.chat, view, now) {
+			if event.held {
+				kept = append(kept, event)
+			}
 			continue
 		}
 		if event.kind == pushKindAlert && notifier.alertRedundantLocked(record, event.windowID, view, now) {

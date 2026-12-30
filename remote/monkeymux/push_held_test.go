@@ -1,0 +1,401 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	pushHeldAsks    = "state=blocked:app=claude-code:kind=question"
+	pushHeldWorks   = "state=working:app=claude-code"
+	pushHeldDone    = "state=done:app=claude-code"
+	pushHeldApprove = "state=blocked:app=claude-code:kind=permission"
+)
+
+// pushHeldTest has a phone that shows a window whose agent works on a prompt.
+type pushHeldTest struct {
+	*pushTestHarness
+	t     *testing.T
+	phone pushTestDevice
+	// chat is the native chat in the window, whose bridge reports status, or
+	// zero for a terminal agent.
+	chat   pushNativeChat
+	status acpBridgeInfo
+}
+
+func newPushHeldTest(t *testing.T, native bool) *pushHeldTest {
+	t.Helper()
+	h := &pushHeldTest{pushTestHarness: newPushTestHarness(t), t: t, phone: newPushTestDevice(t, 1)}
+	h.register(t, h.phone)
+	registerTestAttachClient(t, h.server, &recordingConn{}, h.phone.id, 80, 24)
+	h.addPushStatusWindow("@1", "")
+	h.addPushStatusWindow("@2", "")
+	previous := pushBridgeStatus
+	t.Cleanup(func() { pushBridgeStatus = previous })
+	pushBridgeStatus = func(string) (acpBridgeInfo, error) { return h.status, nil }
+	if native {
+		h.chat = pushNativeChat{BridgeID: pushTestBridgeID, SessionRef: acpPushSessionRef(json.RawMessage(`{"sessionId":"chat-a"}`))}
+		h.server.windows[0].nativeAcpBridgeID = pushTestBridgeID
+		h.status = acpBridgeInfo{StartedAt: 1, InFlightTurn: 1}
+	} else {
+		h.report("@1", pushHeldWorks)
+	}
+	h.look(h.phone)
+	h.after(10 * time.Second)
+	return h
+}
+
+// report is what the program in the window writes.
+func (h *pushHeldTest) report(windowID string, reports ...string) {
+	for _, report := range reports {
+		h.server.handleWindowOutput(windowID, []byte(programStatusOsc(report)))
+		h.deliverQueued()
+	}
+}
+
+// finishTurn ends the agent's turn.
+func (h *pushHeldTest) finishTurn() {
+	if h.chat.BridgeID == "" {
+		h.report("@1", pushHeldDone)
+		return
+	}
+	h.status.InFlightTurn = 0
+	h.status.CompletedTurns++
+	h.status.CompletedSessionSince, h.status.CompletedSessionRef = h.status.CompletedTurns, h.chat.SessionRef
+}
+
+// look has the device show the window, or the chat in it.
+func (h *pushHeldTest) look(device pushTestDevice) {
+	h.presenceReport(h.t, device, device.id, pushControlRequest{Foreground: true, pushNativeChat: h.chat})
+}
+
+func (h *pushHeldTest) lock(device pushTestDevice) {
+	h.presenceReport(h.t, device, device.id, pushControlRequest{})
+}
+
+func (h *pushHeldTest) selectWindow(id string) {
+	h.server.mu.Lock()
+	defer h.server.mu.Unlock()
+	h.server.activeID = id
+}
+
+// after polls until d has passed.
+func (h *pushHeldTest) after(d time.Duration) {
+	for ; d > 0; d -= pushBridgePollInterval {
+		h.clock.Advance(min(d, pushBridgePollInterval))
+		h.server.pollPushBridges()
+		h.notifier.inflight.Wait()
+	}
+}
+
+func (h *pushHeldTest) expect(when string, want string) {
+	h.t.Helper()
+	if got := h.kinds(); got != want {
+		h.t.Fatalf("%s: pushes = %q, want %q", when, got, want)
+	}
+}
+
+// expectTime checks that the push names @1 and when the event happened.
+func (h *pushHeldTest) expectTime(happened time.Time) {
+	h.t.Helper()
+	var event struct {
+		Window string `json:"window"`
+		TS     int64  `json:"ts"`
+	}
+	if err := json.Unmarshal(openPushPayloadForTest(h.t, h.phone.private, h.endpoint.received()[0].Payload), &event); err != nil {
+		h.t.Fatal(err)
+	}
+	if late := time.Unix(event.TS, 0).Sub(happened); event.Window != "@1" || late < 0 || late > pushBridgePollInterval {
+		h.t.Fatalf("payload names %q and a time %v after the event", event.Window, late)
+	}
+}
+
+// The user sends a prompt and locks the phone. What the agent does next used
+// to be lost if it came within the grace.
+func TestPushAfterLockWaitsForTheGrace(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		native bool
+		happen func(*pushHeldTest)
+		want   string
+	}{
+		{"terminal agent asks", false, func(h *pushHeldTest) { h.report("@1", pushHeldAsks) }, "input"},
+		{"terminal agent wants an approval", false, func(h *pushHeldTest) { h.report("@1", pushHeldApprove) }, "permission"},
+		{"terminal agent finishes", false, (*pushHeldTest).finishTurn, "finished"},
+		{"chat finishes", true, (*pushHeldTest).finishTurn, "finished"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPushHeldTest(t, test.native)
+			h.lock(h.phone)
+			h.after(5 * time.Second)
+			test.happen(h)
+			happened := h.clock.Now()
+			h.after(pushViewGrace - 6*time.Second)
+			h.expect("within the grace", "")
+			h.after(2 * pushBridgePollInterval)
+			h.expect("after the grace", test.want)
+			h.after(10 * time.Minute)
+			h.expect("later", test.want)
+			h.expectTime(happened)
+		})
+	}
+}
+
+func TestPushAfterLockLeavesOutWhatWasOnScreen(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		native bool
+		happen func(*pushHeldTest)
+	}{
+		{"terminal agent asks", false, func(h *pushHeldTest) { h.report("@1", pushHeldAsks) }},
+		{"terminal agent finishes", false, (*pushHeldTest).finishTurn},
+		{"chat finishes just before the lock", true, (*pushHeldTest).finishTurn},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPushHeldTest(t, test.native)
+			test.happen(h)
+			h.clock.Advance(time.Second)
+			h.lock(h.phone)
+			h.after(5 * time.Minute)
+			h.expect("seen before the lock", "")
+		})
+	}
+}
+
+// An event that is still in the queue when the phone is locked was on screen.
+func TestPushAfterLockGoesByTheTimeOfTheEvent(t *testing.T) {
+	h := newPushHeldTest(t, false)
+	h.server.handleWindowOutput("@1", []byte(programStatusOsc(pushHeldAsks)))
+	h.clock.Advance(50 * time.Millisecond)
+	h.lock(h.phone)
+	h.clock.Advance(50 * time.Millisecond)
+	h.deliverQueued()
+	h.after(5 * time.Minute)
+	h.expect("asked before the lock", "")
+}
+
+func TestPushAfterLockIsForgottenOnceItNoLongerHolds(t *testing.T) {
+	asks := func(h *pushHeldTest) { h.report("@1", pushHeldAsks) }
+	for _, test := range []struct {
+		name         string
+		native       bool
+		happen, then func(*pushHeldTest)
+		want         string
+	}{
+		{"question answered", false, asks, func(h *pushHeldTest) { h.report("@1", pushHeldWorks) }, ""},
+		{"question rejected", false, asks, func(h *pushHeldTest) { h.report("@1", "state=idle:app=claude-code") }, ""},
+		{"another turn began", false, (*pushHeldTest).finishTurn, func(h *pushHeldTest) { h.report("@1", pushHeldWorks) }, ""},
+		{"another turn began in the chat", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) {
+			h.status.InFlightTurn, h.status.InFlightSessionRefs = 1, []string{h.chat.SessionRef}
+		}, ""},
+		{"another turn began in a chat of an older helper", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) { h.status.InFlightTurn = 1 }, ""},
+		{"another chat of the agent works", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) {
+			h.status.InFlightTurn, h.status.InFlightSessionRefs = 1, []string{"another"}
+		}, "finished"},
+		{"window closed", false, asks, func(h *pushHeldTest) {
+			h.server.notePushWindowClosed("@1", "")
+			h.server.consumePushWindowCloses()
+		}, ""},
+		{"asked again", false, asks, func(h *pushHeldTest) { h.report("@1", pushHeldWorks, pushHeldAsks) }, "input"},
+		{"still asks", false, asks, asks, "input"},
+		{"approval after the question", false, asks, func(h *pushHeldTest) { h.report("@1", pushHeldWorks, pushHeldApprove) }, "permission"},
+		{"finished after the question", false, asks, func(h *pushHeldTest) { h.report("@1", pushHeldWorks, pushHeldDone) }, "finished"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPushHeldTest(t, test.native)
+			h.lock(h.phone)
+			h.after(5 * time.Second)
+			test.happen(h)
+			happened := h.clock.Now()
+			h.after(5 * time.Second)
+			if test.then(h); h.chat.BridgeID == "" && test.name != "still asks" {
+				happened = h.clock.Now()
+			}
+			h.after(5 * time.Minute)
+			if h.expect("after the grace", test.want); test.want != "" {
+				h.expectTime(happened)
+			}
+		})
+	}
+}
+
+func TestPushAfterLockIsForgottenOnceSomebodyLooks(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		then func(h *pushHeldTest, tablet pushTestDevice)
+		want string
+	}{
+		{"the phone again", func(h *pushHeldTest, _ pushTestDevice) {
+			h.look(h.phone)
+			h.clock.Advance(time.Second)
+			h.lock(h.phone)
+		}, ""},
+		{"another device", func(h *pushHeldTest, tablet pushTestDevice) {
+			h.look(tablet)
+			h.clock.Advance(time.Second)
+			h.lock(tablet)
+		}, ""},
+		{"another device that had shown another window", func(h *pushHeldTest, tablet pushTestDevice) {
+			h.selectWindow("@2")
+			h.look(tablet)
+			h.after(5 * time.Second)
+			h.selectWindow("@1")
+			h.after(5 * time.Second)
+			h.selectWindow("@2")
+		}, ""},
+		{"the phone, at another window", func(h *pushHeldTest, _ pushTestDevice) {
+			h.selectWindow("@2")
+			h.look(h.phone)
+		}, "input"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPushHeldTest(t, false)
+			tablet := newPushTestDevice(t, 2)
+			registerTestAttachClient(t, h.server, &recordingConn{}, tablet.id, 80, 24)
+			h.lock(h.phone)
+			h.after(5 * time.Second)
+			h.report("@1", pushHeldAsks)
+			h.after(5 * time.Second)
+			test.then(h, tablet)
+			h.after(5 * time.Minute)
+			h.expect("after the grace", test.want)
+		})
+	}
+}
+
+// The app switches windows without a report of its own.
+func TestPushAfterSwitchingWindows(t *testing.T) {
+	for _, back := range []bool{true, false} {
+		h := newPushHeldTest(t, false)
+		h.look(h.phone)
+		h.selectWindow("@2")
+		h.after(5 * time.Second)
+		h.report("@1", pushHeldAsks)
+		h.after(5 * time.Second)
+		h.expect("in the grace of the window left", "")
+		want := "input"
+		if back {
+			h.selectWindow("@1")
+			h.after(5 * time.Second)
+			h.selectWindow("@2")
+			want = ""
+		}
+		h.after(30 * time.Second)
+		h.expect("after the grace", want)
+	}
+}
+
+// Each device has its own grace. A computer that shows the window all the time
+// says nothing about who looks at it: later events reach the phone too.
+func TestPushAfterLockIsPerDevice(t *testing.T) {
+	h := newPushHeldTest(t, false)
+	tablet, computer := newPushTestDevice(t, 2), newPushTestDevice(t, 3)
+	h.register(t, tablet)
+	h.register(t, computer)
+	registerTestAttachClient(t, h.server, &recordingConn{}, computer.id, 80, 24)
+	h.look(computer)
+	h.lock(h.phone)
+	h.after(5 * time.Second)
+	h.report("@1", pushHeldAsks)
+	if got := h.ticketsSent(); got != "2" {
+		t.Fatalf("pushed to %q at once, want the tablet, which showed nothing", got)
+	}
+	for range 5 {
+		h.look(computer)
+		h.after(10 * time.Second)
+	}
+	if got := h.ticketsSent(); got != "1,2" {
+		t.Fatalf("pushed to %q after the grace, want the phone too and the computer never", got)
+	}
+}
+
+// The bell of an event does not add a second notification to its push.
+func TestPushAfterLockCoversTheBellOfTheEvent(t *testing.T) {
+	h := newPushHeldTest(t, false)
+	h.lock(h.phone)
+	h.after(pushViewGrace - time.Second)
+	h.finishTurn()
+	h.holdAlert("@1", pushAlertBell)
+	h.clock.Advance(pushAlertHold)
+	h.releaseHeld()
+	h.expect("just after the grace", "")
+	h.after(5 * time.Minute)
+	h.expect("after the grace", "finished")
+}
+
+func TestPushAfterLockFollowsTheSettings(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*pushHeldTest)
+	}{
+		{"kind turned off", func(h *pushHeldTest) { h.registerEvents(h.t, h.phone, pushTestEvents(pushKindFinished)) }},
+		{"host muted", func(h *pushHeldTest) {
+			request := pushTestRegisterRequest(h.phone)
+			request.Push.MuteForMs = time.Hour.Milliseconds()
+			if response := h.control(h.t, request); response.Status != "ok" {
+				h.t.Fatalf("register response = %+v", response)
+			}
+		}},
+	} {
+		for _, before := range []bool{true, false} {
+			name := test.name + " during the grace"
+			if before {
+				name = test.name + " before"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := newPushHeldTest(t, false)
+				if before {
+					test.change(h)
+				}
+				h.lock(h.phone)
+				h.after(5 * time.Second)
+				h.report("@1", pushHeldAsks)
+				h.after(5 * time.Second)
+				if !before {
+					test.change(h)
+				}
+				h.after(5 * time.Minute)
+				h.expect("after the grace", "")
+			})
+		}
+	}
+}
+
+// A held push is lost when the server is replaced, never sent by both.
+func TestPushAfterLockIsNotRepeatedByAnotherServer(t *testing.T) {
+	h := newPushHeldTest(t, false)
+	h.lock(h.phone)
+	h.after(5 * time.Second)
+	h.report("@1", pushHeldAsks)
+	next, notifier := newPushTestSessionServer(t, h.pushTestHarness, "work")
+	h.server.mu.Lock()
+	windows := h.server.windows
+	h.server.mu.Unlock()
+	next.mu.Lock()
+	next.windows = windows
+	next.mu.Unlock()
+	for range 60 {
+		h.clock.Advance(pushBridgePollInterval)
+		next.pollPushBridges()
+		notifier.inflight.Wait()
+	}
+	h.expect("from the next server", "")
+}
+
+// The app may be alive in the background and raise the event itself.
+func TestPushAfterLockLeavesTheEventToTheApp(t *testing.T) {
+	h := newPushHeldTest(t, true)
+	local := pushControlRequest{Local: true, Bridges: []string{pushTestBridgeID}, HostRef: h.phone.record.HostRef}
+	h.presenceReport(t, h.phone, h.phone.id, local)
+	h.after(5 * time.Second)
+	h.finishTurn()
+	h.after(5 * time.Second)
+	local.Raised = map[string]int64{"finished:" + pushTestBridgeID: 4000}
+	h.presenceReport(t, h.phone, h.phone.id, local)
+	h.after(5 * time.Minute)
+	if got := h.kinds(); strings.Contains(got, pushKindFinished) {
+		t.Fatalf("pushed %q though the app raised it", got)
+	}
+}
