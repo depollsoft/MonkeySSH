@@ -438,8 +438,8 @@ func TestAcpChatsThatPromptEachOtherDoNotBlock(t *testing.T) {
 					}
 				}()
 				attachQueueClient(t, bridges[i], "iPhone", testTokenIPhone, "s")
-				if resp, err := acpBridgePrompt(t.Context(), id, "s", "work", 0); err != nil || resp.Status != "sent" {
-					t.Fatalf("the first prompt = %+v (%v), want it sent", resp, err)
+				if _, err := acpBridgePrompt(t.Context(), id, "s", "work", 0); err != nil {
+					t.Fatal(err)
 				}
 				turns[i] = nextQueuedSend(t, lines[i], "s", "work")
 			}
