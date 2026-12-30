@@ -64,14 +64,50 @@ void registerDomainServicesSftpTransferWindowTests() {
         fakeAsync((async) {
           final server = _Server(async, bytesPerSecond: 64 * _kib);
           start(server).ignore();
-          async.elapse(const Duration(seconds: 25));
+          async.elapse(const Duration(seconds: 30));
           expect(
             server.time(() => server.client.stat('/home/demo')),
-            lessThan(const Duration(seconds: 3)),
+            lessThan(const Duration(seconds: 4)),
           );
         });
       });
     }
+
+    test('goes on for a moment while no request reaches the server', () {
+      fakeAsync((async) {
+        final server = _Server(async, bytesPerSecond: 64 * _kib);
+        var received = 0;
+        server.client
+            .open('/home/demo/big')
+            .then(
+              (file) => file.read().listen((part) => received += part.length),
+            );
+        async.elapse(const Duration(seconds: 45));
+        server.silent = true;
+        final before = received;
+        async.elapse(const Duration(seconds: 10));
+        expect(received - before, 192 * _kib);
+      });
+    });
+
+    test('does not grow again and again on a link that is only slow', () {
+      fakeAsync((async) {
+        final server = _Server(async, bytesPerSecond: 64 * _kib);
+        server.download('big').ignore();
+        async.elapse(const Duration(seconds: 25));
+        final waits = [
+          for (var i = 0; i < 25; i++)
+            server.time(() => server.client.stat('/home/demo')),
+        ];
+        // It may try once every half a minute, which one or two of them notice.
+        const usual = Duration(milliseconds: 3200);
+        expect(
+          waits.where((wait) => wait > usual),
+          hasLength(lessThan(5)),
+          reason: '$waits',
+        );
+      });
+    });
 
     test('gives a picture its turn during a large download', () {
       fakeAsync((async) {

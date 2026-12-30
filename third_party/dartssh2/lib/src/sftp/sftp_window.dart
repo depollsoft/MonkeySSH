@@ -28,7 +28,8 @@ class _Transfer {
 /// So the window grows as long as answers come nearly as soon as the quickest
 /// one did. Once they have been late for a while, it shrinks to what the link
 /// delivers in that time. If they are still late when hardly anything is under
-/// way, the way to the server has become longer.
+/// way, the way to the server may have become longer. The window then grows
+/// again, but goes back if more under way brings no more speed.
 class _TransferWindow {
   _TransferWindow(this._clock, this._most);
 
@@ -36,8 +37,8 @@ class _TransferWindow {
   static const _first = 1024 * 1024;
 
   // Keeps the link busy when the delay has another cause, such as a download
-  // in another app.
-  static const _least = 128 * 1024;
+  // in another app, and while a phone on a bad network can receive but not send.
+  static const _least = 192 * 1024;
 
   // How long data may wait for the link. It bridges the gaps between answers.
   static const _late = Duration(milliseconds: 200);
@@ -45,6 +46,8 @@ class _TransferWindow {
   static const _patience = Duration(seconds: 1);
 
   static const _rateAge = Duration(seconds: 2);
+
+  static const _retry = Duration(seconds: 30);
 
   final Stopwatch _clock;
 
@@ -72,6 +75,12 @@ class _TransferWindow {
   var _lastQuick = Duration.zero;
 
   var _lastShrunk = Duration.zero;
+
+  /// What was the quickest, and the best rate, before a late answer took its
+  /// place. Null once that has brought more speed.
+  ({Duration quickest, double rate})? _before;
+
+  var _nextTry = Duration.zero;
 
   // The best rates, in bytes per microsecond, of this period and the last one.
   var _rate = 0.0;
@@ -105,19 +114,28 @@ class _TransferWindow {
       _rate,
       (_delivered - delivered) / max(1, took.inMicroseconds),
     );
+    final rate = max(_rate, _rateBefore);
+    var before = _before;
+    if (before != null && rate > before.rate * 1.25) before = _before = null;
     final quickest = _quickest;
-    final best = _quickest =
+    var best = _quickest =
         quickest == null || took < quickest ? took : quickest;
     if (took - best < _late) {
       _lastQuick = now;
       _limit = min(_most, _limit + transfer.bytes);
     } else if (now - _lastQuick > _patience) {
-      final enough =
-          max(_rate, _rateBefore) * (best + _late).inMicroseconds;
+      if (before != null) {
+        // The link is slow, not long.
+        if (before.quickest < best) best = _quickest = before.quickest;
+        _before = null;
+        _nextTry = now + _retry;
+      }
+      final enough = rate * (best + _late).inMicroseconds;
       if (_limit > max(_least, enough)) {
         _limit = max(_least, enough.round());
         _lastShrunk = now;
-      } else if (_limit == _least && at > _lastShrunk) {
+      } else if (_limit == _least && at > _lastShrunk && now >= _nextTry) {
+        _before = (quickest: best, rate: rate);
         _quickest = took;
       }
     }

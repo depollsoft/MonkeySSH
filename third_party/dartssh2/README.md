@@ -30,10 +30,12 @@ in front, because a slow link can need minutes for the data sent before.
 client in order, so on a slow link a folder listing sent behind a transfer
 waited for all of that. The window starts at 1 MiB, grows while answers come
 within 200 ms of the quickest one, and shrinks to what the link delivers in
-that time, but not below 128 KiB. Data that waits for room keeps the limit it
-has under `withRequestTimeout`, takes turns with the data of other files, and
-is dropped when its file is closed. `SftpFile.writeBytes`, `read` and the
-downloads go through it without a change to their own limits.
+that time, but not below 192 KiB. If answers are late even then, it grows again
+in case the way has become longer, and goes back if that brings no more speed.
+Data that waits for room keeps the limit it has under `withRequestTimeout`,
+takes turns with the data of other files, and is dropped when its file is
+closed. `SftpFile.writeBytes`, `read` and the downloads go through it without a
+change to their own limits.
 
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:
 
