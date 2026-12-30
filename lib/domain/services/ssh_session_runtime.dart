@@ -14,7 +14,7 @@ final _askedForWindowsShell = Expando<bool>('asked-for-windows-shell');
 
 /// What a terminal sends by itself: answers to queries, and focus reports.
 final _terminalReport = RegExp(
-  r'^\x1b(?:\[(?:[IO]$|[?>]|[\d;]+[Rnt])|[\]P_].)',
+  r'^\x1b(?:\[(?:[IO]$|[?>]|[\d;]+(?:[Rnt]|\$y))|[\]P_].)',
 );
 
 class _SshSessionRuntime {
@@ -295,11 +295,15 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   void writeToShell(String data) {
-    if (!_terminalReport.hasMatch(data)) _typedIntoShell = true;
+    final report = _terminalReport.hasMatch(data);
+    if (!report) _typedIntoShell = true;
     final output = utf8.encode(_encodeForWin32InputModeIfNeeded(data));
     _recordShellIo(stdinChars: output.length);
     if (_isReplacingShell) {
-      _pendingReplacementInput.addAll(output);
+      // Nobody waits for the answers to a shell that did not start.
+      if (!report || _failedShell == null) {
+        _pendingReplacementInput.addAll(output);
+      }
       return;
     }
     final shell = _shell;
@@ -1113,7 +1117,7 @@ if(!$__flResolved){$__flResolved='cmd'}
           _isReplacingShell = true;
           final replacement = _replaceCompletedCommandWithLoginShell(
             shell,
-            clearScreen: failedToStart,
+            failedToStart: failedToStart,
           );
           _shellReplacement = replacement;
           unawaited(
@@ -1185,7 +1189,7 @@ if(!$__flResolved){$__flResolved='cmd'}
 
   Future<void> _replaceCompletedCommandWithLoginShell(
     SSHSession completedShell, {
-    required bool clearScreen,
+    required bool failedToStart,
   }) async {
     final generation = _shellGeneration;
     DiagnosticsLogService.instance.info(
@@ -1213,9 +1217,9 @@ if(!$__flResolved){$__flResolved='cmd'}
     // replies are waiting here for the login shell. The modes the command left
     // on have no owner either: the screen drops focus on this transition, and
     // with focus reporting still on the shell would read `^[[O`.
-    _pendingReplacementInput.clear();
+    if (!failedToStart) _pendingReplacementInput.clear();
     _terminal?.resetForNextProgram();
-    if (clearScreen) _terminal?.write('\x1b[2J\x1b[H');
+    if (failedToStart) _terminal?.write('\x1b[2J\x1b[H');
     _resetShellChannelState();
     final completedController = _shellCommandCompletedController;
     if (completedController != null && !completedController.isClosed) {

@@ -80,7 +80,7 @@ class _WindowsHost {
           }
           return broken.contains(name)
               ? _shell(output: () async => 'not found', ended: pumpEventQueue())
-              : _shell(ended: ending?.future);
+              : _shell(ended: ending?.future, screen: screen);
         });
     return client;
   }
@@ -88,12 +88,19 @@ class _WindowsHost {
   /// Ends the shells that start while it is set.
   Completer<void>? ending;
 
+  /// What the shells that start while it is set write.
+  Stream<Uint8List>? screen;
+
   // Like OpenSSH for Windows, which reports 0 for a missing program.
-  SSHSession _shell({Future<String> Function()? output, Future<void>? ended}) {
+  SSHSession _shell({
+    Future<String> Function()? output,
+    Future<void>? ended,
+    Stream<Uint8List>? screen,
+  }) {
     final shell = MockSessionWithChannel();
     when(() => shell.stdout).thenAnswer(
       (_) => output == null
-          ? const Stream.empty()
+          ? screen ?? const Stream.empty()
           : Stream.fromFuture(output()).map(utf8.encode),
     );
     when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
@@ -379,6 +386,7 @@ void registerDomainServicesSshSessionRuntimeTests() {
             '\x1b[?62c',
             '\x1b[I',
             '\x1b[1;1R',
+            '\x1b[4;2\$y',
             '\x1b]11;rgb:00/00/00\x1b\\',
             '\x1bP>|kitty\x1b\\',
           ]) {
@@ -441,6 +449,33 @@ void registerDomainServicesSshSessionRuntimeTests() {
         await pumpEventQueue(times: 60);
         expect(host.take(), isEmpty);
         expect(session.resumableShell, isNull);
+      });
+
+      test('that is gone leaves what was typed after it to the next', () async {
+        await host.open(host.connect());
+        final session = host.connect()
+          ..debugTerminalOutputFlushInterval = const Duration(minutes: 5);
+        final screen = StreamController<Uint8List>();
+        addTearDown(screen.close);
+        host.screen = screen.stream;
+        final ending = host.ending = Completer<void>();
+        await host.open(session);
+        // So much that the rest is read only after the shell has ended.
+        screen.add(utf8.encode('b' * (512 * 1024)));
+        await Future<void>.delayed(Duration.zero);
+        expect(screen.isPaused, isTrue);
+        host
+          ..screen = null
+          ..ending = null;
+        ending.complete();
+        await pumpEventQueue();
+        session
+          ..writeToShell('\x1b[1;1R')
+          ..writeToShell('dir\r');
+        await screen.close();
+        await pumpEventQueue(times: 60);
+        final next = session.resumableShell!.channel;
+        verify(() => next.write(utf8.encode('dir\r'))).called(1);
       });
 
       test('that the host does not start by name is not remembered', () async {
