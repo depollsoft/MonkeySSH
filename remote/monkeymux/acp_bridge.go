@@ -228,6 +228,10 @@ type acpBridgeInfo struct {
 	// chat is not kept busy by another on the same bridge. It is null when
 	// there are too many to list, and from a bridge that predates it.
 	InFlightSessionRefs []string `json:"inFlightSessionRefs"`
+	// WorkingSessionRefs names in the same way the sessions whose prompt the
+	// agent works on. It leaves out a prompt that has ended but is not
+	// answered yet, which an ACP v2 agent may do late.
+	WorkingSessionRefs []string `json:"workingSessionRefs"`
 	// Writer is the client holding the input lease, when one is attached.
 	Writer *acpWriterInfo `json:"writer,omitempty"`
 	// Push notification signals; see acp_bridge_push.go.
@@ -5211,6 +5215,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		ActiveChildren:   b.activeSubagentCountLocked(now),
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
+		WorkingSessionRefs:  b.push.workingSessionRefsLocked(),
 
 		PermissionRequests: b.push.permissionRequests,
 		InputRequests:      b.push.inputRequests,

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,8 @@ type pushHeldTest struct {
 	// zero for a terminal agent.
 	chat   pushNativeChat
 	status acpBridgeInfo
+	// unread makes reading the status fail.
+	unread bool
 }
 
 func newPushHeldTest(t *testing.T, native bool) *pushHeldTest {
@@ -34,11 +37,17 @@ func newPushHeldTest(t *testing.T, native bool) *pushHeldTest {
 	h.addPushStatusWindow("@2", "")
 	previous := pushBridgeStatus
 	t.Cleanup(func() { pushBridgeStatus = previous })
-	pushBridgeStatus = func(string) (acpBridgeInfo, error) { return h.status, nil }
+	pushBridgeStatus = func(string) (acpBridgeInfo, error) {
+		if h.unread {
+			return acpBridgeInfo{}, errors.New("no answer")
+		}
+		return h.status, nil
+	}
 	if native {
 		h.chat = pushNativeChat{BridgeID: pushTestBridgeID, SessionRef: acpPushSessionRef(json.RawMessage(`{"sessionId":"chat-a"}`))}
 		h.server.windows[0].nativeAcpBridgeID = pushTestBridgeID
-		h.status = acpBridgeInfo{StartedAt: 1, InFlightTurn: 1}
+		h.status = acpBridgeInfo{StartedAt: 1}
+		h.works(h.chat.SessionRef)
 	} else {
 		h.report("@1", pushHeldWorks)
 	}
@@ -55,13 +64,20 @@ func (h *pushHeldTest) report(windowID string, reports ...string) {
 	}
 }
 
+// works has the native agent work in the chats, and in no other.
+func (h *pushHeldTest) works(sessionRefs ...string) {
+	h.status.InFlightTurn = len(sessionRefs)
+	h.status.InFlightSessionRefs = append([]string{}, sessionRefs...)
+	h.status.WorkingSessionRefs = h.status.InFlightSessionRefs
+}
+
 // finishTurn ends the agent's turn.
 func (h *pushHeldTest) finishTurn() {
 	if h.chat.BridgeID == "" {
 		h.report("@1", pushHeldDone)
 		return
 	}
-	h.status.InFlightTurn = 0
+	h.works()
 	h.status.CompletedTurns++
 	h.status.CompletedSessionSince, h.status.CompletedSessionRef = h.status.CompletedTurns, h.chat.SessionRef
 }
@@ -97,7 +113,8 @@ func (h *pushHeldTest) expect(when string, want string) {
 	}
 }
 
-// expectTime checks that the push names @1 and when the event happened.
+// expectTime checks that the push names @1 and when the event happened, or
+// for a chat when the next poll saw it.
 func (h *pushHeldTest) expectTime(happened time.Time) {
 	h.t.Helper()
 	var event struct {
@@ -187,12 +204,18 @@ func TestPushAfterLockIsForgottenOnceItNoLongerHolds(t *testing.T) {
 		{"question answered", false, asks, func(h *pushHeldTest) { h.report("@1", pushHeldWorks) }, ""},
 		{"question rejected", false, asks, func(h *pushHeldTest) { h.report("@1", "state=idle:app=claude-code") }, ""},
 		{"another turn began", false, (*pushHeldTest).finishTurn, func(h *pushHeldTest) { h.report("@1", pushHeldWorks) }, ""},
-		{"another turn began in the chat", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) {
-			h.status.InFlightTurn, h.status.InFlightSessionRefs = 1, []string{h.chat.SessionRef}
+		{"another turn began in the chat", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) { h.works(h.chat.SessionRef) }, ""},
+		{"another turn began in the chat of an older helper", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) {
+			h.works(h.chat.SessionRef)
+			h.status.WorkingSessionRefs = nil
 		}, ""},
-		{"another turn began in a chat of an older helper", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) { h.status.InFlightTurn = 1 }, ""},
-		{"another chat of the agent works", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) {
-			h.status.InFlightTurn, h.status.InFlightSessionRefs = 1, []string{"another"}
+		{"another turn began in a chat of a much older helper", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) {
+			h.status = acpBridgeInfo{StartedAt: 1, CompletedTurns: h.status.CompletedTurns, InFlightTurn: 1}
+		}, ""},
+		{"another chat of the agent works", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) { h.works("another") }, "finished"},
+		{"another chat of an older helper works", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) {
+			h.works("another")
+			h.status.WorkingSessionRefs = nil
 		}, "finished"},
 		{"window closed", false, asks, func(h *pushHeldTest) {
 			h.server.notePushWindowClosed("@1", "")
@@ -219,6 +242,57 @@ func TestPushAfterLockIsForgottenOnceItNoLongerHolds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The poll that ends the grace has to look at the chat before it sends.
+func TestPushAfterLockLooksAtTheChatFirst(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		then func(*pushHeldTest)
+		want string
+	}{
+		{"nothing new", func(*pushHeldTest) {}, "finished"},
+		{"the next turn has just begun", func(h *pushHeldTest) { h.works(h.chat.SessionRef) }, ""},
+		{"no answer, then nothing new", func(h *pushHeldTest) {
+			h.unread = true
+			h.after(5 * pushBridgePollInterval)
+			h.expect("without an answer", "")
+			h.unread = false
+		}, "finished"},
+		{"no answer, then the next turn", func(h *pushHeldTest) {
+			h.unread = true
+			h.after(5 * pushBridgePollInterval)
+			h.expect("without an answer", "")
+			h.unread = false
+			h.works(h.chat.SessionRef)
+		}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPushHeldTest(t, true)
+			h.lock(h.phone)
+			h.after(2 * pushBridgePollInterval)
+			h.finishTurn()
+			// The last poll within the grace.
+			h.after(pushViewGrace - 2*pushBridgePollInterval)
+			h.expect("within the grace", "")
+			test.then(h)
+			h.after(pushBridgePollInterval)
+			h.expect("at the end of the grace", test.want)
+			h.after(5 * time.Minute)
+			h.expect("later", test.want)
+		})
+	}
+}
+
+// An ACP v2 agent can answer a prompt long after its turn has ended.
+func TestPushAfterLockDoesNotWaitForALateAnswer(t *testing.T) {
+	h := newPushHeldTest(t, true)
+	h.lock(h.phone)
+	h.after(5 * time.Second)
+	h.finishTurn()
+	h.status.InFlightTurn, h.status.InFlightSessionRefs = 1, []string{h.chat.SessionRef}
+	h.after(pushViewGrace)
+	h.expect("after the grace", "finished")
 }
 
 func TestPushAfterLockIsForgottenOnceSomebodyLooks(t *testing.T) {
@@ -323,6 +397,33 @@ func TestPushAfterLockCoversTheBellOfTheEvent(t *testing.T) {
 	h.expect("just after the grace", "")
 	h.after(5 * time.Minute)
 	h.expect("after the grace", "finished")
+}
+
+// A held event that will not be sent does not take the place of a bell.
+func TestPushAfterLockLeavesTheBellOfAnUnwantedEvent(t *testing.T) {
+	h := newPushHeldTest(t, false)
+	h.lock(h.phone)
+	h.after(pushViewGrace - time.Second)
+	h.finishTurn()
+	h.registerEvents(t, h.phone, pushTestEvents(pushEventAttention, pushEventBell))
+	h.holdAlert("@1", pushAlertBell)
+	h.clock.Advance(pushAlertHold)
+	h.releaseHeld()
+	h.expect("just after the grace", "alert")
+}
+
+// A status can wait in the queue. Its push tells when the agent asked.
+func TestPushAfterLockTellsWhenTheAgentAsked(t *testing.T) {
+	h := newPushHeldTest(t, false)
+	h.lock(h.phone)
+	h.after(5 * time.Second)
+	h.server.handleWindowOutput("@1", []byte(programStatusOsc(pushHeldAsks)))
+	happened := h.clock.Now()
+	h.clock.Advance(3 * pushBridgePollInterval)
+	h.deliverQueued()
+	h.after(pushViewGrace)
+	h.expect("after the grace", "input")
+	h.expectTime(happened)
 }
 
 func TestPushAfterLockFollowsTheSettings(t *testing.T) {

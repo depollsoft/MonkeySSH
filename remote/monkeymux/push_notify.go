@@ -401,6 +401,8 @@ type pushBridgeBaseline struct {
 	// if that is nil.
 	busy     bool
 	busyRefs []string
+	// unread says that the last poll could not read the bridge's status.
+	unread bool
 }
 
 // pushDeferred is a one-off event a device's app claimed to raise itself. It
@@ -1296,6 +1298,11 @@ func (event *pushDeferred) target() pushViewedTarget {
 	return pushTarget(event.windowID, event.chat)
 }
 
+// wantedBy reports whether the device, as registered now, still gets the event.
+func (event *pushDeferred) wantedBy(registered []pushDeviceRecord, now time.Time) bool {
+	return now.Sub(event.at) <= pushDeferWindow && len(event.eligible.recipients(registered, event.kind, now)) > 0
+}
+
 // viewingLocked reports whether the device looks at windowID, or at chat,
 // right now.
 func (n *pushNotifier) viewingLocked(
@@ -1981,15 +1988,17 @@ func (n *pushNotifier) forgetStatusLocked(deviceID string, windowID string, kind
 // or idle. Anything else (a status the device turned off or never got, a
 // program that works again or exited) leaves the alert as all the device
 // hears. A status that is held for the device goes out in a moment and counts
-// as one that reached it.
+// as one that reached it, unless the devices as registered now do not want it.
 func (n *pushNotifier) alertRedundantLocked(
 	device pushDeviceRecord,
+	registered []pushDeviceRecord,
 	windowID string,
 	view pushServerView,
 	now time.Time,
 ) bool {
 	for _, event := range n.deferred {
-		if event.held && event.deviceID == device.DeviceID && event.windowID == windowID && !n.staleLocked(event, view, now) {
+		if event.held && event.deviceID == device.DeviceID && event.windowID == windowID &&
+			event.wantedBy(registered, now) && !n.staleLocked(event, view, now) {
 			return true
 		}
 	}
@@ -2070,6 +2079,7 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 	view := s.pushView(notifier.presenceClientIDs())
 	now := notifier.now()
 
+	registered := devices
 	if eligible != nil {
 		devices = eligible.recipients(devices, kind, now)
 	}
@@ -2090,7 +2100,7 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 	for _, device := range pushRecipients(devices, kind, alerts, now) {
 		held := kind != pushKindAlert && notifier.attendingLocked(device.DeviceID, windowID, chat, view, now)
 		if (held && !notifier.unseenLocked(device.DeviceID, windowID, chat, at, view, now)) ||
-			(kind == pushKindAlert && notifier.alertRedundantLocked(device, windowID, view, now)) {
+			(kind == pushKindAlert && notifier.alertRedundantLocked(device, registered, windowID, view, now)) {
 			continue
 		}
 		if notifier.wasRaisedLocked(device.DeviceID, kind, windowID, chat.BridgeID, now) {
@@ -2103,6 +2113,11 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
 		}
 		if covered || held {
+			happened := now
+			if held && chat.BridgeID == "" {
+				// A chat's turn ended between at and now.
+				happened = at
+			}
 			notifier.deferLocked(pushDeferred{
 				held:     held,
 				deviceID: device.DeviceID,
@@ -2110,7 +2125,7 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 				chat:     chat,
 				kind:     kind,
 				alerts:   alerts,
-				at:       now,
+				at:       happened,
 			}, devices)
 			continue
 		}
@@ -2827,7 +2842,6 @@ func (s *muxServer) pollPushBridges() {
 	notifier.sending++
 	defer notifier.doneSending()
 	notifier.mu.Unlock()
-	s.flushPushDeferred()
 	type target struct{ windowID, bridgeID string }
 	s.mu.Lock()
 	targets := make([]target, 0)
@@ -2847,6 +2861,7 @@ func (s *muxServer) pollPushBridges() {
 		if err != nil {
 			// Keep the baseline: events while the status read failed are
 			// still seen on the next successful poll.
+			notifier.missBridge(target.bridgeID)
 			continue
 		}
 		if finished, sessionRef := notifier.observeBridge(target.bridgeID, info); finished {
@@ -2880,6 +2895,18 @@ func (s *muxServer) pollPushBridges() {
 		}
 	}
 	notifier.mu.Unlock()
+	// Last, so that a chat's held event is judged by what the chat does now.
+	s.flushPushDeferred()
+}
+
+// missBridge notes that a bridge's status could not be read.
+func (n *pushNotifier) missBridge(bridgeID string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if bridge, known := n.bridges[bridgeID]; known {
+		bridge.unread = true
+		n.bridges[bridgeID] = bridge
+	}
 }
 
 // pendingHeld reports whether request, the pending request of kind on
@@ -2919,7 +2946,11 @@ func (n *pushNotifier) observeBridge(bridgeID string, info acpBridgeInfo) (bool,
 	previous, known := n.bridges[bridgeID]
 	next := pushBridgeBaseline{
 		startedAt: info.StartedAt, turns: info.CompletedTurns, polledAt: n.now(), previousAt: previous.polledAt,
-		busy: info.InFlightTurn > 0, busyRefs: info.InFlightSessionRefs,
+		busy: len(info.WorkingSessionRefs) > 0, busyRefs: info.WorkingSessionRefs,
+	}
+	if info.WorkingSessionRefs == nil {
+		// Too many to list, or a bridge before 0.1.387.
+		next.busy, next.busyRefs = info.InFlightTurn > 0, info.InFlightSessionRefs
 	}
 	n.bridges[bridgeID] = next
 	if known && previous.startedAt != next.startedAt {
@@ -3024,6 +3055,10 @@ func (s *muxServer) flushPushDeferred() {
 			continue
 		}
 		record := pushDevicesByID(eligible)[0]
+		if event.held && notifier.bridges[event.chat.BridgeID].unread {
+			kept = append(kept, event)
+			continue
+		}
 		if event.held && notifier.staleLocked(event, view, now) {
 			continue
 		}
@@ -3038,7 +3073,7 @@ func (s *muxServer) flushPushDeferred() {
 			}
 			continue
 		}
-		if event.kind == pushKindAlert && notifier.alertRedundantLocked(record, event.windowID, view, now) {
+		if event.kind == pushKindAlert && notifier.alertRedundantLocked(record, devices, event.windowID, view, now) {
 			continue
 		}
 		key := pushCoalesceKey{deviceID: event.deviceID, windowID: event.windowID, kind: event.kind}

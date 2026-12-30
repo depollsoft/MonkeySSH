@@ -466,6 +466,21 @@ func (p *acpBridgePushSignals) settleHeldTurnsLocked(busy func(sessionID string)
 	}
 }
 
+// workingSessionRefsLocked lists the sessions that promptInFlightLocked holds
+// for, or nothing when they are too many to list.
+func (p *acpBridgePushSignals) workingSessionRefsLocked() []string {
+	sessions := make(map[string]struct{}, len(p.activeTurns)+len(p.prompts))
+	for session := range p.activeTurns {
+		sessions[session] = struct{}{}
+	}
+	for _, prompt := range p.prompts {
+		if !prompt.settled {
+			sessions[prompt.sessionID] = struct{}{}
+		}
+	}
+	return acpStatusSessionRefs(sessions)
+}
+
 func (p *acpBridgePushSignals) promptInFlightLocked(sessionID string) bool {
 	if _, active := p.activeTurns[sessionID]; active {
 		return true
