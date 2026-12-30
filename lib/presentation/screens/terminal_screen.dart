@@ -4695,14 +4695,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             _reconnectOnReturn();
             return;
           }
-          final isDue = Completer<void>();
-          if (retry.schedule(isDue.complete)) {
-            _waitingConnectGeneration = connectGeneration;
-            await isDue.future;
-            if (!isCurrentConnect()) return;
-            _waitingConnectGeneration = null;
-            continue;
-          }
+          final triesAgain = Completer<bool>();
+          retry.schedule(
+            () => triesAgain.complete(true),
+            onGiveUp: () => triesAgain.complete(false),
+            isWanted: isCurrentConnect,
+          );
+          _waitingConnectGeneration = connectGeneration;
+          final isDue = await triesAgain.future;
+          if (!isCurrentConnect()) return;
+          _waitingConnectGeneration = null;
+          if (isDue) continue;
         }
         setState(() {
           _isConnecting = false;

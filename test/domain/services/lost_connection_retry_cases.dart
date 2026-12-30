@@ -26,7 +26,7 @@ void registerDomainServicesLostConnectionRetryTests() {
       addTearDown(retry.cancel);
       void attempt() {
         attempts.add(async.elapsed.inSeconds);
-        if (!retry.schedule(attempt)) attempts.add(-1);
+        retry.schedule(attempt, onGiveUp: () => attempts.add(-1));
       }
 
       attempt();
@@ -109,13 +109,56 @@ void registerDomainServicesLostConnectionRetryTests() {
         final attempts = <int>[];
         final retry = LostConnectionRetry(networks.list);
         void attempt() => attempts.add(async.elapsed.inSeconds);
-        retry.schedule(attempt);
+        void giveUp() => fail('gave up');
+        retry.schedule(attempt, onGiveUp: giveUp);
         async.elapse(const Duration(seconds: 3));
         networks.addresses = wifi;
         async.elapse(const Duration(seconds: 15));
-        retry.schedule(attempt);
+        retry.schedule(attempt, onGiveUp: giveUp);
         async.elapse(const Duration(seconds: 2));
         expect(attempts, [3, 20]);
+      });
+    });
+
+    test('goes on when the network went during the last attempt', () {
+      fakeAsync((async) {
+        final networks = FakeNetworks(wifi);
+        final attempts = <int>[];
+        final retry = LostConnectionRetry(networks.list);
+        addTearDown(retry.cancel);
+        void attempt() {
+          attempts.add(async.elapsed.inSeconds);
+          if (attempts.length == 5) networks.addresses = const {};
+          retry.schedule(attempt, onGiveUp: () => attempts.add(-1));
+        }
+
+        attempt();
+        async.elapse(const Duration(minutes: 4));
+        expect(attempts, [0, 3, 13, 43, 103]);
+        networks.addresses = wifi;
+        async.elapse(const Duration(seconds: 2));
+        expect(attempts, hasLength(6));
+        expect(attempts, isNot(contains(-1)));
+      });
+    });
+
+    test('ends a pause that nobody waits for', () {
+      fakeAsync((async) {
+        final networks = FakeNetworks();
+        var isWanted = true;
+        var gaveUp = 0;
+        LostConnectionRetry(networks.list).schedule(
+          () => fail('tried again'),
+          onGiveUp: () => gaveUp++,
+          isWanted: () => isWanted,
+        );
+        async.elapse(const Duration(seconds: 2));
+        isWanted = false;
+        final reads = networks.reads;
+        async.elapse(const Duration(hours: 1));
+        expect(gaveUp, 1);
+        expect(networks.reads, reads);
+        expect(async.pendingTimers, isEmpty);
       });
     });
 
@@ -161,7 +204,7 @@ void registerDomainServicesLostConnectionRetryTests() {
           final retry = LostConnectionRetry(list);
           void attempt() {
             attempts.add(async.elapsed.inSeconds);
-            if (!retry.schedule(attempt)) attempts.add(-1);
+            retry.schedule(attempt, onGiveUp: () => attempts.add(-1));
           }
 
           attempt();

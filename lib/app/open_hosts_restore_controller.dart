@@ -436,7 +436,10 @@ class OpenHostsRestoreController {
   /// Tries an unreachable host again later, or gives up on it.
   void _retryLater(int hostId, _LostHost lost) {
     if (_isOffScreen) return;
-    if (!lost.retry.schedule(() => _restoreLost(hostId))) _forgetLost(hostId);
+    lost.retry.schedule(
+      () => _restoreLost(hostId),
+      onGiveUp: () => _forgetLost(hostId),
+    );
   }
 
   /// Marks an explicit whole-app close, cancelling in-flight restores

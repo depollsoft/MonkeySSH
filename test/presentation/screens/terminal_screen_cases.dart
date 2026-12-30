@@ -29520,6 +29520,32 @@ void registerTerminalScreenTests({
           expect(find.byType(MonkeyTerminalView), findsOneWidget);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+        testWidgets('stops looking for a network after Cancel', (tester) async {
+          final networks = FakeNetworks();
+          final sessions = await comeBack(
+            tester,
+            overrides: [
+              networkInterfacesProvider.overrideWithValue(networks.list),
+            ],
+          );
+          sessions.connectFailures.add(
+            const SshConnectionResult(success: false, unreachable: true),
+          );
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await tester.pump(const Duration(seconds: 1));
+          expect(sessions.connectForceNewValues, hasLength(1));
+          await tester.tap(find.text('Cancel'));
+          await tester.pump();
+          final reads = networks.reads;
+          networks.addresses = {'en0': '192.168.1.20'};
+          await tester.pump(const Duration(minutes: 10));
+          expect(networks.reads, reads);
+          expect(sessions.connectForceNewValues, hasLength(1));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
         testWidgets('waits for a network and then tries at once', (
           tester,
         ) async {

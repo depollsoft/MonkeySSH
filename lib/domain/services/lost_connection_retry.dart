@@ -60,29 +60,54 @@ class LostConnectionRetry {
   /// Whether a pause runs.
   bool get isWaiting => _pause != null;
 
-  /// Calls [onRetry] when it is time for the next attempt. Returns false when
-  /// there have been enough.
-  bool schedule(VoidCallback onRetry) {
+  /// Calls [onRetry] when it is time for the next attempt, or [onGiveUp] when
+  /// there have been enough or [isWanted] says that nobody waits any more.
+  void schedule(
+    VoidCallback onRetry, {
+    required VoidCallback onGiveUp,
+    bool Function()? isWanted,
+  }) {
     cancel();
-    final hasMore = _pauses < lostConnectionRetryDelays.length;
-    if (!hasMore && !_isOffline) return false;
+    bool wanted() => isWanted?.call() ?? true;
+
+    void giveUp() {
+      cancel();
+      onGiveUp();
+    }
+
     void retry() {
+      if (!wanted()) return giveUp();
       cancel();
       onRetry();
     }
 
-    _pause = Timer(
-      hasMore ? lostConnectionRetryDelays[_pauses++] : _offlinePause,
-      retry,
-    );
+    final hasMore = _pauses < lostConnectionRetryDelays.length;
+    // The network may have gone during the last attempt.
+    final isLastLook = !hasMore && !_isOffline;
+    _pause = isLastLook
+        ? Timer(
+            _interval,
+            () => _isOffline
+                ? schedule(onRetry, onGiveUp: onGiveUp, isWanted: isWanted)
+                : giveUp(),
+          )
+        : Timer(
+            hasMore ? lostConnectionRetryDelays[_pauses++] : _offlinePause,
+            retry,
+          );
     _watch = EngagementTimer(
       interval: _interval,
-      onTick: () => unawaited(_readAddresses(retry)),
+      onTick: () {
+        if (wanted()) {
+          unawaited(_readAddresses(retry));
+        } else {
+          giveUp();
+        }
+      },
     );
     // Otherwise the first read of this pause also notices a network that came
     // back during the attempt.
-    if (_networks == null) unawaited(_readAddresses(retry));
-    return true;
+    if (_networks == null || isLastLook) unawaited(_readAddresses(retry));
   }
 
   /// Ends the pause without an attempt.
