@@ -1365,7 +1365,7 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 	turnCtx, cancelTurn := context.WithCancel(context.Background())
 	done := make(chan promptOutcome, 1)
 	// Until the turn is counted as in flight.
-	sent := b.countWaitingPrompt()
+	sent := b.countWaitingPrompt(sessionID)
 	go func() {
 		defer sent()
 		defer cancelDispatch()

@@ -122,6 +122,18 @@ func TestAcpHostPromptWaitsForTheUsersQueuedPrompt(t *testing.T) {
 	}
 }
 
+// A prompt that a device sent is on its way before the agent has it.
+func TestAcpHostPromptWaitsForAPromptOnItsWay(t *testing.T) {
+	t.Parallel()
+	bridge, _ := newCancelTestBridge(t)
+	if err := bridge.admitPrompt(parseAcpEnvelope([]byte(testPhonePrompt))); err != nil {
+		t.Fatal(err)
+	}
+	if looks := hostPromptLooks(t, bridge, 5); looks <= 5 {
+		t.Fatalf("looked %d times, want it to wait for the device's prompt", looks)
+	}
+}
+
 // Everything the user has queued goes before what agents send, whether or not
 // a device is attached, and of two agents each prompt gets its own turn.
 func TestAcpHostPromptsFollowTheUsersQueue(t *testing.T) {
@@ -280,12 +292,13 @@ func TestOrchestratorWaitCountsAPromptThatIsQueued(t *testing.T) {
 				attachQueueClient(t, bridge, "iPhone", testTokenIPhone, "s")
 			}
 
-			status := func() string {
+			statusOf := func(session string) string {
 				info := bridge.snapshot()
 				window := classifyOrchestratorWindow(
-					windowSnapshot{NativeAcpBridgeID: bridge.id}, &info, "", time.Now())
+					windowSnapshot{NativeAcpBridgeID: bridge.id, NativeAcpSessionID: session}, &info, "", time.Now())
 				return strings.TrimSpace(window.Status + " " + window.StatusDetail)
 			}
+			status := func() string { return statusOf("") }
 
 			// Something the bridge waits for and does not count as a turn.
 			bridge.mu.Lock()
@@ -296,6 +309,10 @@ func TestOrchestratorWaitCountsAPromptThatIsQueued(t *testing.T) {
 			}
 			if early := wait(0.5); !early.TimedOut || status() != "working queued" {
 				t.Fatalf("waiting for a chat with a queued prompt = %+v, status %q", early, status())
+			}
+			// The bridge may run another chat, such as a fork, that has none.
+			if own, other := statusOf("s"), statusOf("fork"); own != "working queued" || other != "idle" {
+				t.Fatalf("the chat is %q and another of its bridge %q, want only the first at work", own, other)
 			}
 			expectNoProviderLine(t, lines)
 
@@ -341,9 +358,9 @@ func TestOrchestratorPromptThatIsGivenUpIsNoWork(t *testing.T) {
 	waiting := func(want int) {
 		t.Helper()
 		deadline := time.Now().Add(testHangGuard)
-		for bridge.snapshot().WaitingPrompts != want {
+		for len(bridge.snapshot().WaitingSessionRefs) != want {
 			if time.Now().After(deadline) {
-				t.Fatalf("waiting prompts = %d, want %d", bridge.snapshot().WaitingPrompts, want)
+				t.Fatalf("chats with a waiting prompt = %d, want %d", len(bridge.snapshot().WaitingSessionRefs), want)
 			}
 			time.Sleep(time.Millisecond)
 		}

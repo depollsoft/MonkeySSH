@@ -531,10 +531,11 @@ never contains the command, stderr, prompts, responses, or other ACP payload.
 lists the sessions it counts a request or a turn for, each as the hex SHA-256
 of its ID, so a client showing one chat can tell whether that chat is the busy
 one. It is `null` when more than 64 sessions are busy, and absent from older
-bridges; a client then falls back to the count. `waitingPromptCount` counts
-the prompts that tools such as `send_prompt` handed over and that wait to be
-sent: behind a running turn, or behind the user's own queued prompt, which goes
-first. The tools report such a chat as `working`.
+bridges; a client then falls back to the count. `waitingPromptSessionRefs`
+lists in the same way the sessions with a prompt that tools such as
+`send_prompt` handed over and that waits to be sent: behind a running turn, or
+behind the user's own queued prompt, which goes first. The tools report such a
+chat as `working`.
 Explicit `stop` terminates the provider process tree. Bridges persist until
 explicitly stopped, like MonkeyMux terminal windows. `gc` performs deliberate
 idle cleanup and removes stale socket artifacts. ACP children use ordinary

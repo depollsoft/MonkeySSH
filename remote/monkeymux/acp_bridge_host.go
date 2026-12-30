@@ -424,12 +424,12 @@ func (b *acpBridge) hostSessionBusyLocked(sessionID string) bool {
 }
 
 // hostPromptWaitsLocked reports whether a prompt of the bridge's own has to
-// wait: sessionID is busy, or the user has a prompt in its queue, which goes
-// first. One that is being edited, or that the agent did not take, holds
-// nothing up.
+// wait: sessionID is busy or has a prompt on its way to the agent, or the user
+// has a prompt in its queue, which goes first. One that is being edited, or
+// that the agent did not take, holds nothing up.
 func (b *acpBridge) hostPromptWaitsLocked(sessionID string) bool {
 	queue := b.queues[sessionID]
-	return b.hostSessionBusyLocked(sessionID) ||
+	return b.hostSessionBusyLocked(sessionID) || b.queueSessionBusyLocked(sessionID) ||
 		queue != nil && queue.sending && len(queue.prompts) > 0 && queue.prompts[0].heldBy == ""
 }
 
@@ -445,17 +445,31 @@ func (b *acpBridge) clientKeepsQueueLocked() bool {
 }
 
 // countWaitingPrompt counts a prompt the bridge has taken but not sent yet as
-// work, so that an agent that waits for the chat does not find it idle. The
-// function it returns ends that, and may be called more than once.
-func (b *acpBridge) countWaitingPrompt() func() {
+// work of sessionID, so that an agent that waits for the chat does not find it
+// idle. The function it returns ends that, and may be called more than once.
+func (b *acpBridge) countWaitingPrompt(sessionID string) func() {
 	b.mu.Lock()
-	b.waitingPrompts++
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	if b.waitingPrompts == nil {
+		b.waitingPrompts = map[string]int{}
+	}
+	b.waitingPrompts[sessionID]++
 	return sync.OnceFunc(func() {
 		b.mu.Lock()
-		b.waitingPrompts--
-		b.mu.Unlock()
+		defer b.mu.Unlock()
+		if b.waitingPrompts[sessionID]--; b.waitingPrompts[sessionID] == 0 {
+			delete(b.waitingPrompts, sessionID)
+		}
 	})
+}
+
+func (b *acpBridge) waitingSessionRefsLocked() []string {
+	var refs []string
+	for session := range b.waitingPrompts {
+		refs = append(refs, acpPushSessionIDRef(session))
+	}
+	slices.Sort(refs)
+	return refs
 }
 
 func (b *acpBridge) hostPromptSlot(sessionID string) chan struct{} {

@@ -634,7 +634,8 @@ func classifyOrchestratorWindowWithMeta(
 				if acpInfo.ActiveChildren > 0 && acpInfo.InFlightTurn == 0 {
 					info.StatusDetail = "subagents"
 				}
-			case acpInfo.WaitingPrompts > 0:
+			case slices.Contains(acpInfo.WaitingSessionRefs,
+				acpPushSessionIDRef(firstNonEmptyString(w.NativeAcpSessionID, acpInfo.SessionID))):
 				info.Status = "working"
 				info.StatusDetail = "queued"
 			default:

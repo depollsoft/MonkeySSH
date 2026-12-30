@@ -220,7 +220,6 @@ type acpBridgeInfo struct {
 	PendingRequest   int      `json:"pendingRequestCount"`
 	InFlightTurn     int      `json:"inFlightTurnCount"`
 	ActiveChildren   int      `json:"activeSubagentCount,omitempty"` // child sessions still working
-	WaitingPrompts   int      `json:"waitingPromptCount,omitempty"`  // prompts of other agents not sent yet
 	LastActivity     int64    `json:"lastActivityUnix"`
 	StartedAt        int64    `json:"startedAtUnix"`
 	NextSequence     uint64   `json:"nextSequence"`
@@ -229,6 +228,9 @@ type acpBridgeInfo struct {
 	// chat is not kept busy by another on the same bridge. It is null when
 	// there are too many to list, and from a bridge that predates it.
 	InFlightSessionRefs []string `json:"inFlightSessionRefs"`
+	// WaitingSessionRefs names, in the same way, the sessions that have a
+	// prompt of another agent waiting to be sent.
+	WaitingSessionRefs []string `json:"waitingPromptSessionRefs,omitempty"`
 	// Writer is the client holding the input lease, when one is attached.
 	Writer *acpWriterInfo `json:"writer,omitempty"`
 	// Push notification signals; see acp_bridge_push.go.
@@ -503,7 +505,7 @@ type acpBridge struct {
 	hostWaiters                   map[string]chan acpEnvelope
 	hostTurns                     map[string]*acpHostTurn
 	hostPromptLocks               map[string]chan struct{}
-	waitingPrompts                int
+	waitingPrompts                map[string]int // session ID to prompts of other agents
 	hostAutoApprove               bool
 	hostAutoApproveBySession      map[string]bool
 	hostPermissionPolicy          string
@@ -5211,9 +5213,9 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		NextSequence:     b.nextSequence,
 		Writer:           b.writerInfoLocked(now),
 		ActiveChildren:   b.activeSubagentCountLocked(now),
-		WaitingPrompts:   b.waitingPrompts,
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
+		WaitingSessionRefs:  b.waitingSessionRefsLocked(),
 
 		PermissionRequests: b.push.permissionRequests,
 		InputRequests:      b.push.inputRequests,
