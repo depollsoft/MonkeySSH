@@ -106,17 +106,25 @@ class AcpSavedChatStore {
         return true;
       });
 
-  /// Reads the chats saved for [hostId], the one saved last first.
-  Stream<AcpReopenedChat> readHost(int hostId) async* {
+  /// Reads the chats saved for [hostId], the one saved last first, after those
+  /// of [firstBridgeId].
+  Stream<AcpReopenedChat> readHost(int hostId, {String? firstBridgeId}) async* {
     final files = await _guarded('list', const <File>[], () async {
       final directory = await _open();
       await _prune(directory);
-      return [
+      final saved = [
         for (final (:file, modified: _, size: _) in await _files(directory))
           if (path.basename(file.path) case final name
               when name.startsWith('$hostId-') && name.endsWith(_extension))
             file,
       ];
+      if (firstBridgeId == null) return saved;
+      final ending = '-${_digest(firstBridgeId)}$_extension';
+      final (first, others) = (<File>[], <File>[]);
+      for (final file in saved) {
+        (file.path.endsWith(ending) ? first : others).add(file);
+      }
+      return first + others;
     });
     for (final file in files) {
       final chat = await _guarded('read', null, () => _read(file));

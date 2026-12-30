@@ -311,8 +311,9 @@ class _Store extends AcpSavedChatStore {
   Completer<void>? release;
 
   @override
-  Stream<AcpReopenedChat> readHost(int hostId) =>
-      super.readHost(hostId).asyncMap((chat) async {
+  Stream<AcpReopenedChat> readHost(int hostId, {String? firstBridgeId}) => super
+      .readHost(hostId, firstBridgeId: firstBridgeId)
+      .asyncMap((chat) async {
         reading?.complete();
         await release?.future;
         return chat;
@@ -1117,6 +1118,36 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       expect(showSaved(providerId: null, bridgeId: 'other'), isNull);
       expect(showSaved(providerId: 'other'), isNull);
       expect(showSaved(providerId: null)?.key, key);
+    });
+
+    test('is there before the others are read', () async {
+      bridge.says('Newer', id: 'one');
+      await open();
+      bridges['other'] = _Bridge('other')..says('Older', id: 'one');
+      host.availableBridges.add('other');
+      final other = AcpSessionKey.of(
+        hostId: 1,
+        providerId: _provider,
+        bridgeId: 'other',
+        acpSessionId: 'session-1',
+      );
+      await open(of: other);
+      await manager.detachSession(other);
+      await restart();
+
+      final shown = <List<String?>>[];
+      await manager.loadSavedChats(
+        1,
+        firstBridgeId: 'other',
+        onRead: () => shown.add([
+          for (final id in ['bridge', 'other'])
+            showSaved(bridgeId: id)?.key.bridgeId,
+        ]),
+      );
+      expect(shown, [
+        [null, 'other'],
+        ['bridge', null],
+      ]);
     });
 
     test('a saved chat takes no more room than a live one', () async {

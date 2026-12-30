@@ -19315,10 +19315,12 @@ void registerTerminalScreenTests({
                 bridgeId: bridgeId,
                 acpSessionId: 'fork',
               );
-              manager.savedChats.addAll([
-                _unattachedChat(fork),
-                _unattachedChat(key, olderMessages: 60),
-              ]);
+              manager
+                ..otherSavedChats = Completer<void>()
+                ..savedChats.addAll([
+                  _unattachedChat(fork),
+                  _unattachedChat(key, olderMessages: 60),
+                ]);
               await openChat(
                 tester,
                 byReference: byReference,
@@ -19409,53 +19411,65 @@ void registerTerminalScreenTests({
             expect(find.byType(AgentChatScreen), findsNothing);
           }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-          testWidgets('and keeps it when that connection is lost', (
-            tester,
-          ) async {
-            setUpWindow(bridgeSessionId: 'conversation');
-            manager
-              ..savedChats.add(_unattachedChat(key))
-              ..remoteBridgesGate.complete();
-            await openChat(tester);
-            connected.complete();
-            await _settle(tester);
-            final shown = find.byType(AgentChatScreen);
-            final chat = tester.state(shown);
-            expect(find.text('connecting…'), findsNothing);
+          for (final windowKnown in [true, false]) {
+            testWidgets('and keeps it when that connection is lost, '
+                'with its window known $windowKnown', (tester) async {
+              setUpWindow(bridgeSessionId: 'conversation');
+              var answers = windowKnown;
+              when(() => mux.listWindows(session, 'work')).thenAnswer(
+                (_) => answers
+                    ? Future.value(windows)
+                    : Completer<List<TmuxWindow>>().future,
+              );
+              manager
+                ..savedChats.add(_unattachedChat(key))
+                ..remoteBridgesGate.complete();
+              await openChat(tester);
+              connected.complete();
+              await _settle(tester);
+              final shown = find.byType(AgentChatScreen);
+              final chat = tester.state(shown);
+              expect(
+                find.text('connecting…'),
+                windowKnown ? findsNothing : findsOneWidget,
+              );
 
-            manager.emit(
-              AcpSessionManagerState(sessions: [_unattachedChat(key)]),
-            );
-            connected = Completer<void>();
-            sessions
-              ..connectCompleter = connected
-              ..isAway = true
-              ..disconnectedConnectionIds.add(session.connectionId);
-            for (final state in [
-              AppLifecycleState.inactive,
-              AppLifecycleState.hidden,
-              AppLifecycleState.paused,
-              AppLifecycleState.hidden,
-              AppLifecycleState.inactive,
-              AppLifecycleState.resumed,
-            ]) {
-              tester.binding.handleAppLifecycleStateChanged(state);
-            }
-            await sessions.handleUnexpectedDisconnect(
-              session.connectionId,
-              message: 'Connection became unresponsive. Reconnect to continue.',
-            );
-            await tester.pump();
-            expect(find.text('reconnecting…'), findsOneWidget);
-            for (var frame = 0; frame < 60; frame++) {
-              if (frame == 10) connected.complete();
-              await tester.pump(const Duration(milliseconds: 16));
-              expect(tester.state(shown), same(chat), reason: '$frame');
-            }
-            expect(find.text('reconnecting…'), findsNothing);
-            await tester.pumpWidget(const SizedBox.shrink());
-            await tester.pump(const Duration(seconds: 15));
-          }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+              answers = true;
+              manager.emit(
+                AcpSessionManagerState(sessions: [_unattachedChat(key)]),
+              );
+              connected = Completer<void>();
+              sessions
+                ..connectCompleter = connected
+                ..isAway = true
+                ..disconnectedConnectionIds.add(session.connectionId);
+              for (final state in [
+                AppLifecycleState.inactive,
+                AppLifecycleState.hidden,
+                AppLifecycleState.paused,
+                AppLifecycleState.hidden,
+                AppLifecycleState.inactive,
+                AppLifecycleState.resumed,
+              ]) {
+                tester.binding.handleAppLifecycleStateChanged(state);
+              }
+              await sessions.handleUnexpectedDisconnect(
+                session.connectionId,
+                message:
+                    'Connection became unresponsive. Reconnect to continue.',
+              );
+              await tester.pump();
+              expect(find.text('reconnecting…'), findsOneWidget);
+              for (var frame = 0; frame < 60; frame++) {
+                if (frame == 10) connected.complete();
+                await tester.pump(const Duration(milliseconds: 16));
+                expect(tester.state(shown), same(chat), reason: '$frame');
+              }
+              expect(find.text('reconnecting…'), findsNothing);
+              await tester.pumpWidget(const SizedBox.shrink());
+              await tester.pump(const Duration(seconds: 15));
+            }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+          }
 
           for (final byReference in [false, true]) {
             testWidgets('and leaves it when the host has closed it, '

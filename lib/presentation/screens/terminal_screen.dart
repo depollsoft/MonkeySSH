@@ -4655,13 +4655,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _unconfirmedNotificationReuseConnectionId = null;
     _notificationTargetConfirmed = false;
     if (!widget.openedFromShare) {
+      _showNotificationChat();
       // By the time the host names its windows, their chats are ready to show.
       unawaited(
-        ref.read(acpSessionManagerProvider).loadSavedChats(widget.hostId).then((
-          _,
-        ) {
-          if (isCurrentConnect()) _showNotificationChat();
-        }),
+        ref
+            .read(acpSessionManagerProvider)
+            .loadSavedChats(
+              widget.hostId,
+              firstBridgeId:
+                  _pendingInitialNativeAcpSessionKey?.bridgeId ??
+                  _pendingInitialNativeAcpBridgeId,
+              onRead: () {
+                if (isCurrentConnect()) _showNotificationChat();
+              },
+            ),
       );
     }
 
@@ -15835,7 +15842,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         widget.shareId == null &&
         !widget.openedFromShare &&
         !widget.openedFromLink;
-    _notificationChatTarget = null;
+    // The chat of a notification may still wait for its first window.
+    if (!_isAutomaticReconnect ||
+        _notificationChatTarget != _pendingInitialTarget) {
+      _notificationChatTarget = null;
+    }
     final generation = ++_connectGeneration;
     bool current() =>
         mounted && !_connectionCancelled && generation == _connectGeneration;

@@ -1344,10 +1344,15 @@ class AcpSessionManager {
 
   /// Reads the chats saved for [hostId] while the connection to it is made, so
   /// that [showSavedChat] can show one the moment its window is known.
+  /// [onRead] is called after each, and those of [firstBridgeId] come first.
   ///
   /// Does nothing for a host whose chats are open here already. What no
   /// window asked for within a minute is let go.
-  Future<void> loadSavedChats(int hostId) async {
+  Future<void> loadSavedChats(
+    int hostId, {
+    String? firstBridgeId,
+    void Function()? onRead,
+  }) async {
     final store = _savedChats;
     if (store == null ||
         _disposed ||
@@ -1359,7 +1364,10 @@ class AcpSessionManager {
     }
     try {
       var epoch = _savedChatEpoch;
-      await for (final reopened in store.readHost(hostId)) {
+      await for (final reopened in store.readHost(
+        hostId,
+        firstBridgeId: firstBridgeId,
+      )) {
         if (_disposed || _appLocked) break;
         if (epoch != _savedChatEpoch) {
           // This may be the one that was deleted while it was being read.
@@ -1371,6 +1379,7 @@ class AcpSessionManager {
         _readAheadChats[keyValue] = reopened;
         if (_enforceGlobalTimelineMemoryBudget()) _emit();
         if (!_readAheadChats.containsKey(keyValue)) break;
+        onRead?.call();
       }
     } finally {
       _readingAheadHosts.remove(hostId);
