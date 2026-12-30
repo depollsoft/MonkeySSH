@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.368"
+	monkeyMuxVersion                  = "0.1.383"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1386,6 +1386,9 @@ type muxWindow struct {
 	// from select_window so a screen-model fallback skips re-transmitting images
 	// the client already holds.
 	redrawForwardingClientHas map[string]uint32
+	// redrawForwardingAttachImages names the images that the replay of an
+	// attach carried, for the frame that ends the redraw it asked for.
+	redrawForwardingAttachImages *attachReplayImages
 	// redrawForwardingClipboard holds the OSC 5522 packets forwarded during
 	// the pause apart from the redraw; see forwardKittyClipboardLocked.
 	redrawForwardingClipboard kittyClipboardDelivery
@@ -9816,12 +9819,16 @@ func (s *muxServer) handleAttach(conn net.Conn, reader *bufio.Reader, hello cont
 		}
 	}
 	completion, queued = client.enqueue(replay, true)
+	var sentImages *attachReplayImages
 	if !queued {
 		client.clearOutputReplay()
-	} else if len(imageFollowUp) > 0 {
+	} else {
 		// Queued behind the replay, and never waited on: the readiness handshake
 		// below only blocks on the replay's own completion.
-		client.enqueueOptional(imageFollowUp)
+		if len(imageFollowUp) > 0 && !client.enqueueOptional(imageFollowUp) {
+			imageFollowUp = nil
+		}
+		sentImages = s.attachReplayImagesLocked(client, window, replay, imageFollowUp)
 	}
 	s.attachViewportTransitionWindowID = ""
 	s.mu.Unlock()
@@ -9836,6 +9843,9 @@ func (s *muxServer) handleAttach(conn net.Conn, reader *bufio.Reader, hello cont
 	redrew := false
 	if queued {
 		redrew = s.simulateForegroundResizeIfAttached(conn, redrawWindow)
+		if redrew {
+			s.noteAttachReplayImages(redrawWindow, sentImages)
+		}
 	}
 	s.flushPendingTerminalQueriesLocked(conn, activeWindowID)
 	s.attachMu.Unlock()
@@ -11877,6 +11887,9 @@ func (s *muxServer) replayRequestedImages(
 		s.attachMu.Unlock()
 		return nil
 	}
+	// Whatever the replay of its attach carried, this client says that it
+	// lacks images.
+	window.redrawForwardingAttachImages = nil
 	payload, ids = window.kittyImageTransmissionsForLocked(ids)
 	s.mu.Unlock()
 	if len(payload) == 0 {
@@ -12842,12 +12855,7 @@ func (s *muxServer) resumePausedAttachForwarding(
 		// client's cache when that unchanged primary is the sole recipient; if
 		// another attachment joined or primary failed over during the pause,
 		// keep the shared fallback frame cache-independent.
-		fallbackClientHas := window.redrawForwardingClientHas
-		if len(s.attachClients) > 1 ||
-			window.redrawForwardingPrimaryNeedsFailover ||
-			s.attachConn != window.redrawForwardingPrimaryConn {
-			fallbackClientHas = nil
-		}
+		fallbackClientHas := s.fallbackClientImagesLocked(window)
 		if oversized &&
 			(window.screenLocked().HasVisibleContent() || uploadedKittyDuringPause) {
 			// Cutting the head off a long repaint loses the top of the frame.
@@ -12870,12 +12878,7 @@ func (s *muxServer) resumePausedAttachForwarding(
 			secondaryBuffered = trimForegroundRedrawBuffer(secondaryBuffered, nil)
 		}
 	}
-	fallbackClientHas := window.redrawForwardingClientHas
-	if len(s.attachClients) > 1 ||
-		window.redrawForwardingPrimaryNeedsFailover ||
-		s.attachConn != window.redrawForwardingPrimaryConn {
-		fallbackClientHas = nil
-	}
+	fallbackClientHas := s.fallbackClientImagesLocked(window)
 	// A cursor report MonkeyMux gave during the pause came from the screen
 	// model, and the program has placed its output by it. A redraw that
 	// paints nothing would be replaced by the fallback snapshot below, which
@@ -13452,6 +13455,7 @@ func (w *muxWindow) releaseRedrawForwardingStateLocked() {
 	w.redrawForwardingAnsweredCursor = false
 	w.redrawForwardingStartKittySeq = 0
 	w.redrawForwardingClientHas = nil
+	w.redrawForwardingAttachImages = nil
 	w.redrawForwardingClipboard = kittyClipboardDelivery{}
 	w.redrawForwardingPrimaryConn = nil
 	w.redrawForwardingPrimaryNeedsFailover = false
@@ -17733,8 +17737,8 @@ func (w *muxWindow) kittyPlaceholderImageReplayLocked(
 }
 
 // kittyFrameImageReplayLocked is kittyPlaceholderImageReplayLocked for a
-// frame whose direct placements show the images direct, and returns the ids
-// it sends too.
+// frame whose direct placements show the images direct, and also returns the
+// ids the client has afterwards: those it sends and those the client holds.
 func (w *muxWindow) kittyFrameImageReplayLocked(
 	replayed map[string]struct{},
 	clientHas map[string]uint32,
@@ -17761,6 +17765,7 @@ func (w *muxWindow) kittyFrameImageReplayLocked(
 	// Emit in original transmission order so repeated I= number mappings end in
 	// the same state as the live stream, exactly as the recency replay does.
 	ids := make([]string, 0, len(wanted))
+	var held []string
 	for _, id := range w.kittyImageOrder {
 		if _, ok := want[id]; !ok {
 			continue
@@ -17771,14 +17776,13 @@ func (w *muxWindow) kittyFrameImageReplayLocked(
 		if token, ok := clientHas[id]; ok && token == w.kittyImageToken[id] {
 			// The client holds these exact bytes already; re-sending them only
 			// adds parse latency to the repair it is waiting on.
+			held = append(held, id)
 			continue
 		}
 		ids = append(ids, id)
 	}
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	return w.kittyImageTransmissionsForBoundedLocked(ids, 0, budget)
+	out, served := w.kittyImageTransmissionsForBoundedLocked(ids, 0, budget)
+	return out, append(served, held...)
 }
 
 // kittyPlaceholderImageFollowUpLocked returns the store-only transmissions to
