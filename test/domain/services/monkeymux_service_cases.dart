@@ -20,6 +20,7 @@ import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/user_engagement.dart';
+import 'package:xterm/xterm.dart' show Terminal;
 
 import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
@@ -327,6 +328,92 @@ exit 17
           r"--restore-yolo --cwd '~/src/it'\''s app' --name 'Codex agent' --command "
           r"'codex --model '\''gpt-5.4'\''' 'work'\''space'",
         );
+      });
+
+      test('names held images only to a helper that knows them', () {
+        String command(String? version, List<String> images) =>
+            buildMonkeyMuxAttachCommand(
+              executablePath: '/home/me/.monkeyssh/bin/monkeymux',
+              sessionName: 'work',
+              existingOnly: true,
+              heldImages: images,
+              helperVersion: version,
+            );
+
+        final plain = command('0.1.385', const []);
+        expect(plain, isNot(contains('held')));
+        for (final version in ['0.1.384', '0.1.99', 'unknown', null]) {
+          expect(command(version, ['0a1b', '2c3d']), plain);
+        }
+        expect(
+          command('0.1.385', ['0a1b', '2c3d']),
+          "'/home/me/.monkeyssh/bin/monkeymux' attach --quiet --existing "
+          "--held-images '0a1b,2c3d' 'work'",
+        );
+      });
+
+      group('images for the next terminal', () {
+        String send(Uint8List data) =>
+            '\x1b_Ga=t,i=1,f=100,q=2;${base64.encode(data)}\x1b\\';
+        Uint8List image(int length, int seed) => Uint8List.fromList([
+          for (var i = 0; i < length; i++) i * 7 + (i >> 8) + seed,
+        ]);
+
+        test('go by the name that the helper gives the same data', () {
+          // heldTestImage in remote/monkeymux/held_images_test.go.
+          final lost = Terminal()..write(send(image(9000, 0)));
+          final next = Terminal();
+          holdReceivedTerminalImages(from: lost, to: next);
+          expect(next.heldImages.keys, ['5645a81c81e22cc05c962c16']);
+          expect(next.heldImages.values.single, image(9000, 0));
+        });
+
+        test('stay when the next connection is lost as well', () {
+          final lost = Terminal()
+            ..write(send(image(5000, 1)))
+            ..write(send(image(5000, 2)));
+          final second = Terminal();
+          holdReceivedTerminalImages(from: lost, to: second);
+          // It got as far as one image, sent again by name, and a new one.
+          final name = second.heldImages.keys.last;
+          second
+            ..write(
+              '\x1b_Ga=t,i=1,f=100,q=2,t=h;'
+              '${base64.encode(ascii.encode(name))}\x1b\\',
+            )
+            ..write(send(image(5000, 3)));
+          final third = Terminal();
+          holdReceivedTerminalImages(from: second, to: third);
+          expect(
+            third.heldImages.values.map((data) => data.first),
+            unorderedEquals([1, 2, 3]),
+          );
+          expect(third.heldImages.keys, containsAll(second.heldImages.keys));
+
+          final fresh = Terminal();
+          holdReceivedTerminalImages(from: Terminal(), to: fresh);
+          expect(fresh.heldImages, isEmpty);
+        });
+
+        test('are the newest, as many as the command line takes', () {
+          final lost = Terminal();
+          for (var seed = 0; seed < 70; seed++) {
+            lost.write(send(image(4096, seed)));
+          }
+          final next = Terminal();
+          holdReceivedTerminalImages(from: lost, to: next);
+          expect(next.heldImages.values.map((data) => data.first), [
+            for (var seed = 69; seed > 5; seed--) seed,
+          ]);
+
+          // And no more data than one terminal keeps.
+          final full = Terminal()
+            ..heldImages['old'] = Uint8List(Terminal.receivedImagesLimitBytes)
+            ..write(send(image(4096, 9)));
+          final last = Terminal();
+          holdReceivedTerminalImages(from: full, to: last);
+          expect(last.heldImages.values.single, image(4096, 9));
+        });
       });
 
       test('passes terminal theme reports as base64 data', () {

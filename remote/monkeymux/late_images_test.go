@@ -32,7 +32,8 @@ func placedImage(id, row, col int) string {
 
 // attachDuringRedraw attaches a client to a window that has printed stream,
 // and keeps the redraw pause that the attach begins until the test resumes it.
-func attachDuringRedraw(t *testing.T, stream string) (*muxServer, *muxWindow, *recordingConn) {
+// The client says that it still has the image data named held.
+func attachDuringRedraw(t *testing.T, stream string, held ...string) (*muxServer, *muxWindow, *recordingConn) {
 	t.Helper()
 	server := newMuxServerWithSize("test", 80, 40)
 	window := &muxWindow{id: "@1", index: 0, lastActivity: time.Now()}
@@ -49,7 +50,7 @@ func attachDuringRedraw(t *testing.T, stream string) (*muxServer, *muxWindow, *r
 	detached := make(chan struct{})
 	go func() {
 		defer close(detached)
-		server.handleAttach(conn, bufio.NewReader(input), controlMessage{ClientID: "monkeyssh-1-0", Width: 80, Height: 40})
+		server.handleAttach(conn, bufio.NewReader(input), controlMessage{ClientID: "monkeyssh-1-0", Width: 80, Height: 40, HeldImages: held})
 	}()
 	t.Cleanup(func() {
 		_ = hangUp.Close()

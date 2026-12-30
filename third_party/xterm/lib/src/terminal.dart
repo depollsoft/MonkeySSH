@@ -280,6 +280,36 @@ class Terminal
     return result;
   }
 
+  /// The image data that programs sent last, newest last, for a terminal that
+  /// takes over from this one ([heldImages]).
+  Iterable<Uint8List> get receivedImages => _receivedImages.values;
+
+  final _receivedImages = <int, Uint8List>{};
+  int _receivedImageBytes = 0;
+
+  /// How much image data [receivedImages] keeps. MonkeyMux sends no more than
+  /// this for a window that is shown again.
+  static const receivedImagesLimitBytes = 8 * 1024 * 1024;
+
+  void _keepReceivedImage(Uint8List data) {
+    // A small one is sent again as fast as its name.
+    if (data.length < 4096 || data.length > receivedImagesLimitBytes) return;
+    // Two images that share the signature are rare, and one of them is kept.
+    final signature = terminalGraphicsSourceSignature(data);
+    final previous = _receivedImages.remove(signature);
+    _receivedImageBytes += data.length - (previous?.length ?? 0);
+    _receivedImages[signature] = data;
+    while (_receivedImageBytes > receivedImagesLimitBytes) {
+      final oldest = _receivedImages.keys.first;
+      _receivedImageBytes -= _receivedImages.remove(oldest)!.length;
+    }
+  }
+
+  /// Image data from before a reconnect, by the name that MonkeyMux has been
+  /// given for it and may send in its place (`t=h`) as long as the connection
+  /// lasts.
+  final heldImages = <String, Uint8List>{};
+
   /// Deletes every physical Kitty placement on both screens, scrollback
   /// included, keeping the image data, as `a=d,d=a` does on one screen. For a
   /// client about to show another program's output in place of this one's,
@@ -2038,8 +2068,15 @@ class Terminal
     // caller passes the same map again.
     final args = Map.of(_graphicsArgs);
     _graphicsCommandGeneration[args] = _programGeneration;
-    final data = Uint8List.fromList(_graphicsData);
+    var data = Uint8List.fromList(_graphicsData);
     _graphicsData.clear();
+    if (args['t'] == 'h') {
+      final held = heldImages[String.fromCharCodes(data)];
+      if (held != null) {
+        args.remove('t');
+        data = held;
+      }
+    }
 
     if (!kittyGraphicsEnabled) {
       _respondToGraphics(args, 'ENOTSUP: graphics disabled');
@@ -2094,6 +2131,7 @@ class Terminal
         });
         return;
       }
+      if (!_graphicsAllowsEncodedFormat) _keepReceivedImage(data);
     }
 
     final imageNumber = int.tryParse(args['I'] ?? '');

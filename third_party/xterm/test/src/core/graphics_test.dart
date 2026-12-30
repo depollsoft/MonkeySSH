@@ -580,6 +580,117 @@ void main() {
     expect(sig, 3314369016, reason: 'must match the Go server FNV-1a-32');
   });
 
+  group('images from before a reconnect', () {
+    // More than the 4 KB from which an image is kept.
+    Uint8List pixels(int color) =>
+        Uint8List(40 * 40 * 4)..fillRange(0, 40 * 40 * 4, color);
+
+    String send(Uint8List data, {String keys = 'a=T,i=7,C=1', int parts = 1}) {
+      final encoded = base64.encode(data),
+          size = encoded.length ~/ parts ~/ 4 * 4;
+      return [
+        for (var part = 0; part < parts; part++)
+          '\x1b_G${part == 0 ? '$keys,f=32,s=40,v=40,q=2,' : ''}'
+              'm=${part == parts - 1 ? 0 : 1};'
+              '${encoded.substring(part * size, part == parts - 1 ? null : (part + 1) * size)}'
+              '\x1b\\',
+      ].join();
+    }
+
+    String name(String name, {String keys = 'a=T,i=7,C=1'}) =>
+        '\x1b_G$keys,f=32,s=40,v=40,q=2,t=h;'
+        '${base64.encode(ascii.encode(name))}\x1b\\';
+
+    Future<Object> shown(Terminal terminal) async {
+      await _awaitImage(terminal, 7);
+      final image = terminal.graphics.imageById(7);
+      return [
+        if (image != null) await _pixelColor(image.image, 20, 20),
+        for (final p in terminal.graphics.placements)
+          (p.imageId, p.col, p.row, p.cols, p.rows),
+        terminal.heldImageSignatures().length,
+        terminal.buffer.cursorX,
+        terminal.buffer.cursorY,
+      ];
+    }
+
+    testWidgets('are shown by name as if they had been sent', (tester) async {
+      await tester.runAsync(() async {
+        for (final keys in ['a=T,i=7,C=1', 'a=T,i=7,c=4', 'a=t,i=7']) {
+          final sent = Terminal()
+            ..write('text${send(pixels(255), keys: keys, parts: 3)}more');
+          final named = Terminal()
+            ..heldImages['one'] = pixels(255)
+            ..write('text${name('one', keys: keys)}more');
+          for (final terminal in [sent, named]) {
+            if (keys.startsWith('a=t')) {
+              await _decodeDeferredImage(terminal, 7);
+            }
+          }
+          expect(await shown(named), await shown(sent), reason: keys);
+        }
+      });
+    });
+
+    testWidgets('are gone for a name nobody gave', (tester) async {
+      await tester.runAsync(() async {
+        final replies = <String>[];
+        final terminal = Terminal(onOutput: replies.add)
+          ..heldImages['one'] = pixels(255)
+          ..write(name('two').replaceAll('q=2,', ''))
+          // Data that spells a name is no name.
+          ..write(name('one').replaceAll('t=h', 't=d'));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(terminal.graphics.imageCount, 0);
+        expect(terminal.graphics.placements, isEmpty);
+        expect(replies, isEmpty);
+      });
+    });
+
+    test('are the last ones that arrived whole', () {
+      final small = Uint8List(32 * 31 * 4);
+      final terminal = Terminal()
+        ..write(send(pixels(1)))
+        ..write(send(pixels(2), keys: 'a=t,i=8', parts: 2))
+        // Sent again, under any id.
+        ..write(send(pixels(1), keys: 'a=t,I=3'))
+        // Too small, not as large as it says, a frame, and an iTerm2 image.
+        ..write(
+          '\x1b_Ga=t,i=9,f=32,s=32,v=31,q=2;${base64.encode(small)}\x1b\\',
+        )
+        ..write(send(pixels(3)).replaceAll('s=40', 's=41'))
+        ..write(send(pixels(4), keys: 'a=f,i=8'))
+        ..submitGraphicsCommand({'a': 'T', 'f': '98'}, pixels(5))
+        // The connection was lost in the middle of it.
+        ..write(send(pixels(6), parts: 3).substring(0, 7000));
+
+      expect([for (final data in terminal.receivedImages) data.first], [2, 1]);
+      expect(terminal.receivedImages, everyElement(hasLength(40 * 40 * 4)));
+
+      // A name counts as the image it stands for.
+      terminal
+        ..heldImages['two'] = pixels(2)
+        ..write('\x1b\\${name('two')}');
+      expect([for (final data in terminal.receivedImages) data.first], [1, 2]);
+    });
+
+    test('are kept up to a limit', () {
+      final terminal = Terminal();
+      const side = 700;
+      for (final color in [1, 2, 3, 4, 5, 6, 6, 6]) {
+        final data = Uint8List(side * side * 4)
+          ..fillRange(0, side * side * 4, color);
+        terminal.write(
+          '\x1b_Ga=t,i=$color,f=32,s=$side,v=$side,q=2;${base64.encode(data)}\x1b\\',
+        );
+      }
+      expect(
+        [for (final data in terminal.receivedImages) data.first],
+        [3, 4, 5, 6],
+      );
+    });
+  });
+
   testWidgets('heldImageSignatures reports decoded and pending images', (
     tester,
   ) async {
