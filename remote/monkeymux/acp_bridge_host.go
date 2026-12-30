@@ -424,18 +424,26 @@ func (b *acpBridge) hostSessionBusyLocked(sessionID string) bool {
 }
 
 // hostPromptWaitsLocked reports whether a prompt of the bridge's own has to
-// wait: sessionID is busy or has a prompt on its way to the agent, or the user
-// has a prompt in its queue, which goes first. One that is being edited, or
-// that the agent did not take, holds nothing up.
+// wait: sessionID is busy or has a prompt on its way to the agent, or the next
+// one of the user's queue is about to go.
 func (b *acpBridge) hostPromptWaitsLocked(sessionID string) bool {
-	for _, session := range b.inFlightPromptSessions {
-		if session == sessionID {
+	for id, session := range b.inFlightPromptSessions {
+		// One that was sent counts until its turn ends, which hostSessionBusyLocked
+		// sees. The agent may answer it later than that.
+		if _, sent := b.push.prompts[id]; session == sessionID && !sent {
 			return true
 		}
 	}
-	queue := b.queues[sessionID]
 	return b.hostSessionBusyLocked(sessionID) ||
-		queue != nil && queue.sending && len(queue.prompts) > 0 && queue.prompts[0].heldBy == ""
+		b.queuedPromptIsNextLocked(sessionID) && !b.queueSessionBusyLocked(sessionID)
+}
+
+// queuedPromptIsNextLocked reports whether the user has a prompt in
+// sessionID's queue, which goes before the bridge's own. One that is being
+// edited, or that the agent did not take, holds nothing up.
+func (b *acpBridge) queuedPromptIsNextLocked(sessionID string) bool {
+	queue := b.queues[sessionID]
+	return queue != nil && queue.sending && len(queue.prompts) > 0 && queue.prompts[0].heldBy == ""
 }
 
 // clientKeepsQueueLocked reports whether a client is attached that does not
@@ -546,7 +554,9 @@ func (b *acpBridge) waitHostIdleWithGate(
 		b.mu.Lock()
 		running := b.state == "running"
 		busy := b.hostPromptWaitsLocked(sessionID)
-		quiet := b.clientKeepsQueueLocked()
+		// The queue also waits for other requests, such as a changed option,
+		// and the bridge does not wait longer than the pause for those.
+		quiet := b.clientKeepsQueueLocked() || b.queuedPromptIsNextLocked(sessionID)
 		b.mu.Unlock()
 		switch {
 		case !running:

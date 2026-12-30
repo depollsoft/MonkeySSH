@@ -134,11 +134,25 @@ func TestAcpHostPromptWaitsForAPromptOnItsWay(t *testing.T) {
 	if looks := hostPromptLooks(t, bridge, 5); looks != 1 {
 		t.Fatalf("looked %d times, want it not to wait for a request that is no prompt", looks)
 	}
-	if err := bridge.admitPrompt(parseAcpEnvelope([]byte(testPhonePrompt))); err != nil {
+	// Neither does the user's queued prompt that waits for it: after a pause
+	// the bridge's own goes.
+	bridge.queues = map[string]*acpSessionQueue{"s": {sending: true, prompts: []*acpQueuedPrompt{{id: "q1"}}}}
+	if looks := hostPromptLooks(t, bridge, 1000); looks < 2 || looks > 1000 {
+		t.Fatalf("looked %d times, want a pause for the queued prompt", looks)
+	}
+	bridge.queues = nil
+
+	prompt := parseAcpEnvelope([]byte(testPhonePrompt))
+	if err := bridge.admitPrompt(prompt); err != nil {
 		t.Fatal(err)
 	}
 	if looks := hostPromptLooks(t, bridge, 5); looks <= 5 {
 		t.Fatalf("looked %d times, want it to wait for the device's prompt", looks)
+	}
+	// An ACP v2 agent may end the turn before it answers the prompt.
+	bridge.push.prompts = map[string]acpPendingPrompt{acpRequestKey(prompt.ID): {sessionID: "s", settled: true}}
+	if looks := hostPromptLooks(t, bridge, 5); looks != 1 {
+		t.Fatalf("looked %d times, want it not to wait once the turn has ended", looks)
 	}
 }
 
