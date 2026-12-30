@@ -314,13 +314,13 @@ func (l *awayLab) settleDesk() {
 func TestAwayOutputKeepsWhatIsNotDrawing(t *testing.T) {
 	lab := newAwayLab(t, 100, 40)
 	var want []string
-	tokens := regexp.MustCompile("\x1b\\]7777;[0-9]+\x07|\x1b\\[\\?[0-9]+[hl]|\x1b\\]52;c;[^\x07]*\x07|\x1b\\]9;[^\x07]*\x07")
+	tokens := regexp.MustCompile("\x1b\\](?:7777;|7501;state=)[0-9]+\x07|\x1b\\[\\?[0-9]+[hl]|\x1b\\]52;c;[^\x07]*\x07|\x1b\\]9;[^\x07]*\x07")
 	drawing := regexp.MustCompile("\\?(25|2026|9002)[hl]")
 	for tick := range 4000 {
 		news := ""
 		if tick%150 == 0 {
 			news = []string{
-				fmt.Sprintf("\x1b]7777;%d\x07", tick), "\x1b[?1000h", "\x1b[?2004h", "\x1b]52;c;aGk=\x07",
+				fmt.Sprintf("\x1b]7501;state=%d\x07", tick), "\x1b[?1000h", "\x1b[?2004h", "\x1b]52;c;aGk=\x07",
 				fmt.Sprintf("\x1b]9;note %d\x07", tick), "\x1b[?1000l", "\x1b[?1h",
 			}[tick/150%7]
 			want = append(want, news)
@@ -437,21 +437,39 @@ func TestClosedClientIsNotShortened(t *testing.T) {
 
 // A mistake in this code costs the redraws it would have saved, no more.
 func TestShorteningThatFailsIsSwitchedOff(t *testing.T) {
-	lab := newAwayLab(t, 100, 40)
-	for tick := range 1600 {
-		if tick == 800 {
+	for name, fail := range map[string]func(*awayLab){
+		"a panic": func(l *awayLab) { l.phoneClient.pace.stretch.mark.shown = nil },
+		"a wrong painting": func(l *awayLab) {
+			// A line that does not fit takes two.
+			lines := &l.window.screen.scrollback
+			lines.at(lines.len() - 1).text = []byte(strings.Repeat("x", l.width+1))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab := newAwayLab(t, 100, 40)
+			frame := func(tick int) string { return inlineFrame(tick, fmt.Sprintf("line %d\x1b[K\r\n", tick)) }
+			for tick := range 800 {
+				lab.output(frame(tick))
+			}
+			lab.server.mu.Lock()
 			lab.phoneClient.queueMu.Lock()
-			lab.phoneClient.pace.stretch.mark.rows = nil
+			if scrolled := lab.window.screen.ScrolledSince(lab.phoneClient.pace.stretch.mark); scrolled == 0 || lab.server.keepsAwayOutput {
+				t.Errorf("%d lines scrolled off, shortening is off: %v", scrolled, lab.server.keepsAwayOutput)
+			}
+			fail(lab)
 			lab.phoneClient.queueMu.Unlock()
-		}
-		lab.output(inlineFrame(tick, ""))
-	}
-	if !lab.server.keepsAwayOutput {
-		t.Error("the server goes on shortening output")
-	}
-	phone, desk := lab.comeBack()
-	if phone*10 < desk*4 {
-		t.Errorf("the phone received %d of %d bytes, though nothing was shortened after half of them", phone, desk)
+			lab.server.mu.Unlock()
+			for tick := range 800 {
+				lab.output(frame(800 + tick))
+			}
+			if !lab.server.keepsAwayOutput {
+				t.Error("the server goes on shortening output")
+			}
+			phone, desk := lab.comeBack()
+			if phone*10 < desk*4 {
+				t.Errorf("the phone received %d of %d bytes, though nothing was shortened after half of them", phone, desk)
+			}
+		})
 	}
 }
 

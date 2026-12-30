@@ -39,6 +39,19 @@ void registerDomainServicesMonkeyMuxCatchUpTests() {
         }
       });
     }
+
+    test('goes on after what does not change the screen', () {
+      final harmless = jsonDecode(
+        File('remote/monkeymux/testdata/catch_up_harmless.json')
+            .readAsStringSync(),
+      ) as List<dynamic>;
+      const before = 'notes\r\n\x1b[31mred';
+      for (final sequence in harmless.cast<String>()) {
+        final want = _App([20, 5])..terminal.write('$before\x1b[2b');
+        final got = _App([20, 5])..terminal.write('$before$sequence\x1b[2b');
+        expect(got.describe(), want.describe(), reason: jsonEncode(sequence));
+      }
+    });
   });
 }
 

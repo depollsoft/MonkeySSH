@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"os"
 	"slices"
 	"time"
 )
@@ -57,45 +59,44 @@ func (a *awayStretch) noteDequeued() {
 // read is then in their queues, but for the start of a sequence that the read
 // ends in. Callers hold s.mu.
 func (s *muxServer) shortenAwayOutputLocked(window *muxWindow, written int) {
-	if s.keepsAwayOutput {
-		return
-	}
 	for _, client := range s.attachClients {
-		if !s.shortenClientLocked(client, window, written) {
-			// For good: every redraw is better than no workspace.
+		if !s.keepsAwayOutput && !s.shortenClientLocked(client, window, written) {
+			// For good: every redraw is better than a wrong screen or none.
 			s.keepsAwayOutput = true
-			return
+			fmt.Fprintln(os.Stderr, "monkeymux: a catch-up failed its check, so apps in the background get every redraw from now on")
 		}
 	}
 }
 
-// shortenClientLocked does it for one client, and reports false if that
-// failed. A mistake here must cost no more than the redraws it would have
-// saved: the queue is only changed once the catch-up is complete.
+// shortenClientLocked does it for one client, and reports false if that went
+// wrong. The queue is then as it was: a mistake here must cost no more than
+// the redraws it would have saved.
 func (s *muxServer) shortenClientLocked(client *attachClient, window *muxWindow, written int) (ok bool) {
 	client.queueMu.Lock()
 	defer client.queueMu.Unlock()
 	defer func() {
-		if recover() != nil {
-			client.pace.stretch = awayStretch{}
+		if recover() != nil || !ok {
+			client.pace.stretch, ok = awayStretch{}, false
 		}
 	}()
 	// The queue of a closed client is emptied without its stretch.
-	if !client.queueClosed && client.pace.interval >= awayOutputPace && s.activeID == window.id && !window.redrawForwardingPaused {
-		client.pace.stretch.bytes += written
-		screen := window.screenLocked()
-		width, height := screen.Size()
-		if len(window.secondaryQueryCarry) == 0 &&
-			(client.clipViewport || client.width == width && client.height == height) {
-			client.shortenLocked(screen)
-		}
+	if client.queueClosed || client.pace.interval < awayOutputPace || s.activeID != window.id || window.redrawForwardingPaused {
+		return true
 	}
-	return true
+	client.pace.stretch.bytes += written
+	screen := window.screenLocked()
+	width, height := screen.Size()
+	if len(window.secondaryQueryCarry) > 0 ||
+		!client.clipViewport && (client.width != width || client.height != height) {
+		return true
+	}
+	return client.shortenLocked(screen)
 }
 
 // shortenLocked replaces the end of the queue by a catch-up when that is worth
-// it. Callers hold queueMu.
-func (c *attachClient) shortenLocked(screen *terminalScreen) {
+// it, and reports false for a catch-up that does not end on the screen it was
+// made from. Callers hold queueMu.
+func (c *attachClient) shortenLocked(screen *terminalScreen) bool {
 	stretch := &c.pace.stretch
 	bytes := 0
 	extends := stretch.from <= len(c.queue) && screen.Follows(stretch.mark)
@@ -109,15 +110,18 @@ func (c *attachClient) shortenLocked(screen *terminalScreen) {
 	// Anything else that was queued meanwhile, such as a replay, stays.
 	if !extends || bytes != stretch.bytes {
 		c.startStretchLocked(screen)
-		return
+		return true
 	}
 	full := screen.ScrolledSince(stretch.mark) >= awayOutputMaxLines
 	if !full && (c.queuedBytes < awayOutputMinBytes || bytes < 2*stretch.caughtUp+awayOutputStepBytes) ||
 		!screen.Paintable() {
-		return
+		return true
 	}
 	catchUp, ok := screen.CatchUp(stretch.mark)
 	if ok && len(catchUp) < bytes {
+		if !screen.Reaches(stretch.mark, catchUp) {
+			return false
+		}
 		dropped := c.queue[stretch.from:]
 		for _, write := range dropped {
 			c.queuedBytes -= write.reservedBytes
@@ -131,6 +135,7 @@ func (c *attachClient) shortenLocked(screen *terminalScreen) {
 	if !ok || full {
 		c.startStretchLocked(screen)
 	}
+	return true
 }
 
 // startStretchLocked keeps the queue as it is and starts a stretch behind it.

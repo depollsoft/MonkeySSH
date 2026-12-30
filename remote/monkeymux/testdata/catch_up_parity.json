@@ -29,7 +29,7 @@
   ],
   "before": "see\r\n",
   "after": "\u001b[2;1Hnotes \u001b[34m\u001b]8;id=1;https://example.com/ä\u0007in a file\u001b]8;;\u0007\u001b[0m.\u001b[0m",
-  "catchUp": "\u001b[?9002h\u001b[0m\u001b[2;1H\u001b[2Knotes \u001b[0;34min a\u001b[0m\u001b[2;1H\u001b[0m\u001b[10G\u001b[0;34ma\u001b[0m\u001b[0;34m \u001b[0m\r\u001b[10X\u001b[0;34m file\u001b[0m.\u001b[0m\u001b[2;7H\u001b]8;id=1;https://example.com/ä\u0007\u001b[0;34min a file\u001b]8;;\u0007\u001b[0m\u001b[3;6H.\u001b[0m\u001b[3;7H\u001b[0m\u001b[?9002l",
+  "catchUp": "\u001b[?9002h\u001b[0m\u001b[2;1H\u001b[2Knotes \u001b[0;34min a\u001b[0m\u001b[2;1H\u001b[0m\u001b[10G\u001b[0;34ma\u001b[0m\u001b[0;34m \u001b[0m\r\u001b[10X\u001b[0;34m file\u001b[0m.\u001b[0m\u001b[2;7H\u001b]8;id=1;https://example.com/ä\u0007\u001b[0;34min a\u001b[3;1H file\u001b]8;;\u0007\u001b[0m\u001b[3;6H.\u001b[0m\u001b[3;7H\u001b[0m\u001b[?9002l",
   "links": [
    [
     6,
@@ -61,7 +61,7 @@
   ],
   "before": "\u001b]8;;https://example.com/1\u0007notes in a file\u001b]8;;\u0007\r\n",
   "after": "\u001b[2;6H!\r\n",
-  "catchUp": "\u001b[?9002h\u001b[0m\u001b[2;1H\u001b[10X file!\u001b[0m\u001b[1;1H\u001b]8;;https://example.com/1\u0007notes in a file\u001b]8;;\u0007\u001b[0m\u001b[2;6H!\u001b[0m\u001b[3;1H\u001b[0m\u001b[?9002l",
+  "catchUp": "\u001b[?9002h\u001b[0m\u001b[2;1H\u001b[10X file!\u001b[0m\u001b[1;1H\u001b]8;;https://example.com/1\u0007notes in a\u001b[2;1H file\u001b]8;;\u0007\u001b[0m\u001b[2;6H!\u001b[0m\u001b[3;1H\u001b[0m\u001b[?9002l",
   "links": [
    [
     0,

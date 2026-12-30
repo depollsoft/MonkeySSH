@@ -558,8 +558,11 @@ capability sends output in batches to a client that asks:
   From a pace of a minute on, which the app asks for in the background, output
   that only draws is shortened once more than 32 KB wait: the server replaces
   the redraws by the lines that scrolled off and the rows that changed. The
-  terminal ends up with the same screen, scrollback, cursor and title.
-  Everything that does more than draw is sent as it was, in its place. Set
+  terminal ends up with the same screen, scrollback, cursor and title, which
+  the server checks each time on a copy of the screen. Everything that does more
+  than draw is sent as it was, in its place. After a sequence that the app's
+  terminal may read in another way than the server, nothing is shortened until
+  the program resets the terminal. Set
   `MONKEYMUX_SHORTEN_AWAY_OUTPUT=0` in the server's environment to send every
   redraw.
 - `"away":true` in the same message says that nothing on screen shows the

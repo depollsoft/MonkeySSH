@@ -1161,7 +1161,8 @@ type muxServer struct {
 	// clientPaces holds the output pace set for attach clients by id
 	// (attach_pace.go). Guarded by mu.
 	clientPaces map[string]clientPaceState
-	// keepsAwayOutput is set by awayOutputDisableEnv.
+	// keepsAwayOutput is set by awayOutputDisableEnv, and once shortening
+	// output failed.
 	keepsAwayOutput bool
 }
 

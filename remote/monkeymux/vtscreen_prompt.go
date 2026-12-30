@@ -364,20 +364,25 @@ func (s *terminalScreen) scrollClearAtPrompt() {
 // vtScrollbackSem keeps the semantic content of a row entering the
 // scrollback, up to its last cell that is not output, or nil when every cell
 // is: a prompt that scrolls away and comes back with a taller screen is still
-// a prompt and its input, as the client keeps it.
-func vtScrollbackSem(row []vtCell) []uint8 {
-	end := len(row)
-	for end > 0 && row[end-1].sem == vtSemOutput {
-		end--
+// a prompt and its input, as the client keeps it. linked reports a cell of a
+// hyperlink, which the scrollback does not keep.
+func vtScrollbackSem(row []vtCell) (sem []uint8, linked bool) {
+	end, links := 0, uint32(0)
+	for i := range row {
+		cell := &row[i]
+		links |= cell.link
+		if cell.sem != vtSemOutput {
+			end = i + 1
+		}
 	}
 	if end == 0 {
-		return nil
+		return nil, links != 0
 	}
-	sem := make([]uint8, end)
-	for i, cell := range row[:end] {
-		sem[i] = cell.sem
+	sem = make([]uint8, end)
+	for i := range sem {
+		sem[i] = row[i].sem
 	}
-	return sem
+	return sem, links != 0
 }
 
 // decode turns a scrollback line back into cells, semantic content included.

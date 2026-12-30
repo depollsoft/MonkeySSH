@@ -26,10 +26,9 @@ func catchUpStreams(t *testing.T, normal int) int {
 func screenDifference(gotScreen, wantScreen *terminalScreen) string {
 	link := func(s *terminalScreen, c vtCell) string {
 		if c.link == 0 {
-			return ""
+			return "none"
 		}
-		opened := s.links.all[c.link-1]
-		return fmt.Sprintf("%s (%d cells)", opened.target, opened.cells)
+		return s.links.target(c.link)
 	}
 	lines := func(s *terminalScreen) (out []vtLine) {
 		var decoder vtLineDecoder
@@ -96,7 +95,7 @@ func screenDifference(gotScreen, wantScreen *terminalScreen) string {
 		return state{
 			g.cursorRow, g.cursorCol, g.pendingWrap, s.altActive, s.attrs, s.savedMain, s.savedAlt, s.top, s.bottom,
 			s.originMode, s.autowrap, s.insertMode, s.g0Graphics, s.g1Graphics, s.shiftOut, s.graphemeCluster,
-			s.tabs, string(s.trail.title), string(s.trail.icon), s.trail.cursor, s.trail.syncOpen, s.trail.linkOpen,
+			s.tabs, string(s.trail.title), string(s.trail.icon), s.trail.cursor, s.trail.syncOpen, s.links.open != 0,
 			s.trail.pushed - s.trail.clearedAt, s.semantic().content, s.shell, s.decoderInString, s.lastPrinted,
 		}
 	}
@@ -141,19 +140,30 @@ func (s *terminalStream) sgr() string {
 		"\x1b[4:3;58:5:9m", "\x1b[39;49m", "\x1b[22;24;27m", "\x1b[41m")
 }
 
+// unknown is what the app's terminal may read in another way than the model.
+func (s *terminalStream) unknown() string {
+	return s.pick("\x1b[?6h", "\x1b[?5h", "\x1b[?J", "\x1b[20h", "\x1b[53m", "\x1b[6m", "\x1b[38;2;1m", "\x1b[99m", "\x1b(A", "\x1b*0", "\x1b#8",
+		"\x1bZ", "\x1b[3g", "\x1bH", "\x1b[8;5;9t", "\x1b[12\x18", "\x1b[1\x1b[2m", "\x1b\x1b[2m", "\x1bPq\x07", "\x1b_Ga=T;AAAA\x1b\\", "\x1b]1337;File=inline=1:aGk=\x07",
+		"\xff", "\x9b1m", "\xe6 ", "\x1c", "\x1b[2r\x1b[?1049h", "\x1b(0\x1b[?47h")
+}
+
 func (s *terminalStream) barrier() string {
 	return s.pick("\x1b[?1000h", "\x1b[?1000l", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l", "\x1b[?7l", "\x1b[?7h",
-		"\x1b[?6h", "\x1b[?6l", "\x1b[4h", "\x1b[4l", "\x1b[?2027l", "\x1b[?2027h", "\x1b[>1u", "\x1b[<u", "\x1b[2 q",
-		"\x1b[3g", "\x1bH", "\x1bc", "\x1b[!p", "\x1b#8", "\x1b=", "\x1b>", "\x05", "\x07", "\x1b[6n", "\x1b[c", "\x1b[8;5;9t",
+		"\x1b[4h", "\x1b[4l", "\x1b[?2027l", "\x1b[?2027h", "\x1b[>1u", "\x1b[<u", "\x1b[2 q",
+		"\x1bc", "\x1b[!p", "\x1b=", "\x1b>", "\x05", "\x07", "\x1b[6n", "\x1b[c",
 		"\x1b]8;;https://example.com\x07", "\x1b]8;;https://example.com/"+strings.Repeat("long", 200)+"\x07", "\x1b]7;file://host/tmp\x07", "\x1b]133;A\x07", "\x1b]133;B\x07",
 		"\x1b]133;C\x07", "\x1b]133;D;0\x07", "\x1b]9;4;1;50\x07", "\x1b]52;c;aGk=\x07", "\x1bPq#0\x1b\\", "\x1b_Gi=1;AAAA\x1b\\",
-		"\x1b[?25l\x1bc\x1b[?25l", "\x1b[?25l\x1b[!p", "\x1b[?2026h\x1bc", "\x1b]0;"+strings.Repeat("name", 200)+"\x07\x1b]0;idle\x07", "\x1b[12\x18", "\x1b[1\x1b[2m", "\xff", "\x9b1m", "\xe6\x20", "\x1b[99m", "\x1b[>4;2m", "\x1b[20h", "\x1b(A")
+		"\x1b[?25l\x1bc\x1b[?25l", "\x1b[?25l\x1b[!p", "\x1b[?2026h\x1bc", "\x1b]0;"+strings.Repeat("name", 200)+"\x07\x1b]0;idle\x07", "\x1b[>4;2m")
 }
 
 func (s *terminalStream) piece() string {
 	if s.IntN(1000) < s.unsafe {
 		// Most programs leave a mode again soon.
-		return s.barrier() + s.pick("", "\x1b\\\x1b[?7;2027h\x1b[?6l\x1b[4l\x1b]8;;\x07\x1b]133;C\x07")
+		undo := s.pick("", "\x1b\\\x1b[?7;2027h\x1b[4l\x1b]8;;\x07\x1b]133;C\x07")
+		if s.IntN(8) == 0 {
+			return s.unknown() + undo + s.text(9) + s.pick("", "\x1b\\\x1b[r\x1bc")
+		}
+		return s.barrier() + undo
 	}
 	n := strconv.Itoa(1 + s.IntN(s.height+1))
 	column := strconv.Itoa(1 + s.IntN(s.width+1))
@@ -259,6 +269,9 @@ func TestCatchUpEndsWhereTheOutputDoes(t *testing.T) {
 					continue
 				}
 				if catchUp, ok := program.CatchUp(mark); ok {
+					if !program.Reaches(mark, catchUp) {
+						t.Fatalf("seed %d, %dx%d, piece %d: %q fails its check after %q", seed, stream.width, stream.height, piece, catchUp, since)
+					}
 					caughtUp++
 					read += len(queued)
 					sent += len(catchUp)
@@ -276,7 +289,7 @@ func TestCatchUpEndsWhereTheOutputDoes(t *testing.T) {
 				// The client learns the new size between two writes.
 				stream.width, stream.height = widths[stream.IntN(len(widths))], heights[stream.IntN(len(heights))]
 				program.Resize(stream.width, stream.height)
-				if _, ok := program.CatchUp(mark); ok && mark != nil && len(mark.rows) != stream.height {
+				if _, ok := program.CatchUp(mark); ok && mark != nil && mark.shown.height != stream.height {
 					t.Fatalf("seed %d: a catch-up crosses a resize", seed)
 				}
 				flush()
@@ -342,6 +355,44 @@ func TestCatchUpParityWithClient(t *testing.T) {
 	}
 }
 
+// A catch-up is only used once the model has read it and ended on the same
+// screen (away_output.go), so that has to notice what is wrong with one.
+func TestReachesNoticesAWrongCatchUp(t *testing.T) {
+	screen := newTerminalScreen(20, 5)
+	screen.Write([]byte("first\r\nsecond\r\nthird\r\n"))
+	mark := screen.Mark()
+	screen.Write([]byte("\x1b[31mred\x1b[0m line\r\n1\r\n2\r\n3\r\n4\r\n\x1b]8;;https://example.com/a\x07link\x1b]8;;\x07\r\nlast\r\n" +
+		"\x1b[2;3H\x1b7\x1b[4;2H\x1b]0;name\x07\x1b[?25l\x1b[1m"))
+	catchUp, ok := screen.CatchUp(mark)
+	if !ok {
+		t.Fatal("no catch-up")
+	}
+	if !screen.Reaches(mark, catchUp) {
+		t.Fatalf("%q does not end on the screen", catchUp)
+	}
+	for part, wrong := range map[string]string{
+		"red":             "rod",
+		"last":            "lost",
+		"\x1b[0;31m":      "\x1b[0;32m",
+		"example.com/a":   "example.com/b",
+		"\r\n":            "",
+		"\x1b7":           "",
+		"\x1b]2;name\x07": "",
+		"\x1b[?25l":       "",
+		"\x1b[0;1m":       "",
+		"\x1b[4;2H":       "\x1b[4;3H",
+	} {
+		at := strings.LastIndex(string(catchUp), part)
+		if at < 0 {
+			t.Errorf("%q is not in %q", part, catchUp)
+			continue
+		}
+		if screen.Reaches(mark, []byte(string(catchUp[:at])+wrong+string(catchUp[at+len(part):]))) {
+			t.Errorf("%q in place of %q goes unnoticed", wrong, part)
+		}
+	}
+}
+
 // What a barrier changed is known afterwards, so a change back is not lost.
 func TestCatchUpAfterABarrier(t *testing.T) {
 	longName := "\x1b]0;" + strings.Repeat("a", 600) + "\x07"
@@ -390,6 +441,52 @@ func TestCatchUpEndsWithTheLastGlyph(t *testing.T) {
 	}
 }
 
+// The app's terminal may read any of these in another way, or not at all. What
+// it set would last, so nothing is replaced before a reset.
+func TestCatchUpStopsWhereTheAppMayDiffer(t *testing.T) {
+	for _, sequence := range []string{
+		"\x1b[53m", "\x1b[6m", "\x1b[38;2;1m", "\x1b[38;5;300m", "\x1b(A", "\x1b*0", "\x1b#8", "\x1bZ", "\x1bN", "\x1bH", "\x1b[3g",
+		"\x1b[20h", "\x1b[2l", "\x1b[?3h", "\x1b[?5h", "\x1b[?6h", "\x1b[?1;1999h", "\x1b[?J", "\x1b[1;2;3r", "\x1b[1:2H", "\x1b[5y", "\x1b[4$h", "\x1b[8;5;9t",
+		"\x1b[2;4r\x1b[?1049h\x1b[r", "\x1b(0\x1b[?47h\x1b(B", "\x0e\x1b[?47h\x0f",
+		"\x1b[1\x1b[m", "\x1b[1\x18", "\x1b\x1b[m", "\x1b[\n1m", "\x1c", "\x1bPq\x07", "\x1bPtmux;\x1b\x1b[m\x1b\\", "\x1b]0;name\x18\x07",
+		"\x9b1m", "\x9d0;name\x07", "\xff", "\xe6 ",
+		"\x1b_Ga=T;AAAA\x1b\\", "\x1b]1337;File=inline=1:aGVsbG8=\x07", "\x1b]66;s=2;big\x07", "\x1b]8\x07",
+	} {
+		screen := newTerminalScreen(20, 5)
+		screen.Write([]byte("notes\r\n" + sequence + "\x1b\\\x1b[0m\r\n"))
+		if screen.Mark() != nil {
+			t.Errorf("output after %q can be replaced", sequence)
+		}
+		// Only a real resize makes up for a size that the program asked for.
+		screen.Write([]byte("\x1bc"))
+		screen.Resize(20, 6)
+		if screen.Mark() == nil {
+			t.Errorf("output cannot be replaced after %q and a reset", sequence)
+		}
+	}
+}
+
+// What agents, editors and shells send when they start must not end it for
+// good. monkeymux_catch_up_cases.dart checks that these leave the screen of the
+// app's terminal as it was.
+func TestCatchUpGoesOnAfterAProgramStarted(t *testing.T) {
+	data, err := os.ReadFile("testdata/catch_up_harmless.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var harmless []string
+	if err := json.Unmarshal(data, &harmless); err != nil {
+		t.Fatal(err)
+	}
+	for _, sequence := range append(harmless, "\x1b[?1049h", "\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07") {
+		screen := newTerminalScreen(20, 5)
+		screen.Write([]byte(sequence + "\x1b[1;1Hnotes\x1b[0m"))
+		if screen.Mark() == nil {
+			t.Errorf("output after %q cannot be replaced", sequence)
+		}
+	}
+}
+
 // What a catch-up cannot stand in for ends it, and output is not cut inside
 // anything it would have to finish.
 func TestCatchUpRefusesWhatItCannotCarry(t *testing.T) {
@@ -400,18 +497,18 @@ func TestCatchUpRefusesWhatItCannotCarry(t *testing.T) {
 		"a hyperlink open at the first cut":  {link + "no", "tes\x1b]8;;\x07\x1b[0m"},
 		"a hyperlink open at the second cut": {"", link + "notes\x1b[0m"},
 		"a hyperlink that scrolls off":       {"", link + "notes\x1b]8;;\x07" + strings.Repeat("\r\n", 30) + last},
-		"a hyperlink that starts above":      {link + strings.Repeat("a", 110) + "\x1b]8;;\x07\x1b[0m", "\x1b[1;1Hnotes" + last},
-		"a hyperlink begun in the history":   {strings.Repeat("\r\n", 4) + link + strings.Repeat("a", 30) + "\x1b]8;;\x07" + strings.Repeat("\r\n", 4), "\x1b[1;1Hnotes and more\x1b[5;1H\r\n" + last},
+		"one that begins in the scrollback":  {"\x1b[5;1H" + link + strings.Repeat("a", 25) + "\x1b]8;;\x07\r\n\n\n\n\x1b[0m", "\x1b[1;1Hnotes" + last},
 		"a title longer than is kept":        {"", "\x1b]0;" + strings.Repeat("a", 600) + "\x07"},
 		"an address longer than is kept":     {"", "\x1b]8;;https://example.com/" + strings.Repeat("a", 600) + "\x07notes\x1b]8;;\x07" + last},
+		"an address before many others":      {"", link + "notes\x1b]8;;\x07" + strings.Repeat("\x1b[2;1H\x1b]8;;https://example.com/2\x07x\x1b]8;;\x07", vtLinksKept) + last},
 		"a row with such an address":         {"\x1b]8;;https://example.com/" + strings.Repeat("a", 600) + "\x07notes\x1b]8;;\x07\x1b[0m", "\x1b[1;9Hmore" + last},
-		"a hyperlink without its first cell": {link + "notes\x1b]8;;\x07\x1b[0m", "\x1b[1;1H\x1b[X" + last},
-		"a hyperlink without its last cell":  {link + "notes\x1b]8;;\x07\x1b[0m", "\x1b[1;5Hx" + last},
-		"a hyperlink opened elsewhere":       {"", link + "\x1b[2;2Hnotes\x1b]8;;\x07" + last},
-		"output after an iTerm2 image":       {"\x1b]1337;File=inline=1:aGVsbG8=\x07", "notes" + last},
+		"a hyperlink on half a glyph":        {"\u2764\x1b[0m", link + "\ufe0f\x1b]8;;\x07" + last},
 		"a glyph that may go on":             {"", "e"},
 		"half a sequence":                    {"", "\x1b[3"},
 		"a synchronized block":               {"", "\x1b[?2026h"},
+		"a hyperlink in a prompt":            {"\r\n\x1b]133;B\x07" + link + "notes\x1b]8;;\x07\x1b]133;C\x07\x1b[0m", "\x1b[1;1Hnotes" + last},
+		"a cursor saved behind a prompt":     {"\x1b]133;B\x07" + strings.Repeat("a", 20) + "\x1b]133;C\x07\x1b[0m", "\x1b7" + last},
+		"a line wrapped below a prompt":      {"\x1b]133;B\x07" + strings.Repeat("a", 20) + "\x1b]133;C\x07", "notes" + last},
 		"a scroll region":                    {"\x1b[2;5r", last},
 		"a bell":                             {"", "\x07"},
 		"a mode":                             {"", "\x1b[?1h"},
@@ -420,7 +517,6 @@ func TestCatchUpRefusesWhatItCannotCarry(t *testing.T) {
 		"a clipboard write":                  {"", "\x1b]52;c;aGk=\x07"},
 		"a query":                            {"", "\x1b[6n"},
 		"a program's state":                  {"", "\x1b]7501;state=done\x1b\\"},
-		"an unknown sequence":                {"", "\x1b[5y"},
 	} {
 		screen := newTerminalScreen(20, 5)
 		screen.Write([]byte(c.before))
