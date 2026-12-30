@@ -531,6 +531,22 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    testWidgets('counts a host once when its project names differ by case', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        hosts: [
+          projectHost(1, 'Studio', projects: [project('api'), project('API')]),
+        ],
+        live: const [],
+      );
+      expect(find.text('~/api'), findsOneWidget);
+      expect(find.text('~/API'), findsOneWidget);
+      expect(find.text('2 hosts'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('opens live, saved and idle hosts and returns to the view', (
       tester,
     ) async {

@@ -176,7 +176,8 @@ class _ProjectHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final hostCount = group.hosts.length;
+    // One host can save names that differ only by case.
+    final hostCount = {for (final entry in group.hosts) entry.hostId}.length;
     return ColoredBox(
       color: theme.scaffoldBackgroundColor,
       child: Padding(
