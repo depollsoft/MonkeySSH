@@ -2023,6 +2023,9 @@ func (s *terminalScreen) scrollRegionUp(top, bottom, n int) {
 			s.pushScrollback(g.rows[top+i], g.wrapped[top+i], g.prompt[top+i])
 		}
 	}
+	if top != 0 || bottom != s.height-1 {
+		s.links.rowsMoved(n, s.height)
+	}
 	if s.links.open {
 		s.links.row -= n
 		if top != 0 || bottom != s.height-1 || s.altActive && s.links.row < 0 {
@@ -2076,6 +2079,7 @@ func (s *terminalScreen) scrollRegionDown(top, bottom, n int) {
 	if n > size {
 		n = size
 	}
+	s.links.rowsMoved(n, s.height)
 	recycled := s.recycleRows(g.rows[bottom+1-n : bottom+1])
 	copy(g.rows[top+n:bottom+1], g.rows[top:bottom+1-n])
 	copy(g.wrapped[top+n:bottom+1], g.wrapped[top:bottom+1-n])
@@ -2821,6 +2825,7 @@ func (s *terminalScreen) deleteLines(n int) {
 	if n > s.bottom-g.cursorRow+1 {
 		n = s.bottom - g.cursorRow + 1
 	}
+	s.links.rowsMoved(n, s.height)
 	recycled := s.recycleRows(g.rows[g.cursorRow : g.cursorRow+n])
 	copy(g.rows[g.cursorRow:s.bottom+1], g.rows[g.cursorRow+n:s.bottom+1])
 	copy(g.wrapped[g.cursorRow:s.bottom+1], g.wrapped[g.cursorRow+n:s.bottom+1])

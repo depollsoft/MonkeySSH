@@ -287,6 +287,18 @@ func (l *vtLinks) reach(row []vtCell) int {
 	return rows
 }
 
+// rowsMoved follows rows that moved past others, where a hyperlink may go on.
+func (l *vtLinks) rowsMoved(n, height int) {
+	for i := range l.kept {
+		if link := &l.kept[i]; link.rows > 0 {
+			link.rows = min(link.rows+n, height)
+		}
+	}
+	if l.above > 0 {
+		l.above += n
+	}
+}
+
 // resized follows a new size, which can wrap every hyperlink in another way and
 // move lines between the scrollback and the screen.
 func (l *vtLinks) resized(from, width, height int) {
