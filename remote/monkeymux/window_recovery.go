@@ -747,7 +747,8 @@ func (s *muxServer) startRecoveryWriter() {
 					for _, w := range s.windows {
 						if w.pty != nil && !w.closed && !w.closing && w.nativeAcpBridgeID == "" &&
 							time.Since(w.lastProcessMetadataRefresh) >= detachedProcessMetadataInterval &&
-							(w.lastActivity.After(w.lastProcessMetadataRefresh) || w.liveAgentToolForRestartLocked() != "") {
+							(w.lastActivity.After(w.lastProcessMetadataRefresh) || w.untoldIdentity != nil ||
+								w.liveAgentToolForRestartLocked() != "") {
 							due = append(due, w)
 						}
 					}

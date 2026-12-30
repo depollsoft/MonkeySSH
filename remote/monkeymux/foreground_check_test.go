@@ -15,9 +15,9 @@ type foregroundCheckTest struct {
 	window  *muxWindow
 	client  *controlClient
 	control *controlRecorder
-	// groupReads counts how often the terminal was asked for its foreground
-	// process group.
-	groupReads int
+	// group is the terminal's foreground process group, and groupReads counts
+	// how often the terminal was asked for it.
+	group, groupReads int
 }
 
 // foregroundCheckBubble runs test in a bubble with one window, at the prompt
@@ -28,12 +28,11 @@ func foregroundCheckBubble(t *testing.T, test func(*foregroundCheckTest)) {
 		f := &foregroundCheckTest{foregroundTest: newForegroundTest(t), t: t}
 		f.window = f.foregroundTest.window(foregroundTestShell)
 		f.server.activeID = f.window.id
-		f.control = newControlRecorder(f.server)
-		f.client = newControlClient(f.control)
-		f.server.controls[f.client] = struct{}{}
-		foregroundProcessGroupForWindow = func(w *muxWindow) int {
+		f.client, f.control = f.app()
+		f.group = foregroundTestShell
+		foregroundProcessGroupForWindow = func(*muxWindow) int {
 			f.groupReads++
-			return w.foregroundPid
+			return f.group
 		}
 		// The first refresh of a window settles what it shows.
 		f.output()
@@ -42,6 +41,16 @@ func foregroundCheckBubble(t *testing.T, test func(*foregroundCheckTest)) {
 		test(f)
 		f.server.close()
 	})
+}
+
+// app connects another app.
+func (f *foregroundCheckTest) app() (*controlClient, *controlRecorder) {
+	control := newControlRecorder(f.server)
+	client := newControlClient(control)
+	f.server.mu.Lock()
+	defer f.server.mu.Unlock()
+	f.server.controls[client] = struct{}{}
+	return client, control
 }
 
 // output is a read of the window's pty.
@@ -57,7 +66,7 @@ func (f *foregroundCheckTest) output() {
 func (f *foregroundCheckTest) run(group int) {
 	f.server.mu.Lock()
 	defer f.server.mu.Unlock()
-	f.window.foregroundPid = group
+	f.group = group
 }
 
 func (f *foregroundCheckTest) wait(d time.Duration) {
@@ -99,8 +108,10 @@ func (f *foregroundCheckTest) lastRefresh() time.Time {
 	return f.window.lastProcessMetadataRefresh
 }
 
-func (f *foregroundCheckTest) updates() int {
-	return strings.Count(f.control.String(), `"type":"window_updated"`)
+func (f *foregroundCheckTest) updates() int { return windowUpdates(f.control) }
+
+func windowUpdates(control *controlRecorder) int {
+	return strings.Count(control.String(), `"type":"window_updated"`)
 }
 
 // expectQuiet fails if the window still costs anything without new output,
@@ -202,6 +213,47 @@ func TestProgramAfterTheLastOutputIsNoticedWithinOneInterval(t *testing.T) {
 			}
 			f.wait(time.Minute)
 		}
+	})
+}
+
+// A shell started in a shell has the same name, but the app is told its pid.
+func TestProgramWithTheSameNameIsNoticed(t *testing.T) {
+	foregroundCheckBubble(t, func(f *foregroundCheckTest) {
+		f.withProcesses(func() {
+			f.processes[102] = processInfo{pid: 102, ppid: 100, pgid: 102, comm: "zsh", args: "zsh"}
+		})
+		f.output()
+		f.run(102)
+		f.wait(processMetadataInterval + 10*time.Millisecond)
+		if got := f.updates(); got != 1 || !strings.Contains(f.control.String(), `"panePid":102`) {
+			t.Fatalf("sent %d updates, want one with the new pid: %s", got, f.control.String())
+		}
+		f.expectQuiet()
+	})
+}
+
+// A refresh drops what it found when the window's directory changed meanwhile.
+func TestForegroundCheckRepeatsADroppedRefresh(t *testing.T) {
+	foregroundCheckBubble(t, func(f *foregroundCheckTest) {
+		f.output()
+		f.run(foregroundTestAgent)
+		f.withProcesses(func() {
+			f.duringList = func() {
+				f.duringList = nil
+				f.server.mu.Lock()
+				defer f.server.mu.Unlock()
+				f.window.cwd = "/elsewhere"
+			}
+		})
+		f.wait(processMetadataInterval + 10*time.Millisecond)
+		if got := f.command(); got != "zsh" {
+			t.Fatalf("command = %q, want the refresh dropped", got)
+		}
+		f.wait(processMetadataInterval)
+		if got := f.command(); got != "openclaw" {
+			t.Fatalf("command = %q one interval after a dropped refresh, want openclaw", got)
+		}
+		f.expectQuiet()
 	})
 }
 
@@ -371,6 +423,63 @@ func TestForegroundCheckNeedsAnAppThatShowsTheWindow(t *testing.T) {
 			})
 		}
 	}
+}
+
+// While one app shows the window, the check does not wake another in the
+// background. That one hears of a program that stays when it did before.
+func TestForegroundCheckTellsAHiddenAppLater(t *testing.T) {
+	foregroundCheckBubble(t, func(f *foregroundCheckTest) {
+		hidden, control := f.app()
+		hide := func(away bool) {
+			f.server.mu.Lock()
+			defer f.server.mu.Unlock()
+			f.server.setClientRefreshesLocked(hidden, away, false)
+		}
+		expect := func(when string, shown, background int) {
+			t.Helper()
+			if got := f.updates(); got != shown {
+				t.Fatalf("%s: sent %d updates to the app on screen, want %d", when, got, shown)
+			}
+			if got := windowUpdates(control); got != background {
+				t.Fatalf("%s: sent %d updates to the app in the background, want %d", when, got, background)
+			}
+		}
+		// Not an agent: the recheck looks at those anyway.
+		const editor = 102
+		f.withProcesses(func() {
+			f.processes[editor] = processInfo{pid: editor, ppid: 100, pgid: editor, comm: "vim", args: "vim notes"}
+		})
+		change := func(group int) {
+			f.output()
+			f.run(group)
+			f.wait(processMetadataInterval + 10*time.Millisecond)
+		}
+		hide(true)
+		f.server.startRecoveryWriter()
+		f.wait(time.Minute)
+		f.reset()
+
+		change(editor)
+		expect("editor started", 1, 0)
+		change(foregroundTestShell)
+		expect("editor ended", 2, 0)
+		f.wait(time.Minute)
+		expect("nothing new after all", 2, 0)
+
+		change(editor)
+		expect("editor started again", 3, 0)
+		f.wait(detachedProcessMetadataInterval + time.Second)
+		if windowUpdates(control) != 1 || !strings.Contains(control.String(), `"currentCommand":"vim"`) {
+			t.Fatalf("the recheck told the app in the background %q", control.String())
+		}
+		f.wait(time.Minute)
+		expect("editor stays", 4, 1)
+
+		change(foregroundTestShell)
+		expect("editor ended again", 5, 1)
+		hide(false)
+		expect("app back on screen", 5, 2)
+	})
 }
 
 func TestForegroundCheckCoversListedWindows(t *testing.T) {

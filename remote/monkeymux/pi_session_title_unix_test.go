@@ -30,7 +30,7 @@ func TestRefreshProcessMetadataPublishesPiSessionTitle(t *testing.T) {
 	server.controls[newControlClient(control)] = struct{}{}
 	server.activeID = window.id
 
-	server.refreshProcessMetadataAndBroadcast(window)
+	server.refreshProcessMetadataAndBroadcast(window, false)
 	if got := server.snapshotLocked(window).AgentSessionTitle; got != "Fix the window bar" {
 		t.Fatalf("snapshot title = %q, want first prompt", got)
 	}

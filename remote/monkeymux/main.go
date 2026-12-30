@@ -1295,10 +1295,13 @@ type muxWindow struct {
 	activityUpdateScheduled    bool
 	cursorVisible              bool
 	cursorVisibilityKnown      bool
-	// foregroundCheck is the pending checkForeground, if any. foregroundChecked
-	// is the process group it asked a refresh for, until one finds a command.
+	// foregroundCheck is the pending checkForeground, if any. foregroundUnnamed
+	// is the process group the last refresh found no command for.
 	foregroundCheck   *time.Timer
-	foregroundChecked int
+	foregroundUnnamed int
+	// untoldIdentity is what the clients still know that checkForeground's
+	// refreshes skipped. The next other refresh tells them.
+	untoldIdentity *windowBroadcastIdentity
 	// kittyKeyboard holds the kitty keyboard state of the main [0] and
 	// alternate [1] screens, which the protocol keeps independent.
 	kittyKeyboard     [2]kittyKeyboardModes
@@ -6976,14 +6979,18 @@ func (s *muxServer) scheduleProcessMetadataRefresh(window *muxWindow) {
 		s.mu.Unlock()
 		return
 	}
+	s.startProcessMetadataRefreshLocked(window, false)
+	s.mu.Unlock()
+}
+
+func (s *muxServer) startProcessMetadataRefreshLocked(window *muxWindow, checked bool) {
 	window.metadataRefreshInFlight = true
 	// Registered under s.mu while open, like the other window watchers, so
 	// close waits for the refresh instead of racing its commit.
 	s.windowWatchers.Add(1)
-	s.mu.Unlock()
 	go func() {
 		defer s.windowWatchers.Done()
-		s.refreshProcessMetadataAndBroadcast(window)
+		s.refreshProcessMetadataAndBroadcast(window, checked)
 	}()
 }
 
@@ -7003,32 +7010,30 @@ func (s *muxServer) scheduleForegroundCheckLocked(window *muxWindow, wait time.D
 // no process list, and it stops once the output has.
 func (s *muxServer) checkForeground(window *muxWindow) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	window.foregroundCheck = nil
 	if s.closed || window.closed || window.pty == nil || !s.windowShownLocked(window.id) {
-		s.mu.Unlock()
 		return
 	}
-	group := window.foregroundProcessGroupLocked()
-	if group <= 0 || group == window.foregroundCommandPid || group == window.foregroundChecked {
+	// Not foregroundProcessGroupLocked: it stores the group, and the refresh
+	// has to see that it changed.
+	group := foregroundProcessGroupForWindow(window)
+	if group <= 0 || group == window.foregroundCommandPid || group == window.foregroundUnnamed {
 		if time.Since(window.lastActivity) < processMetadataInterval {
 			s.scheduleForegroundCheckLocked(window, processMetadataInterval)
 		}
-		s.mu.Unlock()
 		return
 	}
-	sinceRefresh := time.Since(window.lastProcessMetadataRefresh)
-	if window.metadataRefreshInFlight || sinceRefresh < processMetadataInterval {
-		wait := processMetadataInterval - sinceRefresh
-		if wait <= 0 {
-			wait = processMetadataInterval
+	wait := processMetadataInterval - time.Since(window.lastProcessMetadataRefresh)
+	if wait <= 0 {
+		wait = processMetadataInterval
+		if !window.metadataRefreshInFlight {
+			s.startProcessMetadataRefreshLocked(window, true)
 		}
-		s.scheduleForegroundCheckLocked(window, wait)
-		s.mu.Unlock()
-		return
 	}
-	window.foregroundChecked = group
-	s.mu.Unlock()
-	s.scheduleProcessMetadataRefresh(window)
+	// Again after the refresh, which finds nothing if the window's directory
+	// or agent changed meanwhile.
+	s.scheduleForegroundCheckLocked(window, wait)
 }
 
 func (w *muxWindow) stopForegroundCheckLocked() {
@@ -7038,30 +7043,34 @@ func (w *muxWindow) stopForegroundCheckLocked() {
 	}
 }
 
-func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow) {
+// refreshProcessMetadataAndBroadcast tells the clients what a refresh changed.
+// What checkForeground found (checked) goes at once only to those that show the
+// window, so that it wakes no phone in the background. The others hear of it
+// from the next refresh for output or from window recovery's recheck, if it is
+// still news by then.
+func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow, checked bool) {
 	s.mu.Lock()
 	before := window.broadcastIdentityLocked()
 	s.mu.Unlock()
 	s.refreshProcessMetadata(window.id)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	window.metadataRefreshInFlight = false
-	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
-		window.broadcastIdentityLocked() != before {
-		snap := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
-		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snap,
-		})
+	if s.closed || s.windowByIDLocked(window.id) != window || window.closed {
+		return
 	}
-	s.mu.Unlock()
+	if !checked && window.untoldIdentity != nil {
+		before, window.untoldIdentity = *window.untoldIdentity, nil
+	}
+	if window.broadcastIdentityLocked() == before {
+		return
+	}
+	window.lastBroadcast = time.Now()
+	if !checked {
+		s.broadcastLocked(s.windowUpdatedLocked(window))
+	} else if s.broadcastWindowRefreshLocked(window) && window.untoldIdentity == nil {
+		window.untoldIdentity = &before
+	}
 }
 
 func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
@@ -13764,7 +13773,7 @@ func (w *muxWindow) noteForegroundCommandLocked(pgrp int, command string) {
 	}
 	w.foregroundCommand = command
 	w.foregroundCommandPid = pgrp
-	w.foregroundChecked = 0
+	w.foregroundUnnamed = 0
 }
 
 // foregroundAppOwnsScreenLocked reports whether a program other than the
@@ -19489,6 +19498,8 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		}
 		w.noteForegroundCommandLocked(pgrp, command)
 		w.resetWheelGovernorIfInactiveLocked()
+	} else {
+		w.foregroundUnnamed = pgrp
 	}
 	if bridgeID == "" && policyUpdate.apply {
 		w.agentYolo = policyUpdate.yolo
