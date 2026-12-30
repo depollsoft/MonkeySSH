@@ -732,12 +732,16 @@ void main() {
   test('what came is marked as unread', () async {
     final bridge = FakeReturningBridge();
     await open(bridge);
-    final before = state().timeline;
-    await leave();
-    bridge.addTurns(40);
-    await comeBack();
-    expect(state().timeline.source, isNot(same(before.source)));
-    expect(state().timeline.endOf, same(before.source));
+    // Nobody looks at it in between.
+    final sources = <Object>{};
+    for (var absence = 0; absence < 3; absence++) {
+      sources.add(state().timeline.source!);
+      await leave();
+      bridge.addTurns(40);
+      await comeBack();
+      expect(sources, hasLength(absence + 1));
+      expect(state().timeline.endOf, sources);
+    }
   });
 
   test('what came with a gap is not all marked as unread', () async {
@@ -753,7 +757,7 @@ void main() {
     expect(bridge.hellos.last, containsPair('lastAck', 0));
     expect(shown(), _turns(70, 100));
     expect(state().timeline.source, isNot(same(before.source)));
-    expect(state().timeline.endOf, isNull);
+    expect(state().timeline.endOf, isEmpty);
   });
 
   test('tools and settings of the chat are kept', () async {

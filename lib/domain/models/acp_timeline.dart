@@ -1669,7 +1669,7 @@ final class AcpTimeline {
     Iterable<AcpMessageEntry> queuedPrompts = const [],
     this.overflowed = false,
     this.source,
-    this.endOf,
+    this.endOf = const {},
     this.cursors = const AcpSessionCursors.empty(),
     this.userMessageAliases = const {},
     Map<String, AcpChildLabel> childLabels = const {},
@@ -1689,7 +1689,7 @@ final class AcpTimeline {
       queuedPrompts = const [],
       overflowed = false,
       source = null,
-      endOf = null,
+      endOf = const {},
       cursors = const AcpSessionCursors.empty(),
       userMessageAliases = const <String, String>{},
       childLabels = const <String, AcpChildLabel>{},
@@ -1716,9 +1716,9 @@ final class AcpTimeline {
   /// its entries afresh. Not part of equality.
   final Object? source;
 
-  /// The [source] of the copy that this one took the place of, if this one was
-  /// built from the end of the conversation. Not part of equality.
-  final Object? endOf;
+  /// The [source] of each copy that this one took the place of, one after
+  /// another, as the end of the conversation. Not part of equality.
+  final Set<Object> endOf;
 
   /// The root session's cursors, anchored to [entries]. A replay that
   /// rebuilds the timeline rebuilds them too.
@@ -2544,7 +2544,7 @@ class AcpTimelineBuilder {
     int firstOrder = 0,
     AcpTimelineBuilder? endOf,
   }) : _limits = limits,
-       _endOf = endOf?._source,
+       _endOf = {...?endOf?._endOf, ?endOf?._source},
        _toolCallDefaults = Map.of(toolCallDefaults),
        _clock = clock ?? DateTime.now,
        _recordTimestamps = recordTimestamps,
@@ -2555,7 +2555,7 @@ class AcpTimelineBuilder {
 
   final AcpTimelineLimits _limits;
   final Object _source = Object();
-  final Object? _endOf;
+  final Set<Object> _endOf;
   final List<AcpTimelineEntry> _entries = <AcpTimelineEntry>[];
 
   /// How many entries were dropped from the start of [_entries] since

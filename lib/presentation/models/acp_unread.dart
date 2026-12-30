@@ -603,9 +603,7 @@ AcpUnreadState? computeAcpUnreadState({
     trimmed = domainEntries.first.order > marker.order + 1;
   } else {
     anchor = marker.relocateIn(domainEntries);
-    if (anchor == null &&
-        timeline.endOf != null &&
-        identical(marker.source, timeline.endOf)) {
+    if (anchor == null && timeline.endOf.contains(marker.source)) {
       // So much came since that the end of it is all that was sent.
       anchor = domainEntries.first.order - 1;
       onlyEnd = true;
