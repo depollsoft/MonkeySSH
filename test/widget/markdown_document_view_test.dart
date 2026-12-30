@@ -1028,10 +1028,12 @@ void main() {
         controller: controller,
         settle: false,
       );
-      unawaited(controller.scrollToHeading(150));
+      var done = false;
+      unawaited(controller.scrollToHeading(150).then((_) => done = true));
       await tester.pumpWidget(const SizedBox());
       await tester.pumpAndSettle();
 
+      expect(done, isTrue);
       expect(tester.takeException(), isNull);
     });
 

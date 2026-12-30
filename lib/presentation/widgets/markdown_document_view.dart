@@ -235,6 +235,7 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
   @override
   void dispose() {
     widget.controller?._detach(this);
+    _blocks.dispose();
     _disposeHeadingRecognizers();
     _ownedScrollController?.dispose();
     super.dispose();

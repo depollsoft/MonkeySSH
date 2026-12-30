@@ -18,12 +18,15 @@ class GradualColumnProgress {
   bool get isComplete => _isComplete;
 
   /// Has all missing children built in the next frame. Completes when they
-  /// are laid out.
+  /// are laid out, or on [dispose].
   Future<void> showAll() {
     // An unfinished column builds again in the next frame anyway.
     _allowed = _all;
     return _laidOut.future;
   }
+
+  /// Ends every wait for children that will not come any more.
+  void dispose() => _endWait();
 
   void _builds(int length) {
     if (_isComplete || length > _allowed) {
@@ -31,7 +34,13 @@ class GradualColumnProgress {
     }
     _isComplete = true;
     _allowed = _all;
-    WidgetsBinding.instance.addPostFrameCallback((_) => _laidOut.complete());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _endWait());
+  }
+
+  void _endWait() {
+    if (!_laidOut.isCompleted) {
+      _laidOut.complete();
+    }
   }
 }
 

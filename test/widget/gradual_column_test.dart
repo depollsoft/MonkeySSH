@@ -123,9 +123,15 @@ void main() {
     testWidgets('can go away before all children are there', (tester) async {
       final progress = GradualColumnProgress();
       await tester.pumpWidget(_column(progress, _children(1000, [])));
+      var ended = false;
+      unawaited(progress.showAll().then((_) => ended = true));
       await tester.pumpWidget(const SizedBox());
       await tester.pumpAndSettle();
+      expect(ended, isFalse);
 
+      progress.dispose();
+      await tester.pump();
+      expect(ended, isTrue);
       expect(tester.takeException(), isNull);
     });
   });
