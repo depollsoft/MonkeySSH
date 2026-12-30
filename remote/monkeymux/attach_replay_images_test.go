@@ -160,6 +160,12 @@ func TestAttachFrameSendsImagesAgainWhenInDoubt(t *testing.T) {
 			},
 			again: []int{2},
 		},
+		"an image got an animation": {
+			during: func(_ *testing.T, server *muxServer, window *muxWindow, _ *recordingConn) {
+				server.handleWindowOutput(window.id, []byte("\x1b_Ga=f,i=2,q=2,"+kittyPixelRoot+"\x1b\\"))
+			},
+			again: []int{2},
+		},
 		"the client asked for an image": {
 			during: func(t *testing.T, server *muxServer, _ *muxWindow, _ *recordingConn) {
 				if served := server.replayRequestedImages(testAppClientID, []string{"1"}); !slices.Equal(served, []string{"1"}) {

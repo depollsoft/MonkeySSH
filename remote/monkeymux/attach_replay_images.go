@@ -97,7 +97,9 @@ func (s *muxServer) noteAttachReplayImages(window *muxWindow, images *attachRepl
 // selection, or those the replay of its attach carried. It names none once
 // another client gets the frame too or has taken over, and forgets the
 // attach's when the redraw was started again, or the size or the screen changed
-// since. An image replaced under its id has another token.
+// since. An image replaced under its id has another token. One that got an
+// animation since is sent anew, as the frame adds all its frames and the client
+// may have had some of them before the pause.
 func (s *muxServer) fallbackClientImagesLocked(window *muxWindow) map[string]uint32 {
 	if len(s.attachClients) > 1 ||
 		window.redrawForwardingPrimaryNeedsFailover ||
@@ -110,6 +112,11 @@ func (s *muxServer) fallbackClientImagesLocked(window *muxWindow) map[string]uin
 		images.width == s.publishedWidth &&
 		images.height == s.publishedHeight &&
 		images.alternate == window.alternateScreenModeActiveLocked() {
+		for id := range images.tokens {
+			if len(window.kittyImageAnimations[id]) > 0 {
+				delete(images.tokens, id)
+			}
+		}
 		return images.tokens
 	}
 	return window.redrawForwardingClientHas
