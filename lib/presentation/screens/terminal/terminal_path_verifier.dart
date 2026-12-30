@@ -256,7 +256,8 @@ class TerminalPathVerifier {
 
     final cachedSftp = _terminalPathVerificationSftp;
     if (cachedSftp != null) {
-      return cachedSftp;
+      if (!session.isSftpClientRetired(cachedSftp)) return cachedSftp;
+      _forgetSftp();
     }
 
     final inFlight = _terminalPathVerificationSftpFuture;
@@ -359,10 +360,31 @@ class TerminalPathVerifier {
         'errorType': error.runtimeType.toString(),
       },
     );
-    session?.discardSftpClient(sftp);
+    session?.discardSftpClient(sftp, timedOut: error is TimeoutException);
+    _forgetSftp();
+  }
+
+  void _forgetSftp() {
     _forgetPendingRequests();
     _terminalPathVerificationSftp = null;
     _terminalPathVerificationHomeDirectory = null;
+  }
+
+  /// Sends a request that is dropped once no check waits for it any more.
+  Future<T> _ask<T>(SftpClient sftp, Future<T> Function() request) {
+    final reply = SftpClient.withRequestTimeout(
+      _terminalPathVerificationLongestWait,
+      request,
+    );
+    reply
+        .then<void>(
+          (_) => _recordReply(sftp),
+          onError: (Object error) {
+            if (error is! TimeoutException) _recordReply(sftp);
+          },
+        )
+        .ignore();
+    return reply;
   }
 
   Future<String?> _resolveTerminalPathVerificationHomeDirectory(
@@ -399,10 +421,9 @@ class TerminalPathVerifier {
   Future<SftpFileAttrs> _requestStat(SftpClient sftp, String resolvedPath) {
     final pending = _pendingStats[resolvedPath];
     if (pending != null) return pending;
-    final request = sftp.stat(resolvedPath);
+    final request = _ask(sftp, () => sftp.stat(resolvedPath));
     _pendingStats[resolvedPath] = request;
     request.whenComplete(() {
-      _recordReply(sftp);
       if (identical(_pendingStats[resolvedPath], request)) {
         _pendingStats.remove(resolvedPath);
       }
@@ -413,10 +434,9 @@ class TerminalPathVerifier {
   Future<String> _requestHomeDirectory(SftpClient sftp) {
     final pending = _pendingHomeDirectory;
     if (pending != null) return pending;
-    final request = sftp.absolute('.');
+    final request = _ask(sftp, () => sftp.absolute('.'));
     _pendingHomeDirectory = request;
     request.whenComplete(() {
-      _recordReply(sftp);
       if (identical(_pendingHomeDirectory, request)) {
         _pendingHomeDirectory = null;
       }

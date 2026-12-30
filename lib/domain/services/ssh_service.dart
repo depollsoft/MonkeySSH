@@ -7541,7 +7541,7 @@ class SshSession {
     }
     // Also release a client that finished opening just before timeout cleanup.
     // Superseded opens close their own late client and reject this callback.
-    open.then(discardSftpClient).ignore();
+    open.then((client) => discardSftpClient(client, timedOut: true)).ignore();
   }
 
   /// Discard only the supplied SFTP client. A null client is a no-op.
@@ -7551,11 +7551,11 @@ class SshSession {
   /// returning a client, use [discardSftpOpen]. Normal consumers should leave
   /// the session-owned client open so future SFTP work can reuse the channel.
   ///
-  /// Someone else's transfer may be under way on the shared client. While the
-  /// server answers it, the client stays, as it was only slow. Otherwise the
-  /// next [sftp] opens a new one, and this one closes once the server has been
-  /// silent for [_sftpSilenceLimit].
-  void discardSftpClient(SftpClient? sftpClient) {
+  /// The next [sftp] opens a new client. Someone else's transfer may be under
+  /// way on this one, so it closes only once the server has been silent for
+  /// [_sftpSilenceLimit]. After an operation that [timedOut], the client even
+  /// stays if the server has just answered something else: it was only slow.
+  void discardSftpClient(SftpClient? sftpClient, {bool timedOut = false}) {
     if (sftpClient == null || _retiredSftpClients.containsKey(sftpClient)) {
       return;
     }
@@ -7568,7 +7568,7 @@ class SshSession {
     final silence = _isClosing || sftpClient.isClosed
         ? null
         : SftpClient.silenceOf(sftpClient);
-    if (silence != null && silence < _sftpRecentAnswer) return;
+    if (timedOut && silence != null && silence < _sftpRecentAnswer) return;
     _sftpClient = null;
     _sftpClientFuture = null;
     if (silence == null) {
@@ -7577,6 +7577,11 @@ class SshSession {
       _closeOnceSilent(sftpClient, silence);
     }
   }
+
+  /// Whether [sftpClient] was discarded and is only there for the transfers
+  /// that already use it.
+  bool isSftpClientRetired(SftpClient sftpClient) =>
+      _retiredSftpClients.containsKey(sftpClient);
 
   void _closeOnceSilent(SftpClient sftpClient, Duration silence) {
     if (silence >= _sftpSilenceLimit) {

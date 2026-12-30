@@ -1704,6 +1704,61 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    testWidgets('a folder opens on a new client once the server is stuck', (
+      tester,
+    ) async {
+      final sshClient = ClosableMockSshClient();
+      final servers = <OneByOneSftpServer>[];
+      when(sshClient.sftp).thenAnswer((_) async {
+        final server = OneByOneSftpServer(
+          pace: const Duration(milliseconds: 500),
+        );
+        servers.add(server);
+        return server.client;
+      });
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      Object? upload;
+      unawaited(
+        servers.single.client
+            .open('/tmp/picture')
+            .then((file) => file.writeBytes(Uint8List(2 * 1024 * 1024)))
+            .then<void>(
+              (_) => upload = true,
+              onError: (Object e) => upload = e,
+            ),
+      );
+      await tester.pump();
+      await tester.tap(find.text('/'));
+      await tester.pump(const Duration(seconds: 11));
+      expect(servers, hasLength(1));
+      servers.single.hang();
+      await tester.pump(const Duration(seconds: 11));
+      final failure = find.text(sftpTimeoutMessage('listing this directory'));
+      expect(failure, findsOneWidget);
+
+      // The next attempt does not wait for the stuck server again.
+      await tester.tap(find.text('/'));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(servers, hasLength(2));
+      expect(failure, findsNothing);
+      expect(upload, isNull);
+
+      await tester.pump(const Duration(seconds: 20));
+      expect(upload, isA<SftpError>());
+      expect(servers.last.client.isClosed, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('a refresh during a failing reconnect clears the bar', (
       tester,
     ) async {

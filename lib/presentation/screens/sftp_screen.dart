@@ -707,7 +707,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       fields: {'errorType': error.runtimeType},
     );
     if (_shouldReconnectSftpAfterDirectoryError(error)) {
-      session?.discardSftpClient(pendingSftp);
+      session?.discardSftpClient(
+        pendingSftp,
+        timedOut: error is TimeoutException,
+      );
     }
     if (!mounted) {
       return;
@@ -835,7 +838,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required bool allowReconnect,
     required bool showRefreshProgress,
   }) async {
-    if (_sftp == null) {
+    final sftp = _sftp;
+    if (sftp == null || (_session?.isSftpClientRetired(sftp) ?? false)) {
       return _reconnectSftpAndLoadDirectory(
         path,
         request: request,
@@ -926,10 +930,14 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (!mounted || request != _directoryRequest) {
       return false;
     }
-    if (allowReconnect && _shouldReconnectSftpAfterDirectoryError(error)) {
+    final timedOut = error is TimeoutException;
+    if (!allowReconnect && _shouldReconnectSftpAfterDirectoryError(error)) {
+      _session?.discardSftpClient(_sftp, timedOut: timedOut);
+    } else if (_shouldReconnectSftpAfterDirectoryError(error)) {
       final reconnected = await _reconnectSftpAndLoadDirectory(
         path,
         request: request,
+        timedOut: timedOut,
         nextHistory: nextHistory,
         showError: showError,
         showRefreshProgress: showRefreshProgress,
@@ -962,9 +970,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       error is SSHError ||
       (error is SftpError && error is! SftpStatusError);
 
+  SshSession? get _session {
+    final connectionId = _connectionId ?? widget.connectionId;
+    return connectionId == null
+        ? null
+        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
+  }
+
   Future<bool> _reconnectSftpAndLoadDirectory(
     String path, {
     required int request,
+    bool timedOut = false,
     bool Function()? stillWanted,
     List<String>? nextHistory,
     bool showError = true,
@@ -990,7 +1006,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       fields: {'connectionId': connectionId},
     );
     if (_sftp != null) {
-      session.discardSftpClient(_sftp);
+      session.discardSftpClient(_sftp, timedOut: timedOut);
     }
     // Rebuild, so Upload and New folder go while no client is open.
     setState(() => _sftp = null);

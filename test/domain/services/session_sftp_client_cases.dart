@@ -1,5 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -168,6 +169,61 @@ void registerDomainServicesSessionSftpClientTests() {
         expect(client.isClosed, isFalse);
         terminal.servers.single.resume();
         async.elapse(const Duration(seconds: 10));
+        expect(terminal.upload, true);
+      });
+    });
+
+    test('is forgotten once nobody waits for it any more', () {
+      withTerminal(const Duration(milliseconds: 10), (async, terminal) {
+        final client = terminal.shared;
+        final server = terminal.servers.single..forgetsLookups = true;
+        // Something else is answered, so the server is not stuck.
+        final others = Timer.periodic(
+          const Duration(seconds: 1),
+          (_) => client.absolute('.').ignore(),
+        );
+        terminal.showPath('lib/main.dart');
+        async.elapse(const Duration(seconds: 30));
+        others.cancel();
+        async.elapse(const Duration(minutes: 5));
+        expect(terminal.shared, same(client));
+
+        server.hang();
+        terminal
+          ..startUpload()
+          ..showPath('lib/other.dart');
+        expect(client.isClosed, isFalse);
+        server.resume();
+        async.elapse(const Duration(seconds: 10));
+        expect(terminal.upload, true);
+      });
+    });
+
+    test('leaves no work for a client that others gave up', () {
+      withTerminal(const Duration(milliseconds: 500), (async, terminal) {
+        terminal.showPath('lib/main.dart');
+        final stuck = terminal.servers.single..hang();
+        expect(stuck.lookups, 1);
+        terminal.startUpload();
+        async.elapse(const Duration(seconds: 10));
+        terminal.session.discardSftpClient(stuck.client, timedOut: true);
+
+        terminal.showPath('lib/other.dart');
+        expect(stuck.lookups, 1);
+        expect(terminal.servers.last.lookups, 1);
+        expect(stuck.client.isClosed, isFalse);
+      });
+    });
+
+    test('is not the only reason to replace a client', () {
+      withTerminal(const Duration(milliseconds: 500), (async, terminal) {
+        terminal.startUpload();
+        async.elapse(const Duration(seconds: 4));
+        final first = terminal.servers.single;
+        // Such as after a reply that makes no sense.
+        terminal.session.discardSftpClient(first.client);
+        expect(terminal.shared, isNot(same(first.client)));
+        async.elapse(const Duration(seconds: 40));
         expect(terminal.upload, true);
       });
     });

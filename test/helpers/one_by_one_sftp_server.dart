@@ -37,6 +37,12 @@ class OneByOneSftpServer {
   /// Bytes written so far.
   int written = 0;
 
+  /// Paths looked up so far.
+  int lookups = 0;
+
+  /// Whether the server never answers when a path is looked up.
+  bool forgetsLookups = false;
+
   late final SSHChannelController _channel;
   final _received = ChunkBuffer();
   final _held = <Uint8List>[];
@@ -64,6 +70,10 @@ class OneByOneSftpServer {
       final now = clock.now();
       if (_free.isBefore(now)) _free = now;
       if (request[0] == SftpWritePacket.packetType) _free = _free.add(pace);
+      if (request[0] == SftpStatPacket.packetType) {
+        lookups++;
+        if (forgetsLookups) continue;
+      }
       Timer(_free.difference(now), () {
         final reply = _answer(request).encode();
         _hangs ? _held.add(reply) : _send(reply);
