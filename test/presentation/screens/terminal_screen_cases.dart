@@ -29434,12 +29434,23 @@ void registerTerminalScreenTests({
       group('a connection that turns out dead after the app is back', () {
         /// Leaves the app and comes back, with the connection still listed.
         Future<_TestActiveSessionsNotifier> comeBack(
-          WidgetTester tester,
-        ) async {
+          WidgetTester tester, {
+          Completer<void>? connectCompleter,
+          SshSession? reconnectSession,
+        }) async {
           // One made in setUp belongs to the real clock, so completing it would
           // not reach the session while the test pumps.
           shellDoneCompleter = Completer<void>();
-          final sessions = _TestActiveSessionsNotifier(session);
+          final sessions = _TestActiveSessionsNotifier(
+            session,
+            connectCompleter: connectCompleter,
+            reconnectSession: reconnectSession,
+          );
+          if (reconnectSession != null) {
+            sessions.disconnectedConnectionIds.add(
+              reconnectSession.connectionId,
+            );
+          }
           await pumpScreen(tester, activeSessions: sessions);
           await _settle(tester);
           sessions
@@ -29469,6 +29480,222 @@ void registerTerminalScreenTests({
           await _settle(tester);
           expect(sessions.connectForceNewValues, [true]);
           expect(find.text('Connection closed'), findsNothing);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('leaves its text on screen until it is back', (
+          tester,
+        ) async {
+          // This host has its own colors.
+          session.terminalThemeLightId =
+              monkey_themes.TerminalThemes.githubLightDefault.id;
+          final gate = Completer<void>();
+          final sessions = await comeBack(tester, connectCompleter: gate);
+          final container = ProviderScope.containerOf(
+            tester.element(find.byType(TerminalScreen)),
+          );
+          expect(container.read(terminalAppThemeOverrideProvider), isNotNull);
+          MonkeyTerminalView view() => tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          final terminal = view().terminal..write('all tests passed');
+          final state = tester.state(find.byType(MonkeyTerminalView));
+          final place = tester.getRect(find.byType(MonkeyTerminalView));
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, [true]);
+          expect(find.text('reconnecting…'), findsOneWidget);
+          expect(find.text('connecting…'), findsNothing);
+          expect(view().terminal, same(terminal));
+          expect(terminal.buffer.getText(), contains('all tests passed'));
+          expect(tester.state(find.byType(MonkeyTerminalView)), same(state));
+          expect(tester.getRect(find.byType(MonkeyTerminalView)), place);
+          expect(container.read(terminalAppThemeOverrideProvider), isNotNull);
+          // Nothing typed now would reach the server.
+          expect(view().readOnly, isTrue);
+          expect(
+            tester
+                .widget<TerminalTextInputHandler>(
+                  find.byType(TerminalTextInputHandler),
+                )
+                .readOnly,
+            isTrue,
+          );
+
+          gate.complete();
+          await _settle(tester);
+          expect(find.text('reconnecting…'), findsNothing);
+          expect(view().readOnly, isFalse);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('keeps its text when the phone is turned meanwhile', (
+          tester,
+        ) async {
+          tester.view
+            ..devicePixelRatio = 1
+            ..physicalSize = const Size(390, 844);
+          addTearDown(tester.view.reset);
+          final gate = Completer<void>();
+          final reconnectClient = _MockSshClient();
+          final shapes = <(int, int)>[];
+          when(() => reconnectClient.execute(any(), pty: _interactivePty()))
+              .thenAnswer((call) async {
+                final pty = call.namedArguments[#pty] as SSHPtyConfig;
+                shapes.add((pty.width, pty.height));
+                return shellChannel;
+              });
+          final sessions = await comeBack(
+            tester,
+            connectCompleter: gate,
+            reconnectSession: SshSession(
+              connectionId: session.connectionId + 1,
+              hostId: host.id,
+              client: reconnectClient,
+              config: session.config,
+            ),
+          );
+          final state = tester.state<MonkeyTerminalViewState>(
+            find.byType(MonkeyTerminalView),
+          );
+          final portrait = state.viewportCellSize!;
+          final terminal = state.widget.terminal..write('all tests passed');
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await _settle(tester);
+          expect(find.text('reconnecting…'), findsOneWidget);
+
+          tester.view.physicalSize = const Size(844, 390);
+          await _settle(tester);
+          expect(find.text('reconnecting…'), findsOneWidget);
+          expect(state.mounted, isTrue);
+          expect(state.widget.terminal, same(terminal));
+          expect(terminal.buffer.getText(), contains('all tests passed'));
+
+          gate.complete();
+          await _settle(tester);
+          expect(find.text('reconnecting…'), findsNothing);
+          // The new shell starts in the new shape.
+          final landscape = state.viewportCellSize!;
+          expect(landscape.columns, greaterThan(portrait.columns));
+          expect(shapes, [(landscape.columns, landscape.rows)]);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('tells a screen reader once that it reconnects', (
+          tester,
+        ) async {
+          final semantics = tester.ensureSemantics();
+          final sessions = await comeBack(tester);
+          for (var i = 0; i < 3; i++) {
+            sessions.connectFailures.add(
+              const SshConnectionResult(success: false, unreachable: true),
+            );
+          }
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await tester.pump();
+          SemanticsNode line() =>
+              tester.getSemantics(find.text('reconnecting…'));
+          final first = line();
+          expect(first.flagsCollection.isLiveRegion, isTrue);
+          // A live region is read again when its text or its node changes.
+          for (final (seconds, attempts) in [(1, 1), (3, 2), (10, 3)]) {
+            await tester.pump(Duration(seconds: seconds));
+            await tester.pump();
+            expect(sessions.connectForceNewValues, hasLength(attempts));
+            expect(line(), same(first));
+            expect(line().label, 'reconnecting…');
+          }
+          await tester.pump(const Duration(seconds: 30));
+          await _settle(tester);
+          expect(find.text('reconnecting…'), findsNothing);
+          semantics.dispose();
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('does not bring back the keyboard by itself', (
+          tester,
+        ) async {
+          final gate = Completer<void>();
+          final sessions = await comeBack(tester, connectCompleter: gate);
+          await tester.tap(find.byType(MonkeyTerminalView));
+          await tester.pump();
+          expect(tester.testTextInput.isVisible, isTrue);
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await _settle(tester);
+          expect(find.text('reconnecting…'), findsOneWidget);
+          expect(tester.testTextInput.isVisible, isFalse);
+          // Nothing goes to the lost shell, neither a tap in a program that
+          // follows the pointer nor a key.
+          final sent = <String>[];
+          tester
+              .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
+              .terminal
+            ..onOutput = sent.add
+            ..write('\x1b[?1000h');
+          await tester.tap(
+            find.byType(MonkeyTerminalView),
+            warnIfMissed: false,
+          );
+          await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+          await _settle(tester);
+          expect(sent, isEmpty);
+          expect(tester.testTextInput.isVisible, isFalse);
+          gate.complete();
+          await _settle(tester);
+          expect(find.text('reconnecting…'), findsNothing);
+          expect(tester.testTextInput.isVisible, isFalse);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('is brought back by hand as before', (tester) async {
+          final gate = Completer<void>();
+          final sessions = await comeBack(tester, connectCompleter: gate);
+          sessions.isAway = false;
+          await sessions.disconnect(session.connectionId);
+          await _settle(tester);
+          expect(find.byType(MonkeyTerminalView), findsOneWidget);
+          await tester.tap(find.text('Reconnect'));
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(sessions.connectForceNewValues, [true]);
+          expect(find.text('reconnecting…'), findsNothing);
+          expect(find.byType(MonkeyTerminalView), findsNothing);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('gives way to an error that needs the user', (
+          tester,
+        ) async {
+          final sessions = await comeBack(tester);
+          sessions.connectFailures.add(
+            const SshConnectionResult(
+              success: false,
+              error: 'Authentication failed: denied',
+            ),
+          );
+          await sessions.handleUnexpectedDisconnect(
+            session.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await _settle(tester);
+          expect(find.text('Authentication failed: denied'), findsOneWidget);
+          expect(find.text('reconnecting…'), findsNothing);
+          expect(find.byType(MonkeyTerminalView), findsNothing);
+
+          // Now it is the user who connects, as to a host they open.
+          sessions.connectFailures.add(
+            const SshConnectionResult(success: false, unreachable: true),
+          );
+          await tester.tap(find.text('Retry'));
+          await tester.pump();
+          expect(find.text('reconnecting…'), findsNothing);
+          expect(find.byType(MonkeyTerminalView), findsNothing);
+          await tester.pump(const Duration(seconds: 1));
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
         testWidgets('reconnects when its shell ends with it', (tester) async {
@@ -29736,9 +29963,11 @@ void registerTerminalScreenTests({
         when(() => reconnectShell.resizeTerminal(any(), any(), any(), any()))
             .thenAnswer((_) {});
         when(reconnectShell.close).thenAnswer((_) {});
+        final gate = Completer<void>();
         final activeSessions = _TestActiveSessionsNotifier(
           session,
           reconnectSession: reconnectSession,
+          connectCompleter: gate,
         )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
         await tester.pumpWidget(
@@ -29762,6 +29991,22 @@ void registerTerminalScreenTests({
 
         expect(find.byType(AgentChatScreen), findsOneWidget);
         expect(find.byType(MonkeyTerminalView), findsNothing);
+        final chat = tester.state(find.byType(AgentChatScreen));
+        final composer = find.descendant(
+          of: find.byType(AgentChatScreen),
+          matching: find.byType(EditableText),
+        );
+        await tester.showKeyboard(composer);
+        await tester.pump(const Duration(milliseconds: 500));
+        final place = tester.getRect(composer);
+        void expectChatKeys() => expect(
+          tester
+              .widget<KeyboardToolbar>(find.byType(KeyboardToolbar))
+              .onTextInput,
+          isNotNull,
+          reason: 'the extra keys write into the chat',
+        );
+        expectChatKeys();
 
         // Simulate the SSH connection dropping while backgrounded (which also
         // detaches the live ACP session) and auto-reconnecting on resume.
@@ -29796,6 +30041,27 @@ void registerTerminalScreenTests({
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 250));
 
+        // The chat stays readable, and takes a draft, until the connection is
+        // back.
+        expect(tester.state(find.byType(AgentChatScreen)), same(chat));
+        expect(find.text('reconnecting…'), findsOneWidget);
+        expect(acpManager.reconnects, isEmpty);
+        // The window bar leaves its space, so nothing moves.
+        expect(tester.getRect(composer), place);
+        expect(tester.widget<EditableText>(composer).focusNode.hasFocus, true);
+        await tester.tap(composer);
+        await tester.enterText(composer, 'and now the docs');
+        await tester.pump();
+        expect(tester.testTextInput.isVisible, isTrue);
+
+        gate.complete();
+        for (var frame = 0; frame < 20; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(tester.testTextInput.isVisible, isTrue);
+          expect(tester.getRect(composer), place, reason: 'frame $frame');
+          expectChatKeys();
+        }
+
         expect(
           acpManager.reconnects.map(
             (call) => (
@@ -29812,6 +30078,9 @@ void registerTerminalScreenTests({
             acpSessionId: nativeKey.acpSessionId,
           )),
         );
+        expect(find.text('reconnecting…'), findsNothing);
+        expect(tester.state(find.byType(AgentChatScreen)), same(chat));
+        expect(find.text('and now the docs'), findsOneWidget);
         expect(find.byType(AgentChatScreen), findsOneWidget);
         expect(find.byType(MonkeyTerminalView), findsNothing);
 
