@@ -299,12 +299,14 @@ func (b *acpBridge) recordCustomInstructionsSessionLocked(sessionID string, stat
 }
 
 func (b *acpBridge) resolveInstructionsBundle(cwd string, deliveredViaEnv bool) customInstructionsBundle {
+	env := osEnvironSlice()
 	var bundle customInstructionsBundle
 	if !deliveredViaEnv {
-		bundle = resolveCustomInstructions(cwd, osEnvironSlice())
+		bundle = resolveCustomInstructions(cwd, env)
 	}
 	if b.offersOrchestratorMcp() {
 		bundle = bundle.withBuiltinInstruction(orchestratorWorktreeSystemPrompt)
+		bundle = bundle.withLinkedArtifacts(env)
 	}
 	return bundle
 }

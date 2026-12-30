@@ -48,7 +48,32 @@ type customInstructionsBundle struct {
 }
 
 func (b customInstructionsBundle) HasInstructions() bool {
-	return len(b.Sources) > 0 && strings.TrimSpace(b.Combined) != ""
+	return strings.TrimSpace(b.Combined) != ""
+}
+
+// Many agents see an MCP tool schema without acting on initialize instructions.
+// Deliver this rule through their native instruction channel alongside any
+// custom instruction files when MonkeyMux MCP is enabled.
+const linkedArtifactGuidance = "When your MonkeyMux workspace provides `report_artifact`, call it immediately after creating a pull request or issue with its canonical HTTPS URL, title, repository, number, and current status (`draft` or `open`). " +
+	"Call `report_artifact` again with the same URL when you observe a status change (`draft`, `open`, `merged`, or `closed`). " +
+	"Also report durable local files you create specifically for the user to inspect (such as specs, plans, reports, or generated images) with `kind: \"file\"` and `path`, not routine source edits. " +
+	"Do not report incidental links, repeat unchanged reports, or poll solely to refresh artifacts. Call `remove_artifact` if you reported an artifact in error."
+
+func (b customInstructionsBundle) withLinkedArtifacts(env []string) customInstructionsBundle {
+	if !customInstructionsEnabled(env) || strings.Contains(b.Combined, linkedArtifactGuidance) {
+		return b
+	}
+	return b.withBuiltinInstruction("# MonkeyMux linked artifacts\n\n" + linkedArtifactGuidance)
+}
+
+// Only a terminal launched with a MonkeyMux window token can report artifacts
+// for its own window.
+func (b customInstructionsBundle) withTerminalLinkedArtifacts(env []string) customInstructionsBundle {
+	token, _ := envLookupValue(env, orchestratorWindowTokenEnvVar)
+	if strings.TrimSpace(token) == "" {
+		return b
+	}
+	return b.withLinkedArtifacts(env)
 }
 
 func (b customInstructionsBundle) userBody() string {

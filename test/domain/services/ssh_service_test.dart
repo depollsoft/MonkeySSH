@@ -631,6 +631,7 @@ Host _automaticForwardHost({
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 Future<void> _waitUntil(bool Function() condition) async {

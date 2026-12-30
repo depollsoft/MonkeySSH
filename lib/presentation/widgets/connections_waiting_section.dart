@@ -161,7 +161,19 @@ class _ConnectionsWaitingSectionState
       );
       // The user may have left, or the agent replaced this request with
       // another in the very same session during the window lookup.
-      if (!_pending(item)) return;
+      if (!mounted || !_pending(item)) return;
+      if (location == null) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Could not find the project. Tap the request to retry.',
+              ),
+            ),
+          );
+        return;
+      }
       final owner = Uri.parse(location).queryParameters['connectionId'];
       final states = ref.read(activeSessionsProvider);
       if (!candidates.any(

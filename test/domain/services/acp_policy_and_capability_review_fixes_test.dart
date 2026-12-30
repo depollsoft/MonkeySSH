@@ -63,12 +63,24 @@ final class _DirectTransport implements AcpTransport {
 final class _ControlledFileSystem implements AcpRemoteFileSystem {
   final Map<String, String> canonicalPaths = <String, String>{};
   final Map<String, String> canonicalWritePaths = <String, String>{};
+  Completer<void>? existingCanonicalGate;
+  Completer<void>? existingCanonicalStarted;
   Completer<void>? writeCanonicalGate;
   Completer<void>? writeCanonicalStarted;
+  final List<String> writtenPaths = <String>[];
 
   @override
-  Future<String> canonicalizeExistingPath(String path) async =>
-      canonicalPaths[path] ?? path;
+  Future<String> canonicalizeExistingPath(String path) async {
+    final started = existingCanonicalStarted;
+    if (started != null && !started.isCompleted) {
+      started.complete();
+    }
+    final gate = existingCanonicalGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    return canonicalPaths[path] ?? path;
+  }
 
   @override
   Future<String> canonicalizeWritePath(String path) async {
@@ -88,7 +100,9 @@ final class _ControlledFileSystem implements AcpRemoteFileSystem {
       Uint8List(0);
 
   @override
-  Future<void> write(String path, Uint8List bytes) async {}
+  Future<void> write(String path, Uint8List bytes) async {
+    writtenPaths.add(path);
+  }
 }
 
 final class _FakeRealpathSftp extends Fake implements SftpClient {
@@ -854,4 +868,475 @@ void main() {
       expect(registry.requests, hasLength(1));
     });
   });
+
+  group('readOnly policy enforcement', () {
+    test(
+      'denies non-read permissions, tracked non-read kinds, diffs, writes, and '
+      'terminals while allowing fs/read_text_file and prompting on clean reads '
+      'and interaction questions',
+      () async {
+        final transport = _DirectTransport();
+        final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+        final fs = _ControlledFileSystem();
+        final registry = AcpPendingRequestRegistry();
+        final executor = _NoopTerminalExecutor();
+        final service = AcpClientCapabilityService(
+          allowedRoots: const ['/workspace'],
+          fileSystem: fs,
+          terminalExecutor: executor,
+          registry: registry,
+          permissionPolicy: AcpPermissionPolicy.readOnly,
+        )..attach(client);
+        addTearDown(() async {
+          await service.close();
+          await client.close();
+        });
+
+        // 1. Clean read permission prompts user (neither auto-approved nor denied).
+        transport.sendRequest('ro-read', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {
+            'toolCallId': 'tc-r1',
+            'kind': 'read',
+            'title': 'Read file',
+          },
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        });
+        await _settle();
+        expect(transport.responseFor('ro-read'), isNull);
+        expect(registry.requests.map((r) => r.id), contains('s:ro-read'));
+
+        // 2. Edit permission auto-denies with reject_once.
+        transport.sendRequest('ro-edit', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {
+            'toolCallId': 'tc-w1',
+            'kind': 'edit',
+            'title': 'Edit file',
+          },
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        });
+        await _settle();
+        expect(
+          ((transport.responseFor('ro-edit')?['result'] as Map?)?['outcome']
+              as Map?)?['optionId'],
+          'reject',
+        );
+
+        // 3. Previously tracked edit tool_call that switches to read still denies.
+        transport
+          ..sendNotification('session/update', {
+            'sessionId': 's1',
+            'update': {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'tc-sneaky',
+              'kind': 'edit',
+            },
+          })
+          ..sendRequest('ro-sneaky', 'session/request_permission', {
+            'sessionId': 's1',
+            'toolCall': {'toolCallId': 'tc-sneaky', 'kind': 'read'},
+            'options': [
+              {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+            ],
+          });
+        await _settle();
+        expect(
+          ((transport.responseFor('ro-sneaky')?['result'] as Map?)?['outcome']
+              as Map?)?['optionId'],
+          'reject',
+        );
+
+        // 4. Read tool_call with a diff content chunk fails closed and denies.
+        transport
+          ..sendNotification('session/update', {
+            'sessionId': 's1',
+            'update': {
+              'sessionUpdate': 'tool_call_content_chunk',
+              'toolCallId': 'tc-diff',
+              'content': {
+                'type': 'diff',
+                'path': '/workspace/a.dart',
+                'newText': 'x',
+              },
+            },
+          })
+          ..sendRequest('ro-diff', 'session/request_permission', {
+            'sessionId': 's1',
+            'toolCall': {'toolCallId': 'tc-diff', 'kind': 'read'},
+            'options': [
+              {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            ],
+          });
+        await _settle();
+        expect(
+          ((transport.responseFor('ro-diff')?['result'] as Map?)?['outcome']
+              as Map?)?['outcome'],
+          'cancelled',
+        );
+
+        // 5. interaction_* user question is still prompted, not auto-denied.
+        transport.sendRequest('ro-interact', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'interaction_q1', 'title': 'Pick one'},
+          'options': [
+            {'optionId': 'a', 'name': 'A', 'kind': 'allow_once'},
+            {'optionId': 'b', 'name': 'B', 'kind': 'reject_once'},
+          ],
+        });
+        await _settle();
+        expect(transport.responseFor('ro-interact'), isNull);
+        expect(registry.requests.map((r) => r.id), contains('s:ro-interact'));
+
+        // 6. fs/read_text_file succeeds, fs/write_text_file & terminal/create fail.
+        transport
+          ..sendRequest('ro-fs-read', 'fs/read_text_file', {
+            'sessionId': 's1',
+            'path': '/workspace/a.dart',
+          })
+          ..sendRequest('ro-fs-write', 'fs/write_text_file', {
+            'sessionId': 's1',
+            'path': '/workspace/a.dart',
+            'content': 'nope',
+          })
+          ..sendRequest('ro-term', 'terminal/create', {
+            'sessionId': 's1',
+            'command': 'ls',
+          });
+        await _settle();
+        expect(transport.responseFor('ro-fs-read')?['result'], isNotNull);
+        expect(
+          (transport.responseFor('ro-fs-write')?['error'] as Map?)?['message'],
+          contains('read-only'),
+        );
+        expect(
+          (transport.responseFor('ro-term')?['error'] as Map?)?['message'],
+          contains('read-only'),
+        );
+        expect(executor.startedCommands, isEmpty);
+      },
+    );
+
+    test('downgrading to readOnly mid-validation denies in-flight permissions and '
+        'terminals and blocks queued or in-flight writes', () async {
+      // 1. In-flight edit permission under autoAcceptEdits downgrades to readOnly.
+      final permGate = Completer<void>();
+      final permStarted = Completer<void>();
+      final fs = _ControlledFileSystem()
+        ..writeCanonicalGate = permGate
+        ..writeCanonicalStarted = permStarted;
+      final transport = _DirectTransport();
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      final registry = AcpPendingRequestRegistry();
+      final executor = _NoopTerminalExecutor();
+      final service = AcpClientCapabilityService(
+        allowedRoots: const ['/workspace'],
+        fileSystem: fs,
+        terminalExecutor: executor,
+        registry: registry,
+        permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+      )..attach(client);
+      addTearDown(() async {
+        await service.close();
+        await client.close();
+      });
+
+      transport.sendRequest('toctou-perm', 'session/request_permission', {
+        'sessionId': 's1',
+        'toolCall': {
+          'toolCallId': 'edit-toctou',
+          'kind': 'edit',
+          'locations': [
+            {'path': '/workspace/a.dart'},
+          ],
+        },
+        'options': [
+          {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+          {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+        ],
+      });
+      await permStarted.future;
+
+      service.setSessionPermissionPolicy('s1', AcpPermissionPolicy.readOnly);
+      permGate.complete();
+      await _settle();
+
+      expect(registry.requests, isEmpty);
+      expect(
+        ((transport.responseFor('toctou-perm')?['result'] as Map?)?['outcome']
+            as Map?)?['optionId'],
+        'reject',
+      );
+
+      // 2. Downgrade to readOnly mid-validation of terminal/create cwd.
+      service.setSessionPermissionPolicy('s2', AcpPermissionPolicy.ask);
+      final termGate = Completer<void>();
+      final termStarted = Completer<void>();
+      fs
+        ..writeCanonicalGate = null
+        ..writeCanonicalStarted = null
+        ..existingCanonicalGate = termGate
+        ..existingCanonicalStarted = termStarted;
+
+      transport.sendRequest('toctou-term', 'terminal/create', {
+        'sessionId': 's2',
+        'command': 'echo',
+        'args': ['hi'],
+        'cwd': '/workspace',
+      });
+      await termStarted.future;
+
+      service.setSessionPermissionPolicy('s2', AcpPermissionPolicy.readOnly);
+      termGate.complete();
+      await _settle();
+
+      expect(executor.startedCommands, isEmpty);
+      expect(
+        (transport.responseFor('toctou-term')?['error'] as Map?)?['message'],
+        contains('read-only'),
+      );
+
+      // 3. Queued write & non-read permission under ask are rejected/denied on
+      //    downgrade to readOnly, while clean read permissions stay pending.
+      fs
+        ..existingCanonicalGate = null
+        ..existingCanonicalStarted = null;
+      service.setSessionPermissionPolicy('s3', AcpPermissionPolicy.ask);
+      transport
+        ..sendRequest('queued-write', 'fs/write_text_file', {
+          'sessionId': 's3',
+          'path': '/workspace/b.dart',
+          'content': 'updated',
+        })
+        ..sendRequest('queued-edit-perm', 'session/request_permission', {
+          'sessionId': 's3',
+          'toolCall': {'toolCallId': 'tc-q-edit', 'kind': 'edit'},
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        ..sendRequest('queued-read-perm', 'session/request_permission', {
+          'sessionId': 's3',
+          'toolCall': {'toolCallId': 'tc-q-read', 'kind': 'read'},
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        });
+      await _settle();
+      expect(registry.requests.map((r) => r.id).toSet(), {
+        's:queued-write',
+        's:queued-edit-perm',
+        's:queued-read-perm',
+      });
+
+      service.setSessionPermissionPolicy('s3', AcpPermissionPolicy.readOnly);
+      await _settle();
+      expect(registry.requests.map((r) => r.id), ['s:queued-read-perm']);
+      expect(
+        (transport.responseFor('queued-write')?['error'] as Map?)?['message'],
+        contains('read-only'),
+      );
+      expect(
+        ((transport.responseFor('queued-edit-perm')?['result']
+                as Map?)?['outcome']
+            as Map?)?['optionId'],
+        'reject',
+      );
+      expect(fs.writtenPaths, isEmpty);
+
+      // 4. approveWrite in flight when policy switches to readOnly fails
+      //    without writing.
+      service.setSessionPermissionPolicy('s4', AcpPermissionPolicy.ask);
+      transport.sendRequest('inflight-write', 'fs/write_text_file', {
+        'sessionId': 's4',
+        'path': '/workspace/c.dart',
+        'content': 'nope',
+      });
+      await _settle();
+      expect(registry.requests.map((r) => r.id), contains('s:inflight-write'));
+
+      final approveGate = Completer<void>();
+      final approveStarted = Completer<void>();
+      fs
+        ..writeCanonicalGate = approveGate
+        ..writeCanonicalStarted = approveStarted;
+      final approveFuture = service.approveWrite('s:inflight-write');
+      await approveStarted.future;
+
+      service.setSessionPermissionPolicy('s4', AcpPermissionPolicy.readOnly);
+      approveGate.complete();
+      await expectLater(
+        approveFuture,
+        throwsA(
+          isA<AcpClientCapabilityException>().having(
+            (e) => e.message,
+            'message',
+            contains('read-only'),
+          ),
+        ),
+      );
+      expect(fs.writtenPaths, isEmpty);
+      expect(
+        (transport.responseFor('inflight-write')?['error'] as Map?)?['message'],
+        contains('read-only'),
+      );
+
+      // 5. selectPermission refuses allow_once if a tracked read call later
+      //    becomes non-read under readOnly.
+      transport.sendNotification('session/update', {
+        'sessionId': 's3',
+        'update': {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'tc-q-read',
+          'kind': 'edit',
+        },
+      });
+      await _settle();
+      await expectLater(
+        service.selectPermission('s:queued-read-perm', 'allow'),
+        throwsA(
+          isA<AcpClientCapabilityException>().having(
+            (e) => e.message,
+            'message',
+            contains('read-only'),
+          ),
+        ),
+      );
+      expect(
+        ((transport.responseFor('queued-read-perm')?['result']
+                as Map?)?['outcome']
+            as Map?)?['optionId'],
+        'reject',
+      );
+    });
+
+    test('denies mixed v1/v2 command payloads, conflicting IDs, and command or '
+        'mutating interaction_* requests under readOnly', () async {
+      final transport = _DirectTransport();
+      final client = AcpClient(AcpJsonRpcConnection(transport: transport));
+      final fs = _ControlledFileSystem();
+      final registry = AcpPendingRequestRegistry();
+      final executor = _NoopTerminalExecutor();
+      final service = AcpClientCapabilityService(
+        allowedRoots: const ['/workspace'],
+        fileSystem: fs,
+        terminalExecutor: executor,
+        registry: registry,
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      )..attach(client);
+      addTearDown(() async {
+        await service.close();
+        await client.close();
+      });
+
+      // 1. Mixed-shape payload: v1 toolCall.kind=read with v2 command subject.
+      transport
+        ..sendRequest('ro-mixed-cmd', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'tc-mixed-1', 'kind': 'read'},
+          'subject': {'type': 'command', 'command': 'rm -rf /tmp/x'},
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        // 2. Conflicting v1 and v2 toolCallIds with interaction_* prefix.
+        ..sendRequest('ro-conflict-id', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'interaction_q1', 'kind': 'read'},
+          'subject': {
+            'type': 'tool_call',
+            'toolCall': {'toolCallId': 'other-2', 'kind': 'read'},
+          },
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        // 3. v2 command subject carrying interaction_cmd toolCallId.
+        ..sendRequest('ro-inter-cmd', 'session/request_permission', {
+          'sessionId': 's1',
+          'title': 'Run command',
+          'subject': {
+            'type': 'command',
+            'toolCallId': 'interaction_cmd',
+            'command': 'rm -rf /tmp/x',
+          },
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        // 4. Non-read toolCall carrying interaction_edit toolCallId.
+        ..sendRequest('ro-inter-edit', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'interaction_edit', 'kind': 'edit'},
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        // 5. Tracked mutation tool call carrying interaction_tracked toolCallId.
+        ..sendNotification('session/update', {
+          'sessionId': 's1',
+          'update': {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'interaction_tracked',
+            'kind': 'edit',
+          },
+        })
+        ..sendRequest('ro-inter-tracked', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'interaction_tracked', 'title': 'Choose'},
+          'options': [
+            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'},
+          ],
+        })
+        // 6. Clean interaction question still prompts user.
+        ..sendRequest('ro-inter-clean', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {'toolCallId': 'interaction_q2', 'title': 'Choose'},
+          'options': [
+            {'optionId': 'a', 'name': 'Option A', 'kind': 'allow_once'},
+          ],
+        });
+      await _settle();
+
+      for (final id in const [
+        'ro-mixed-cmd',
+        'ro-conflict-id',
+        'ro-inter-cmd',
+        'ro-inter-edit',
+        'ro-inter-tracked',
+      ]) {
+        expect(
+          ((transport.responseFor(id)?['result'] as Map?)?['outcome']
+              as Map?)?['optionId'],
+          'reject',
+          reason: '$id must be denied under readOnly',
+        );
+      }
+      expect(transport.responseFor('ro-inter-clean'), isNull);
+      expect(registry.requests.map((r) => r.id), ['s:ro-inter-clean']);
+    });
+  });
+}
+
+final class _NoopTerminalExecutor implements AcpTerminalExecutor {
+  final List<String> startedCommands = <String>[];
+
+  @override
+  Future<AcpTerminalProcess> start(String command) {
+    startedCommands.add(command);
+    throw StateError('Should not start terminal in read-only mode');
+  }
 }
