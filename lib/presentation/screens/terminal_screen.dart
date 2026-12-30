@@ -1620,6 +1620,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   bool get _returnsToShownChat => _shownChat != null && _returnsToShownView;
 
+  bool get _showsChat =>
+      _activeNativeAcpSessionKey != null || _returnsToShownChat;
+
   /// Whether this screen's session ended through [_disconnect] rather than
   /// a dropped connection or an error.
   bool _sessionEndedCleanly = false;
@@ -13814,6 +13817,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   void _selectTerminalViewport() {
     _activeSession()?.hasExplicitTerminalSelection = true;
+    if (_returnsToShownChat) {
+      // The connection that would open it again is still being made.
+      setState(() {
+        _shownChat = null;
+        _pendingInitialNativeAcpSessionKey = null;
+      });
+    }
     _showTerminalViewport();
   }
 
@@ -16396,7 +16406,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ),
     menuChildren: [
       ...railOverflowMenuItems,
-      if (_activeNativeAcpSessionKey != null) ...[
+      if (_showsChat) ...[
         TerminalMenuStyles.sectionHeader(
           context,
           'chat',
@@ -16483,7 +16493,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         'workspace',
         first:
             railOverflowMenuItems.isEmpty &&
-            _activeNativeAcpSessionKey == null &&
+            !_showsChat &&
             !showsTerminalViewportMenuActions,
       ),
       // Always enabled: without a connection the sheet says why.
@@ -16647,8 +16657,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       terminalInputConnectionVisible:
           _terminalTextInputController.isKeyboardVisible,
       nativeComposerInputOwner:
-          _activeNativeAcpSessionKey != null &&
-          _nativeComposerFocusController.hasFocus,
+          _showsChat && _nativeComposerFocusController.hasFocus,
     );
     if (_isAndroidPlatform) {
       _logAndroidPredictiveBackDiagnostics(context, phase: 'build');
@@ -16683,10 +16692,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               .asData
               ?.value,
         ).isNotEmpty;
-    final showsNativeAgent =
-        _activeNativeAcpSessionKey != null ||
-        _nativeAcpLaunchState != null ||
-        _returnsToShownChat;
+    final showsNativeAgent = _showsChat || _nativeAcpLaunchState != null;
     final showsTerminalViewportMenuActions =
         resolveShowTerminalViewportMenuActions(
           nativeAgentActive: showsNativeAgent,
@@ -17716,7 +17722,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           .setVisible(visible: nextValue),
     );
     if (shouldRestoreSystemKeyboard) {
-      if (_activeNativeAcpSessionKey != null) {
+      if (_showsChat) {
         _nativeComposerFocusController.showKeyboard();
       } else {
         _restoreTerminalFocus(forceShowSystemKeyboard: true);

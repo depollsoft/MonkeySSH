@@ -74,13 +74,12 @@ extension _TerminalScreenShortcuts on _TerminalScreenState {
           : null,
       // While a native chat is still launching there is nothing to search,
       // and the terminal under it is hidden.
-      AppShortcutAction.find:
-          _activeNativeAcpSessionKey == null && _nativeAcpLaunchState != null
+      AppShortcutAction.find: !_showsChat && _nativeAcpLaunchState != null
           ? null
           : (_) {
               // The expanded bottom overlay covers both find bars.
               _collapseTmuxOverlayIfExpanded();
-              if (_activeNativeAcpSessionKey != null) {
+              if (_showsChat) {
                 _nativeChatActions.openSearch();
               } else {
                 _openScrollbackSearch();
@@ -111,7 +110,7 @@ extension _TerminalScreenShortcuts on _TerminalScreenState {
   /// Focuses the native agent composer when an agent chat fills the viewport,
   /// otherwise the terminal. Never opens the soft keyboard by itself.
   void _focusKeyboardInput() {
-    if (_activeNativeAcpSessionKey != null) {
+    if (_showsChat) {
       _nativeComposerFocusController.requestFocus();
     } else {
       _restoreTerminalFocus();
@@ -145,7 +144,7 @@ extension _TerminalScreenShortcuts on _TerminalScreenState {
       // An agent chat can build its composer a few frames after it fills
       // the viewport. Wait for it instead of asking a composer that is not
       // there yet.
-      if (_activeNativeAcpSessionKey != null &&
+      if (_showsChat &&
           !_nativeComposerFocusController.isAttached &&
           framesLeft > 0) {
         _restoreKeyboardInputFocusIfLost(framesLeft: framesLeft - 1);

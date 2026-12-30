@@ -1679,7 +1679,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         );
         return;
       }
-      if (_activeNativeAcpSessionKey != null) {
+      if (_showsChat) {
         _nativeComposerFocusController
           ..insertText(prompt)
           ..requestFocus();
