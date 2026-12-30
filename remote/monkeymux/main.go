@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.368"
+	monkeyMuxVersion                  = "0.1.380"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1361,6 +1361,7 @@ type muxWindow struct {
 	restarting                           bool
 	exitedDuringRestart                  bool
 	createdAt                            time.Time
+	conPtyStarting                       bool
 	redrawForwardingPaused               bool
 	redrawForwardingGeneration           int
 	redrawForwardingReplay               []byte
@@ -6368,6 +6369,7 @@ func (s *muxServer) createWindowWithStarter(
 		history:                   append([]byte(nil), options.history...),
 		historyGraphemeClusterOff: options.historyGraphemeClusterOff,
 		createdAt:                 time.Now(),
+		conPtyStarting:            runtime.GOOS == "windows",
 		lastActivity:              time.Now(),
 		cursorVisible:             cursorVisible,
 		cursorVisibilityKnown:     options.cursorVisibilityKnown,
@@ -6806,6 +6808,39 @@ const conPtySplitSequenceDelay = 25 * time.Millisecond
 // win32InputModeEnable is how ConPTY turns on win32-input-mode when it starts.
 const win32InputModeEnable = "[?9001h"
 
+// conPtyStartupOutput is what the bundled ConPTY writes, in one piece, before
+// it lets the window's program attach. It starts with a question about the
+// terminal (DA1), and holds the program back for up to 3 seconds until that is
+// answered. Only the state of the window ConPTY keeps for the program can come
+// before it (CSI 1 t, or CSI 2 t when minimized), so when a window's output
+// starts like this the question is ConPTY's own. ConPTY keeps the answer from
+// the program, and passes on the answers to every later question.
+const (
+	conPtyStartupQuery  = "\x1b[c"
+	conPtyStartupOutput = conPtyStartupQuery + "\x1b[?1004h\x1b[?9001h"
+	// conPtyStartupAnswer is what the MonkeySSH terminal answers.
+	conPtyStartupAnswer = "\x1b[?62;22c"
+)
+
+var conPtyWindowState = regexp.MustCompile(`^(?:\x1b\[[12]t)*`)
+
+// answerConPtyStartupLocked returns the answer to the question ConPTY starts
+// with, and output without that question, when no terminal shows the window
+// that could answer in time. It leaves the question to the capability hint
+// when that answers it.
+func (s *muxServer) answerConPtyStartupLocked(window *muxWindow, output []byte, shown bool) (answer, rest []byte) {
+	if !window.conPtyStarting {
+		return nil, output
+	}
+	started := output[len(conPtyWindowState.Find(output)):]
+	window.conPtyStarting = len(started) == 0
+	if shown || !bytes.HasPrefix(started, []byte(conPtyStartupOutput)) ||
+		capabilityHintResponseMap(s.capabilityHintLocked())[capabilityHintKeyPrimaryDeviceAttributes] != nil {
+		return nil, output
+	}
+	return []byte(conPtyStartupAnswer), started[len(conPtyStartupQuery):]
+}
+
 // deliverWindowOutput hands a read of the window's pty to handleWindowOutput.
 //
 // MonkeyMux answers a ConPTY window's cursor position queries itself (see
@@ -7139,6 +7174,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		withoutByteRanges(chunk, cursorQueries),
 		themeHint,
 	)
+	capabilityHintData, forwarded = s.answerConPtyStartupLocked(window, forwarded, shouldWrite)
 	// When shouldWrite is true and no carry is pending, secondaryAttachOutputForLocked
 	// scans forwarded with the same query detector below and reports whether a
 	// query remains, avoiding a duplicate byte-by-byte pass over every chunk.
@@ -7164,11 +7200,11 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 			window.secondaryQueryCarry = nil
 			window.secondaryQueryPrimary = nil
 		}
-		capabilityHintData = window.appendPendingTerminalQueriesLocked(
+		capabilityHintData = append(capabilityHintData, window.appendPendingTerminalQueriesLocked(
 			forwarded,
 			s.capabilityHintLocked(),
 			s.themeHint,
-		)
+		)...)
 	} else {
 		// A terminal is showing this window again, so it answers the child's
 		// queries directly. Reset the synthetic-answer budget for the next time
@@ -19206,6 +19242,20 @@ func (s *muxServer) refreshProcessMetadataForce(windowID string) {
 	s.refreshProcessMetadataWithForce(windowID, true)
 }
 
+// newWindowCommandPeriod is how long commandMayBeStartingLocked waits for the
+// program of a new window.
+const newWindowCommandPeriod = 30 * time.Second
+
+// commandMayBeStartingLocked reports whether a new window may still be on its
+// way from its shell to the agent it was opened for. Elsewhere the foreground
+// process group changes when a program starts. Windows has none, and would
+// show the shell until the next recheck.
+func (w *muxWindow) commandMayBeStartingLocked(now time.Time) bool {
+	return runtime.GOOS == "windows" &&
+		now.Sub(w.createdAt) < newWindowCommandPeriod &&
+		agentToolFromCommandName(w.foregroundCommand) == ""
+}
+
 func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool) {
 	s.mu.Lock()
 	if windowID == "" {
@@ -19263,7 +19313,8 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		pgrp != w.foregroundCommandPid ||
 		w.foregroundCommand == "" ||
 		w.lastForegroundCommandRefresh.IsZero() ||
-		now.Sub(w.lastForegroundCommandRefresh) >= processCommandRecheckInterval
+		now.Sub(w.lastForegroundCommandRefresh) >= processCommandRecheckInterval ||
+		w.commandMayBeStartingLocked(now)
 	existingCommand := w.foregroundCommand
 	existingAgent := w.foregroundAgent
 	existingAgentYolo := w.agentYolo
