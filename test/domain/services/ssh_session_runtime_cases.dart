@@ -604,20 +604,19 @@ void registerDomainServicesSshSessionRuntimeTests() {
         test('stays known when the connection $name while asked', () async {
           host.defaultShell = 'pwsh';
           await host.open(host.connect());
-          host.answering = Completer<void>();
-          final reconnected = host.connect();
-          await host.open(reconnected);
+          final answering = host.answering = Completer<void>();
+          host
+            ..defaultShell = answer ?? 'cmd'
+            ..take();
+          await host.open(host.connect());
+          expect(host.take(), ['pwsh', 'ask']);
           if (answer == null) {
-            host.answering!.completeError(SSHStateError('Transport is closed'));
+            answering.completeError(SSHStateError('Transport is closed'));
           } else {
-            host
-              ..defaultShell = answer
-              ..answering!.complete();
+            answering.complete();
           }
           await pumpEventQueue();
-          host
-            ..answering = null
-            ..take();
+          host.answering = null;
           await host.open(host.connect());
           expect(host.take(), ['pwsh', 'ask']);
         });
