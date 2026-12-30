@@ -6826,19 +6826,22 @@ var conPtyWindowState = regexp.MustCompile(`^(?:\x1b\[[12]t)*`)
 
 // answerConPtyStartupLocked returns the answer to the question ConPTY starts
 // with, and output without that question, when no terminal shows the window
-// that could answer in time. It leaves the question to the capability hint
-// when that answers it.
+// that could answer in time. A terminal that was attached before may have left
+// its own answer.
 func (s *muxServer) answerConPtyStartupLocked(window *muxWindow, output []byte, shown bool) (answer, rest []byte) {
 	if !window.conPtyStarting {
 		return nil, output
 	}
 	started := output[len(conPtyWindowState.Find(output)):]
 	window.conPtyStarting = len(started) == 0
-	if shown || !bytes.HasPrefix(started, []byte(conPtyStartupOutput)) ||
-		capabilityHintResponseMap(s.capabilityHintLocked())[capabilityHintKeyPrimaryDeviceAttributes] != nil {
+	if shown || !bytes.HasPrefix(started, []byte(conPtyStartupOutput)) {
 		return nil, output
 	}
-	return []byte(conPtyStartupAnswer), started[len(conPtyStartupQuery):]
+	answer = capabilityHintResponseMap(s.capabilityHintLocked())[capabilityHintKeyPrimaryDeviceAttributes]
+	if answer == nil {
+		answer = []byte(conPtyStartupAnswer)
+	}
+	return answer, started[len(conPtyStartupQuery):]
 }
 
 // deliverWindowOutput hands a read of the window's pty to handleWindowOutput.
@@ -7174,7 +7177,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		withoutByteRanges(chunk, cursorQueries),
 		themeHint,
 	)
-	capabilityHintData, forwarded = s.answerConPtyStartupLocked(window, forwarded, shouldWrite)
+	capabilityHintData, forwarded = s.answerConPtyStartupLocked(window, forwarded, shouldWrite && !paused)
 	// When shouldWrite is true and no carry is pending, secondaryAttachOutputForLocked
 	// scans forwarded with the same query detector below and reports whether a
 	// query remains, avoiding a duplicate byte-by-byte pass over every chunk.

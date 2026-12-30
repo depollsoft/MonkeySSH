@@ -219,6 +219,31 @@ func TestOnlyConPtysOwnQuestionIsAnswered(t *testing.T) {
 	}
 }
 
+// A terminal behind a chat does not read, so it cannot answer in time.
+func TestConPtysQuestionIsAnsweredForAPausedTerminal(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%v", paused), func(t *testing.T) {
+			s, ptys, _, phone := newVisibilityTestServer(t)
+			s.windows[0].conPtyStarting = true
+			asked, answer := 1, ""
+			if paused {
+				s.setClientVisibility(controlMessage{ClientID: "phone", Hidden: true, ParsingPaused: true}, nil)
+				asked, answer = 0, conPtyStartupAnswer
+			}
+			s.handleWindowOutput("@1", []byte(conPtyStartupOutput))
+			s.drainWindowReplies(s.windows[0])
+			setClientVisibility(s, "phone", false)
+			waitForTestAttachWrites(t, s)
+			if got := ptys[0].String(); got != answer {
+				t.Errorf("the window was answered %q, want %q", got, answer)
+			}
+			if got := strings.Count(phone.String(), conPtyStartupQuery); got != asked {
+				t.Errorf("the terminal was asked %d times, want %d", got, asked)
+			}
+		})
+	}
+}
+
 // The name of a new window's agent is known before the agent reads anything,
 // and ConPTY writes before it. The prompt waits until the agent has turned on
 // bracketed paste.
