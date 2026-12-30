@@ -93,6 +93,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		PaneTitle:                  window.paneTitle,
 		AgentTool:                  window.agentToolLocked(),
 		AgentToolConfirmed:         window.agentToolConfirmedLocked(),
+		AgentReadOnly:              window.agentReadOnly,
 		AgentSessionID:             window.agentSessionID,
 		AgentSessionDir:            window.agentSessionDir,
 		AgentSessionPath:           window.agentSessionPath,
@@ -102,6 +103,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		NativeAcpProviderID:        window.nativeAcpProviderID,
 		NativeAcpSessionID:         window.nativeAcpSessionID,
 		NativeAcpDefaultStore:      window.nativeAcpDefaultStore,
+		NativeAcpPermissionPolicy:  normalizeAcpPermissionPolicy(window.nativeAcpPermissionPolicy),
 		OrchestratorMcpDisabled:    window.orchestratorMcpDisabled,
 		LastActivityEpochSeconds:   window.lastActivity.Unix(),
 		CursorVisible:              window.cursorVisible,
@@ -285,6 +287,9 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	}
 
 	options := createWindowOptionsForRestore(target, startInYoloMode)
+	if !options.agentReadOnly {
+		options.agentYolo = options.agentYolo || startInYoloMode
+	}
 
 	s.attachMu.Lock()
 	s.mu.Lock()
@@ -337,6 +342,9 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	if err != nil && options.programResume != nil {
 		target.ProgramResume = nil
 		options = createWindowOptionsForRestore(target, startInYoloMode)
+		if !options.agentReadOnly {
+			options.agentYolo = options.agentYolo || startInYoloMode
+		}
 		options.replaceOrder = oldOrder
 		options.activateOnlyIfNoActive = true
 		newWindow, err = s.createWindow(options)
@@ -610,6 +618,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode, request.ReadOnlyAutoApproveReads)
 				if disableChildOrchestrator {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}
@@ -707,6 +716,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode, request.ReadOnlyAutoApproveReads)
 				if disableChildOrchestrator {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}

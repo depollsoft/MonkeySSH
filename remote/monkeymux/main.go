@@ -773,10 +773,15 @@ type controlMessage struct {
 	FailedRevoke          *orchestratorMcpDeny `json:"orchestratorFailedRevoke,omitempty"`
 
 	// StartInYoloMode applies YOLO flags when restarting a terminal agent
-	// window (window-restart). ReplaceBridgeID swaps an existing native ACP
-	// bridge window in place without dropping the workspace window count.
-	StartInYoloMode bool   `json:"startInYoloMode,omitempty"`
-	ReplaceBridgeID string `json:"replaceBridgeId,omitempty"`
+	// window (window-restart). PermissionPolicy sets the initial ACP bridge
+	// permission policy ("readOnly", "ask", "autoAcceptEdits", or "yolo").
+	// ReplaceBridgeID swaps an existing native ACP bridge window in place
+	// without dropping the workspace window count.
+	StartInYoloMode          bool   `json:"startInYoloMode,omitempty"`
+	StartInReadOnlyMode      bool   `json:"startInReadOnlyMode,omitempty"`
+	PermissionPolicy         string `json:"permissionPolicy,omitempty"`
+	ReadOnlyAutoApproveReads bool   `json:"readOnlyAutoApproveReads,omitempty"`
+	ReplaceBridgeID          string `json:"replaceBridgeId,omitempty"`
 	// ResumeSessionID names the session a start_acp_bridge is for, so two
 	// clients do not each start an agent for it; see acp_session_claim.go.
 	ResumeSessionID string `json:"resumeSessionId,omitempty"`
@@ -870,6 +875,8 @@ type windowSnapshot struct {
 	PaneTitle                 string   `json:"paneTitle,omitempty"`
 	AgentTool                 string   `json:"agentTool,omitempty"`
 	AgentToolConfirmed        bool     `json:"agentToolConfirmed,omitempty"`
+	AgentYolo                 bool     `json:"agentYolo,omitempty"`
+	AgentReadOnly             bool     `json:"agentReadOnly,omitempty"`
 	AgentModelProvider        string   `json:"agentModelProvider,omitempty"`
 	AgentSessionID            string   `json:"agentSessionId,omitempty"`
 	AgentSessionDir           string   `json:"agentSessionDir,omitempty"`
@@ -886,6 +893,7 @@ type windowSnapshot struct {
 	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
 	NativeAcpDefaultStore      bool                      `json:"nativeAcpDefaultStore,omitempty"`
 	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
+	NativeAcpPermissionPolicy  string                    `json:"nativeAcpPermissionPolicy,omitempty"`
 	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	TerminalReportsMouseWheel  bool                      `json:"terminalReportsMouseWheel,omitempty"`
 	TerminalMouseReportSgr     bool                      `json:"terminalMouseReportSgr,omitempty"`
@@ -961,6 +969,7 @@ type restoreWindowState struct {
 	PaneTitle                 string   `json:"paneTitle,omitempty"`
 	AgentTool                 string   `json:"agentTool,omitempty"`
 	AgentToolConfirmed        bool     `json:"agentToolConfirmed,omitempty"`
+	AgentReadOnly             bool     `json:"agentReadOnly,omitempty"`
 	AgentSessionID            string   `json:"agentSessionId,omitempty"`
 	AgentSessionDir           string   `json:"agentSessionDir,omitempty"`
 	AgentSessionPath          string   `json:"agentSessionPath,omitempty"`
@@ -978,6 +987,7 @@ type restoreWindowState struct {
 	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
 	NativeAcpDefaultStore      bool                      `json:"nativeAcpDefaultStore,omitempty"`
 	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
+	NativeAcpPermissionPolicy  string                    `json:"nativeAcpPermissionPolicy,omitempty"`
 	OrchestratorMcpDisabled    bool                      `json:"orchestratorMcpDisabled,omitempty"`
 	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	HistoryBase64              string                    `json:"historyBase64,omitempty"`
@@ -1125,7 +1135,8 @@ type muxServer struct {
 	replacingBridges map[string]struct{}
 	// inProcessBridges maps in-process native ACP bridge IDs started by this
 	// server to their serveAcpBridge completion channels, guarded by mu.
-	inProcessBridges map[string]<-chan struct{}
+	inProcessBridges    map[string]<-chan struct{}
+	inProcessBridgeRefs map[string]*acpBridge
 	// closingBridges tracks background native ACP bridge teardowns initiated by
 	// closeWindow so close() waits for their providers to exit before returning.
 	// Add is guarded by s.mu and !s.closed.
@@ -1176,6 +1187,13 @@ type muxWindow struct {
 	restoreCommand            string
 	agentTool                 string
 	agentToolConfirmed        bool
+	agentYolo                 bool
+	agentReadOnly             bool
+	agentPolicyProbed         bool
+	agentPolicyTool           string
+	agentPolicyPid            int
+	agentPolicyStarted        time.Time
+	agentPolicyImage          string
 	agentModelProvider        string
 	agentSessionID            string
 	agentSessionDir           string
@@ -1199,6 +1217,7 @@ type muxWindow struct {
 	nativeAcpProviderID        string
 	nativeAcpDefaultStore      bool
 	nativeAcpSessionID         string
+	nativeAcpPermissionPolicy  string
 	orchestratorMcpDisabled    bool
 	linkedArtifacts            []windowLinkedArtifact
 	foregroundPid              int
@@ -5801,6 +5820,7 @@ func createWindowOptionsForRestore(
 			nativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
 			nativeAcpProviderID:        state.NativeAcpProviderID,
 			nativeAcpDefaultStore:      state.NativeAcpDefaultStore,
+			nativeAcpPermissionPolicy:  normalizeAcpPermissionPolicy(state.NativeAcpPermissionPolicy),
 			orchestratorMcp:            restoreOrchestratorMcp,
 			cursorVisible:              state.CursorVisible,
 			cursorVisibilityKnown:      state.CursorVisibilityKnown,
@@ -5816,6 +5836,8 @@ func createWindowOptionsForRestore(
 		state.AgentSessionPath = ""
 		state.AgentSessionIdentityExact = false
 	}
+	agentReadOnly := state.AgentReadOnly && agentTool != ""
+	effectiveYolo := startInYoloMode && !agentReadOnly
 	command := ""
 	var env []string
 	if agentTool != "" {
@@ -5841,9 +5863,9 @@ func createWindowOptionsForRestore(
 		}
 		launch := ""
 		if launchSpec.customLaunchCommand != nil {
-			launch = launchSpec.customLaunchCommand(state, startInYoloMode)
+			launch = launchSpec.customLaunchCommand(state, effectiveYolo)
 		} else {
-			launch = agentLaunchCommand(agentTool, startInYoloMode, executable)
+			launch = agentLaunchCommandWithReadOnly(agentTool, effectiveYolo, agentReadOnly, executable)
 		}
 		if !agentToolRelaunchable(agentTool) {
 			if len(state.CommandLine) > 0 {
@@ -5853,15 +5875,15 @@ func createWindowOptionsForRestore(
 			}
 			state.AgentSessionID = ""
 		} else {
-			env = agentLaunchEnvironment(agentTool, startInYoloMode)
+			env = agentLaunchEnvironment(agentTool, effectiveYolo)
 		}
 		command = launch
 		if sessionID := strings.TrimSpace(state.AgentSessionID); sessionID != "" {
 			if launchSpec.customResumeCommand != nil {
-				resume := launchSpec.customResumeCommand(state, sessionID, startInYoloMode)
+				resume := launchSpec.customResumeCommand(state, sessionID, effectiveYolo)
 				command = resumeCommandWithFreshFallback(resume, launch)
 			} else {
-				resume := agentResumeCommand(agentTool, sessionID, startInYoloMode, executable)
+				resume := agentResumeCommandWithReadOnly(agentTool, sessionID, effectiveYolo, agentReadOnly, executable)
 				resume = monkeyMuxAgentLaunchCommand(resume)
 				if lifecycle := agentRegistry[agentTool].lifecycle; lifecycle != nil && lifecycle.wrapRestoreResume != nil {
 					// Wrap the CLI before adding a shell sequence, so the identity
@@ -5903,6 +5925,15 @@ func createWindowOptionsForRestore(
 	// A command the program reported itself replaces the one worked out
 	// above; it runs in the directory the program named, if it named one.
 	resume := programResumeForRestore(state, agentTool)
+	if agentReadOnly && resume != nil {
+		// Never let a program-reported resume argv strip read-only flags or
+		// re-enable YOLO permissions on a read-only terminal window.
+		launchSpec := agentRegistry[agentTool].launch
+		if isCommandLineYoloForAgent(agentTool, "", resume.Argv, nil) ||
+			(launchSpec.readOnlyFlags != "" && !isCommandLineReadOnlyForAgent(agentTool, "", resume.Argv, nil)) {
+			resume = nil
+		}
+	}
 	if resume != nil {
 		command = ""
 		env = nil
@@ -5931,6 +5962,8 @@ func createWindowOptionsForRestore(
 		paneTitle:                  firstNonEmptyString(state.PaneTitle, state.Name),
 		agentTool:                  agentTool,
 		agentToolConfirmed:         agentToolConfirmed,
+		agentYolo:                  effectiveYolo && agentTool != "",
+		agentReadOnly:              agentReadOnly,
 		agentSessionID:             state.AgentSessionID,
 		agentSessionDir:            state.AgentSessionDir,
 		agentSessionPath:           state.AgentSessionPath,
@@ -5982,6 +6015,8 @@ type createWindowOptions struct {
 	paneTitle                  string
 	agentTool                  string
 	agentToolConfirmed         bool
+	agentYolo                  bool
+	agentReadOnly              bool
 	agentSessionID             string
 	agentSessionDir            string
 	agentSessionPath           string
@@ -5992,6 +6027,7 @@ type createWindowOptions struct {
 	nativeAcpPreviousBridgeIDs []string
 	nativeAcpProviderID        string
 	nativeAcpDefaultStore      bool
+	nativeAcpPermissionPolicy  string
 	orchestratorMcp            *bool
 	mcpUnverified              bool
 	cursorVisible              bool
@@ -6134,6 +6170,10 @@ func (s *muxServer) createWindowWithStarter(
 		name = firstShellWord(options.command)
 	}
 	agentTool, agentToolConfirmed := newWindowAgentTool(options, name)
+	agentYolo := options.agentYolo ||
+		(agentTool != "" && isCommandLineYoloForAgent(agentTool, options.command, options.args, options.env))
+	agentReadOnly := !agentYolo && (options.agentReadOnly ||
+		(agentTool != "" && isCommandLineReadOnlyForAgent(agentTool, options.command, options.args, options.env)))
 	// Keep agent windows open when the agent exits abnormally right after
 	// launching, so a fast startup failure (for example a locked macOS login
 	// keychain that makes cursor-agent print an error and exit immediately)
@@ -6296,6 +6336,8 @@ func (s *muxServer) createWindowWithStarter(
 		restoreCommand:             options.restoreCommand,
 		agentTool:                  agentTool,
 		agentToolConfirmed:         agentToolConfirmed,
+		agentYolo:                  agentYolo,
+		agentReadOnly:              agentReadOnly,
 		agentSessionID:             options.agentSessionID,
 		agentSessionDir:            options.agentSessionDir,
 		agentSessionPath:           options.agentSessionPath,
@@ -6304,6 +6346,7 @@ func (s *muxServer) createWindowWithStarter(
 		nativeAcpPreviousBridgeIDs: previousNativeAcpBridgeIDs(options.nativeAcpPreviousBridgeIDs, "", options.nativeAcpBridgeID),
 		nativeAcpProviderID:        options.nativeAcpProviderID,
 		nativeAcpDefaultStore:      options.nativeAcpDefaultStore,
+		nativeAcpPermissionPolicy:  normalizeAcpPermissionPolicy(options.nativeAcpPermissionPolicy),
 		orchestratorMcpDisabled:    orchestratorMcpDisabled,
 		linkedArtifacts:            copyWindowLinkedArtifacts(options.linkedArtifacts),
 		foregroundPid:              proc.Pid(),
@@ -10078,6 +10121,8 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			command:         request.Command,
 			args:            request.Args,
 			env:             request.Env,
+			agentYolo:       request.StartInYoloMode,
+			agentReadOnly:   request.StartInReadOnlyMode,
 			background:      request.Background,
 			orchestratorMcp: request.OrchestratorMcp,
 		}
@@ -10837,6 +10882,26 @@ func startAcpBridgeWithAbort(
 	return nil, errors.New("ACP bridge did not start")
 }
 
+func applyInitialAcpBridgePermissionPolicy(
+	bridge *acpBridge,
+	rawPolicy string,
+	startInYoloMode bool,
+	readOnlyAutoApproveReads bool,
+) {
+	policy := normalizeAcpPermissionPolicy(rawPolicy)
+	if policy == "" && startInYoloMode {
+		policy = acpPermissionPolicyYolo
+	}
+	if policy == "" {
+		return
+	}
+	bridge.mu.Lock()
+	bridge.hostPermissionPolicy = policy
+	bridge.hostAutoApprove = policy == acpPermissionPolicyYolo
+	bridge.hostReadOnlyAutoApproveReads = policy == acpPermissionPolicyReadOnly && readOnlyAutoApproveReads
+	bridge.mu.Unlock()
+}
+
 // offerAgentHandoff lets a bridge's agent hand tasks to other agents. Each
 // gets a bridge of its own and no window: clients see it as a subagent of the
 // chat that started it, and it stops with that chat's bridge.
@@ -10852,6 +10917,11 @@ func offerAgentHandoff(bridge *acpBridge) {
 			func(child *acpBridge) {
 				child.handoffParent = parent.id
 				child.hostAutoApprove = autoApprove
+				if autoApprove {
+					child.hostPermissionPolicy = acpPermissionPolicyYolo
+				} else {
+					child.hostPermissionPolicy = acpPermissionPolicyAsk
+				}
 			})
 	}
 }
@@ -10915,6 +10985,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode, request.ReadOnlyAutoApproveReads)
 				if request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}
@@ -11412,6 +11483,8 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		PaneTitle:                  window.paneTitle,
 		AgentTool:                  window.agentToolLocked(),
 		AgentToolConfirmed:         window.agentToolConfirmedLocked(),
+		AgentYolo:                  window.agentYolo,
+		AgentReadOnly:              window.agentReadOnly,
 		AgentModelProvider:         window.agentModelProvider,
 		AgentSessionID:             window.agentSessionID,
 		AgentSessionDir:            window.agentSessionDir,
@@ -11915,16 +11988,31 @@ func (s *muxServer) trackInProcessAcpBridge(bridge *acpBridge) {
 	if s.inProcessBridges == nil {
 		s.inProcessBridges = map[string]<-chan struct{}{}
 	}
+	if s.inProcessBridgeRefs == nil {
+		s.inProcessBridgeRefs = map[string]*acpBridge{}
+	}
 	s.inProcessBridges[bridge.id] = done
+	s.inProcessBridgeRefs[bridge.id] = bridge
 	s.mu.Unlock()
 	go func(id string, ch <-chan struct{}) {
 		<-ch
 		s.mu.Lock()
 		if s.inProcessBridges[id] == ch {
 			delete(s.inProcessBridges, id)
+			delete(s.inProcessBridgeRefs, id)
 		}
 		s.mu.Unlock()
 	}(bridge.id, done)
+}
+
+func (s *muxServer) inProcessBridgeRef(bridgeID string) *acpBridge {
+	if bridgeID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	bridge := s.inProcessBridgeRefs[bridgeID]
+	s.mu.Unlock()
+	return bridge
 }
 
 func (s *muxServer) closeWindow(windowID string) (bool, error) {
@@ -19158,9 +19246,15 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	prevVersionPid := w.agentVersionPid
 	prevVersionStarted := w.agentVersionStarted
 	prevVersionImage := w.agentVersionImage
+	prevPolicyProbed := w.agentPolicyProbed
+	prevPolicyTool := w.agentPolicyTool
+	prevPolicyPid := w.agentPolicyPid
+	prevPolicyStarted := w.agentPolicyStarted
+	prevPolicyImage := w.agentPolicyImage
 	prevStartRefresh := w.lastProcessStartRefresh
 	prevPersistedKey := w.agentSessionPersistedKey
 	prevPersisted := w.agentSessionPersisted
+	isInteractiveShell := w.interactiveShell
 	// Skip exec'ing `ps` when the foreground process group is unchanged and we
 	// already know its command, rechecking periodically for exec-in-place.
 	needCommandLookup := force ||
@@ -19172,6 +19266,8 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		now.Sub(w.lastForegroundCommandRefresh) >= processCommandRecheckInterval
 	existingCommand := w.foregroundCommand
 	existingAgent := w.foregroundAgent
+	existingAgentYolo := w.agentYolo
+	existingAgentReadOnly := w.agentReadOnly
 	s.mu.Unlock()
 
 	command := existingCommand
@@ -19213,6 +19309,9 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		needStartLookup = (versionTool != "" && (!prevVersionProbed ||
 			prevVersionTool != versionTool ||
 			prevVersionPid != pgrp ||
+			!prevPolicyProbed ||
+			prevPolicyTool != versionTool ||
+			prevPolicyPid != pgrp ||
 			prevStartRefresh.IsZero() ||
 			now.Sub(prevStartRefresh) >= processCommandRecheckInterval)) ||
 			(needPeriodicFallback && prevVersionStarted.IsZero())
@@ -19228,6 +19327,26 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 				pidImage = processImageIdentityForMetadata(pgrp)
 			}
 		}
+	}
+	var policyUpdate windowAgentPolicyUpdate
+	if bridgeID == "" {
+		policyUpdate = evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+			command:            command,
+			versionTool:        versionTool,
+			pgrp:               pgrp,
+			procPid:            procPid,
+			interactiveShell:   isInteractiveShell,
+			pidStarted:         pidStarted,
+			pidImage:           pidImage,
+			existingYolo:       existingAgentYolo,
+			existingReadOnly:   existingAgentReadOnly,
+			prevProbed:         prevPolicyProbed,
+			prevTool:           prevPolicyTool,
+			prevPid:            prevPolicyPid,
+			prevStarted:        prevPolicyStarted,
+			prevImage:          prevPolicyImage,
+			readProcessCommand: processCommandLineForRestore,
+		})
 	}
 	if needPeriodicFallback && !pidStarted.IsZero() {
 		sessionID = sessions.periodicFallback(identity.cwd, pidStarted)
@@ -19291,6 +19410,18 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		w.noteForegroundCommandLocked(pgrp, command)
 		w.resetWheelGovernorIfInactiveLocked()
 	}
+	if bridgeID == "" && policyUpdate.apply {
+		w.agentYolo = policyUpdate.yolo
+		w.agentReadOnly = policyUpdate.readOnly
+		w.agentPolicyProbed = policyUpdate.probed
+		w.agentPolicyTool = policyUpdate.tool
+		w.agentPolicyPid = policyUpdate.pid
+		w.agentPolicyStarted = policyUpdate.started
+		w.agentPolicyImage = policyUpdate.image
+	} else if bridgeID == "" && w.agentPolicyProbed && w.agentPolicyImage == "" && pidImage != "" &&
+		w.agentPolicyPid == pgrp && w.agentPolicyTool == versionTool {
+		w.agentPolicyImage = pidImage
+	}
 	if w.agentSessionPath == sessionPath && w.nativeAcpBridgeID == bridgeID &&
 		w.agentSessionID == boundSessionID && w.nativeAcpSessionID == knownNativeSessionID {
 		w.agentSessionTitle = sessionTitle
@@ -19332,6 +19463,103 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		w.agentSessionPersisted = persistedExists
 		w.agentSessionPersistedKey = persistedKey
 	}
+}
+
+type windowAgentPolicyInput struct {
+	command            string
+	versionTool        string
+	pgrp               int
+	procPid            int
+	interactiveShell   bool
+	pidStarted         time.Time
+	pidImage           string
+	existingYolo       bool
+	existingReadOnly   bool
+	prevProbed         bool
+	prevTool           string
+	prevPid            int
+	prevStarted        time.Time
+	prevImage          string
+	readProcessCommand func(int) []string
+}
+
+type windowAgentPolicyUpdate struct {
+	apply    bool
+	yolo     bool
+	readOnly bool
+	probed   bool
+	tool     string
+	pid      int
+	started  time.Time
+	image    string
+}
+
+func evaluateWindowAgentPolicyUpdate(in windowAgentPolicyInput) windowAgentPolicyUpdate {
+	if isShellCommandName(in.command) {
+		// While a non-interactive launch wrapper (`sh -c ...`) is still
+		// starting the initial agent before any agent process has been probed,
+		// preserve launch-time policy flags. Once an agent has been probed, or
+		// in an interactive shell or fallback interactive shell, clear them.
+		if !in.interactiveShell && !in.prevProbed && in.pgrp > 0 && in.pgrp == in.procPid &&
+			(in.existingYolo || in.existingReadOnly) && in.readProcessCommand != nil {
+			for _, arg := range in.readProcessCommand(in.pgrp) {
+				if arg == "-c" {
+					return windowAgentPolicyUpdate{}
+				}
+			}
+		}
+		if in.existingYolo || in.existingReadOnly || in.prevProbed || in.prevPid != 0 || in.prevTool != "" {
+			return windowAgentPolicyUpdate{apply: true}
+		}
+		return windowAgentPolicyUpdate{}
+	}
+	if in.command != "" && in.versionTool == "" {
+		if in.existingYolo || in.existingReadOnly || in.prevProbed || in.prevPid != 0 || in.prevTool != "" {
+			return windowAgentPolicyUpdate{apply: true}
+		}
+		return windowAgentPolicyUpdate{}
+	}
+	if in.versionTool == "" || in.pgrp <= 0 {
+		return windowAgentPolicyUpdate{}
+	}
+	sameProcess := in.prevProbed &&
+		in.prevTool == in.versionTool &&
+		in.prevPid == in.pgrp &&
+		in.prevStarted.Equal(in.pidStarted)
+	imageChanged := sameProcess &&
+		in.prevImage != "" &&
+		in.pidImage != "" &&
+		in.prevImage != in.pidImage &&
+		!strings.HasPrefix(in.prevImage, in.pidImage+"\x00")
+	if sameProcess && !imageChanged {
+		return windowAgentPolicyUpdate{}
+	}
+	var argv []string
+	if in.readProcessCommand != nil {
+		argv = in.readProcessCommand(in.pgrp)
+	}
+	probedYolo := isCommandLineYoloForAgent(in.versionTool, "", argv, nil)
+	probedReadOnly := !probedYolo && isCommandLineReadOnlyForAgent(in.versionTool, "", argv, nil)
+	update := windowAgentPolicyUpdate{
+		apply:   true,
+		probed:  true,
+		tool:    in.versionTool,
+		pid:     in.pgrp,
+		started: in.pidStarted,
+		image:   in.pidImage,
+	}
+	switch {
+	case probedYolo:
+		update.yolo = true
+	case probedReadOnly:
+		update.readOnly = true
+	case !in.prevProbed && (in.existingYolo || in.existingReadOnly):
+		// Initial launched agent process: preserve launch-time flags (for
+		// example env-based OPENCODE_PERMISSION or unreadable/stripped argv).
+		update.yolo = in.existingYolo
+		update.readOnly = in.existingReadOnly && !in.existingYolo
+	}
+	return update
 }
 
 // themeHintFocusTransitionLocked reports whether theme refresh should send a
@@ -19551,6 +19779,13 @@ func agentLaunchEnvironmentForOS(tool string, startInYoloMode bool, goos string)
 }
 
 func agentLaunchCommand(tool string, startInYoloMode bool, executables ...string) string {
+	return agentLaunchCommandWithReadOnly(tool, startInYoloMode, false, executables...)
+}
+
+func agentLaunchCommandWithReadOnly(tool string, startInYoloMode bool, readOnly bool, executables ...string) string {
+	if readOnly {
+		startInYoloMode = false
+	}
 	launch := agentRegistry[tool].launch
 	if launch.customLaunchCommand != nil {
 		return launch.customLaunchCommand(restoreWindowState{}, startInYoloMode)
@@ -19566,6 +19801,12 @@ func agentLaunchCommand(tool string, startInYoloMode bool, executables ...string
 	if command == "" {
 		return ""
 	}
+	if readOnly {
+		if launch.readOnlyFlags != "" {
+			command += " " + launch.readOnlyFlags
+		}
+		return command
+	}
 	if startInYoloMode {
 		if launch.permissionFlags != "" {
 			command += " " + launch.permissionFlags
@@ -19578,6 +19819,13 @@ func agentLaunchCommand(tool string, startInYoloMode bool, executables ...string
 }
 
 func agentResumeCommand(tool string, sessionID string, startInYoloMode bool, executables ...string) string {
+	return agentResumeCommandWithReadOnly(tool, sessionID, startInYoloMode, false, executables...)
+}
+
+func agentResumeCommandWithReadOnly(tool string, sessionID string, startInYoloMode bool, readOnly bool, executables ...string) string {
+	if readOnly {
+		startInYoloMode = false
+	}
 	quotedSessionID, ok := shellArgument(sessionID)
 	if !ok {
 		return ""
@@ -19586,7 +19834,7 @@ func agentResumeCommand(tool string, sessionID string, startInYoloMode bool, exe
 	if spec.customResumeCommand != nil {
 		return spec.customResumeCommand(restoreWindowState{}, sessionID, startInYoloMode)
 	}
-	launch := agentLaunchCommand(tool, startInYoloMode, executables...)
+	launch := agentLaunchCommandWithReadOnly(tool, startInYoloMode, readOnly, executables...)
 	if launch == "" {
 		return ""
 	}
