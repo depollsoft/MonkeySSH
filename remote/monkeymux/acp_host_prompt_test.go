@@ -405,3 +405,67 @@ func TestOrchestratorPromptThatIsGivenUpIsNoWork(t *testing.T) {
 	}
 	expectNoProviderLine(t, lines)
 }
+
+// Two agents that prompt each other in the middle of their turns both get an
+// answer, so both turns can end and both prompts go out.
+func TestAcpChatsThatPromptEachOtherDoNotBlock(t *testing.T) {
+	setupAcpStartTest(t)
+	for name, waitSeconds := range map[string]int{"without waiting": 0, "waiting for the result": 1} {
+		t.Run(name, func(t *testing.T) {
+			var bridges [2]*acpBridge
+			var lines [2]<-chan string
+			var turns [2]string
+			for i, id := range []string{"0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"} {
+				bridges[i], lines[i] = newCancelTestBridge(t)
+				enabled := true
+				bridges[i].id, bridges[i].orchestratorMcp, bridges[i].sessionID = id, &enabled, "s"
+				path, err := acpSocketPath(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				listener, err := net.Listen("unix", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = listener.Close() })
+				go func() {
+					for {
+						conn, err := listener.Accept()
+						if err != nil {
+							return
+						}
+						go bridges[i].handleConnection(conn)
+					}
+				}()
+				attachQueueClient(t, bridges[i], "iPhone", testTokenIPhone, "s")
+				if resp, err := acpBridgePrompt(t.Context(), id, "s", "work", 0); err != nil || resp.Status != "sent" {
+					t.Fatalf("the first prompt = %+v (%v), want it sent", resp, err)
+				}
+				turns[i] = nextQueuedSend(t, lines[i], "s", "work")
+			}
+
+			answers := make(chan string, len(bridges))
+			for _, other := range bridges {
+				go func() {
+					resp, err := acpBridgePrompt(t.Context(), other.id, "s", "question", waitSeconds)
+					if err != nil {
+						t.Error(err)
+					}
+					answers <- resp.Status
+				}()
+			}
+			// Neither turn ends before both agents have their answer.
+			for range bridges {
+				if status := <-answers; status != "queued" {
+					t.Fatalf("a prompt to an agent at work = %q, want it queued", status)
+				}
+			}
+			for i, bridge := range bridges {
+				endTestTurn(t, bridge, turns[i])
+			}
+			for i, bridge := range bridges {
+				endTestTurn(t, bridge, nextQueuedSend(t, lines[i], "s", "question"))
+			}
+		})
+	}
+}
