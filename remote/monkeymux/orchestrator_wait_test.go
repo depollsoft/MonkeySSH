@@ -106,9 +106,11 @@ func serveOrchestratorRequests(t *testing.T, server *muxServer, seen func(reques
 // One request reads what every terminal window has written, however many are
 // waited for. An older server does not say, so each window is read there.
 func TestOrchestratorWaitReadsItsWindowsInOneRequest(t *testing.T) {
-	maxAge := orchestratorListMaxAge
-	orchestratorListMaxAge = time.Hour // however busy the machine is
-	t.Cleanup(func() { orchestratorListMaxAge = maxAge })
+	// However busy the machine is, no list grows old and no window that wrote
+	// at the start goes from working to idle.
+	maxAge, clock, start := orchestratorListMaxAge, orchestratorNow, time.Now()
+	orchestratorListMaxAge, orchestratorNow = time.Hour, func() time.Time { return start }
+	t.Cleanup(func() { orchestratorListMaxAge, orchestratorNow = maxAge, clock })
 	for _, older := range []bool{false, true} {
 		t.Run(fmt.Sprintf("older=%v", older), func(t *testing.T) {
 			setupAcpStartTest(t)
@@ -122,7 +124,7 @@ func TestOrchestratorWaitReadsItsWindowsInOneRequest(t *testing.T) {
 			targets := []string{"@1", "@2", "@3"}
 			for i, id := range targets {
 				server.windows = append(server.windows, &muxWindow{
-					id: id, index: i, order: uint64(i + 1), pty: &recordingPty{}, lastActivity: time.Now(),
+					id: id, index: i, order: uint64(i + 1), pty: &recordingPty{}, lastActivity: start,
 				})
 			}
 			for _, id := range targets[:2] {
@@ -194,13 +196,13 @@ func TestOrchestratorWaitReadsAWindowAgainAfterASlowChat(t *testing.T) {
 		t.Fatal(err)
 	}
 	server.socketPath = socket
-	const bridgeID = "0123456789abcdef0123456789abcdef"
-	chatSocket, err := acpSocketPath(bridgeID)
+	bridge, _ := newCancelTestBridge(t)
+	chatSocket, err := acpSocketPath(bridge.id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	server.windows = []*muxWindow{
-		{id: "@1", order: 1, nativeAcpBridgeID: bridgeID, lastActivity: time.Now()},
+		{id: "@1", order: 1, nativeAcpBridgeID: bridge.id, lastActivity: time.Now()},
 		{id: "@2", index: 1, order: 2, pty: &recordingPty{}, lastActivity: time.Now()},
 	}
 	server.handleWindowOutput("@2", []byte("ready"))
@@ -214,10 +216,16 @@ func TestOrchestratorWaitReadsAWindowAgainAfterASlowChat(t *testing.T) {
 	acpRequestTimeout = 5 * quiet
 	t.Cleanup(func() { acpRequestTimeout = requestTimeout })
 	var lists atomic.Int32
-	var slow atomic.Bool
+	var slow, readAgain atomic.Bool
 	serveOrchestratorRequests(t, server, func(request string) string {
-		if strings.Contains(request, `"type":"list_windows"`) && lists.Add(1) == 3 {
-			cancel()
+		switch {
+		case strings.Contains(request, `"type":"list_windows"`):
+			if lists.Add(1) == 3 {
+				cancel() // the result is that of the second look
+				<-t.Context().Done()
+			}
+		case strings.Contains(request, `"type":"read_window"`) && lists.Load() == 2:
+			readAgain.Store(true)
 		}
 		return request
 	})
@@ -233,20 +241,20 @@ func TestOrchestratorWaitReadsAWindowAgainAfterASlowChat(t *testing.T) {
 				return
 			}
 			go func() {
-				defer conn.Close()
-				// The first question of the second look. The client then checks
-				// that the chat still exists, over a connection of its own.
 				if lists.Load() == 2 && slow.CompareAndSwap(false, true) {
 					time.Sleep(quiet)
 					server.handleWindowOutput("@2", []byte("more"))
 				}
+				bridge.handleConnection(conn)
 			}()
 		}
 	}()
 
 	client := newOrchestratorClient(socket, "wait", "", "")
-	result := client.waitForWindowsInternal(ctx, "", []string{"@1", "@2"}, "any", "idle", "", quiet.Seconds(), 30, false, true, nil)
-	if !slow.Load() || lists.Load() != 3 || len(result.Windows) != 2 || result.Windows[1].Matched {
-		t.Fatalf("after %d looks (chat slow: %v), a window that just wrote is told as %+v", lists.Load(), slow.Load(), result)
+	result := client.waitForWindowsInternal(ctx, "", []string{"@1", "@2"}, "all", "idle", "", quiet.Seconds(), 30, false, true, nil)
+	if lists.Load() != 3 || !readAgain.Load() || len(result.Windows) != 2 ||
+		!result.Windows[0].Matched || result.Windows[1].Matched {
+		t.Fatalf("after %d looks (chat slow: %v, window read again: %v) = %+v, want only the chat idle",
+			lists.Load(), slow.Load(), readAgain.Load(), result)
 	}
 }

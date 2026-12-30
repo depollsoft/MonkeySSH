@@ -44,7 +44,7 @@ var (
 	orchestratorCallTimeout           = 15 * time.Second
 	orchestratorPasteDelay            = orchestratorPasteSubmitDelay
 	orchestratorWaitPoll              = orchestratorWaitPollInterval
-	orchestratorListMaxAge            = orchestratorWaitPollInterval
+	orchestratorListMaxAge            = 100 * time.Millisecond
 	orchestratorBootWaitMax           = orchestratorInitialPromptBootMax
 	orchestratorBootSettle            = orchestratorInitialPromptSettle
 	orchestratorShellSettle           = orchestratorShellPromptSettle
