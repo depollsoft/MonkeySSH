@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -482,6 +483,64 @@ void main() {
       });
     }
 
+    test('lost while a subagent went on is still there', () async {
+      final bridge = FakeReturningBridge();
+      await open(bridge);
+      bridge.losesPrompts = true;
+      await send(bridge);
+      await until(() => shown().last == 'Prompt 60');
+      bridge.goOnBeside();
+      await until(() => shown().last == 'Beside');
+      await leave();
+      bridge.addTurns(40, prompts: false);
+      await comeBack();
+      expect(bridge.hellos.last['lastAck'], greaterThan(0));
+      expect(shown(), containsAllInOrder(['Prompt 60', 'Beside', 'Answer 99']));
+    });
+
+    for (final found in [false, true]) {
+      test('lost while the turn that it steers went on is still there'
+          '${found ? ', also if the turn ran before' : ''}', () async {
+        final bridge = FakeReturningBridge();
+        await open(bridge);
+        await send(bridge);
+        bridge.work();
+        await until(() => shown().last == 'Tool 60');
+        if (found) {
+          await leave();
+          await comeBack();
+        }
+        bridge.losesPrompts = true;
+        await send(bridge);
+        await until(() => state().timeline.queuedPrompts.isNotEmpty);
+        final steer = state().timeline.queuedPrompts.single;
+        expect(
+          await manager.steerQueuedPrompt(key, steer.messageId!),
+          AcpSteeringOutcome.injected,
+        );
+        bridge.work();
+        await until(() => shown().last == 'Answer 60');
+        expect(shown(), contains('Prompt 61'));
+        await leave();
+        bridge
+          ..finish()
+          ..addTurns(40, prompts: false);
+        await comeBack();
+        expect(bridge.hellos.last['lastAck'], greaterThan(0));
+        expect(
+          shown(),
+          containsAllInOrder(['Prompt 61', 'Answer 60', 'Answer 100']),
+        );
+        expect(state().promptStatus, AcpPromptStatus.idle);
+
+        // That the agent does not answer it could be seen by now.
+        await leave();
+        bridge.addTurns(40);
+        await comeBack();
+        expectEnd(bridge);
+      });
+    }
+
     test('of another device is known to have arrived', () async {
       final bridge = FakeReturningBridge();
       await open(bridge);
@@ -670,6 +729,22 @@ void main() {
     await comeBack();
     expect(state().timeline.source, isNot(same(before.source)));
     expect(state().timeline.endOf, same(before.source));
+  });
+
+  test('what came with a gap is not all marked as unread', () async {
+    final bridge = FakeReturningBridge();
+    await open(bridge);
+    final before = state().timeline;
+    manager.setFollowsLatest(key, follows: false);
+    await leave();
+    bridge
+      ..addTurns(40)
+      ..forget();
+    await comeBack();
+    expect(bridge.hellos.last, containsPair('lastAck', 0));
+    expect(shown(), _turns(70, 100));
+    expect(state().timeline.source, isNot(same(before.source)));
+    expect(state().timeline.endOf, isNull);
   });
 
   test('tools and settings of the chat are kept', () async {

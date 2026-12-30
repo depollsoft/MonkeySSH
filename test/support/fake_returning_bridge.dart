@@ -102,6 +102,9 @@ class FakeReturningBridge {
   /// Whether the bridge lacks a part of the conversation.
   bool lossy = false;
 
+  /// The first output that the bridge still has.
+  int _retainedFrom = 1;
+
   /// Whether a prompt is lost on its way.
   bool losesPrompts = false;
 
@@ -245,6 +248,18 @@ class FakeReturningBridge {
     },
   });
 
+  /// Has a subagent of the last turn say something.
+  void goOnBeside() => _say([
+    {
+      'sessionUpdate': 'agent_message_chunk',
+      'content': {'type': 'text', 'text': 'Beside'},
+      '_meta': {'parentToolCallId': 'tool-${history.turns - 1}'},
+    },
+  ]);
+
+  /// Has the bridge drop all output but the newest.
+  void forget() => _retainedFrom = _published.length;
+
   /// Has another device answer the request [id].
   void answerElsewhere(String id) {
     pending.remove(id);
@@ -362,7 +377,13 @@ class FakeReturningBridge {
       });
     }
     _attaching = false;
-    final from = fresh ? published : last;
+    final gap = !fresh && last + 1 < _retainedFrom;
+    if (gap) channel.send({'type': 'overflow', 'retainedFrom': _retainedFrom});
+    final from = fresh
+        ? published
+        : gap
+        ? _retainedFrom - 1
+        : last;
     for (var sequence = from + 1; sequence <= _published.length; sequence++) {
       _send(sequence);
     }

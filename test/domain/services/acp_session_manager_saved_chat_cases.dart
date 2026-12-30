@@ -59,6 +59,9 @@ class _Bridge {
   /// The first output of the end that it sends if asked for a short one.
   int? recentFrom;
 
+  /// Whether it has lost a part of the conversation before that end.
+  bool lossy = false;
+
   /// Another device that has the input to itself.
   MonkeyMuxAcpLeaseHolder? holder;
   int turnsInFlight = 0;
@@ -296,7 +299,7 @@ class _Connector extends FakeAcpBridgeConnector {
           attachment.resumedFrom == 0 &&
           bridge.retainedFrom == 1 &&
           attachment.tailBytes == null,
-      leftEarlierMessages: (_) => attachment.tailBytes != null,
+      leftEarlierMessages: (_) => attachment.tailBytes != null && !bridge.lossy,
       setTailBytes: (bytes) => attachment.tailBytes = bytes,
       agentHasOpen: (_) => bridge.sessionOpen,
       replayedBytes: (_) => replayedBytes,
@@ -496,6 +499,34 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       await open();
       expect(host.attachments.single.resumedFrom, 5);
       expect(conversation(), ['agent: The end', 'agent: More']);
+    });
+
+    test('a copy that gave way to an end with a part missing before it gets '
+        'all once the turn is over', () async {
+      await saved();
+      bridge
+        ..says('Later', id: 'two')
+        ..says('The end', id: 'three')
+        ..recentFrom = 5
+        ..lossy = true
+        ..turnsInFlight = 1;
+      expect(await open(), isA<AcpSessionLaunchStarted>());
+      final attachment = host.attachments.single;
+      expect(attachment.tailBytes, 128 * 1024);
+      expect(attachment.wire.methods, isNot(contains('session/load')));
+      expect(state().promptStatus, AcpPromptStatus.streaming);
+      expect(conversation(), ['agent: The end']);
+
+      bridge.turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await pumpAcpEventLoop();
+      expect(attachment.wire.methods, contains('session/load'));
+      expect(state().promptStatus, AcpPromptStatus.idle);
+      expect(conversation(), [
+        'agent: Hello there',
+        'agent: Later',
+        'agent: The end',
+      ]);
     });
 
     test('a copy with a message that waits to be sent goes on', () async {

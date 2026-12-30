@@ -9775,12 +9775,19 @@ class _SessionController {
   /// Whether the user was at the newest messages when they last saw this chat.
   bool followsLatest = true;
 
+  /// Whether a message sent into a running turn had no answer when the
+  /// connection went. What the turn went on with says nothing of it.
+  bool _steerMayBeLost = false;
+
   /// Whether the end of the conversation is much less for [bridge] to send than
   /// all that this chat missed, and nothing here is lost with the copy that it
   /// takes the place of.
   bool _missedMuch(MonkeyMuxAcpBridgeMetadata bridge) {
     final recentFrom = bridge.recentFrom;
-    final last = _state.timeline.entries.lastOrNull;
+    // A subagent can go on after a message that the agent never got.
+    final last = _state.timeline.entries.lastWhereOrNull(
+      (entry) => acpTimelineEntryOwner(entry) == null,
+    );
     return recentFrom != null &&
         _lastAcknowledgedBridgeSequence > 0 &&
         _lastAcknowledgedBridgeSequence + 1 < recentFrom &&
@@ -9791,6 +9798,7 @@ class _SessionController {
         _awaitsNothing &&
         _state.v2BackgroundWork.isEmpty &&
         // Whether the agent ever got this device's own is not known.
+        !_steerMayBeLost &&
         !(last is AcpMessageEntry &&
             last.isLocalPrompt &&
             !_peerPromptMessageIds.containsValue(last.messageId));
@@ -9813,7 +9821,8 @@ class _SessionController {
     // Reserve the local message IDs, which the agent may still name.
     _timelineBuilder = AcpTimelineBuilder(
       clock: _clock,
-      endOf: _timelineBuilder,
+      // After a gap or a rewind, what is not here may never have been.
+      endOf: _beforeReopen!.historyGap ? null : _timelineBuilder,
     )..retainPendingPromptsFrom(_timelineBuilder, pendingMessageIds: const {});
     _lastAcknowledgedBridgeSequence = 0;
     _needsInitialHistory = true;
@@ -16795,6 +16804,7 @@ class _SessionController {
         _state.status == AcpConnectionStatus.detached;
     // A request that never started writing was not in flight.
     final detachedInFlight = sent && detached;
+    _steerMayBeLost |= sent && (seq > 1 || (turn?.detachedOrigin ?? false));
     if (detachedInFlight) {
       _diagnostics.info(
         'acp.session',
@@ -20202,6 +20212,7 @@ class _SessionController {
       if (_leavesSavedChat()) throw const _OutdatedCopyException();
       _savedChat = null;
       _tailFallsShort = false;
+      _steerMayBeLost = false;
       _setupStatus = null;
       if (cancelled?.call() == true ||
           (background != null &&
