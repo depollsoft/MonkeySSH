@@ -674,6 +674,23 @@ void main() {
       expect([for (final data in terminal.receivedImages) data.first], [1, 2]);
     });
 
+    test('are told apart by all of their data', () {
+      Uint8List solid(int channel) => Uint8List.fromList([
+            for (var i = 0; i < 128 * 128 * 4; i++) i % 4 == channel ? 255 : 0,
+          ]);
+      // The signature only sees the red of every fourth pixel.
+      expect(
+        terminalGraphicsSourceSignature(solid(1)),
+        terminalGraphicsSourceSignature(solid(2)),
+      );
+      final terminal = Terminal();
+      for (final channel in [1, 2, 1]) {
+        final data = base64.encode(solid(channel));
+        terminal.write('\x1b_Ga=t,i=7,f=32,s=128,v=128,q=2;$data\x1b\\');
+      }
+      expect(terminal.receivedImages, [solid(2), solid(1)]);
+    });
+
     test('are kept up to a limit', () {
       final terminal = Terminal();
       const side = 700;

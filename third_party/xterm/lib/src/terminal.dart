@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' show max, min;
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, listEquals;
 import 'package:xterm/src/base/observable.dart';
 import 'package:xterm/src/core/buffer/buffer.dart';
 import 'package:xterm/src/core/buffer/cell_offset.dart';
@@ -282,9 +282,10 @@ class Terminal
 
   /// The image data that programs sent last, newest last, for a terminal that
   /// takes over from this one ([heldImages]).
-  Iterable<Uint8List> get receivedImages => _receivedImages.values;
+  Iterable<Uint8List> get receivedImages =>
+      _receivedImages.map((image) => image.data);
 
-  final _receivedImages = <int, Uint8List>{};
+  final _receivedImages = <({int signature, Uint8List data})>[];
   int _receivedImageBytes = 0;
 
   /// How much image data [receivedImages] keeps. MonkeyMux sends no more than
@@ -294,15 +295,21 @@ class Terminal
   void _keepReceivedImage(Uint8List data) {
     // A small one is sent again as fast as its name.
     if (data.length < 4096 || data.length > receivedImagesLimitBytes) return;
-    // Two images that share the signature are rare, and one of them is kept.
+    // The signature samples the data, so different images can share it.
     final signature = terminalGraphicsSourceSignature(data);
-    final previous = _receivedImages.remove(signature);
-    _receivedImageBytes += data.length - (previous?.length ?? 0);
-    _receivedImages[signature] = data;
+    final same = _receivedImages.indexWhere(
+      (image) => image.signature == signature && listEquals(image.data, data),
+    );
+    if (same >= 0) _forgetReceivedImage(same);
+    _receivedImages.add((signature: signature, data: data));
+    _receivedImageBytes += data.length;
     while (_receivedImageBytes > receivedImagesLimitBytes) {
-      final oldest = _receivedImages.keys.first;
-      _receivedImageBytes -= _receivedImages.remove(oldest)!.length;
+      _forgetReceivedImage(0);
     }
+  }
+
+  void _forgetReceivedImage(int index) {
+    _receivedImageBytes -= _receivedImages.removeAt(index).data.length;
   }
 
   /// Image data from before a reconnect, by the name that MonkeyMux has been

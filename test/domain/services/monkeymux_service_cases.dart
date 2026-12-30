@@ -6,6 +6,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:dartssh2/dartssh2.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -389,6 +390,19 @@ exit 17
             unorderedEquals([1, 2, 3]),
           );
           expect(third.heldImages.keys, containsAll(second.heldImages.keys));
+
+          // One that came in full again counts once.
+          const limit = Terminal.receivedImagesLimitBytes;
+          final large = Uint8List(limit - 5000);
+          final fourth = Terminal()
+            ..heldImages.addAll({
+              '${sha256.convert(large)}'.substring(0, 24): large,
+              'other': image(5000, 4),
+            })
+            ..write(send(large));
+          final fifth = Terminal();
+          holdReceivedTerminalImages(from: fourth, to: fifth);
+          expect(fifth.heldImages.keys, fourth.heldImages.keys);
 
           final fresh = Terminal();
           holdReceivedTerminalImages(from: Terminal(), to: fresh);

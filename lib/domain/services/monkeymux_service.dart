@@ -126,18 +126,24 @@ void holdReceivedTerminalImages({
   required Terminal from,
   required Terminal to,
 }) {
+  final names = {
+    for (final MapEntry(key: name, value: data) in from.heldImages.entries)
+      data: name,
+  };
   var bytes = 0;
   // An image that was held and then used is in both.
   for (final data in {
     ...from.receivedImages.toList().reversed,
     ...from.heldImages.values,
   }) {
+    final name = names[data] ?? '${sha256.convert(data)}'.substring(0, 24);
+    if (to.heldImages.containsKey(name)) continue;
     bytes += data.length;
     if (bytes > Terminal.receivedImagesLimitBytes ||
         to.heldImages.length == _maxHeldTerminalImages) {
       return;
     }
-    to.heldImages['${sha256.convert(data)}'.substring(0, 24)] = data;
+    to.heldImages[name] = data;
   }
 }
 
