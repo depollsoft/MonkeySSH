@@ -2073,6 +2073,60 @@ void main() {
     expect(view().stopped, isFalse);
   });
 
+  test('stops asking for a page however often the prompts come', () async {
+    start(retryDelay: Duration.zero);
+    view();
+    await settle();
+    await open(20);
+    host.failsPages = true;
+    final before = host.requests.length;
+    final pages = host.pageRequests.length;
+    for (var i = 0; i < 10; i++) {
+      liveTurn();
+      view();
+      await settle();
+      reads('Prompt 20', nearStart: true);
+      await settle();
+    }
+    expect(host.pageRequests.length - pages, 4);
+    expect(host.requests.length - before, greaterThan(4));
+    expect(view().stopped, isTrue);
+  });
+
+  for (final anew in [false, true]) {
+    test('a page that comes after the last failure lets the chat go on, '
+        'unless it was built anew: $anew', () async {
+      start(retryDelay: Duration.zero);
+      view();
+      await settle();
+      await open(20);
+      final gate = host.gate = Completer<void>();
+      reads('Prompt 20', nearEnd: true);
+      await settle();
+      host.gate = null;
+      if (anew) {
+        live = host.live(turns: 5);
+        session = FakeHistoryHost.session(live.snapshot());
+        view();
+        await settle();
+      }
+      host.failsPages = true;
+      for (var i = 0; i < 4; i++) {
+        reads('Prompt 20', nearStart: true);
+        await settle();
+      }
+      expect(view().stopped, isTrue);
+
+      host.failsPages = false;
+      gate.complete();
+      await settle();
+      expect(view().stopped, anew);
+      reads('Prompt 20', nearStart: true);
+      await settle();
+      expect(rowsOf(view()), anew ? turns(20, 25) : turns(15, 30));
+    });
+  }
+
   test('asks at once when the connection is back', () async {
     start(retryDelay: const Duration(hours: 1));
     host.fails = true;

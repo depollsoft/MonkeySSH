@@ -178,10 +178,12 @@ class AcpChatHistory extends ChangeNotifier {
   Timer? _rest;
   var _failures = 0;
 
-  /// Failures in a row of requests that were made while the chat was connected.
-  var _failuresConnected = 0;
+  /// Failures in a row of each kind of request made while the chat was
+  /// connected. That the short list of prompts comes says nothing of a page.
+  final _failuresConnected = <String, int>{};
 
-  bool get _stopped => _failuresConnected >= _maxFailures;
+  bool get _stopped =>
+      _failuresConnected.values.any((count) => count >= _maxFailures);
 
   /// The last live entry when the host found none of them in the conversation.
   /// It is asked again once there are others.
@@ -257,7 +259,17 @@ class AcpChatHistory extends ChangeNotifier {
   void _resume() {
     _rest?.cancel();
     _resting = false;
-    _failures = _failuresConnected = 0;
+    _failures = 0;
+    _failuresConnected.clear();
+  }
+
+  /// Notes that the host answered a [request].
+  void _answered(String request) {
+    final stopped = _stopped;
+    _failures = 0;
+    _failuresConnected.remove(request);
+    // No timer ends the rest then.
+    if (stopped && !_stopped) _resting = false;
   }
 
   /// Loads [prompt] and shows it, with what follows it.
@@ -600,8 +612,8 @@ class AcpChatHistory extends ChangeNotifier {
       }
       return null;
     }
-    _failures = _failuresConnected = 0;
     if (_disposed || generation != _generation) return null;
+    _answered('index');
     if (_pages.isNotEmpty && _epoch != index.epoch) {
       _indexIsOld = true;
       await _keepPages(before: index.kept, epoch: index.epoch);
@@ -717,8 +729,8 @@ class AcpChatHistory extends ChangeNotifier {
       }
       return null;
     }
-    _failures = _failuresConnected = 0;
     if (_disposed || generation != _generation) return null;
+    _answered('page');
     if (page.stale || _index?.epoch != indexed) {
       // The conversation was rewound or replaced meanwhile.
       if (page.stale) _indexIsOld = true;
@@ -1467,7 +1479,9 @@ class AcpChatHistory extends ChangeNotifier {
     );
     _resting = true;
     _rest?.cancel();
-    if (connected) _failuresConnected++;
+    if (connected) {
+      _failuresConnected[request] = (_failuresConnected[request] ?? 0) + 1;
+    }
     if (_stopped) return _changed();
     _rest = Timer(retryDelay * (1 << math.min(_failures++, 5)), () {
       _resting = false;
