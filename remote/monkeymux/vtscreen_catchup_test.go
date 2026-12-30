@@ -396,10 +396,12 @@ func TestReachesNoticesAWrongCatchUp(t *testing.T) {
 }
 
 // What a barrier changed is known afterwards, so a change back is not lost.
+// Nor is a name that the program gave before, for an attach set another one.
 func TestCatchUpAfterABarrier(t *testing.T) {
 	longName := "\x1b]0;" + strings.Repeat("a", 600) + "\x07"
 	for name, c := range map[string]struct{ before, after, want string }{
 		"a name longer than is kept": {"\x1b]0;idle\x07" + longName, "\x1b]0;idle\x07", "\x1b]2;idle\x07\x1b]1;idle\x07"},
+		"a name that is cleared":     {"\x1b]0;\x07", "\x1b]0;\x07", "\x1b]2;\x07\x1b]1;\x07"},
 		"a cursor shown by RIS":      {"\x1b[?25l\x1bc", "\x1b[?25l", "\x1b[?25l"},
 		"a cursor shown by DECSTR":   {"\x1b[?25l\x1b[!p", "\x1b[?25l", "\x1b[?25l"},
 		"a block ended by RIS":       {"\x1b[?2026h\x1bc", "notes\r", "notes"},

@@ -33,8 +33,11 @@ type vtTrail struct {
 	// pushed counts the lines that entered the scrollback, clears how often
 	// it was emptied, and clearedAt is pushed when that last happened.
 	pushed, clears, clearedAt int64
-	// title and icon are the names last set (OSC 0, 1 and 2).
-	title, icon []byte
+	// title and icon are the names last set (OSC 0, 1 and 2), titles and icons
+	// how often that was. An attach gives the window a name of its own, so the
+	// same one again still counts.
+	title, icon   []byte
+	titles, icons int64
 	// cursor is the last DEC private mode 25 change: 'h', 'l' or 0 for none.
 	cursor byte
 	// syncOpen is DEC private mode 2026.
@@ -75,14 +78,14 @@ func (s *terminalScreen) noteOSC(payload []byte) {
 	whole := len(payload) < vtSemanticOSCLimit
 	switch {
 	case isTitleOSC(payload):
-		// What is kept of a longer one still differs from every whole name, so
-		// the next one is set again.
-		name := payload[2:]
-		if payload[0] != '1' && !bytes.Equal(t.title, name) {
-			t.title = bytes.Clone(name)
+		name := bytes.Clone(payload[2:])
+		if payload[0] != '1' {
+			t.title = name
+			t.titles++
 		}
-		if payload[0] != '2' && !bytes.Equal(t.icon, name) {
-			t.icon = bytes.Clone(name)
+		if payload[0] != '2' {
+			t.icon = name
+			t.icons++
 		}
 		if !whole {
 			t.barriers++
@@ -618,11 +621,12 @@ func (s *terminalScreen) CatchUp(mark *vtMark) (out []byte, ok bool) {
 		out = append(out, s.trail.cursor)
 	}
 	for _, name := range []struct {
-		kind        string
-		now, before []byte
-	}{{"2", s.trail.title, mark.shown.trail.title}, {"1", s.trail.icon, mark.shown.trail.icon}} {
-		if !bytes.Equal(name.now, name.before) {
-			out = append(append(append(out, "\x1b]"+name.kind+";"...), name.now...), 0x07)
+		kind string
+		text []byte
+		set  bool
+	}{{"2", s.trail.title, s.trail.titles != mark.shown.trail.titles}, {"1", s.trail.icon, s.trail.icons != mark.shown.trail.icons}} {
+		if name.set {
+			out = append(append(append(out, "\x1b]"+name.kind+";"...), name.text...), 0x07)
 		}
 	}
 	return append(out, terminalSynchronizedOutputEnd...), true
