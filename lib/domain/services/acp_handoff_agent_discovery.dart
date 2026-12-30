@@ -131,6 +131,9 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
           [launch.executable, ...launch.arguments],
           isWindows: session.remoteIsWindows,
           providerId: provider.id,
+          environment: startInYoloMode
+              ? provider.tool.yoloEnvironment
+              : const <String, String>{},
         );
         String? safeCommand;
         if (startInYoloMode) {

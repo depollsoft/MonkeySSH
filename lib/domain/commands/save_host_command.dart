@@ -26,6 +26,7 @@ class SaveHostInput {
     required this.autoConnectRequiresConfirmation,
     required this.isFavorite,
     this.autoForwardPorts = false,
+    this.connectOnLaunch = false,
     this.password,
     this.tags,
     this.keyId,
@@ -112,6 +113,9 @@ class SaveHostInput {
 
   /// Whether remote TCP listeners should be forwarded automatically.
   final bool autoForwardPorts;
+
+  /// Whether the app connects to this host by itself when it opens.
+  final bool connectOnLaunch;
 
   /// Optional custom prefix for this host's `.localhost` proxy domain.
   final String? portProxyName;
@@ -246,6 +250,7 @@ class SaveHostCommand {
           tmuxExtraFlags: drift.Value(input.tmuxExtraFlags),
           remoteMuxBackend: drift.Value(input.remoteMuxBackend?.storageValue),
           autoForwardPorts: input.autoForwardPorts,
+          connectOnLaunch: input.connectOnLaunch,
           portProxyName: drift.Value(input.portProxyName),
           isFavorite: input.isFavorite,
           notifyAgentAttention: input.notificationPrefs.agentAttention,
@@ -291,6 +296,7 @@ class SaveHostCommand {
           tmuxExtraFlags: drift.Value(input.tmuxExtraFlags),
           remoteMuxBackend: drift.Value(input.remoteMuxBackend?.storageValue),
           autoForwardPorts: drift.Value(input.autoForwardPorts),
+          connectOnLaunch: drift.Value(input.connectOnLaunch),
           portProxyName: drift.Value(input.portProxyName),
           isFavorite: drift.Value(input.isFavorite),
           notifyAgentAttention: drift.Value(

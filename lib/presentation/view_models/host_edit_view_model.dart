@@ -155,6 +155,7 @@ typedef HostEditDraft = ({
   bool disableAgentTmuxStatusBar,
   bool startClisInYoloMode,
   bool autoForwardPorts,
+  bool connectOnLaunch,
   HostNotificationPrefs notificationPrefs,
   HostAgentFeatures agentFeatures,
 });
@@ -648,6 +649,7 @@ class HostEditViewModel extends Notifier<HostEditState> {
       tmuxExtraFlags: normalizedTmuxExtraFlags,
       remoteMuxBackend: normalizedRemoteMuxBackend,
       autoForwardPorts: draft.autoForwardPorts,
+      connectOnLaunch: draft.connectOnLaunch,
       portProxyName: portProxyName,
       isFavorite: draft.isFavorite,
       notificationPrefs: draft.notificationPrefs,

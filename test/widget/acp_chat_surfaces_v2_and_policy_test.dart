@@ -206,6 +206,77 @@ void main() {
         ]);
       });
 
+      test('buildAcpQuickSelectors surfaces Read-only cap even with provider '
+          'permission select or toggle', () async {
+        final configCalls = <(String, Object)>[];
+        const selectOpt = AcpSelectConfigOption(
+          id: 'approval_policy',
+          name: 'Approval',
+          category: 'permissions',
+          currentValue: 'ask',
+          options: [
+            AcpConfigValue(value: 'ask', name: 'Ask'),
+            AcpConfigValue(value: 'yolo', name: 'YOLO'),
+          ],
+        );
+        final selectSelectors = buildAcpQuickSelectors(
+          fakeAcpSession(configOptions: const [selectOpt])
+              .copyWith(permissionPolicy: AcpPermissionPolicy.readOnly),
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          setConfigOption: (id, value) async => configCalls.add((id, value)),
+          setModel: (_) async {},
+          setMode: (_) async {},
+        );
+        final selectPerm = selectSelectors.singleWhere(
+          (s) => s.label == 'Permission',
+        );
+        expect(
+          selectPerm.choices
+              .firstWhere((c) => c.value == selectPerm.currentValue)
+              .label,
+          'Read-only',
+        );
+        expect(selectPerm.choices.map((c) => c.label), [
+          'Read-only',
+          'Ask',
+          'YOLO',
+        ]);
+        await selectPerm.onSelected('ask');
+        expect(configCalls, [('approval_policy', 'ask')]);
+
+        configCalls.clear();
+        const toggleOpt = AcpBooleanConfigOption(
+          id: 'yolo',
+          name: 'YOLO',
+          category: 'permissions',
+          currentValue: false,
+        );
+        final toggleSelectors = buildAcpQuickSelectors(
+          fakeAcpSession(configOptions: const [toggleOpt])
+              .copyWith(permissionPolicy: AcpPermissionPolicy.readOnly),
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          setConfigOption: (id, value) async => configCalls.add((id, value)),
+          setModel: (_) async {},
+          setMode: (_) async {},
+        );
+        final togglePerm = toggleSelectors.singleWhere(
+          (s) => s.label == 'Permission',
+        );
+        expect(
+          togglePerm.choices
+              .firstWhere((c) => c.value == togglePerm.currentValue)
+              .label,
+          'Read-only',
+        );
+        expect(togglePerm.choices.map((c) => c.label), [
+          'Read-only',
+          'Ask',
+          'YOLO',
+        ]);
+        await togglePerm.onSelected('false');
+        expect(configCalls, [('yolo', false)]);
+      });
+
       test('buildAcpQuickSelectors marks a choice the agent applies after the '
           'running turn', () {
         const model = AcpSelectConfigOption(
@@ -448,6 +519,58 @@ void main() {
             activeManager.handOffPendingContexts.single?.note,
             contains('Existing message'),
           );
+
+          // 3. Parent with provider-side YOLO permission option (while local
+          // permissionPolicy is ask) hands off with AcpPermissionPolicy.yolo.
+          final providerYoloManager = _HandoffPolicyManager(
+            sessions: [
+              fakeAcpSession(
+                capabilities: const AcpAgentCapabilities(loadSession: true),
+                configOptions: const [
+                  ...modelOptions,
+                  AcpSelectConfigOption(
+                    id: 'approval_policy',
+                    name: 'Approval',
+                    category: 'permissions',
+                    currentValue: 'yolo',
+                    options: [
+                      AcpConfigValue(value: 'ask', name: 'Ask'),
+                      AcpConfigValue(value: 'yolo', name: 'YOLO'),
+                    ],
+                  ),
+                ],
+              ).copyWith(permissionPolicy: AcpPermissionPolicy.ask),
+            ],
+          )..handOffResults.add(AcpSessionLaunchStarted(takenKey));
+          addTearDown(providerYoloManager.dispose);
+
+          await tester.pumpWidget(
+            _wrapChat(
+              providerYoloManager,
+              embedded: true,
+              onSessionChanged: (_) {},
+              extraOverrides: [
+                acpHandoffServiceProvider.overrideWithValue(
+                  AcpHandoffService(
+                    manager: providerYoloManager,
+                    agents: const _FixedHandoffAgents(handoffAgents),
+                    isEnabledForHost: (_) => true,
+                  ),
+                ),
+              ],
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.byType(TextField));
+          await tester.pumpAndSettle();
+          await tester.tap(findTooltip('Change model'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Codex'));
+          await tester.pumpAndSettle();
+
+          expect(providerYoloManager.handOffPermissionPolicies, [
+            AcpPermissionPolicy.yolo,
+          ]);
         },
       );
     },

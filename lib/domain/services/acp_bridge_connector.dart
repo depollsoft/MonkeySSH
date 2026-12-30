@@ -491,11 +491,14 @@ final class MonkeyMuxAcpBridgeConnector
   ///
   /// [sessionResolver] resolves the active [SshSession] for a saved host. It
   /// is invoked lazily so a bridge attachment can transparently reconnect
-  /// through a freshly re-established SSH session.
+  /// through a freshly re-established SSH session. [bridgeSessionResolver]
+  /// may pick a better connection for attaching to one bridge.
   MonkeyMuxAcpBridgeConnector({
     required MonkeyMuxAcpBridgeService bridgeService,
     required Future<SshSession> Function(int hostId) sessionResolver,
     Future<SshSession> Function(int connectionId)? connectionSessionResolver,
+    Future<SshSession> Function(int hostId, String bridgeId)?
+    bridgeSessionResolver,
     MonkeyMuxService? monkeyMux,
     Future<HostAgentFeatures> Function(int hostId)? agentFeaturesReader,
     HostOrchestratorPolicyCoordinator? orchestratorPolicyCoordinator,
@@ -505,6 +508,7 @@ final class MonkeyMuxAcpBridgeConnector
        _monkeyMux = monkeyMux,
        _sessionResolver = sessionResolver,
        _connectionSessionResolver = connectionSessionResolver,
+       _bridgeSessionResolver = bridgeSessionResolver,
        _agentFeaturesReader = agentFeaturesReader,
        _orchestratorPolicyCoordinator = orchestratorPolicyCoordinator;
 
@@ -513,6 +517,8 @@ final class MonkeyMuxAcpBridgeConnector
   final Future<SshSession> Function(int hostId) _sessionResolver;
   final Future<SshSession> Function(int connectionId)?
   _connectionSessionResolver;
+  final Future<SshSession> Function(int hostId, String bridgeId)?
+  _bridgeSessionResolver;
   final Future<HostAgentFeatures> Function(int hostId)? _agentFeaturesReader;
   final HostOrchestratorPolicyCoordinator? _orchestratorPolicyCoordinator;
 
@@ -944,7 +950,9 @@ final class MonkeyMuxAcpBridgeConnector
   }) {
     // A replacement local attachment continues the same logical replay cursor.
     final transport = _bridgeService.connect(
-      sessionProvider: () => _sessionResolver(hostId),
+      sessionProvider: () =>
+          _bridgeSessionResolver?.call(hostId, bridgeId) ??
+          _sessionResolver(hostId),
       bridgeId: bridgeId,
       providerId: providerId,
       orchestratorMcpHandshake: _orchestratorHandshakeAcquirer(hostId),

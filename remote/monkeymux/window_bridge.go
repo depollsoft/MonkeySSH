@@ -210,6 +210,7 @@ func (s *muxServer) promoteWindowToAcp(
 		func(bridge *acpBridge) {
 			acpBridgeForChat(targetAcpSessionID)(bridge)
 			bridge.setOrchestratorContext(muxSession, muxSocket, "")
+			applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode, request.ReadOnlyAutoApproveReads)
 			if disableChildOrchestrator {
 				bridge.setDisableChildOrchestratorMcp(true)
 			}
@@ -238,6 +239,7 @@ func (s *muxServer) promoteWindowToAcp(
 		nativeAcpPreviousBridgeIDs: window.nativeAcpPreviousBridgeIDs,
 		nativeAcpProviderID:        request.ProviderID,
 		nativeAcpDefaultStore:      request.NativeAcpDefaultStore,
+		linkedArtifacts:            rebindWindowLinkedArtifactsSession(cliState.LinkedArtifacts, targetAcpSessionID),
 		replaceOrder:               oldOrder,
 		activateOnlyIfNoActive:     true,
 	}
@@ -460,6 +462,10 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	}
 	oldOrder := s.windowOrderLocked(window)
 	wasActive := s.activeID == window.id
+	var oldLinkedArtifacts []windowLinkedArtifact
+	if windowNativeSessionID == "" || sessionID == windowNativeSessionID {
+		oldLinkedArtifacts = rebindWindowLinkedArtifactsSession(window.linkedArtifacts, "")
+	}
 	oldProc := window.proc
 	oldPty := window.pty
 	s.retireWindowLocked(window)
@@ -499,6 +505,7 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 		AgentSessionID:             sessionID,
 		AgentSessionIdentityExact:  true,
 		OrchestratorMcpDisabled:    oldOrchestratorMcpDisable,
+		LinkedArtifacts:            oldLinkedArtifacts,
 	}
 	return s.resumeCliInSlot(state, oldOrder, wasActive, request.StartInYoloMode)
 }

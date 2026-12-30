@@ -1497,12 +1497,12 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         final owner = _session(connectionId: 11, hostId: 1)
           ..remoteMuxSessionName = 'b';
         final location = Uri.parse(
-          await resolveWaitingOnYouLocation(
+          (await resolveWaitingOnYouLocation(
             untracked(),
             sessions: [polled, owner],
             listWindows: (session, workspace) async =>
                 workspace == 'b' ? [_nativeWindow('bridge-1')] : const [],
-          ),
+          ))!,
         );
         expect(location.path, '/terminal/1');
         expect(location.queryParameters, {
@@ -1519,14 +1519,14 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         'falls back to the host terminal route when no window hosts the bridge',
         () async {
           final location = Uri.parse(
-            await resolveWaitingOnYouLocation(
+            (await resolveWaitingOnYouLocation(
               untracked(),
               sessions: [
                 _session(connectionId: 10, hostId: 1)
                   ..remoteMuxSessionName = 'a',
               ],
               listWindows: (session, workspace) async => const [],
-            ),
+            ))!,
           );
           expect(location.path, '/terminal/1');
           expect(location.queryParameters, {
@@ -1534,6 +1534,29 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             'b': 'bridge-1',
             's': 'session-1',
           });
+        },
+      );
+
+      test(
+        'a workspace switch while another lookup is pending cancels the route',
+        () async {
+          final first = _session(connectionId: 10, hostId: 1);
+          final owner = _session(
+            connectionId: 11,
+            hostId: 1,
+            workspace: 'side',
+          );
+          final gate = Completer<List<TmuxWindow>>();
+          final location = resolveWaitingOnYouLocation(
+            untracked(),
+            sessions: [first, owner],
+            listWindows: (session, workspace) async =>
+                session == first ? gate.future : [_nativeWindow('bridge-1')],
+          );
+          await pumpEventQueue();
+          owner.remoteMuxSessionName = 'main';
+          gate.complete([]);
+          expect(await location, isNull);
         },
       );
 
@@ -1551,7 +1574,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         final owner = _session(connectionId: 11, hostId: 1)
           ..remoteMuxSessionName = 'b';
         final location = Uri.parse(
-          await resolveWaitingOnYouLocation(
+          (await resolveWaitingOnYouLocation(
             item,
             sessions: [polled, owner],
             listWindows: (session, workspace) async => workspace == 'b'
@@ -1566,7 +1589,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                     ),
                   ]
                 : const [],
-          ),
+          ))!,
         );
         expect(location.path, '/terminal/1');
         expect(location.queryParameters, {
