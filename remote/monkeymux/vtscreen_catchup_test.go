@@ -498,6 +498,7 @@ func TestCatchUpRefusesWhatItCannotCarry(t *testing.T) {
 		"a hyperlink open at the second cut": {"", link + "notes\x1b[0m"},
 		"a hyperlink that scrolls off":       {"", link + "notes\x1b]8;;\x07" + strings.Repeat("\r\n", 30) + last},
 		"one that begins in the scrollback":  {"\x1b[5;1H" + link + strings.Repeat("a", 25) + "\x1b]8;;\x07\r\n\n\n\n\x1b[0m", "\x1b[1;1Hnotes" + last},
+		"one that ends below its first row":  {"\x1b[5;1H" + link + strings.Repeat("a", 45) + "\x1b]8;;\x07\r\n\n\n\x1b[0m", "\x1b[2;1Hnotes" + last},
 		"a title longer than is kept":        {"", "\x1b]0;" + strings.Repeat("a", 600) + "\x07"},
 		"an address longer than is kept":     {"", "\x1b]8;;https://example.com/" + strings.Repeat("a", 600) + "\x07notes\x1b]8;;\x07" + last},
 		"an address before many others":      {"", link + "notes\x1b]8;;\x07" + strings.Repeat("\x1b[2;1H\x1b]8;;https://example.com/2\x07x\x1b]8;;\x07", vtLinksKept) + last},

@@ -407,7 +407,9 @@ func (s *terminalScreen) ScrolledSince(mark *vtMark) int {
 // what does not fit on the screen is printed below its last row, which
 // scrolls the terminal as the program did and leaves its scrollback whole.
 func (s *terminalScreen) CatchUp(mark *vtMark) (out []byte, ok bool) {
-	if !s.Follows(mark) || !s.Paintable() {
+	if !s.Follows(mark) || !s.Paintable() ||
+		// The app drops a hyperlink with the cell that it ends in, up there too.
+		mark.shown.links.above && !s.altActive {
 		return nil, false
 	}
 	g, height := s.grid(), s.height
@@ -459,9 +461,6 @@ func (s *terminalScreen) CatchUp(mark *vtMark) (out []byte, ok bool) {
 			}
 			switch {
 			case shown.prompt != vtPromptNone || i == 0 && line.wrapped && !shown.wrapped:
-				return nil, false
-			case i == 0 && mark.shown.links.above && !s.altActive:
-				// The app would drop it, up there too.
 				return nil, false
 			case line.wrapped && !shown.wrapped:
 				out = appendVTCursorPosition(out, i-1, 0)
