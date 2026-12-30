@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.368"
+	monkeyMuxVersion                  = "0.1.381"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -760,6 +760,8 @@ type controlMessage struct {
 	Submit        bool   `json:"submit,omitempty"`
 	SubmitDelayMs int    `json:"submitDelayMs,omitempty"`
 	WindowToken   string `json:"windowToken,omitempty"`
+	// WrittenBytes asks list_windows for windowSnapshot.WrittenBytes.
+	WrittenBytes bool `json:"writtenBytes,omitempty"`
 	// Orchestrator marks requests sent by `monkeymux mcp`; OrchestratorMcp
 	// explicitly turns workspace orchestrator MCP on or off host-wide;
 	// WindowOrchestratorMcp opts a single spawned native ACP window out of
@@ -914,6 +916,10 @@ type windowSnapshot struct {
 	// LinkedArtifacts holds durable external artifacts (such as pull requests)
 	// reported for this window via MonkeyMux MCP.
 	LinkedArtifacts []windowLinkedArtifact `json:"linkedArtifacts,omitempty"`
+	// WrittenBytes is what read_window reports for the window, for clients
+	// that asked for it. Absent for a window whose screen was never read or
+	// written, which read_window builds first.
+	WrittenBytes *int64 `json:"writtenBytes,omitempty"`
 }
 
 type terminalProgressSnapshot struct {
@@ -10079,6 +10085,9 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			}
 			s.mu.Lock()
 			windows := s.snapshotsLocked()
+			if request.WrittenBytes {
+				s.addWrittenBytesLocked(windows)
+			}
 			serverID := s.serverIDLocked()
 			rev := s.orderRevisionLocked()
 			stateRev := s.stateRevisionLocked()
@@ -11414,6 +11423,15 @@ func (s *muxServer) snapshotsLocked() []windowSnapshot {
 		windows = append(windows, s.snapshotLocked(window))
 	}
 	return windows
+}
+
+func (s *muxServer) addWrittenBytesLocked(snapshots []windowSnapshot) {
+	for i := range snapshots {
+		if window := s.windowByIDLocked(snapshots[i].ID); window != nil && window.screen != nil {
+			written := window.screen.Written()
+			snapshots[i].WrittenBytes = &written
+		}
+	}
 }
 
 func (s *muxServer) restoreSnapshot() *serverRestore {

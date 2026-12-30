@@ -467,7 +467,7 @@ func (c *orchestratorClient) fetchWindowsAtSocket(
 	sessionName string,
 	socket string,
 ) (session string, windows []windowSnapshot, callerWindowID string, err error) {
-	req := controlMessage{Type: "list_windows"}
+	req := controlMessage{Type: "list_windows", WrittenBytes: true}
 	// Only send WindowToken when querying the caller's own workspace.
 	if c.isHomeSession(requestedSession) {
 		req.WindowToken = c.windowToken
@@ -3577,6 +3577,9 @@ func (c *orchestratorClient) waitForWindowsInternal(
 			return written, text, acpInfo, readErr == nil || acpBridgeConfirmedGone(snap.NativeAcpBridgeID, readErr)
 		}
 		needText := condition == "pattern"
+		if !needText && snap.WrittenBytes != nil {
+			return *snap.WrittenBytes, "", nil, true
+		}
 		lines := 1
 		if needText {
 			lines = 200
