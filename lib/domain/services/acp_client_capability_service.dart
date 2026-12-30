@@ -600,12 +600,17 @@ final class AcpPendingRequestRegistry {
     return pending;
   }
 
-  void _rebind(AcpJsonRpcConnection connection) {
+  /// Ties what waits to [connection], and returns what was not yet.
+  List<AcpPendingClientRequest> _rebind(AcpJsonRpcConnection connection) {
+    final rebound = <AcpPendingClientRequest>[];
     for (final pending in _requests.values) {
       if (pending.request.isAnswered) continue;
-      pending.request =
-          connection.adoptInboundRequest(pending.request) ?? pending.request;
+      final request = connection.adoptInboundRequest(pending.request);
+      if (request == null) continue;
+      pending.request = request;
+      rebound.add(pending);
     }
+    return rebound;
   }
 
   /// The pending request whose [AcpPendingClientRequest.decisionKey] is
@@ -1214,7 +1219,12 @@ final class AcpClientCapabilityService {
   /// that were settled meanwhile are gone from the registry then, and those
   /// it did send again have their new channel already.
   void takeOverWaitingRequests() {
-    if (_attachedClient case final client?) registry._rebind(client.connection);
+    final client = _attachedClient;
+    if (client == null) return;
+    registry
+        ._rebind(client.connection)
+        .whereType<AcpPendingElicitation>()
+        .forEach(_cancelIfUnpresented);
   }
 
   /// Attaches to [client] and initializes it with exactly these capabilities,
@@ -1245,7 +1255,7 @@ final class AcpClientCapabilityService {
     await _updatesSubscription?.cancel();
     _updatesSubscription = null;
     // A retained request-scoped elicitation restarts its no-viewer deadline
-    // when the bridge replays it after reconnect.
+    // when the next connection takes it over or the bridge replays it.
     for (final timer in _unpresentedElicitationTimers.values) {
       timer.cancel();
     }

@@ -234,7 +234,7 @@ final class AcpJsonRpcServerRequest {
     if (_cancelledByPeer) return Future<void>.value();
     if (isStranded) return Future<void>.error(_closedException);
     _markAnswered();
-    return _respond(result);
+    return _unlessClosed(_respond(result));
   }
 
   /// Responds with a JSON-RPC error exactly once. See [respond].
@@ -242,7 +242,7 @@ final class AcpJsonRpcServerRequest {
     if (_cancelledByPeer) return Future<void>.value();
     if (isStranded) return Future<void>.error(_closedException);
     _markAnswered();
-    return _respondError(code, message, data);
+    return _unlessClosed(_respondError(code, message, data));
   }
 
   /// Answers with `-32800` because this side abandoned the request.
@@ -269,6 +269,18 @@ final class AcpJsonRpcServerRequest {
   }
 
   static const _closedException = AcpConnectionClosedException();
+
+  /// Takes the answer back when the connection closed while it [waited] behind
+  /// other output, so that none of it went out.
+  Future<void> _unlessClosed(Future<void> waited) => waited.onError<Object>(
+    (_, stack) {
+      _answered = false;
+      Error.throwWithStackTrace(_closedException, stack);
+    },
+    test: (error) =>
+        error is AcpConnectionClosedException ||
+        error is AcpTransportClosedException,
+  );
 
   void _markAnswered() {
     if (_answered) throw StateError('JSON-RPC request was already answered');

@@ -406,6 +406,71 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         });
       }
 
+      group('a write whose connection is lost', () {
+        const path = '/workspace/a.txt';
+        late Completer<void> gate;
+        late Future<void> outcome;
+
+        /// Approves a write, and closes the connection while [step] of it runs.
+        Future<void> loseDuring(void Function(Future<void> gate) step) async {
+          transport.sendRequest('write-1', 'fs/write_text_file', {
+            'sessionId': 'session-1',
+            'path': path,
+            'content': 'edited',
+          });
+          await _settle();
+          gate = Completer<void>();
+          step(gate.future);
+          outcome = expectLater(
+            service.approveWrite('s:write-1'),
+            throwsA(isA<AcpConnectionClosedException>()),
+          );
+          await _settle();
+          await service.detach();
+          await client.close();
+          gate.complete();
+          await outcome;
+          expect(registry.requests, hasLength(1));
+          // Nor is the host asked for anything until the return.
+          files.canonicalizeGate = Future<void>.error(StateError('no host'))
+            ..ignore();
+          await expectLater(
+            service.approveWrite('s:write-1'),
+            throwsA(isA<AcpConnectionClosedException>()),
+          );
+          files.canonicalizeGate = null;
+          transport = _ServerTransport();
+          client = AcpClient(AcpJsonRpcConnection(transport: transport));
+          service
+            ..attach(client)
+            ..takeOverWaitingRequests();
+        }
+
+        test('while its path is checked is made after the return', () async {
+          await loseDuring((gate) => files.canonicalizeGate = gate);
+          expect(files.writePaths, isEmpty);
+          await service.approveWrite('s:write-1');
+          expect(files.writePaths, [path]);
+          expect(transport.responseFor('write-1'), isNot(contains('error')));
+        });
+
+        for (final approved in [true, false]) {
+          test('while the file is written is made once and reported, '
+              'approved again: $approved', () async {
+            await loseDuring((gate) => files.writeGate = gate);
+            // Someone else edits it before the user answers again.
+            files.files[path] = Uint8List(1);
+            await (approved
+                ? service.approveWrite('s:write-1')
+                : service.rejectWrite('s:write-1'));
+            expect(files.writePaths, [path]);
+            expect(files.files[path], hasLength(1));
+            expect(transport.responseFor('write-1'), isNot(contains('error')));
+            expect(registry.requests, isEmpty);
+          });
+        }
+      });
+
       test(
         'exact write replay at capacity preserves identity and byte budget',
         () async {

@@ -11,6 +11,9 @@ final class _Transport implements AcpTransport {
   final _incoming = StreamController<List<int>>();
   final messages = <Map<String, Object?>>[];
 
+  /// Holds back what is written.
+  Future<void>? gate;
+
   @override
   Stream<List<int>> get incoming => _incoming.stream;
 
@@ -41,6 +44,7 @@ final class _Transport implements AcpTransport {
 
   @override
   Future<void> write(List<int> bytes) async {
+    await gate;
     messages.add(
       (jsonDecode(utf8.decode(bytes).trim()) as Map).cast<String, Object?>(),
     );
@@ -184,6 +188,31 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
           throwsA(isA<AcpConnectionClosedException>()),
         );
         expect(before.isAnswered, isFalse);
+      });
+
+      test('stays unanswered when the connection closes while the answer '
+          'waits behind other output', () async {
+        final gate = Completer<void>();
+        transport
+          ..gate = gate.future
+          ..sendRequest(8, 'session/request_permission');
+        await _settle();
+        final request = reported.single;
+        final before = connection.notify('session/cancel');
+        final answer = expectLater(
+          request.respond('yes'),
+          throwsA(isA<AcpConnectionClosedException>()),
+        );
+        expect(request.isAnswered, isTrue);
+        expect(() => request.respond('no'), throwsStateError);
+        await _settle();
+        unawaited(connection.close());
+        gate.complete();
+        await before;
+        await answer;
+        expect(transport.responsesFor(8), isEmpty);
+        expect(request.isAnswered, isFalse);
+        expect(request.isStranded, isTrue);
       });
 
       test('is answered on the next connection, once', () async {

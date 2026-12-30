@@ -550,6 +550,37 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
         });
       });
 
+      test('cancels as well when the next connection took it over', () async {
+        transport.sendRequest(
+          'scoped',
+          'elicitation/create',
+          {..._urlParams, 'requestId': 3}..remove('sessionId'),
+        );
+        await _settle();
+        await service.detach();
+        await client.close();
+        fakeAsync((async) {
+          final nextTransport = _Transport();
+          final nextClient = AcpClient(
+            AcpJsonRpcConnection(transport: nextTransport),
+          );
+          service
+            ..attach(nextClient)
+            ..takeOverWaitingRequests();
+          async.elapse(const Duration(seconds: 9));
+          expect(registry.requests, hasLength(1));
+          // The chat asks for what it missed more than once.
+          service.takeOverWaitingRequests();
+          async.elapse(const Duration(seconds: 2));
+          expect(registry.requests, isEmpty);
+          expect(nextTransport.responseFor('scoped')!['result'], {
+            'action': 'cancel',
+          });
+          unawaited(nextClient.close());
+          async.flushMicrotasks();
+        });
+      });
+
       test('stays pending while a session view mirrors the registry', () {
         fakeAsync((async) {
           final transport = _Transport();

@@ -114,15 +114,28 @@ final class AcpPendingFileWrite extends AcpPendingClientRequest {
   /// UTF-8 text to write. This is intentionally never logged.
   final String content;
 
+  /// Whether the file was written, though the agent may not know it yet.
+  bool _written = false;
+
   /// Completes this write after user approval.
+  ///
+  /// When the connection closes before the agent hears of it, this can be
+  /// approved again, and the file is not written a second time.
   Future<void> approve(Future<void> Function() write) async {
-    await write();
+    if (!_written) {
+      if (request.isStranded) throw const AcpConnectionClosedException();
+      await write();
+      _written = true;
+    }
     await request.respond();
   }
 
   /// Refuses this write without exposing the target path or content.
-  Future<void> reject() =>
-      request.respondError(-32001, 'File write was not approved');
+  ///
+  /// A file that was written already is reported as written.
+  Future<void> reject() => _written
+      ? request.respond()
+      : request.respondError(-32001, 'File write was not approved');
 }
 
 /// A pending `elicitation/create` request awaiting the user.
