@@ -1352,6 +1352,8 @@ final class AcpClientCapabilityService {
       throw StateError('Write approval already in progress');
     }
     try {
+      // Only the answer is missing, whatever has become of the path since.
+      if (pending.isWritten) return await pending.approve(() async {});
       if (permissionPolicyForSession(pending.sessionId) ==
           AcpPermissionPolicy.readOnly) {
         throw const AcpClientCapabilityException(

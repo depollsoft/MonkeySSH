@@ -458,8 +458,9 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           test('while the file is written is made once and reported, '
               'approved again: $approved', () async {
             await loseDuring((gate) => files.writeGate = gate);
-            // Someone else edits it before the user answers again.
+            // Someone else edits and moves it before the user answers again.
             files.files[path] = Uint8List(1);
+            files.canonicalWritePaths[path] = '/workspace/b.txt';
             await (approved
                 ? service.approveWrite('s:write-1')
                 : service.rejectWrite('s:write-1'));

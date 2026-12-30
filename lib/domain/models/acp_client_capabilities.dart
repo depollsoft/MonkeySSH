@@ -115,6 +115,7 @@ final class AcpPendingFileWrite extends AcpPendingClientRequest {
   final String content;
 
   /// Whether the file was written, though the agent may not know it yet.
+  bool get isWritten => _written;
   bool _written = false;
 
   /// Completes this write after user approval.
