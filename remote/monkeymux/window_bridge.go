@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -87,6 +88,7 @@ func (s *muxServer) promoteWindowToAcp(
 	oldWindowID := window.id
 	oldName := window.name
 	oldCwd := firstNonEmptyString(request.Cwd, window.cwd)
+	oldWorktreePaths := slices.Clone(window.worktreePaths)
 	oldPinned := window.pinned
 	oldOrchestratorMcpDisable := window.orchestratorMcpDisabled
 	muxSession := s.session
@@ -208,6 +210,7 @@ func (s *muxServer) promoteWindowToAcp(
 		func(bridge *acpBridge) {
 			acpBridgeForChat(targetAcpSessionID)(bridge)
 			bridge.setOrchestratorContext(muxSession, muxSocket, "")
+			applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode, request.ReadOnlyAutoApproveReads)
 			if disableChildOrchestrator {
 				bridge.setDisableChildOrchestratorMcp(true)
 			}
@@ -230,11 +233,13 @@ func (s *muxServer) promoteWindowToAcp(
 		name:                       firstNonEmptyString(oldName, request.Provider),
 		pinned:                     oldPinned,
 		cwd:                        oldCwd,
+		worktreePaths:              oldWorktreePaths,
 		args:                       windowArgs,
 		nativeAcpBridgeID:          bridgeID,
 		nativeAcpPreviousBridgeIDs: window.nativeAcpPreviousBridgeIDs,
 		nativeAcpProviderID:        request.ProviderID,
 		nativeAcpDefaultStore:      request.NativeAcpDefaultStore,
+		linkedArtifacts:            rebindWindowLinkedArtifactsSession(cliState.LinkedArtifacts, targetAcpSessionID),
 		replaceOrder:               oldOrder,
 		activateOnlyIfNoActive:     true,
 	}
@@ -367,6 +372,7 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	oldWindowID := window.id
 	oldName := window.name
 	oldCwd := firstNonEmptyString(request.Cwd, window.cwd)
+	oldWorktreePaths := slices.Clone(window.worktreePaths)
 	oldPinned := window.pinned
 	oldOrchestratorMcpDisable := window.orchestratorMcpDisabled
 	providerID := strings.TrimSpace(window.nativeAcpProviderID)
@@ -456,6 +462,10 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	}
 	oldOrder := s.windowOrderLocked(window)
 	wasActive := s.activeID == window.id
+	var oldLinkedArtifacts []windowLinkedArtifact
+	if windowNativeSessionID == "" || sessionID == windowNativeSessionID {
+		oldLinkedArtifacts = rebindWindowLinkedArtifactsSession(window.linkedArtifacts, "")
+	}
 	oldProc := window.proc
 	oldPty := window.pty
 	s.retireWindowLocked(window)
@@ -475,17 +485,27 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 		_ = window.closePty(oldPty)
 	}
 
+	// Carry the window's active worktrees only when demoting the same session
+	// that owns them. Forked bridges can demote a different session (such as a
+	// parent chat), which must hydrate its own worktrees from session metadata.
+	var carriedWorktreePaths []string
+	if windowNativeSessionID == "" || sessionID == windowNativeSessionID {
+		carriedWorktreePaths = oldWorktreePaths
+	}
 	state := restoreWindowState{
 		ID:                         oldWindowID,
 		Name:                       firstNonEmptyString(oldName, tool),
 		Pinned:                     oldPinned,
 		NativeAcpPreviousBridgeIDs: previousNativeAcpBridgeIDs(window.nativeAcpPreviousBridgeIDs, bridgeID, ""),
 		Cwd:                        oldCwd,
+		WorktreePath:               primaryWorktreePath(carriedWorktreePaths),
+		WorktreePaths:              carriedWorktreePaths,
 		AgentTool:                  tool,
 		AgentToolConfirmed:         true,
 		AgentSessionID:             sessionID,
 		AgentSessionIdentityExact:  true,
 		OrchestratorMcpDisabled:    oldOrchestratorMcpDisable,
+		LinkedArtifacts:            oldLinkedArtifacts,
 	}
 	return s.resumeCliInSlot(state, oldOrder, wasActive, request.StartInYoloMode)
 }

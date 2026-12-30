@@ -3,12 +3,14 @@ import 'dart:async';
 import 'package:drift/drift.dart' show InvalidDataException;
 import 'package:flutter/services.dart' show MissingPluginException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
+import '../../domain/commands/save_host_command.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/host_agent_features.dart';
@@ -34,6 +36,7 @@ import '../providers/entity_list_providers.dart';
 import '../view_models/host_edit_view_model.dart';
 import '../widgets/agent_preset_workspace_fields.dart';
 import '../widgets/agent_tool_icon.dart';
+import '../widgets/brand_error_state.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/font_family_picker.dart';
 import '../widgets/host_agent_features_section.dart';
@@ -52,6 +55,7 @@ import '../widgets/workspace_form.dart';
 import 'host_edit_logic.dart';
 import 'transfer_screen.dart';
 
+const _missingHostMessage = 'This saved host no longer exists.';
 const _hostFieldHelperMaxLines = 4;
 const _hostStartupModeOptions = <HostStartupMode>[
   HostStartupMode.monkeyMux,
@@ -139,6 +143,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   bool _disableAgentTmuxStatusBar = false;
   bool _startClisInYoloMode = false;
   bool _autoForwardPorts = false;
+  bool _connectOnLaunch = false;
   HostNotificationPrefs _notificationPrefs = const HostNotificationPrefs();
   HostAgentFeatures _agentFeatures = const HostAgentFeatures();
 
@@ -256,14 +261,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     final result = await ref
         .read(hostEditViewModelProvider(widget.hostId).notifier)
         .loadHost();
-    if (!mounted) return;
-    if (result == null) {
-      ref
-          .read(hostEditViewModelProvider(widget.hostId).notifier)
-          .markInitialDraft(_currentDraft());
-      _updateDirtyState();
-      return;
-    }
+    if (!mounted || result == null) return;
     final host = result.host;
     final preset = result.preset;
     final cliLaunchPreferences = result.cliLaunchPreferences;
@@ -298,6 +296,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       _disableAgentTmuxStatusBar = preset?.tmuxDisableStatusBar ?? false;
       _startClisInYoloMode = cliLaunchPreferences.startInYoloMode;
       _autoForwardPorts = host.autoForwardPorts;
+      _connectOnLaunch = host.connectOnLaunch;
       _notificationPrefs = HostNotificationPrefs.fromHost(host);
       _agentFeatures = HostAgentFeatures.fromHost(host);
       _portProxyNameController.text = host.portProxyName ?? '';
@@ -417,6 +416,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     disableAgentTmuxStatusBar: _disableAgentTmuxStatusBar,
     startClisInYoloMode: _startClisInYoloMode,
     autoForwardPorts: _autoForwardPorts,
+    connectOnLaunch: _connectOnLaunch,
     notificationPrefs: _notificationPrefs,
     agentFeatures: _agentFeatures,
   );
@@ -432,15 +432,31 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   @override
   Widget build(BuildContext context) {
     final isEditing = widget.hostId != null;
-    final isLoading = ref.watch(
-      hostEditViewModelProvider(widget.hostId)
-          .select((state) => state.isLoading),
-    );
-    final savedMute = ref.watch(
-      hostEditViewModelProvider(
-        widget.hostId,
-      ).select((state) => state.initialDraft?.notificationPrefs.mutedUntilMs),
-    );
+    final edit = ref.watch(hostEditViewModelProvider(widget.hostId));
+    final isLoading = edit.isLoading;
+    if (isEditing && !isLoading && edit.existingHost?.id != widget.hostId) {
+      return Scaffold(
+        appBar: VerticalBarAppBar(
+          AppBar(
+            title: const Text('Edit Host'),
+            leading: Navigator.canPop(context)
+                ? null
+                : BackButton(onPressed: () => context.go('/')),
+          ),
+        ),
+        body: const SafeArea(
+          top: false,
+          bottom: false,
+          child: Center(
+            child: SingleChildScrollView(
+              padding: EdgeInsets.symmetric(vertical: FluttyTheme.spacingLg),
+              child: BrandErrorState(title: _missingHostMessage),
+            ),
+          ),
+        ),
+      );
+    }
+    final savedMute = edit.initialDraft?.notificationPrefs.mutedUntilMs;
     final keysAsync = ref.watch(allKeysProvider);
     final hostsAsync = ref.watch(allHostsProvider);
     final snippetsAsync = ref.watch(allSnippetsProvider);
@@ -479,16 +495,17 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                     tooltip: 'Import transfer payload',
                     onPressed: () => unawaited(_handleImportTransferTap()),
                   ),
-                IconButton(
-                  icon: Icon(_isFavorite ? Icons.star : Icons.star_border),
-                  onPressed: () {
-                    setState(() => _isFavorite = !_isFavorite);
-                    _updateDirtyState();
-                  },
-                  tooltip: _isFavorite
-                      ? 'Remove from favorites'
-                      : 'Add to favorites',
-                ),
+                if (!isLoading)
+                  IconButton(
+                    icon: Icon(_isFavorite ? Icons.star : Icons.star_border),
+                    onPressed: () {
+                      setState(() => _isFavorite = !_isFavorite);
+                      _updateDirtyState();
+                    },
+                    tooltip: _isFavorite
+                        ? 'Remove from favorites'
+                        : 'Add to favorites',
+                  ),
               ],
             ),
           ),
@@ -748,6 +765,20 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                               ),
                             ),
                           ],
+                        ),
+                        const SizedBox(height: 12),
+                        SwitchListTile.adaptive(
+                          key: const Key('host-connect-on-launch-switch'),
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Connect when the app opens'),
+                          subtitle: const Text(
+                            'Works when signing in needs nothing from you, such as with a saved key or password.',
+                          ),
+                          value: _connectOnLaunch,
+                          onChanged: (value) {
+                            setState(() => _connectOnLaunch = value);
+                            _updateDirtyState();
+                          },
                         ),
                         const SizedBox(height: 24),
 
@@ -1830,6 +1861,14 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
           focusNode: _portProxyNameFocusNode,
           message: hostSaveFailureMessage(e),
         ));
+      }
+    } on HostNotFoundException {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('$_missingHostMessage Changes weren’t saved.'),
+          ),
+        );
       }
     } on InvalidDataException catch (e) {
       if (mounted) {

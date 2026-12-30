@@ -9,7 +9,9 @@ import 'package:monkeyssh/domain/models/terminal_chat_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/models/window_linked_artifact.dart';
 import 'package:monkeyssh/presentation/widgets/connection_window_status.dart';
+import 'package:monkeyssh/presentation/widgets/linked_artifact_icon.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_status_badge.dart';
 
@@ -24,6 +26,7 @@ TmuxWindow _win({
   TerminalProgress? progress,
   TerminalProgramStatus? status,
   int? lastActivity,
+  List<WindowLinkedArtifact> artifacts = const [],
 }) => TmuxWindow(
   index: index,
   id: '@3',
@@ -36,6 +39,21 @@ TmuxWindow _win({
   terminalProgress: progress,
   programStatus: status,
   lastActivityEpochSeconds: lastActivity,
+  linkedArtifacts: artifacts,
+);
+
+WindowLinkedArtifact _pr({
+  LinkedArtifactStatus status = LinkedArtifactStatus.open,
+}) => WindowLinkedArtifact(
+  kind: LinkedArtifactKind.pullRequest,
+  url: 'https://example.com/app/pull/7',
+  number: 7,
+  status: status,
+);
+
+const _link = WindowLinkedArtifact(
+  kind: LinkedArtifactKind.link,
+  url: 'https://example.com/notes',
 );
 
 const _progress = TerminalProgress(
@@ -91,6 +109,7 @@ MuxWindowRow _row({
   bool canMoveEarlier = true,
   bool canMoveLater = true,
   bool canPin = true,
+  bool canOpenArtifacts = true,
   TerminalPromoteEligibility promote =
       const TerminalPromoteEligibility.hidden(),
   TerminalDemoteEligibility demote = const TerminalDemoteEligibility.hidden(),
@@ -115,6 +134,7 @@ MuxWindowRow _row({
   onMoveEarlier: () => log?.call('earlier'),
   onMoveLater: () => log?.call('later'),
   onPromoteToNativeChat: () => log?.call('promote'),
+  onOpenLinkedArtifacts: canOpenArtifacts ? () => log?.call('artifacts') : null,
 );
 
 ConnectionWindowEntry _entry({AttentionReason? reason}) =>
@@ -131,13 +151,14 @@ List<String> _look(WidgetTester tester) {
     final object = element is RenderObjectElement ? element.renderObject : null;
     final size = object is RenderBox && object.hasSize ? object.size : null;
     final widget = element.widget;
-    final actions = widget is Semantics
-        ? widget.properties.customSemanticsActions?.keys.map(
-            (action) => action.label,
-          )
-        : null;
+    final detail = switch (widget) {
+      Semantics(:final properties) =>
+        properties.customSemanticsActions?.keys.map((action) => action.label),
+      LinkedArtifactIcon(:final artifact) => artifact?.status,
+      _ => null,
+    };
     look.add(
-      '${widget.toStringShallow()} $size $actions'.replaceAll(
+      '${widget.toStringShallow()} $size $detail'.replaceAll(
         RegExp('#[0-9a-f]{5}'),
         '#',
       ),
@@ -206,6 +227,7 @@ class WatchedWindow extends TmuxWindow {
         isActive: window.isActive,
         currentCommand: window.currentCommand,
         lastActivityEpochSeconds: window.lastActivityEpochSeconds,
+        linkedArtifacts: window.linkedArtifacts,
       );
 
   final void Function() onTitle;
@@ -246,6 +268,37 @@ void registerWidgetMuxWindowRowTests() {
         folder: folder,
       ),
     );
+    // Two rows with nothing else in their menu: a window, and a chat that has
+    // no window. Each call makes a new list of artifacts.
+    MuxWindowRow linkedWindow(
+      List<WindowLinkedArtifact> artifacts, {
+      bool canOpen = true,
+      void Function(String call)? log,
+    }) => _row(
+      shows: _shows(_win(artifacts: [...artifacts])),
+      canEditLayout: false,
+      canOpenArtifacts: canOpen,
+      log: log,
+    );
+    MuxWindowRow linkedChat(
+      List<WindowLinkedArtifact> artifacts, {
+      bool canOpen = true,
+      void Function(String call)? log,
+    }) => _row(
+      shows: MuxWindowPresentation.session(
+        session,
+        index: 3,
+        isActive: false,
+        linkedArtifacts: [...artifacts],
+      ),
+      canEditLayout: false,
+      canOpenArtifacts: canOpen,
+      log: log,
+    );
+    final linkedRows = {
+      'window': linkedWindow,
+      'chat without a window': linkedChat,
+    };
     final cases = <String, (MuxWindowRow, MuxWindowRow)>{
       'title': (_row(), _row(shows: _shows(_win(title: 'test')))),
       'number': (_row(), _row(shows: _shows(_win(index: 4)))),
@@ -326,6 +379,21 @@ void registerWidgetMuxWindowRowTests() {
       ),
       'moving up': (_row(), _row(canMoveEarlier: false)),
       'moving down': (_row(), _row(canMoveLater: false)),
+      for (final MapEntry(key: kind, value: linked) in linkedRows.entries) ...{
+        'linked artifact of a $kind': (linked([]), linked([_pr()])),
+        'number of artifacts of a $kind': (
+          linked([_pr()]),
+          linked([_pr(), _link]),
+        ),
+        'state of an artifact of a $kind': (
+          linked([_pr()]),
+          linked([_pr(status: LinkedArtifactStatus.merged)]),
+        ),
+        'way to open the artifacts of a $kind': (
+          linked([_pr()], canOpen: false),
+          linked([_pr()]),
+        ),
+      },
     };
     for (final MapEntry(key: name, value: (before, after)) in cases.entries) {
       testWidgets('shows a new $name', (tester) async {
@@ -391,18 +459,56 @@ void registerWidgetMuxWindowRowTests() {
       expect(await rebuilds(_row(shows: _shows(_win(title: 'x')))), 1);
     });
 
+    for (final MapEntry(key: kind, value: linked) in linkedRows.entries) {
+      testWidgets('a $kind is built again only for other artifacts', (
+        tester,
+      ) async {
+        Future<int> rebuilds(MuxWindowRow row) =>
+            countRowBuilds<ListTile>(() => _pump(tester, row));
+
+        await _pump(tester, linked([]));
+        expect(find.byType(LinkedArtifactIcon), findsNothing);
+        expect(await rebuilds(linked([_pr()])), 1);
+        expect(find.byType(LinkedArtifactIcon), findsOneWidget);
+        // An equal artifact in a new list, with new callbacks.
+        expect(await rebuilds(linked([_pr()], log: (_) {})), 0);
+        expect(await rebuilds(linked([_pr(), _link])), 1);
+        expect(await rebuilds(linked([_pr(), _link])), 0);
+      });
+
+      testWidgets('a $kind has a menu while it has artifacts to open', (
+        tester,
+      ) async {
+        final calls = <String>[];
+        Future<void> openMenu(MuxWindowRow row) async {
+          await _pump(tester, row);
+          await tester.longPress(find.byType(ListTile));
+          await tester.pumpAndSettle();
+        }
+
+        await openMenu(linked([]));
+        expect(find.textContaining('Linked artifacts'), findsNothing);
+        await openMenu(linked([_pr(), _link], log: calls.add));
+        await tester.tap(find.text('Linked artifacts (2)'));
+        await tester.pumpAndSettle();
+        expect(calls, ['artifacts']);
+        await openMenu(linked([_pr()], canOpen: false));
+        expect(find.textContaining('Linked artifacts'), findsNothing);
+      });
+    }
+
     testWidgets('calls the newest callbacks without being built again', (
       tester,
     ) async {
       final calls = <String>[];
-      await _pump(
-        tester,
-        _row(promote: _promote, log: (call) => calls.add('old $call')),
+      MuxWindowRow row(void Function(String call) log) => _row(
+        shows: _shows(_win(artifacts: [_pr()])),
+        promote: _promote,
+        log: log,
       );
+      await _pump(tester, row((call) => calls.add('old $call')));
       expect(
-        await countRowBuilds<ListTile>(
-          () => _pump(tester, _row(promote: _promote, log: calls.add)),
-        ),
+        await countRowBuilds<ListTile>(() => _pump(tester, row(calls.add))),
         0,
       );
 
@@ -432,6 +538,7 @@ void registerWidgetMuxWindowRowTests() {
       expect(calls, [
         'tap',
         'close',
+        'artifacts',
         'pin',
         'earlier',
         'later',

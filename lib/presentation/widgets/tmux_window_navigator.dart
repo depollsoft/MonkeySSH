@@ -3,10 +3,11 @@ import 'dart:math' as math;
 import 'dart:ui' show SemanticsRole;
 
 import 'package:flutter/foundation.dart'
-    show ValueListenable, mapEquals, visibleForTesting;
+    show ValueListenable, listEquals, mapEquals, visibleForTesting;
 import 'package:flutter/rendering.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -22,6 +23,7 @@ import '../../domain/models/terminal_chat_bridge.dart';
 import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/models/tmux_state.dart';
+import '../../domain/models/window_linked_artifact.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
@@ -44,6 +46,7 @@ import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
 import 'connection_window_status.dart';
 import 'keyboard_list_navigation.dart';
+import 'linked_artifacts_sheet.dart';
 import 'mux_window_label.dart';
 import 'mux_window_layout_controls.dart';
 import 'panel_header.dart';
@@ -2110,6 +2113,56 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
               ),
             )
           : null,
+      onOpenLinkedArtifacts: window.linkedArtifacts.isNotEmpty
+          ? () => unawaited(
+              showLinkedArtifactsSheet(
+                context: context,
+                artifacts: window.linkedArtifacts,
+                onOpenFile: (artifact) async {
+                  final path = artifact.path?.trim();
+                  final router = GoRouter.maybeOf(context);
+                  final messenger = ScaffoldMessenger.maybeOf(context);
+                  if (path == null || path.isEmpty || router == null) return;
+                  final cwd = nativeSession?.cwd ?? window.currentPath;
+                  final location = Uri(
+                    path: '/sftp/${widget.session.hostId}',
+                    queryParameters: {
+                      'path': path,
+                      'cwd': ?cwd,
+                      'connectionId': '${widget.session.connectionId}',
+                      'literal': '1',
+                    },
+                  ).toString();
+                  final error = await router.push<String>(location);
+                  if (error != null && mounted) {
+                    messenger?.showSnackBar(SnackBar(content: Text(error)));
+                  }
+                },
+                onRemove: muxService != null && window.id != null
+                    ? (artifact) => muxService.removeWindowArtifact(
+                        widget.session,
+                        widget.tmuxSessionName,
+                        windowId: window.id!,
+                        artifact: artifact,
+                        agentSessionId:
+                            artifact.sessionId ??
+                            window.nativeAcpSessionId?.trim(),
+                      )
+                    : null,
+                onRestore: muxService != null && window.id != null
+                    ? (artifact) => muxService.reportWindowArtifact(
+                        widget.session,
+                        widget.tmuxSessionName,
+                        windowId: window.id!,
+                        artifact: artifact,
+                        agentSessionId:
+                            artifact.sessionId ??
+                            window.nativeAcpSessionId?.trim(),
+                      )
+                    : null,
+              ),
+            )
+          : null,
       autofocus: widget.focusActiveWindow && isActive,
       onClose: () => unawaited(
         _confirmCloseWindow(window, displayTitle: presentation.actionTitle),
@@ -2701,7 +2754,8 @@ class MuxWindowPresentation {
   }) : index = window.index,
        _showProgress = showProgress,
        _displayTitle = displayTitle,
-       _fallbackTitle = fallbackTitle;
+       _fallbackTitle = fallbackTitle,
+       linkedArtifacts = window.linkedArtifacts;
 
   /// Projects a tracked native session that has no server window.
   MuxWindowPresentation.session(
@@ -2709,6 +2763,7 @@ class MuxWindowPresentation {
     required this.index,
     required this.isActive,
     this.folder,
+    this.linkedArtifacts = const <WindowLinkedArtifact>[],
   }) : window = null,
        _showProgress = true,
        _displayTitle = null,
@@ -2764,6 +2819,13 @@ class MuxWindowPresentation {
       ? window!.activityProgress
       : _nativeWindowProgress(session!);
 
+  /// Durable external artifacts (such as PRs) linked to this window.
+  final List<WindowLinkedArtifact> linkedArtifacts;
+
+  /// Representative artifact shown as a passive indicator on the window row.
+  WindowLinkedArtifact? get primaryLinkedArtifact =>
+      LinkedArtifactsSummary.from(linkedArtifacts)?.primary;
+
   /// Whether this window is pinned to the top of the window list.
   bool get isPinned => window?.isPinned ?? false;
 
@@ -2786,7 +2848,8 @@ class MuxWindowPresentation {
           folder == other.folder &&
           _showProgress == other._showProgress &&
           _displayTitle == other._displayTitle &&
-          _fallbackTitle == other._fallbackTitle;
+          _fallbackTitle == other._fallbackTitle &&
+          listEquals(linkedArtifacts, other.linkedArtifacts);
 
   @override
   int get hashCode => Object.hash(
@@ -2798,6 +2861,7 @@ class MuxWindowPresentation {
     _showProgress,
     _displayTitle,
     _fallbackTitle,
+    Object.hashAll(linkedArtifacts),
   );
 
   static String? _nonEmptyTrimmed(String? value) {
@@ -2850,6 +2914,7 @@ class MuxWindowRow extends StatefulWidget {
     this.onPromoteToNativeChat,
     this.demoteEligibility = const TerminalDemoteEligibility.hidden(),
     this.onDropToTerminal,
+    this.onOpenLinkedArtifacts,
     super.key,
   });
 
@@ -2921,6 +2986,9 @@ class MuxWindowRow extends StatefulWidget {
   /// Demotes this native chat window in place to a resumed terminal CLI.
   final VoidCallback? onDropToTerminal;
 
+  /// Opens the linked artifacts sheet for this row without switching windows.
+  final VoidCallback? onOpenLinkedArtifacts;
+
   @override
   State<MuxWindowRow> createState() => _MuxWindowRowState();
 }
@@ -2942,6 +3010,7 @@ typedef _MuxWindowRowView = ({
   bool canTogglePin,
   bool canMoveEarlier,
   bool canMoveLater,
+  bool canOpenLinkedArtifacts,
 });
 
 /// What a [MuxWindowRow] can do. Each looks up its callback when it is used.
@@ -2952,6 +3021,7 @@ abstract interface class _MuxWindowRowActions {
   void togglePin();
   void moveEarlier();
   void moveLater();
+  void openLinkedArtifacts();
   KeyEventResult handleKeyEvent(FocusNode node, KeyEvent event);
   Future<void> openContextMenu(BuildContext menuContext, {Offset? position});
 }
@@ -2984,6 +3054,9 @@ class _MuxWindowRowState extends State<MuxWindowRow>
   void moveLater() => widget.onMoveLater?.call();
 
   @override
+  void openLinkedArtifacts() => widget.onOpenLinkedArtifacts?.call();
+
+  @override
   KeyEventResult handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent || !widget.canEditLayout) {
       return KeyEventResult.ignored;
@@ -3014,9 +3087,11 @@ class _MuxWindowRowState extends State<MuxWindowRow>
     BuildContext menuContext, {
     Offset? position,
   }) async {
-    if (!_hasMenuActions || widget.arranging) return;
     final p = widget.presentation;
-    if (p.window == null) return;
+    final hasArtifacts =
+        p.linkedArtifacts.isNotEmpty && widget.onOpenLinkedArtifacts != null;
+    final hasWindowActions = p.window != null && _hasMenuActions;
+    if ((!hasArtifacts && !hasWindowActions) || widget.arranging) return;
     if (position == null) {
       unawaited(HapticFeedback.mediumImpact());
     }
@@ -3024,20 +3099,33 @@ class _MuxWindowRowState extends State<MuxWindowRow>
       context: menuContext,
       globalPosition: position,
       isPinned: p.isPinned,
-      showPin: widget.canEditLayout,
-      showArrange: widget.canEditLayout && widget.onEnterArrange != null,
-      showOpenInNativeChat: widget.promoteEligibility.showAction,
+      linkedArtifactCount: hasArtifacts ? p.linkedArtifacts.length : 0,
+      primaryLinkedArtifact: hasArtifacts ? p.primaryLinkedArtifact : null,
+      showPin: p.window != null && widget.canEditLayout,
+      showArrange:
+          p.window != null &&
+          widget.canEditLayout &&
+          widget.onEnterArrange != null,
+      showOpenInNativeChat:
+          p.window != null && widget.promoteEligibility.showAction,
       canOpenInNativeChat:
+          p.window != null &&
           widget.promoteEligibility.canPromote &&
           widget.onPromoteToNativeChat != null,
       openInNativeChatDisabledReason: widget.promoteEligibility.disabledReason,
-      showDropToTerminal: widget.demoteEligibility.showAction,
+      showDropToTerminal:
+          p.window != null && widget.demoteEligibility.showAction,
       canDropToTerminal:
-          widget.demoteEligibility.canDemote && widget.onDropToTerminal != null,
+          p.window != null &&
+          widget.demoteEligibility.canDemote &&
+          widget.onDropToTerminal != null,
       dropToTerminalDisabledReason: widget.demoteEligibility.disabledReason,
+      showClose: p.window != null,
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case MuxWindowContextAction.linkedArtifacts:
+        widget.onOpenLinkedArtifacts?.call();
       case MuxWindowContextAction.togglePin:
         widget.onTogglePin?.call();
       case MuxWindowContextAction.arrange:
@@ -3095,6 +3183,7 @@ class _MuxWindowRowState extends State<MuxWindowRow>
       canTogglePin: widget.onTogglePin != null,
       canMoveEarlier: widget.canMoveEarlier && widget.onMoveEarlier != null,
       canMoveLater: widget.canMoveLater && widget.onMoveLater != null,
+      canOpenLinkedArtifacts: widget.onOpenLinkedArtifacts != null,
     );
     return memoizedRow(view, () => _buildRow(context, view, this));
   }
@@ -3163,7 +3252,11 @@ class _MuxWindowRowState extends State<MuxWindowRow>
         ? '$prefix-progress-$identity'
         : '${view.inBar ? 'monkeymux-window' : 'native-acp-window'}-progress-$identity';
     final minTouchTarget = muxNavigatorMinTouchTarget(theme.platform);
-    final showContextMenu = !orphan && !view.arranging && view.hasMenuActions;
+    final hasLinkedArtifacts =
+        p.linkedArtifacts.isNotEmpty && view.canOpenLinkedArtifacts;
+    final showContextMenu =
+        !view.arranging &&
+        (hasLinkedArtifacts || (!orphan && view.hasMenuActions));
 
     final status = switch (view.connectionEntry) {
       final entry? => ConnectionWindowStatusChip(entry: entry),
@@ -3326,6 +3419,11 @@ class _MuxWindowRowState extends State<MuxWindowRow>
           pinKey: p.window == null
               ? null
               : ValueKey('$prefix-pin-indicator-${p.window!.stableKey}'),
+          linkedArtifact: p.primaryLinkedArtifact,
+          showLinkedArtifactIndicator: !view.arranging,
+          linkedArtifactKey: p.primaryLinkedArtifact == null
+              ? null
+              : ValueKey('$prefix-artifact-indicator-$identity'),
           active: p.isActive,
           background: fill,
           status: status,
@@ -3366,16 +3464,21 @@ class _MuxWindowRowState extends State<MuxWindowRow>
       );
     }
 
-    if (!orphan && view.canEditLayout) {
-      final semanticsActions = <CustomSemanticsAction, VoidCallback>{
-        if (view.canTogglePin)
-          CustomSemanticsAction(label: p.isPinned ? 'Unpin' : 'Pin to top'):
-              actions.togglePin,
-        if (view.canMoveEarlier)
-          const CustomSemanticsAction(label: 'Move up'): actions.moveEarlier,
-        if (view.canMoveLater)
-          const CustomSemanticsAction(label: 'Move down'): actions.moveLater,
-      };
+    final canEditLayout = !orphan && view.canEditLayout;
+    final customActions = <CustomSemanticsAction, VoidCallback>{
+      if (hasLinkedArtifacts)
+        CustomSemanticsAction(
+          label: 'Linked artifacts (${p.linkedArtifacts.length})',
+        ): actions.openLinkedArtifacts,
+      if (canEditLayout && view.canTogglePin)
+        CustomSemanticsAction(label: p.isPinned ? 'Unpin' : 'Pin to top'):
+            actions.togglePin,
+      if (canEditLayout && view.canMoveEarlier)
+        const CustomSemanticsAction(label: 'Move up'): actions.moveEarlier,
+      if (canEditLayout && view.canMoveLater)
+        const CustomSemanticsAction(label: 'Move down'): actions.moveLater,
+    };
+    if (canEditLayout) {
       final positionSummary =
           view.arranging &&
               view.partitionPosition != null &&
@@ -3391,12 +3494,12 @@ class _MuxWindowRowState extends State<MuxWindowRow>
         onKeyEvent: actions.handleKeyEvent,
         child: Semantics(
           label: positionSummary,
-          customSemanticsActions: semanticsActions.isEmpty
-              ? null
-              : semanticsActions,
+          customSemanticsActions: customActions.isEmpty ? null : customActions,
           child: tile,
         ),
       );
+    } else if (customActions.isNotEmpty) {
+      tile = Semantics(customSemanticsActions: customActions, child: tile);
     }
 
     if (view.arranging && orphan) {
@@ -3495,6 +3598,125 @@ class MuxWindowProgressIndicator extends StatelessWidget {
       child: indicator,
     );
   }
+}
+
+/// Opens the same project-scoped picker from the home preview and both
+/// window lists. Keep each agent's bridge and launch profile with its rows
+/// even if the user changes the filter before selecting a session.
+Future<
+  ({
+    ToolSessionInfo session,
+    AcpResumableSessionPickerConfig config,
+    bool held,
+  })?
+>
+showMuxSessionPicker({
+  required BuildContext context,
+  required AiSessionProviderEntry entry,
+  required List<AgentLaunchTool> tools,
+  required SshSession session,
+  required AgentSessionDiscoveryService discovery,
+  required RemoteMuxBackend backend,
+  required List<TmuxWindow> Function() windows,
+  required String? workingDirectory,
+  required AcpSessionManager? manager,
+  required AcpSessionKey? activeKey,
+  required int initialMaxSessions,
+  String? liveWorkingDirectory,
+  int sessionFetchStep = 12,
+  bool allowModePicker = false,
+}) async {
+  final providers = builtinNativeAcpProvidersByTool();
+  final agents = <String, AcpResumableSessionPickerConfig>{};
+  // Keep the shortcut the user tapped visible next to All agents.
+  for (final tool in orderedAgentLaunchTools(
+    tools,
+    preferredTool: entry.resolvedTool,
+  )) {
+    final name = tool.discoveredSessionToolName!;
+    final providerId = providers[tool];
+    final backing = manager != null && providerId != null
+        ? findLiveAcpSessionForProvider(
+            manager.state,
+            hostId: session.hostId,
+            providerId: providerId,
+            preferredKey: activeKey,
+            workingDirectory: workingDirectory,
+          )
+        : null;
+    agents[name] = AcpResumableSessionPickerConfig.resolve(
+      toolName: name,
+      manager: manager,
+      acpSession: backing,
+      workingDirectory: workingDirectory,
+      discoverFallback: (maxSessions) => discovery.discoverSessionsStream(
+        session,
+        workingDirectory: workingDirectory,
+        maxPerTool: maxSessions,
+        toolName: name,
+      ),
+      enrichResult:
+          (
+            result, {
+            required archivedOnly,
+            required authoritativeArchiveFilter,
+            required archivedSessionIds,
+            required acpBridgeId,
+          }) => archivedOnly
+          ? result
+          : mergeLiveMonkeyMuxAgentSessions(
+              result,
+              backend: backend,
+              windows: windows(),
+              toolName: name,
+              acpBridgeId: acpBridgeId,
+              workingDirectory: liveWorkingDirectory,
+              includeTerminalWindows: !authoritativeArchiveFilter,
+              excludedSessionIds: archivedSessionIds,
+              extraLiveSessions: manager == null
+                  ? const <ToolSessionInfo>[]
+                  : liveAcpToolSessionsForHost(
+                      manager.state,
+                      hostId: session.hostId,
+                      toolName: name,
+                      acpBridgeId: acpBridgeId,
+                      excludedSessionIds: archivedSessionIds,
+                    ),
+            ),
+    );
+  }
+
+  final current =
+      activeKey != null &&
+          activeKey.hostId == session.hostId &&
+          activeKey.acpSessionId.isNotEmpty
+      ? activeKey
+      : null;
+  final canChooseMode =
+      allowModePicker &&
+      backend == RemoteMuxBackend.monkeyMux &&
+      tools.any(providers.containsKey);
+  ToolSessionInfo? held;
+  final selected = await AiSessionPickerSheet.forAgents(
+    agents: agents,
+    initialToolName: entry.allAgents ? null : entry.toolName,
+    currentToolName: agentToolForBuiltinAcpProviderId(current?.providerId)
+        ?.discoveredSessionToolName,
+    currentSessionId: current?.acpSessionId,
+    initialMaxSessions: initialMaxSessions,
+    sessionFetchStep: sessionFetchStep,
+    longPressHint: canChooseMode
+        ? 'Hold a session to choose terminal or native chat.'
+        : null,
+    onSessionLongPress: canChooseMode ? (session) => held = session : null,
+  ).show(context);
+  final picked = held ?? selected;
+  if (picked == null) return null;
+  return (
+    session: picked,
+    config: agents[picked.toolName]!,
+    held: held != null,
+  );
 }
 
 /// Retains lazy history discovery and resolves resume modes for both window lists.
@@ -3707,39 +3929,6 @@ class _MuxRecentSessionsSectionState
         preferredTool: widget.preferredTool,
       );
 
-  DiscoveredSessionsResult _includeLiveMonkeyMuxAgentSessions(
-    DiscoveredSessionsResult result, {
-    String? toolName,
-    Set<String>? allowedToolNames,
-    String? acpBridgeId,
-    bool includeTerminalWindows = true,
-    Set<String> excludedSessionIds = const <String>{},
-  }) {
-    final acpManager = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-        ? widget.acpSessionManager
-        : null;
-    final extraLiveSessions = acpManager == null
-        ? const <ToolSessionInfo>[]
-        : liveAcpToolSessionsForHost(
-            acpManager.state,
-            hostId: widget.session.hostId,
-            toolName: toolName,
-            acpBridgeId: acpBridgeId,
-            excludedSessionIds: excludedSessionIds,
-          );
-    return mergeLiveMonkeyMuxAgentSessions(
-      result,
-      backend: widget.remoteMuxBackend,
-      windows: widget.liveWindows,
-      toolName: toolName,
-      acpBridgeId: acpBridgeId,
-      allowedToolNames: allowedToolNames,
-      includeTerminalWindows: includeTerminalWindows,
-      excludedSessionIds: excludedSessionIds,
-      extraLiveSessions: extraLiveSessions,
-    );
-  }
-
   Future<void> _resumeSession(
     ToolSessionInfo info, {
     bool forceModePicker = false,
@@ -3818,10 +4007,11 @@ class _MuxRecentSessionsSectionState
     );
   }
 
-  Future<void> _showSessionPickerForTool(
+  Future<void> _showSessionPicker(
     AiSessionProviderEntry provider,
+    List<AgentLaunchTool> tools,
   ) async {
-    if (widget.logTelemetry) {
+    if (widget.logTelemetry && !provider.allAgents) {
       unawaited(
         ref
             .read(telemetryServiceProvider)
@@ -3831,90 +4021,31 @@ class _MuxRecentSessionsSectionState
             ),
       );
     }
-    ToolSessionInfo? heldSession;
-    final tool = provider.resolvedTool;
-    final providerId = tool == null
-        ? null
-        : builtinNativeAcpProvidersByTool()[tool];
-    // Holding a row only offers a choice where a native window can open.
-    final canChooseMode =
-        providerId != null &&
-        widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
-    final acpManager = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-        ? widget.acpSessionManager
-        : null;
-    final acpSession = acpManager != null && providerId != null
-        ? findLiveAcpSessionForProvider(
-            acpManager.state,
-            hostId: widget.session.hostId,
-            providerId: providerId,
-            preferredKey: widget.activeNativeAcpSessionKey,
-            workingDirectory: widget.scopeWorkingDirectory,
-          )
-        : null;
-    final activeNativeKey = widget.activeNativeAcpSessionKey;
-    final currentSessionId =
-        activeNativeKey != null &&
-            providerId != null &&
-            activeNativeKey.hostId == widget.session.hostId &&
-            activeNativeKey.providerId == providerId &&
-            activeNativeKey.acpSessionId.isNotEmpty
-        ? activeNativeKey.acpSessionId
-        : null;
-    final pickerConfig = AcpResumableSessionPickerConfig.resolve(
-      toolName: provider.toolName,
-      manager: acpManager,
-      acpSession: acpSession,
-      workingDirectory: widget.scopeWorkingDirectory,
-      discoverFallback: (maxSessions) => _discovery.discoverSessionsStream(
-        widget.session,
-        workingDirectory: widget.scopeWorkingDirectory,
-        maxPerTool: maxSessions,
-        toolName: provider.toolName,
-      ),
-      enrichResult:
-          (
-            result, {
-            required archivedOnly,
-            required authoritativeArchiveFilter,
-            required archivedSessionIds,
-            required acpBridgeId,
-          }) => archivedOnly
-          ? result
-          : _includeLiveMonkeyMuxAgentSessions(
-              result,
-              toolName: provider.toolName,
-              acpBridgeId: acpBridgeId,
-              includeTerminalWindows: !authoritativeArchiveFilter,
-              excludedSessionIds: archivedSessionIds,
-            ),
-    );
-    final selected = await showAiSessionPickerDialog(
+    final picked = await showMuxSessionPicker(
       context: context,
-      toolName: provider.toolName,
-      tool: tool,
-      currentSessionId: currentSessionId,
-      longPressHint: canChooseMode
-          ? 'Hold a session to choose terminal or native chat.'
+      entry: provider,
+      tools: tools,
+      session: widget.session,
+      discovery: _discovery,
+      backend: widget.remoteMuxBackend,
+      windows: () => widget.liveWindows,
+      workingDirectory: widget.scopeWorkingDirectory,
+      manager: widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
+          ? widget.acpSessionManager
           : null,
+      activeKey: widget.activeNativeAcpSessionKey,
       initialMaxSessions: widget.inBar ? 12 : 16,
       sessionFetchStep: widget.inBar ? 12 : 16,
-      supportsArchive: pickerConfig.supportsArchive,
-      querySessionStatus: pickerConfig.querySessionStatus,
-      loadSessions: pickerConfig.loadSessions,
-      loadSessionsWithArchiveFilter: pickerConfig.loadSessionsWithArchiveFilter,
-      onArchiveSession: pickerConfig.onArchiveSession,
-      onUnarchiveSession: pickerConfig.onUnarchiveSession,
-      canArchiveSession: pickerConfig.canArchiveSession,
-      onSessionLongPress: (session) => heldSession = session,
+      allowModePicker: true,
     );
-    final session = heldSession ?? selected;
-    if (!mounted || session == null) return;
+    if (!mounted || picked == null) return;
     await _resumeSession(
-      session,
-      forceModePicker: heldSession != null,
-      launchProfile: pickerConfig.launchProfileForSession?.call(session),
-      unarchiveSession: pickerConfig.onUnarchiveSession,
+      picked.session,
+      forceModePicker: picked.held,
+      launchProfile: picked.config.launchProfileForSession?.call(
+        picked.session,
+      ),
+      unarchiveSession: picked.config.onUnarchiveSession,
     );
   }
 
@@ -3934,9 +4065,20 @@ class _MuxRecentSessionsSectionState
           tools: tools,
         )
         .map((result) {
-          final merged = _includeLiveMonkeyMuxAgentSessions(
+          final manager = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
+              ? widget.acpSessionManager
+              : null;
+          final merged = mergeLiveMonkeyMuxAgentSessions(
             result,
+            backend: widget.remoteMuxBackend,
+            windows: widget.liveWindows,
             allowedToolNames: allowedToolNames,
+            extraLiveSessions: manager == null
+                ? const <ToolSessionInfo>[]
+                : liveAcpToolSessionsForHost(
+                    manager.state,
+                    hostId: widget.session.hostId,
+                  ),
           );
           if (widget.logTelemetry) {
             for (final toolName in merged.attemptedTools) {
@@ -4040,10 +4182,11 @@ class _MuxRecentSessionsSectionState
         widget.scopeWorkingDirectory,
       )),
       tools: orderedTools,
+      includeAllAgents: true,
       loadSessions: (maxSessions) => _loadSessions(maxSessions, orderedTools),
       itemBuilder: (context, provider) => AiSessionProviderTile(
         provider: provider,
-        onTap: () => unawaited(_showSessionPickerForTool(provider)),
+        onTap: () => unawaited(_showSessionPicker(provider, orderedTools)),
         visualDensity: _tmuxNavigatorDenseVisualDensity,
         contentPadding: _contentPadding,
         minLeadingWidth: widget.inBar ? 18 : 20,

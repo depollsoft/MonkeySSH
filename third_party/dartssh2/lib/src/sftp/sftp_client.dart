@@ -402,8 +402,15 @@ class SftpClient {
   Future<List<SftpName>?> _readdir(
     Uint8List handle, {
     Duration? timeout,
+    bool Function()? stillWanted,
   }) async {
-    final reply = await _sendReadDir(handle, timeout: timeout);
+    var reply = await _sendReadDir(handle, timeout: timeout);
+    if (reply is SftpNamePacket && reply.names.isEmpty) {
+      // Either the end, or a batch of files that the server left out because it
+      // couldn't read them.
+      _checkWanted(stillWanted);
+      reply = await _sendReadDir(handle, timeout: timeout);
+    }
     if (_endsFolder(reply)) return null;
     if (reply is SftpNamePacket) return reply.names;
     if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');

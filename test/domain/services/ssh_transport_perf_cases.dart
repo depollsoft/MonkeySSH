@@ -23,6 +23,7 @@ import 'package:dartssh2/src/ssh_message.dart';
 import 'package:dartssh2/src/ssh_packet.dart';
 import 'package:dartssh2/src/ssh_transport.dart'
     show SSHTransport, transportTestHooks;
+import 'package:dartssh2/src/utils/chunk_buffer.dart';
 import 'package:dartssh2/src/utils/fast_aes_gcm.dart';
 import 'package:dartssh2/src/utils/openssh_chacha20_poly1305.dart';
 import 'package:dartssh2/src/utils/ssh_compression.dart';
@@ -1764,6 +1765,93 @@ void registerDomainServicesSshTransportPerfTests() {
           );
         },
       );
+    });
+  });
+
+  group('ChunkBuffer', () {
+    for (final retainBuffer in [false, true]) {
+      test('stays small in a stream that never drains it '
+          '(retainBuffer: $retainBuffer)', () {
+        final buffer = ChunkBuffer(retainBuffer: retainBuffer);
+        final chunk = Uint8List(32 * 1024);
+        var largest = 0;
+        for (var i = 0; i < 2048; i++) {
+          buffer.add(chunk);
+          largest = max(largest, buffer.data.buffer.lengthInBytes);
+          // A part of the next packet has always arrived already.
+          buffer.skip(buffer.length - 1 - i % 1000);
+        }
+        expect(largest, lessThanOrEqualTo(4 * chunk.length));
+      });
+    }
+
+    test('copies at most twice what it receives', () {
+      for (final (backlog, size) in [
+        (0, 100),
+        (4095, 1),
+        (30000, 1400),
+        ((1 << 20) - 1024, 1024),
+        (1 << 20, 65536),
+      ]) {
+        final buffer = ChunkBuffer()..add(Uint8List(backlog));
+        final chunk = Uint8List(size);
+        var array = buffer.data.buffer;
+        var received = 0;
+        var copied = 0;
+        while (received < 4 << 20 && received < 50000 * size) {
+          final unread = buffer.length;
+          buffer.add(chunk);
+          received += size;
+          if (buffer.data.buffer != array) copied += unread;
+          array = buffer.data.buffer;
+          if (backlog > 0) buffer.skip(size);
+        }
+        expect(
+          copied,
+          lessThanOrEqualTo(2 * (received + backlog)),
+          reason: '$backlog bytes unread, $size at a time',
+        );
+      }
+    });
+
+    test('returns the bytes in order and leaves earlier views alone', () {
+      final random = Random(1);
+      for (final retainBuffer in [false, true]) {
+        final buffer = ChunkBuffer(retainBuffer: retainBuffer);
+        final views = <(Uint8List, int)>[];
+        var written = 0;
+        var read = 0;
+        void check(Uint8List bytes, int from) {
+          for (var i = 0; i < bytes.length; i++) {
+            if (bytes[i] != (from + i) % 251) {
+              fail('Byte ${from + i} is ${bytes[i]}');
+            }
+          }
+        }
+
+        for (var i = 0; i < 3000; i++) {
+          final size = random.nextInt(random.nextInt(20) == 0 ? 90000 : 3000);
+          final from = written;
+          buffer.add(
+            Uint8List.fromList([
+              for (var j = 0; j < size; j++) (from + j) % 251,
+            ]),
+          );
+          written += size;
+          final take = random.nextInt(buffer.length + 1);
+          final bytes = random.nextBool()
+              ? buffer.consume(take)
+              : buffer.consumeView(take);
+          check(bytes, read);
+          // With retainBuffer, a view only lasts until the next add.
+          if (!retainBuffer && i % 50 == 0) views.add((bytes, read));
+          read += take;
+          expect(buffer.length, written - read);
+        }
+        for (final (bytes, from) in views) {
+          check(bytes, from);
+        }
+      }
     });
   });
 }

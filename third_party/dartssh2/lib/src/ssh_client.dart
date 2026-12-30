@@ -1221,7 +1221,7 @@ class SSHClient {
     }
   }
 
-  final _sftpServer = SftpServerTraits();
+  late final _sftpServer = SftpServerTraits(ping: _sharedKeepAlivePing);
 
   /// Open a new SFTP session. Returns a [SftpClient] that can be used to
   /// interact with the remote side.

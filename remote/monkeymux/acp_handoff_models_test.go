@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1457,4 +1458,1244 @@ func TestHandoffDowngradedChildPermissionRequiresApprovalUnderYoloParent(t *test
 	if !sawPrimedAskMeta {
 		t.Fatal("expected reattaching client to receive primed subagent_update with permissionPolicy=ask")
 	}
+}
+
+func TestHandoffInheritsPermissionPolicyIntoChildProviderModesAndOptions(t *testing.T) {
+	t.Run("yolo parent upgrades child Claude mode and dedicated options", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Done.")
+		child.newSessionResult = `{
+			"sessionId":"child-1",
+			"configOptions":[
+				{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[
+					{"value":"default","name":"Default"},
+					{"value":"acceptEdits","name":"Accept Edits"},
+					{"value":"plan","name":"Plan"},
+					{"value":"bypassPermissions","name":"Bypass Permissions"}
+				]},
+				{"id":"approval_policy","name":"Approval","category":"permissions","type":"select","currentValue":"ask","options":[
+					{"value":"ask","name":"Ask"},
+					{"value":"yolo","name":"YOLO"}
+				]},
+				{"id":"yolo","name":"Auto-approve","category":"permissions","type":"boolean","currentValue":false}
+			]
+		}`
+		var setCalls []string
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			if method != "session/set_config_option" {
+				return "{}", ""
+			}
+			var req struct {
+				ConfigID string `json:"configId"`
+				Value    any    `json:"value"`
+			}
+			_ = json.Unmarshal(params, &req)
+			setCalls = append(setCalls, fmt.Sprintf("%s=%v", req.ConfigID, req.Value))
+			return fmt.Sprintf(`{"configOptions":[{"id":%q,"currentValue":%s}]}`,
+				req.ConfigID, mustMarshalJSON(t, req.Value)), ""
+		}
+
+		cfg := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":true,"permissionPolicy":"yolo"`, 1)
+		rig := newHandoffTestRig(t, cfg, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Ship it","summary":"Ship","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Done.") {
+			t.Fatalf("delegate_task = %q (err=%v)", text, isErr)
+		}
+		want := []string{"mode=bypassPermissions", "approval_policy=yolo", "yolo=true"}
+		if !slices.Equal(setCalls, want) {
+			t.Fatalf("setCalls = %v, want %v", setCalls, want)
+		}
+	})
+
+	t.Run("autoAcceptEdits parent switches child Claude mode to acceptEdits without hostAutoApprove", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Edited.")
+		child.newSessionResult = `{
+			"sessionId":"child-1",
+			"modes":{
+				"currentModeId":"default",
+				"availableModes":[
+					{"id":"default","name":"Default"},
+					{"id":"acceptEdits","name":"Accept Edits"},
+					{"id":"bypassPermissions","name":"Bypass Permissions"}
+				]
+			}
+		}`
+		var setModes []string
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			if method == "session/set_mode" {
+				var req struct {
+					ModeID string `json:"modeId"`
+				}
+				_ = json.Unmarshal(params, &req)
+				setModes = append(setModes, req.ModeID)
+				return fmt.Sprintf(`{"currentModeId":%q}`, req.ModeID), ""
+			}
+			return "{}", ""
+		}
+
+		cfg := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":false,"permissionPolicy":"autoAcceptEdits"`, 1)
+		rig := newHandoffTestRig(t, cfg, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Edit file","summary":"Edit","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Edited.") {
+			t.Fatalf("delegate_task = %q (err=%v)", text, isErr)
+		}
+		if <-rig.approves {
+			t.Fatal("autoAcceptEdits child must not enable bridge-level hostAutoApprove")
+		}
+		if !slices.Equal(setModes, []string{"acceptEdits"}) {
+			t.Fatalf("setModes = %v, want [acceptEdits]", setModes)
+		}
+		if info := rig.parent.snapshot(); info.PermissionPolicy != acpPermissionPolicyAutoAcceptEdits {
+			t.Fatalf("parent snapshot PermissionPolicy = %q, want autoAcceptEdits", info.PermissionPolicy)
+		}
+	})
+
+	t.Run("ask parent downgrades permissive child default and fails closed on RPC error", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Should not run.")
+		child.newSessionResult = `{
+			"sessionId":"child-1",
+			"modes":{
+				"currentModeId":"bypassPermissions",
+				"availableModes":[
+					{"id":"default","name":"Default"},
+					{"id":"bypassPermissions","name":"Bypass Permissions"}
+				]
+			}
+		}`
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			if method == "session/set_mode" {
+				return "", `{"code":-32000,"message":"mode locked"}`
+			}
+			return "{}", ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Check","summary":"Check","wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "mode locked") {
+			t.Fatalf("expected fail-closed error when downgrade fails, got %q (err=%v)", text, isErr)
+		}
+		select {
+		case prompt := <-child.prompts:
+			t.Fatalf("prompt must not be sent after failed downgrade: %q", prompt)
+		default:
+		}
+	})
+
+	t.Run("explicit caller mode is preserved when not escalating, and escalations are rejected", func(t *testing.T) {
+		// 1. Ask parent rejects explicit bypassPermissions on delegate_task and task_send.
+		child := newHandoffTestAgent(t, "Safe reply.")
+		child.newSessionResult = `{
+			"sessionId":"child-1",
+			"configOptions":[
+				{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[
+					{"value":"default","name":"Default"},
+					{"value":"plan","name":"Plan"},
+					{"value":"bypassPermissions","name":"Bypass Permissions"}
+				]},
+				{"id":"approval_policy","name":"Approval","category":"permissions","type":"select","currentValue":"ask","options":[
+					{"value":"ask","name":"Ask"},
+					{"value":"yolo","name":"YOLO"}
+				]}
+			]
+		}`
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Check","summary":"Check","mode":"bypassPermissions","wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "exceeds the task's permission policy") {
+			t.Fatalf("expected mode escalation rejection, got %q (err=%v)", text, isErr)
+		}
+
+		// Start a legitimate task in ask mode, then try escalating via task_send.
+		child2 := newHandoffTestAgent(t, "Safe reply.")
+		child2.newSessionResult = child.newSessionResult
+		rig2 := newHandoffTestRig(t, handoffTestConfig, child2)
+		text, isErr = rig2.call("delegate_task", `{"agent":"codex","task":"Check","summary":"Check","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Safe reply.") {
+			t.Fatalf("delegate_task = %q (err=%v)", text, isErr)
+		}
+		text, isErr = rig2.call("task_send", `{"task_id":"t1","message":"More","config_options":{"approval_policy":"yolo"},"wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "exceeds the task's permission policy") {
+			t.Fatalf("expected task_send config escalation rejection, got %q (err=%v)", text, isErr)
+		}
+
+		// 2. YOLO parent with explicit mode="plan" keeps plan without clobbering it to bypassPermissions.
+		child3 := newHandoffTestAgent(t, "Planned.")
+		child3.newSessionResult = child.newSessionResult
+		var setCalls []string
+		child3.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			if method == "session/set_config_option" {
+				var req struct {
+					ConfigID string `json:"configId"`
+					Value    any    `json:"value"`
+				}
+				_ = json.Unmarshal(params, &req)
+				setCalls = append(setCalls, fmt.Sprintf("%s=%v", req.ConfigID, req.Value))
+				return fmt.Sprintf(`{"configOptions":[{"id":%q,"currentValue":%s}]}`,
+					req.ConfigID, mustMarshalJSON(t, req.Value)), ""
+			}
+			return "{}", ""
+		}
+		yoloCfg := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":true,"permissionPolicy":"yolo"`, 1)
+		rig3 := newHandoffTestRig(t, yoloCfg, child3)
+		text, isErr = rig3.call("delegate_task", `{"agent":"codex","task":"Plan it","summary":"Plan","mode":"plan","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Planned.") {
+			t.Fatalf("delegate_task plan = %q (err=%v)", text, isErr)
+		}
+		// mode stays "plan", while approval_policy still inherits "yolo".
+		if !slices.Equal(setCalls, []string{"mode=plan", "approval_policy=yolo"}) {
+			t.Fatalf("setCalls = %v, want [mode=plan approval_policy=yolo]", setCalls)
+		}
+	})
+}
+
+func TestHandoffPolicyTrackingWhenDisabledSessionFallbackAndLiveUpgrade(t *testing.T) {
+	t.Run("disabled handoff still tracks parent YOLO policy without enabling handoff tools", func(t *testing.T) {
+		rig := newHandoffTestRig(t, `{"enabled":false,"autoApprove":true,"permissionPolicy":"yolo","initialize":{},"agents":[]}`)
+		rig.parent.mu.Lock()
+		allow := rig.parent.hostAutoApproveForSessionLocked("parent-1")
+		policy := rig.parent.hostPermissionPolicyForSessionLocked("parent-1")
+		rig.parent.mu.Unlock()
+		if !allow || policy != acpPermissionPolicyYolo {
+			t.Fatalf("allow=%v policy=%q, want true/yolo", allow, policy)
+		}
+		text, isErr := rig.call("list_agents", `{}`)
+		if !isErr || !strings.Contains(text, "turned off") {
+			t.Fatalf("expected disabled handoff error, got %q (err=%v)", text, isErr)
+		}
+	})
+
+	t.Run("first session-scoped YOLO configure clears launch-seeded bridge-wide fallback for other forks", func(t *testing.T) {
+		rig := newHandoffTestRig(t, "")
+		rig.parent.mu.Lock()
+		rig.parent.hostAutoApprove = true
+		rig.parent.hostPermissionPolicy = acpPermissionPolicyYolo
+		rig.parent.mu.Unlock()
+		writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"cfg-1","method":"`+handoffMethodConfigure+
+			`","params":{"enabled":true,"autoApprove":true,"permissionPolicy":"yolo","sessionId":"parent-1","initialize":{},"agents":[{"id":"codex","label":"Codex","providerId":"builtin:codex-acp","command":"codex"}]}}`)
+		rig.frame(func(data string) bool { return strings.Contains(data, `"cfg-1"`) })
+
+		rig.parent.mu.Lock()
+		allow1 := rig.parent.hostAutoApproveForSessionLocked("parent-1")
+		allowOther := rig.parent.hostAutoApproveForSessionLocked("parent-2")
+		policyOther := rig.parent.hostPermissionPolicyForSessionLocked("parent-2")
+		rig.parent.mu.Unlock()
+		if !allow1 || allowOther || policyOther != acpPermissionPolicyAsk {
+			t.Fatalf("allow1=%v allowOther=%v policyOther=%q, want true/false/ask", allow1, allowOther, policyOther)
+		}
+		rig.parent.handoff.mu.Lock()
+		fallbackAuto := rig.parent.handoff.config.AutoApprove
+		fallbackPolicy := rig.parent.handoff.config.effectivePermissionPolicy()
+		rig.parent.handoff.mu.Unlock()
+		if fallbackAuto || fallbackPolicy != acpPermissionPolicyAsk {
+			t.Fatalf("fallback config leaked YOLO: autoApprove=%v policy=%q", fallbackAuto, fallbackPolicy)
+		}
+	})
+
+	t.Run("legacy Codex full-access downgrades to auto on ask handoff without self-rejection", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Downgraded.")
+		child.newSessionResult = `{
+			"sessionId":"child-1",
+			"modes":{
+				"currentModeId":"full-access",
+				"availableModes":[
+					{"id":"read-only","name":"Read Only"},
+					{"id":"auto","name":"Agent"},
+					{"id":"full-access","name":"Full Access"}
+				]
+			}
+		}`
+		var modeCalls []string
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			if method == "session/set_mode" {
+				var req struct {
+					ModeID string `json:"modeId"`
+				}
+				_ = json.Unmarshal(params, &req)
+				modeCalls = append(modeCalls, req.ModeID)
+				return fmt.Sprintf(`{"currentModeId":%q}`, req.ModeID), ""
+			}
+			return "{}", ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Check","summary":"Check","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Downgraded.") {
+			t.Fatalf("ask downgrade of legacy Codex = %q (err=%v)", text, isErr)
+		}
+		if !slices.Equal(modeCalls, []string{"auto"}) {
+			t.Fatalf("modeCalls = %v, want [auto]", modeCalls)
+		}
+	})
+
+	t.Run("concurrent parent downgrade during in-flight permission upgrade stops child before prompt", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Should not prompt in YOLO.")
+		child.newSessionResult = `{
+			"sessionId":"child-race",
+			"modes":{
+				"currentModeId":"default",
+				"availableModes":[
+					{"id":"default","name":"Default"},
+					{"id":"bypassPermissions","name":"Bypass Permissions"}
+				]
+			}
+		}`
+		rpcEntered := make(chan struct{})
+		releaseRPC := make(chan struct{})
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			if method == "session/set_mode" {
+				close(rpcEntered)
+				<-releaseRPC
+				return `{"currentModeId":"bypassPermissions"}`, ""
+			}
+			return "{}", ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"First","summary":"First","wait_seconds":10}`)
+		if isErr {
+			t.Fatalf("initial ask turn failed: %q", text)
+		}
+		yoloCfg := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":true,"permissionPolicy":"yolo"`, 1)
+		writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"up-race","method":"`+handoffMethodConfigure+`","params":`+yoloCfg+`}`)
+		rig.frame(func(data string) bool { return strings.Contains(data, `"up-race"`) })
+
+		sendDone := make(chan struct {
+			text  string
+			isErr bool
+		}, 1)
+		go func() {
+			t2, e2 := rig.call("task_send", `{"task_id":"t1","message":"Run after race","wait_seconds":10}`)
+			sendDone <- struct {
+				text  string
+				isErr bool
+			}{t2, e2}
+		}()
+
+		<-rpcEntered
+		// Downgrade parent back to Ask while the upgrade RPC is still in flight.
+		writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"down-race","method":"`+handoffMethodConfigure+`","params":`+handoffTestConfig+`}`)
+		rig.frame(func(data string) bool { return strings.Contains(data, `"down-race"`) })
+		close(releaseRPC)
+
+		res := <-sendDone
+		if strings.Contains(res.text, "Should not prompt in YOLO.") {
+			t.Fatalf("child prompted despite concurrent downgrade during upgrade RPC: %q", res.text)
+		}
+		if child.bridge.hostRunning() {
+			t.Fatal("child must be stopped after concurrent downgrade during in-flight upgrade RPC")
+		}
+	})
+
+	t.Run("parent upgrade from ask to yolo upgrades non-overridden child and keeps ask-overridden child locked", func(t *testing.T) {
+		childInherited := newHandoffTestAgent(t, "Turn done.")
+		childInherited.newSessionResult = `{
+			"sessionId":"child-1",
+			"modes":{
+				"currentModeId":"default",
+				"availableModes":[
+					{"id":"default","name":"Default"},
+					{"id":"bypassPermissions","name":"Bypass Permissions"}
+				]
+			}
+		}`
+		var inheritedModes []string
+		childInherited.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			if method == "session/set_mode" {
+				var req struct {
+					ModeID string `json:"modeId"`
+				}
+				_ = json.Unmarshal(params, &req)
+				inheritedModes = append(inheritedModes, req.ModeID)
+				return fmt.Sprintf(`{"currentModeId":%q}`, req.ModeID), ""
+			}
+			return "{}", ""
+		}
+		childAskOverride := newHandoffTestAgent(t, "Ask done.")
+
+		rig := newHandoffTestRig(t, handoffTestConfig, childInherited, childAskOverride)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"First","summary":"First","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Turn done.") {
+			t.Fatalf("delegate_task 1 = %q (err=%v)", text, isErr)
+		}
+		text, isErr = rig.call("delegate_task", `{"agent":"codex","task":"Locked","summary":"Locked","auto_approve":false,"wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Ask done.") {
+			t.Fatalf("delegate_task 2 = %q (err=%v)", text, isErr)
+		}
+
+		// Upgrade parent to YOLO.
+		yoloCfg := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":true,"permissionPolicy":"yolo"`, 1)
+		writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"up","method":"`+handoffMethodConfigure+`","params":`+yoloCfg+`}`)
+		rig.frame(func(data string) bool { return strings.Contains(data, `"up"`) })
+
+		childInherited.bridge.mu.Lock()
+		inheritedAuto := childInherited.bridge.hostAutoApprove
+		childInherited.bridge.mu.Unlock()
+		childAskOverride.bridge.mu.Lock()
+		overrideAuto := childAskOverride.bridge.hostAutoApprove
+		childAskOverride.bridge.mu.Unlock()
+		if !inheritedAuto || overrideAuto {
+			t.Fatalf("child hostAutoApprove after parent upgrade: inherited=%v override=%v, want true/false",
+				inheritedAuto, overrideAuto)
+		}
+
+		// Follow-up task_send applies upgraded YOLO provider mode to the inherited child.
+		text, isErr = rig.call("task_send", `{"task_id":"t1","message":"Second","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Turn done.") {
+			t.Fatalf("task_send = %q (err=%v)", text, isErr)
+		}
+		if !slices.Equal(inheritedModes, []string{"bypassPermissions"}) {
+			t.Fatalf("inheritedModes after upgrade + task_send = %v, want [bypassPermissions]", inheritedModes)
+		}
+
+		// Downgrading parent back to ask must stop childInherited because it ran in bypassPermissions.
+		writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"down","method":"`+handoffMethodConfigure+`","params":`+handoffTestConfig+`}`)
+		rig.frame(func(data string) bool { return strings.Contains(data, `"down"`) })
+		if childInherited.bridge.hostRunning() {
+			t.Fatal("upgraded child must be stopped when parent downgrades back to ask")
+		}
+	})
+}
+
+func TestHandoffReadOnlyPermissionLimit(t *testing.T) {
+	t.Run("YOLO parent read_only task uses safeCommand, switches to plan/read-only, auto-approves reads, denies writes, and blocks escalation", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		child.newSessionResult = `{
+			"sessionId":"child-1",
+			"configOptions":[
+				{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"build","options":[
+					{"value":"build","name":"Build"},
+					{"value":"plan","name":"Plan"}
+				]},
+				{"id":"sandbox","name":"Sandbox","type":"select","currentValue":"workspace-write","options":[
+					{"value":"read-only","name":"Read Only"},
+					{"value":"workspace-write","name":"Workspace Write"}
+				]}
+			]
+		}`
+		var setCalls []string
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			if method == "session/set_config_option" {
+				var req struct {
+					ConfigID string `json:"configId"`
+					Value    any    `json:"value"`
+				}
+				_ = json.Unmarshal(params, &req)
+				setCalls = append(setCalls, fmt.Sprintf("%s=%v", req.ConfigID, req.Value))
+				return fmt.Sprintf(`{"configOptions":[{"id":%q,"currentValue":%s}]}`,
+					req.ConfigID, mustMarshalJSON(t, req.Value)), ""
+			}
+			return "{}", ""
+		}
+		var launchedCmd string
+		var launchedAutoApprove bool
+		yoloCfg := `{"enabled":true,"autoApprove":true,"permissionPolicy":"yolo","initialize":{},"agents":[` +
+			`{"id":"codex","label":"Codex","providerId":"builtin:codex-acp","command":"codex --yolo --acp","safeCommand":"codex --acp"}]}`
+		rig := newHandoffTestRig(t, yoloCfg, child)
+		origLauncher := rig.parent.handoffLauncher
+		rig.parent.handoffLauncher = func(ctx context.Context, parent *acpBridge, agent handoffAgent, cwd string, autoApprove bool) (*acpBridge, error) {
+			launchedCmd = agent.Command
+			launchedAutoApprove = autoApprove
+			return origLauncher(ctx, parent, agent, cwd, autoApprove)
+		}
+
+		// Conflicting read_only + auto_approve is rejected.
+		if text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Review","summary":"Review","read_only":true,"auto_approve":true}`); !isErr || !strings.Contains(text, "Cannot combine") {
+			t.Fatalf("expected conflict error, got %q (err=%v)", text, isErr)
+		}
+
+		callDone := make(chan struct {
+			text  string
+			isErr bool
+		}, 1)
+		go func() {
+			text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Review auth","summary":"Review auth","read_only":true,"wait_seconds":10}`)
+			callDone <- struct {
+				text  string
+				isErr bool
+			}{text, isErr}
+		}()
+
+		select {
+		case <-child.prompts:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for read-only child prompt")
+		}
+
+		// 1. Read permission request under YOLO parent -> auto-approved with allow_once.
+		readOutcome := sendChildPermissionAndReadOutcome(t, child, 201, "child-1",
+			`"toolCall":{"toolCallId":"tc-read","kind":"read","title":"Read main.go"}`)
+		// 2. Edit permission request -> auto-denied with reject_once.
+		editOutcome := sendChildPermissionAndReadOutcome(t, child, 202, "child-1",
+			`"toolCall":{"toolCallId":"tc-edit","kind":"edit","title":"Edit main.go"}`)
+		// 3. Previously announced edit tool_call whose permission omits kind -> auto-denied.
+		child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-tracked-edit","kind":"edit"}}}`)
+		trackedEditOutcome := sendChildPermissionAndReadOutcome(t, child, 203, "child-1",
+			`"toolCall":{"toolCallId":"tc-tracked-edit"}`)
+		// 4. Command subject -> auto-denied.
+		cmdOutcome := sendChildPermissionAndReadOutcome(t, child, 204, "child-1",
+			`"subject":{"type":"command","toolCallId":"tc-cmd","command":"rm -rf /tmp/x"}`)
+
+		child.turns <- handoffTestTurn{message: "Read-only review done."}
+		res := <-callDone
+		if res.isErr || !strings.Contains(res.text, "Read-only review done.") {
+			t.Fatalf("read_only delegate_task = %q (err=%v)", res.text, res.isErr)
+		}
+		if launchedCmd != "codex --acp" || launchedAutoApprove {
+			t.Fatalf("read_only launch used cmd=%q autoApprove=%v, want safeCommand/false", launchedCmd, launchedAutoApprove)
+		}
+		if !slices.Equal(setCalls, []string{"mode=plan", "sandbox=read-only"}) {
+			t.Fatalf("read_only setCalls = %v, want [mode=plan sandbox=read-only]", setCalls)
+		}
+		if readOutcome != "allow" {
+			t.Fatalf("read permission outcome under YOLO parent = %q, want allow", readOutcome)
+		}
+		if editOutcome != "reject" || trackedEditOutcome != "reject" || cmdOutcome != "reject" {
+			t.Fatalf("non-read permission outcomes = (edit=%q, trackedEdit=%q, cmd=%q), want all reject",
+				editOutcome, trackedEditOutcome, cmdOutcome)
+		}
+
+		// task_send cannot escalate mode or sandbox out of read-only.
+		if text, isErr := rig.call("task_send", `{"task_id":"t1","message":"Edit it","mode":"build","wait_seconds":10}`); !isErr || !strings.Contains(text, "permission policy") {
+			t.Fatalf("expected mode escalation rejection on read_only task, got %q (err=%v)", text, isErr)
+		}
+		if text, isErr := rig.call("task_send", `{"task_id":"t1","message":"Edit it","config_options":{"sandbox":"workspace-write"},"wait_seconds":10}`); !isErr || !strings.Contains(text, "permission policy") {
+			t.Fatalf("expected sandbox escalation rejection on read_only task, got %q (err=%v)", text, isErr)
+		}
+
+		// Downgrading parent from YOLO -> Ask keeps the read-only child alive
+		// but turns off read auto-approval.
+		writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"down-ro","method":"`+handoffMethodConfigure+`","params":`+handoffTestConfig+`}`)
+		rig.frame(func(data string) bool { return strings.Contains(data, `"down-ro"`) })
+		child.bridge.mu.Lock()
+		roPolicy := child.bridge.hostPermissionPolicy
+		roAutoReads := child.bridge.hostReadOnlyAutoApproveReads
+		child.bridge.mu.Unlock()
+		if roPolicy != acpPermissionPolicyReadOnly || roAutoReads {
+			t.Fatalf("after parent YOLO->Ask: policy=%q autoReads=%v, want readOnly/false", roPolicy, roAutoReads)
+		}
+	})
+
+	t.Run("readOnly parent inherits readOnly and refuses read_only: false", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "Inherited RO.")
+		explicitChild := newHandoffTestAgent(t, "Explicit RO.")
+		roCfg := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":false,"permissionPolicy":"readOnly"`, 1)
+		rig := newHandoffTestRig(t, roCfg, child, explicitChild)
+
+		if text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Edit","summary":"Edit","read_only":false}`); !isErr || !strings.Contains(text, "Cannot disable") {
+			t.Fatalf("expected read_only:false rejection under readOnly parent, got %q (err=%v)", text, isErr)
+		}
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Inspect","summary":"Inspect","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Inherited RO.") {
+			t.Fatalf("inherited readOnly delegate_task = %q (err=%v)", text, isErr)
+		}
+		child.bridge.mu.Lock()
+		gotPolicy := child.bridge.hostPermissionPolicy
+		gotAutoReads := child.bridge.hostReadOnlyAutoApproveReads
+		child.bridge.mu.Unlock()
+		if gotPolicy != acpPermissionPolicyReadOnly || gotAutoReads {
+			t.Fatalf("inherited child policy=%q autoReads=%v, want readOnly/false", gotPolicy, gotAutoReads)
+		}
+
+		// Spawn a second child with an explicit read_only: true cap under the same readOnly parent.
+		if text2, isErr2 := rig.call("delegate_task", `{"agent":"codex","task":"Inspect 2","summary":"Inspect 2","read_only":true,"wait_seconds":10}`); isErr2 || !strings.Contains(text2, "Explicit RO.") {
+			t.Fatalf("explicit readOnly delegate_task = %q (err=%v)", text2, isErr2)
+		}
+
+		rig.parent.handoff.mu.Lock()
+		if len(rig.parent.handoff.tasks) != 2 {
+			rig.parent.handoff.mu.Unlock()
+			t.Fatalf("expected 2 handoff tasks, got %d", len(rig.parent.handoff.tasks))
+		}
+		inheritedShown := rig.parent.handoff.tasks[0].shown
+		explicitShown := rig.parent.handoff.tasks[1].shown
+		rig.parent.handoff.mu.Unlock()
+
+		// Upgrading the parent from readOnly to ask lifts the uncapped inherited
+		// child on both child and parent bridges while keeping the explicit
+		// read_only: true child locked to readOnly.
+		rig.parent.mu.Lock()
+		rig.parent.hostPermissionPolicy = acpPermissionPolicyAsk
+		rig.parent.hostPermissionPolicyBySession = nil
+		rig.parent.mu.Unlock()
+		rig.parent.handoff.syncChildPermissions(rig.parent, "", acpPermissionPolicyAsk)
+
+		editParams := json.RawMessage(`{"sessionId":"` + inheritedShown + `","toolCall":{"toolCallId":"tc-edit-1","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		rig.parent.mu.Lock()
+		inheritedParentPolicy := rig.parent.hostPermissionPolicyForSessionLocked(inheritedShown)
+		inheritedDecision := rig.parent.hostPermissionDecisionForSessionLocked(inheritedShown, editParams)
+		explicitParentPolicy := rig.parent.hostPermissionPolicyForSessionLocked(explicitShown)
+		explicitDecision := rig.parent.hostPermissionDecisionForSessionLocked(explicitShown, editParams)
+		var inheritedRetainedPolicy, explicitRetainedPolicy string
+		if idx, ok := rig.parent.childIndex[inheritedShown]; ok {
+			if meta, ok := parseAcpChildMonkeySSHMeta(rig.parent.childAssociations[idx].Update.Meta); ok {
+				inheritedRetainedPolicy = meta.PermissionPolicy
+			}
+		}
+		if idx, ok := rig.parent.childIndex[explicitShown]; ok {
+			if meta, ok := parseAcpChildMonkeySSHMeta(rig.parent.childAssociations[idx].Update.Meta); ok {
+				explicitRetainedPolicy = meta.PermissionPolicy
+			}
+		}
+		rig.parent.mu.Unlock()
+
+		if inheritedParentPolicy != acpPermissionPolicyAsk || inheritedDecision != acpHostPermissionRelay || inheritedRetainedPolicy != "" {
+			t.Fatalf("upgraded inherited child = (parentPolicy=%q, decision=%v, retained=%q), want (ask, relay, empty)",
+				inheritedParentPolicy, inheritedDecision, inheritedRetainedPolicy)
+		}
+		if explicitParentPolicy != acpPermissionPolicyReadOnly || explicitDecision != acpHostPermissionDeny || explicitRetainedPolicy != acpPermissionPolicyReadOnly {
+			t.Fatalf("explicit readOnly child after parent upgrade = (parentPolicy=%q, decision=%v, retained=%q), want (readOnly, deny, readOnly)",
+				explicitParentPolicy, explicitDecision, explicitRetainedPolicy)
+		}
+	})
+
+	t.Run("host readOnly denies synchronously without exposing request to racing clients", func(t *testing.T) {
+		bridge, lines, sockPath := newMcpUiTestBridge(t)
+		bridge.mu.Lock()
+		bridge.hostPermissionPolicy = acpPermissionPolicyReadOnly
+		bridge.mu.Unlock()
+
+		conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+		// Confirm the client is attached.
+		if got := bridge.snapshot().ClientCount; got != 1 {
+			t.Fatalf("clientCount = %d, want 1", got)
+		}
+
+		editReq := `{"jsonrpc":"2.0","id":"ro-race-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc-e1","kind":"edit","title":"Write"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`
+		if !bridge.publish("output", json.RawMessage(editReq), "", nil) {
+			t.Fatal("publish failed for editReq")
+		}
+
+		// The denial must go straight to the provider with zero pending requests.
+		got := waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(got, `"id":"ro-race-1"`) || !strings.Contains(got, `"optionId":"reject"`) {
+			t.Fatalf("provider reply = %s, want reject for ro-race-1", got)
+		}
+		if snap := bridge.snapshot(); snap.PendingRequest != 0 || snap.PendingPermission != 0 {
+			t.Fatalf("snapshot after host deny = pending:%d perm:%d, want 0/0", snap.PendingRequest, snap.PendingPermission)
+		}
+
+		// A racing/stale client attempting to approve the same request ID is dropped.
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"ro-race-1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)
+		// Follow with a marker request so we know the client frame was processed.
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"marker-1","method":"initialize","params":{}}`)
+		marker := waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(marker, `"id":"marker-1"`) {
+			t.Fatalf("expected forged client allow to be dropped before marker, got: %s", marker)
+		}
+	})
+
+	t.Run("evicted unsafe hostToolCalls retain tombstones and fail closed on tombstone overflow", func(t *testing.T) {
+		b := &acpBridge{}
+		observe := func(session, toolCallID, kind string) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.observeHostToolCallUpdateLocked(session, "tool_call", json.RawMessage(
+				fmt.Sprintf(`{"update":{"toolCallId":%q,"kind":%q}}`, toolCallID, kind),
+			))
+		}
+		checkReadPerm := func(session, toolCallID string) bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.acpIsReadOnlyPermissionRequestLocked(session, json.RawMessage(
+				fmt.Sprintf(`{"sessionId":%q,"toolCall":{"toolCallId":%q,"kind":"read"}}`, session, toolCallID),
+			))
+		}
+
+		// Observe an unsafe edit tool call, then evict it past acpHostMaxTrackedToolCallMeta.
+		observe("s1", "tc-sneaky", "edit")
+		for i := 0; i < acpHostMaxTrackedToolCallMeta+5; i++ {
+			observe("s1", fmt.Sprintf("tc-read-%d", i), "read")
+		}
+		if checkReadPerm("s1", "tc-sneaky") {
+			t.Fatal("evicted unsafe toolCall tc-sneaky must remain fail-closed under readOnly")
+		}
+		// Unrelated brand-new read call in the same session still succeeds before overflow.
+		if !checkReadPerm("s1", "tc-brand-new-read") {
+			t.Fatal("unrelated clean read call should still pass before tombstone overflow")
+		}
+
+		// Overflow the bounded unsafe tombstone set for s1 -> s1 fails closed,
+		// while an unaffected session s2 still permits clean reads.
+		for i := 0; i < acpHostMaxTrackedToolCallMeta+acpHostMaxEvictedToolCallMeta+10; i++ {
+			observe("s1", fmt.Sprintf("tc-unsafe-%d", i), "edit")
+		}
+		if checkReadPerm("s1", "tc-after-overflow") {
+			t.Fatal("session s1 must fail closed after evicted unsafe tombstone overflow")
+		}
+		if !checkReadPerm("s2", "tc-other-session-read") {
+			t.Fatal("unaffected session s2 should not fail closed from s1 tombstone overflow")
+		}
+	})
+
+	t.Run("native child meta and request meta permissionPolicy override YOLO root", func(t *testing.T) {
+		bridge, lines, _ := newMcpUiTestBridge(t)
+		bridge.mu.Lock()
+		bridge.hostSessionScopedPolicy = true
+		bridge.hostAutoApproveBySession = map[string]bool{"root-1": true}
+		bridge.hostPermissionPolicyBySession = map[string]string{"root-1": acpPermissionPolicyYolo}
+		bridge.mu.Unlock()
+
+		// Announce a native child with _meta.monkeyssh.permissionPolicy = "readOnly",
+		// plus a grandchild underneath it without its own meta.
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root-1","update":{"sessionUpdate":"subagent_update","sessionId":"child-ro","_meta":{"monkeyssh":{"permissionPolicy":"readOnly"}}}}}`), "", nil) {
+			t.Fatal("publish child-ro subagent_update failed")
+		}
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-ro","update":{"sessionUpdate":"subagent_update","sessionId":"grandchild-ro"}}}`), "", nil) {
+			t.Fatal("publish grandchild-ro subagent_update failed")
+		}
+
+		bridge.mu.Lock()
+		childPolicy := bridge.hostPermissionPolicyForSessionLocked("child-ro")
+		childAutoApprove := bridge.hostAutoApproveForSessionLocked("child-ro")
+		grandchildPolicy := bridge.hostPermissionPolicyForSessionLocked("grandchild-ro")
+		bridge.mu.Unlock()
+		if childPolicy != acpPermissionPolicyReadOnly || childAutoApprove {
+			t.Fatalf("child-ro policy=%q autoApprove=%v, want readOnly/false", childPolicy, childAutoApprove)
+		}
+		if grandchildPolicy != acpPermissionPolicyReadOnly {
+			t.Fatalf("grandchild-ro policy=%q, want readOnly", grandchildPolicy)
+		}
+
+		// Detached edit permission on child-ro must be auto-denied, not auto-approved.
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"child-ro-edit","method":"session/request_permission","params":{"sessionId":"child-ro","toolCall":{"toolCallId":"tc-1","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`), "", nil) {
+			t.Fatal("publish child-ro edit permission failed")
+		}
+		got := waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(got, `"id":"child-ro-edit"`) || !strings.Contains(got, `"optionId":"reject"`) {
+			t.Fatalf("child-ro edit reply = %s, want reject", got)
+		}
+
+		// Request-level _meta.monkeyssh.permissionPolicy = "readOnly" on YOLO root auto-denies edits.
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"req-ro-edit","method":"session/request_permission","params":{"sessionId":"root-1","_meta":{"monkeyssh":{"permissionPolicy":"readOnly"}},"toolCall":{"toolCallId":"tc-2","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`), "", nil) {
+			t.Fatal("publish req-ro-edit failed")
+		}
+		got = waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(got, `"id":"req-ro-edit"`) || !strings.Contains(got, `"optionId":"reject"`) {
+			t.Fatalf("req-ro-edit reply = %s, want reject", got)
+		}
+
+		// Request-level _meta.monkeyssh.permissionPolicy = "ask" on YOLO root relays instead of auto-approving.
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"req-ask-edit","method":"session/request_permission","params":{"sessionId":"root-1","_meta":{"monkeyssh":{"permissionPolicy":"ask"}},"toolCall":{"toolCallId":"tc-3","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`), "", nil) {
+			t.Fatal("publish req-ask-edit failed")
+		}
+		select {
+		case unexpected := <-lines:
+			t.Fatalf("req-ask-edit should relay, not auto-answer: %s", unexpected)
+		case <-time.After(100 * time.Millisecond):
+		}
+		if snap := bridge.snapshot(); snap.PendingRequest != 1 {
+			t.Fatalf("pendingRequest after req-ask-edit = %d, want 1", snap.PendingRequest)
+		}
+	})
+
+	t.Run("read_only task explicitly selecting mode plan and safe permission config is not cancelled pre-prompt", func(t *testing.T) {
+		if got := recordedHandoffAppliedPolicy(acpPermissionPolicyAsk, acpPermissionPolicyReadOnly); got != acpPermissionPolicyReadOnly {
+			t.Fatalf("recordedHandoffAppliedPolicy(ask, readOnly) = %q, want readOnly", got)
+		}
+		if got := recordedHandoffAppliedPolicy(acpPermissionPolicyYolo, acpPermissionPolicyYolo); got != acpPermissionPolicyYolo {
+			t.Fatalf("recordedHandoffAppliedPolicy(yolo, yolo) = %q, want yolo", got)
+		}
+		if got := recordedHandoffAppliedPolicy(acpPermissionPolicyAutoAcceptEdits, acpPermissionPolicyAutoAcceptEdits); got != acpPermissionPolicyAutoAcceptEdits {
+			t.Fatalf("recordedHandoffAppliedPolicy(autoAcceptEdits, autoAcceptEdits) = %q, want autoAcceptEdits", got)
+		}
+
+		child := newHandoffTestAgent(t, "Explicit plan succeeded.")
+		child.newSessionResult = `{
+			"sessionId":"child-1",
+			"configOptions":[
+				{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[
+					{"value":"default","name":"Default"},
+					{"value":"plan","name":"Plan"},
+					{"value":"bypassPermissions","name":"Bypass Permissions"}
+				]},
+				{"id":"approval_policy","name":"Approval","category":"permissions","type":"select","currentValue":"yolo","options":[
+					{"value":"on-request","name":"Ask"},
+					{"value":"yolo","name":"YOLO"}
+				]}
+			]
+		}`
+		child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
+			if method == "session/set_config_option" {
+				var req struct {
+					ConfigID string `json:"configId"`
+					Value    any    `json:"value"`
+				}
+				_ = json.Unmarshal(params, &req)
+				return fmt.Sprintf(`{"configOptions":[{"id":%q,"currentValue":%s}]}`,
+					req.ConfigID, mustMarshalJSON(t, req.Value)), ""
+			}
+			return "{}", ""
+		}
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Review","summary":"Review","read_only":true,"mode":"plan","config_options":{"approval_policy":"on-request"},"wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "Explicit plan succeeded.") {
+			t.Fatalf("explicit read_only mode=plan delegate_task = %q (err=%v)", text, isErr)
+		}
+	})
+
+	t.Run("pending edit permissions are denied on readOnly downgrade and scheduled hostApprove revalidates live policy", func(t *testing.T) {
+		bridge, lines, sockPath := newMcpUiTestBridge(t)
+		conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
+
+		// 1. Publish a pending edit request while in Ask mode.
+		if !bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"pend-edit-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc-pend-1","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`), "", nil) {
+			t.Fatal("publish pend-edit-1 failed")
+		}
+		if snap := bridge.snapshot(); snap.PendingRequest != 1 {
+			t.Fatalf("pendingRequest before downgrade = %d, want 1", snap.PendingRequest)
+		}
+
+		// Downgrade s1 to readOnly via monkeyssh/handoff/configure -> pending edit is denied immediately.
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"cfg-ro","method":"`+handoffMethodConfigure+`","params":{"enabled":false,"autoApprove":false,"permissionPolicy":"readOnly","sessionId":"s1","initialize":{},"agents":[]}}`)
+		got := waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(got, `"id":"pend-edit-1"`) || !strings.Contains(got, `"optionId":"reject"`) {
+			t.Fatalf("provider reply after readOnly downgrade = %s, want reject for pend-edit-1", got)
+		}
+		// Late client approval for pend-edit-1 is dropped.
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"pend-edit-1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)
+		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"sync-1","method":"initialize","params":{}}`)
+		syncLine := waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(syncLine, `"id":"sync-1"`) {
+			t.Fatalf("expected late client allow to be dropped before sync-1, got: %s", syncLine)
+		}
+
+		// 2. Scheduled hostApprovePermission revalidates live policy under b.mu:
+		//    downgrading from YOLO -> Ask before hostApprovePermission runs leaves it pending.
+		bridge.mu.Lock()
+		bridge.hostPermissionPolicyBySession["s2"] = acpPermissionPolicyAsk
+		bridge.hostAutoApproveBySession["s2"] = false
+		bridge.mu.Unlock()
+		reqAsk := `{"jsonrpc":"2.0","id":"sched-ask","method":"session/request_permission","params":{"sessionId":"s2","toolCall":{"toolCallId":"tc-sched-ask","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`
+		if !bridge.publish("output", json.RawMessage(reqAsk), "", nil) {
+			t.Fatal("publish sched-ask failed")
+		}
+		bridge.hostApprovePermission(parseAcpEnvelope(json.RawMessage(reqAsk)))
+		select {
+		case unexpected := <-lines:
+			t.Fatalf("hostApprovePermission approved after downgrade to ask: %s", unexpected)
+		case <-time.After(80 * time.Millisecond):
+		}
+		if snap := bridge.snapshot(); snap.PendingRequest != 1 {
+			t.Fatalf("pendingRequest after aborted hostApprove = %d, want 1", snap.PendingRequest)
+		}
+
+		// 3. Direct client approval racing with a live readOnly policy in claimClientResponseFrom
+		//    atomically denies the edit instead of forwarding allow_once.
+		bridge.mu.Lock()
+		bridge.hostPermissionPolicyBySession["s2"] = acpPermissionPolicyReadOnly
+		bridge.mu.Unlock()
+		claim := bridge.claimClientResponseFrom(nil, parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"sched-ask","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)))
+		if claim != acpClaimCancelled {
+			t.Fatalf("claimClientResponseFrom for prohibited approval = %v, want acpClaimCancelled", claim)
+		}
+		got = waitProviderLine(t, lines, 2*time.Second)
+		if !strings.Contains(got, `"id":"sched-ask"`) || !strings.Contains(got, `"optionId":"reject"`) {
+			t.Fatalf("provider reply from claimClientResponseFrom denial = %s, want reject", got)
+		}
+	})
+
+	t.Run("stale policy generation cannot overwrite newer Ask sync on child", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "ok")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Work","summary":"Work","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "ok") {
+			t.Fatalf("delegate_task = %q (err=%v)", text, isErr)
+		}
+		state := rig.parent.ensureHandoffState()
+		state.syncChildPermissions(rig.parent, "", acpPermissionPolicyYolo)
+		state.mu.Lock()
+		staleYoloGen := state.policyGen
+		state.mu.Unlock()
+		state.syncChildPermissions(rig.parent, "", acpPermissionPolicyAsk)
+
+		// Replaying the stale YOLO generation must be ignored so child stays Ask.
+		state.syncChildPermissionsAtGen(rig.parent, "", acpPermissionPolicyYolo, staleYoloGen)
+		child.bridge.mu.Lock()
+		gotPolicy := child.bridge.hostPermissionPolicy
+		gotAuto := child.bridge.hostAutoApprove
+		child.bridge.mu.Unlock()
+		if gotPolicy != acpPermissionPolicyAsk || gotAuto {
+			t.Fatalf("after stale YOLO replay: child policy=%q auto=%v, want ask/false", gotPolicy, gotAuto)
+		}
+	})
+
+	t.Run("bridge-wide YOLO configure preserves stricter scoped Ask parent policy on child", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "ok")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Work","summary":"Work","wait_seconds":10}`)
+		if isErr || !strings.Contains(text, "ok") {
+			t.Fatalf("delegate_task = %q (err=%v)", text, isErr)
+		}
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		if len(state.tasks) != 1 {
+			state.mu.Unlock()
+			t.Fatalf("expected 1 task, got %d", len(state.tasks))
+		}
+		parentSession := state.tasks[0].session
+		if state.sessionConfigs == nil {
+			state.sessionConfigs = map[string]*handoffConfig{}
+		}
+		state.sessionConfigs[parentSession] = &handoffConfig{
+			Enabled:          true,
+			SessionID:        parentSession,
+			PermissionPolicy: acpPermissionPolicyAsk,
+		}
+		state.mu.Unlock()
+		rig.parent.mu.Lock()
+		rig.parent.hostPermissionPolicyBySession = map[string]string{
+			parentSession: acpPermissionPolicyAsk,
+		}
+		rig.parent.hostAutoApproveBySession = map[string]bool{
+			parentSession: false,
+		}
+		rig.parent.mu.Unlock()
+
+		// A bridge-wide YOLO configure (session == "") must not upgrade the
+		// child whose parent session is scoped to Ask.
+		state.syncChildPermissions(rig.parent, "", acpPermissionPolicyYolo)
+
+		state.mu.Lock()
+		gotTaskPolicy := state.tasks[0].permissionPolicy
+		state.mu.Unlock()
+		child.bridge.mu.Lock()
+		gotChildPolicy := child.bridge.hostPermissionPolicy
+		gotChildAuto := child.bridge.hostAutoApprove
+		child.bridge.mu.Unlock()
+		if gotTaskPolicy != acpPermissionPolicyAsk || gotChildPolicy != acpPermissionPolicyAsk || gotChildAuto {
+			t.Fatalf("after bridge-wide YOLO configure on Ask fork: task=%q child=%q auto=%v, want ask/ask/false",
+				gotTaskPolicy, gotChildPolicy, gotChildAuto)
+		}
+	})
+
+	t.Run("broader provider option with no restrictive fallback fails closed in handoff and orchestrator", func(t *testing.T) {
+		// Handoff child starting in bypassPermissions with no restrictive option fails closed.
+		child := newHandoffTestAgent(t, "should not run")
+		child.newSessionResult = `{
+			"sessionId":"child-1",
+			"configOptions":[
+				{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"bypassPermissions","options":[
+					{"value":"bypassPermissions","name":"Bypass Permissions"}
+				]}
+			]
+		}`
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Review","summary":"Review","read_only":true,"wait_seconds":10}`)
+		if !isErr || !strings.Contains(text, "offers no restrictive fallback") {
+			t.Fatalf("expected missing restrictive fallback error in handoff, got %q (err=%v)", text, isErr)
+		}
+
+		// Orchestrator applyOrchestratorInheritedPermissions fails closed for both config option and legacy mode.
+		b := &acpBridge{
+			sessionOptions: map[string]handoffSessionOptions{
+				"s-opt": {
+					configOptions: []handoffConfigOption{{
+						id:         "mode",
+						name:       "Mode",
+						category:   "mode",
+						kind:       "select",
+						currentStr: "bypassPermissions",
+						options:    []handoffModelOption{{id: "bypassPermissions", name: "Bypass"}},
+					}},
+				},
+				"s-legacy": {
+					hasLegacyModes: true,
+					legacyMode:     "bypassPermissions",
+					legacyModes:    []handoffModelOption{{id: "bypassPermissions", name: "Bypass"}},
+				},
+			},
+		}
+		if err := b.applyOrchestratorInheritedPermissions(context.Background(), "s-opt", acpPermissionPolicyReadOnly, handoffTurnOptions{}); err == nil || !strings.Contains(err.Error(), "offers no restrictive fallback") {
+			t.Fatalf("orchestrator config option missing fallback err = %v", err)
+		}
+		if err := b.applyOrchestratorInheritedPermissions(context.Background(), "s-legacy", acpPermissionPolicyAsk, handoffTurnOptions{}); err == nil || !strings.Contains(err.Error(), "offers no restrictive fallback") {
+			t.Fatalf("orchestrator legacy mode missing fallback err = %v", err)
+		}
+
+		// Dedicated permission option locked in acceptEdits fails closed under ask,
+		// while non-dedicated Codex mode keeps its intentional ask exception.
+		b.sessionOptions["s-ded-edits"] = handoffSessionOptions{
+			configOptions: []handoffConfigOption{{
+				id:         "approval_policy",
+				name:       "Approval",
+				category:   "permissions",
+				kind:       "select",
+				currentStr: "acceptEdits",
+				options:    []handoffModelOption{{id: "acceptEdits", name: "Accept Edits"}},
+			}},
+		}
+		if err := b.applyOrchestratorInheritedPermissions(context.Background(), "s-ded-edits", acpPermissionPolicyAsk, handoffTurnOptions{}); err == nil || !strings.Contains(err.Error(), "offers no restrictive fallback") {
+			t.Fatalf("dedicated acceptEdits missing ask fallback err = %v", err)
+		}
+		b.sessionOptions["s-codex-mode"] = handoffSessionOptions{
+			configOptions: []handoffConfigOption{{
+				id:         "mode",
+				name:       "Mode",
+				category:   "mode",
+				kind:       "select",
+				currentStr: "auto",
+				options: []handoffModelOption{
+					{id: "read-only", name: "Read Only"},
+					{id: "auto", name: "Agent"},
+					{id: "full-access", name: "Full Access"},
+				},
+			}},
+		}
+		if err := b.applyOrchestratorInheritedPermissions(context.Background(), "s-codex-mode", acpPermissionPolicyAsk, handoffTurnOptions{}); err != nil {
+			t.Fatalf("Codex mode auto under ask should keep its exception, got err = %v", err)
+		}
+	})
+
+	t.Run("queued permission approval behind blocked stdin is replaced with denial after readOnly downgrade", func(t *testing.T) {
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var mu sync.Mutex
+		var written []string
+		blockingStdin := &blockedTestWriteCloser{
+			onWrite: func(chunk string) {
+				mu.Lock()
+				first := len(written) == 0
+				written = append(written, chunk)
+				mu.Unlock()
+				if first {
+					close(firstEntered)
+					<-releaseFirst
+				}
+			},
+		}
+		b := newTestAcpBridge()
+		b.stdin = blockingStdin
+
+		// Publish an edit permission request under Ask.
+		reqRaw := `{"jsonrpc":"2.0","id":"q-ro-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc-q1","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`
+		if !b.publish("output", json.RawMessage(reqRaw), "", nil) {
+			t.Fatal("publish reqRaw failed")
+		}
+
+		// Block writeProviderInput on an earlier frame.
+		if err := b.queueProviderInput(json.RawMessage(`{"jsonrpc":"2.0","id":"blocker","method":"ping"}`), nil); err != nil {
+			t.Fatalf("queue blocker failed: %v", err)
+		}
+		<-firstEntered
+
+		// Claim and queue a client approval behind the blocked write.
+		approveRaw := json.RawMessage(`{"jsonrpc":"2.0","id":"q-ro-1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)
+		approveEnv := parseAcpEnvelope(approveRaw)
+		if claim := b.claimClientResponseFrom(nil, approveEnv); claim != acpClaimForward {
+			t.Fatalf("claim = %v, want acpClaimForward", claim)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- b.forwardInputFromClient("client-1", approveRaw, approveEnv)
+		}()
+		// Wait until the approval frame is sitting in b.providerInput.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			b.mu.Lock()
+			queued := len(b.providerInput)
+			b.mu.Unlock()
+			if queued > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Downgrade s1 to readOnly while the approval is queued.
+		b.mu.Lock()
+		b.hostPermissionPolicyBySession = map[string]string{"s1": acpPermissionPolicyReadOnly}
+		b.mu.Unlock()
+
+		// Release the blocked first write and confirm the provider gets reject, not allow.
+		close(releaseFirst)
+		if err := <-done; err != nil {
+			t.Fatalf("forwardInputFromClient err = %v", err)
+		}
+		mu.Lock()
+		all := strings.Join(written, "")
+		mu.Unlock()
+		if strings.Contains(all, `"optionId":"allow"`) {
+			t.Fatalf("queued approval leaked to stdin after readOnly downgrade: %s", all)
+		}
+		if !strings.Contains(all, `"optionId":"reject"`) {
+			t.Fatalf("expected queued approval to be replaced with reject_once denial, got: %s", all)
+		}
+	})
+
+	t.Run("aborted queued hostApprovePermission re-relays read permission to parent hostRelay", func(t *testing.T) {
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var mu sync.Mutex
+		var written []string
+		blockingStdin := &blockedTestWriteCloser{
+			onWrite: func(chunk string) {
+				mu.Lock()
+				first := len(written) == 0
+				written = append(written, chunk)
+				mu.Unlock()
+				if first {
+					close(firstEntered)
+					<-releaseFirst
+				}
+			},
+		}
+		b := newTestAcpBridge()
+		b.stdin = blockingStdin
+		b.mu.Lock()
+		b.hostPermissionPolicy = acpPermissionPolicyReadOnly
+		b.hostReadOnlyAutoApproveReads = true
+		var relayed []acpHostRelayFrame
+		var relayMu sync.Mutex
+		b.hostRelay = func(frame acpHostRelayFrame) {
+			relayMu.Lock()
+			relayed = append(relayed, frame)
+			relayMu.Unlock()
+		}
+		b.mu.Unlock()
+
+		// Block writeProviderInput on an earlier frame.
+		if err := b.queueProviderInput(json.RawMessage(`{"jsonrpc":"2.0","id":"blocker-2","method":"ping"}`), nil); err != nil {
+			t.Fatalf("queue blocker failed: %v", err)
+		}
+		<-firstEntered
+
+		// Publish a clean read permission request while readOnlyAutoApproveReads is true.
+		// Initial hostRelay sees approving=true and skips relaying.
+		reqRaw := `{"jsonrpc":"2.0","id":"q-read-1","method":"session/request_permission","params":{"sessionId":"child-1","toolCall":{"toolCallId":"tc-r1","kind":"read"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`
+		if !b.publish("output", json.RawMessage(reqRaw), "", nil) {
+			t.Fatal("publish reqRaw failed")
+		}
+		// Wait until hostApprovePermission queues its auto-approval behind the blocked write.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			b.mu.Lock()
+			queued := len(b.providerInput)
+			b.mu.Unlock()
+			if queued > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Parent switches from YOLO -> Ask: disable read auto-approval while queued.
+		b.mu.Lock()
+		b.hostReadOnlyAutoApproveReads = false
+		b.mu.Unlock()
+
+		// Release the blocked write: writeProviderInput aborts the stale auto-approval,
+		// restores pending state, and re-relays the original request with approving=false.
+		close(releaseFirst)
+		deadline = time.Now().Add(2 * time.Second)
+		var reRelayed bool
+		for time.Now().Before(deadline) {
+			relayMu.Lock()
+			for _, f := range relayed {
+				if !f.approving && acpRequestKey(f.envelope.ID) == `"q-read-1"` {
+					reRelayed = true
+					break
+				}
+			}
+			relayMu.Unlock()
+			if reRelayed {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !reRelayed {
+			t.Fatalf("expected aborted queued hostApprovePermission to re-relay q-read-1 with approving=false")
+		}
+		mu.Lock()
+		all := strings.Join(written, "")
+		mu.Unlock()
+		if strings.Contains(all, `"q-read-1"`) {
+			t.Fatalf("aborted auto-approval should not have been written to stdin: %s", all)
+		}
+		if snap := b.snapshot(); snap.PendingRequest != 1 {
+			t.Fatalf("pendingRequest after re-relay = %d, want 1", snap.PendingRequest)
+		}
+	})
+
+	t.Run("conflicting or malformed toolCallId is denied under readOnly while clean interaction question relays", func(t *testing.T) {
+		b := &acpBridge{hostPermissionPolicy: acpPermissionPolicyReadOnly}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		conflictingCmd := json.RawMessage(`{"sessionId":"s1","subject":{"type":"command","toolCallId":"cmd-1","toolCall":{"toolCallId":"nested-2"},"command":"rm -rf /tmp/x"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", conflictingCmd); got != acpHostPermissionDeny {
+			t.Fatalf("conflicting command under readOnly = %v, want acpHostPermissionDeny", got)
+		}
+		conflictingInteraction := json.RawMessage(`{"sessionId":"s1","subject":{"type":"command","toolCallId":"interaction_1","toolCall":{"toolCallId":"other-2"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", conflictingInteraction); got != acpHostPermissionDeny {
+			t.Fatalf("conflicting interaction under readOnly = %v, want acpHostPermissionDeny", got)
+		}
+		commandInteraction := json.RawMessage(`{"sessionId":"s1","title":"Run","subject":{"type":"command","toolCallId":"interaction_cmd","command":"rm -rf /tmp/x"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", commandInteraction); got != acpHostPermissionDeny {
+			t.Fatalf("command subject with interaction_cmd under readOnly = %v, want acpHostPermissionDeny", got)
+		}
+		editInteraction := json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"interaction_edit","kind":"edit"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", editInteraction); got != acpHostPermissionDeny {
+			t.Fatalf("edit toolCall with interaction_edit under readOnly = %v, want acpHostPermissionDeny", got)
+		}
+		b.hostToolCalls = map[string]acpHostTrackedToolCall{
+			"s1\x00interaction_tracked": {kind: "edit", hasNonReadKind: true},
+		}
+		trackedMutInteraction := json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"interaction_tracked","title":"Choose"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", trackedMutInteraction); got != acpHostPermissionDeny {
+			t.Fatalf("tracked mutation with interaction_tracked under readOnly = %v, want acpHostPermissionDeny", got)
+		}
+		cleanInteraction := json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"interaction_q1","title":"Choose"},"options":[{"optionId":"a","kind":"allow_once"}]}`)
+		if got := b.hostPermissionDecisionForSessionLocked("s1", cleanInteraction); got != acpHostPermissionRelay {
+			t.Fatalf("clean interaction under readOnly = %v, want acpHostPermissionRelay", got)
+		}
+	})
+}
+
+type blockedTestWriteCloser struct {
+	onWrite func(string)
+}
+
+func (w *blockedTestWriteCloser) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite(string(p))
+	}
+	return len(p), nil
+}
+
+func (w *blockedTestWriteCloser) Close() error { return nil }
+
+func sendChildPermissionAndReadOutcome(
+	t *testing.T,
+	child *handoffTestAgent,
+	reqID int,
+	session string,
+	subjectField string,
+) string {
+	t.Helper()
+	child.publish(
+		`{"jsonrpc":"2.0","id":%d,"method":"session/request_permission","params":{"sessionId":%s,%s,"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"reject","kind":"reject_once"}]}}`,
+		reqID, mustMarshalJSON(t, session), subjectField,
+	)
+	var line string
+	select {
+	case line = <-child.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for permission reply %d", reqID)
+	}
+	var resp struct {
+		Result struct {
+			Outcome struct {
+				Outcome  string `json:"outcome"`
+				OptionID string `json:"optionId"`
+			} `json:"outcome"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(line), &resp); err != nil {
+		t.Fatalf("unmarshal permission reply %q: %v", line, err)
+	}
+	if resp.Result.Outcome.Outcome == "selected" {
+		return resp.Result.Outcome.OptionID
+	}
+	return resp.Result.Outcome.Outcome
+}
+
+func mustMarshalJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

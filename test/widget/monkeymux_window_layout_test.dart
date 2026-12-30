@@ -20,6 +20,7 @@ import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/models/window_linked_artifact.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
@@ -1143,6 +1144,52 @@ void main() {
         expect(built, 1);
         expect(title('compile'), findsOneWidget);
         expect(titles, 0, reason: 'other titles are not worked out again');
+      });
+
+      testWidgets('linked artifacts build only a row they are new to', (
+        tester,
+      ) async {
+        // Every snapshot comes with new windows and new lists of artifacts.
+        List<TmuxWindow> snapshot({
+          required int linked,
+          String last = 'last',
+        }) => [
+          _win('@0', 0, 'first', active: true),
+          for (var i = 1; i < 8; i++)
+            _win('@$i', i, 'window $i').copyWith(
+              linkedArtifacts: [
+                if (i <= linked)
+                  WindowLinkedArtifact(
+                    kind: LinkedArtifactKind.pullRequest,
+                    url: 'https://example.com/app/pull/$i',
+                    number: i,
+                  ),
+              ],
+            ),
+          _win('@8', 8, last),
+        ];
+
+        Future<int> rebuilds(List<TmuxWindow> windows) =>
+            countRowBuilds<AgentToolIcon>(() async {
+              mux.emitWindows(windows);
+              await tester.pumpAndSettle();
+            });
+
+        await pump(tester, snapshot(linked: 3));
+        // A narrow sidebar has no room for the icon, and the rail offers no
+        // artifacts at all.
+        final offers = find.byWidgetPredicate(
+          (widget) =>
+              widget is Semantics &&
+              (widget.properties.customSemanticsActions?.keys ?? const []).any(
+                (action) => action.label == 'Linked artifacts (1)',
+              ),
+        );
+        expect(offers, findsNWidgets(expanded ? 3 : 0));
+        expect(await rebuilds(snapshot(linked: 3)), 0);
+        expect(await rebuilds(snapshot(linked: 3, last: 'renamed')), 1);
+        expect(await rebuilds(snapshot(linked: 4, last: 'renamed')), 1);
+        expect(offers, findsNWidgets(expanded ? 4 : 0));
       });
 
       testWidgets('rows follow windows that close, move, open and rename', (
