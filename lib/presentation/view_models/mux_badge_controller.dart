@@ -10,7 +10,8 @@ import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/mux_session_end_holds.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
 import '../../domain/services/ssh_service.dart';
-import '../../domain/services/tmux_service.dart' show isAppInForeground;
+import '../../domain/services/tmux_service.dart'
+    show TmuxService, isAppInForeground;
 
 /// A workspace on a connection.
 typedef MuxWorkspace = ({RemoteMuxBackend backend, String name});
@@ -116,8 +117,9 @@ class MuxBadgeController extends ChangeNotifier {
     _restored = true;
   }
 
-  /// Whether [windows] come from [restore] and no full list has confirmed
-  /// them. A recreated workspace can give their IDs to other windows.
+  /// Whether [windows] come from [restore] and the host has not listed them
+  /// since. A recreated workspace can give their IDs to other windows, and
+  /// events can still describe the old ones from a cache.
   bool get isRestored => _restored;
   bool _restored = false;
 
@@ -126,7 +128,7 @@ class MuxBadgeController extends ChangeNotifier {
     List<TmuxWindow> windows,
     String sessionName,
     RemoteMuxBackend muxBackend, {
-    bool isFullList = true,
+    bool isListed = false,
   }) {
     _lastWindows[session] = windows.isEmpty
         ? null
@@ -135,7 +137,7 @@ class MuxBadgeController extends ChangeNotifier {
             extraFlags: _flagsFor(muxBackend),
             windows: windows,
           );
-    if (isFullList) _restored = false;
+    if (isListed) _restored = false;
     _change(() {
       this.windows = windows;
       this.sessionName = sessionName;
@@ -244,6 +246,14 @@ class MuxBadgeController extends ChangeNotifier {
     });
   }
 
+  /// Events make another query unnecessary, unless restored windows still wait
+  /// for the host to list them.
+  void _cancelRetryAfterEvent() {
+    if (_restored) return;
+    _tmuxRetryTimer?.cancel();
+    _tmuxRetryTimer = null;
+  }
+
   Future<void> queryTmux() async {
     final queryGeneration = ++_tmuxQueryGeneration;
     final session = getSession();
@@ -318,8 +328,8 @@ class MuxBadgeController extends ChangeNotifier {
     }
     if (event is TmuxWindowListEvent) {
       _windowReloadGeneration += 1;
-      _tmuxRetryTimer?.cancel();
-      _tmuxRetryTimer = null;
+      _snapshotsDuringReload?.clear();
+      _cancelRetryAfterEvent();
       if (event.windows.isEmpty && muxBackend == RemoteMuxBackend.monkeyMux) {
         _show(session, const [], sessionName, muxBackend);
         unawaited(disconnectEndedMonkeyMuxSession(session));
@@ -346,11 +356,10 @@ class MuxBadgeController extends ChangeNotifier {
     // A per-window snapshot cannot remove a closed window, so an in-flight
     // reload still decides membership; the snapshot is replayed onto it.
     _snapshotsDuringReload?.add(event as TmuxWindowSnapshotEvent);
-    _tmuxRetryTimer?.cancel();
-    _tmuxRetryTimer = null;
+    _cancelRetryAfterEvent();
     final nextWindows = applyTmuxWindowChangeEvent(currentWindows, event);
     if (_shows(nextWindows, sessionName, muxBackend)) return;
-    _show(session, nextWindows, sessionName, muxBackend, isFullList: false);
+    _show(session, nextWindows, sessionName, muxBackend);
   }
 
   Future<void> _refreshTmuxWindows(
@@ -371,20 +380,21 @@ class MuxBadgeController extends ChangeNotifier {
     final snapshots = _snapshotsDuringReload = <TmuxWindowSnapshotEvent>[];
     try {
       final mux = serviceForBackend(muxBackend);
-      final listed = await mux.listWindows(
-        session,
-        sessionName,
-        extraFlags: _flagsFor(muxBackend),
-      );
+      final extraFlags = _flagsFor(muxBackend);
+      // tmux may answer from its cache, which cannot confirm restored windows.
+      final listed = await (_restored && mux is TmuxService
+          ? mux.freshWindows(session, sessionName, extraFlags: extraFlags)
+          : mux.listWindows(session, sessionName, extraFlags: extraFlags));
       if (!_isCurrentTmuxQuery(queryGeneration)) {
         return;
       }
-      if (reloadGeneration < _windowReloadGeneration) return;
+      // A list event is newer, but only this answer confirms restored windows.
+      if (reloadGeneration < _windowReloadGeneration && !_restored) return;
       final windows = snapshots.fold(listed, applyTmuxWindowChangeEvent);
       if (windows.isEmpty && muxBackend == RemoteMuxBackend.monkeyMux) {
         _tmuxRetryTimer?.cancel();
         _tmuxRetryTimer = null;
-        _show(session, const [], sessionName, muxBackend);
+        _show(session, const [], sessionName, muxBackend, isListed: true);
         await disconnectEndedMonkeyMuxSession(session);
         return;
       }
@@ -396,7 +406,7 @@ class MuxBadgeController extends ChangeNotifier {
         _tmuxRetryTimer = null;
       }
       if (_shows(windows, sessionName, muxBackend)) return;
-      _show(session, windows, sessionName, muxBackend);
+      _show(session, windows, sessionName, muxBackend, isListed: true);
     } on Object {
       if (!_isCurrentTmuxQuery(queryGeneration)) {
         return;

@@ -146,13 +146,94 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       );
       expect(updated.windows!.single.name, 'renamed');
       expect(updated.isRestored, isTrue);
+      // MonkeyMux also sends lists it derives from what it has cached.
+      events.add(
+        const TmuxWindowListEvent([
+          TmuxWindow(index: 0, name: 'cached', isActive: true),
+        ]),
+      );
+      expect(updated.windows!.single.name, 'cached');
+      expect(updated.isRestored, isTrue);
       listed.complete(windows);
       await query;
+      expect(updated.windows, windows);
       expect(updated.isRestored, isFalse);
 
       // An ended workspace leaves nothing to restore.
       events.add(const TmuxWindowListEvent([]));
       expect((rebuilt()..restore(session, work)).windows, isNull);
+    });
+
+    test('a failed answer is retried until it confirms the windows', () async {
+      const work = (backend: RemoteMuxBackend.tmux, name: 'work');
+      await controller.queryTmux();
+      const window = TmuxWindow(index: 0, name: 'cached', isActive: true);
+      for (final event in const [
+        TmuxWindowListEvent([window]),
+        TmuxWindowSnapshotEvent(window),
+      ]) {
+        var calls = 0;
+        when(() => mux.listWindows(session, 'work', extraFlags: '-L test'))
+            .thenAnswer((_) async {
+              if (++calls == 1) throw StateError('no channel');
+              return const [window];
+            });
+        final next = MuxBadgeController(
+          getSession: () => session,
+          resolveBackend: (_) => backend,
+          resolveSessionName: (_, _) async => 'work',
+          serviceForBackend: (_) => mux,
+          extraFlags: () => '-L test',
+          onWindowsChanged: published.add,
+          disconnect: (_) async {},
+          isAppForeground: () => true,
+          retryInitialDelay: const Duration(milliseconds: 10),
+        )..restore(session, work);
+        addTearDown(next.dispose);
+        await next.queryTmux();
+        // Cached news must not stand in for the answer or call it off.
+        events.add(event);
+        expect(next.isRestored, isTrue);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(next.isRestored, isFalse);
+      }
+    });
+
+    test('tmux confirms restored windows without its cache', () async {
+      const work = (backend: RemoteMuxBackend.tmux, name: 'work');
+      await controller.queryTmux();
+      final tmux = MockTmuxService();
+      when(
+        () => tmux.watchWindowChanges(session, 'work', extraFlags: '-L test'),
+      ).thenAnswer((_) => events.stream);
+      const cached = [TmuxWindow(index: 0, name: 'cached', isActive: true)];
+      when(() => tmux.listWindows(session, 'work', extraFlags: '-L test'))
+          .thenAnswer((_) async => cached);
+      when(() => tmux.freshWindows(session, 'work', extraFlags: '-L test'))
+          .thenThrow(StateError('no channel'));
+      final next = MuxBadgeController(
+        getSession: () => session,
+        resolveBackend: (_) => backend,
+        resolveSessionName: (_, _) async => 'work',
+        serviceForBackend: (_) => tmux,
+        extraFlags: () => '-L test',
+        onWindowsChanged: published.add,
+        disconnect: (_) async {},
+      )..restore(session, work);
+      addTearDown(next.dispose);
+      await next.queryTmux();
+      expect(next.windows!.single.name, 'editor');
+      expect(next.isRestored, isTrue);
+
+      const fresh = [TmuxWindow(index: 0, name: 'fresh', isActive: true)];
+      when(() => tmux.freshWindows(session, 'work', extraFlags: '-L test'))
+          .thenAnswer((_) async => fresh);
+      await next.queryTmux();
+      expect(next.windows, fresh);
+      expect(next.isRestored, isFalse);
+      // Later queries may use the cache again.
+      await next.queryTmux();
+      expect(next.windows, cached);
     });
 
     test('disposal ignores an in-flight window result', () async {

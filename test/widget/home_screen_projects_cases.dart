@@ -191,6 +191,7 @@ Widget projectsHome({
   List<AcpSessionState> chats = const [],
   Map<String, AgentLaunchPreset> presets = const {},
   void Function(String workspace)? onListWindows,
+  void Function(String windowId)? onPinWindow,
   Duration? listDelay,
 }) {
   final mux = MockMonkeyMuxService();
@@ -214,6 +215,10 @@ Widget projectsHome({
     return controller.stream;
   });
   when(() => mux.watchWindowChanges(any(), any())).thenAnswer((_) => idle());
+  final canPin = ValueNotifier(true);
+  addTearDown(canPin.dispose);
+  when(() => mux.windowLayoutSupportListenable(any(), any()))
+      .thenReturn(canPin);
   when(() => mux.listWindows(any(), any())).thenAnswer((call) async {
     onListWindows?.call(call.positionalArguments[1] as String);
     if (listDelay != null) await Future<void>.delayed(listDelay);
@@ -222,6 +227,21 @@ Widget projectsHome({
   });
   when(() => tmux.watchWindowChanges(any(), any())).thenAnswer((_) => idle());
   when(() => tmux.listWindows(any(), any())).thenAnswer((call) async {
+    final session = call.positionalArguments.first as SshSession;
+    return sessions.live[session.connectionId - 1].windows;
+  });
+  when(
+    () => mux.pinWindow(
+      any(),
+      any(),
+      windowId: any(named: 'windowId'),
+      pinned: any(named: 'pinned'),
+    ),
+  ).thenAnswer(
+    (call) async => onPinWindow?.call(call.namedArguments[#windowId] as String),
+  );
+  // A list that was scrolled away asks again without tmux's cache.
+  when(() => tmux.freshWindows(any(), any())).thenAnswer((call) async {
     final session = call.positionalArguments.first as SshSession;
     return sessions.live[session.connectionId - 1].windows;
   });
@@ -496,6 +516,7 @@ void registerHomeProjectsCases() {
       List<AcpSessionState> chats = const [],
       Map<String, AgentLaunchPreset> presets = const {},
       void Function(String workspace)? onListWindows,
+      void Function(String windowId)? onPinWindow,
       Duration? listDelay,
       bool byProject = true,
       List<String> pinned = const [],
@@ -540,6 +561,7 @@ void registerHomeProjectsCases() {
           chats: chats,
           presets: presets,
           onListWindows: onListWindows,
+          onPinWindow: onPinWindow,
           listDelay: listDelay,
         ),
       );
@@ -1160,11 +1182,16 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('remembered windows close only once they are confirmed', (
+    testWidgets('remembered windows change only once they are confirmed', (
       tester,
     ) async {
-      await pump(tester, listDelay: const Duration(seconds: 1));
-      await tester.pump(const Duration(seconds: 1));
+      final pinned = <String>[];
+      await pump(
+        tester,
+        listDelay: const Duration(seconds: 5),
+        onPinWindow: pinned.add,
+      );
+      await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
       final header = find.widgetWithText(InkWell, 'app');
       await tester.tap(header);
@@ -1175,13 +1202,23 @@ void registerHomeProjectsCases() {
       // Listed from memory. The workspace may have been recreated since, and
       // its new windows can reuse these IDs.
       expect(find.text('window 1'), findsOneWidget);
-      await tester.tap(findTooltip('Close window “window 1”'));
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(find.byType(AlertDialog), findsNothing);
+      await tester.longPress(find.text('window 1'));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Pin to top'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(pinned, isEmpty);
       expect(find.textContaining('still loading'), findsOneWidget);
+      await tester.tap(findTooltip('Close window “window 1”'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(AlertDialog), findsNothing);
 
-      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
+      await tester.longPress(find.text('window 1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Pin to top'));
+      await tester.pumpAndSettle();
+      expect(pinned, ['@1']);
       await tester.tap(findTooltip('Close window “window 1”'));
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsOneWidget);

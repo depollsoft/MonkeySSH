@@ -5024,17 +5024,22 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     return Icon(Icons.window_outlined, size: 14, color: color);
   }
 
-  Future<void> _closeWindow(TmuxWindow window, String title) async {
-    if (_badge.isRestored) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'These windows are still loading. Try again in a moment.',
-          ),
+  /// Refuses to change windows that the host has yet to list again. Their IDs
+  /// can belong to other windows by now.
+  bool _rejectsChange() {
+    if (!_badge.isRestored) return false;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'These windows are still loading. Try again in a moment.',
         ),
-      );
-      return;
-    }
+      ),
+    );
+    return true;
+  }
+
+  Future<void> _closeWindow(TmuxWindow window, String title) async {
+    if (_rejectsChange()) return;
     final confirmed = await confirmMuxWindowClose(
       context: context,
       ref: ref,
@@ -5439,6 +5444,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   }
 
   Future<void> _togglePin(TmuxWindow window) async {
+    if (_rejectsChange()) return;
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
