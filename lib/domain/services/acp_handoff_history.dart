@@ -220,25 +220,48 @@ final class _HandoffHistory {
     if (opening == null || opening.from != first.start) return;
     // The list may be too long to have the first prompt of all.
     if (begin == null && !(opening.first && opening.complete)) return;
-    missingBefore = opening.to < before ? entries.firstOrNull?.order : null;
-    entries = _join(opening.timeline.entries, entries);
+    final hasGap = opening.to < before;
+    missingBefore = hasGap ? entries.firstOrNull?.order : null;
+    entries = _join(opening.timeline.entries, entries, hasGap: hasGap);
   }
 
-  /// Puts [earlier] before [later]. A tool call that both have is one that went
-  /// on for long. The host sent [earlier] last, and has all of it.
+  /// Puts [earlier] before [later]. A tool call or a message that both have is
+  /// one that went on for long. The host sent [earlier] last, and has all of
+  /// the tool call. What it lacks of the message is added.
   static List<AcpTimelineEntry> _join(
     List<AcpTimelineEntry> earlier,
-    List<AcpTimelineEntry> later,
-  ) {
-    final calls = {
-      for (final entry in earlier)
-        if (entry is AcpToolCallEntry) entry.toolCallId,
+    List<AcpTimelineEntry> later, {
+    bool hasGap = false,
+  }) {
+    bool isPrompt(AcpTimelineEntry entry) =>
+        entry is AcpMessageEntry &&
+        entry.role == AcpMessageRole.user &&
+        entry.parentToolCallId == null;
+    final entries = [...earlier];
+    // The agent can use the ID of a message again after the next prompt.
+    var sameTurn = !hasGap;
+    final turn = earlier.lastIndexWhere(isPrompt);
+    final places = {
+      for (final (place, entry) in earlier.indexed)
+        if (entry is AcpToolCallEntry || place > turn)
+          ?acpTimelineEntryIdentity(entry): place,
     };
-    return [
-      ...earlier,
-      for (final entry in later)
-        if (entry is! AcpToolCallEntry || !calls.contains(entry.toolCallId))
-          entry,
-    ];
+    for (final entry in later) {
+      sameTurn &= !isPrompt(entry);
+      final place = places[acpTimelineEntryIdentity(entry)];
+      final had = place == null ? null : entries[place];
+      if (entry is AcpMessageEntry && had is AcpMessageEntry && sameTurn) {
+        if (!_text(had).contains(_text(entry))) {
+          entries[place!] = had.continuedBy(entry, order: had.order);
+        }
+      } else if (had is! AcpToolCallEntry) {
+        entries.add(entry);
+      }
+    }
+    return entries;
   }
+
+  static String _text(AcpMessageEntry message) => [
+    for (final block in message.content.whereType<AcpTextContent>()) block.text,
+  ].join();
 }

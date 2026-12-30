@@ -348,6 +348,103 @@ void main() {
     expect('sleep 60'.allMatches(note.note), hasLength(1));
   });
 
+  group('has a reply that went on after its page once', () {
+    Map<String, Object?> chunk(String text, {String id = 'answer-31'}) => {
+      'sessionUpdate': 'agent_message_chunk',
+      'messageId': id,
+      'content': {'type': 'text', 'text': text},
+    };
+    Map<String, Object?> whole31(String text) => {
+      'sessionUpdate': 'agent_message',
+      'messageId': 'answer-31',
+      'content': [
+        {'type': 'text', 'text': text},
+      ],
+    };
+
+    /// A conversation whose last turn began long before what the chat loaded.
+    FakeHistoryHost longTurn({int from = 31}) {
+      final host = FakeHistoryHost();
+      for (var turn = from + 1; turn < 40; turn++) {
+        host.replaceUpdate(turn * 3, {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'more-$turn',
+          'title': 'More $turn',
+          'status': 'completed',
+        });
+      }
+      return host;
+    }
+
+    Future<List<String>> answersWith(
+      FakeHistoryHost host,
+      Map<String, Object?> late,
+    ) async {
+      final live = host.live(turns: 5);
+      FakeHistoryHost.apply(live, [late]);
+      final note = await loadAcpHandoffContext(
+        FakeHistoryHost.session(live.snapshot()),
+        request: host.request,
+      );
+      return [
+        for (final item in itemsOf(note))
+          if (item.contains('Answer 31') || item.contains('late')) item,
+      ];
+    }
+
+    test('with a chunk that the page has', () async {
+      for (final text in ['Answer 31 late', 'Answer 31 late and later']) {
+        final host = longTurn()..replaceUpdate(31 * 3 + 2, chunk(text));
+        expect(await answersWith(host, chunk(' late')), [text]);
+      }
+    });
+
+    test('with a chunk that the page lacks', () async {
+      expect(await answersWith(longTurn(), chunk(' late')), [
+        'Answer 31\n\nlate',
+      ]);
+    });
+
+    test('with a message that is sent whole again', () async {
+      final host = longTurn()
+        ..replaceUpdate(31 * 3 + 2, whole31('Answer 31, late'));
+      expect(await answersWith(host, whole31('Answer 31, late')), [
+        'Answer 31, late',
+      ]);
+      expect(await answersWith(longTurn(), whole31('Now late')), ['Now late']);
+    });
+
+    test('but another one with the same ID after a prompt too', () async {
+      // The prompt is in what the chat loaded.
+      final short = FakeHistoryHost()
+        ..replaceUpdate(31 * 3 + 2, chunk('Answer', id: 'other'))
+        ..replaceUpdate(34 * 3 + 2, chunk('Answer 31', id: 'again'));
+      expect(await answersWith(short, chunk('late', id: 'again')), [
+        'Answer 31',
+        'late',
+      ]);
+      // It is on a page.
+      final host = longTurn()
+        ..replaceUpdate(30 * 3 + 2, chunk('Answer 31', id: 'again'))
+        ..replaceUpdate(31 * 3 + 2, chunk('Answer', id: 'other'));
+      expect(await answersWith(host, chunk('late', id: 'again')), [
+        'Answer 31',
+        'late',
+      ]);
+      // It is in what is left out.
+      final text = 'x' * 50000;
+      final long = longTurn(from: 25)
+        ..replaceUpdate(2, chunk('Answer 31', id: 'again'))
+        ..replaceUpdate(31 * 3 + 2, chunk('Answer', id: 'other'))
+        ..replaceUpdate(37 * 3 + 2, chunk('37$text', id: '37'))
+        ..replaceUpdate(38 * 3 + 2, chunk('38$text', id: '38'));
+      expect(await answersWith(long, chunk('late', id: 'again')), [
+        'Answer 31',
+        'late',
+      ]);
+    });
+  });
+
   test('asks for nothing when nothing before is needed', () async {
     final host = FakeHistoryHost(turns: 5);
     final timeline = host.live(turns: 5).snapshot();
