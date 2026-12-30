@@ -875,16 +875,19 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       return;
     }
 
+    WidgetsBinding.instance.scheduleFrame();
+    _refreshVisibleTerminalPathUnderlinesAfterFrame();
+  }
+
+  void _refreshVisibleTerminalPathUnderlinesAfterFrame() {
     _isTerminalPathUnderlineRefreshQueued = true;
-    WidgetsBinding.instance
-      ..scheduleFrame()
-      ..addPostFrameCallback((_) {
-        _isTerminalPathUnderlineRefreshQueued = false;
-        if (!mounted) {
-          return;
-        }
-        _refreshVisibleTerminalPathUnderlines();
-      });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _isTerminalPathUnderlineRefreshQueued = false;
+      if (!mounted) {
+        return;
+      }
+      _refreshVisibleTerminalPathUnderlines();
+    });
   }
 
   bool get _showsTerminalPathUnderlines =>
@@ -929,6 +932,14 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
               ({String path, TerminalTextUnderline underline, Rect touchRect})
             >[];
         _syncInlineUnderlinesNotifier();
+      }
+      return;
+    }
+
+    if (_showsOldTerminal) {
+      // Look again in the frame that shows the new one.
+      if (!_isTerminalPathUnderlineRefreshQueued) {
+        _refreshVisibleTerminalPathUnderlinesAfterFrame();
       }
       return;
     }

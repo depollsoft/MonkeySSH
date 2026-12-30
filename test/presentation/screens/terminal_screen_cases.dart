@@ -29609,6 +29609,117 @@ void registerTerminalScreenTests({
           expect(shapes, [(landscape.columns, landscape.rows)]);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+        testWidgets('output of the new shell does not scroll the old text', (
+          tester,
+        ) async {
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          final installer = _MockMonkeyMuxInstallerService();
+          final tmuxService = _MockTmuxService();
+          final service = _MockMonkeyMuxService();
+          when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
+          when(() => service.clearCache(any())).thenAnswer((_) async {});
+          void prepareHost(Future<List<TmuxWindow>> windows) {
+            when(
+              () => installer.ensureInstalled(
+                session,
+                priority: any(named: 'priority'),
+                confirmInstall: any(named: 'confirmInstall'),
+                reuseInstallation: any(named: 'reuseInstallation'),
+              ),
+            ).thenAnswer(
+              (_) async => const MonkeyMuxInstallation(
+                executablePath: '/tmp/monkeymux',
+                platform: 'darwin-arm64',
+                version: '0.1.279',
+              ),
+            );
+            createMuxFixture(tmuxService, service, 'work')
+              ..stubPrefetch()
+              ..stubForegroundClient()
+              ..stubWindowEvents()
+              ..stubPaneContext()
+              ..stubThemeRefresh();
+            when(
+              () => service.listWindows(
+                session,
+                'work',
+                extraFlags: any(named: 'extraFlags'),
+              ),
+            ).thenAnswer((_) => windows);
+          }
+
+          const windows = [
+            TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
+          ];
+          prepareHost(Future.value(windows));
+          final connected = Completer<void>();
+          final sessions = await comeBack(
+            tester,
+            connectCompleter: connected,
+            pump: (sessions) => pumpScreen(
+              tester,
+              activeSessions: sessions,
+              tmuxService: tmuxService,
+              monkeyMuxService: service,
+              overrides: [
+                monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
+              ],
+            ),
+          );
+          MonkeyTerminalView view() => tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          ScrollPosition scroll() => view().scrollController!.position;
+          final old = view().terminal
+            ..write([for (var i = 0; i < 200; i++) 'test $i\r\n'].join());
+          await _settle(tester);
+          scroll().jumpTo(scroll().maxScrollExtent - 500);
+          await _settle(tester);
+          final offset = scroll().pixels;
+
+          // The host names its windows a while after the shell is open.
+          final lost = session;
+          final client = _MockSshClient();
+          when(() => client.execute(any(), pty: _interactivePty()))
+              .thenAnswer((_) async => shellChannel);
+          session = SshSession(
+            connectionId: lost.connectionId + 1,
+            hostId: host.id,
+            client: client,
+            config: lost.config,
+          );
+          final named = Completer<List<TmuxWindow>>();
+          prepareHost(named.future);
+          sessions
+            ..reconnectSession = session
+            ..disconnectedConnectionIds.add(session.connectionId);
+          await sessions.handleUnexpectedDisconnect(
+            lost.connectionId,
+            message: 'Connection became unresponsive. Reconnect to continue.',
+          );
+          await tester.pump();
+          expect(find.text('reconnecting…'), findsOneWidget);
+          connected.complete();
+          for (var frame = 0; frame < 12; frame++) {
+            await tester.pump(const Duration(milliseconds: 16));
+            if (session.terminal case final next?) {
+              next.write([for (var i = 0; i < 20; i++) 'new $i\r\n'].join());
+            }
+            expect(view().terminal, same(old), reason: 'frame $frame');
+            expect(scroll().pixels, offset, reason: 'frame $frame');
+          }
+          expect(session.terminal, isNotNull);
+
+          named.complete(windows);
+          await _settle(tester);
+          expect(view().terminal, same(session.terminal));
+          expect(scroll().pixels, scroll().maxScrollExtent);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
         const phone = Size(390, 844);
         for (final (device, size, namesSession, opensShell, tmuxEndsLater) in [
           ('phone', phone, true, true, false),
@@ -30125,6 +30236,11 @@ void registerTerminalScreenTests({
             warnIfMissed: false,
           );
           await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+          final tab = find.descendant(
+            of: find.byType(KeyboardToolbar),
+            matching: find.text('Tab'),
+          );
+          await tester.tap(tab, warnIfMissed: false);
           await _settle(tester);
           expect(sent, isEmpty);
           expect(tester.testTextInput.isVisible, isFalse);

@@ -1620,6 +1620,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   bool get _returnsToShownChat => _shownChat != null && _returnsToShownView;
 
+  bool get _returnsToShownTerminal =>
+      _shownTerminal != null && _returnsToShownView;
+
+  /// Whether the terminal on screen is still the one from before a reconnect,
+  /// so that its rows are not those of [_terminal].
+  bool get _showsOldTerminal =>
+      _shownTerminal != null && _shownTerminal != _terminal;
+
   bool get _showsChat =>
       _activeNativeAcpSessionKey != null || _returnsToShownChat;
 
@@ -4232,6 +4240,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           !_shouldFollowLiveOutput ||
           _isTerminalOutputFollowPaused ||
           !_terminalScrollController.hasClients) {
+        return;
+      }
+      if (_showsOldTerminal) {
+        // It stays where the reader left it. The new terminal scrolls in the
+        // frame that shows it.
+        _queueTerminalScrollToBottom();
         return;
       }
 
@@ -17127,10 +17141,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 // Switches the toolbar to the find field while that has
                 // focus.
                 listenable: Listenable.merge([findField]),
-                builder: (context, _) => _buildKeyboardToolbar(
-                  showsNativeAgent: showsNativeAgent,
-                  findField: (findField?.hasFocus ?? false) ? findField : null,
-                ),
+                builder: (context, _) {
+                  final field = (findField?.hasFocus ?? false)
+                      ? findField
+                      : null;
+                  return AbsorbPointer(
+                    absorbing: field == null && _returnsToShownTerminal,
+                    child: _buildKeyboardToolbar(
+                      showsNativeAgent: showsNativeAgent,
+                      findField: field,
+                    ),
+                  );
+                },
               )
             : null;
         switch (terminalFoldLayout) {
