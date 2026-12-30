@@ -4979,7 +4979,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           }
         }
 
-        if (_continuationTarget != null) return true;
+        if (_continuationTarget != null) {
+          releaseBarSpace();
+          return true;
+        }
 
         // Detect tmux on existing sessions too (may not have been detected
         // yet if the terminal was opened before tmux started). Reopening a
@@ -4995,8 +4998,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               session,
               skipDelay: !expectMuxOnReopen,
               isReopeningExistingTerminal: true,
-            ),
+            ).whenComplete(releaseBarSpace),
           );
+        } else {
+          releaseBarSpace();
         }
         return true;
       }
@@ -5119,6 +5124,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
       if (_continuationTarget != null) {
         _suppressRemoteMuxDetectionConnectionId = null;
+        releaseBarSpace();
         return true;
       }
 

@@ -29590,11 +29590,15 @@ void registerTerminalScreenTests({
           expect(shapes, [(landscape.columns, landscape.rows)]);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-        for (final (device, size, namesSession) in [
-          ('phone', const Size(390, 844), true),
-          ('tablet', const Size(1200, 800), true),
+        const phone = Size(390, 844);
+        for (final (device, size, namesSession, opensShell, tmuxEndsLater) in [
+          ('phone', phone, true, true, false),
+          ('tablet', const Size(1200, 800), true, true, false),
           // Someone started tmux by hand, so it is only found after a while.
-          ('phone with an unknown tmux', const Size(390, 844), false),
+          ('phone with an unknown tmux', phone, false, true, false),
+          // The connection that it lands on may have an open shell already.
+          ('phone with an open shell', phone, true, false, false),
+          ('phone with an open shell for a while', phone, true, false, true),
         ]) {
           testWidgets('keeps the text in place beside tmux on a $device', (
             tester,
@@ -29609,17 +29613,21 @@ void registerTerminalScreenTests({
             );
             final tmuxService = _MockTmuxService();
             when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
+            String? foreground;
             // The host as the next connection finds it.
             void prepareReconnect({required bool tmuxRuns}) {
-              final client = _MockSshClient();
-              when(() => client.execute(any(), pty: _interactivePty()))
-                  .thenAnswer((_) async => shellChannel);
-              session = SshSession(
-                connectionId: session.connectionId + 1,
-                hostId: host.id,
-                client: client,
-                config: session.config,
-              );
+              foreground = tmuxRuns ? 'work' : null;
+              if (opensShell) {
+                final client = _MockSshClient();
+                when(() => client.execute(any(), pty: _interactivePty()))
+                    .thenAnswer((_) async => shellChannel);
+                session = SshSession(
+                  connectionId: session.connectionId + 1,
+                  hostId: host.id,
+                  client: client,
+                  config: session.config,
+                );
+              }
               stubTmuxWindows(tmuxService, 'work', const [
                 TmuxWindow(index: 0, name: 'shell', isActive: true),
               ]);
@@ -29629,7 +29637,7 @@ void registerTerminalScreenTests({
                   .thenAnswer(
                     (_) => Future.delayed(
                       const Duration(milliseconds: 300),
-                      () => tmuxRuns ? 'work' : null,
+                      () => foreground,
                     ),
                   );
             }
@@ -29684,11 +29692,19 @@ void registerTerminalScreenTests({
             expect(find.text('reconnecting…'), findsNothing);
             expect(bar, findsOneWidget);
 
-            // The next time, tmux has ended meanwhile.
-            await loseConnection(tmuxRuns: false);
-            await tester.pump(const Duration(minutes: 1));
-            await tester.pump(const Duration(seconds: 1));
-            expect(sessions.connectForceNewValues, [true, true]);
+            if (tmuxEndsLater) {
+              foreground = null;
+              shellStdoutController.add(utf8.encode('[exited]'));
+              await tester.pump(const Duration(seconds: 5));
+              await tester.pump(const Duration(seconds: 1));
+              expect(sessions.connectForceNewValues, [true]);
+            } else {
+              // The next time, tmux has ended meanwhile.
+              await loseConnection(tmuxRuns: false);
+              await tester.pump(const Duration(minutes: 1));
+              await tester.pump(const Duration(seconds: 1));
+              expect(sessions.connectForceNewValues, [true, true]);
+            }
             expect(bar, findsNothing);
             expect(
               place().width * place().height,
