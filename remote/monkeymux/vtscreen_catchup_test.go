@@ -95,7 +95,7 @@ func screenDifference(gotScreen, wantScreen *terminalScreen) string {
 		return state{
 			g.cursorRow, g.cursorCol, g.pendingWrap, s.altActive, s.attrs, s.savedMain, s.savedAlt, s.top, s.bottom,
 			s.originMode, s.autowrap, s.insertMode, s.g0Graphics, s.g1Graphics, s.shiftOut, s.graphemeCluster,
-			s.tabs, string(s.trail.title), string(s.trail.icon), s.trail.cursor, s.trail.syncOpen, s.links.open != 0,
+			s.tabs, string(s.trail.title), string(s.trail.icon), s.trail.cursor, s.trail.syncOpen, s.links.open,
 			s.trail.pushed - s.trail.clearedAt, s.semantic().content, s.shell, s.decoderInString, s.lastPrinted,
 		}
 	}
@@ -513,6 +513,7 @@ func TestCatchUpRefusesWhatItCannotCarry(t *testing.T) {
 		"a title longer than is kept":        {"", "\x1b]0;" + strings.Repeat("a", 600) + "\x07"},
 		"an address longer than is kept":     {"", "\x1b]8;;https://example.com/" + strings.Repeat("a", 600) + "\x07notes\x1b]8;;\x07" + last},
 		"an address before many others":      {"", link + "notes\x1b]8;;\x07" + strings.Repeat("\x1b[2;1H\x1b]8;;https://example.com/2\x07x\x1b]8;;\x07", vtLinksKept) + last},
+		"a hyperlink more than were printed": {strings.Repeat(link+"notes\x1b]8;;\x07\r", vtLinksKept) + "\x1b[0m", link + "\x1b]8;;\x07\x1b[1;9Hmore" + last},
 		"a row with such an address":         {"\x1b]8;;https://example.com/" + strings.Repeat("a", 600) + "\x07notes\x1b]8;;\x07\x1b[0m", "\x1b[1;9Hmore" + last},
 		"a hyperlink on half a glyph":        {"\u2764\x1b[0m", link + "\ufe0f\x1b]8;;\x07" + last},
 		"one on half of the last glyph":      {"\x1b[2;1Hnotes\x1b[1;1H漢\x1b[1;2H" + link + "\x1b[C\x1b]8;;\x07\x1b[0m", "\x1b[2;1H\x1b[K"},

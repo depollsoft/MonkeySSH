@@ -96,7 +96,7 @@ func (s *terminalScreen) noteOSC(payload []byte) {
 				target = ""
 				t.barriers++
 			}
-			s.links.add(target)
+			s.links.open, s.links.openTarget = true, target
 			s.links.row, s.links.col = s.grid().cursorRow, s.grid().cursorCol
 		}
 	default:
@@ -131,7 +131,7 @@ func (s *terminalScreen) noteEscape(intermediates []byte, final byte) {
 	case "":
 		switch final {
 		case '7', '8', 'D', 'E', 'M', '\\': // Cursor, line moves and a stray ST.
-			t.strayed = t.strayed || final == 'M' && s.links.open != 0
+			t.strayed = t.strayed || final == 'M' && s.links.open
 			return
 		case '=', '>': // Keypad.
 			t.barriers++
@@ -213,25 +213,26 @@ func (s *terminalScreen) noteCSI(groups [][]int, final byte) {
 		t.barriers++
 	}
 	// These can move or drop the start of a hyperlink that is open.
-	moves := s.links.open != 0 && plain && bytes.IndexByte([]byte("@JKLMPTXhl"), final) >= 0
+	moves := s.links.open && plain && bytes.IndexByte([]byte("@JKLMPTXhl"), final) >= 0
 	t.strayed = t.strayed || !draws && !barrier || moves
 }
 
-// vtLinksKept is how many hyperlinks the model knows the address of. The app
-// keeps as many (TerminalHyperlinkTracker). Opening one again that it may have
-// dropped would make it drop another.
+// vtLinksKept is how many hyperlinks the model knows the address of: as many as
+// the app keeps (TerminalHyperlinkTracker).
 const vtLinksKept = 200
 
-// vtLinks are the hyperlinks (OSC 8) that were opened, numbered from 1. An
+// vtLinks are the hyperlinks (OSC 8), numbered from 1 as they were closed. An
 // agent opens one again each time that it draws its text.
 type vtLinks struct {
 	// kept are the last vtLinksKept, each at its number modulo vtLinksKept.
 	kept []vtLink
 	last uint32
-	// open is the one that was opened last and not closed yet, or 0, and row
-	// and col where that was. The row is negative once it scrolled off.
-	open     uint32
-	row, col int
+	// open reports one that is not closed yet, openTarget its parameters and
+	// address, and row and col where it was opened. The row is negative once it
+	// scrolled off.
+	open       bool
+	openTarget string
+	row, col   int
 	// above is how many rows of the main screen one may go on into from the
 	// scrollback.
 	above int
@@ -244,36 +245,34 @@ type vtLink struct {
 	rows int
 }
 
-func (l *vtLinks) add(target string) {
+// closeLink ends the hyperlink that is open. As in the app it then covers the
+// cells from where it was opened to the cursor, whatever was printed between.
+func (s *terminalScreen) closeLink() {
+	g, l := s.grid(), &s.links
+	if !l.open {
+		return
+	}
+	l.open = false
+	if s.insertMode {
+		s.stray()
+	}
+	start, end := l.row*s.width+l.col, g.cursorRow*s.width+g.cursorCol
+	if end <= start {
+		return
+	}
 	if l.kept == nil {
 		l.kept = make([]vtLink, vtLinksKept)
 	}
 	l.last++
-	l.open = l.last
-	l.kept[l.open%vtLinksKept] = vtLink{target: target}
-}
-
-// closeLink ends the hyperlink that is open. As in the app it then covers the
-// cells from where it was opened to the cursor, whatever was printed between.
-func (s *terminalScreen) closeLink() {
-	if s.links.open == 0 {
-		return
-	}
-	if s.insertMode {
-		s.stray()
-	}
-	g, l := s.grid(), &s.links
-	end := g.cursorRow*s.width + g.cursorCol
-	for i := max(l.row*s.width+l.col, 0); i < end; i++ {
-		g.rows[i/s.width][i%s.width].link = l.open
+	for i := max(start, 0); i < end; i++ {
+		g.rows[i/s.width][i%s.width].link = l.last
 	}
 	last := (end - 1) / s.width
-	l.kept[l.open%vtLinksKept].rows = max(last-l.row, 0)
+	l.kept[l.last%vtLinksKept] = vtLink{target: l.openTarget, rows: last - l.row}
 	if l.row < 0 {
 		l.above = max(l.above, last+1)
 		s.trail.barriers++
 	}
-	l.open = 0
 }
 
 // reach returns how far from a row a hyperlink in it can start or end. The
@@ -327,8 +326,8 @@ func plainVTGlyph(row []vtCell, c int) bool {
 // appendLinks prints the hyperlinks in the painted rows again, each with its
 // cells. One that goes on in the row below stays open. One whose last cell is at
 // the right edge is closed in the row below, because the cursor would stay on
-// that cell.
-func (s *terminalScreen) appendLinks(out []byte, painted []bool) ([]byte, bool) {
+// that cell. ok is false when that takes more than most hyperlinks.
+func (s *terminalScreen) appendLinks(out []byte, painted []bool, most uint32) (_ []byte, ok bool) {
 	const end = "\x1b]8;;\x07\x1b[0m"
 	open, current, rows := uint32(0), vtAttrs{}, s.grid().rows
 	for r, row := range rows {
@@ -352,9 +351,10 @@ func (s *terminalScreen) appendLinks(out []byte, painted []bool) ([]byte, bool) 
 			if cell.link != open {
 				if open = cell.link; open != 0 {
 					target := s.links.target(open)
-					if target == "" {
+					if target == "" || most == 0 {
 						return nil, false
 					}
+					most--
 					out = append(append(append(out, "\x1b]8;"...), target...), 0x07)
 				}
 			}
@@ -412,7 +412,7 @@ func (s *terminalScreen) renderedRow(r int) vtScrollbackLine {
 // painting changes on the way at its default.
 func (s *terminalScreen) Settled() bool {
 	sem := s.semantic()
-	return s.AtGround() && !s.trail.strayed && !s.trail.afterGlyph && !s.trail.syncOpen && s.links.open == 0 &&
+	return s.AtGround() && !s.trail.strayed && !s.trail.afterGlyph && !s.trail.syncOpen && !s.links.open &&
 		s.top == 0 && s.bottom == s.height-1 && s.autowrap && !s.insertMode &&
 		!s.g0Graphics && !s.g1Graphics && !s.shiftOut && s.graphemeCluster &&
 		// The app's terminal may have been told another size.
@@ -586,7 +586,9 @@ func (s *terminalScreen) CatchUp(mark *vtMark) (out []byte, ok bool) {
 			}
 		}
 	}
-	if out, ok = s.appendLinks(out, painted); !ok {
+	// The app keeps a number of them, so more than the program printed would
+	// drop others.
+	if out, ok = s.appendLinks(out, painted, max(s.links.last, vtLinksKept)-mark.shown.links.last); !ok {
 		return nil, false
 	}
 	if saved := *s.saved(); saved != *mark.shown.saved() {
@@ -618,11 +620,14 @@ func (s *terminalScreen) CatchUp(mark *vtMark) (out []byte, ok bool) {
 // with that of a cell of the current screen. They number new ones each.
 func (m *vtMark) sameLinks(terminal *terminalScreen) func(a, b vtCell) bool {
 	return func(a, b vtCell) bool {
-		if a.link == b.link && b.link <= m.shown.links.last {
-			return true
+		if a.link == 0 || b.link == 0 {
+			return a.link == b.link
 		}
-		target := m.of.links.target(b.link)
-		return a.link != 0 && b.link != 0 && target != "" && target == terminal.links.target(a.link)
+		target, shown := m.of.links.target(b.link), terminal.links.target(a.link)
+		if a.link == b.link && b.link <= m.shown.links.last {
+			return target == "" || shown != ""
+		}
+		return target != "" && target == shown
 	}
 }
 
@@ -647,7 +652,7 @@ type vtState struct {
 	cursor, content                                   uint8
 	title, icon                                       string
 	lastPrinted                                       rune
-	link                                              uint32
+	linkOpen                                          bool
 	scrolled                                          int64
 }
 

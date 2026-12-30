@@ -495,7 +495,7 @@ func (s *terminalScreen) Reset() {
 	s.kittyLast = vtKittyPlaceholder{}
 	// Nothing is left for REP to repeat, as in the client.
 	s.lastPrinted = 0
-	s.links.open = 0
+	s.links.open = false
 	// The client clears both screens' placements but keeps the images, with
 	// their virtual placements, and a transmission still open (fullReset).
 	s.kittyDirect = nil
@@ -708,7 +708,7 @@ func (s *terminalScreen) Resize(width, height int) {
 	s.resizeMain(width, height)
 	s.resizeAlt(width, height)
 	s.links.resized(s.width, width, height)
-	if s.links.open != 0 {
+	if s.links.open {
 		s.stray()
 	}
 	if width != s.width {
@@ -2023,7 +2023,7 @@ func (s *terminalScreen) scrollRegionUp(top, bottom, n int) {
 			s.pushScrollback(g.rows[top+i], g.wrapped[top+i], g.prompt[top+i])
 		}
 	}
-	if s.links.open != 0 {
+	if s.links.open {
 		s.links.row -= n
 		if top != 0 || bottom != s.height-1 || s.altActive && s.links.row < 0 {
 			s.stray()
@@ -2612,7 +2612,7 @@ func (s *terminalScreen) switchScreen(toAlt bool, savedCursor bool) {
 		return
 	}
 	// The client keeps the scroll region and the character sets per screen.
-	if s.top != 0 || s.bottom != s.height-1 || s.g0Graphics || s.g1Graphics || s.shiftOut || s.links.open != 0 {
+	if s.top != 0 || s.bottom != s.height-1 || s.g0Graphics || s.g1Graphics || s.shiftOut || s.links.open {
 		s.stray()
 	}
 	from := s.grid()
