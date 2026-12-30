@@ -600,6 +600,14 @@ final class AcpPendingRequestRegistry {
     return pending;
   }
 
+  void _rebind(AcpJsonRpcConnection connection) {
+    for (final pending in _requests.values) {
+      if (pending.request.isAnswered) continue;
+      pending.request =
+          connection.adoptInboundRequest(pending.request) ?? pending.request;
+    }
+  }
+
   /// The pending request whose [AcpPendingClientRequest.decisionKey] is
   /// [decisionKey], or `null` once it was answered, withdrawn, or followed by
   /// a later request under the same ID.
@@ -1175,7 +1183,8 @@ final class AcpClientCapabilityService {
   /// Starts routing server requests from [client].
   ///
   /// Detaching only cancels the stream subscription. It deliberately keeps
-  /// [registry] and terminals alive for bridge replay after reconnect.
+  /// [registry] and terminals alive for bridge replay after reconnect. See
+  /// [takeOverWaitingRequests] for what the bridge does not replay.
   void attach(AcpClient client) {
     if (_closed) throw StateError('ACP capability service is closed');
     _attachedClient = client;
@@ -1195,6 +1204,17 @@ final class AcpClientCapabilityService {
     );
     _updatesSubscription = client.updates.listen(_onSessionUpdate);
     _subscription = client.serverRequests.listen(_handle);
+  }
+
+  /// Answers what still waits in [registry] through the attached client.
+  ///
+  /// A bridge that goes on where an earlier connection ended does not send a
+  /// request again that it had delivered, though it still waits for the
+  /// answer. Call this once the bridge has replayed what was missed: requests
+  /// that were settled meanwhile are gone from the registry then, and those
+  /// it did send again have their new channel already.
+  void takeOverWaitingRequests() {
+    if (_attachedClient case final client?) registry._rebind(client.connection);
   }
 
   /// Attaches to [client] and initializes it with exactly these capabilities,
@@ -1316,6 +1336,8 @@ final class AcpClientCapabilityService {
     if (pending is! AcpPendingFileWrite || fileSystem == null) {
       throw StateError('No pending file write for request');
     }
+    // Nothing could tell the agent that the file was written.
+    if (pending.request.isStranded) throw const AcpConnectionClosedException();
     if (!_approvingWrites.add(pending)) {
       throw StateError('Write approval already in progress');
     }
@@ -1364,7 +1386,7 @@ final class AcpClientCapabilityService {
     } finally {
       _approvingWrites.remove(pending);
       if (identical(registry._requests[requestId], pending)) {
-        registry.remove(requestId);
+        _forgetAnswered(pending);
       }
     }
   }
@@ -1378,7 +1400,7 @@ final class AcpClientCapabilityService {
     try {
       await pending.reject();
     } finally {
-      registry.remove(requestId);
+      _forgetAnswered(pending);
     }
   }
 
@@ -1423,7 +1445,7 @@ final class AcpClientCapabilityService {
     try {
       await response;
     } finally {
-      registry.remove(requestId);
+      _forgetAnswered(pending);
     }
   }
 
@@ -1436,7 +1458,7 @@ final class AcpClientCapabilityService {
     try {
       await pending.cancel();
     } finally {
-      registry.remove(requestId);
+      _forgetAnswered(pending);
     }
   }
 
@@ -1482,7 +1504,7 @@ final class AcpClientCapabilityService {
       if (awaiting != null) registry.completeAwaiting(awaiting.elicitationId);
       rethrow;
     } finally {
-      _forgetPending(requestId);
+      _forgetAnswered(pending);
     }
     _logElicitationResolved(elicitation, 'accept');
   }
@@ -1493,7 +1515,7 @@ final class AcpClientCapabilityService {
     try {
       await pending.decline();
     } finally {
-      _forgetPending(requestId);
+      _forgetAnswered(pending);
     }
     _logElicitationResolved(pending.elicitation, 'decline');
   }
@@ -1504,7 +1526,7 @@ final class AcpClientCapabilityService {
     try {
       await pending.cancel();
     } finally {
-      _forgetPending(requestId);
+      _forgetAnswered(pending);
     }
     _logElicitationResolved(pending.elicitation, 'cancel');
   }
@@ -1523,6 +1545,14 @@ final class AcpClientCapabilityService {
       throw StateError('No pending elicitation for request');
     }
     return pending;
+  }
+
+  /// Forgets [pending] once it has been answered.
+  ///
+  /// It stays when the connection had closed before the answer: the bridge
+  /// still waits for one, and the next connection can carry it.
+  void _forgetAnswered(AcpPendingClientRequest pending) {
+    if (pending.request.isAnswered) _forgetPending(pending.id);
   }
 
   void _forgetPending(String requestId) {
