@@ -8272,6 +8272,7 @@ final class _PendingV2Turn {
   final String? steerLocalMessageId;
   final List<AcpContentBlock>? steerContent;
   final Completer<_V2TurnOutcome> completer = Completer<_V2TurnOutcome>();
+  Object? requestId;
   bool sent = false;
   bool inserted = false;
   bool sawPriorForegroundIdle = false;
@@ -14457,6 +14458,16 @@ class _SessionController {
     }
   }
 
+  /// Whether the agent had not taken the prompt of [turn] when the connection
+  /// was lost. It can still wait here for the chat to catch up, so an end that
+  /// the chat missed is that of another turn.
+  bool _wasUntaken(_PendingV2Turn turn) =>
+      turn.attachment.promptDelivery(
+        _key.acpSessionId,
+        requestId: turn.requestId,
+      ) ==
+      AcpInputDelivery.notSent;
+
   void _onLiveRootStateUpdate(AcpStateUpdate update, {required bool replayed}) {
     _liveRootExecutionState = update.state;
     final pending = _pendingV2Turn;
@@ -14545,9 +14556,8 @@ class _SessionController {
           // that earlier work and must not complete the newly queued prompt
           // awaiting insertion.
           pending.sawPriorForegroundIdle = true;
-        } else if (replayed) {
-          // The agent had not taken the prompt yet. It can still wait here
-          // for the chat to catch up, so another turn ended.
+        } else if (replayed && _wasUntaken(pending)) {
+          // Another turn ended.
         } else {
           // Genuine fast idle after our prompt left the client (and after any
           // prior foreground work already went idle). Buffer until the async
@@ -14566,7 +14576,8 @@ class _SessionController {
           // Earlier detached foreground work went idle before our steer prompt
           // started its own turn.
           pendingSteer.sawPriorForegroundIdle = true;
-        } else if (pendingSteer.sent && !replayed) {
+        } else if (pendingSteer.sent &&
+            !(replayed && _wasUntaken(pendingSteer))) {
           pendingSteer.bufferedFastIdleOutcome = outcome;
           return;
         }
@@ -16940,6 +16951,7 @@ class _SessionController {
         sessionId: sessionId,
         content: queued.content,
         idempotencyKey: queued.idempotencyKey,
+        onRequestId: (id) => steerTurn.requestId = id,
         maySendAgain: () => _maySendAgain(queued),
         onSent: () {
           sent = true;
@@ -17618,7 +17630,10 @@ class _SessionController {
             idempotencyKey: promptAttachment.client.isV2
                 ? queued.idempotencyKey
                 : null,
-            onRequestId: (id) => requestId = id,
+            onRequestId: (id) {
+              requestId = id;
+              v2Turn?.requestId = id;
+            },
             maySendAgain: () => _maySendAgain(queued),
             onSent: () {
               sent = true;

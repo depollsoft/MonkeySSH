@@ -1322,6 +1322,28 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         await _settle();
       }
 
+      test('says while the chat catches up which prompts the agent had before '
+          'the break', () async {
+        final bridge = await connected();
+        unawaited(bridge.prompt(1));
+        await _settle();
+        bridge.losing = true;
+        unawaited(bridge.prompt(2));
+        final had = <AcpInputDelivery>[];
+        await whileCatchingUp(bridge, () async {
+          unawaited(bridge.prompt(3));
+          await _settle();
+          for (final id in [1, 2, 3]) {
+            had.add(bridge.transport.promptDelivery('chat', requestId: id));
+          }
+        });
+        expect(had, [
+          AcpInputDelivery.delivered,
+          AcpInputDelivery.notSent,
+          AcpInputDelivery.notSent,
+        ]);
+      });
+
       test('a prompt typed and stopped while the chat catches up does not go '
           'out', () async {
         for (final otherTurnEnded in [false, true]) {

@@ -4480,15 +4480,18 @@ final class MonkeyMuxAcpTransport
 
   /// Whether the unanswered prompt for [sessionId] (or specific JSON-RPC
   /// [requestId] when overlapping prompts are in flight) reached the agent,
-  /// once this transport is [MonkeyMuxAcpTransportStatus.heldElsewhere].
+  /// once this transport is [MonkeyMuxAcpTransportStatus.heldElsewhere]. For a
+  /// [requestId] also whether it did so before the channel last dropped.
   ///
   /// A prompt the transport never received counts as not sent, including one
   /// sent after an earlier prompt of the session was answered.
   AcpInputDelivery promptDelivery(String sessionId, {Object? requestId}) {
     if (requestId != null) {
       final byRequest = _promptDeliveriesByRequestId;
-      if (byRequest == null) return AcpInputDelivery.unknown;
-      return byRequest[requestId] ??
+      if (_sentPrompts[requestId] case final sent? when byRequest == null) {
+        return sent.settled ?? AcpInputDelivery.unknown;
+      }
+      return byRequest?[requestId] ??
           (_evictedSentPrompts
               ? AcpInputDelivery.unknown
               : AcpInputDelivery.notSent);
