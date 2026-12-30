@@ -1647,8 +1647,9 @@ class RemoteFileService {
   /// did not open the file with wider permissions than [newFileMode]. Throws
   /// [RemoteFileAlreadyExistsException] when an entry already exists.
   /// With [requireStaging], never leave an in-place partial file on failure.
-  /// [onPublishedCleanup] lets a dedicated channel outlive the receipt until
-  /// the bounded cleanup of the empty staging directory finishes.
+  /// With [onCleanup], the result does not wait for the removal of the staging
+  /// directory. A dedicated channel has to outlive the result until the future
+  /// it is called with completes.
   Future<void> createFileBytes({
     required SftpClient sftp,
     required String remotePath,
@@ -1656,7 +1657,7 @@ class RemoteFileService {
     SftpFileMode? newFileMode,
     int? newFileGroupID,
     bool requireStaging = false,
-    void Function(Future<void> cleanup)? onPublishedCleanup,
+    void Function(Future<void> cleanup)? onCleanup,
   }) async {
     final parentOwner = requireStaging
         ? await _shareParentOwner(sftp, remotePath)
@@ -1827,7 +1828,11 @@ class RemoteFileService {
       temporaryExists = false;
       published = true;
     } finally {
-      if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
+      Future<void> removeStaging() async {
+        if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
+        await _cleanUpQuietly(sftp.rmdir(scratch));
+      }
+
       if (requireStaging && published) {
         // The no-replace rename has committed the share. A stalled or
         // failed removal of the empty directory cannot undo that receipt.
@@ -1836,9 +1841,14 @@ class RemoteFileService {
               .timeout(_cancelDrainTimeout),
           published: true,
         );
-        onPublishedCleanup?.call(cleanup);
+        onCleanup?.call(cleanup);
       } else {
-        await _cleanUpQuietly(sftp.rmdir(scratch));
+        final cleanup = removeStaging();
+        if (onCleanup == null) {
+          await cleanup;
+        } else {
+          onCleanup(cleanup);
+        }
       }
     }
   }
