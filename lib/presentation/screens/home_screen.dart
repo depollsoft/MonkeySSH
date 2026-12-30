@@ -4087,6 +4087,7 @@ typedef _WindowOwner = ({
   SshSession session,
   RemoteMuxBackend backend,
   String sessionName,
+  String? serverId,
   String? extraFlags,
   bool isRemembered,
 });
@@ -5045,6 +5046,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       session: session,
       backend: backend,
       sessionName: sessionName,
+      serverId: _badge.serverId,
       extraFlags: backend == RemoteMuxBackend.tmux
           ? widget.tmuxExtraFlags
           : null,
@@ -5052,11 +5054,39 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     );
   }
 
+  /// Whether the list still shows the workspace that [owner] names.
+  bool _shows(_WindowOwner owner) =>
+      widget.connectionId == owner.session.connectionId &&
+      _badge.muxBackend == owner.backend &&
+      _badge.sessionName == owner.sessionName;
+
+  /// Whether the server that listed [owner]'s windows still runs their
+  /// workspace.
+  bool _isSameServer(_WindowOwner owner) {
+    if (!mounted) return false;
+    final (
+      :session,
+      :backend,
+      :sessionName,
+      :serverId,
+      extraFlags: _,
+      isRemembered: _,
+    ) = owner;
+    if (serverId == _badge.currentServerId(session, backend, sessionName)) {
+      return true;
+    }
+    // A new server can list the same windows, which is not announced.
+    if (!_badge.loadingWindows) unawaited(_badge.queryTmux());
+    return false;
+  }
+
   /// Refuses to change a window of [owner] that the host has yet to list
-  /// again, or that the connection has left. Its ID can mean another window by
-  /// now. A row's menu and dialogs can stay open until then.
+  /// again, or whose workspace was left or recreated. Its ID can mean another
+  /// window by now. A row's menu and dialogs can stay open until then.
   bool _rejectsChange(_WindowOwner owner) {
-    if (!owner.isRemembered && owner == _windowOwner) return false;
+    if (!owner.isRemembered && owner == _windowOwner && _isSameServer(owner)) {
+      return false;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -5083,11 +5113,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     );
     if (!confirmed || !mounted || _rejectsChange(owner)) return;
 
-    final (:session, :backend, :sessionName, :extraFlags, isRemembered: _) =
-        owner;
-    final mux = _serviceForBackend(backend);
+    final session = owner.session;
+    final mux = _serviceForBackend(owner.backend);
     final closesLastMonkeyMuxWindow =
-        backend == RemoteMuxBackend.monkeyMux &&
+        owner.backend == RemoteMuxBackend.monkeyMux &&
         (_badge.windows?.length ?? 0) <= 1;
     final releaseSessionEnd = _badge.holdSessionEnd(session.connectionId);
     final closing = () async {
@@ -5102,10 +5131,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       try {
         await mux.killWindow(
           session,
-          sessionName,
+          owner.sessionName,
           window.index,
           windowId: window.id,
-          extraFlags: extraFlags,
+          extraFlags: owner.extraFlags,
         );
       } on Object catch (error) {
         // The session ended with its last window and closed the control
@@ -5116,7 +5145,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         }
       }
       // What follows reads the list, which can show another workspace by now.
-      if (mounted && owner == _windowOwner) {
+      if (mounted && _shows(owner)) {
         await offerAgentWorktreeRemoval(
           context: context,
           ref: ref,
@@ -5136,14 +5165,14 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               : () async => [
                   for (final other in await mux.listWindows(
                     session,
-                    sessionName,
-                    extraFlags: extraFlags,
+                    owner.sessionName,
+                    extraFlags: owner.extraFlags,
                   )) ...[other.currentPath, ...other.effectiveWorktreePaths],
                 ],
         );
       }
       releaseSessionEnd();
-      if (closesLastMonkeyMuxWindow && (!mounted || owner == _windowOwner)) {
+      if (closesLastMonkeyMuxWindow && (!mounted || _shows(owner))) {
         await _badge.disconnectEndedMonkeyMuxSession(session);
       }
     }();
@@ -5587,33 +5616,39 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                       },
                 onRemove:
                     muxService != null &&
+                        owner != null &&
                         activeSession != null &&
                         muxSessionName != null &&
                         windowId != null
-                    ? (artifact) => muxService.removeWindowArtifact(
-                        activeSession,
-                        muxSessionName,
-                        windowId: windowId,
-                        artifact: artifact,
-                        agentSessionId:
-                            artifact.sessionId ??
-                            window?.nativeAcpSessionId?.trim(),
-                      )
+                    ? (artifact) async =>
+                          _isSameServer(owner) &&
+                          await muxService.removeWindowArtifact(
+                            activeSession,
+                            muxSessionName,
+                            windowId: windowId,
+                            artifact: artifact,
+                            agentSessionId:
+                                artifact.sessionId ??
+                                window?.nativeAcpSessionId?.trim(),
+                          )
                     : null,
                 onRestore:
                     muxService != null &&
+                        owner != null &&
                         activeSession != null &&
                         muxSessionName != null &&
                         windowId != null
-                    ? (artifact) => muxService.reportWindowArtifact(
-                        activeSession,
-                        muxSessionName,
-                        windowId: windowId,
-                        artifact: artifact,
-                        agentSessionId:
-                            artifact.sessionId ??
-                            window?.nativeAcpSessionId?.trim(),
-                      )
+                    ? (artifact) async =>
+                          _isSameServer(owner) &&
+                          await muxService.reportWindowArtifact(
+                            activeSession,
+                            muxSessionName,
+                            windowId: windowId,
+                            artifact: artifact,
+                            agentSessionId:
+                                artifact.sessionId ??
+                                window?.nativeAcpSessionId?.trim(),
+                          )
                     : null,
               ),
             )

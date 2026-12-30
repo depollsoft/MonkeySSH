@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/mux_session_end_holds.dart';
 import 'package:monkeyssh/domain/services/remote_multiplexer_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -290,6 +291,67 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       await next.queryTmux();
       expect(next.windows, joined);
     });
+
+    test(
+      'an empty list ends a restored workspace only once confirmed',
+      () async {
+        const work = (backend: RemoteMuxBackend.monkeyMux, name: 'work');
+        backend = RemoteMuxBackend.monkeyMux;
+        await controller.queryTmux();
+        controller.dispose();
+        const live = [TmuxWindow(index: 0, name: 'live', isActive: true)];
+        for (final (answers, ended) in <(List<List<TmuxWindow>?>, bool)>[
+          // The list came from an ended workspace that has a replacement.
+          ([live], false),
+          // The workspace is gone. One lost answer says nothing yet.
+          ([null, const []], true),
+        ]) {
+          disconnected = 0;
+          final started = Completer<void>();
+          final heard = Completer<void>();
+          final monkeyMux = MockMonkeyMuxService();
+          when(() => monkeyMux.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => events.stream);
+          when(() => monkeyMux.refreshWindows(session, 'work')).thenAnswer((
+            _,
+          ) async {
+            if (!started.isCompleted) started.complete();
+            await heard.future;
+            final answer = answers.removeAt(0);
+            if (answer == null) throw StateError('no channel');
+            if (answer.isEmpty) throw const MonkeyMuxSessionMissingException();
+            return answer;
+          });
+          when(() => monkeyMux.listWindows(session, 'work'))
+              .thenAnswer((_) async => live);
+          final next = MuxBadgeController(
+            getSession: () => session,
+            resolveBackend: (_) => backend,
+            resolveSessionName: (_, _) async => 'work',
+            serviceForBackend: (_) => monkeyMux,
+            extraFlags: () => null,
+            onWindowsChanged: published.add,
+            disconnect: (_) async => disconnected++,
+            isAppForeground: () => true,
+            retryInitialDelay: const Duration(milliseconds: 10),
+          )..restore(session, work);
+          expect(next.isRestored, isTrue);
+          final query = next.queryTmux();
+          await started.future;
+          events.add(const TmuxWindowListEvent([]));
+          await pumpEventQueue();
+          expect(disconnected, 0);
+          expect(next.windows, isNotEmpty);
+          heard.complete();
+          await query;
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+          expect(answers, isEmpty);
+          expect(disconnected, ended ? 1 : 0);
+          expect(next.windows, ended ? isEmpty : live);
+          next.dispose();
+        }
+      },
+    );
 
     test('cached news does not relabel the windows a host confirms', () async {
       const work = (backend: RemoteMuxBackend.tmux, name: 'work');

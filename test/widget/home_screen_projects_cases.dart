@@ -195,6 +195,7 @@ Widget projectsHome({
   void Function(String windowId)? onPinWindow,
   void Function(String windowId)? onHideArtifact,
   void Function(String workspace)? onCloseWindow,
+  String? Function()? serverId,
   Duration? listDelay,
 }) {
   final mux = MockMonkeyMuxService();
@@ -230,6 +231,8 @@ Widget projectsHome({
   }
 
   when(() => mux.listWindows(any(), any())).thenAnswer(listWindows);
+  when(() => mux.windowServerId(any(), any()))
+      .thenAnswer((_) => serverId?.call());
   // A list that was scrolled away does not join an older request.
   when(() => mux.refreshWindows(any(), any())).thenAnswer(listWindows);
   when(
@@ -552,6 +555,7 @@ void registerHomeProjectsCases() {
       void Function(String windowId)? onPinWindow,
       void Function(String windowId)? onHideArtifact,
       void Function(String workspace)? onCloseWindow,
+      String? Function()? serverId,
       Duration? listDelay,
       bool byProject = true,
       List<String> pinned = const [],
@@ -599,6 +603,7 @@ void registerHomeProjectsCases() {
           onPinWindow: onPinWindow,
           onHideArtifact: onHideArtifact,
           onCloseWindow: onCloseWindow,
+          serverId: serverId,
           listDelay: listDelay,
         ),
       );
@@ -894,6 +899,49 @@ void registerHomeProjectsCases() {
       await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
       await tester.pumpAndSettle();
       expect(closed, ['third']);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('changes spare the windows of a recreated workspace', (
+      tester,
+    ) async {
+      final closed = <String>[];
+      final pinned = <String>[];
+      var server = 'first';
+      await pump(
+        tester,
+        onCloseWindow: closed.add,
+        onPinWindow: pinned.add,
+        serverId: () => server,
+      );
+      // The new server numbers its windows from the start again, so the list
+      // can look the same.
+      await tester.longPress(find.text('window 1'));
+      await tester.pumpAndSettle();
+      server = 'second';
+      await tester.tap(find.text('Pin to top'));
+      await tester.pumpAndSettle();
+      expect(pinned, isEmpty);
+      expect(find.textContaining('has changed'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      await tester.tap(findTooltip('Close window “window 1”'));
+      await tester.pumpAndSettle();
+      server = 'third';
+      await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
+      await tester.pumpAndSettle();
+      expect(closed, isEmpty);
+      expect(find.text('window 1'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      // The refusal lists the windows again, so the next try works.
+      await tester.tap(findTooltip('Close window “window 1”'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
+      await tester.pumpAndSettle();
+      expect(closed, ['app']);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -1351,6 +1399,7 @@ void registerHomeProjectsCases() {
       tester,
     ) async {
       final hidden = <String>[];
+      var server = 'first';
       await pump(
         tester,
         live: [
@@ -1366,6 +1415,7 @@ void registerHomeProjectsCases() {
         ],
         listDelay: const Duration(seconds: 5),
         onHideArtifact: hidden.add,
+        serverId: () => server,
       );
       await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
@@ -1389,6 +1439,18 @@ void registerHomeProjectsCases() {
       // The sheet can stay open until the host lists other windows under
       // these IDs, so it must not offer the change at all.
       expect(findTooltip('Hide from this chat'), findsNothing);
+
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(195, 20));
+      await tester.pumpAndSettle();
+      await openArtifacts();
+      // Another server can use this ID for another window.
+      server = 'second';
+      await tester.tap(findTooltip('Hide from this chat'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(hidden, isEmpty);
+      expect(find.text('Could not hide artifact'), findsOneWidget);
 
       await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
