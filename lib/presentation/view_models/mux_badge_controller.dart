@@ -116,15 +116,18 @@ class MuxBadgeController extends ChangeNotifier {
     _restored = true;
   }
 
-  /// Whether [windows] come from [restore] and were never reported.
+  /// Whether [windows] come from [restore] and no full list has confirmed
+  /// them. A recreated workspace can give their IDs to other windows.
+  bool get isRestored => _restored;
   bool _restored = false;
 
   void _show(
     SshSession session,
     List<TmuxWindow> windows,
     String sessionName,
-    RemoteMuxBackend muxBackend,
-  ) {
+    RemoteMuxBackend muxBackend, {
+    bool isFullList = true,
+  }) {
     _lastWindows[session] = windows.isEmpty
         ? null
         : (
@@ -132,7 +135,7 @@ class MuxBadgeController extends ChangeNotifier {
             extraFlags: _flagsFor(muxBackend),
             windows: windows,
           );
-    _restored = false;
+    if (isFullList) _restored = false;
     _change(() {
       this.windows = windows;
       this.sessionName = sessionName;
@@ -347,7 +350,7 @@ class MuxBadgeController extends ChangeNotifier {
     _tmuxRetryTimer = null;
     final nextWindows = applyTmuxWindowChangeEvent(currentWindows, event);
     if (_shows(nextWindows, sessionName, muxBackend)) return;
-    _show(session, nextWindows, sessionName, muxBackend);
+    _show(session, nextWindows, sessionName, muxBackend, isFullList: false);
   }
 
   Future<void> _refreshTmuxWindows(

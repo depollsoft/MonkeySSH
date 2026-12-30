@@ -5025,6 +5025,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   }
 
   Future<void> _closeWindow(TmuxWindow window, String title) async {
+    if (_badge.isRestored) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'These windows are still loading. Try again in a moment.',
+          ),
+        ),
+      );
+      return;
+    }
     final confirmed = await confirmMuxWindowClose(
       context: context,
       ref: ref,

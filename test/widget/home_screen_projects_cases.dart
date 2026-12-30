@@ -1160,6 +1160,34 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    testWidgets('remembered windows close only once they are confirmed', (
+      tester,
+    ) async {
+      await pump(tester, listDelay: const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      final header = find.widgetWithText(InkWell, 'app');
+      await tester.tap(header);
+      await tester.pumpAndSettle();
+      await tester.tap(header);
+      await tester.pump();
+      await tester.pump();
+      // Listed from memory. The workspace may have been recreated since, and
+      // its new windows can reuse these IDs.
+      expect(find.text('window 1'), findsOneWidget);
+      await tester.tap(findTooltip('Close window “window 1”'));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.textContaining('still loading'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Close window “window 1”'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('a collapsed project names its only host', (tester) async {
       await pump(
         tester,

@@ -121,10 +121,34 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       final next = rebuilt()..restore(session, work);
       expect(next.queried, isTrue);
       expect(next.windows, windows);
+      expect(next.isRestored, isTrue);
       expect(published, isEmpty);
       // The first answer is reported even when nothing changed.
       await next.queryTmux();
       expect(published, [windows]);
+      expect(next.isRestored, isFalse);
+
+      // News of one window says nothing about the others.
+      final listed = Completer<List<TmuxWindow>>();
+      final started = Completer<void>();
+      when(() => mux.listWindows(session, 'work', extraFlags: '-L test'))
+          .thenAnswer((_) {
+            started.complete();
+            return listed.future;
+          });
+      final updated = rebuilt()..restore(session, work);
+      final query = updated.queryTmux();
+      await started.future;
+      events.add(
+        const TmuxWindowSnapshotEvent(
+          TmuxWindow(index: 0, name: 'renamed', isActive: true),
+        ),
+      );
+      expect(updated.windows!.single.name, 'renamed');
+      expect(updated.isRestored, isTrue);
+      listed.complete(windows);
+      await query;
+      expect(updated.isRestored, isFalse);
 
       // An ended workspace leaves nothing to restore.
       events.add(const TmuxWindowListEvent([]));
