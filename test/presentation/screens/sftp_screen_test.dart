@@ -1863,6 +1863,41 @@ void main() {
       }
     }
 
+    testWidgets('a folder that finds only closed clients tries one more', (
+      tester,
+    ) async {
+      final sshClient = ClosableMockSshClient();
+      final servers = <OneByOneSftpServer>[];
+      when(sshClient.sftp).thenAnswer((_) async {
+        final server = OneByOneSftpServer();
+        servers.add(server);
+        // More than one try would find an open one in the end.
+        if (servers.length > 1 && servers.length < 6) {
+          server.client.close().ignore();
+        }
+        return server.client;
+      });
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      servers.single.client.close().ignore();
+      await tester.tap(findTooltip('Refresh'));
+      await tester.pumpAndSettle();
+      expect(servers, hasLength(2));
+      expect(
+        find.text('Failed to list this directory. Try another folder.'),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets(
       'a folder that fails on an old client leaves the new one alone',
       (tester) async {

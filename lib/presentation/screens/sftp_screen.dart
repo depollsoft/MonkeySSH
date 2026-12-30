@@ -846,7 +846,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required bool showRefreshProgress,
   }) async {
     final sftp = _sftp;
-    if (sftp == null || sftp.isGivenUp) {
+    if (sftp == null || (allowReconnect && sftp.isGivenUp)) {
       return _reconnectSftpAndLoadDirectory(
         path,
         request: request,
