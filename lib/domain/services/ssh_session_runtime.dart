@@ -539,12 +539,16 @@ if(!$__flResolved){$__flResolved='cmd'}
         _failedShell == null) {
       // Input may already wait for this shell.
       _typedIntoShell = _pendingReplacementInput.isNotEmpty;
+      final generation = _shellGeneration;
       try {
         final shell = await _session.client.execute(
           _windowsShellCommand(known.kind),
           pty: ptyConfig,
         );
-        _shellFromMemory = (shell: shell, open: clock.stopwatch()..start());
+        // The terminal may have been closed meanwhile, and opened again.
+        if (generation == _shellGeneration) {
+          _shellFromMemory = (shell: shell, open: clock.stopwatch()..start());
+        }
         DiagnosticsLogService.instance.info(
           'ssh.shell',
           'windows_known_shell',

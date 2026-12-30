@@ -478,6 +478,26 @@ void registerDomainServicesSshSessionRuntimeTests() {
         verify(() => next.write(utf8.encode('dir\r'))).called(1);
       });
 
+      test('that is gone is noticed after an open that was given up', () async {
+        await host.open(host.connect());
+        final session = host.connect();
+        final late = host.starting = Completer<void>();
+        final givenUp = expectLater(session.getShell(), throwsStateError);
+        await pumpEventQueue();
+        final ending = host.ending = Completer<void>();
+        host.starting = null;
+        await host.open(session);
+        host.ending = null;
+        late.complete();
+        await givenUp;
+        await pumpEventQueue();
+        host.take();
+        ending.complete();
+        await pumpEventQueue(times: 60);
+        expect(host.take(), ['env', 'ask', 'cmd']);
+        expect(session.resumableShell, isNotNull);
+      });
+
       test('that the host does not start by name is not remembered', () async {
         host.refused.add('cmd');
         final session = host.connect();
