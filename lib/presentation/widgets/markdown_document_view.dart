@@ -253,6 +253,9 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
   }
 
   Future<void> _scrollToHeading(int index) async {
+    if (index < 0 || index >= _outline.headings.length) {
+      return;
+    }
     if (!_blocks.isComplete) {
       await _blocks.showAll();
       if (!mounted) {

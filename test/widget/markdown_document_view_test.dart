@@ -174,6 +174,21 @@ void main() {
       );
     });
 
+    testWidgets('a scroll to a heading that does not exist ends at once', (
+      tester,
+    ) async {
+      final controller = MarkdownDocumentController();
+      addTearDown(controller.dispose);
+      for (final data in ['  \n\n ', '# One\n\nText.\n']) {
+        await _pumpDocument(tester, data, controller: controller);
+
+        var done = false;
+        unawaited(controller.scrollToHeading(1).then((_) => done = true));
+        await tester.pump();
+        expect(done, isTrue);
+      }
+    });
+
     testWidgets('the controller exposes the headings once laid out', (
       tester,
     ) async {
