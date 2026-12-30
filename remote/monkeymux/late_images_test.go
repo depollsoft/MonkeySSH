@@ -614,6 +614,7 @@ func TestFrameKeepsImagesTheTextNeedsFirst(t *testing.T) {
 		"placed at cells":           {"\x1b[30;4H", nil, []int{1, 2}},
 		"shown by its cells":        {placeholder, []int{9}, []int{1, 2}},
 		"cells without a placement": {strings.Replace(placeholder, "\x1b_Ga=p,U=1,i=9,c=1,r=1,q=2\x1b\\", "", 1), []int{9}, []int{1, 2}},
+		"cells with part of its id": {strings.NewReplacer("i=9,q", "i=777,q", "\x1b_Ga=p,U=1,i=9,c=1,r=1,q=2\x1b\\", "").Replace(placeholder), []int{7}, []int{1, 2}},
 		"not on the screen":         {"\x1b_Ga=d,d=i,i=1,q=2\x1b\\", nil, []int{2, 1}},
 		"a deferred wrap":           {"\x1b[30;1H" + strings.Repeat("x", 80), []int{1, 2}, nil},
 		"in origin mode":            {"\x1b[5;30r\x1b[?6h", []int{1, 2}, nil},

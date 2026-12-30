@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"slices"
+	"strconv"
 )
 
 // Images after the text of a window's frame.
@@ -107,7 +108,12 @@ func (w *muxWindow) splitLateImagesLocked(
 	}
 	inText := append(screen.PlaceholderImageIDs(), w.kittyPlacementImageIDsLocked()...)
 	for _, image := range images {
-		if len(image.root) == 0 || slices.Contains(inText, image.id) {
+		// A cell may carry only the low 8 or 24 bits of the id.
+		id, _ := strconv.ParseUint(image.id, 10, 32)
+		shown := slices.ContainsFunc([]uint64{0xFF, 0xFFFFFF, 0xFFFFFFFF}, func(bits uint64) bool {
+			return slices.Contains(inText, strconv.FormatUint(id&bits, 10))
+		})
+		if len(image.root) == 0 || shown {
 			first = append(first, image)
 		} else {
 			late = append(late, image)
