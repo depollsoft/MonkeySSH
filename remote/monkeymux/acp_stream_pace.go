@@ -61,6 +61,11 @@ const acpHeldLineMinAge = time.Second
 // well before the client's credit (acpControlStreamWindow) runs out.
 const acpStreamPaceFlushBytes = 128 * 1024
 
+// acpStreamPromptFlushBytes does the same for output that waits for the end of
+// a prompt. When the app comes back, a slow link has to carry what waits before
+// the chat is current: about 2 seconds for this much at 256 kbit/s.
+const acpStreamPromptFlushBytes = 96 * 1024
+
 // acpPacedFrame is the part of a bridge frame (acpWireMessage) that says
 // whether the agent's message in it is a session update, and of which kind.
 type acpPacedFrame struct {
@@ -130,14 +135,17 @@ func (p *acpStreamPace) waitLocked(now time.Time) time.Duration {
 		}
 		p.checked += newline + 1
 	}
+	if p.prompt && len(p.pending) >= acpStreamPromptFlushBytes {
+		return 0
+	}
 	if !p.prompt || p.checked < len(p.pending) {
 		return p.lastSentAt.Add(p.interval).Sub(now)
 	}
-	// Bounded in case the wall clock was set back.
-	return min(
-		sharedTickAfter(p.lastSentAt, p.promptInterval).Sub(now),
-		p.lastSentAt.Add(p.promptInterval*3/2).Sub(now),
-	)
+	// The last moment in time at which the terminal's output can go out as well
+	// (sharedTickAfter). There always is one. The other bound is for a wall
+	// clock that was set back.
+	latest := p.lastSentAt.Add(p.promptInterval)
+	return min(latest.Truncate(p.promptInterval).Sub(now), latest.Sub(now))
 }
 
 // takeLocked empties the pending output. The app times what it receives, such

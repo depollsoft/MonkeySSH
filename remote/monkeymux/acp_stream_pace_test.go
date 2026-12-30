@@ -119,6 +119,51 @@ func TestAcpStreamPaceHoldsAPromptUntilItEnds(t *testing.T) {
 	}
 }
 
+// Batches go out at the moments that the terminal uses, and never later than
+// the pace after the last one.
+func TestAcpStreamPaceOfAPromptKeepsToTheSharedMoments(t *testing.T) {
+	const pace = 2 * time.Minute
+	moment := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
+	for since, want := range map[time.Duration]time.Duration{
+		0:                      pace,
+		time.Nanosecond:        pace - time.Nanosecond,
+		59 * time.Second:       61 * time.Second,
+		pace / 2:               pace / 2,
+		61 * time.Second:       59 * time.Second,
+		pace - time.Nanosecond: time.Nanosecond,
+	} {
+		p := acpStreamPace{
+			interval: 10 * time.Second, promptInterval: pace, lastSentAt: moment.Add(since),
+			prompted: []string{acpPushSessionIDRef("s")}, pending: []byte(testAcpChunkLine),
+		}
+		if got := p.waitLocked(p.lastSentAt); got != want {
+			t.Errorf("%v after a shared moment an update may wait %v, want %v", since, got, want)
+		}
+	}
+}
+
+// What waits for the end of a prompt has to arrive before a chat that comes
+// back is current, so less of it is kept than of other output.
+func TestAcpStreamPaceKeepsLessOfAPrompt(t *testing.T) {
+	now := time.Now()
+	for size, want := range map[int][2]bool{
+		acpStreamPromptFlushBytes - 1: {true, true},
+		acpStreamPromptFlushBytes:     {false, true},
+		acpStreamPaceFlushBytes:       {false, false},
+	} {
+		for i, session := range []string{"s", "t"} {
+			p := acpStreamPace{
+				interval: time.Minute, promptInterval: 2 * time.Minute, lastSentAt: now,
+				prompted: []string{acpPushSessionIDRef(session)}, pending: bytes.Repeat([]byte(testAcpChunkLine), size/len(testAcpChunkLine)),
+			}
+			p.pending = append(p.pending, strings.Repeat(" ", size-len(p.pending))...)
+			if got := p.waitLocked(now) > 0; got != want[i] {
+				t.Errorf("%d bytes for session s wait = %v while %s has a prompt, want %v", size, got, session, want[i])
+			}
+		}
+	}
+}
+
 // The app times the tools it hears of, so a line says how late it comes.
 func TestAcpStreamPaceSaysHowLongALineWaited(t *testing.T) {
 	const other = `{"version":1,"type":"output","data":{"id":3,"result":{}}}` + "\n"

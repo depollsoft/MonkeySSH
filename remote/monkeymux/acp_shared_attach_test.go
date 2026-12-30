@@ -1052,6 +1052,31 @@ func TestAcpBridgeStatusNamesTheSessionsThatWorkOnAPrompt(t *testing.T) {
 	bridge.mu.Unlock()
 	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"prompt-1","result":{"stopReason":"end_turn"}}`)
 	check("after the prompt")
+
+	// An ACP v2 agent also reports the turns that it begins by itself. The app
+	// takes a pause in those for their end.
+	state := func(name string) {
+		publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"`+name+`"}}}`)
+	}
+	bridge.mu.Lock()
+	bridge.push.trackClientRequestAtLocked(acpPromptMethod, "v2", json.RawMessage(`{"sessionId":"s"}`), bridge.nextSequence)
+	bridge.mu.Unlock()
+	state("running")
+	check("during a turn of a prompt", "s", "child")
+	bridge.mu.Lock()
+	bridge.push.observeAsyncPromptAckLocked("v2", true, "")
+	bridge.mu.Unlock()
+	check("after the agent took the prompt", "s", "child")
+	state("idle")
+	state("running")
+	check("during a turn of the agent's own")
+	bridge.mu.Lock()
+	bridge.push.trackClientRequestAtLocked(acpPromptMethod, "v2", json.RawMessage(`{"sessionId":"s"}`), bridge.nextSequence)
+	bridge.push.observeAsyncPromptAckLocked("v2", true, "")
+	bridge.mu.Unlock()
+	check("after it took a prompt in that turn", "s", "child")
+	state("idle")
+	check("after both")
 }
 
 func TestAcpSharedAttachFailsAProviderThatCannotBeToldItsRequestFailed(t *testing.T) {

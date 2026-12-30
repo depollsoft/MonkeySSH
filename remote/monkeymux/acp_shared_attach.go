@@ -935,8 +935,10 @@ func (b *acpBridge) promptedSessionRefsLocked() []string {
 		return nil
 	}
 	sessions := map[string]struct{}{}
-	for session := range b.push.activeTurns {
-		sessions[session] = struct{}{}
+	for session, turn := range b.push.activeTurns {
+		if !turn.unprompted {
+			sessions[session] = struct{}{}
+		}
 	}
 	for _, prompt := range b.push.prompts {
 		if !prompt.settled && prompt.sessionID != "" {
