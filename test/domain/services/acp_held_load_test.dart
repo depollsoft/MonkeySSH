@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -782,7 +783,6 @@ void main() {
         bridgeId: host.start(),
         providerId: AcpBuiltinProviderIds.copilotCli,
       );
-      addTearDown(bridge.close);
       await bridge.client.setMode(sessionId: _sessionId, modeId: 'plan');
       return bridge;
     }
@@ -793,6 +793,7 @@ void main() {
     Future<void> check(String answered, {bool drops = false}) async {
       final host = _Host();
       final bridge = await connect(host);
+      addTearDown(bridge.close);
       var updates = 0;
       var answers = 0;
       final again = <Object?>[];
@@ -860,26 +861,52 @@ void main() {
 
     test('ends as ever without an answer', () async {
       final host = _Host();
-      final bridge = await connect(host);
-      bridge.holdNextLoad(_sessionId, limitBytes: _limit);
-      final asked = expectLater(
-        bridge.client.connection.request(
-          'auth/status',
-          params: const <String, Object?>{},
-          timeout: const Duration(milliseconds: 200),
-        ),
-        throwsA(isA<AcpRequestTimeoutException>()),
-      );
-      final loaded = bridge.client.loadSession(
-        sessionId: _sessionId,
-        cwd: '/repo',
-      );
-      await until(() => host.isLoading);
-      host.answer();
-      await loaded;
+      final time = FakeAsync();
+      // The end of a stream comes from the real event loop.
+      Future<void> pass(Duration step, bool Function() condition) async {
+        for (var steps = 0; steps < 60 && !condition(); steps++) {
+          await pumpEventQueue();
+          time.elapse(step);
+        }
+      }
+
+      late AcpBridgeSession bridge;
+      var loaded = false;
+      final outcomes = <Object?>[];
+      time.run((_) {
+        unawaited(() async {
+          bridge = (await connect(host))
+            ..holdNextLoad(_sessionId, limitBytes: _limit);
+          unawaited(
+            bridge.client.connection
+                .request(
+                  'auth/status',
+                  params: const <String, Object?>{},
+                  timeout: const Duration(seconds: 1),
+                )
+                .then(outcomes.add, onError: outcomes.add),
+          );
+          await bridge.client.loadSession(sessionId: _sessionId, cwd: '/repo');
+          loaded = true;
+        }());
+      });
+      await pass(Duration.zero, () => host.isLoading);
+      time.run((_) => host.answer());
+      await pass(Duration.zero, () => loaded);
+      expect(loaded, isTrue);
       expect(host.replayModes, ['adaptive', 'held']);
       expect(host.accountQuestions, hasLength(1));
-      await asked;
+      expect(outcomes, isEmpty);
+      // It can wait for the end of the conversation first.
+      await pass(const Duration(seconds: 1), () => outcomes.isNotEmpty);
+      expect(outcomes, [isA<AcpRequestTimeoutException>()]);
+
+      var closed = false;
+      time.run((_) {
+        unawaited(bridge.close().whenComplete(() => closed = true));
+      });
+      await pass(Duration.zero, () => closed);
+      expect(closed, isTrue);
     });
 
     test('shows in a chat that opened with its end', () async {
