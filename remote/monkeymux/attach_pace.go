@@ -250,6 +250,9 @@ func (s *muxServer) setClientRefreshesLocked(client *controlClient, away, titles
 	client.away = away
 	client.titlesHidden = titlesHidden
 	s.sendSkippedRefreshesLocked(client)
+	for _, window := range s.windows {
+		window.mixUntoldLocked()
+	}
 }
 
 // skipsRefreshLocked is whether the client's app would not show a refresh of

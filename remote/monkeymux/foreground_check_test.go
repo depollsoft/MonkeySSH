@@ -30,6 +30,8 @@ func foregroundCheckBubble(t *testing.T, test func(*foregroundCheckTest)) {
 		f.server.activeID = f.window.id
 		f.client, f.control = f.app()
 		f.group = foregroundTestShell
+		// Also after a failure: the bubble panics if the server still runs.
+		defer f.server.close()
 		foregroundProcessGroupForWindow = func(*muxWindow) int {
 			f.groupReads++
 			return f.group
@@ -39,7 +41,6 @@ func foregroundCheckBubble(t *testing.T, test func(*foregroundCheckTest)) {
 		f.wait(time.Minute)
 		f.reset()
 		test(f)
-		f.server.close()
 	})
 }
 
@@ -428,57 +429,195 @@ func TestForegroundCheckNeedsAnAppThatShowsTheWindow(t *testing.T) {
 // While one app shows the window, the check does not wake another in the
 // background. That one hears of a program that stays when it did before.
 func TestForegroundCheckTellsAHiddenAppLater(t *testing.T) {
+	hiddenAppBubble(t, func(h *hiddenAppTest) {
+		h.changeQuietly(foregroundTestEditor)
+		h.expect("editor started", 1, 0, "vim", "")
+		h.changeQuietly(foregroundTestShell)
+		h.expect("editor ended", 2, 0, "zsh", "")
+		h.wait(time.Minute)
+		h.expect("nothing new after all", 2, 0, "zsh", "")
+
+		h.changeQuietly(foregroundTestEditor)
+		h.expect("editor started again", 3, 0, "vim", "")
+		h.wait(detachedProcessMetadataInterval + time.Second)
+		h.expect("after the recheck", 4, 1, "vim", "vim")
+		h.wait(time.Minute)
+		h.expect("editor stays", 4, 1, "vim", "vim")
+
+		h.changeQuietly(foregroundTestShell)
+		h.expect("editor ended again", 5, 1, "zsh", "vim")
+		h.setAway(h.hidden, false)
+		synctest.Wait()
+		h.expect("app back on screen", 5, 2, "zsh", "zsh")
+	})
+}
+
+// hiddenAppTest has a second app in the background, and an editor that is no
+// agent, because the recheck looks at agents anyway.
+type hiddenAppTest struct {
+	*foregroundCheckTest
+	hidden        *controlClient
+	hiddenControl *controlRecorder
+}
+
+const foregroundTestEditor = 102
+
+func hiddenAppBubble(t *testing.T, test func(*hiddenAppTest)) {
+	t.Helper()
 	foregroundCheckBubble(t, func(f *foregroundCheckTest) {
-		hidden, control := f.app()
-		hide := func(away bool) {
-			f.server.mu.Lock()
-			defer f.server.mu.Unlock()
-			f.server.setClientRefreshesLocked(hidden, away, false)
-		}
-		expect := func(when string, shown, background int) {
-			t.Helper()
-			if got := f.updates(); got != shown {
-				t.Fatalf("%s: sent %d updates to the app on screen, want %d", when, got, shown)
-			}
-			if got := windowUpdates(control); got != background {
-				t.Fatalf("%s: sent %d updates to the app in the background, want %d", when, got, background)
-			}
-		}
-		// Not an agent: the recheck looks at those anyway.
-		const editor = 102
+		h := &hiddenAppTest{foregroundCheckTest: f}
+		h.hidden, h.hiddenControl = f.app()
 		f.withProcesses(func() {
-			f.processes[editor] = processInfo{pid: editor, ppid: 100, pgid: editor, comm: "vim", args: "vim notes"}
+			f.processes[foregroundTestEditor] = processInfo{
+				pid: foregroundTestEditor, ppid: 100, pgid: foregroundTestEditor, comm: "vim", args: "vim notes",
+			}
 		})
-		change := func(group int) {
-			f.output()
-			f.run(group)
-			f.wait(processMetadataInterval + 10*time.Millisecond)
-		}
-		hide(true)
+		h.setAway(h.hidden, true)
 		f.server.startRecoveryWriter()
 		f.wait(time.Minute)
 		f.reset()
+		test(h)
+	})
+}
 
-		change(editor)
-		expect("editor started", 1, 0)
-		change(foregroundTestShell)
-		expect("editor ended", 2, 0)
-		f.wait(time.Minute)
-		expect("nothing new after all", 2, 0)
+func (h *hiddenAppTest) setAway(client *controlClient, away bool) {
+	h.server.mu.Lock()
+	defer h.server.mu.Unlock()
+	h.server.setClientRefreshesLocked(client, away, false)
+}
 
-		change(editor)
-		expect("editor started again", 3, 0)
-		f.wait(detachedProcessMetadataInterval + time.Second)
-		if windowUpdates(control) != 1 || !strings.Contains(control.String(), `"currentCommand":"vim"`) {
-			t.Fatalf("the recheck told the app in the background %q", control.String())
+// changeQuietly gives the terminal to group after the last output, so that only
+// the check finds out.
+func (h *hiddenAppTest) changeQuietly(group int) {
+	h.output()
+	h.run(group)
+	h.wait(processMetadataInterval + 10*time.Millisecond)
+}
+
+// changeWithOutput lets a refresh for output find out.
+func (h *hiddenAppTest) changeWithOutput(group int) {
+	h.wait(processMetadataInterval)
+	h.run(group)
+	h.output()
+}
+
+// expect compares the updates both apps got, and the program the last one of
+// each named.
+func (h *hiddenAppTest) expect(when string, shown, hidden int, shownKnows, hiddenKnows string) {
+	h.t.Helper()
+	for _, app := range []struct {
+		name    string
+		control *controlRecorder
+		want    int
+		knows   string
+	}{
+		{"on screen", h.control, shown, shownKnows},
+		{"in the background", h.hiddenControl, hidden, hiddenKnows},
+	} {
+		if got := windowUpdates(app.control); got != app.want {
+			h.t.Fatalf("%s: sent %d updates to the app %s, want %d", when, got, app.name, app.want)
 		}
-		f.wait(time.Minute)
-		expect("editor stays", 4, 1)
+		if got := knownProgram(app.control); got != app.knows {
+			h.t.Fatalf("%s: the app %s knows %q, want %q", when, app.name, got, app.knows)
+		}
+	}
+}
 
-		change(foregroundTestShell)
-		expect("editor ended again", 5, 1)
-		hide(false)
-		expect("app back on screen", 5, 2)
+// knownProgram is the program that the last update an app got names.
+func knownProgram(control *controlRecorder) string {
+	parts := strings.Split(control.String(), `"currentCommand":"`)
+	if len(parts) == 1 {
+		return ""
+	}
+	name, _, _ := strings.Cut(parts[len(parts)-1], `"`)
+	return name
+}
+
+// The check finds the start and a refresh for output finds the end: the app on
+// screen has to hear of both, the other one of neither.
+func TestEndFoundByOutputReachesTheAppThatHeardOfTheStart(t *testing.T) {
+	hiddenAppBubble(t, func(h *hiddenAppTest) {
+		h.changeQuietly(foregroundTestEditor)
+		h.expect("editor started", 1, 0, "vim", "")
+		h.changeWithOutput(foregroundTestShell)
+		h.expect("editor ended", 2, 0, "zsh", "")
+		h.wait(time.Minute)
+		h.expect("later", 2, 0, "zsh", "")
+	})
+}
+
+// An app that heard of the program and then went to the background has to hear
+// of its end, whichever way it heard and whatever finds the end.
+func TestEndReachesAnAppThatHeardOfTheProgramAndThenHid(t *testing.T) {
+	for _, hear := range []struct {
+		name  string
+		hear  func(*hiddenAppTest)
+		shown bool
+	}{
+		{"it came back for a moment", func(h *hiddenAppTest) {
+			h.setAway(h.hidden, false)
+			h.setAway(h.hidden, true)
+		}, false},
+		{"it asked for the windows", func(h *hiddenAppTest) {
+			h.server.mu.Lock()
+			defer h.server.mu.Unlock()
+			h.hidden.send(h.server.windowUpdatedLocked(h.window))
+		}, false},
+		{"it was the one on screen", func(h *hiddenAppTest) { h.setAway(h.client, true) }, true},
+	} {
+		for _, end := range []struct {
+			name string
+			end  func(*hiddenAppTest)
+		}{
+			{"found by output", func(h *hiddenAppTest) { h.changeWithOutput(foregroundTestShell) }},
+			{"found without output", func(h *hiddenAppTest) {
+				h.changeQuietly(foregroundTestShell)
+				h.wait(detachedProcessMetadataInterval + time.Second)
+			}},
+		} {
+			t.Run(hear.name+", "+end.name, func(t *testing.T) {
+				hiddenAppBubble(t, func(h *hiddenAppTest) {
+					h.changeQuietly(foregroundTestEditor)
+					hear.hear(h)
+					synctest.Wait()
+					if hear.shown {
+						h.expect("editor started", 1, 0, "vim", "")
+					} else {
+						h.expect("editor started", 1, 1, "vim", "vim")
+					}
+					end.end(h)
+					for _, control := range []*controlRecorder{h.control, h.hiddenControl} {
+						if got := knownProgram(control); got != "zsh" {
+							t.Fatalf("an app knows %q after the end, want zsh", got)
+						}
+					}
+					h.reset()
+					h.wait(time.Minute)
+					if got := h.updates(); got != 0 {
+						t.Fatalf("sent %d updates later though nothing changed", got)
+					}
+				})
+			})
+		}
+	}
+}
+
+// Agents animate their titles. An app in the background is not told of them,
+// and the next refresh for output is no reason to do so.
+func TestTitlesReachNoHiddenAppWithTheNextOutput(t *testing.T) {
+	hiddenAppBubble(t, func(h *hiddenAppTest) {
+		h.changeQuietly(foregroundTestEditor)
+		h.wait(detachedProcessMetadataInterval + time.Second)
+		h.expect("editor started", 2, 1, "vim", "vim")
+		for i := range 10 {
+			h.server.mu.Lock()
+			h.window.paneTitle = strings.Repeat("*", i+1)
+			h.server.broadcastWindowRefreshLocked(h.window)
+			h.server.mu.Unlock()
+			h.wait(processMetadataInterval)
+			h.output()
+		}
+		h.expect("ten titles later", 12, 1, "vim", "vim")
 	})
 }
 

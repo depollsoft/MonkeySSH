@@ -1299,9 +1299,11 @@ type muxWindow struct {
 	// is the process group the last refresh found no command for.
 	foregroundCheck   *time.Timer
 	foregroundUnnamed int
-	// untoldIdentity is what the clients still know that checkForeground's
-	// refreshes skipped. The next other refresh tells them.
-	untoldIdentity *windowBroadcastIdentity
+	// untold is set while checkForeground found something that clients which
+	// do not show the window have not heard of. It is what they still know, or
+	// zero once some of them may know something else. The next refresh for
+	// output or the recheck tells them.
+	untold *windowBroadcastIdentity
 	// kittyKeyboard holds the kitty keyboard state of the main [0] and
 	// alternate [1] screens, which the protocol keeps independent.
 	kittyKeyboard     [2]kittyKeyboardModes
@@ -7043,6 +7045,14 @@ func (w *muxWindow) stopForegroundCheckLocked() {
 	}
 }
 
+// mixUntoldLocked notes that clients which do not show the window may know more
+// of it than untold says, so that the next news goes to all of them.
+func (w *muxWindow) mixUntoldLocked() {
+	if w.untold != nil {
+		w.untold = &windowBroadcastIdentity{}
+	}
+}
+
 // refreshProcessMetadataAndBroadcast tells the clients what a refresh changed.
 // What checkForeground found (checked) goes at once only to those that show the
 // window, so that it wakes no phone in the background. The others hear of it
@@ -7059,18 +7069,28 @@ func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow, checke
 	if s.closed || s.windowByIDLocked(window.id) != window || window.closed {
 		return
 	}
-	if !checked && window.untoldIdentity != nil {
-		before, window.untoldIdentity = *window.untoldIdentity, nil
+	after := window.broadcastIdentityLocked()
+	if checked && after == before {
+		return
 	}
-	if window.broadcastIdentityLocked() == before {
+	known := before
+	if window.untold != nil {
+		known, window.untold = *window.untold, nil
+	}
+	switch {
+	case checked:
+		if s.broadcastWindowRefreshLocked(window) {
+			window.untold = &known
+		}
+	case after != known:
+		s.broadcastLocked(s.windowUpdatedLocked(window))
+	case after != before:
+		// Only the clients that heard of the program need to hear of its end.
+		s.broadcastWindowRefreshLocked(window)
+	default:
 		return
 	}
 	window.lastBroadcast = time.Now()
-	if !checked {
-		s.broadcastLocked(s.windowUpdatedLocked(window))
-	} else if s.broadcastWindowRefreshLocked(window) && window.untoldIdentity == nil {
-		window.untoldIdentity = &before
-	}
 }
 
 func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
@@ -11550,6 +11570,7 @@ func (s *muxServer) snapshot(window *muxWindow) windowSnapshot {
 }
 
 func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
+	window.mixUntoldLocked()
 	flags := ""
 	if window.alert {
 		flags = "#"
