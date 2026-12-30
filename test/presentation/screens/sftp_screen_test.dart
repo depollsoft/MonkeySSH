@@ -12,6 +12,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/incoming_share_bridge.dart';
@@ -4660,6 +4662,46 @@ void main() {
       // Both files take 128 requests. What was sent for them is still answered.
       expect(server.disk.requests - before, lessThan(40));
       await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('closing a document stops its images from the web too', (
+      tester,
+    ) async {
+      final bodies = <StreamController<List<int>>>[];
+      final client = MockClient.streaming((request, _) async {
+        final body = StreamController<List<int>>();
+        addTearDown(body.close);
+        bodies.add(body);
+        return http.StreamedResponse(
+          body.stream,
+          200,
+          headers: {'content-type': 'image/png'},
+        );
+      });
+      // Every image arrives in pieces and never ends.
+      Future<int> loadingAfterOnePiece() async {
+        for (final body in bodies) {
+          if (body.hasListener) body.add([1]);
+        }
+        await tester.pumpAndSettle();
+        return bodies.where((body) => body.hasListener).length;
+      }
+
+      await http.runWithClient(() async {
+        await _pumpMarkdownBrowser(
+          tester,
+          readme: [
+            for (var i = 0; i < 6; i++) '![w$i](https://example.org/w$i.png)',
+          ].join(' '),
+        );
+        await _openReadme(tester);
+        expect(await loadingAfterOnePiece(), 4);
+        await tester.tap(findTooltip('Close'));
+        await tester.pumpAndSettle();
+        expect(await loadingAfterOnePiece(), 0);
+        expect(bodies, hasLength(4));
+        await _tearDownMarkdownBrowser(tester);
+      }, () => client);
     });
 
     testWidgets('a document keeps its images when one it links to closes', (

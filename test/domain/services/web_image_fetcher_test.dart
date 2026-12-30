@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -210,46 +211,117 @@ void main() {
         await fetchWebImageBytes(
           _image,
           client: MockClient.streaming((request, _) => never.future),
-          timeout: const Duration(milliseconds: 20),
+          silence: const Duration(milliseconds: 20),
         ),
         isNull,
       );
     });
 
-    test('gives up when a trickling body outlasts the deadline', () async {
-      // Each chunk arrives well inside the timeout, but together they take
-      // far longer than it.
-      final body = Stream<List<int>>.periodic(
-        const Duration(milliseconds: 15),
-        (index) => [index],
-      ).take(40);
-      final stopwatch = Stopwatch()..start();
-      expect(
-        await fetchWebImageBytes(
+    /// Loads a body whose chunk N of one byte arrives [every] after the last,
+    /// and tells when the load ended, with what, and how many were read.
+    ({Duration at, Uint8List? bytes, int read}) load({
+      required Duration every,
+      required int chunks,
+      Duration answersAfter = Duration.zero,
+    }) => fakeAsync((async) {
+      Uint8List? bytes;
+      Duration? at;
+      var read = 0;
+      unawaited(
+        fetchWebImageBytes(
           _image,
-          client: _stream(body),
-          timeout: const Duration(milliseconds: 60),
-        ),
-        isNull,
+          client: MockClient.streaming((request, _) async {
+            await Future<void>.delayed(answersAfter);
+            final body = StreamController<List<int>>();
+            Timer.periodic(every, (timer) {
+              if (body.hasListener) body.add([read++]);
+              if (body.hasListener && read < chunks) return;
+              timer.cancel();
+              unawaited(body.close());
+            });
+            return http.StreamedResponse(
+              body.stream,
+              200,
+              headers: {'content-type': 'image/png'},
+            );
+          }),
+        ).then((result) {
+          at = async.elapsed;
+          bytes = result;
+        }),
       );
-      expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 400)));
+      async.elapse(const Duration(hours: 1));
+      return (at: at!, bytes: bytes, read: read);
     });
 
-    test('a chunk just before the deadline does not extend it', () async {
-      final body = StreamController<List<int>>();
-      addTearDown(body.close);
-      Timer(const Duration(milliseconds: 350), () => body.add([1]));
-      final stopwatch = Stopwatch()..start();
-      expect(
-        await fetchWebImageBytes(
-          _image,
-          client: _stream(body.stream),
-          timeout: const Duration(milliseconds: 400),
-        ),
-        isNull,
+    test('takes the time a slow link needs', () {
+      final result = load(every: const Duration(seconds: 15), chunks: 10);
+      expect(result.bytes, [for (var i = 0; i < 10; i++) i]);
+      expect(result.at, const Duration(seconds: 150));
+    });
+
+    test('gives up once nothing arrived for 20 seconds', () {
+      final result = load(every: const Duration(seconds: 21), chunks: 10);
+      expect(result.bytes, isNull);
+      expect(result.at, const Duration(seconds: 20));
+      expect(result.read, 0);
+    });
+
+    test('counts the silence from the last chunk', () {
+      fakeAsync((async) {
+        final body = StreamController<List<int>>();
+        Duration? at;
+        unawaited(
+          fetchWebImageBytes(
+            _image,
+            client: _stream(body.stream),
+          ).then((_) => at = async.elapsed),
+        );
+        Timer(const Duration(seconds: 19), () => body.add([1]));
+        async.elapse(const Duration(seconds: 38));
+        expect(at, isNull);
+        expect(body.hasListener, isTrue);
+        async.elapse(const Duration(seconds: 1));
+        expect(at, const Duration(seconds: 39));
+        expect(body.hasListener, isFalse);
+        unawaited(body.close());
+      });
+    });
+
+    test('stops reading once nobody wants the image', () {
+      fakeAsync((async) {
+        final body = StreamController<List<int>>();
+        var wanted = true;
+        final results = <Uint8List?>[];
+        unawaited(
+          fetchWebImageBytes(
+            _image,
+            client: _stream(body.stream),
+            wanted: () => wanted,
+          ).then(results.add),
+        );
+        body.add([1]);
+        async.elapse(const Duration(seconds: 1));
+        expect(results, isEmpty);
+        wanted = false;
+        body.add([2]);
+        async.flushMicrotasks();
+        expect(results, [null]);
+        expect(body.hasListener, isFalse);
+        unawaited(body.close());
+      });
+    });
+
+    test('ends a body that trickles in after three minutes', () {
+      final result = load(
+        every: const Duration(seconds: 10),
+        chunks: 1000,
+        answersAfter: const Duration(seconds: 15),
       );
-      // A deadline that started again at the chunk would end at 750 ms.
-      expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 700)));
+      expect(result.bytes, isNull);
+      // The wait for the answer counts as well.
+      expect(result.at, const Duration(minutes: 3));
+      expect(result.read, 16);
     });
 
     for (final (label, error) in [
