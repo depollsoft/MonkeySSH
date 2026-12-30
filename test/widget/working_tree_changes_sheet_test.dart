@@ -1001,6 +1001,12 @@ void main() {
           )
           .onPressed;
       expect(ask(), isNull);
+      host.fail('status', TimeoutException('slow'));
+      await tester.pump();
+      expect(find.text('Refresh failed'), findsOneWidget);
+      expect(ask(), isNull);
+      await tester.tap(findTooltip('Refresh'));
+      await tester.pump();
       host.answerStatus(['a.txt']);
       await tester.pump();
       host.answer('diff', diff);
@@ -1179,6 +1185,8 @@ void main() {
       // Back in the list: the open file was the other repository's.
       expect(find.text('unstaged · 1'), findsOneWidget);
       expect(find.text('+7'), findsNothing);
+      // Nobody waits for that file any more.
+      expect(refreshing(), findsNothing);
     });
 
     testWidgets('each directory shows its own last list', (tester) async {

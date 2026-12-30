@@ -236,6 +236,9 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
   GitChangesScope? _scope;
   String? _selectedBaseRef;
   GitWorkingTreeSnapshot? _snapshot;
+
+  /// Whether this sheet read [_snapshot] itself, rather than an earlier one.
+  bool _snapshotRead = false;
   bool _loading = false;
   String? _loadError;
   Map<String, GitLineCounts> _untrackedCounts = const {};
@@ -324,6 +327,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
       _scope = null;
       _selectedBaseRef = null;
       _snapshot = _recentStatus();
+      _snapshotRead = false;
       _loadError = null;
       _untrackedCounts = const {};
       _trackedCounts.clear();
@@ -429,6 +433,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
           : visible.firstWhereOrNull((file) => file.id == selected.id);
       setState(() {
         _snapshot = snapshot;
+        _snapshotRead = true;
         _loading = false;
         // Counts on screen stay until the new ones are in, unless they are
         // another comparison's.
@@ -440,9 +445,11 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
         _untrackedCounts = const {};
         _untrackedCountsRead = false;
         if (selected != null && stillSelected == null) {
+          _diffGeneration++;
           _selected = null;
           _diff = null;
           _diffError = null;
+          _diffLoading = false;
         } else if (stillSelected != null) {
           _selected = stillSelected;
         }
@@ -1300,7 +1307,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
                     compact: compactActions,
                     // A refresh is rereading the list or this diff; what is
                     // on screen may already be stale.
-                    onPressed: _loading || _diffLoading
+                    onPressed: _loading || _diffLoading || !_snapshotRead
                         ? null
                         : () => _askAboutHunk(
                             file,
