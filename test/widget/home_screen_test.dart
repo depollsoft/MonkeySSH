@@ -392,6 +392,7 @@ Host _buildHost({
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 Snippet _buildSnippet({

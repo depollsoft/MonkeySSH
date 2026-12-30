@@ -62,6 +62,7 @@ Host _host({int id = 3, String label = 'build box'}) => Host(
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 SshAgentSignatureRequest _request({

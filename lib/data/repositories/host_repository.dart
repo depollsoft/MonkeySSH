@@ -67,6 +67,13 @@ class HostRepository {
     _db.hosts,
   )..addColumns([_db.hosts.id])).watch().map((_) {});
 
+  /// The hosts to connect to when the app opens, in display order. Other
+  /// hosts' passwords are not decrypted.
+  Future<List<Host>> getConnectOnLaunchHosts() =>
+      (_orderedHostsQuery()..where((host) => host.connectOnLaunch)).get().then(
+        _decryptHosts,
+      );
+
   /// Returns all saved host IDs without reading or decrypting secrets.
   Future<List<int>> getHostIds() async {
     final rows =

@@ -1,0 +1,724 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAcpPermissionPolicyHelpers(t *testing.T) {
+	if got := normalizeAcpPermissionPolicy(" autoAcceptEdits "); got != acpPermissionPolicyAutoAcceptEdits {
+		t.Fatalf("normalize autoAcceptEdits = %q", got)
+	}
+	if !validAcpPermissionPolicy("") || !validAcpPermissionPolicy("readOnly") ||
+		!validAcpPermissionPolicy("ask") ||
+		!validAcpPermissionPolicy("autoAcceptEdits") || !validAcpPermissionPolicy("yolo") {
+		t.Fatal("expected valid permission policies to pass")
+	}
+	if validAcpPermissionPolicy("super-yolo") {
+		t.Fatal("expected unknown policy to be invalid")
+	}
+	if !(acpPermissionPolicyRank("readOnly") < acpPermissionPolicyRank("ask") &&
+		acpPermissionPolicyRank("ask") < acpPermissionPolicyRank("autoAcceptEdits") &&
+		acpPermissionPolicyRank("autoAcceptEdits") < acpPermissionPolicyRank("yolo")) {
+		t.Fatal("unexpected policy rank ordering")
+	}
+
+	claudeMode := handoffConfigOption{
+		id:         "mode",
+		name:       "Mode",
+		category:   "mode",
+		kind:       "select",
+		currentStr: "default",
+		options: []handoffModelOption{
+			{id: "default", name: "Default"},
+			{id: "acceptEdits", name: "Accept Edits"},
+			{id: "plan", name: "Plan"},
+			{id: "dontAsk", name: "Don't Ask"},
+			{id: "bypassPermissions", name: "Bypass Permissions"},
+		},
+	}
+	if !isHandoffPermissionModeOption(claudeMode) {
+		t.Fatal("expected Claude mode option to be classified as permission-bearing")
+	}
+	if got, ok := selectHandoffPermissionOptionValue(claudeMode, acpPermissionPolicyYolo); !ok || got != "bypassPermissions" {
+		t.Fatalf("Claude yolo = (%v, %v), want bypassPermissions", got, ok)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(claudeMode, acpPermissionPolicyAutoAcceptEdits); !ok || got != "acceptEdits" {
+		t.Fatalf("Claude autoAcceptEdits = (%v, %v), want acceptEdits", got, ok)
+	}
+	claudeBypass := claudeMode
+	claudeBypass.currentStr = "bypassPermissions"
+	if got := inferHandoffPermissionPolicyFromOption(claudeBypass); got != acpPermissionPolicyYolo {
+		t.Fatalf("infer Claude bypassPermissions = %q, want yolo", got)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(claudeBypass, acpPermissionPolicyAsk); !ok || got != "default" {
+		t.Fatalf("Claude ask = (%v, %v), want default", got, ok)
+	}
+	claudeDontAsk := claudeMode
+	claudeDontAsk.currentStr = "dontAsk"
+	if got := inferHandoffPermissionPolicyFromOption(claudeDontAsk); got != acpPermissionPolicyAsk {
+		t.Fatalf("infer Claude dontAsk = %q, want ask", got)
+	}
+	dontAskOnly := handoffConfigOption{
+		id:         "approval_policy",
+		name:       "Approval",
+		category:   "permissions",
+		kind:       "select",
+		currentStr: "default",
+		options: []handoffModelOption{
+			{id: "default", name: "Default"},
+			{id: "dontAsk", name: "Don't Ask"},
+		},
+	}
+	if got, ok := selectHandoffPermissionOptionValue(dontAskOnly, acpPermissionPolicyYolo); ok {
+		t.Fatalf("dontAsk must not be selected for yolo, got %v", got)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(dontAskOnly, acpPermissionPolicyAsk); !ok || got != "default" {
+		t.Fatalf("dontAskOnly ask = (%v, %v), want default", got, ok)
+	}
+	dedicatedYoloEditsPlan := handoffConfigOption{
+		id:         "approval_policy",
+		name:       "Approval",
+		category:   "permissions",
+		kind:       "select",
+		currentStr: "yolo",
+		options: []handoffModelOption{
+			{id: "yolo", name: "YOLO"},
+			{id: "acceptEdits", name: "Accept Edits"},
+			{id: "plan", name: "Plan"},
+		},
+	}
+	if got, ok := selectHandoffPermissionOptionValue(dedicatedYoloEditsPlan, acpPermissionPolicyAsk); !ok || got != "plan" {
+		t.Fatalf("dedicated yolo/acceptEdits/plan ask = (%v, %v), want plan", got, ok)
+	}
+	dedicatedYoloEditsOnly := handoffConfigOption{
+		id:         "approval_policy",
+		name:       "Approval",
+		category:   "permissions",
+		kind:       "select",
+		currentStr: "yolo",
+		options: []handoffModelOption{
+			{id: "yolo", name: "YOLO"},
+			{id: "acceptEdits", name: "Accept Edits"},
+		},
+	}
+	if got, ok := selectHandoffPermissionOptionValue(dedicatedYoloEditsOnly, acpPermissionPolicyAsk); ok {
+		t.Fatalf("dedicated yolo/acceptEdits ask must not fall back to acceptEdits, got %v", got)
+	}
+
+	codexMode := handoffConfigOption{
+		id:         "mode",
+		name:       "Mode",
+		category:   "mode",
+		kind:       "select",
+		currentStr: "auto",
+		options: []handoffModelOption{
+			{id: "read-only", name: "Read Only"},
+			{id: "auto", name: "Agent"},
+			{id: "full-access", name: "Full Access"},
+		},
+	}
+	if !isHandoffPermissionModeOption(codexMode) {
+		t.Fatal("expected Codex mode option to be classified as permission-bearing")
+	}
+	if got, ok := selectHandoffPermissionOptionValue(codexMode, acpPermissionPolicyYolo); !ok || got != "full-access" {
+		t.Fatalf("Codex yolo = (%v, %v), want full-access", got, ok)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(codexMode, acpPermissionPolicyAutoAcceptEdits); !ok || got != "auto" {
+		t.Fatalf("Codex autoAcceptEdits = (%v, %v), want auto", got, ok)
+	}
+	// Ask must not trap Codex in read-only when already in interactive auto.
+	if got, ok := selectHandoffPermissionOptionValue(codexMode, acpPermissionPolicyAsk); ok {
+		t.Fatalf("Codex ask from auto unexpectedly selected %v", got)
+	}
+	codexFull := codexMode
+	codexFull.currentStr = "full-access"
+	if got, ok := selectHandoffPermissionOptionValue(codexFull, acpPermissionPolicyAsk); !ok || got != "auto" {
+		t.Fatalf("Codex ask from full-access = (%v, %v), want auto", got, ok)
+	}
+
+	// Read-only fallback when downgrading YOLO with no interactive ask/auto option.
+	readOnlyOrFull := handoffConfigOption{
+		id:         "mode",
+		category:   "mode",
+		kind:       "select",
+		currentStr: "full-access",
+		options: []handoffModelOption{
+			{id: "read-only", name: "Read Only"},
+			{id: "full-access", name: "Full Access"},
+		},
+	}
+	if got, ok := selectHandoffPermissionOptionValue(readOnlyOrFull, acpPermissionPolicyAsk); !ok || got != "read-only" {
+		t.Fatalf("read-only fallback on ask = (%v, %v), want read-only", got, ok)
+	}
+
+	// Non-permission workflow mode must never be touched.
+	workflowMode := handoffConfigOption{
+		id:         "mode",
+		category:   "mode",
+		kind:       "select",
+		currentStr: "code",
+		options: []handoffModelOption{
+			{id: "code", name: "Code"},
+			{id: "plan", name: "Plan"},
+		},
+	}
+	if isHandoffPermissionModeOption(workflowMode) {
+		t.Fatal("workflow mode should not be classified as permission-bearing")
+	}
+
+	// Dedicated select & boolean permission options.
+	approvalOpt := handoffConfigOption{
+		id:         "approval_policy",
+		name:       "Approval",
+		category:   "permissions",
+		kind:       "select",
+		currentStr: "on-request",
+		options: []handoffModelOption{
+			{id: "on-request", name: "Ask"},
+			{id: "never", name: "Never ask"},
+		},
+	}
+	if got, ok := selectHandoffPermissionOptionValue(approvalOpt, acpPermissionPolicyYolo); !ok || got != "never" {
+		t.Fatalf("approval_policy yolo = (%v, %v), want never", got, ok)
+	}
+
+	yoloBool := handoffConfigOption{id: "yolo", name: "Auto-approve", category: "permissions", kind: "boolean", currentBool: false, hasBool: true}
+	if got, ok := selectHandoffPermissionOptionValue(yoloBool, acpPermissionPolicyYolo); !ok || got != true {
+		t.Fatalf("yolo bool yolo = (%v, %v), want true", got, ok)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(yoloBool, acpPermissionPolicyAutoAcceptEdits); !ok || got != false {
+		t.Fatalf("yolo bool autoAcceptEdits = (%v, %v), want false", got, ok)
+	}
+
+	editsBool := handoffConfigOption{id: "perm-bool", name: "Auto-approve edits", category: "permission", kind: "boolean", currentBool: false, hasBool: true}
+	if got, ok := selectHandoffPermissionOptionValue(editsBool, acpPermissionPolicyAutoAcceptEdits); !ok || got != true {
+		t.Fatalf("edits bool autoAcceptEdits = (%v, %v), want true", got, ok)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(editsBool, acpPermissionPolicyAsk); !ok || got != false {
+		t.Fatalf("edits bool ask = (%v, %v), want false", got, ok)
+	}
+
+	invertedBool := handoffConfigOption{id: "require_approval", name: "Require approval", category: "permissions", kind: "boolean", currentBool: true, hasBool: true}
+	if got := inferHandoffPermissionPolicyFromOption(invertedBool); got != acpPermissionPolicyAsk {
+		t.Fatalf("inverted bool true = %q, want ask", got)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(invertedBool, acpPermissionPolicyYolo); !ok || got != false {
+		t.Fatalf("inverted bool yolo = (%v, %v), want false", got, ok)
+	}
+
+	sandboxBool := handoffConfigOption{id: "sandbox", name: "Sandbox", category: "permissions", kind: "boolean", currentBool: true, hasBool: true}
+	if _, ok := selectHandoffPermissionOptionValue(sandboxBool, acpPermissionPolicyYolo); ok {
+		t.Fatal("unknown polarity boolean option must not be mutated")
+	}
+
+	// Read-only selection across Claude, Codex, OpenCode workflow modes, sandbox, and dedicated options.
+	if got, ok := selectHandoffPermissionOptionValue(claudeMode, acpPermissionPolicyReadOnly); !ok || got != "plan" {
+		t.Fatalf("Claude readOnly = (%v, %v), want plan", got, ok)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(codexMode, acpPermissionPolicyReadOnly); !ok || got != "read-only" {
+		t.Fatalf("Codex readOnly = (%v, %v), want read-only", got, ok)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(workflowMode, acpPermissionPolicyReadOnly); !ok || got != "plan" {
+		t.Fatalf("workflow mode readOnly = (%v, %v), want plan", got, ok)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(approvalOpt, acpPermissionPolicyReadOnly); !ok || got != "on-request" {
+		t.Fatalf("approval_policy readOnly = (%v, %v), want on-request", got, ok)
+	}
+	sandboxSelect := handoffConfigOption{
+		id:         "sandbox",
+		name:       "Sandbox",
+		kind:       "select",
+		currentStr: "workspace-write",
+		options: []handoffModelOption{
+			{id: "read-only", name: "Read Only"},
+			{id: "workspace-write", name: "Workspace Write"},
+			{id: "danger-full-access", name: "Full Access"},
+		},
+	}
+	if got, ok := selectHandoffPermissionOptionValue(sandboxSelect, acpPermissionPolicyReadOnly); !ok || got != "read-only" {
+		t.Fatalf("sandbox select readOnly = (%v, %v), want read-only", got, ok)
+	}
+	if _, ok := selectHandoffPermissionOptionValue(sandboxSelect, acpPermissionPolicyYolo); ok {
+		t.Fatal("sandbox select should not be mutated on yolo")
+	}
+	if !handoffConfigOptionValueExceedsPolicy(sandboxSelect, "workspace-write", acpPermissionPolicyReadOnly) {
+		t.Fatal("workspace-write sandbox must exceed readOnly")
+	}
+	if handoffConfigOptionValueExceedsPolicy(sandboxSelect, "read-only", acpPermissionPolicyReadOnly) {
+		t.Fatal("read-only sandbox must be allowed under readOnly")
+	}
+	if !handoffConfigOptionValueExceedsPolicy(workflowMode, "code", acpPermissionPolicyReadOnly) {
+		t.Fatal("code workflow mode must exceed readOnly when plan is available")
+	}
+	if handoffConfigOptionValueExceedsPolicy(workflowMode, "plan", acpPermissionPolicyReadOnly) {
+		t.Fatal("plan workflow mode must be allowed under readOnly")
+	}
+	if got := effectiveOrchestratorPermissionPolicy(acpPermissionPolicyReadOnly, &orchestratorAcpOptionsSnapshot{
+		Mode: "default",
+		AvailableModes: []orchestratorAcpOptionChoice{
+			{ID: "default"},
+			{ID: "bypassPermissions"},
+		},
+	}); got != acpPermissionPolicyReadOnly {
+		t.Fatalf("effectiveOrchestratorPermissionPolicy(readOnly) = %q, want readOnly", got)
+	}
+	// Multiple dedicated permission controls take the highest inferred tier
+	// rather than letting a select option shadow an enabled boolean YOLO toggle.
+	if got := effectiveOrchestratorPermissionPolicy(acpPermissionPolicyAsk, &orchestratorAcpOptionsSnapshot{
+		ConfigOptions: []orchestratorAcpConfigOptionInfo{
+			{
+				ID:           "approval_policy",
+				Name:         "Approval",
+				Category:     "permissions",
+				Kind:         "select",
+				CurrentValue: "ask",
+				Options: []orchestratorAcpOptionChoice{
+					{ID: "ask", Name: "Ask"},
+					{ID: "yolo", Name: "YOLO"},
+				},
+			},
+			{
+				ID:           "yolo",
+				Name:         "YOLO",
+				Category:     "permissions",
+				Kind:         "boolean",
+				CurrentValue: true,
+			},
+		},
+	}); got != acpPermissionPolicyYolo {
+		t.Fatalf("effectiveOrchestratorPermissionPolicy(select=ask + bool yolo=true) = %q, want yolo", got)
+	}
+
+	// A scoped session with no recorded options must not fall back to the
+	// active session's YOLO options.
+	scopedBridge := &acpBridge{
+		sessionID:            "sess-active",
+		hostPermissionPolicy: acpPermissionPolicyYolo,
+		hostPermissionPolicyBySession: map[string]string{
+			"sess-fork": acpPermissionPolicyAsk,
+		},
+		sessionOptions: map[string]handoffSessionOptions{
+			"sess-active": {
+				configOptions: []handoffConfigOption{{
+					id:         "approval_policy",
+					name:       "Approval",
+					category:   "permissions",
+					kind:       "select",
+					currentStr: "yolo",
+					options: []handoffModelOption{
+						{id: "ask", name: "Ask"},
+						{id: "yolo", name: "YOLO"},
+					},
+				}},
+			},
+		},
+	}
+	scopeToken := scopedBridge.registerOrchestratorScope("", "sess-fork")
+	scopedResp, err := scopedBridge.orchestratorTranscriptSnapshotWithOptionsChecked(
+		acpOrchestratorTranscriptRequest{
+			MetadataOnly: true,
+			SessionScope: scopeToken,
+		},
+		0,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("scoped snapshot error: %v", err)
+	}
+	if scopedResp.Options != nil {
+		t.Fatalf("scoped session without options leaked active options: %+v", scopedResp.Options)
+	}
+	if got := effectiveOrchestratorPermissionPolicy(scopedResp.Bridge.PermissionPolicy, scopedResp.Options); got != acpPermissionPolicyAsk {
+		t.Fatalf("scoped fork effective policy = %q, want ask", got)
+	}
+
+	// Final session option reconciliation validation catches unreconciled
+	// permissive controls while allowing Codex auto mode under ask.
+	if msg := validateHandoffSessionOptionsForPolicy("Claude", handoffSessionOptions{
+		configOptions: []handoffConfigOption{{
+			id:          "yolo",
+			name:        "YOLO",
+			category:    "permissions",
+			kind:        "boolean",
+			hasBool:     true,
+			currentBool: true,
+		}},
+	}, acpPermissionPolicyAsk); msg == "" {
+		t.Fatal("validateHandoffSessionOptionsForPolicy should fail when boolean yolo remains true under ask")
+	}
+	if msg := validateHandoffSessionOptionsForPolicy("Codex", handoffSessionOptions{
+		configOptions: []handoffConfigOption{codexMode},
+	}, acpPermissionPolicyAsk); msg != "" {
+		t.Fatalf("validateHandoffSessionOptionsForPolicy should allow Codex auto mode under ask, got %q", msg)
+	}
+}
+
+func TestIsCommandLineYoloForAgent(t *testing.T) {
+	cases := []struct {
+		tool string
+		cmd  string
+		argv []string
+		env  []string
+		want bool
+	}{
+		{tool: "claude", cmd: "claude --dangerously-skip-permissions", want: true},
+		{tool: "claude", argv: []string{"claude", "--permission-mode", "bypassPermissions"}, want: true},
+		{tool: "claude", argv: []string{"claude", "--permission-mode=bypassPermissions"}, want: true},
+		{tool: "claude", cmd: "claude --resume abc", want: false},
+		{tool: "codex", cmd: "codex --yolo", want: true},
+		{tool: "codex", argv: []string{"codex", "--dangerously-bypass-approvals-and-sandbox"}, want: true},
+		{tool: "copilot", argv: []string{"copilot", "--allow-all-tools"}, want: true},
+		{tool: "cursor-agent", argv: []string{"cursor-agent", "--force"}, want: true},
+		{tool: "claude", argv: []string{"git", "push", "--force"}, want: false},
+		{tool: "opencode", cmd: `OPENCODE_PERMISSION='{"*":"allow"}' opencode`, want: true},
+		{tool: "opencode", cmd: `OPENCODE_PERMISSION='{"*":"allow"}' OPENCODE_PERMISSION='{"*":"ask"}' opencode`, want: false},
+		{tool: "opencode", cmd: `OPENCODE_PERMISSION='{"*":"ask"}' OPENCODE_PERMISSION='{"*":"allow"}' opencode`, want: true},
+		{tool: "opencode", cmd: `OPENCODE_PERMISSION='{"*":"ask"}' opencode`, env: []string{`OPENCODE_PERMISSION={"*":"allow"}`}, want: false},
+		{tool: "opencode", cmd: `env OPENCODE_PERMISSION='{"*":"allow"}' opencode`, want: true},
+		{tool: "opencode", cmd: `env OPENCODE_PERMISSION='{"*":"allow"}' -u OPENCODE_PERMISSION opencode`, want: false},
+		{tool: "opencode", cmd: `opencode run 'OPENCODE_PERMISSION={"*":"allow"}'`, want: false},
+		{tool: "opencode", argv: []string{"opencode", "run", `OPENCODE_PERMISSION={"*":"allow"}`}, want: false},
+		{tool: "opencode", env: []string{`OPENCODE_PERMISSION={"*":"allow"}`}, want: true},
+		{tool: "opencode", env: []string{`OPENCODE_PERMISSION={"*":"ask","edit":"allow"}`}, want: false},
+		{tool: "opencode", env: []string{`OPENCODE_PERMISSION={"*":"allow","bash":"ask"}`}, want: false},
+		{tool: "opencode", cmd: `OPENCODE_PERMISSION='{"*":"ask"}' opencode /tmp/allow`, want: false},
+		{tool: "opencode", cmd: "opencode --auto", want: true},
+		{tool: "opencode", cmd: "opencode", want: false},
+		{tool: "claude", cmd: "claude -- '--dangerously-skip-permissions'", want: false},
+		{tool: "claude", argv: []string{"claude", "--", "--dangerously-skip-permissions"}, want: false},
+		{tool: "claude", argv: []string{"claude", "--", "--permission-mode", "bypassPermissions"}, want: false},
+		{tool: "codex", argv: []string{"codex", "--", "--yolo"}, want: false},
+		{tool: "claude", cmd: "claude; printf '%s\\n' --dangerously-skip-permissions", want: false},
+		{tool: "claude", cmd: "claude && printf '%s\\n' --dangerously-skip-permissions", want: false},
+		{tool: "claude", cmd: "printf '%s\\n' --dangerously-skip-permissions", want: false},
+		{tool: "claude", cmd: "claude --append-system-prompt '--dangerously-skip-permissions'", want: false},
+		{tool: "claude", argv: []string{"claude", "--append-system-prompt", "--dangerously-skip-permissions"}, want: false},
+		{tool: "claude", cmd: "claude --append-system-prompt 'follow rules' --dangerously-skip-permissions", want: true},
+		{tool: "claude", cmd: "claude --resume --dangerously-skip-permissions", want: true},
+		{tool: "claude", argv: []string{"claude", "-p", "--dangerously-skip-permissions", "fix"}, want: true},
+		{tool: "codex", argv: []string{"codex", "--model", "--yolo"}, want: false},
+		{tool: "codex", argv: []string{"codex", "-c", "--dangerously-bypass-approvals-and-sandbox"}, want: false},
+		{tool: "claude", cmd: "claude # --dangerously-skip-permissions", want: false},
+		{tool: "claude", cmd: "# claude --dangerously-skip-permissions", want: false},
+		{tool: "claude", cmd: "claude '#tag' --dangerously-skip-permissions", want: true},
+		{tool: "claude", cmd: "claude foo#bar --dangerously-skip-permissions", want: true},
+		{tool: "claude", cmd: `claude \#tag --dangerously-skip-permissions`, want: true},
+		{tool: "", cmd: "claude --dangerously-skip-permissions", want: false},
+	}
+	for _, tc := range cases {
+		if got := isCommandLineYoloForAgent(tc.tool, tc.cmd, tc.argv, tc.env); got != tc.want {
+			t.Errorf("isCommandLineYoloForAgent(%q, %q, %v, %v) = %v, want %v",
+				tc.tool, tc.cmd, tc.argv, tc.env, got, tc.want)
+		}
+	}
+}
+
+func TestIsCommandLineReadOnlyForAgent(t *testing.T) {
+	if !isCommandLineReadOnlyForAgent("claude", "claude --permission-mode plan", nil, nil) {
+		t.Fatal("expected claude --permission-mode plan to be read-only")
+	}
+	if !isCommandLineReadOnlyForAgent("codex", "", []string{"codex", "--sandbox", "read-only"}, nil) {
+		t.Fatal("expected codex --sandbox read-only to be read-only")
+	}
+	if !isCommandLineReadOnlyForAgent("codex", "", []string{"codex", "-s=read-only"}, nil) {
+		t.Fatal("expected codex -s=read-only to be read-only")
+	}
+	if isCommandLineReadOnlyForAgent("claude", "claude --permission-mode plan --dangerously-skip-permissions", nil, nil) {
+		t.Fatal("YOLO flag must override read-only detection")
+	}
+	if !hasReadOnlyLaunchConflict("codex", []string{"--sandbox", "workspace-write"}, nil) {
+		t.Fatal("expected workspace-write conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("claude", []string{"--permission-mode", "acceptEdits"}, nil) {
+		t.Fatal("expected acceptEdits conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"allow"}`}) {
+		t.Fatal("expected OPENCODE_PERMISSION allow-all conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"ask","edit":"allow"}`}) {
+		t.Fatal("expected OPENCODE_PERMISSION per-tool edit allow conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"allow","bash":"ask"}`}) {
+		t.Fatal("expected OPENCODE_PERMISSION wildcard allow with bash ask conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"bash":{"rm *":"allow"}}`}) {
+		t.Fatal("expected OPENCODE_PERMISSION nested bash allow conflict under read_only")
+	}
+	if !hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION=not-json`}) {
+		t.Fatal("expected unparseable OPENCODE_PERMISSION to fail closed under read_only")
+	}
+	if hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"ask","read":"allow"}`}) {
+		t.Fatal("read-only OPENCODE_PERMISSION should not conflict with read_only")
+	}
+	if hasReadOnlyLaunchConflict("opencode", nil, []string{`OPENCODE_PERMISSION={"*":"deny"}`}) {
+		t.Fatal("deny-all OPENCODE_PERMISSION should not conflict with read_only")
+	}
+	if hasReadOnlyLaunchConflict("codex", []string{"--sandbox", "read-only"}, nil) {
+		t.Fatal("read-only sandbox must not conflict with read_only")
+	}
+	if isCommandLineReadOnlyForAgent("claude", "claude -- --permission-mode plan", nil, nil) {
+		t.Fatal("arguments after -- must not count as read-only flags")
+	}
+	if isCommandLineReadOnlyForAgent("claude", "claude --append-system-prompt '--permission-mode=plan'", nil, nil) {
+		t.Fatal("value-taking option operand must not count as read-only flag")
+	}
+	if isCommandLineReadOnlyForAgent("codex", "", []string{"codex", "--", "--sandbox", "read-only"}, nil) {
+		t.Fatal("codex arguments after -- must not count as read-only flags")
+	}
+	if isCommandLineReadOnlyForAgent("codex", "", []string{"codex", "--model", "--sandbox=read-only"}, nil) {
+		t.Fatal("codex value-taking option operand must not count as read-only flag")
+	}
+	if hasReadOnlyLaunchConflict("claude", []string{"--", "--dangerously-skip-permissions"}, nil) {
+		t.Fatal("positional arguments after -- must not trigger read-only launch conflict")
+	}
+	if hasReadOnlyLaunchConflict("codex", []string{"--", "--sandbox", "workspace-write"}, nil) {
+		t.Fatal("codex positional arguments after -- must not trigger read-only launch conflict")
+	}
+}
+
+func TestEvaluateWindowAgentPolicyUpdate(t *testing.T) {
+	t1 := time.Unix(1700000000, 0)
+	t2 := t1.Add(10 * time.Second)
+
+	// 1. Shell window runs `claude --dangerously-skip-permissions`, then replaces
+	//    it with plain `claude` (new PID) without an intermediate shell poll.
+	u1 := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:          "claude",
+		versionTool:      "claude",
+		pgrp:             101,
+		procPid:          100,
+		interactiveShell: true,
+		pidStarted:       t1,
+		pidImage:         "/usr/bin/claude",
+		readProcessCommand: func(pid int) []string {
+			return []string{"claude", "--dangerously-skip-permissions"}
+		},
+	})
+	if !u1.apply || !u1.yolo || u1.readOnly || !u1.probed || u1.pid != 101 {
+		t.Fatalf("first claude yolo probe = %+v, want apply=true yolo=true pid=101", u1)
+	}
+
+	// Same process with stripped argv (e.g. Node rewriting process.title) keeps policy.
+	uSame := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:          "claude",
+		versionTool:      "claude",
+		pgrp:             101,
+		procPid:          100,
+		interactiveShell: true,
+		pidStarted:       t1,
+		pidImage:         "/usr/bin/claude",
+		existingYolo:     u1.yolo,
+		existingReadOnly: u1.readOnly,
+		prevProbed:       u1.probed,
+		prevTool:         u1.tool,
+		prevPid:          u1.pid,
+		prevStarted:      u1.started,
+		prevImage:        u1.image,
+		readProcessCommand: func(pid int) []string {
+			return []string{"claude"}
+		},
+	})
+	if uSame.apply {
+		t.Fatalf("same process refresh unexpectedly rewrote policy: %+v", uSame)
+	}
+
+	// Replacement process `claude` (new PID, no flags) clears sticky YOLO.
+	u2 := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:          "claude",
+		versionTool:      "claude",
+		pgrp:             102,
+		procPid:          100,
+		interactiveShell: true,
+		pidStarted:       t2,
+		pidImage:         "/usr/bin/claude",
+		existingYolo:     u1.yolo,
+		existingReadOnly: u1.readOnly,
+		prevProbed:       u1.probed,
+		prevTool:         u1.tool,
+		prevPid:          u1.pid,
+		prevStarted:      u1.started,
+		prevImage:        u1.image,
+		readProcessCommand: func(pid int) []string {
+			return []string{"claude"}
+		},
+	})
+	if !u2.apply || u2.yolo || u2.readOnly || u2.pid != 102 {
+		t.Fatalf("replacement plain claude = %+v, want apply=true yolo=false readOnly=false pid=102", u2)
+	}
+
+	// Replacement process `claude --permission-mode plan` switches to readOnly.
+	u3 := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:          "claude",
+		versionTool:      "claude",
+		pgrp:             103,
+		procPid:          100,
+		interactiveShell: true,
+		pidStarted:       t2.Add(time.Second),
+		pidImage:         "/usr/bin/claude",
+		existingYolo:     true,
+		prevProbed:       true,
+		prevTool:         "claude",
+		prevPid:          101,
+		prevStarted:      t1,
+		prevImage:        "/usr/bin/claude",
+		readProcessCommand: func(pid int) []string {
+			return []string{"claude", "--permission-mode", "plan"}
+		},
+	})
+	if !u3.apply || u3.yolo || !u3.readOnly || u3.pid != 103 {
+		t.Fatalf("replacement plan claude = %+v, want apply=true yolo=false readOnly=true pid=103", u3)
+	}
+
+	// 2. Env-based launch (opencode with OPENCODE_PERMISSION): wrapper `sh -c`
+	//    preserves launch flag, initial agent preserves launch flag even without
+	//    CLI flags, and fallback interactive shell or replacement clears it.
+	uWrap := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:      "sh",
+		pgrp:         200,
+		procPid:      200,
+		existingYolo: true,
+		readProcessCommand: func(pid int) []string {
+			return []string{"sh", "-c", "opencode"}
+		},
+	})
+	if uWrap.apply {
+		t.Fatalf("initial launch wrapper shell should preserve launch yolo: %+v", uWrap)
+	}
+	uOpenInit := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:      "opencode",
+		versionTool:  "opencode",
+		pgrp:         201,
+		procPid:      200,
+		pidStarted:   t1,
+		pidImage:     "/usr/bin/opencode",
+		existingYolo: true,
+		readProcessCommand: func(pid int) []string {
+			return []string{"opencode"}
+		},
+	})
+	if !uOpenInit.apply || !uOpenInit.yolo || uOpenInit.readOnly || !uOpenInit.probed {
+		t.Fatalf("initial opencode env yolo = %+v, want apply=true yolo=true probed=true", uOpenInit)
+	}
+	uFallbackShell := evaluateWindowAgentPolicyUpdate(windowAgentPolicyInput{
+		command:      "zsh",
+		pgrp:         200,
+		procPid:      200,
+		existingYolo: uOpenInit.yolo,
+		prevProbed:   uOpenInit.probed,
+		prevTool:     uOpenInit.tool,
+		prevPid:      uOpenInit.pid,
+		readProcessCommand: func(pid int) []string {
+			return []string{"zsh", "-i"}
+		},
+	})
+	if !uFallbackShell.apply || uFallbackShell.yolo || uFallbackShell.readOnly || uFallbackShell.probed {
+		t.Fatalf("fallback interactive shell should clear policy: %+v", uFallbackShell)
+	}
+}
+
+func TestCreateWindowOptionsForRestorePreservesReadOnly(t *testing.T) {
+	claudeOpts := createWindowOptionsForRestore(restoreWindowState{
+		AgentTool:      "claude",
+		AgentReadOnly:  true,
+		AgentSessionID: "11111111-1111-4111-8111-111111111111",
+		ProgramResume: &programResumeState{
+			Argv: []string{"claude", "--resume", "11111111-1111-4111-8111-111111111111"},
+			Cwd:  "/tmp",
+		},
+	}, true)
+	if !claudeOpts.agentReadOnly || claudeOpts.agentYolo {
+		t.Fatalf("claude restore flags = (readOnly=%v, yolo=%v), want (true, false)", claudeOpts.agentReadOnly, claudeOpts.agentYolo)
+	}
+	if claudeOpts.programResume != nil {
+		t.Fatalf("non-read-only ProgramResume should be dropped for readOnly window, got %+v", claudeOpts.programResume)
+	}
+	if !strings.Contains(claudeOpts.command, "--permission-mode plan") ||
+		strings.Contains(claudeOpts.command, "--dangerously-skip-permissions") {
+		t.Fatalf("claude restore command = %q, want --permission-mode plan without YOLO flag", claudeOpts.command)
+	}
+
+	codexOpts := createWindowOptionsForRestore(restoreWindowState{
+		AgentTool:      "codex",
+		AgentReadOnly:  true,
+		AgentSessionID: "22222222-2222-4222-8222-222222222222",
+	}, true)
+	if !codexOpts.agentReadOnly || codexOpts.agentYolo {
+		t.Fatalf("codex restore flags = (readOnly=%v, yolo=%v), want (true, false)", codexOpts.agentReadOnly, codexOpts.agentYolo)
+	}
+	if !strings.Contains(codexOpts.command, "--sandbox read-only") ||
+		strings.Contains(codexOpts.command, "--yolo") {
+		t.Fatalf("codex restore command = %q, want --sandbox read-only without --yolo", codexOpts.command)
+	}
+
+	opencodeOpts := createWindowOptionsForRestore(restoreWindowState{
+		AgentTool:     "opencode",
+		AgentReadOnly: true,
+	}, true)
+	if !opencodeOpts.agentReadOnly || opencodeOpts.agentYolo {
+		t.Fatalf("opencode restore flags = (readOnly=%v, yolo=%v), want (true, false)", opencodeOpts.agentReadOnly, opencodeOpts.agentYolo)
+	}
+	if strings.Contains(opencodeOpts.command, "OPENCODE_PERMISSION") || len(opencodeOpts.env) > 0 {
+		t.Fatalf("opencode readOnly restore should not set YOLO env: cmd=%q env=%v", opencodeOpts.command, opencodeOpts.env)
+	}
+
+	// Reboot recovery preserves AgentReadOnly across recoveryWindowsLocked,
+	// keepUnrestoredWindow, and windowRecovery.restore().
+	s := &muxServer{
+		windows: []*muxWindow{{
+			id:                 "@1",
+			name:               "claude",
+			cwd:                "/tmp",
+			agentTool:          "claude",
+			agentToolConfirmed: true,
+			agentReadOnly:      true,
+		}},
+	}
+	recWindows := s.recoveryWindowsLocked()
+	if len(recWindows) != 1 || !recWindows[0].AgentReadOnly {
+		t.Fatalf("recoveryWindowsLocked = %+v, want AgentReadOnly=true", recWindows)
+	}
+	restored := (&windowRecovery{Windows: recWindows}).restore()
+	if len(restored.Windows) != 1 || !restored.Windows[0].AgentReadOnly {
+		t.Fatalf("windowRecovery.restore = %+v, want AgentReadOnly=true", restored.Windows)
+	}
+	s.keepUnrestoredWindow(restored.Windows[0], nil)
+	if len(s.unrestored) != 1 || !s.unrestored[0].AgentReadOnly {
+		t.Fatalf("keepUnrestoredWindow = %+v, want AgentReadOnly=true", s.unrestored)
+	}
+
+	// Reboot recovery preserves NativeAcpPermissionPolicy for native ACP windows
+	// via enrichRecoveryNativePolicies, keepUnrestoredWindow, and restore().
+	roBridge := &acpBridge{
+		id:                   "0123456789abcdef0123456789abcdef",
+		sessionID:            "sess-ro-1",
+		hostPermissionPolicy: acpPermissionPolicyReadOnly,
+		servedDone:           make(chan struct{}),
+	}
+	sNative := &muxServer{
+		windows: []*muxWindow{{
+			id:                    "@2",
+			name:                  "Claude Code",
+			cwd:                   "/tmp",
+			nativeAcpBridgeID:     roBridge.id,
+			nativeAcpProviderID:   "builtin:claude-agent-acp",
+			nativeAcpSessionID:    "sess-ro-1",
+			nativeAcpDefaultStore: true,
+		}},
+	}
+	sNative.trackInProcessAcpBridge(roBridge)
+	nativeRec := sNative.recoveryWindowsLocked()
+	sNative.enrichRecoveryNativePolicies(nativeRec)
+	if len(nativeRec) != 1 || nativeRec[0].NativeAcpPermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("native recoveryWindowsLocked + enrich = %+v, want NativeAcpPermissionPolicy=readOnly", nativeRec)
+	}
+	nativeRestored := (&windowRecovery{Windows: nativeRec}).restore()
+	if len(nativeRestored.Windows) != 1 || nativeRestored.Windows[0].NativeAcpPermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("native windowRecovery.restore = %+v, want NativeAcpPermissionPolicy=readOnly", nativeRestored.Windows)
+	}
+	sNative.keepUnrestoredWindow(nativeRestored.Windows[0], nil)
+	if len(sNative.unrestored) != 1 || sNative.unrestored[0].NativeAcpPermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("native keepUnrestoredWindow = %+v, want NativeAcpPermissionPolicy=readOnly", sNative.unrestored)
+	}
+}
