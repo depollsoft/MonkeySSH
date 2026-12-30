@@ -60,13 +60,16 @@ class SlowSftpServer {
   /// Whether the server has stopped and does nothing any more.
   bool silent = false;
 
-  /// The most bytes in the reply to a read, whatever it asks for.
-  int? readsAtMost;
+  /// Answers a read in place of [disk].
+  SftpPacket Function(SftpReadPacket request)? answersRead;
+
+  /// How long an answer is held back, for a server that mixes up their order.
+  Duration Function()? holdsBack;
 
   /// Whether the reply to a request that was carried out gets lost.
   bool Function(int packetType)? forgets;
 
-  /// Nothing more arrives for [time], and then all of it.
+  /// What the server sends from now on waits for [time] longer.
   void standStill(Duration time) => _down.standStill(time);
 
   /// Sends a success for request [id], whether it has arrived or not.
@@ -114,7 +117,12 @@ class SlowSftpServer {
     } on SftpStatusError catch (error) {
       reply = _status(id, error.code);
     }
-    if (!(forgets?.call(packet[0]) ?? false)) _reply(reply);
+    if (forgets?.call(packet[0]) ?? false) return;
+    if (holdsBack case final time?) {
+      Timer(time(), () => _reply(reply));
+    } else {
+      _reply(reply);
+    }
   }
 
   /// Carries out a request. Null stands for success without a result.
@@ -146,10 +154,9 @@ class SlowSftpServer {
         return SftpHandlePacket(id, utf8.encode(handle));
       case SftpReadPacket.packetType:
         final request = SftpReadPacket.decode(packet);
-        final bytes = await _file(request.handle).readBytes(
-          length: min(request.length, readsAtMost ?? request.length),
-          offset: request.offset,
-        );
+        if (answersRead case final answer?) return answer(request);
+        final bytes = await _file(request.handle)
+            .readBytes(length: request.length, offset: request.offset);
         return bytes.isEmpty
             ? _status(id, SftpStatusCode.eof)
             : SftpDataPacket(id, bytes);
@@ -254,7 +261,10 @@ class _SlowLink {
   final int bytesPerSecond;
   DateTime _free = DateTime(0);
 
-  void standStill(Duration time) => _free = clock.now().add(time);
+  void standStill(Duration time) {
+    final now = clock.now();
+    _free = (_free.isBefore(now) ? now : _free).add(time);
+  }
 
   void send(
     Uint8List bytes,

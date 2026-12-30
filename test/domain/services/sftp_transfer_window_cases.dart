@@ -1,11 +1,13 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/sftp/sftp_packet.dart';
 import 'package:fake_async/fake_async.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../helpers/distant_sftp.dart';
@@ -54,6 +56,111 @@ class _Server extends SlowSftpServer {
     return took!;
   }
 }
+
+/// Reads parts of a file with [contents] that is a long download already, while
+/// the user comes and goes. The server answers with less than was asked for, in
+/// any order, refuses some reads, and has less than the caller expects.
+///
+/// Each read must bring exactly what is there, or an error.
+void _readAtRandom(
+  Random random,
+  Uint8List contents, {
+  required String reason,
+}) => fakeAsync((async) {
+  int between(int least, int most) => least + random.nextInt(most - least + 1);
+  final size = between(_mib + 1, contents.length);
+  var isUsed = true;
+  int? refused;
+  final server = _Server(
+    async,
+    bytesPerSecond: between(100, 8000) * 1000,
+    delay: Duration(milliseconds: between(1, 100)),
+    downloadsLeaveRoom: () => isUsed,
+  );
+  final shortReplies = random.nextInt(3) * 0.2;
+  server.answersRead = (request) {
+    final SftpReadPacket(:requestId, :offset) = request;
+    SftpPacket status(int code) =>
+        SftpStatusPacket(requestId: requestId, code: code, message: '');
+    if (offset >= size) return status(SftpStatusCode.eof);
+    var end = min(offset + request.length, size);
+    if (refused != null && offset <= refused! && refused! < end) {
+      return random.nextBool()
+          ? status(SftpStatusCode.failure)
+          : SftpDataPacket(requestId, Uint8List(0));
+    }
+    if (random.nextDouble() < shortReplies) end = between(offset + 1, end);
+    return SftpDataPacket(
+      requestId,
+      Uint8List.sublistView(contents, offset, end),
+    );
+  };
+  if (random.nextBool()) {
+    server.holdsBack = () => Duration(milliseconds: random.nextInt(50));
+  }
+  Timer.periodic(Duration(milliseconds: between(20, 2000)), (_) {
+    isUsed = random.nextBool();
+  });
+
+  late final SftpFile file;
+  server.client.open('/home/demo/big').then((opened) => file = opened);
+  async.elapse(const Duration(seconds: 1));
+
+  /// Reads up to three parts at the same time.
+  void read({bool refuses = false, bool closes = false}) {
+    refused = null;
+    var pending = 0;
+    void part(int offset, int length) {
+      final end = min(offset + length, size);
+      final expected = offset < end
+          ? Uint8List.sublistView(contents, offset, end)
+          : Uint8List(0);
+      final isRefused = refused != null && offset <= refused! && refused! < end;
+      pending++;
+      file
+          .readBytes(offset: offset, length: length)
+          .then<void>(
+            (bytes) {
+              pending--;
+              expect(isRefused, isFalse, reason: reason);
+              expect(listEquals(bytes, expected), isTrue, reason: reason);
+            },
+            onError: (Object error) {
+              pending--;
+              expect(error, isA<SftpError>(), reason: reason);
+              expect(isRefused || closes, isTrue, reason: '$reason: $error');
+            },
+          );
+    }
+
+    if (file.isClosed) return;
+    for (var i = random.nextInt(3); i >= 0; i--) {
+      final length = between(1, 400 * _kib);
+      // Some begin a number of small pieces before the end of the file.
+      final offset = random.nextInt(4) == 0
+          ? size - between(1, 60) * 8 * _kib
+          : random.nextInt(size + 50 * _kib);
+      if (refuses) refused ??= offset + random.nextInt(length);
+      part(offset, length);
+    }
+    if (closes) {
+      async.elapse(Duration(milliseconds: random.nextInt(1500)));
+      file.close().ignore();
+    }
+    async.elapse(const Duration(minutes: 2));
+    expect(pending, 0, reason: reason);
+  }
+
+  // It is a long download from here on.
+  var warm = 0;
+  file.readBytes(length: _mib).then((bytes) => warm = bytes.length);
+  async.elapse(const Duration(minutes: 1));
+  expect(warm, _mib, reason: reason);
+  for (var i = 0; i < 20; i++) {
+    read(refuses: random.nextInt(4) == 0);
+  }
+  read(closes: true);
+});
 
 void registerDomainServicesSftpTransferWindowTests() {
   group('file data under way over SFTP', () {
@@ -348,30 +455,85 @@ void registerDomainServicesSftpTransferWindowTests() {
         });
       });
 
-      for (final readsAtMost in [null, 48 * _kib, 5000]) {
-        test('comes together right with ${readsAtMost ?? 'any number of'} '
-            'bytes in a reply', () {
-          fakeAsync((async) {
-            final server = _Server(
-              async,
-              bytesPerSecond: 256 * _kib,
-              downloadsLeaveRoom: () => isUsed,
-            )..readsAtMost = readsAtMost;
-            final bytes = Uint8List.fromList([
-              for (var i = 0; i < 5 * _mib + 4321; i++)
-                (i * 31 + (i >> 9)) & 255,
-            ]);
-            server.disk.host.writeFile('/home/demo/big', bytes);
-            Uint8List? got;
-            server.client
-                .open('/home/demo/big')
-                .then((file) => file.readBytes())
-                .then((bytes) => got = bytes);
-            async.elapse(const Duration(seconds: 60));
-            expect(got, bytes);
-          });
+      test('comes together right whatever server and user do', () {
+        final contents = Uint8List(3 * _mib);
+        final bytes = Random(0);
+        for (var i = 0; i < contents.length; i++) {
+          contents[i] = bytes.nextInt(256);
+        }
+        for (var seed = 0; seed < 40; seed++) {
+          _readAtRandom(Random(seed), contents, reason: 'seed $seed');
+        }
+      });
+
+      test('reports it when a piece is refused only once', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 256 * _kib,
+            downloadsLeaveRoom: () => isUsed,
+          );
+          var refusals = 0;
+          server.answersRead = (request) {
+            const refused = 3 * _mib + 40000;
+            final SftpReadPacket(:requestId, :offset, :length) = request;
+            if (offset <= refused &&
+                refused < offset + length &&
+                refusals++ == 0) {
+              return SftpStatusPacket(
+                requestId: requestId,
+                code: SftpStatusCode.permissionDenied,
+                message: '',
+              );
+            }
+            return SftpDataPacket(requestId, Uint8List(length));
+          };
+          Object? result;
+          server.client
+              .open('/home/demo/big')
+              .then((file) => file.readBytes())
+              .then<void>(
+                (bytes) => result = bytes,
+                onError: (Object error) => result = error,
+              );
+          async.elapse(const Duration(seconds: 60));
+          expect(refusals, 1);
+          expect(
+            result,
+            isA<SftpStatusError>().having(
+              (error) => error.code,
+              'code',
+              SftpStatusCode.permissionDenied,
+            ),
+          );
         });
-      }
+      });
+
+      test('starts once its first MiB has arrived, not once asked for', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 256 * _kib,
+            downloadsLeaveRoom: () => isUsed,
+          );
+          var arrived = 0;
+          final cut = <int>[];
+          server.answersRead = (request) {
+            final SftpReadPacket(:requestId, :length) = request;
+            final bytes = min(length, 5000);
+            // Whole reads ask for 64 KiB, for what is left of that after some
+            // answers, or for as much as an answer brings.
+            final isWhole = length == 5000 || (64 * _kib - length) % 5000 == 0;
+            if (arrived < _mib && !isWhole) cut.add(length);
+            arrived += bytes;
+            return SftpDataPacket(requestId, Uint8List(bytes));
+          };
+          server.download('big').ignore();
+          async.elapse(const Duration(seconds: 60));
+          expect(arrived, greaterThan(_mib));
+          expect(cut, isEmpty);
+        });
+      });
 
       test('ends once the server has been silent for the limit', () {
         for (var moment = 0; moment < 10; moment++) {

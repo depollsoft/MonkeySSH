@@ -180,7 +180,6 @@ class _TransferWindow {
       _rate,
       (_delivered - delivered) / max(1, took.inMicroseconds),
     );
-    if (transfer.onCut != null) transfer.file._received += transfer.bytes;
     if (transfer._isPiece) return _answeredPiece(transfer, now, took);
     final rate = _bestRate;
     var before = _before;

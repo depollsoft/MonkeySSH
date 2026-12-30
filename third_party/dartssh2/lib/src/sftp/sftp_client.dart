@@ -656,13 +656,15 @@ class SftpClient {
         length: transfer.bytes,
       ),
     );
-    if (rest == null ||
-        reply is! SftpDataPacket ||
-        reply.data.length != transfer.bytes) {
+    if (reply is! SftpDataPacket) return reply;
+    file._received += reply.data.length;
+    // The caller asks for the rest of a short answer itself.
+    if (rest == null || reply.data.length != transfer.bytes) return reply;
+    final more = await rest!;
+    if (more is SftpStatusPacket && more.code == SftpStatusCode.eof) {
       return reply;
     }
-    final more = await rest!;
-    if (more is! SftpDataPacket) return reply;
+    if (more is! SftpDataPacket) return more;
     final both = BytesBuilder(copy: false)
       ..add(reply.data)
       ..add(more.data);
