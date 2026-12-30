@@ -123,12 +123,16 @@ class SftpClient {
 
   final SftpServerTraits _server;
 
+  final bool Function()? _downloadsLeaveRoom;
+
   SftpClient(
     this._channel, {
     this.printDebug,
     this.printTrace,
     SftpServerTraits? server,
-  }) : _server = server ?? SftpServerTraits() {
+    bool Function()? downloadsLeaveRoom,
+  })  : _server = server ?? SftpServerTraits(),
+        _downloadsLeaveRoom = downloadsLeaveRoom {
     _liveStates[this] = _terminalState;
     _handshake.future.ignore();
     _channel.stream.listen(
@@ -169,7 +173,8 @@ class SftpClient {
 
   late final _uploads = _TransferWindow(_clock, 2 * 1024 * 1024);
 
-  late final _downloads = _TransferWindow(_clock, 8 * 1024 * 1024);
+  late final _downloads =
+      _TransferWindow(_clock, 8 * 1024 * 1024, _downloadsLeaveRoom);
 
   Future<void>? _closeFuture;
 
@@ -498,20 +503,18 @@ class SftpClient {
 
   /// Sends the [request] for [transfer] when it is its turn.
   ///
-  /// The limit on its reply already runs while it waits.
+  /// The limit on its reply already runs while it waits. It is in the queue once
+  /// this returns, so that the rest of a read follows its first piece.
   Future<SftpResponsePacket> _sendInTurn(
-    SftpRequestPacket request,
+    _Transfer transfer,
     _TransferWindow window,
-    SftpFile file,
-    int bytes,
+    Duration? timeout,
+    SftpRequestPacket Function() request,
   ) async {
-    final timeout = Zone.current[_requestTimeoutKey] as Duration?;
-    await _handshakeWithin(timeout);
-    file._mustNotBeClosed();
-    final id = request.requestId;
+    transfer.file._mustNotBeClosed();
+    final id = transfer.id;
     final reply = _waitReply(id);
-    final transfer = _Transfer(id, file, bytes);
-    window.add(transfer, () => _sendOrFail(request));
+    window.add(transfer, () => _sendOrFail(request()));
     try {
       final answer = await (timeout == null
           ? reply
@@ -611,13 +614,59 @@ class SftpClient {
     int offset,
     int length,
   ) async {
-    final request = SftpReadPacket(
-      requestId: _requestId.next,
-      handle: file._handle,
-      offset: offset,
-      length: length,
+    final timeout = Zone.current[_requestTimeoutKey] as Duration?;
+    await _handshakeWithin(timeout);
+    return await _sendPieces(file, offset, length, timeout);
+  }
+
+  /// Reads in one request, or in several if [_downloads] asks for less.
+  Future<SftpResponsePacket> _sendPieces(
+    SftpFile file,
+    int offset,
+    int length,
+    Duration? timeout, {
+    bool isRest = false,
+  }) async {
+    final zone = Zone.current;
+    Future<SftpResponsePacket>? rest;
+    final transfer = _Transfer(
+      _requestId.next,
+      file,
+      length,
+      isRest: isRest,
+      onCut: (bytes) => zone.run(() {
+        rest = _sendPieces(
+          file,
+          offset + bytes,
+          length - bytes,
+          timeout,
+          isRest: true,
+        );
+        rest!.ignore();
+      }),
     );
-    return await _sendInTurn(request, _downloads, file, length);
+    final reply = await _sendInTurn(
+      transfer,
+      _downloads,
+      timeout,
+      () => SftpReadPacket(
+        requestId: transfer.id,
+        handle: file._handle,
+        offset: offset,
+        length: transfer.bytes,
+      ),
+    );
+    if (rest == null ||
+        reply is! SftpDataPacket ||
+        reply.data.length != transfer.bytes) {
+      return reply;
+    }
+    final more = await rest!;
+    if (more is! SftpDataPacket) return reply;
+    final both = BytesBuilder(copy: false)
+      ..add(reply.data)
+      ..add(more.data);
+    return SftpDataPacket(reply.requestId, both.takeBytes());
   }
 
   Future<SftpResponsePacket> _sendWrite(
@@ -625,13 +674,20 @@ class SftpClient {
     int offset,
     Uint8List data,
   ) async {
-    final request = SftpWritePacket(
-      requestId: _requestId.next,
-      handle: file._handle,
-      offset: offset,
-      data: data,
+    final timeout = Zone.current[_requestTimeoutKey] as Duration?;
+    await _handshakeWithin(timeout);
+    final transfer = _Transfer(_requestId.next, file, data.length);
+    return await _sendInTurn(
+      transfer,
+      _uploads,
+      timeout,
+      () => SftpWritePacket(
+        requestId: transfer.id,
+        handle: file._handle,
+        offset: offset,
+        data: data,
+      ),
     );
-    return await _sendInTurn(request, _uploads, file, data.length);
   }
 
   Future<SftpResponsePacket> _sendLStat(String path) async {

@@ -21,6 +21,7 @@ class _Server extends SlowSftpServer {
     this._async, {
     required super.bytesPerSecond,
     super.delay,
+    super.downloadsLeaveRoom,
     int size = 8 * _mib,
   }) : super(
          DistantSftpClient(
@@ -146,6 +147,274 @@ void registerDomainServicesSftpTransferWindowTests() {
           server.time(() => server.download('big')),
           lessThan(const Duration(seconds: 45)),
         );
+      });
+    });
+
+    group('of a long download', () {
+      late bool isUsed;
+      setUp(() => isUsed = true);
+
+      /// How long a small request takes during a download from [server], and
+      /// how many bytes a second of that arrive meanwhile.
+      ({Duration stat, double rate}) during(FakeAsync async, _Server server) {
+        var got = 0;
+        server.client.open('/home/demo/big').then((file) {
+          file.read(onProgress: (bytes) => got = bytes).drain<void>();
+        });
+        async.elapse(const Duration(seconds: 25));
+        final before = got;
+        final start = async.elapsed;
+        var longest = Duration.zero;
+        for (var i = 0; i < 10; i++) {
+          final took = server.time(() => server.client.stat('/home/demo'));
+          if (took > longest) longest = took;
+          async.elapse(const Duration(milliseconds: 2300));
+        }
+        final seconds = (async.elapsed - start).inMilliseconds / 1000;
+        return (stat: longest, rate: (got - before) / seconds);
+      }
+
+      for (final (link, bytesPerSecond, delay, size) in [
+        ('a slow link', 64 * _kib, 25, 8 * _mib),
+        ('a link of 3 Mbit/s', 366 * _kib, 25, 24 * _mib),
+        ('a fast link', 2 * _mib, 5, 112 * _mib),
+        ('a distant server', _mib, 150, 56 * _mib),
+      ]) {
+        test('is only what keeps $link busy', () {
+          fakeAsync((async) {
+            final delays = Duration(milliseconds: delay);
+            final (:stat, :rate) = during(
+              async,
+              _Server(
+                async,
+                downloadsLeaveRoom: () => isUsed,
+                bytesPerSecond: bytesPerSecond,
+                delay: delays,
+                size: size,
+              ),
+            );
+            expect(
+              stat,
+              lessThan(delays * 2 + const Duration(milliseconds: 250)),
+            );
+            expect(rate, greaterThan(bytesPerSecond * 0.95));
+          });
+        });
+      }
+
+      test('is small again soon after the link stood still', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 128 * _kib,
+            downloadsLeaveRoom: () => isUsed,
+          );
+          server.download('big').ignore();
+          async.elapse(const Duration(seconds: 20));
+          for (var i = 0; i < 40; i++) {
+            server.standStill(const Duration(milliseconds: 600));
+            async.elapse(const Duration(milliseconds: 700));
+          }
+          async.elapse(const Duration(seconds: 3));
+          expect(
+            server.time(() => server.client.stat('/home/demo')),
+            lessThan(const Duration(milliseconds: 300)),
+          );
+        });
+      });
+
+      test('goes on beside one small file after the other', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            downloadsLeaveRoom: () => isUsed,
+            bytesPerSecond: 256 * _kib,
+            size: 32 * _mib,
+          );
+          var got = 0;
+          server.client.open('/home/demo/big').then((file) {
+            file.read(onProgress: (bytes) => got = bytes).drain<void>();
+          });
+          var files = 0;
+          var goesOn = true;
+          Future<void> next() async {
+            while (goesOn) {
+              await server.download('picture');
+              files++;
+            }
+          }
+
+          for (var i = 0; i < 4; i++) {
+            next().ignore();
+          }
+          async.elapse(const Duration(seconds: 40));
+          final before = got;
+          expect(before, greaterThan(_mib));
+          async.elapse(const Duration(seconds: 40));
+          expect(got - before, greaterThan(_mib));
+          expect(files, greaterThan(60));
+          // What was measured with other files in front doesn't stay.
+          goesOn = false;
+          async.elapse(const Duration(seconds: 25));
+          expect(
+            server.time(() => server.client.stat('/home/demo')),
+            lessThan(const Duration(milliseconds: 300)),
+          );
+        });
+      });
+
+      test('is as much as ever once nobody uses the app', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 8 * _mib,
+            delay: const Duration(milliseconds: 250),
+            size: 32 * _mib,
+            downloadsLeaveRoom: () => isUsed,
+          );
+          Timer(const Duration(seconds: 3), () => isUsed = false);
+          expect(
+            server.time(() => server.download('big')),
+            lessThan(const Duration(seconds: 9)),
+          );
+        });
+      });
+
+      test('is no more than ever once nobody uses the app', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 128 * _kib,
+            downloadsLeaveRoom: () => isUsed,
+          );
+          server.download('big').ignore();
+          async.elapse(const Duration(seconds: 40));
+          isUsed = false;
+          async.elapse(const Duration(seconds: 5));
+          expect(
+            server.time(() => server.client.stat('/home/demo')),
+            lessThan(const Duration(seconds: 4)),
+          );
+        });
+      });
+
+      test('is enough when the app is used every few seconds', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: _mib,
+            delay: const Duration(milliseconds: 150),
+            size: 128 * _mib,
+            downloadsLeaveRoom: () => isUsed,
+          );
+          var got = 0;
+          server.client.open('/home/demo/big').then((file) {
+            file.read(onProgress: (bytes) => got = bytes).drain<void>();
+          });
+          async.elapse(const Duration(seconds: 10));
+          Timer.periodic(
+            const Duration(milliseconds: 1100),
+            (_) => isUsed = !isUsed,
+          );
+          final before = got;
+          async.elapse(const Duration(seconds: 60));
+          expect(got - before, greaterThan(60 * 0.95 * _mib));
+        });
+      });
+
+      for (final readsAtMost in [null, 48 * _kib, 5000]) {
+        test('comes together right with ${readsAtMost ?? 'any number of'} '
+            'bytes in a reply', () {
+          fakeAsync((async) {
+            final server = _Server(
+              async,
+              bytesPerSecond: 256 * _kib,
+              downloadsLeaveRoom: () => isUsed,
+            )..readsAtMost = readsAtMost;
+            final bytes = Uint8List.fromList([
+              for (var i = 0; i < 5 * _mib + 4321; i++)
+                (i * 31 + (i >> 9)) & 255,
+            ]);
+            server.disk.host.writeFile('/home/demo/big', bytes);
+            Uint8List? got;
+            server.client
+                .open('/home/demo/big')
+                .then((file) => file.readBytes())
+                .then((bytes) => got = bytes);
+            async.elapse(const Duration(seconds: 60));
+            expect(got, bytes);
+          });
+        });
+      }
+
+      test('ends once the server has been silent for the limit', () {
+        for (var moment = 0; moment < 10; moment++) {
+          fakeAsync((async) {
+            const limit = Duration(seconds: 10);
+            final server = _Server(
+              async,
+              bytesPerSecond: 64 * _kib,
+              downloadsLeaveRoom: () => isUsed,
+            );
+            Duration? endedAt;
+            SftpClient.withRequestTimeout(
+              limit,
+              () => server.download('big'),
+            ).then<void>(
+              (_) {},
+              onError: (Object error) {
+                expect(error, isA<TimeoutException>());
+                endedAt = async.elapsed;
+              },
+            );
+            async.elapse(Duration(seconds: 45, milliseconds: 37 * moment));
+            expect(endedAt, isNull);
+            server.silent = true;
+            final silentAt = async.elapsed;
+            async.elapse(limit * 2);
+            expect(endedAt! - silentAt, greaterThan(limit * 0.95));
+            // The last pieces were still on their way.
+            expect(endedAt! - silentAt, lessThan(limit * 1.1));
+          });
+        }
+      });
+
+      test('ends with its file, in the middle of a read', () {
+        for (var moment = 0; moment < 10; moment++) {
+          fakeAsync((async) {
+            final server = _Server(
+              async,
+              bytesPerSecond: 64 * _kib,
+              downloadsLeaveRoom: () => isUsed,
+            );
+            late final SftpFile file;
+            Object? result;
+            server.client.open('/home/demo/big').then((opened) async {
+              file = opened;
+              await opened.readBytes();
+            }).ignore();
+            async.elapse(const Duration(seconds: 1));
+            file
+                .readBytes(offset: 4 * _mib)
+                .then<void>((_) {}, onError: (Object error) => result = error);
+            async.elapse(Duration(seconds: 45, milliseconds: 37 * moment));
+            expect(result, isNull);
+            final requests = <int>[];
+            server.forgets = (packetType) {
+              requests.add(packetType);
+              return false;
+            };
+            file.close().ignore();
+            async.elapse(const Duration(seconds: 2));
+            expect(result, isA<SftpError>());
+            expect(requests.last, SftpClosePacket.packetType);
+            // Nothing of it takes up room any more.
+            expect(
+              server.time(() => server.download('picture')),
+              lessThan(const Duration(seconds: 4)),
+            );
+          });
+        }
       });
     });
 

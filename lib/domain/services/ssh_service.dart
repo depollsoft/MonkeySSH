@@ -3929,6 +3929,7 @@ class SshService {
     identities: identities,
     keepAliveInterval: keepAliveInterval,
     currentKeepAliveInterval: sshKeepAliveIntervalNow(keepAliveInterval),
+    downloadsLeaveRoom: sshDownloadsLeaveRoomNow,
     pipelineChannelRequests: true,
   );
 

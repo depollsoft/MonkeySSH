@@ -3,18 +3,28 @@ part of 'sftp_client.dart';
 /// A read or write of file data that waits for its turn in a
 /// [_TransferWindow].
 class _Transfer {
-  _Transfer(this.id, this.file, this.bytes);
+  _Transfer(this.id, this.file, this.bytes, {this.isRest = false, this.onCut});
 
   final int id;
 
   final SftpFile file;
 
-  final int bytes;
+  int bytes;
+
+  /// Whether it is the rest of a read whose first piece is being sent.
+  final bool isRest;
+
+  /// Asks for the rest of a read that is sent for its first [bytes] only.
+  final void Function(int bytes)? onCut;
+
+  /// Whether it was sent as a piece of a long download that leaves room.
+  var _isPiece = false;
 
   late final void Function() _send;
 
-  /// When it was sent, and what the window had delivered until then.
-  ({Duration at, int delivered})? _sent;
+  /// When it was sent, what the window had delivered until then, and, for a
+  /// piece, how much of long downloads was under way.
+  ({Duration at, int delivered, int before})? _sent;
 }
 
 /// Keeps no more file data under way, in one direction, than the link moves in
@@ -30,8 +40,14 @@ class _Transfer {
 /// delivers in that time. If they are still late when hardly anything is under
 /// way, the way to the server may have become longer. The window then grows
 /// again, but goes back if more under way brings no more speed.
+///
+/// Everything else on the connection still waits for up to a second then, or
+/// longer on a very slow link. While [_leavesRoom] says so, long downloads get
+/// by with less: they ask for small pieces, and only for what the link moves in
+/// a round trip and a moment more. A link that changes its speed is not always
+/// busy then.
 class _TransferWindow {
-  _TransferWindow(this._clock, this._most);
+  _TransferWindow(this._clock, this._most, [this._leavesRoom]);
 
   // Less slows down the first transfer to a distant server.
   static const _first = 1024 * 1024;
@@ -49,9 +65,22 @@ class _TransferWindow {
 
   static const _retry = Duration(seconds: 30);
 
+  // From here on, a file is a long download.
+  static const _long = 1024 * 1024;
+
+  static const _smallestPiece = 8 * 1024;
+
+  // Bridges the gaps between the pieces of a long download.
+  static const _reserve = Duration(milliseconds: 60);
+
+  // A round trip can have been measured behind other data.
+  static const _measureAgain = Duration(seconds: 20);
+
   final Stopwatch _clock;
 
   final int _most;
+
+  final bool Function()? _leavesRoom;
 
   late var _limit = min(_first, _most);
 
@@ -87,6 +116,38 @@ class _TransferWindow {
   var _rateBefore = 0.0;
   var _rateSince = Duration.zero;
 
+  /// How long the way to the server and back takes, or null while a single
+  /// piece of a long download is under way to find out.
+  Duration? _roundTrip;
+
+  var _measured = Duration.zero;
+
+  /// How much of long downloads may be under way while they leave room.
+  var _roomForLong = 0;
+
+  double get _bestRate => max(_rate, _rateBefore);
+
+  int get _piece => max(_smallestPiece, _roomForLong ~/ 16);
+
+  /// Learns from the answer to a piece of a long download.
+  void _answeredPiece(_Transfer piece, Duration now, Duration took) {
+    final known = _roundTrip;
+    if (piece._sent!.before == 0) {
+      _roundTrip = took;
+      _measured = now;
+    } else if (known == null) {
+      return;
+    } else if (now - _measured > _measureAgain) {
+      _roundTrip = null;
+      return;
+    } else if (took < known) {
+      // The link may have stood still while it was measured.
+      _roundTrip = took;
+    }
+    _roomForLong =
+        (_bestRate * (_roundTrip! + _reserve).inMicroseconds).round();
+  }
+
   /// Calls [send] once there is room for [transfer].
   ///
   /// Files take turns, so a picture doesn't wait for the end of a long
@@ -95,14 +156,19 @@ class _TransferWindow {
     transfer._send = send;
     // What came before a pause says nothing about the link now.
     if (_underWay.isEmpty) _lastQuick = _clock.elapsed;
-    (_waiting[transfer.file] ??= Queue()).add(transfer);
-    _sendWaiting();
+    final queue = _waiting[transfer.file] ??= Queue();
+    if (transfer.isRest) {
+      queue.addFirst(transfer);
+    } else {
+      queue.add(transfer);
+      _sendWaiting();
+    }
   }
 
   /// Learns from the answer to [transfer].
   void answered(_Transfer transfer) {
     final now = _clock.elapsed;
-    final (:at, :delivered) = transfer._sent!;
+    final (:at, :delivered, before: _) = transfer._sent!;
     final took = now - at;
     _delivered += transfer.bytes;
     if (now - _rateSince > _rateAge) {
@@ -114,7 +180,9 @@ class _TransferWindow {
       _rate,
       (_delivered - delivered) / max(1, took.inMicroseconds),
     );
-    final rate = max(_rate, _rateBefore);
+    if (transfer.onCut != null) transfer.file._received += transfer.bytes;
+    if (transfer._isPiece) return _answeredPiece(transfer, now, took);
+    final rate = _bestRate;
     var before = _before;
     if (before != null && rate > before.rate * 1.25) before = _before = null;
     final quickest = _quickest;
@@ -165,16 +233,36 @@ class _TransferWindow {
     while (_waiting.isNotEmpty) {
       final MapEntry(key: file, value: waiting) = _waiting.entries.first;
       final transfer = waiting.first;
-      if (_underWay.isNotEmpty && _bytesUnderWay + transfer.bytes > _limit) {
-        return;
-      }
+      final isPiece = file._received >= _long && (_leavesRoom?.call() ?? false);
+      final bytes = isPiece ? min(transfer.bytes, _piece) : transfer.bytes;
+      final before = isPiece ? _longUnderWay : 0;
+      final hasRoom = isPiece
+          ? before == 0 ||
+              _roundTrip != null &&
+                  before + bytes <= max(2 * _piece, _roomForLong)
+          : _underWay.isEmpty || _bytesUnderWay + bytes <= _limit;
+      if (!hasRoom) return;
       waiting.removeFirst();
       _waiting.remove(file);
       if (waiting.isNotEmpty) _waiting[file] = waiting;
+      if (bytes < transfer.bytes) {
+        transfer.bytes = bytes;
+        transfer.onCut!(bytes);
+      }
+      transfer._isPiece = isPiece;
       _underWay.add(transfer);
-      _bytesUnderWay += transfer.bytes;
-      transfer._sent = (at: _clock.elapsed, delivered: _delivered);
+      _bytesUnderWay += bytes;
+      transfer._sent = (
+        at: _clock.elapsed,
+        delivered: _delivered,
+        before: before,
+      );
       transfer._send();
     }
   }
+
+  /// How much of long downloads is under way.
+  int get _longUnderWay => _underWay
+      .where((transfer) => transfer.file._received >= _long)
+      .fold(0, (bytes, transfer) => bytes + transfer.bytes);
 }

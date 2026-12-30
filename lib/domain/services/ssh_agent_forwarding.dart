@@ -191,6 +191,11 @@ Duration Function()? sshKeepAliveIntervalNow(Duration? interval) =>
           ? interval * 2
           : interval;
 
+/// Whether an SSH client's long downloads leave room for something else now.
+/// Someone who only waits for them gets all of the link.
+bool sshDownloadsLeaveRoomNow() =>
+    UserEngagementMonitor.instance.level.value == UserEngagement.interacting;
+
 /// Default [SshAgentForwardingClientFactory].
 ///
 /// The vendored dartssh2 sends the agent request without waiting for a reply,
@@ -215,6 +220,7 @@ SSHClient createAgentForwardingSshClient(
   identities: identities,
   keepAliveInterval: keepAliveInterval,
   currentKeepAliveInterval: sshKeepAliveIntervalNow(keepAliveInterval),
+  downloadsLeaveRoom: sshDownloadsLeaveRoomNow,
   agentHandler: agentHandler,
   pipelineChannelRequests: true,
 );

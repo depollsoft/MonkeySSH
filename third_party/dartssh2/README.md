@@ -37,6 +37,12 @@ takes turns with the data of other files, and is dropped when its file is
 closed. `SftpFile.writeBytes`, `read` and the downloads go through it without a
 change to their own limits.
 
+While `SSHClient.downloadsLeaveRoom` says so, a download leaves more room for
+everything else once it has got its first MiB. Its reads are cut into pieces of
+at least 8 KiB, and it keeps only as much under way as the link moves in a round
+trip and 60 ms. A single piece measures the round trip. The caller still gets
+each read as a whole.
+
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:
 
 - Input goes into a buffer that grows geometrically and is parsed at an

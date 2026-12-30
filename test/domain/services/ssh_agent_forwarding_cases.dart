@@ -176,6 +176,25 @@ void registerDomainServicesSshAgentForwardingTests() {
       expect(client.currentKeepAliveInterval!(), const Duration(seconds: 60));
     });
 
+    test('downloads leave room only while somebody uses the app', () {
+      final client = createAgentForwardingSshClient(
+        _IdleSocket(),
+        username: 'demo',
+        agentHandler: _MockAgentHandler(),
+      );
+      final level = UserEngagementMonitor.instance.level;
+      addTearDown(() {
+        level.value = UserEngagement.interacting;
+        client.close();
+      });
+
+      expect(client.downloadsLeaveRoom!(), isTrue);
+      for (final other in [UserEngagement.watching, UserEngagement.away]) {
+        level.value = other;
+        expect(client.downloadsLeaveRoom!(), isFalse);
+      }
+    });
+
     late OpenSSHEd25519KeyPair ed25519;
     late OpenSSHRsaKeyPair rsa;
 

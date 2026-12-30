@@ -24,6 +24,7 @@ class SlowSftpServer {
     this.disk, {
     required int bytesPerSecond,
     this.delay = const Duration(milliseconds: 25),
+    bool Function()? downloadsLeaveRoom,
   }) {
     _up = _SlowLink(bytesPerSecond);
     _down = _SlowLink(bytesPerSecond);
@@ -39,7 +40,10 @@ class SlowSftpServer {
         _up.send(message.data, delay, _receive);
       },
     );
-    client = SftpClient(_channel.channel);
+    client = SftpClient(
+      _channel.channel,
+      downloadsLeaveRoom: downloadsLeaveRoom,
+    );
   }
 
   static const _packetSize = 32768;
@@ -56,8 +60,14 @@ class SlowSftpServer {
   /// Whether the server has stopped and does nothing any more.
   bool silent = false;
 
+  /// The most bytes in the reply to a read, whatever it asks for.
+  int? readsAtMost;
+
   /// Whether the reply to a request that was carried out gets lost.
   bool Function(int packetType)? forgets;
+
+  /// Nothing more arrives for [time], and then all of it.
+  void standStill(Duration time) => _down.standStill(time);
 
   /// Sends a success for request [id], whether it has arrived or not.
   void confirm(int id) => _reply(_status(id, SftpStatusCode.ok));
@@ -136,8 +146,10 @@ class SlowSftpServer {
         return SftpHandlePacket(id, utf8.encode(handle));
       case SftpReadPacket.packetType:
         final request = SftpReadPacket.decode(packet);
-        final bytes = await _file(request.handle)
-            .readBytes(length: request.length, offset: request.offset);
+        final bytes = await _file(request.handle).readBytes(
+          length: min(request.length, readsAtMost ?? request.length),
+          offset: request.offset,
+        );
         return bytes.isEmpty
             ? _status(id, SftpStatusCode.eof)
             : SftpDataPacket(id, bytes);
@@ -241,6 +253,8 @@ class _SlowLink {
 
   final int bytesPerSecond;
   DateTime _free = DateTime(0);
+
+  void standStill(Duration time) => _free = clock.now().add(time);
 
   void send(
     Uint8List bytes,
