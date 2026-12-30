@@ -4191,12 +4191,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     serviceForBackend: _serviceForBackend,
     extraFlags: () => widget.tmuxExtraFlags,
     onWindowsChanged: _syncConnectionSessionTitle,
-    disconnect: (session) => disconnectAndClearMuxCaches(
+    disconnect: (session, stillEnded) => disconnectAndClearMuxCaches(
       session.connectionId,
       tmuxService: tmux,
       monkeyMuxService: monkeyMux,
       sessions: sessions,
       stillOwnsConnection: () =>
+          stillEnded() &&
           identical(sessions.getSession(session.connectionId), session),
     ),
     sessionEndHolds: ref.read(muxSessionEndHoldsProvider),
@@ -5072,9 +5073,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     );
   }
 
-  /// Whether the list still shows the workspace that [owner] names.
+  /// Whether the list still shows the workspace that [owner] names, or did
+  /// when it went away.
   bool _shows(_WindowOwner owner) =>
-      widget.connectionId == owner.session.connectionId &&
+      (!mounted || widget.connectionId == owner.session.connectionId) &&
       _badge.muxBackend == owner.backend &&
       _badge.sessionName == owner.sessionName;
 
@@ -5139,7 +5141,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final releaseSessionEnd = _badge.holdSessionEnd(session.connectionId);
     // Ending the workspace can detach the terminal too, so look before that.
     if (closesLastMonkeyMuxWindow) _badge.keepsPlainShell = session.hasLeftMux;
-    final attached = session.remoteMuxSessionName;
     final closing = () async {
       if (window.isNativeAcp) {
         await ref
@@ -5193,11 +5194,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         );
       }
       releaseSessionEnd();
-      final nowAttached = session.remoteMuxSessionName;
-      final hasMoved = nowAttached != null && nowAttached != attached;
-      if (closesLastMonkeyMuxWindow &&
-          !hasMoved &&
-          (!mounted || _shows(owner))) {
+      if (closesLastMonkeyMuxWindow && _shows(owner)) {
         await _badge.disconnectEndedMonkeyMuxSession(session);
       }
     }();

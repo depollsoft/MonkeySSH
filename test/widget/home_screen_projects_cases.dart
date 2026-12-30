@@ -202,11 +202,13 @@ Widget projectsHome({
   final mux = MockMonkeyMuxService();
   final tmux = MockTmuxService();
   // Cancellation futures must stay in the test's fake-async zone.
+  final watches = <StreamController<TmuxWindowChangeEvent>>[];
   Stream<TmuxWindowChangeEvent> idle() {
     final controller = StreamController<TmuxWindowChangeEvent>(
       onCancel: () async {},
     );
     addTearDown(controller.close);
+    watches.add(controller);
     return controller.stream;
   }
 
@@ -267,6 +269,11 @@ Widget projectsHome({
     () => mux.killWindow(any(), any(), any(), windowId: any(named: 'windowId')),
   ).thenAnswer((call) async {
     onCloseWindow?.call(call.positionalArguments[1] as String);
+    if (closeAnswer == null) return;
+    // MonkeyMux announces that a workspace ended before it answers the close.
+    for (final watch in watches) {
+      watch.add(const TmuxWindowListEvent([]));
+    }
     await closeAnswer;
   });
   // A list that was scrolled away asks again without tmux's cache.

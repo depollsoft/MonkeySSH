@@ -69,7 +69,11 @@ class MuxBadgeController extends ChangeNotifier {
   final RemoteMultiplexerService Function(RemoteMuxBackend) serviceForBackend;
   final String? Function() extraFlags;
   final void Function(List<TmuxWindow>?) onWindowsChanged;
-  final Future<void> Function(SshSession) disconnect;
+
+  /// Disconnects a session whose workspace ended. The callback tells whether
+  /// it still should, as the terminal can attach elsewhere meanwhile.
+  final Future<void> Function(SshSession, bool Function() stillEnded)
+  disconnect;
 
   /// Holds that an ended session's disconnect waits for. Shared with the
   /// terminal, so a close made there also holds this badge's disconnect.
@@ -544,11 +548,25 @@ class MuxBadgeController extends ChangeNotifier {
   bool keepsPlainShell = false;
 
   Future<void> disconnectEndedMonkeyMuxSession(SshSession session) async {
-    if (_muxSessionEnding || (keepsPlainShell && session.hasLeftMux)) {
+    final ended = sessionName;
+    // Having no workspace is not a move: ending it detaches the terminal too.
+    bool stillEnded() {
+      final attached = session.remoteMuxSessionName?.trim() ?? '';
+      return ended == null ||
+          attached.isEmpty ||
+          attached == ended &&
+              session.remoteMuxBackend != RemoteMuxBackend.tmux;
+    }
+
+    if (_muxSessionEnding ||
+        (keepsPlainShell && session.hasLeftMux) ||
+        !stillEnded()) {
       return;
     }
     _muxSessionEnding = true;
     await sessionEndHolds.released(session.connectionId);
+    // A move also gives this badge another workspace to follow.
+    if (!stillEnded()) return;
     DiagnosticsLogService.instance.info(
       'tmux.ui',
       'monkeymux_badge_disconnect',
@@ -559,6 +577,6 @@ class MuxBadgeController extends ChangeNotifier {
     final subscription = _windowChangeSubscription;
     _windowChangeSubscription = null;
     await subscription?.cancel();
-    await disconnect(session);
+    await disconnect(session, stillEnded);
   }
 }

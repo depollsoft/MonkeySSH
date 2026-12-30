@@ -60,7 +60,7 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         serviceForBackend: (_) => mux,
         extraFlags: () => '-L test',
         onWindowsChanged: published.add,
-        disconnect: (_) async => disconnected++,
+        disconnect: (_, _) async => disconnected++,
       );
     });
     tearDown(() async {
@@ -98,7 +98,7 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
           serviceForBackend: (_) => mux,
           extraFlags: () => extraFlags,
           onWindowsChanged: published.add,
-          disconnect: (_) async {},
+          disconnect: (_, _) async {},
         );
         addTearDown(next.dispose);
         return next;
@@ -208,7 +208,7 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
           serviceForBackend: (_) => mux,
           extraFlags: () => '-L test',
           onWindowsChanged: published.add,
-          disconnect: (_) async {},
+          disconnect: (_, _) async {},
           isAppForeground: () => true,
           retryInitialDelay: const Duration(milliseconds: 10),
         )..restore(session, work);
@@ -241,7 +241,7 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         serviceForBackend: (_) => tmux,
         extraFlags: () => '-L test',
         onWindowsChanged: published.add,
-        disconnect: (_) async {},
+        disconnect: (_, _) async {},
       )..restore(session, work);
       addTearDown(next.dispose);
       await next.queryTmux();
@@ -280,7 +280,7 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         serviceForBackend: (_) => monkeyMux,
         extraFlags: () => null,
         onWindowsChanged: published.add,
-        disconnect: (_) async {},
+        disconnect: (_, _) async {},
       )..restore(session, work);
       addTearDown(next.dispose);
       expect(next.isRestored, isTrue);
@@ -335,7 +335,7 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
             serviceForBackend: (_) => monkeyMux,
             extraFlags: () => null,
             onWindowsChanged: published.add,
-            disconnect: (_) async => disconnected++,
+            disconnect: (_, _) async => disconnected++,
             isAppForeground: () => true,
             retryInitialDelay: const Duration(milliseconds: 10),
           )..restore(session, work);
@@ -383,7 +383,7 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         serviceForBackend: (_) => monkeyMux,
         extraFlags: () => null,
         onWindowsChanged: published.add,
-        disconnect: (_) async => disconnected++,
+        disconnect: (_, _) async => disconnected++,
         isAppForeground: () => true,
         retryInitialDelay: const Duration(milliseconds: 10),
       )..restore(session, work);
@@ -422,7 +422,7 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         serviceForBackend: (_) => mux,
         extraFlags: () => '-L test',
         onWindowsChanged: published.add,
-        disconnect: (_) async {},
+        disconnect: (_, _) async {},
       )..restore(session, work);
       addTearDown(next.dispose);
       published.clear();
@@ -551,7 +551,7 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
           serviceForBackend: (_) => mux,
           extraFlags: () => null,
           onWindowsChanged: published.add,
-          disconnect: (_) async => disconnected++,
+          disconnect: (_, _) async => disconnected++,
           isAppForeground: () => foreground,
           retryInitialDelay: const Duration(milliseconds: 2),
           retryMaxDelay: const Duration(milliseconds: 8),
@@ -604,7 +604,8 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         serviceForBackend: (_) => throw UnimplementedError(),
         extraFlags: () => null,
         onWindowsChanged: (_) {},
-        disconnect: (session) async => disconnected.add(session.connectionId),
+        disconnect: (session, _) async =>
+            disconnected.add(session.connectionId),
         sessionEndHolds: holds,
       );
       session = SshSession(
@@ -675,6 +676,41 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       session.remoteMuxSessionName = 'work';
       await controller.disconnectEndedMonkeyMuxSession(session);
       expect(disconnected, [7]);
+    });
+
+    test('a terminal that moves on while a close holds it stays', () async {
+      session
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
+      controller.sessionName = 'work';
+      final release = controller.holdSessionEnd(7);
+      final ending = controller.disconnectEndedMonkeyMuxSession(session);
+      session.remoteMuxSessionName = 'other';
+      release();
+      await ending;
+      expect(disconnected, isEmpty);
+
+      // It can also move before the end is handled, or during the cleanup.
+      await controller.disconnectEndedMonkeyMuxSession(session);
+      expect(disconnected, isEmpty);
+      bool Function()? stillEnded;
+      session.remoteMuxSessionName = 'work';
+      final next = MuxBadgeController(
+        getSession: () => session,
+        resolveBackend: (_) => RemoteMuxBackend.monkeyMux,
+        resolveSessionName: (_, _) async => 'work',
+        serviceForBackend: (_) => throw UnimplementedError(),
+        extraFlags: () => null,
+        onWindowsChanged: (_) {},
+        disconnect: (_, check) async => stillEnded = check,
+      )..sessionName = 'work';
+      addTearDown(next.dispose);
+      await next.disconnectEndedMonkeyMuxSession(session);
+      expect(stillEnded!(), isTrue);
+      session.remoteMuxSessionName = null;
+      expect(stillEnded!(), isTrue);
+      session.remoteMuxSessionName = 'other';
+      expect(stillEnded!(), isFalse);
     });
 
     test('a hold on another connection does not delay this one', () async {
