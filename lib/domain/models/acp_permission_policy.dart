@@ -33,6 +33,11 @@ const String kAcpInteractionToolCallPrefix = 'interaction_';
 
 /// Client-side permission policy for an ACP session.
 enum AcpPermissionPolicy {
+  /// Restrict the session to read-only operations: deny non-read permission
+  /// requests, block file writes and terminal creation, and never auto-approve
+  /// mutations or commands.
+  readOnly,
+
   /// Prompt the user for every permission request and file write.
   ask,
 
@@ -56,6 +61,8 @@ final class AcpTrackedToolCallState {
     this.toolKind,
     List<String> changedPaths = const <String>[],
     this.pathsUnknown = false,
+    this.hasNonReadKind = false,
+    this.hasMutationContent = false,
   }) : changedPaths = List<String>.unmodifiable(changedPaths);
 
   /// Most recently observed tool kind, if any.
@@ -68,25 +75,46 @@ final class AcpTrackedToolCallState {
   /// Whether any observed update for this tool call carried unknown or
   /// uncheckable path metadata (sticky fail-closed flag).
   final bool pathsUnknown;
+
+  /// Whether any observed update for this tool call carried a non-read tool
+  /// kind (sticky fail-closed flag for [AcpPermissionPolicy.readOnly]).
+  final bool hasNonReadKind;
+
+  /// Whether any observed update or content chunk for this tool call carried a
+  /// diff or unclassifiable content entry (sticky fail-closed flag for
+  /// [AcpPermissionPolicy.readOnly]).
+  final bool hasMutationContent;
 }
 
 /// Decision produced by [AcpPermissionPolicyEvaluator].
 @immutable
 final class AcpPermissionPolicyDecision {
-  /// Prompt the user instead of auto-approving.
+  /// Prompt the user instead of auto-approving or denying.
   const AcpPermissionPolicyDecision.ask()
     : autoApprove = false,
+      autoDeny = false,
       selectedOption = null;
 
   /// Auto-approve by selecting [option].
   const AcpPermissionPolicyDecision.allow(AcpPermissionOption option)
     : autoApprove = true,
+      autoDeny = false,
       selectedOption = option;
+
+  /// Automatically deny, selecting [option] (`reject_once`) when available or
+  /// cancelling when no `reject_once` option is offered.
+  const AcpPermissionPolicyDecision.deny([this.selectedOption])
+    : autoApprove = false,
+      autoDeny = true;
 
   /// Whether the request should be auto-approved without prompting the user.
   final bool autoApprove;
 
-  /// The agent-provided permission option to select when [autoApprove] is true.
+  /// Whether the request should be automatically denied without prompting.
+  final bool autoDeny;
+
+  /// The agent-provided permission option to select when [autoApprove] or
+  /// [autoDeny] selects an explicit option.
   final AcpPermissionOption? selectedOption;
 }
 
@@ -328,11 +356,73 @@ abstract final class AcpPermissionPolicyEvaluator {
       .where((option) => option.kind == AcpPermissionOptionKind.allowOnce)
       .firstOrNull;
 
+  /// Selects a one-shot reject option (`reject_once` ONLY) for automatic
+  /// read-only denials. Never picks `reject_always`.
+  static AcpPermissionOption? selectRejectOption(
+    List<AcpPermissionOption> options,
+  ) => options
+      .where((option) => option.kind == AcpPermissionOptionKind.rejectOnce)
+      .firstOrNull;
+
+  /// Whether [content] carries a diff or unclassifiable entry that fails
+  /// closed under [AcpPermissionPolicy.readOnly].
+  static bool contentHasMutation(Iterable<AcpToolContent>? content) {
+    if (content == null) return false;
+    for (final item in content) {
+      if (item is! AcpToolContentBlock && item is! AcpToolTerminal) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Evaluates whether `fs/write_text_file` should auto-approve once its path
   /// has ALREADY been verified inside canonical allowed roots.
   static bool shouldAutoApproveValidatedWrite(AcpPermissionPolicy policy) =>
       policy == AcpPermissionPolicy.autoAcceptEdits ||
       policy == AcpPermissionPolicy.yolo;
+
+  /// Synchronously evaluates a `session/request_permission` request under
+  /// [AcpPermissionPolicy.readOnly], failing closed on non-read kinds,
+  /// command/other subjects, ambiguous/conflicting v1/v2 shapes, and mutation
+  /// content while leaving clean `interaction_*` questions and verified
+  /// read-only requests for the user.
+  static AcpPermissionPolicyDecision evaluateReadOnlyPermissionRequest({
+    required AcpPermissionRequest request,
+    AcpTrackedToolCallState? tracked,
+  }) {
+    if (request.hasAmbiguousOrUnsafeShape ||
+        request.subject is AcpCommandPermissionSubject ||
+        request.subject is AcpOtherPermissionSubject) {
+      return AcpPermissionPolicyDecision.deny(
+        selectRejectOption(request.options),
+      );
+    }
+    final requestKind = request.toolCall.toolKind;
+    final trackedKind = tracked?.toolKind;
+    final hasNonRead =
+        (requestKind != null && !isReadKind(requestKind)) ||
+        (trackedKind != null && !isReadKind(trackedKind)) ||
+        (tracked?.hasNonReadKind ?? false);
+    final hasMutation =
+        contentHasMutation(request.toolCall.content) ||
+        (tracked?.hasMutationContent ?? false);
+    if (hasNonRead || hasMutation) {
+      return AcpPermissionPolicyDecision.deny(
+        selectRejectOption(request.options),
+      );
+    }
+    if (isAcpInteractionToolCallId(request.toolCall.toolCallId)) {
+      return const AcpPermissionPolicyDecision.ask();
+    }
+    final resolvedKind = requestKind ?? trackedKind;
+    if (isReadKind(resolvedKind)) {
+      return const AcpPermissionPolicyDecision.ask();
+    }
+    return AcpPermissionPolicyDecision.deny(
+      selectRejectOption(request.options),
+    );
+  }
 
   /// Evaluates a `session/request_permission` request under [policy].
   ///
@@ -350,7 +440,14 @@ abstract final class AcpPermissionPolicyEvaluator {
       return const AcpPermissionPolicyDecision.ask();
     }
 
-    // Never auto-approve `interaction_*` user-input questions under any policy.
+    if (policy == AcpPermissionPolicy.readOnly) {
+      return evaluateReadOnlyPermissionRequest(
+        request: request,
+        tracked: tracked,
+      );
+    }
+
+    // Never auto-approve `interaction_*` user-input questions.
     if (isAcpInteractionToolCallId(request.toolCall.toolCallId)) {
       return const AcpPermissionPolicyDecision.ask();
     }
@@ -365,8 +462,9 @@ abstract final class AcpPermissionPolicyEvaluator {
     }
 
     // AcpPermissionPolicy.autoAcceptEdits:
-    // Command subjects never qualify as workspace edits.
-    if (request.subject is AcpCommandPermissionSubject ||
+    // Ambiguous shapes and command subjects never qualify as workspace edits.
+    if (request.hasAmbiguousOrUnsafeShape ||
+        request.subject is AcpCommandPermissionSubject ||
         request.subject is AcpOtherPermissionSubject) {
       return const AcpPermissionPolicyDecision.ask();
     }
@@ -529,11 +627,22 @@ final class AcpToolCallPathTracker {
       trackedKind: previous?.toolKind,
       isPosix: isPosix,
     );
+    final nextHasNonReadKind =
+        (previous?.hasNonReadKind ?? false) ||
+        wasEvictedCall ||
+        (update.toolKind != null &&
+            !AcpPermissionPolicyEvaluator.isReadKind(update.toolKind));
+    final nextHasMutationContent =
+        (previous?.hasMutationContent ?? false) ||
+        wasEvictedCall ||
+        AcpPermissionPolicyEvaluator.contentHasMutation(update.content);
     session.calls[update.toolCallId] = _TrackedToolCallRecord(
       AcpTrackedToolCallState(
         toolKind: update.toolKind ?? previous?.toolKind,
         changedPaths: mergedPaths ?? const <String>[],
         pathsUnknown: mergedPaths == null,
+        hasNonReadKind: nextHasNonReadKind,
+        hasMutationContent: nextHasMutationContent,
       ),
       ++_revision,
     );
@@ -563,11 +672,17 @@ final class AcpToolCallPathTracker {
           trackedUnknown: (previous?.pathsUnknown ?? false) || wasEvictedCall,
           isPosix: isPosix,
         );
+    final nextHasMutationContent =
+        (previous?.hasMutationContent ?? false) ||
+        wasEvictedCall ||
+        AcpPermissionPolicyEvaluator.contentHasMutation([update.content]);
     session.calls[update.toolCallId] = _TrackedToolCallRecord(
       AcpTrackedToolCallState(
         toolKind: previous?.toolKind,
         changedPaths: mergedPaths ?? const <String>[],
         pathsUnknown: mergedPaths == null,
+        hasNonReadKind: (previous?.hasNonReadKind ?? false) || wasEvictedCall,
+        hasMutationContent: nextHasMutationContent,
       ),
       ++_revision,
     );
@@ -609,12 +724,20 @@ final class AcpToolCallPathTracker {
       if (found != null) return found.state;
       if (session.evictedCallIds.contains(toolCallId) ||
           session.evictedOverflowed) {
-        return AcpTrackedToolCallState(pathsUnknown: true);
+        return AcpTrackedToolCallState(
+          pathsUnknown: true,
+          hasNonReadKind: true,
+          hasMutationContent: true,
+        );
       }
       return null;
     }
     if (_evictedSessions.contains(sessionId)) {
-      return AcpTrackedToolCallState(pathsUnknown: true);
+      return AcpTrackedToolCallState(
+        pathsUnknown: true,
+        hasNonReadKind: true,
+        hasMutationContent: true,
+      );
     }
     return null;
   }

@@ -93,6 +93,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		PaneTitle:                  window.paneTitle,
 		AgentTool:                  window.agentToolLocked(),
 		AgentToolConfirmed:         window.agentToolConfirmedLocked(),
+		AgentReadOnly:              window.agentReadOnly,
 		AgentSessionID:             window.agentSessionID,
 		AgentSessionDir:            window.agentSessionDir,
 		AgentSessionPath:           window.agentSessionPath,
@@ -102,12 +103,14 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		NativeAcpProviderID:        window.nativeAcpProviderID,
 		NativeAcpSessionID:         window.nativeAcpSessionID,
 		NativeAcpDefaultStore:      window.nativeAcpDefaultStore,
+		NativeAcpPermissionPolicy:  normalizeAcpPermissionPolicy(window.nativeAcpPermissionPolicy),
 		OrchestratorMcpDisabled:    window.orchestratorMcpDisabled,
 		LastActivityEpochSeconds:   window.lastActivity.Unix(),
 		CursorVisible:              window.cursorVisible,
 		CursorVisibilityKnown:      window.cursorVisibilityKnown,
 		PrivateModes:               copyPrivateModes(window.privateModes),
 		TerminalProgress:           copyTerminalProgressSnapshot(window.terminalProgress),
+		LinkedArtifacts:            copyWindowLinkedArtifacts(window.linkedArtifacts),
 		InsertModeEnabled:          window.insertModeEnabled,
 		InsertModeKnown:            window.insertModeKnown,
 		ApplicationKeypadEnabled:   window.applicationKeypadEnabled,
@@ -284,6 +287,9 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	}
 
 	options := createWindowOptionsForRestore(target, startInYoloMode)
+	if !options.agentReadOnly {
+		options.agentYolo = options.agentYolo || startInYoloMode
+	}
 
 	s.attachMu.Lock()
 	s.mu.Lock()
@@ -336,6 +342,9 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	if err != nil && options.programResume != nil {
 		target.ProgramResume = nil
 		options = createWindowOptionsForRestore(target, startInYoloMode)
+		if !options.agentReadOnly {
+			options.agentYolo = options.agentYolo || startInYoloMode
+		}
 		options.replaceOrder = oldOrder
 		options.activateOnlyIfNoActive = true
 		newWindow, err = s.createWindow(options)
@@ -585,15 +594,16 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	startBeforeStop := crossProvider && sessionID == "" && oldWindow != nil
 
 	var (
-		bridge       *acpBridge
-		bridgeID     string
-		windowArgs   []string
-		hasOldWindow bool
-		oldOrder     uint64
-		oldPinned    bool
-		wasActive    bool
-		oldProc      muxProcess
-		oldPty       muxPty
+		bridge             *acpBridge
+		bridgeID           string
+		windowArgs         []string
+		hasOldWindow       bool
+		oldOrder           uint64
+		oldPinned          bool
+		oldLinkedArtifacts []windowLinkedArtifact
+		wasActive          bool
+		oldProc            muxProcess
+		oldPty             muxPty
 	)
 
 	if startBeforeStop {
@@ -608,6 +618,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode, request.ReadOnlyAutoApproveReads)
 				if disableChildOrchestrator {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}
@@ -655,6 +666,9 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			hasOldWindow = true
 			oldOrder = s.windowOrderLocked(current)
 			oldPinned = current.pinned
+			if !crossProvider && strings.TrimSpace(current.nativeAcpSessionID) == sessionID {
+				oldLinkedArtifacts = copyWindowLinkedArtifacts(current.linkedArtifacts)
+			}
 			oldOrchestratorMcpDisable = current.orchestratorMcpDisabled
 			wasActive = s.activeID == current.id
 			oldWindowName = replacementAcpWindowName(
@@ -702,6 +716,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			func(bridge *acpBridge) {
 				acpBridgeForChat(sessionID)(bridge)
 				bridge.setOrchestratorContext(muxSession, muxSocket, "")
+				applyInitialAcpBridgePermissionPolicy(bridge, request.PermissionPolicy, request.StartInYoloMode, request.ReadOnlyAutoApproveReads)
 				if disableChildOrchestrator {
 					bridge.setDisableChildOrchestratorMcp(true)
 				}
@@ -742,6 +757,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	}
 	if hasOldWindow {
 		options.nativeAcpPreviousBridgeIDs = retiredBridgeIDs
+		options.linkedArtifacts = oldLinkedArtifacts
 		options.replaceOrder = oldOrder
 		options.activateOnlyIfNoActive = true
 	}

@@ -181,6 +181,7 @@ Host _host({String? password = 'hunter2', int? keyId}) => Host(
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 /// Registers tests from key_install_sheet_test.dart.
