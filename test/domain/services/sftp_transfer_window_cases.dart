@@ -221,6 +221,29 @@ void registerDomainServicesSftpTransferWindowTests() {
       });
     });
 
+    test('gives its room back once a file is closed although no answer to it '
+        'ever comes', () {
+      fakeAsync((async) {
+        final server = _Server(async, bytesPerSecond: 64 * _kib)
+          ..forgets = (type) => type == SftpReadPacket.packetType;
+        late final SftpFile stuck;
+        server.client.open('/home/demo/big').then((opened) {
+          stuck = opened;
+          // Each starts with half a megabyte, which fills the first window.
+          opened.readBytes(length: 4 * _mib).ignore();
+          opened.readBytes(length: 4 * _mib, offset: 4 * _mib).ignore();
+        });
+        async.elapse(const Duration(minutes: 1));
+        stuck.close().ignore();
+        async.elapse(const Duration(seconds: 1));
+        server.forgets = null;
+        expect(
+          server.time(() => server.download('picture')),
+          lessThan(const Duration(seconds: 5)),
+        );
+      });
+    });
+
     test('is not sent for a file that was closed meanwhile', () {
       fakeAsync((async) {
         final server = _Server(async, bytesPerSecond: 64 * _kib);

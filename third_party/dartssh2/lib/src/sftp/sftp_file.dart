@@ -29,8 +29,9 @@ class SftpFile {
   Future<void> close() async {
     if (_isClosed) return;
     _isClosed = true;
-    _client._dropWaiting(this);
+    _client._endTransfers(this, confirmed: false);
     await _client._close(_handle);
+    _client._endTransfers(this, confirmed: true);
   }
 
   /// Retrieves metadata and attributes for this open file handle.

@@ -52,7 +52,9 @@ class _TransferWindow {
 
   late var _limit = min(_first, _most);
 
-  var _underWay = 0;
+  final _underWay = <_Transfer>{};
+
+  var _bytesUnderWay = 0;
 
   var _delivered = 0;
 
@@ -80,7 +82,7 @@ class _TransferWindow {
   void add(_Transfer transfer, void Function() send) {
     transfer._send = send;
     // What came before a pause says nothing about the link now.
-    if (_underWay == 0) _lastQuick = _clock.elapsed;
+    if (_underWay.isEmpty) _lastQuick = _clock.elapsed;
     (_waiting[transfer.file] ??= Queue()).add(transfer);
     _sendWaiting();
   }
@@ -119,12 +121,17 @@ class _TransferWindow {
   }
 
   /// Takes out what [file] still waits to send.
-  Iterable<_Transfer> drop(SftpFile file) => _waiting.remove(file) ?? const [];
+  Iterable<_Transfer> dropWaiting(SftpFile file) =>
+      _waiting.remove(file) ?? const [];
+
+  /// What was sent for [file] and has no answer yet.
+  Iterable<_Transfer> underWay(SftpFile file) =>
+      _underWay.where((transfer) => transfer.file == file);
 
   /// Gives the room of [transfer] to others, or forgets it if it still waits.
   void remove(_Transfer transfer) {
-    if (transfer._sent != null) {
-      _underWay -= transfer.bytes;
+    if (_underWay.remove(transfer)) {
+      _bytesUnderWay -= transfer.bytes;
     } else {
       final waiting = _waiting[transfer.file];
       waiting?.remove(transfer);
@@ -137,11 +144,14 @@ class _TransferWindow {
     while (_waiting.isNotEmpty) {
       final MapEntry(key: file, value: waiting) = _waiting.entries.first;
       final transfer = waiting.first;
-      if (_underWay > 0 && _underWay + transfer.bytes > _limit) return;
+      if (_underWay.isNotEmpty && _bytesUnderWay + transfer.bytes > _limit) {
+        return;
+      }
       waiting.removeFirst();
       _waiting.remove(file);
       if (waiting.isNotEmpty) _waiting[file] = waiting;
-      _underWay += transfer.bytes;
+      _underWay.add(transfer);
+      _bytesUnderWay += transfer.bytes;
       transfer._sent = (at: _clock.elapsed, delivered: _delivered);
       transfer._send();
     }

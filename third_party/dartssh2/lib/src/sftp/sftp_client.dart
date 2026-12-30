@@ -525,14 +525,21 @@ class SftpClient {
       return answer;
     } finally {
       window.remove(transfer);
+      _forget(id);
     }
   }
 
   /// Ends the reads and writes of a closed [file] that still wait for their
-  /// turn. The server may give its handle to another file.
-  void _dropWaiting(SftpFile file) {
+  /// turn, as the server may give its handle to another file.
+  ///
+  /// Once the server [confirmed] that the file is closed, those without an
+  /// answer end as well. They would take up room for good.
+  void _endTransfers(SftpFile file, {required bool confirmed}) {
     for (final window in [_uploads, _downloads]) {
-      for (final transfer in window.drop(file)) {
+      for (final transfer in [
+        ...window.dropWaiting(file),
+        if (confirmed) ...window.underWay(file),
+      ]) {
         _replyWaiters.fail(transfer.id, SftpError('File is closed'));
       }
     }
