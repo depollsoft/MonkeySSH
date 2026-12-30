@@ -1606,7 +1606,7 @@ func (s *terminalScreen) step(b byte) {
 const vtAPCHeadLimit = 256
 
 // vtOSCHeadLimit bounds how much of an OSC payload the parser keeps.
-const vtOSCHeadLimit = 16
+const vtOSCHeadLimit = 32
 
 // endOSC finishes an OSC string. The app places an iTerm2 inline image
 // (OSC 1337 ; File=...) like a Kitty one, moving the cursor past it.

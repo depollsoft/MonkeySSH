@@ -103,12 +103,22 @@ func (s *terminalScreen) noteOSC(payload []byte) {
 			s.links.row, s.links.col = s.grid().cursorRow, s.grid().cursorCol
 		}
 	default:
-		code, _, _ := bytes.Cut(payload, []byte{';'})
+		code, rest, _ := bytes.Cut(payload, []byte{';'})
 		switch string(code) {
 		case "4", "10", "11", "12", "17", "19", "104", "110", "111", "112", "117", "119": // Colours.
 			t.barriers++
 		case "7", "9", "52", "99", "133", "633", "777", "3008", "7501": // Folder, notices, clipboard, prompts, status.
 			t.barriers++
+		case "1337":
+			key, _, _ := bytes.Cut(rest, []byte{'='})
+			switch string(key) {
+			case "MonkeyMuxAgent", "MonkeyMuxPi": // A launch says which session it is. The app never gets these.
+				t.barriers++
+			case "RemoteHost", "CurrentDir", "ShellIntegrationVersion": // The shell integration of iTerm2.
+				t.barriers++
+			default:
+				t.strayed = true
+			}
 		default:
 			t.strayed = true
 		}
@@ -191,7 +201,7 @@ func (s *terminalScreen) noteCSI(groups [][]int, final byte) {
 				t.cursor = final
 			case 2026:
 				t.syncOpen = final == 'h'
-			case 7, 47, 1047, 1048, 1049, 7727, 9001:
+			case 7, 47, 1034, 1047, 1048, 1049, 7727, 9001:
 				barrier = true
 			case 3, 4, 69: // The reset command turns them off, and the app has none of them.
 				barrier = true

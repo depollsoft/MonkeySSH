@@ -456,7 +456,7 @@ func TestCatchUpStopsWhereTheAppMayDiffer(t *testing.T) {
 		"\x9b1m", "\x9d0;name\x07", "\xff", "\xe6 ", "\xc0\xaf", "\xed\xa0\x80",
 		"\x1b]8;;https://example.com\x07notes\x1b[1K\x1b]8;;\x07", "\x1b]8;;https://example.com\x07\x1bM\x1b]8;;\x07",
 		"\x1b]8;;https://example.com\x07\x1b[?1049h\x1b]8;;\x07", "\x1b[4h\x1b]8;;https://example.com\x07notes\x1b]8;;\x07\x1b[4l",
-		"\U0010eeeex\x1b[m", "\x1b_Ga=T;AAAA\x1b\\", "\x1b]1337;File=inline=1:aGVsbG8=\x07", "\x1b]66;s=2;big\x07", "\x1b]8\x07",
+		"\x1b]1337\x07", "\x1b]1337;ClearScrollback\x07", "\U0010eeeex\x1b[m", "\x1b_Ga=T;AAAA\x1b\\", "\x1b]1337;File=inline=1:aGVsbG8=\x07", "\x1b]66;s=2;big\x07", "\x1b]8\x07",
 	} {
 		screen := newTerminalScreen(20, 5)
 		screen.Write([]byte("notes\r\n" + sequence + "\x1b\\\x1b[0m\r\n"))
@@ -490,7 +490,8 @@ func TestCatchUpGoesOnAfterAProgramStarted(t *testing.T) {
 	if err := json.Unmarshal(data, &harmless); err != nil {
 		t.Fatal(err)
 	}
-	for _, sequence := range append(harmless, "\x1b[?1049h", "\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07") {
+	launch := encodeAgentIdentityMarker(agentIdentity{Tool: "codex", ID: strings.Repeat("a", 36), Source: "assigned"})
+	for _, sequence := range append(harmless, launch, "\x1b]1337;"+monkeyMuxPiIdentityOSCPrefix+"e30\x07", "\x1b[?1049h", "\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07") {
 		screen := newTerminalScreen(20, 5)
 		screen.Write([]byte(sequence + "\x1b[1;1Hnotes\x1b[0m"))
 		if screen.Mark() == nil {
