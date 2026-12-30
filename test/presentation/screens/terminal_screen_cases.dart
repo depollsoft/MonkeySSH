@@ -764,6 +764,8 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
         clientImageSignatures: any(named: 'clientImageSignatures'),
       ),
     ).thenAnswer((_) async => true);
+    when(() => watchWindowStatusChanges(any(), any()))
+        .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
   }
 
   MonkeyMuxRecoveryOffer? savedWindows;

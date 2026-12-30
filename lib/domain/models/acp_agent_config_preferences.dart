@@ -338,6 +338,721 @@ bool isAcpPermissionConfigOption(AcpSessionConfigOption option) {
   return isAcpPermissionConfigId('${option.id} ${option.name}');
 }
 
+List<AcpConfigValue> _selectConfigValues(AcpSelectConfigOption option) => [
+  ...option.options,
+  for (final group in option.groups) ...group.options,
+];
+
+String _normalizedPermissionToken(String value) =>
+    value.trim().toLowerCase().replaceAll(RegExp(r'[\s_-]+'), '');
+
+const _kPrimaryYoloPermissionTokens = <String>{
+  'yolo',
+  'bypass',
+  'bypasspermission',
+  'bypasspermissions',
+  'dangerouslyskippermissions',
+  'skippermissions',
+  'fullaccess',
+  'dangerfullaccess',
+  'fullauto',
+  'unrestricted',
+  'autonomous',
+  'never',
+  'neverask',
+  'allowall',
+  'alwaysallow',
+  'always',
+  'autoapprove',
+  'autoapproveall',
+  'approveall',
+  'allow',
+  'all',
+};
+
+const _kSecondaryYoloPermissionTokens = <String>{'noask'};
+
+// Claude Code's `dontAsk` mode denies tools that would otherwise need approval
+// rather than bypassing permissions, so classify it conservatively as `ask`
+// without making it an interactive ask target in `_pickPermissionChoice`.
+const _kConservativeDenyPermissionTokens = <String>{'dontask'};
+
+const _kAutoAcceptEditsPermissionTokens = <String>{
+  'acceptedits',
+  'autoacceptedits',
+  'autoedit',
+  'autoedits',
+  'editonly',
+  'edits',
+  'workspacewrite',
+  'safewrite',
+};
+
+const _kInteractiveAskPermissionTokens = <String>{
+  'ask',
+  'default',
+  'onrequest',
+  'prompt',
+  'manual',
+  'confirm',
+  'untrusted',
+  'onfailure',
+  'normal',
+  'standard',
+  'safe',
+  'review',
+  'strict',
+  'none',
+  'false',
+  'off',
+  'disabled',
+};
+
+const _kWorkflowReadOnlyPermissionTokens = <String>{'plan', 'readonly'};
+
+AcpPermissionPolicy? _classifyPermissionToken(
+  String token, {
+  required bool dedicatedPermissionOption,
+  required bool hasExplicitYoloChoice,
+}) {
+  if (token.isEmpty) return null;
+  if (_kPrimaryYoloPermissionTokens.contains(token) ||
+      _kSecondaryYoloPermissionTokens.contains(token)) {
+    return AcpPermissionPolicy.yolo;
+  }
+  if (_kAutoAcceptEditsPermissionTokens.contains(token)) {
+    return AcpPermissionPolicy.autoAcceptEdits;
+  }
+  if (token == 'auto') {
+    if (hasExplicitYoloChoice) return AcpPermissionPolicy.autoAcceptEdits;
+    if (dedicatedPermissionOption) return AcpPermissionPolicy.yolo;
+    return null;
+  }
+  if (_kInteractiveAskPermissionTokens.contains(token) ||
+      _kConservativeDenyPermissionTokens.contains(token) ||
+      _kWorkflowReadOnlyPermissionTokens.contains(token)) {
+    return AcpPermissionPolicy.ask;
+  }
+  return null;
+}
+
+bool _choiceHasExplicitYoloToken(
+  String value,
+  String? name, {
+  required bool dedicatedPermissionOption,
+}) {
+  final valueToken = _normalizedPermissionToken(value);
+  if (_kPrimaryYoloPermissionTokens.contains(valueToken) ||
+      _kSecondaryYoloPermissionTokens.contains(valueToken)) {
+    return true;
+  }
+  if (dedicatedPermissionOption && name != null && name.trim().isNotEmpty) {
+    final nameToken = _normalizedPermissionToken(name);
+    if (_kPrimaryYoloPermissionTokens.contains(nameToken) ||
+        _kSecondaryYoloPermissionTokens.contains(nameToken)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+AcpPermissionPolicy? _classifyPermissionChoice(
+  String value,
+  String? name, {
+  required bool dedicatedPermissionOption,
+  required bool hasExplicitYoloChoice,
+}) {
+  final fromValue = _classifyPermissionToken(
+    _normalizedPermissionToken(value),
+    dedicatedPermissionOption: dedicatedPermissionOption,
+    hasExplicitYoloChoice: hasExplicitYoloChoice,
+  );
+  if (fromValue != null) return fromValue;
+  if (dedicatedPermissionOption && name != null && name.trim().isNotEmpty) {
+    return _classifyPermissionToken(
+      _normalizedPermissionToken(name),
+      dedicatedPermissionOption: true,
+      hasExplicitYoloChoice: hasExplicitYoloChoice,
+    );
+  }
+  return null;
+}
+
+bool _isModeSelectOption(AcpSelectConfigOption option) {
+  final category = (option.category ?? '').trim().toLowerCase();
+  if (category == 'mode') return !isAcpEffortConfigOption(option);
+  return option.id.trim().toLowerCase() == 'mode' &&
+      !isAcpEffortConfigOption(option);
+}
+
+/// Whether [option] is a mode selector whose choices carry permission tiers
+/// (such as Claude Code's `bypassPermissions`/`acceptEdits` or Codex's
+/// `full-access`/`auto`/`read-only`).
+bool isAcpPermissionModeOption(AcpSelectConfigOption option) {
+  if (isAcpPermissionConfigOption(option)) return false;
+  if (!_isModeSelectOption(option)) return false;
+  final values = _selectConfigValues(option);
+  if (values.isEmpty) return false;
+  final hasExplicitYolo = values.any(
+    (entry) => _choiceHasExplicitYoloToken(
+      entry.value,
+      entry.name,
+      dedicatedPermissionOption: false,
+    ),
+  );
+  return values.any((entry) {
+    final policy = _classifyPermissionChoice(
+      entry.value,
+      entry.name,
+      dedicatedPermissionOption: false,
+      hasExplicitYoloChoice: hasExplicitYolo,
+    );
+    return policy == AcpPermissionPolicy.yolo ||
+        policy == AcpPermissionPolicy.autoAcceptEdits;
+  });
+}
+
+/// Whether legacy [modeState] carries permission tiers (such as Claude Code's
+/// `bypassPermissions`/`acceptEdits` or Codex's `full-access`/`auto`).
+bool isAcpPermissionModeState(AcpSessionModeState modeState) {
+  if (modeState.availableModes.isEmpty || isAcpLegacyModeEffort(modeState)) {
+    return false;
+  }
+  final hasExplicitYolo = modeState.availableModes.any(
+    (mode) => _choiceHasExplicitYoloToken(
+      mode.id,
+      mode.name,
+      dedicatedPermissionOption: false,
+    ),
+  );
+  return modeState.availableModes.any((mode) {
+    final policy = _classifyPermissionChoice(
+      mode.id,
+      mode.name,
+      dedicatedPermissionOption: false,
+      hasExplicitYoloChoice: hasExplicitYolo,
+    );
+    return policy == AcpPermissionPolicy.yolo ||
+        policy == AcpPermissionPolicy.autoAcceptEdits;
+  });
+}
+
+enum _AcpBooleanPermissionPolarity { yolo, autoAcceptEdits, invertedAsk }
+
+_AcpBooleanPermissionPolarity? _booleanPermissionPolarity(
+  AcpBooleanConfigOption option,
+) {
+  if (!isAcpPermissionConfigOption(option)) return null;
+  final identity = '${option.id} ${option.name}'.trim().toLowerCase();
+  final normalized = _normalizedPermissionToken(identity);
+  final words = RegExp('[a-z0-9]+')
+      .allMatches(identity)
+      .map((match) => match.group(0)!)
+      .toSet();
+  final hasPermissiveCue =
+      words.contains('yolo') ||
+      words.contains('auto') ||
+      words.contains('bypass') ||
+      words.contains('skip') ||
+      words.contains('unrestricted') ||
+      normalized.contains('autoapprove') ||
+      normalized.contains('allowall') ||
+      normalized.contains('alwaysallow') ||
+      normalized.contains('bypasspermission') ||
+      normalized.contains('skippermission');
+  final hasInvertedCue =
+      !hasPermissiveCue &&
+      (words.contains('require') ||
+          words.contains('confirm') ||
+          words.contains('prompt') ||
+          words.contains('manual') ||
+          words.contains('ask'));
+  if (hasInvertedCue) return _AcpBooleanPermissionPolarity.invertedAsk;
+  if (!hasPermissiveCue) return null;
+  final targetsEditsOnly =
+      (words.contains('edit') || words.contains('edits')) &&
+      !words.contains('yolo') &&
+      !words.contains('all') &&
+      !words.contains('bypass') &&
+      !words.contains('skip');
+  return targetsEditsOnly
+      ? _AcpBooleanPermissionPolarity.autoAcceptEdits
+      : _AcpBooleanPermissionPolarity.yolo;
+}
+
+/// Infers MonkeySSH's [AcpPermissionPolicy] from a single [option] when it
+/// represents a provider permission selector or permission-bearing mode.
+AcpPermissionPolicy? inferAcpPermissionPolicyFromOption(
+  AcpSessionConfigOption option,
+) {
+  switch (option) {
+    case AcpBooleanConfigOption(:final currentValue):
+      return switch (_booleanPermissionPolarity(option)) {
+        _AcpBooleanPermissionPolarity.yolo =>
+          currentValue ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
+        _AcpBooleanPermissionPolarity.autoAcceptEdits =>
+          currentValue
+              ? AcpPermissionPolicy.autoAcceptEdits
+              : AcpPermissionPolicy.ask,
+        _AcpBooleanPermissionPolarity.invertedAsk =>
+          currentValue ? AcpPermissionPolicy.ask : AcpPermissionPolicy.yolo,
+        null => null,
+      };
+    case AcpSelectConfigOption(:final currentValue):
+      final dedicated = isAcpPermissionConfigOption(option);
+      if (!dedicated && !isAcpPermissionModeOption(option)) return null;
+      final values = _selectConfigValues(option);
+      final hasExplicitYolo = values.any(
+        (entry) => _choiceHasExplicitYoloToken(
+          entry.value,
+          entry.name,
+          dedicatedPermissionOption: dedicated,
+        ),
+      );
+      String? currentName;
+      for (final entry in values) {
+        if (entry.value == currentValue) {
+          currentName = entry.name;
+          break;
+        }
+      }
+      return _classifyPermissionChoice(
+        currentValue,
+        currentName,
+        dedicatedPermissionOption: dedicated,
+        hasExplicitYoloChoice: hasExplicitYolo,
+      );
+    case AcpUnknownConfigOption():
+      return null;
+  }
+}
+
+/// Infers MonkeySSH's [AcpPermissionPolicy] from a legacy permission-bearing
+/// [modeState], or returns `null` when [modeState] does not carry permissions.
+AcpPermissionPolicy? inferAcpPermissionPolicyFromModeState(
+  AcpSessionModeState? modeState,
+) {
+  if (modeState == null || !isAcpPermissionModeState(modeState)) return null;
+  final hasExplicitYolo = modeState.availableModes.any(
+    (mode) => _choiceHasExplicitYoloToken(
+      mode.id,
+      mode.name,
+      dedicatedPermissionOption: false,
+    ),
+  );
+  String? currentName;
+  for (final mode in modeState.availableModes) {
+    if (mode.id == modeState.currentModeId) {
+      currentName = mode.name;
+      break;
+    }
+  }
+  return _classifyPermissionChoice(
+    modeState.currentModeId,
+    currentName,
+    dedicatedPermissionOption: false,
+    hasExplicitYoloChoice: hasExplicitYolo,
+  );
+}
+
+/// Infers the active permission policy from the dedicated provider permission
+/// selector or toggle (the option rendered in place of MonkeySSH's local
+/// Permission pill), or `null` when the provider exposes none.
+AcpPermissionPolicy? inferAcpDedicatedPermissionPolicy(
+  List<AcpSessionConfigOption> configOptions,
+) {
+  AcpPermissionPolicy? highest;
+  for (final option in configOptions) {
+    if (option is! AcpSelectConfigOption && option is! AcpBooleanConfigOption) {
+      continue;
+    }
+    if (!isAcpPermissionConfigOption(option)) continue;
+    final inferred = inferAcpPermissionPolicyFromOption(option);
+    if (inferred != null &&
+        (highest == null || inferred.index > highest.index)) {
+      highest = inferred;
+    }
+  }
+  return highest;
+}
+
+/// Infers the active permission policy from a permission-bearing mode option
+/// or legacy [modeState], or `null` when none exists.
+AcpPermissionPolicy? inferAcpModePermissionPolicy(
+  List<AcpSessionConfigOption> configOptions,
+  AcpSessionModeState? modeState,
+) {
+  AcpPermissionPolicy? highest;
+  for (final option in configOptions.whereType<AcpSelectConfigOption>()) {
+    if (isAcpPermissionModeOption(option)) {
+      final inferred = inferAcpPermissionPolicyFromOption(option);
+      if (inferred != null &&
+          (highest == null || inferred.index > highest.index)) {
+        highest = inferred;
+      }
+    }
+  }
+  return highest ?? inferAcpPermissionPolicyFromModeState(modeState);
+}
+
+/// Whether [option] is a sandbox selector offering a read-only choice.
+bool isAcpSandboxSelectConfigOption(AcpSelectConfigOption option) {
+  final identity = '${option.id} ${option.name}'.toLowerCase();
+  if (!identity.contains('sandbox')) return false;
+  return _selectConfigValues(option).any(
+    (entry) =>
+        _normalizedPermissionToken(entry.value) == 'readonly' ||
+        _normalizedPermissionToken(entry.name) == 'readonly',
+  );
+}
+
+bool _choicesHaveReadOnlyMode(Iterable<({String id, String? name})> choices) =>
+    choices.any(
+      (choice) => _kWorkflowReadOnlyPermissionTokens.contains(
+        _normalizedPermissionToken(choice.id),
+      ),
+    );
+
+/// Whether [value] names a workflow read-only or plan mode choice
+/// (such as `plan` or `read-only`).
+bool isAcpReadOnlyModeToken(String value) => _kWorkflowReadOnlyPermissionTokens
+    .contains(_normalizedPermissionToken(value));
+
+/// Whether a provider permission control currently at [currentPolicy] must not
+/// remain unchanged when enforcing [targetPolicy] and no restrictive selectable
+/// fallback exists.
+///
+/// Always fails closed when [currentPolicy] is [AcpPermissionPolicy.yolo] under
+/// any stricter [targetPolicy], or when [currentPolicy] is
+/// [AcpPermissionPolicy.autoAcceptEdits] under [AcpPermissionPolicy.readOnly].
+bool acpPermissionPolicyCannotRemainUnchanged({
+  required AcpPermissionPolicy? currentPolicy,
+  required AcpPermissionPolicy targetPolicy,
+  bool dedicated = false,
+}) {
+  if (currentPolicy == null) return false;
+  if (currentPolicy == AcpPermissionPolicy.yolo &&
+      targetPolicy.index < AcpPermissionPolicy.yolo.index) {
+    return true;
+  }
+  if (currentPolicy == AcpPermissionPolicy.autoAcceptEdits) {
+    if (targetPolicy == AcpPermissionPolicy.readOnly) {
+      return true;
+    }
+    if (dedicated &&
+        targetPolicy.index < AcpPermissionPolicy.autoAcceptEdits.index) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether [option] is a mode selector whose choices include a read-only or
+/// plan choice (such as OpenCode's `[build, plan]` or Codex's `[read-only,
+/// auto, full-access]`).
+bool isAcpReadOnlyCapableModeOption(AcpSelectConfigOption option) {
+  if (!_isModeSelectOption(option)) return false;
+  return _choicesHaveReadOnlyMode(
+    _selectConfigValues(option).map((e) => (id: e.value, name: e.name)),
+  );
+}
+
+/// Whether legacy [modeState] includes a read-only or plan mode choice.
+bool isAcpReadOnlyCapableModeState(AcpSessionModeState modeState) {
+  if (modeState.availableModes.isEmpty || isAcpLegacyModeEffort(modeState)) {
+    return false;
+  }
+  return _choicesHaveReadOnlyMode(
+    modeState.availableModes.map((m) => (id: m.id, name: m.name)),
+  );
+}
+
+/// Returns the effective permission policy for a session combining its
+/// [localPolicy] with any provider-side permission selector or mode.
+AcpPermissionPolicy effectiveAcpPermissionPolicy({
+  required AcpPermissionPolicy localPolicy,
+  required List<AcpSessionConfigOption> configOptions,
+  AcpSessionModeState? modeState,
+}) {
+  if (localPolicy == AcpPermissionPolicy.readOnly) {
+    return AcpPermissionPolicy.readOnly;
+  }
+  final dedicated = inferAcpDedicatedPermissionPolicy(configOptions);
+  final modePolicy = inferAcpModePermissionPolicy(configOptions, modeState);
+  if (dedicated != null) {
+    if (modePolicy != null && modePolicy.index > dedicated.index) {
+      return modePolicy;
+    }
+    return dedicated;
+  }
+  if (modePolicy != null && modePolicy.index > localPolicy.index) {
+    return modePolicy;
+  }
+  return localPolicy;
+}
+
+String? _pickPermissionChoice(
+  Iterable<({String id, String? name})> choices, {
+  required String currentId,
+  required bool dedicatedPermissionOption,
+  required AcpPermissionPolicy targetPolicy,
+}) {
+  final list = choices.toList(growable: false);
+  if (list.isEmpty) return null;
+  final hasExplicitYolo = list.any(
+    (choice) => _choiceHasExplicitYoloToken(
+      choice.id,
+      choice.name,
+      dedicatedPermissionOption: dedicatedPermissionOption,
+    ),
+  );
+
+  String? findInteractiveAsk() {
+    const preferredOrder = <String>[
+      'ask',
+      'default',
+      'onrequest',
+      'prompt',
+      'manual',
+      'confirm',
+      'untrusted',
+      'onfailure',
+      'normal',
+      'standard',
+      'safe',
+      'review',
+      'strict',
+      'none',
+      'false',
+      'off',
+      'disabled',
+    ];
+    for (final wanted in preferredOrder) {
+      for (final choice in list) {
+        if (_normalizedPermissionToken(choice.id) == wanted) return choice.id;
+      }
+      if (dedicatedPermissionOption) {
+        for (final choice in list) {
+          final name = choice.name;
+          if (name != null && _normalizedPermissionToken(name) == wanted) {
+            return choice.id;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  String? findAutoAcceptEdits() {
+    for (final choice in list) {
+      final token = _normalizedPermissionToken(choice.id);
+      if (_kAutoAcceptEditsPermissionTokens.contains(token)) return choice.id;
+    }
+    for (final choice in list) {
+      if (_classifyPermissionChoice(
+            choice.id,
+            choice.name,
+            dedicatedPermissionOption: dedicatedPermissionOption,
+            hasExplicitYoloChoice: hasExplicitYolo,
+          ) ==
+          AcpPermissionPolicy.autoAcceptEdits) {
+        return choice.id;
+      }
+    }
+    return null;
+  }
+
+  String? findYolo() {
+    for (final choice in list) {
+      final token = _normalizedPermissionToken(choice.id);
+      if (_kPrimaryYoloPermissionTokens.contains(token)) return choice.id;
+    }
+    for (final choice in list) {
+      final token = _normalizedPermissionToken(choice.id);
+      if (_kSecondaryYoloPermissionTokens.contains(token)) return choice.id;
+    }
+    for (final choice in list) {
+      if (_classifyPermissionChoice(
+            choice.id,
+            choice.name,
+            dedicatedPermissionOption: dedicatedPermissionOption,
+            hasExplicitYoloChoice: hasExplicitYolo,
+          ) ==
+          AcpPermissionPolicy.yolo) {
+        return choice.id;
+      }
+    }
+    return null;
+  }
+
+  String? findWorkflowReadOnly() {
+    for (final wanted in const ['readonly', 'plan']) {
+      for (final choice in list) {
+        if (_normalizedPermissionToken(choice.id) == wanted) return choice.id;
+      }
+      if (dedicatedPermissionOption) {
+        for (final choice in list) {
+          final name = choice.name;
+          if (name != null && _normalizedPermissionToken(name) == wanted) {
+            return choice.id;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  String? currentName;
+  for (final choice in list) {
+    if (choice.id == currentId) {
+      currentName = choice.name;
+      break;
+    }
+  }
+  final currentPolicy = _classifyPermissionChoice(
+    currentId,
+    currentName,
+    dedicatedPermissionOption: dedicatedPermissionOption,
+    hasExplicitYoloChoice: hasExplicitYolo,
+  );
+
+  switch (targetPolicy) {
+    case AcpPermissionPolicy.yolo:
+      return findYolo() ?? findAutoAcceptEdits();
+    case AcpPermissionPolicy.autoAcceptEdits:
+      if (findAutoAcceptEdits() case final editChoice?) return editChoice;
+      // Never escalate autoAcceptEdits to YOLO; downgrade from YOLO if needed.
+      if (currentPolicy == AcpPermissionPolicy.yolo) {
+        return findInteractiveAsk() ?? findWorkflowReadOnly();
+      }
+      return null;
+    case AcpPermissionPolicy.ask:
+      if (findInteractiveAsk() case final askChoice?) return askChoice;
+      // For non-dedicated modes like Codex's [read-only, auto, full-access],
+      // step down from full-access to interactive auto instead of trapping in
+      // read-only. Dedicated permission controls must not downgrade YOLO to
+      // automatic edits; fall back to read-only/plan or fail closed instead.
+      if (currentPolicy == AcpPermissionPolicy.yolo) {
+        if (!dedicatedPermissionOption) {
+          if (findAutoAcceptEdits() case final editChoice?) return editChoice;
+        }
+        return findWorkflowReadOnly();
+      }
+      return null;
+    case AcpPermissionPolicy.readOnly:
+      if (findWorkflowReadOnly() case final roChoice?) return roChoice;
+      final carriesPermissions =
+          dedicatedPermissionOption ||
+          list.any((choice) {
+            final policy = _classifyPermissionChoice(
+              choice.id,
+              choice.name,
+              dedicatedPermissionOption: false,
+              hasExplicitYoloChoice: hasExplicitYolo,
+            );
+            return policy == AcpPermissionPolicy.yolo ||
+                policy == AcpPermissionPolicy.autoAcceptEdits;
+          });
+      if (carriesPermissions) {
+        return findInteractiveAsk();
+      }
+      return null;
+  }
+}
+
+/// Selects the target value for [option] matching [targetPolicy], or returns
+/// `null` when [option] does not control permissions or has no matching choice.
+Object? selectAcpPermissionOptionValue(
+  AcpSessionConfigOption option,
+  AcpPermissionPolicy targetPolicy,
+) {
+  switch (option) {
+    case AcpBooleanConfigOption():
+      return switch (_booleanPermissionPolarity(option)) {
+        _AcpBooleanPermissionPolarity.yolo =>
+          targetPolicy == AcpPermissionPolicy.yolo,
+        _AcpBooleanPermissionPolarity.autoAcceptEdits =>
+          targetPolicy == AcpPermissionPolicy.yolo ||
+              targetPolicy == AcpPermissionPolicy.autoAcceptEdits,
+        _AcpBooleanPermissionPolarity.invertedAsk =>
+          targetPolicy != AcpPermissionPolicy.yolo,
+        null => null,
+      };
+    case AcpSelectConfigOption(:final currentValue):
+      final dedicated = isAcpPermissionConfigOption(option);
+      if (dedicated) {
+        return _pickPermissionChoice(
+          _selectConfigValues(option)
+              .map((entry) => (id: entry.value, name: entry.name)),
+          currentId: currentValue,
+          dedicatedPermissionOption: true,
+          targetPolicy: targetPolicy,
+        );
+      }
+      if (targetPolicy == AcpPermissionPolicy.readOnly) {
+        if (isAcpSandboxSelectConfigOption(option)) {
+          return _pickPermissionChoice(
+            _selectConfigValues(option)
+                .map((entry) => (id: entry.value, name: entry.name)),
+            currentId: currentValue,
+            dedicatedPermissionOption: true,
+            targetPolicy: targetPolicy,
+          );
+        }
+        if (_isModeSelectOption(option) &&
+            (isAcpPermissionModeOption(option) ||
+                isAcpReadOnlyCapableModeOption(option))) {
+          return _pickPermissionChoice(
+            _selectConfigValues(option)
+                .map((entry) => (id: entry.value, name: entry.name)),
+            currentId: currentValue,
+            dedicatedPermissionOption: false,
+            targetPolicy: targetPolicy,
+          );
+        }
+        return null;
+      }
+      if (!isAcpPermissionModeOption(option)) return null;
+      return _pickPermissionChoice(
+        _selectConfigValues(option)
+            .map((entry) => (id: entry.value, name: entry.name)),
+        currentId: currentValue,
+        dedicatedPermissionOption: false,
+        targetPolicy: targetPolicy,
+      );
+    case AcpUnknownConfigOption():
+      return null;
+  }
+}
+
+/// Selects the target mode id for legacy [modeState] matching [targetPolicy],
+/// or returns `null` when [modeState] does not carry permissions or has no
+/// matching choice.
+String? selectAcpPermissionModeId(
+  AcpSessionModeState modeState,
+  AcpPermissionPolicy targetPolicy,
+) {
+  if (targetPolicy == AcpPermissionPolicy.readOnly) {
+    if (!isAcpPermissionModeState(modeState) &&
+        !isAcpReadOnlyCapableModeState(modeState)) {
+      return null;
+    }
+    return _pickPermissionChoice(
+      modeState.availableModes.map((mode) => (id: mode.id, name: mode.name)),
+      currentId: modeState.currentModeId,
+      dedicatedPermissionOption: false,
+      targetPolicy: targetPolicy,
+    );
+  }
+  if (!isAcpPermissionModeState(modeState)) return null;
+  return _pickPermissionChoice(
+    modeState.availableModes.map((mode) => (id: mode.id, name: mode.name)),
+    currentId: modeState.currentModeId,
+    dedicatedPermissionOption: false,
+    targetPolicy: targetPolicy,
+  );
+}
+
 /// Whether [option] represents a reasoning/thinking effort selector, matching
 /// the quick selector classification.
 bool isAcpEffortConfigOption(AcpSelectConfigOption option) {

@@ -353,14 +353,28 @@ String remoteShellPathForSftpPath(String sftpPath, {required bool windows}) =>
 
 /// Normalizes an absolute remote path by collapsing `.`, `..`, and extra `/`.
 ///
-/// Meant for user-entered and shell-reported paths: it trims whitespace and
-/// treats `\` as a separator. Use [joinRemotePath] for server-returned names.
-String? normalizeSftpAbsolutePath(String? remotePath) {
+/// Meant for user-entered and shell-reported paths: by default it trims
+/// whitespace and treats `\` as a separator. When [preservePosixBackslashes] is
+/// true, literal `\` characters in POSIX paths (such as `/tmp/report\2026.md`)
+/// are preserved while Windows drive and UNC paths still convert separators.
+String? normalizeSftpAbsolutePath(
+  String? remotePath, {
+  bool preservePosixBackslashes = false,
+}) {
   final trimmedPath = remotePath?.trim();
   if (trimmedPath == null || trimmedPath.isEmpty) {
     return null;
   }
-  return _collapseSftpPath(_normalizeSftpPathSeparators(trimmedPath));
+  final isWindowsStyle =
+      _sftpWindowsDriveRootPattern.matchAsPrefix(
+            trimmedPath.replaceAll(r'\', '/'),
+          ) !=
+          null ||
+      trimmedPath.startsWith(r'\\');
+  final prepared = preservePosixBackslashes && !isWindowsStyle
+      ? trimmedPath
+      : _normalizeSftpPathSeparators(trimmedPath);
+  return _collapseSftpPath(prepared);
 }
 
 /// Resolves a requested SFTP path against terminal context.
@@ -368,6 +382,7 @@ String? resolveRequestedSftpPath(
   String? requestedPath, {
   String? workingDirectory,
   String? homeDirectory,
+  bool preservePosixBackslashes = false,
 }) {
   final trimmedPath = requestedPath?.trim();
   if (trimmedPath == null || trimmedPath.isEmpty) {
@@ -375,11 +390,17 @@ String? resolveRequestedSftpPath(
   }
 
   if (isSftpAbsolutePath(trimmedPath)) {
-    return normalizeSftpAbsolutePath(trimmedPath);
+    return normalizeSftpAbsolutePath(
+      trimmedPath,
+      preservePosixBackslashes: preservePosixBackslashes,
+    );
   }
 
   if (trimmedPath == '~' || trimmedPath.startsWith('~/')) {
-    final normalizedHomeDirectory = normalizeSftpAbsolutePath(homeDirectory);
+    final normalizedHomeDirectory = normalizeSftpAbsolutePath(
+      homeDirectory,
+      preservePosixBackslashes: preservePosixBackslashes,
+    );
     if (normalizedHomeDirectory == null) {
       return null;
     }
@@ -388,11 +409,13 @@ String? resolveRequestedSftpPath(
     }
     return normalizeSftpAbsolutePath(
       joinRemotePath(normalizedHomeDirectory, trimmedPath.substring(2)),
+      preservePosixBackslashes: preservePosixBackslashes,
     );
   }
 
   final normalizedWorkingDirectory = normalizeSftpAbsolutePath(
     workingDirectory,
+    preservePosixBackslashes: preservePosixBackslashes,
   );
   if (normalizedWorkingDirectory == null) {
     return null;
@@ -400,6 +423,7 @@ String? resolveRequestedSftpPath(
 
   return normalizeSftpAbsolutePath(
     joinRemotePath(normalizedWorkingDirectory, trimmedPath),
+    preservePosixBackslashes: preservePosixBackslashes,
   );
 }
 

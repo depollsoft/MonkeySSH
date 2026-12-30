@@ -845,6 +845,95 @@ final class AcpClientCapabilityService {
     if (_sessionPermissionPolicies[sessionId] == policy) return;
     _sessionPermissionPolicies[sessionId] = policy;
     _sessionPolicyRevisions[sessionId] = ++_stateRevision;
+    if (policy == AcpPermissionPolicy.readOnly) {
+      _enforceReadOnlyOnPendingRequests();
+    }
+  }
+
+  AcpPermissionPolicy _effectivePermissionPolicyForRequest(
+    AcpPermissionRequest permission,
+  ) {
+    final rawMetaPolicy = AcpJson.object(
+      permission.meta['monkeyssh'],
+    )?['permissionPolicy'];
+    final requestPolicyOverride = switch (rawMetaPolicy) {
+      'readOnly' => AcpPermissionPolicy.readOnly,
+      'ask' => AcpPermissionPolicy.ask,
+      _ => null,
+    };
+    final sessionPolicy = permissionPolicyForSession(permission.sessionId);
+    if (requestPolicyOverride != null &&
+        requestPolicyOverride.index < sessionPolicy.index) {
+      return requestPolicyOverride;
+    }
+    return sessionPolicy;
+  }
+
+  Future<void> _respondReadOnlyDeniedPermission(
+    AcpPendingPermission pending,
+    AcpPermissionOption? option,
+  ) async {
+    try {
+      if (option != null) {
+        await pending.select(option.id);
+      } else {
+        await pending.cancel();
+      }
+    } on Object {
+      // A closed or replaced response channel cannot carry the answer.
+    }
+  }
+
+  void _enforceReadOnlyOnPendingRequests() {
+    for (final pending in registry.requests) {
+      switch (pending) {
+        case AcpPendingFileWrite():
+          if (permissionPolicyForSession(pending.sessionId) !=
+              AcpPermissionPolicy.readOnly) {
+            continue;
+          }
+          // Writes already inside `approveWrite` recheck the policy after
+          // path validation and respond with the same error.
+          if (_approvingWrites.contains(pending)) continue;
+          registry.remove(pending.id);
+          unawaited(
+            _respondWriteFailure(
+              pending,
+              'File writes are disabled in read-only mode',
+            ),
+          );
+        case AcpPendingPermission():
+          if (_effectivePermissionPolicyForRequest(pending.permission) !=
+              AcpPermissionPolicy.readOnly) {
+            continue;
+          }
+          final decision =
+              AcpPermissionPolicyEvaluator.evaluateReadOnlyPermissionRequest(
+                request: pending.permission,
+                tracked: _toolCallPathTracker.lookup(
+                  pending.sessionId,
+                  pending.permission.toolCall.toolCallId,
+                ),
+              );
+          if (!decision.autoDeny) continue;
+          registry.remove(pending.id);
+          _diagnostics.info(
+            'acp.capability',
+            'permission_auto_denied',
+            fields: {
+              'policy': AcpPermissionPolicy.readOnly.name,
+              'outcome': decision.selectedOption != null
+                  ? 'selected'
+                  : 'cancelled',
+            },
+          );
+          unawaited(
+            _respondReadOnlyDeniedPermission(pending, decision.selectedOption),
+          );
+        case AcpPendingElicitation():
+          break;
+      }
+    }
   }
 
   /// Overrides Ask/YOLO behavior for one ACP session sharing this bridge.
@@ -865,19 +954,29 @@ final class AcpClientCapabilityService {
   /// its place. Set by whoever attaches this service.
   bool Function(String sessionId) hasChatFor = (_) => true;
 
+  /// Optional live fallback policy for a session with no explicit per-session
+  /// override on a non-shared bridge, so policy toggles on the parent session
+  /// apply immediately even to subagents that ask before being admitted.
+  AcpPermissionPolicy? Function(String sessionId)? fallbackPermissionPolicy;
+
   /// Active permission policy for [sessionId].
   ///
-  /// A session with no policy of its own gets [permissionPolicy], except on a
-  /// bridge other devices share. There this device asks about every session
-  /// that no chat it has open shows. Such a session may be open on another
-  /// device, where it answers to the choice made on that device. That covers
-  /// a session this device never set up, and one whose chat it detached while
-  /// another of its chats keeps the connection, which keeps its policy for
-  /// when it reattaches. The device shows no request for such a session,
-  /// which leaves the answer to a device that does.
+  /// A session with no policy of its own gets [fallbackPermissionPolicy] or
+  /// [permissionPolicy], except on a bridge other devices share. There this
+  /// device asks about every session that no chat it has open shows. Such a
+  /// session may be open on another device, where it answers to the choice
+  /// made on that device. That covers a session this device never set up, and
+  /// one whose chat it detached while another of its chats keeps the
+  /// connection, which keeps its policy for when it reattaches. The device
+  /// shows no request for such a session, which leaves the answer to a device
+  /// that does.
   AcpPermissionPolicy permissionPolicyForSession(String sessionId) {
     final own = _sessionPermissionPolicies[sessionId];
-    if (!sharesBridge()) return own ?? permissionPolicy;
+    if (!sharesBridge()) {
+      return own ??
+          fallbackPermissionPolicy?.call(sessionId) ??
+          permissionPolicy;
+    }
     return own != null && hasChatFor(sessionId) ? own : AcpPermissionPolicy.ask;
   }
 
@@ -1221,6 +1320,12 @@ final class AcpClientCapabilityService {
       throw StateError('Write approval already in progress');
     }
     try {
+      if (permissionPolicyForSession(pending.sessionId) ==
+          AcpPermissionPolicy.readOnly) {
+        throw const AcpClientCapabilityException(
+          'File writes are disabled in read-only mode',
+        );
+      }
       final path = await _validatedPath(
         pending.path,
         sessionId: pending.sessionId,
@@ -1231,6 +1336,12 @@ final class AcpClientCapabilityService {
           pending.request.isAnswered ||
           !identical(registry._requests[requestId], pending)) {
         throw const AcpClientCapabilityException('Request was cancelled');
+      }
+      if (permissionPolicyForSession(pending.sessionId) ==
+          AcpPermissionPolicy.readOnly) {
+        throw const AcpClientCapabilityException(
+          'File writes are disabled in read-only mode',
+        );
       }
       if (path != pending.path) {
         throw const AcpClientCapabilityException('Write target changed');
@@ -1276,6 +1387,36 @@ final class AcpClientCapabilityService {
     final pending = registry._requests[requestId];
     if (pending is! AcpPendingPermission) {
       throw StateError('No pending permission for request');
+    }
+    final chosen = pending.permission.options
+        .where((option) => option.id == optionId)
+        .firstOrNull;
+    if (chosen != null &&
+        (chosen.kind == AcpPermissionOptionKind.allowOnce ||
+            chosen.kind == AcpPermissionOptionKind.allowAlways) &&
+        _effectivePermissionPolicyForRequest(pending.permission) ==
+            AcpPermissionPolicy.readOnly) {
+      final decision =
+          AcpPermissionPolicyEvaluator.evaluateReadOnlyPermissionRequest(
+            request: pending.permission,
+            tracked: _toolCallPathTracker.lookup(
+              pending.sessionId,
+              pending.permission.toolCall.toolCallId,
+            ),
+          );
+      if (decision.autoDeny) {
+        try {
+          await _respondReadOnlyDeniedPermission(
+            pending,
+            decision.selectedOption,
+          );
+        } finally {
+          registry.remove(requestId);
+        }
+        throw const AcpClientCapabilityException(
+          'Allowing non-read operations is disabled in read-only mode',
+        );
+      }
     }
     // Validation is synchronous. Keep an unanswered request if it fails.
     final response = pending.select(optionId);
@@ -1554,12 +1695,7 @@ final class AcpClientCapabilityService {
     final sessionId = permission.sessionId;
     final toolCallId = permission.toolCall.toolCallId;
     final isPosix = _isPosixForSession(sessionId);
-    final requestRequiresApproval =
-        AcpJson.object(permission.meta['monkeyssh'])?['permissionPolicy'] ==
-        'ask';
-    final policy = requestRequiresApproval
-        ? AcpPermissionPolicy.ask
-        : permissionPolicyForSession(sessionId);
+    final policy = _effectivePermissionPolicyForRequest(permission);
     final policyRevision = _sessionPolicyRevisions[sessionId] ?? 0;
     final rootSessionId = _rootSessionIds[sessionId];
     final sessionRootsRevision = _sessionRootRevisions[sessionId] ?? 0;
@@ -1585,10 +1721,12 @@ final class AcpClientCapabilityService {
         );
     _ensureRequestActive(request);
     final currentRootSessionId = _rootSessionIds[sessionId];
+    final latestEffectivePolicy = _effectivePermissionPolicyForRequest(
+      permission,
+    );
     final stateChanged =
         // Its chat may have been detached while the paths were checked.
-        (!requestRequiresApproval &&
-            permissionPolicyForSession(sessionId) != policy) ||
+        latestEffectivePolicy != policy ||
         (_sessionPolicyRevisions[sessionId] ?? 0) != policyRevision ||
         (_sessionRootRevisions[sessionId] ?? 0) != sessionRootsRevision ||
         currentRootSessionId != rootSessionId ||
@@ -1597,7 +1735,30 @@ final class AcpClientCapabilityService {
                 parentRootsRevision) ||
         _toolCallPathTracker.revisionFor(sessionId, toolCallId) !=
             toolCallRevision;
-    if (!stateChanged &&
+    if (latestEffectivePolicy == AcpPermissionPolicy.readOnly) {
+      final latestDecision =
+          AcpPermissionPolicyEvaluator.evaluateReadOnlyPermissionRequest(
+            request: permission,
+            tracked: _toolCallPathTracker.lookup(sessionId, toolCallId),
+          );
+      if (latestDecision.autoDeny) {
+        final option = latestDecision.selectedOption;
+        await request.respond(<String, Object?>{
+          'outcome': option != null
+              ? AcpSelectedPermissionOutcome(option.id).toJson()
+              : const AcpCancelledPermissionOutcome().toJson(),
+        });
+        _diagnostics.info(
+          'acp.capability',
+          'permission_auto_denied',
+          fields: {
+            'policy': latestEffectivePolicy.name,
+            'outcome': option != null ? 'selected' : 'cancelled',
+          },
+        );
+        return;
+      }
+    } else if (!stateChanged &&
         decision.autoApprove &&
         decision.selectedOption != null) {
       final option = decision.selectedOption!;
@@ -1825,6 +1986,11 @@ final class AcpClientCapabilityService {
       );
     }
     final policy = permissionPolicyForSession(sessionId);
+    if (policy == AcpPermissionPolicy.readOnly) {
+      throw const AcpClientCapabilityException(
+        'File writes are disabled in read-only mode',
+      );
+    }
     if (AcpPermissionPolicyEvaluator.shouldAutoApproveValidatedWrite(policy)) {
       await _writeFile(path, content);
       _ensureRequestActive(request);
@@ -1875,6 +2041,11 @@ final class AcpClientCapabilityService {
     }
     final params = _objectParams(request);
     final sessionId = _requiredSessionId(params);
+    if (permissionPolicyForSession(sessionId) == AcpPermissionPolicy.readOnly) {
+      throw const AcpClientCapabilityException(
+        'Terminal commands are disabled in read-only mode',
+      );
+    }
     final command = _requiredString(params, 'command');
     final arguments = _stringList(params['args'], 'args');
     final environment = _environment(params['env']);
@@ -1931,6 +2102,11 @@ final class AcpClientCapabilityService {
       );
     }
     _ensureRequestActive(request);
+    if (permissionPolicyForSession(sessionId) == AcpPermissionPolicy.readOnly) {
+      throw const AcpClientCapabilityException(
+        'Terminal commands are disabled in read-only mode',
+      );
+    }
     if (_terminals.length + _terminalReservations >= limits.maxTerminals) {
       throw const AcpLimitExceededException('Too many active terminals');
     }
@@ -1944,6 +2120,12 @@ final class AcpClientCapabilityService {
     if (!_activeRequests.containsKey(request) || request.isCancelled) {
       unawaited(process.kill());
       _ensureRequestActive(request);
+    }
+    if (permissionPolicyForSession(sessionId) == AcpPermissionPolicy.readOnly) {
+      unawaited(process.kill());
+      throw const AcpClientCapabilityException(
+        'Terminal commands are disabled in read-only mode',
+      );
     }
     final id = '$_terminalIdPrefix-${++_nextTerminalId}';
     final display = _terminalDisplayNotifier(sessionId, id)

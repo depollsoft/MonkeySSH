@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_agent_config_store.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -1768,5 +1769,1775 @@ void main() {
         expect(setCalls, isEmpty);
       },
     );
+
+    test('classifies and selects provider permission options and permission modes', () {
+      const claudeMode = AcpSelectConfigOption(
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        currentValue: 'default',
+        options: [
+          AcpConfigValue(value: 'default', name: 'Default'),
+          AcpConfigValue(value: 'acceptEdits', name: 'Accept Edits'),
+          AcpConfigValue(value: 'plan', name: 'Plan'),
+          AcpConfigValue(value: 'dontAsk', name: "Don't Ask"),
+          AcpConfigValue(
+            value: 'bypassPermissions',
+            name: 'Bypass Permissions',
+          ),
+        ],
+      );
+      expect(isAcpPermissionModeOption(claudeMode), isTrue);
+      expect(
+        selectAcpPermissionOptionValue(claudeMode, AcpPermissionPolicy.yolo),
+        'bypassPermissions',
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          claudeMode,
+          AcpPermissionPolicy.autoAcceptEdits,
+        ),
+        'acceptEdits',
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          claudeMode.withCurrentValue('bypassPermissions'),
+          AcpPermissionPolicy.ask,
+        ),
+        'default',
+      );
+      expect(
+        inferAcpPermissionPolicyFromOption(
+          claudeMode.withCurrentValue('dontAsk'),
+        ),
+        AcpPermissionPolicy.ask,
+      );
+      const dontAskOnly = AcpSelectConfigOption(
+        id: 'approval_policy',
+        name: 'Approval',
+        category: 'permissions',
+        currentValue: 'default',
+        options: [
+          AcpConfigValue(value: 'default', name: 'Default'),
+          AcpConfigValue(value: 'dontAsk', name: "Don't Ask"),
+        ],
+      );
+      expect(
+        selectAcpPermissionOptionValue(dontAskOnly, AcpPermissionPolicy.yolo),
+        isNull,
+      );
+      expect(
+        selectAcpPermissionOptionValue(dontAskOnly, AcpPermissionPolicy.ask),
+        'default',
+      );
+
+      const codexMode = AcpSelectConfigOption(
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        currentValue: 'auto',
+        options: [
+          AcpConfigValue(value: 'read-only', name: 'Read Only'),
+          AcpConfigValue(value: 'auto', name: 'Agent'),
+          AcpConfigValue(value: 'full-access', name: 'Full Access'),
+        ],
+      );
+      expect(isAcpPermissionModeOption(codexMode), isTrue);
+      expect(
+        selectAcpPermissionOptionValue(codexMode, AcpPermissionPolicy.yolo),
+        'full-access',
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          codexMode,
+          AcpPermissionPolicy.autoAcceptEdits,
+        ),
+        'auto',
+      );
+      // Ask does not trap Codex in read-only when already in interactive auto.
+      expect(
+        selectAcpPermissionOptionValue(codexMode, AcpPermissionPolicy.ask),
+        isNull,
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          codexMode.withCurrentValue('full-access'),
+          AcpPermissionPolicy.ask,
+        ),
+        'auto',
+      );
+
+      const readOnlyOrFull = AcpSelectConfigOption(
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        currentValue: 'full-access',
+        options: [
+          AcpConfigValue(value: 'read-only', name: 'Read Only'),
+          AcpConfigValue(value: 'full-access', name: 'Full Access'),
+        ],
+      );
+      expect(
+        selectAcpPermissionOptionValue(readOnlyOrFull, AcpPermissionPolicy.ask),
+        'read-only',
+      );
+
+      const yoloBool = AcpBooleanConfigOption(
+        id: 'yolo',
+        name: 'Auto-approve',
+        category: 'permissions',
+        currentValue: false,
+      );
+      expect(
+        selectAcpPermissionOptionValue(yoloBool, AcpPermissionPolicy.yolo),
+        isTrue,
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          yoloBool,
+          AcpPermissionPolicy.autoAcceptEdits,
+        ),
+        isFalse,
+      );
+
+      const editsBool = AcpBooleanConfigOption(
+        id: 'auto_edits',
+        name: 'Auto-approve edits',
+        category: 'permissions',
+        currentValue: false,
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          editsBool,
+          AcpPermissionPolicy.autoAcceptEdits,
+        ),
+        isTrue,
+      );
+      expect(
+        selectAcpPermissionOptionValue(editsBool, AcpPermissionPolicy.ask),
+        isFalse,
+      );
+
+      const invertedBool = AcpBooleanConfigOption(
+        id: 'require_approval',
+        name: 'Require approval',
+        category: 'permissions',
+        currentValue: true,
+      );
+      expect(
+        inferAcpPermissionPolicyFromOption(invertedBool),
+        AcpPermissionPolicy.ask,
+      );
+      expect(
+        selectAcpPermissionOptionValue(invertedBool, AcpPermissionPolicy.yolo),
+        isFalse,
+      );
+
+      const unknownBool = AcpBooleanConfigOption(
+        id: 'sandbox',
+        name: 'Sandbox',
+        category: 'permissions',
+        currentValue: true,
+      );
+      expect(inferAcpPermissionPolicyFromOption(unknownBool), isNull);
+      expect(
+        selectAcpPermissionOptionValue(unknownBool, AcpPermissionPolicy.yolo),
+        isNull,
+      );
+    });
+
+    test(
+      'handOffSession inherits parent policy, skips saved target permissions, '
+      'and applies inherited policy to target options without saving',
+      () async {
+        const claudeOptions = <Map<String, Object?>>[
+          ..._defaultConfigOptions,
+          {
+            'id': 'mode',
+            'name': 'Mode',
+            'category': 'mode',
+            'type': 'select',
+            'currentValue': 'default',
+            'options': [
+              {'value': 'default', 'name': 'Default'},
+              {'value': 'acceptEdits', 'name': 'Accept Edits'},
+              {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+            ],
+          },
+        ];
+        const codexOptions = <Map<String, Object?>>[
+          ..._defaultConfigOptions,
+          {
+            'id': 'mode',
+            'name': 'Mode',
+            'category': 'mode',
+            'type': 'select',
+            'currentValue': 'auto',
+            'options': [
+              {'value': 'read-only', 'name': 'Read Only'},
+              {'value': 'auto', 'name': 'Agent'},
+              {'value': 'full-access', 'name': 'Full Access'},
+            ],
+          },
+          {
+            'id': 'approval_policy',
+            'name': 'Approval',
+            'category': 'permissions',
+            'type': 'select',
+            'currentValue': 'ask',
+            'options': [
+              {'value': 'ask', 'name': 'Ask'},
+              {'value': 'yolo', 'name': 'YOLO'},
+            ],
+          },
+        ];
+        // Save conflicting target defaults on Codex (`yolo` + `full-access`)
+        // and Claude (`bypassPermissions`) to confirm handoff never overrides
+        // the parent's policy with saved target permissions.
+        await configStore.savePermissionPolicy(
+          1,
+          AcpBuiltinProviderIds.codex,
+          AcpPermissionPolicy.ask,
+        );
+        await configStore.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.codex,
+          const {
+            'model': 'opus',
+            'mode': 'read-only',
+            'approval_policy': 'ask',
+          },
+          permissionOptionIds: const {'mode', 'approval_policy'},
+        );
+        await configStore.savePermissionPolicy(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          AcpPermissionPolicy.yolo,
+        );
+        await configStore.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          const {'model': 'opus', 'mode': 'bypassPermissions'},
+          permissionOptionIds: const {'mode'},
+        );
+
+        final setCallsBySession = <String, List<String>>{};
+        var nextSession = 0;
+        late final FakeAcpBridgeConnector connector;
+        connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, bridgeId, states, {required takeOver}) {
+            final providerId = connector.started.last.providerId;
+            final base = providerId == AcpBuiltinProviderIds.codex
+                ? codexOptions
+                : claudeOptions;
+            var current = base;
+            return FakeAcpTransport(
+              onRequest: (transport, id, method, params) {
+                if (method == 'session/new') {
+                  final sid = 'handoff-s-${++nextSession}';
+                  current = base;
+                  transport.reply(id, {
+                    'sessionId': sid,
+                    'configOptions': current,
+                  });
+                  return true;
+                }
+                if (method == 'session/set_config_option') {
+                  final sid = params['sessionId']! as String;
+                  final cid = params['configId']! as String;
+                  final val = params['value']!;
+                  (setCallsBySession[sid] ??= []).add('$cid=$val');
+                  current = _applyOptionChange(current, cid, val);
+                  transport.reply(id, {'configOptions': current});
+                  return true;
+                }
+                return false;
+              },
+            );
+          },
+        );
+        final manager = buildManager(connector);
+
+        // 1. Start Claude in YOLO, hand off to Codex omitting permissionPolicy:
+        //    Codex inherits YOLO (ignoring saved ask/read-only), applies model
+        //    plus inherited full-access + approval_policy=yolo, and does not
+        //    overwrite Codex's saved preferences.
+        final claudeKey = await startNew(manager, autoApprovePermissions: true);
+        connector.stateControllers.last.add(
+          MonkeyMuxAcpTransportState(
+            bridgeId: claudeKey.bridgeId,
+            status: MonkeyMuxAcpTransportStatus.connected,
+            lastDeliveredSequence: 0,
+          ),
+        );
+        await pumpAcpEventLoop();
+        final handoffToCodex = await manager.handOffSession(
+          claudeKey,
+          providerId: AcpBuiltinProviderIds.codex,
+          cwd: '/home/test',
+        );
+        expect(
+          handoffToCodex,
+          isA<AcpSessionLaunchStarted>(),
+          reason: handoffToCodex is AcpSessionLaunchFailed
+              ? '${handoffToCodex.error.kind}: ${handoffToCodex.error.message}'
+              : null,
+        );
+        final codexKey = (handoffToCodex as AcpSessionLaunchStarted).key;
+        connector.stateControllers.last.add(
+          MonkeyMuxAcpTransportState(
+            bridgeId: codexKey.bridgeId,
+            status: MonkeyMuxAcpTransportStatus.connected,
+            lastDeliveredSequence: 0,
+          ),
+        );
+        await pumpAcpEventLoop();
+        final codexState = manager.state.byKeyValue(codexKey.value)!;
+        expect(codexState.permissionPolicy, AcpPermissionPolicy.yolo);
+        expect(setCallsBySession[codexKey.acpSessionId], [
+          'model=opus',
+          'mode=full-access',
+          'approval_policy=yolo',
+        ]);
+        // Saved target config for Codex must remain untouched.
+        final codexSaved = await configStore.read(
+          1,
+          AcpBuiltinProviderIds.codex,
+        );
+        expect(codexSaved.permissionPolicy, AcpPermissionPolicy.ask);
+        expect(codexSaved.configOptions['approval_policy'], 'ask');
+
+        // 2. Toggle Codex down to mode=auto (autoAcceptEdits) and
+        //    approval_policy=ask, then hand off back to Claude omitting
+        //    permissionPolicy: Claude inherits autoAcceptEdits (skipping saved
+        //    yolo/bypassPermissions) and switches to acceptEdits.
+        await manager.setConfigOption(
+          codexKey,
+          configId: 'mode',
+          value: 'auto',
+        );
+        await manager.setConfigOption(
+          codexKey,
+          configId: 'approval_policy',
+          value: 'ask',
+        );
+        await manager.setPermissionPolicy(codexKey, AcpPermissionPolicy.ask);
+
+        final handoffToClaude = await manager.handOffSession(
+          codexKey,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/home/test',
+        );
+        expect(
+          handoffToClaude,
+          isA<AcpSessionLaunchStarted>(),
+          reason: handoffToClaude is AcpSessionLaunchFailed
+              ? '${handoffToClaude.error.kind}: ${handoffToClaude.error.message}'
+              : null,
+        );
+        final nextClaudeKey = (handoffToClaude as AcpSessionLaunchStarted).key;
+        connector.stateControllers.last.add(
+          MonkeyMuxAcpTransportState(
+            bridgeId: nextClaudeKey.bridgeId,
+            status: MonkeyMuxAcpTransportStatus.connected,
+            lastDeliveredSequence: 0,
+          ),
+        );
+        await pumpAcpEventLoop();
+        final nextClaudeState = manager.state.byKeyValue(nextClaudeKey.value)!;
+        expect(
+          nextClaudeState.permissionPolicy,
+          AcpPermissionPolicy.autoAcceptEdits,
+        );
+        expect(setCallsBySession[nextClaudeKey.acpSessionId], [
+          'model=opus',
+          'mode=acceptEdits',
+        ]);
+
+        // 3. Toggle Claude down to default (Ask) and hand off again omitting
+        //    permissionPolicy: target stays Ask and skips saved
+        //    mode=bypassPermissions & permissionPolicy=yolo.
+        await manager.setConfigOption(
+          nextClaudeKey,
+          configId: 'mode',
+          value: 'default',
+        );
+        final askHandoff = await manager.handOffSession(
+          nextClaudeKey,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/home/test',
+        );
+        expect(askHandoff, isA<AcpSessionLaunchStarted>());
+        final askClaudeKey = (askHandoff as AcpSessionLaunchStarted).key;
+        final askClaudeState = manager.state.byKeyValue(askClaudeKey.value)!;
+        expect(askClaudeState.permissionPolicy, AcpPermissionPolicy.ask);
+        expect(setCallsBySession[askClaudeKey.acpSessionId], ['model=opus']);
+      },
+    );
+
+    test(
+      'forkSession preserves host YOLO protection for saved permission options',
+      () async {
+        const optionsWithPermission = <Map<String, Object?>>[
+          ..._defaultConfigOptions,
+          {
+            'id': 'approval_policy',
+            'name': 'Approval',
+            'category': 'permissions',
+            'type': 'select',
+            'currentValue': 'yolo',
+            'options': [
+              {'value': 'ask', 'name': 'Ask'},
+              {'value': 'yolo', 'name': 'YOLO'},
+            ],
+          },
+        ];
+        await configStore.saveConfigOptions(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          const {'model': 'opus', 'approval_policy': 'ask'},
+          permissionOptionIds: const {'approval_policy'},
+        );
+        final setCalls = <String>[];
+        var nextSession = 0;
+        final connector = FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            agentCapabilities: const {
+              'loadSession': true,
+              'sessionCapabilities': {'fork': <String, Object?>{}},
+            },
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new' || method == 'session/fork') {
+                transport.reply(id, {
+                  'sessionId': 'fork-s-${++nextSession}',
+                  'configOptions': optionsWithPermission,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                setCalls.add('${params['configId']}=${params['value']}');
+                transport.reply(id, {
+                  'configOptions': _applyOptionChange(
+                    optionsWithPermission,
+                    params['configId']! as String,
+                    params['value']!,
+                  ),
+                });
+                return true;
+              }
+              return false;
+            },
+          ),
+        );
+        final manager = buildManager(connector);
+        final parentKey = await startNew(manager, autoApprovePermissions: true);
+        expect(setCalls, ['model=opus']);
+
+        setCalls.clear();
+        final forked = await manager.forkSession(parentKey);
+        expect(forked, isA<AcpSessionLaunchStarted>());
+        final forkKey = (forked as AcpSessionLaunchStarted).key;
+        expect(
+          manager.state.byKeyValue(forkKey.value)!.permissionPolicy,
+          AcpPermissionPolicy.yolo,
+        );
+        expect(setCalls, isNot(contains('approval_policy=ask')));
+      },
+    );
+
+    test('readOnly policy selects plan/read-only/sandbox and fails closed on '
+        'downgrade errors while suppressing mid-loop reconciliation', () async {
+      // 1. Pure selection helpers for readOnly.
+      const workflowMode = AcpSelectConfigOption(
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        currentValue: 'build',
+        options: [
+          AcpConfigValue(value: 'build', name: 'Build'),
+          AcpConfigValue(value: 'plan', name: 'Plan'),
+        ],
+      );
+      const sandboxOpt = AcpSelectConfigOption(
+        id: 'sandbox',
+        name: 'Sandbox',
+        currentValue: 'workspace-write',
+        options: [
+          AcpConfigValue(value: 'read-only', name: 'Read Only'),
+          AcpConfigValue(value: 'workspace-write', name: 'Workspace Write'),
+        ],
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          workflowMode,
+          AcpPermissionPolicy.readOnly,
+        ),
+        'plan',
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          sandboxOpt,
+          AcpPermissionPolicy.readOnly,
+        ),
+        'read-only',
+      );
+      expect(
+        selectAcpPermissionOptionValue(workflowMode, AcpPermissionPolicy.ask),
+        isNull,
+      );
+      expect(
+        effectiveAcpPermissionPolicy(
+          localPolicy: AcpPermissionPolicy.readOnly,
+          configOptions: const [workflowMode],
+        ),
+        AcpPermissionPolicy.readOnly,
+      );
+
+      // 2. Ask handoff to a target starting in bypassPermissions +
+      //    approval_policy=yolo downgrades BOTH without mid-loop
+      //    reconciliation resetting _permissionPolicy back to YOLO.
+      final options = <Map<String, Object?>>[
+        {
+          'id': 'mode',
+          'name': 'Mode',
+          'category': 'mode',
+          'type': 'select',
+          'currentValue': 'bypassPermissions',
+          'options': [
+            {'value': 'default', 'name': 'Default'},
+            {'value': 'plan', 'name': 'Plan'},
+            {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+          ],
+        },
+        {
+          'id': 'approval_policy',
+          'name': 'Approval',
+          'category': 'permissions',
+          'type': 'select',
+          'currentValue': 'yolo',
+          'options': [
+            {'value': 'ask', 'name': 'Ask'},
+            {'value': 'yolo', 'name': 'YOLO'},
+          ],
+        },
+      ];
+      final setCalls = <String>[];
+      var rejectDowngrade = false;
+      var nextSession = 0;
+      final stateBySession = <String, List<Map<String, Object?>>>{};
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              final sid = 'ro-s-${++nextSession}';
+              final initial = [
+                for (final opt in options) Map<String, Object?>.of(opt),
+              ];
+              stateBySession[sid] = initial;
+              transport.reply(id, {'sessionId': sid, 'configOptions': initial});
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final sid = params['sessionId']! as String;
+              final cid = params['configId']! as String;
+              final val = params['value']! as String;
+              setCalls.add('$cid=$val');
+              if (rejectDowngrade && cid == 'approval_policy') {
+                transport.replyError(id, -32602, 'Refused downgrade');
+                return true;
+              }
+              final updated = _applyOptionChange(
+                stateBySession[sid]!,
+                cid,
+                val,
+              );
+              stateBySession[sid] = updated;
+              // Simulate a live config_option_update notification arriving
+              // right after the first RPC while approval_policy is still yolo.
+              transport
+                ..notify('session/update', {
+                  'sessionId': sid,
+                  'update': {
+                    'sessionUpdate': 'config_option_update',
+                    'configOptions': updated,
+                  },
+                })
+                ..reply(id, {'configOptions': updated});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+      final parentKey = await startNew(manager);
+      await manager.setConfigOption(
+        parentKey,
+        configId: 'mode',
+        value: 'default',
+      );
+      await manager.setConfigOption(
+        parentKey,
+        configId: 'approval_policy',
+        value: 'ask',
+      );
+      await manager.setPermissionPolicy(parentKey, AcpPermissionPolicy.ask);
+
+      setCalls.clear();
+      final askHandoff = await manager.handOffSession(
+        parentKey,
+        providerId: AcpBuiltinProviderIds.codex,
+        cwd: '/home/test',
+      );
+      expect(askHandoff, isA<AcpSessionLaunchStarted>());
+      expect(setCalls, ['mode=default', 'approval_policy=ask']);
+      final childKey = (askHandoff as AcpSessionLaunchStarted).key;
+      expect(
+        manager.state.byKeyValue(childKey.value)!.permissionPolicy,
+        AcpPermissionPolicy.ask,
+      );
+
+      // 3. Direct handoff from a readOnly session switches target to plan + ask.
+      await manager.setPermissionPolicy(childKey, AcpPermissionPolicy.readOnly);
+      setCalls.clear();
+      final roHandoff = await manager.handOffSession(
+        childKey,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+      );
+      expect(roHandoff, isA<AcpSessionLaunchStarted>());
+      expect(setCalls, ['mode=plan', 'approval_policy=ask']);
+      final roKey = (roHandoff as AcpSessionLaunchStarted).key;
+      expect(
+        manager.state.byKeyValue(roKey.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+
+      // 4. Failed permission downgrade fails the handoff launch closed.
+      rejectDowngrade = true;
+      final failedHandoff = await manager.handOffSession(
+        parentKey,
+        providerId: AcpBuiltinProviderIds.codex,
+        cwd: '/home/test',
+      );
+      expect(failedHandoff, isA<AcpSessionLaunchFailed>());
+    });
+
+    test('non-permission config options and read-only modes do not lift readOnly policy', () async {
+      const initialOptions = <Map<String, Object?>>[
+        ..._defaultConfigOptions,
+        {
+          'id': 'approval_policy',
+          'name': 'Approval',
+          'category': 'permissions',
+          'type': 'select',
+          'currentValue': 'ask',
+          'options': [
+            {'value': 'ask', 'name': 'Ask'},
+            {'value': 'yolo', 'name': 'YOLO'},
+          ],
+        },
+        {
+          'id': 'mode',
+          'name': 'Mode',
+          'category': 'mode',
+          'type': 'select',
+          'currentValue': 'plan',
+          'options': [
+            {'value': 'default', 'name': 'Default'},
+            {'value': 'plan', 'name': 'Plan'},
+            {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+          ],
+        },
+      ];
+      var current = [
+        for (final opt in initialOptions) Map<String, Object?>.of(opt),
+      ];
+      final connector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'ro-opt-s1',
+                'configOptions': current,
+                'modes': {
+                  'currentModeId': 'code',
+                  'availableModes': [
+                    {'id': 'code', 'name': 'Code'},
+                    {'id': 'architect', 'name': 'Architect'},
+                  ],
+                },
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final cid = params['configId']! as String;
+              final val = params['value']!;
+              current = _applyOptionChange(current, cid, val);
+              transport.reply(id, {'configOptions': current});
+              return true;
+            }
+            if (method == 'session/set_mode') {
+              transport.reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final manager = buildManager(connector);
+      final key = await startNew(manager);
+      await manager.setPermissionPolicy(key, AcpPermissionPolicy.readOnly);
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+
+      // Changing model, effort, re-selecting plan, or changing a non-permission
+      // legacy mode must NOT lift readOnly even though approval_policy=ask.
+      await manager.setConfigOption(key, configId: 'model', value: 'opus');
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+      await manager.setConfigOption(key, configId: 'effort', value: 'high');
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+      await manager.setConfigOption(key, configId: 'mode', value: 'plan');
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+      await manager.setMode(key, 'architect');
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+
+      // Explicitly changing the permission control itself lifts readOnly.
+      await manager.setConfigOption(
+        key,
+        configId: 'approval_policy',
+        value: 'ask',
+      );
+      expect(
+        manager.state.byKeyValue(key.value)!.permissionPolicy,
+        AcpPermissionPolicy.ask,
+      );
+
+      // Legacy effort modes (`low`/`medium`/`high`) must also preserve readOnly
+      // even when a dedicated approval_policy=ask option is present.
+      final effortConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'ro-effort-s1',
+                'configOptions': [
+                  ..._defaultConfigOptions,
+                  {
+                    'id': 'approval_policy',
+                    'name': 'Approval',
+                    'category': 'permissions',
+                    'type': 'select',
+                    'currentValue': 'ask',
+                    'options': [
+                      {'value': 'ask', 'name': 'Ask'},
+                      {'value': 'yolo', 'name': 'YOLO'},
+                    ],
+                  },
+                ],
+                'modes': {
+                  'currentModeId': 'medium',
+                  'availableModes': [
+                    {'id': 'low', 'name': 'Low'},
+                    {'id': 'medium', 'name': 'Medium'},
+                    {'id': 'high', 'name': 'High'},
+                  ],
+                },
+              });
+              return true;
+            }
+            if (method == 'session/set_mode') {
+              transport.reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final effortManager = buildManager(effortConnector);
+      final effortKey = await startNew(effortManager);
+      await effortManager.setPermissionPolicy(
+        effortKey,
+        AcpPermissionPolicy.readOnly,
+      );
+      await effortManager.setMode(effortKey, 'high');
+      expect(
+        effortManager.state.byKeyValue(effortKey.value)!.permissionPolicy,
+        AcpPermissionPolicy.readOnly,
+      );
+    });
+
+    test('fresh readOnly launch skips saved YOLO options, validates empty config '
+        'and legacy mode updates, and fails closed when no restrictive fallback exists', () async {
+      // 1. Fresh session launched directly in readOnly skips saved
+      //    mode=bypassPermissions and applies plan + approval_policy=ask.
+      await configStore.saveConfigOptions(
+        1,
+        AcpBuiltinProviderIds.claudeAgent,
+        const {'model': 'opus', 'mode': 'bypassPermissions'},
+        permissionOptionIds: const {'mode'},
+      );
+      final freshSetCalls = <String>[];
+      final freshConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          var current = <Map<String, Object?>>[
+            ..._defaultConfigOptions,
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'bypassPermissions',
+              'options': [
+                {'value': 'default', 'name': 'Default'},
+                {'value': 'plan', 'name': 'Plan'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ];
+          return FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'fresh-ro-1',
+                  'configOptions': current,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                final cid = params['configId']! as String;
+                final val = params['value']!;
+                freshSetCalls.add('$cid=$val');
+                current = _applyOptionChange(current, cid, val);
+                transport.reply(id, {'configOptions': current});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final freshManager = buildManager(freshConnector);
+      final freshResult = await freshManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      );
+      expect(freshResult, isA<AcpSessionLaunchStarted>());
+      expect(freshSetCalls, ['model=opus', 'mode=plan']);
+
+      // 2. Empty setConfigOption result accompanied by a config_option_update
+      //    retaining bypassPermissions fails launch closed.
+      final emptyUpdateConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          const stuckOptions = <Map<String, Object?>>[
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'bypassPermissions',
+              'options': [
+                {'value': 'plan', 'name': 'Plan'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ];
+          return FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'empty-upd-1',
+                  'configOptions': stuckOptions,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                transport
+                  ..notify('session/update', {
+                    'sessionId': 'empty-upd-1',
+                    'update': {
+                      'sessionUpdate': 'config_option_update',
+                      'configOptions': stuckOptions,
+                    },
+                  })
+                  ..reply(id, const <String, Object?>{});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final emptyUpdateManager = buildManager(emptyUpdateConnector);
+      final emptyUpdateResult = await emptyUpdateManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      );
+      expect(emptyUpdateResult, isA<AcpSessionLaunchFailed>());
+
+      // 3. Legacy setMode receiving an authoritative current_mode_update that
+      //    retains bypassPermissions fails launch closed instead of synthesizing plan.
+      final legacyRejectConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'legacy-rej-1',
+                'modes': {
+                  'currentModeId': 'bypassPermissions',
+                  'availableModes': [
+                    {'id': 'plan', 'name': 'Plan'},
+                    {'id': 'bypassPermissions', 'name': 'Bypass Permissions'},
+                  ],
+                },
+              });
+              return true;
+            }
+            if (method == 'session/set_mode') {
+              transport
+                ..notify('session/update', {
+                  'sessionId': 'legacy-rej-1',
+                  'update': {
+                    'sessionUpdate': 'current_mode_update',
+                    'currentModeId': 'bypassPermissions',
+                  },
+                })
+                ..reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final legacyRejectManager = buildManager(legacyRejectConnector);
+      final legacyRejectResult = await legacyRejectManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      );
+      expect(legacyRejectResult, isA<AcpSessionLaunchFailed>());
+
+      // 4. Provider starting in bypassPermissions with no restrictive option
+      //    fails launch closed.
+      final noFallbackConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'no-fallback-1',
+                'configOptions': [
+                  {
+                    'id': 'mode',
+                    'name': 'Mode',
+                    'category': 'mode',
+                    'type': 'select',
+                    'currentValue': 'bypassPermissions',
+                    'options': [
+                      {
+                        'value': 'bypassPermissions',
+                        'name': 'Bypass Permissions',
+                      },
+                    ],
+                  },
+                ],
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final noFallbackManager = buildManager(noFallbackConnector);
+      final noFallbackResult = await noFallbackManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      );
+      expect(noFallbackResult, isA<AcpSessionLaunchFailed>());
+
+      // 5. Dedicated permission option locked in acceptEdits with no ask
+      //    fallback fails closed under ask, while non-dedicated Codex mode
+      //    auto keeps its intentional ask exception.
+      expect(
+        acpPermissionPolicyCannotRemainUnchanged(
+          currentPolicy: AcpPermissionPolicy.autoAcceptEdits,
+          targetPolicy: AcpPermissionPolicy.ask,
+          dedicated: true,
+        ),
+        isTrue,
+      );
+      expect(
+        acpPermissionPolicyCannotRemainUnchanged(
+          currentPolicy: AcpPermissionPolicy.autoAcceptEdits,
+          targetPolicy: AcpPermissionPolicy.ask,
+        ),
+        isFalse,
+      );
+      const dedicatedYoloEditsPlan = AcpSelectConfigOption(
+        id: 'approval_policy',
+        name: 'Approval',
+        category: 'permissions',
+        currentValue: 'yolo',
+        options: [
+          AcpConfigValue(value: 'yolo', name: 'YOLO'),
+          AcpConfigValue(value: 'acceptEdits', name: 'Accept Edits'),
+          AcpConfigValue(value: 'plan', name: 'Plan'),
+        ],
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          dedicatedYoloEditsPlan,
+          AcpPermissionPolicy.ask,
+        ),
+        'plan',
+      );
+      const dedicatedYoloEditsOnly = AcpSelectConfigOption(
+        id: 'approval_policy',
+        name: 'Approval',
+        category: 'permissions',
+        currentValue: 'yolo',
+        options: [
+          AcpConfigValue(value: 'yolo', name: 'YOLO'),
+          AcpConfigValue(value: 'acceptEdits', name: 'Accept Edits'),
+        ],
+      );
+      expect(
+        selectAcpPermissionOptionValue(
+          dedicatedYoloEditsOnly,
+          AcpPermissionPolicy.ask,
+        ),
+        isNull,
+      );
+
+      // 6. Reopening an idle readOnly session via session/load enforces
+      //    provider-side read-only restrictions before becoming ready.
+      final reloadSetCalls = <String>[];
+      final reloadConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          var current = <Map<String, Object?>>[
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'bypassPermissions',
+              'options': [
+                {'value': 'plan', 'name': 'Plan'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ];
+          return FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/load') {
+                transport.reply(id, {
+                  'sessionId': 'loaded-ro-1',
+                  'configOptions': current,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                final cid = params['configId']! as String;
+                final val = params['value']!;
+                reloadSetCalls.add('$cid=$val');
+                current = _applyOptionChange(current, cid, val);
+                transport.reply(id, {'configOptions': current});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final reloadManager = buildManager(reloadConnector);
+      final reloadResult = await reloadManager.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        bridgeId: 'b-ro-reload',
+        acpSessionId: 'loaded-ro-1',
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      );
+      expect(reloadResult, isA<AcpSessionLaunchStarted>());
+      expect(reloadSetCalls, ['mode=plan']);
+
+      // 7. Acknowledged empty setConfigOption response with no update
+      //    synthesizes the downgraded value into state.configOptions so
+      //    downstream policy derivation does not keep stale YOLO.
+      final ackEmptyConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'ack-empty-1',
+                'configOptions': [
+                  {
+                    'id': 'approval_policy',
+                    'name': 'Approval',
+                    'category': 'permissions',
+                    'type': 'select',
+                    'currentValue': 'yolo',
+                    'options': [
+                      {'value': 'ask', 'name': 'Ask'},
+                      {'value': 'yolo', 'name': 'YOLO'},
+                    ],
+                  },
+                ],
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              transport.reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final ackEmptyManager = buildManager(ackEmptyConnector);
+      final ackEmptyResult = await ackEmptyManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      );
+      expect(ackEmptyResult, isA<AcpSessionLaunchStarted>());
+      final ackEmptyState = ackEmptyManager.state.byKeyValue(
+        (ackEmptyResult as AcpSessionLaunchStarted).key.value,
+      )!;
+      expect(ackEmptyState.permissionPolicy, AcpPermissionPolicy.readOnly);
+      final ackApproval =
+          ackEmptyState.configOptions.single as AcpSelectConfigOption;
+      expect(ackApproval.currentValue, 'ask');
+
+      // 8. Dedicated permission inference takes the highest tier across all
+      //    recognized select and boolean controls instead of letting an
+      //    earlier select option shadow an enabled boolean YOLO toggle.
+      const approvalAsk = AcpSelectConfigOption(
+        id: 'approval_policy',
+        name: 'Approval',
+        category: 'permissions',
+        currentValue: 'ask',
+        options: [
+          AcpConfigValue(value: 'ask', name: 'Ask'),
+          AcpConfigValue(value: 'yolo', name: 'YOLO'),
+        ],
+      );
+      const yoloBoolTrue = AcpBooleanConfigOption(
+        id: 'yolo',
+        name: 'YOLO',
+        category: 'permissions',
+        currentValue: true,
+      );
+      const yoloBoolFalse = AcpBooleanConfigOption(
+        id: 'yolo',
+        name: 'YOLO',
+        category: 'permissions',
+        currentValue: false,
+      );
+      expect(
+        inferAcpDedicatedPermissionPolicy(const [approvalAsk, yoloBoolTrue]),
+        AcpPermissionPolicy.yolo,
+      );
+      expect(
+        effectiveAcpPermissionPolicy(
+          localPolicy: AcpPermissionPolicy.ask,
+          configOptions: const [approvalAsk, yoloBoolTrue],
+        ),
+        AcpPermissionPolicy.yolo,
+      );
+      expect(
+        inferAcpDedicatedPermissionPolicy(const [approvalAsk, yoloBoolFalse]),
+        AcpPermissionPolicy.ask,
+      );
+
+      // 9. When an earlier permission RPC mutates another control from Ask
+      //    to YOLO, _applyInheritedPermissionPolicy re-reads live options
+      //    and downgrades the mutated control before launch completes.
+      final coupledSetCalls = <String>[];
+      final coupledConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          var current = <Map<String, Object?>>[
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'bypassPermissions',
+              'options': [
+                {'value': 'plan', 'name': 'Plan'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+            {
+              'id': 'yolo',
+              'name': 'YOLO',
+              'category': 'permissions',
+              'type': 'boolean',
+              'currentValue': false,
+            },
+          ];
+          return FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'coupled-1',
+                  'configOptions': current,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                final cid = params['configId']! as String;
+                final val = params['value']!;
+                coupledSetCalls.add('$cid=$val');
+                current = _applyOptionChange(current, cid, val);
+                if (cid == 'mode') {
+                  // Side-effect flips the second permission control to YOLO.
+                  current = _applyOptionChange(current, 'yolo', true);
+                }
+                transport.reply(id, {'configOptions': current});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final coupledManager = buildManager(coupledConnector);
+      final coupledResult = await coupledManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      );
+      expect(coupledResult, isA<AcpSessionLaunchStarted>());
+      expect(coupledSetCalls, ['mode=plan', 'yolo=false']);
+
+      // 10. Irreconcilable oscillating permission controls fail launch closed.
+      final oscillatingConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          var current = <Map<String, Object?>>[
+            {
+              'id': 'yolo_a',
+              'name': 'YOLO A',
+              'category': 'permissions',
+              'type': 'boolean',
+              'currentValue': true,
+            },
+            {
+              'id': 'yolo_b',
+              'name': 'YOLO B',
+              'category': 'permissions',
+              'type': 'boolean',
+              'currentValue': false,
+            },
+          ];
+          return FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'osc-1',
+                  'configOptions': current,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                final cid = params['configId']! as String;
+                final val = params['value']!;
+                current = _applyOptionChange(current, cid, val);
+                if (cid == 'yolo_a') {
+                  current = _applyOptionChange(current, 'yolo_b', true);
+                } else if (cid == 'yolo_b') {
+                  current = _applyOptionChange(current, 'yolo_a', true);
+                }
+                transport.reply(id, {'configOptions': current});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final oscillatingManager = buildManager(oscillatingConnector);
+      final oscillatingResult = await oscillatingManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      );
+      expect(oscillatingResult, isA<AcpSessionLaunchFailed>());
+
+      // 11. If the parent session's effective policy decreases while
+      //     handOffSession is awaiting async launch/cwd setup, the handoff
+      //     aborts instead of launching a replacement with stale YOLO flags.
+      final handoffCwdGate = Completer<void>();
+      final handoffCwdStarted = Completer<void>();
+      var handoffTransportsCreated = 0;
+      late FakeAcpTransport parentTransport;
+      final raceConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async {
+          if (handoffTransportsCreated > 0 && !handoffCwdStarted.isCompleted) {
+            handoffCwdStarted.complete();
+            await handoffCwdGate.future;
+          }
+          return '/home/test';
+        },
+        transportFactory: (_, _, _, {required takeOver}) {
+          handoffTransportsCreated++;
+          final t = FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'parent-race-1',
+                  'configOptions': [
+                    {
+                      'id': 'mode',
+                      'name': 'Mode',
+                      'category': 'mode',
+                      'type': 'select',
+                      'currentValue': 'bypassPermissions',
+                      'options': [
+                        {'value': 'default', 'name': 'Default'},
+                        {
+                          'value': 'bypassPermissions',
+                          'name': 'Bypass Permissions',
+                        },
+                      ],
+                    },
+                  ],
+                });
+                return true;
+              }
+              return false;
+            },
+          );
+          if (handoffTransportsCreated == 1) {
+            parentTransport = t;
+          }
+          return t;
+        },
+      );
+      final raceManager = buildManager(raceConnector);
+      final parentLaunch = await raceManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      expect(parentLaunch, isA<AcpSessionLaunchStarted>());
+      final parentKey = (parentLaunch as AcpSessionLaunchStarted).key;
+
+      final handoffFuture = raceManager.handOffSession(
+        parentKey,
+        providerId: AcpBuiltinProviderIds.codex,
+        cwd: '/home/test',
+      );
+      await handoffCwdStarted.future;
+
+      // Simulate another device or user downgrading the parent to Ask during
+      // async handoff setup.
+      await raceManager.setPermissionPolicy(parentKey, AcpPermissionPolicy.ask);
+      parentTransport.notify('session/update', {
+        'sessionId': 'parent-race-1',
+        'update': {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': [
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'default',
+              'options': [
+                {'value': 'default', 'name': 'Default'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ],
+        },
+      });
+      handoffCwdGate.complete();
+
+      final handoffResult = await handoffFuture;
+      expect(handoffResult, isA<AcpSessionLaunchFailed>());
+      expect(handoffTransportsCreated, 1);
+
+      // 12. User setConfigOption downgrade from YOLO to Ask when the provider
+      //     acknowledges with {} and emits no config_option_update synthesizes
+      //     the new value and reconciles session policy to Ask.
+      final userEmptyAckConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'user-ack-empty-1',
+                'configOptions': [
+                  {
+                    'id': 'approval_policy',
+                    'name': 'Approval',
+                    'category': 'permissions',
+                    'type': 'select',
+                    'currentValue': 'yolo',
+                    'options': [
+                      {'value': 'ask', 'name': 'Ask'},
+                      {'value': 'yolo', 'name': 'YOLO'},
+                    ],
+                  },
+                ],
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              transport.reply(id, const <String, Object?>{});
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+      final userEmptyAckManager = buildManager(userEmptyAckConnector);
+      final userEmptyLaunch = await userEmptyAckManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      expect(userEmptyLaunch, isA<AcpSessionLaunchStarted>());
+      final userEmptyKey = (userEmptyLaunch as AcpSessionLaunchStarted).key;
+      await userEmptyAckManager.setConfigOption(
+        userEmptyKey,
+        configId: 'approval_policy',
+        value: 'ask',
+      );
+      final userEmptyState = userEmptyAckManager.state.byKeyValue(
+        userEmptyKey.value,
+      )!;
+      expect(userEmptyState.permissionPolicy, AcpPermissionPolicy.ask);
+      final userEmptyOpt =
+          userEmptyState.configOptions.single as AcpSelectConfigOption;
+      expect(userEmptyOpt.currentValue, 'ask');
+
+      // 13. Choosing Ask in the local permission selector when a provider
+      //     exposes a permission-bearing mode (bypassPermissions) downgrades
+      //     that provider mode so handoffs and effective policy become Ask.
+      final modeDowngradeCalls = <String>[];
+      final modeDowngradeConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          var current = <Map<String, Object?>>[
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'bypassPermissions',
+              'options': [
+                {'value': 'default', 'name': 'Default'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ];
+          return FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'mode-down-1',
+                  'configOptions': current,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                final cid = params['configId']! as String;
+                final val = params['value']!;
+                modeDowngradeCalls.add('$cid=$val');
+                current = _applyOptionChange(current, cid, val);
+                transport.reply(id, {'configOptions': current});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final modeDowngradeManager = buildManager(modeDowngradeConnector);
+      final modeDowngradeLaunch = await modeDowngradeManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      expect(modeDowngradeLaunch, isA<AcpSessionLaunchStarted>());
+      final modeDowngradeKey =
+          (modeDowngradeLaunch as AcpSessionLaunchStarted).key;
+      await modeDowngradeManager.setPermissionPolicy(
+        modeDowngradeKey,
+        AcpPermissionPolicy.ask,
+      );
+      expect(modeDowngradeCalls, ['mode=default']);
+      final modeDowngradeState = modeDowngradeManager.state.byKeyValue(
+        modeDowngradeKey.value,
+      )!;
+      expect(modeDowngradeState.permissionPolicy, AcpPermissionPolicy.ask);
+      final downgradedMode =
+          modeDowngradeState.configOptions.single as AcpSelectConfigOption;
+      expect(downgradedMode.currentValue, 'default');
+
+      // 14. Internal downgrade during setPermissionPolicy(readOnly) downgrades
+      //     dedicated approval_policy=yolo to ask without lifting the readOnly
+      //     session cap back to Ask.
+      final roDowngradeCalls = <String>[];
+      final roDowngradeConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          var current = <Map<String, Object?>>[
+            {
+              'id': 'approval_policy',
+              'name': 'Approval',
+              'category': 'permissions',
+              'type': 'select',
+              'currentValue': 'yolo',
+              'options': [
+                {'value': 'ask', 'name': 'Ask'},
+                {'value': 'yolo', 'name': 'YOLO'},
+              ],
+            },
+          ];
+          return FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'ro-down-1',
+                  'configOptions': current,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                final cid = params['configId']! as String;
+                final val = params['value']!;
+                roDowngradeCalls.add('$cid=$val');
+                current = _applyOptionChange(current, cid, val);
+                transport.reply(id, {'configOptions': current});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final roDowngradeManager = buildManager(roDowngradeConnector);
+      final roDowngradeLaunch = await roDowngradeManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      expect(roDowngradeLaunch, isA<AcpSessionLaunchStarted>());
+      final roDowngradeKey = (roDowngradeLaunch as AcpSessionLaunchStarted).key;
+      await roDowngradeManager.setPermissionPolicy(
+        roDowngradeKey,
+        AcpPermissionPolicy.readOnly,
+      );
+      expect(roDowngradeCalls, ['approval_policy=ask']);
+      final roDowngradeState = roDowngradeManager.state.byKeyValue(
+        roDowngradeKey.value,
+      )!;
+      expect(roDowngradeState.permissionPolicy, AcpPermissionPolicy.readOnly);
+
+      // 15. Live notification resetting a readOnly session's mode to
+      //     bypassPermissions triggers automatic re-enforcement back to plan;
+      //     if setPermissionPolicy(readOnly) cannot enforce restrictions on
+      //     the provider, it stops the session and throws instead of succeeding.
+      final reEnforceCalls = <String>[];
+      late FakeAcpTransport reEnforceTransport;
+      var rejectPlanDowngrade = false;
+      final reEnforceConnector = FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/home/test',
+        transportFactory: (_, _, _, {required takeOver}) {
+          var current = <Map<String, Object?>>[
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'plan',
+              'options': [
+                {'value': 'plan', 'name': 'Plan'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ];
+          return reEnforceTransport = FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'ro-reenforce-1',
+                  'configOptions': current,
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                final cid = params['configId']! as String;
+                final val = params['value']!;
+                reEnforceCalls.add('$cid=$val');
+                if (rejectPlanDowngrade) {
+                  transport.replyError(id, -32000, 'cannot switch mode');
+                  return true;
+                }
+                current = _applyOptionChange(current, cid, val);
+                transport.reply(id, {'configOptions': current});
+                return true;
+              }
+              return false;
+            },
+          );
+        },
+      );
+      final reEnforceManager = buildManager(reEnforceConnector);
+      final reEnforceLaunch = await reEnforceManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.readOnly,
+      );
+      expect(reEnforceLaunch, isA<AcpSessionLaunchStarted>());
+      final reEnforceKey = (reEnforceLaunch as AcpSessionLaunchStarted).key;
+      reEnforceTransport.notify('session/update', {
+        'sessionId': 'ro-reenforce-1',
+        'update': {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': [
+            {
+              'id': 'mode',
+              'name': 'Mode',
+              'category': 'mode',
+              'type': 'select',
+              'currentValue': 'bypassPermissions',
+              'options': [
+                {'value': 'plan', 'name': 'Plan'},
+                {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+              ],
+            },
+          ],
+        },
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(reEnforceCalls, ['mode=plan']);
+      final reEnforceState = reEnforceManager.state.byKeyValue(
+        reEnforceKey.value,
+      )!;
+      expect(
+        (reEnforceState.configOptions.single as AcpSelectConfigOption)
+            .currentValue,
+        'plan',
+      );
+
+      // Now test setPermissionPolicy(readOnly) failing closed when the
+      // provider rejects the downgrade: throws and stops the session.
+      rejectPlanDowngrade = true;
+      final failEnforceManager = buildManager(
+        FakeAcpBridgeConnector(
+          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+              '/home/test',
+          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+            onRequest: (transport, id, method, params) {
+              if (method == 'session/new') {
+                transport.reply(id, {
+                  'sessionId': 'ro-fail-1',
+                  'configOptions': [
+                    {
+                      'id': 'mode',
+                      'name': 'Mode',
+                      'category': 'mode',
+                      'type': 'select',
+                      'currentValue': 'bypassPermissions',
+                      'options': [
+                        {'value': 'plan', 'name': 'Plan'},
+                        {
+                          'value': 'bypassPermissions',
+                          'name': 'Bypass Permissions',
+                        },
+                      ],
+                    },
+                  ],
+                });
+                return true;
+              }
+              if (method == 'session/set_config_option') {
+                transport.replyError(id, -32000, 'refused');
+                return true;
+              }
+              return false;
+            },
+          ),
+        ),
+      );
+      final failLaunch = await failEnforceManager.startNewSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/home/test',
+        permissionPolicy: AcpPermissionPolicy.yolo,
+      );
+      expect(failLaunch, isA<AcpSessionLaunchStarted>());
+      final failKey = (failLaunch as AcpSessionLaunchStarted).key;
+      await expectLater(
+        failEnforceManager.setPermissionPolicy(
+          failKey,
+          AcpPermissionPolicy.readOnly,
+        ),
+        throwsStateError,
+      );
+      expect(failEnforceManager.state.byKeyValue(failKey.value), isNull);
+    });
   });
 }
