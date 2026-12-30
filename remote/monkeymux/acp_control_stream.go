@@ -293,7 +293,7 @@ func (s *acpControlStream) close() bool {
 	s.input = nil
 	s.inputBytes = 0
 	s.pace.stopTimerLocked()
-	s.pace.pending = nil
+	s.pace.emptyLocked()
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	if conn != nil {

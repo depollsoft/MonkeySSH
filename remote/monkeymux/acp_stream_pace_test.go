@@ -3,15 +3,21 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"math/rand/v2"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 const (
 	testAcpChunkLine      = `{"version":1,"type":"output","bridgeId":"b","sequence":4,"data":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}}` + "\n"
+	testAcpToolLine       = `{"version":1,"type":"output","data":{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call"}}}}` + "\n"
+	testAcpEndLine        = `{"version":1,"type":"output","data":{"id":3,"result":{"stopReason":"end_turn"}}}` + "\n"
 	testAcpPermissionLine = `{"version":1,"type":"output","bridgeId":"b","sequence":5,"data":{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s"}}}` + "\n"
 )
 
@@ -78,44 +84,296 @@ func TestAcpLineOfAPrompt(t *testing.T) {
 // What an agent does for a prompt comes with the end of the prompt, however
 // long that takes. What it does by itself comes at the shorter pace.
 func TestAcpStreamPaceHoldsAPromptUntilItEnds(t *testing.T) {
-	var running atomic.Bool
-	running.Store(true)
-	original := acpControlStreamPrompts
-	acpControlStreamPrompts = func(string) []string {
-		if !running.Load() {
-			return nil
-		}
-		return []string{acpPushSessionIDRef("s")}
-	}
-	t.Cleanup(func() { acpControlStreamPrompts = original })
-	h := newAcpStreamTestHarness(t)
-	const pace = 30 * time.Millisecond
-	h.write(controlMessage{Type: "acp_stream_pace", PaceMs: int(pace / time.Millisecond), PromptPaceMs: 60_000})
-	bridge := h.open("s1")
-	h.fromBridge(bridge, testAcpChunkLine)
-	if response := h.read(); response.Data != testAcpChunkLine {
-		t.Fatalf("first update = %#v", response)
-	}
-	h.waitForPrompts("s1")
-	const (
-		tool = `{"version":1,"type":"output","data":{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call"}}}}` + "\n"
-		end  = `{"version":1,"type":"output","data":{"id":3,"result":{"stopReason":"end_turn"}}}` + "\n"
-	)
-	h.fromBridge(bridge, testAcpChunkLine)
-	h.fromBridge(bridge, tool)
-	time.Sleep(4 * pace)
-	running.Store(false)
-	h.fromBridge(bridge, testAcpChunkLine)
-	h.fromBridge(bridge, end)
-	if response := h.read(); response.Data != testAcpChunkLine+tool+testAcpChunkLine+end {
-		t.Fatalf("frame = %#v, want all of the prompt with its end", response)
-	}
-
-	for range 2 {
+	synctest.Test(t, func(t *testing.T) {
+		running := stubAcpPrompts(t, "s")
+		h := newAcpStreamTestHarness(t)
+		h.write(controlMessage{Type: "acp_stream_pace", PaceMs: 10_000, PromptPaceMs: 120_000})
+		bridge := h.open("s1")
 		h.fromBridge(bridge, testAcpChunkLine)
 		if response := h.read(); response.Data != testAcpChunkLine {
-			t.Fatalf("frame after the prompt = %#v, want an update", response)
+			t.Fatalf("first update = %#v", response)
 		}
+		time.Sleep(2 * promptsAnswerTime)
+		// The clock of the test starts at a shared moment, so nothing is due
+		// before the end of the second minute.
+		h.fromBridge(bridge, testAcpChunkLine)
+		h.fromBridge(bridge, testAcpToolLine)
+		time.Sleep(100 * time.Second)
+		running.Store(nil)
+		h.fromBridge(bridge, testAcpChunkLine)
+		h.fromBridge(bridge, testAcpEndLine)
+		held := strings.NewReplacer("\n{", "\n"+`{"heldMs":100000,`).Replace("\n" + testAcpChunkLine + testAcpToolLine)[1:]
+		if response := h.read(); response.Data != held+testAcpChunkLine+testAcpEndLine {
+			t.Fatalf("frame = %#v, want all of the prompt with its end", response)
+		}
+
+		wantIn := func(when string, wait time.Duration) {
+			t.Helper()
+			sent := time.Now()
+			_ = h.client.SetReadDeadline(sent.Add(time.Hour))
+			var response controlResponse
+			if err := h.decoder.Decode(&response); err != nil || !strings.HasSuffix(response.Data, testAcpChunkLine[1:]) || time.Since(sent) != wait {
+				t.Fatalf("%s the frame %#v came after %v, want an update after %v (%v)", when, response, time.Since(sent), wait, err)
+			}
+		}
+		for range 2 {
+			h.fromBridge(bridge, testAcpChunkLine)
+			wantIn("after the prompt", 10*time.Second)
+		}
+
+		// The answer to a question from before the end does not count.
+		synctest.Wait() // for the question that came with the last update
+		running.Store(&[]string{acpPushSessionIDRef("s")})
+		time.Sleep(time.Minute)
+		h.fromBridge(bridge, testAcpChunkLine)
+		wantIn("after a quiet minute", 0)
+		h.fromBridge(bridge, testAcpEndLine)
+		if response := h.read(); response.Data != testAcpEndLine {
+			t.Fatalf("frame = %#v, want the end", response)
+		}
+		time.Sleep(2 * promptsAnswerTime)
+		h.fromBridge(bridge, testAcpChunkLine)
+		wantIn("after the next end", 10*time.Second-2*promptsAnswerTime)
+	})
+}
+
+const promptsAnswerTime = time.Second
+
+// stubAcpPrompts makes the bridge say that session works on a prompt, until
+// the test stores something else. It takes its time to say so.
+func stubAcpPrompts(t *testing.T, session string) *atomic.Pointer[[]string] {
+	var refs atomic.Pointer[[]string]
+	refs.Store(&[]string{acpPushSessionIDRef(session)})
+	original := acpControlStreamPrompts
+	acpControlStreamPrompts = func(string) []string {
+		list := refs.Load()
+		time.Sleep(promptsAnswerTime)
+		if list == nil {
+			return nil
+		}
+		return *list
+	}
+	t.Cleanup(func() {
+		// For the last answer.
+		time.Sleep(2 * promptsAnswerTime)
+		synctest.Wait()
+		acpControlStreamPrompts = original
+	})
+	return &refs
+}
+
+// A stream can end while lines have waited for so long that they are to say so.
+func TestAcpStreamPaceEndsWithLinesThatWaited(t *testing.T) {
+	for name, end := range map[string]func(h *acpStreamTestHarness, bridge net.Conn){
+		"the client closes the stream": func(h *acpStreamTestHarness, _ net.Conn) {
+			h.write(controlMessage{Type: "acp_stream_close", Stream: "s1"})
+		},
+		"the control connection ends": func(h *acpStreamTestHarness, _ net.Conn) {
+			_ = h.client.Close()
+		},
+		"the bridge ends": func(h *acpStreamTestHarness, bridge net.Conn) {
+			_ = bridge.Close()
+			want := `{"heldMs":5000,` + testAcpChunkLine[1:]
+			if response := h.read(); response.Data != want {
+				h.t.Errorf("last frame = %#v, want the update", response)
+			}
+			if response := h.read(); response.Type != "acp_stream_closed" {
+				h.t.Errorf("frame after the last = %#v", response)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stubAcpPrompts(t, "s")
+				h := newAcpStreamTestHarness(t)
+				h.write(controlMessage{Type: "acp_stream_pace", PaceMs: 10_000, PromptPaceMs: 120_000})
+				bridge := h.open("s1")
+				h.fromBridge(bridge, testAcpChunkLine)
+				h.read()
+				time.Sleep(2 * promptsAnswerTime)
+				h.fromBridge(bridge, testAcpChunkLine)
+				time.Sleep(5 * time.Second)
+				end(h, bridge)
+				synctest.Wait()
+				if !waitAcpStreamBridgeClosed(bridge) {
+					t.Error("the stream still reads from the bridge")
+				}
+				time.Sleep(3 * time.Minute)
+			})
+		})
+	}
+
+	// Output that was read before the close and is relayed after it.
+	s := &acpControlStream{client: &controlClient{}}
+	s.cond = sync.NewCond(&s.mu)
+	s.pace.interval, s.pace.promptInterval, s.pace.lastSentAt = time.Minute, 2*time.Minute, time.Now()
+	s.relayOutput([]byte(strings.Repeat(testAcpChunkLine, 2)))
+	s.close()
+	s.relayOutput([]byte(testAcpChunkLine))
+	if s.pace.pending != nil || s.pace.timer != nil {
+		t.Errorf("a closed stream keeps %d bytes", len(s.pace.pending))
+	}
+}
+
+// Every byte arrives once and in order, whatever happens to the pace, and
+// nothing later than it may.
+func TestAcpStreamPaceRandom(t *testing.T) {
+	for seed := range uint64(acpStreamPaceRandomRounds) {
+		synctest.Test(t, func(t *testing.T) {
+			t.Helper()
+			acpStreamPaceRandomRound(t, seed)
+		})
+		if t.Failed() {
+			t.Fatalf("seed %d", seed)
+		}
+	}
+}
+
+const acpStreamPaceRandomRounds = 40
+
+func acpStreamPaceRandomRound(t *testing.T, seed uint64) {
+	random := rand.New(rand.NewPCG(seed, 0))
+	refs := stubAcpPrompts(t, "s")
+	h := newAcpStreamTestHarness(t)
+	bridge := h.open("s1")
+
+	// The client reads all the time. Its acknowledgements can be so late that
+	// the stream runs out of credit.
+	type frame struct {
+		data string
+		at   time.Time
+	}
+	var frames []frame
+	acks, acked, read := make(chan int, 1<<16), make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		_ = h.client.Close()
+		<-read
+		<-acked
+	})
+	go func() {
+		defer close(acked)
+		random := rand.New(rand.NewPCG(seed, 1))
+		for bytes := range acks {
+			if random.IntN(20) == 0 {
+				time.Sleep(time.Duration(random.Int64N(int64(10 * time.Minute))))
+			}
+			_ = json.NewEncoder(h.client).Encode(controlMessage{Type: "acp_stream_ack", Stream: "s1", Bytes: bytes})
+		}
+	}()
+	_ = h.client.SetReadDeadline(time.Time{})
+	_ = h.client.SetWriteDeadline(time.Time{})
+	go func() {
+		defer close(read)
+		defer close(acks)
+		for {
+			var response controlResponse
+			if h.decoder.Decode(&response) != nil || response.Type == "acp_stream_closed" {
+				return
+			}
+			if response.Type == "acp_stream_data" {
+				frames = append(frames, frame{response.Data, time.Now()})
+				acks <- response.Bytes
+			}
+		}
+	}()
+	send := func(message controlMessage) { _ = json.NewEncoder(h.client).Encode(message) }
+
+	type line struct {
+		text string
+		at   time.Time
+		wait time.Duration // at most
+	}
+	var lines []line
+	text := testAcpChunkLine
+	for range 150 {
+		switch random.IntN(12) {
+		case 0:
+			send(controlMessage{Type: "acp_stream_pace", PaceMs: []int{0, 10_000, 10_000}[random.IntN(3)], PromptPaceMs: []int{0, 120_000, 120_000}[random.IntN(3)]})
+		case 1:
+			refs.Store([]*[]string{nil, {acpPushSessionIDRef("s")}}[random.IntN(2)])
+		case 2, 3, 4:
+			time.Sleep(time.Duration(random.Int64N(int64(50 * time.Second))))
+		default:
+			wait := 2 * time.Minute
+			switch random.IntN(8) {
+			case 0:
+				text, wait = testAcpEndLine, 0
+			case 1:
+				text, wait = testAcpPermissionLine, 0
+			case 2:
+				text = testAcpToolLine
+			case 3:
+				text = strings.Replace(testAcpChunkLine, "hi", strings.Repeat("日本語🙂", random.IntN(12_000)), 1)
+			default:
+				text = strings.Replace(testAcpChunkLine, "hi", strings.Repeat("x", random.IntN(3_000)), 1)
+			}
+			if random.IntN(3) == 0 {
+				// A session that never has a prompt.
+				text, wait = strings.ReplaceAll(text, `"sessionId":"s"`, `"sessionId":"t"`), min(wait, 10*time.Second)
+			}
+			for rest := text; rest != ""; {
+				cut := len(rest)
+				if random.IntN(3) == 0 {
+					cut = 1 + random.IntN(len(rest))
+				}
+				if _, err := bridge.Write([]byte(rest[:cut])); err != nil {
+					t.Fatal(err)
+				}
+				if rest = rest[cut:]; rest != "" && random.IntN(4) == 0 {
+					time.Sleep(time.Duration(random.Int64N(int64(20 * time.Second))))
+				}
+			}
+			synctest.Wait()
+			lines = append(lines, line{text, time.Now(), wait})
+		}
+	}
+	whole := false
+	switch random.IntN(4) {
+	case 0:
+		send(controlMessage{Type: "acp_stream_close", Stream: "s1"})
+		synctest.Wait()
+		_ = h.client.Close()
+	case 1:
+		_ = h.client.Close()
+	default:
+		whole = true
+		_ = bridge.Close()
+	}
+	<-read
+
+	received := 0
+	var arrived strings.Builder
+	for _, frame := range frames {
+		arrived.WriteString(frame.data)
+		for {
+			got, rest, complete := strings.Cut(arrived.String(), "\n")
+			if !complete {
+				break
+			}
+			arrived.Reset()
+			arrived.WriteString(rest)
+			if received == len(lines) {
+				t.Fatalf("line %d was never sent: %.200s", received, got)
+			}
+			want := lines[received]
+			waited := frame.at.Sub(want.at)
+			if after, held := strings.CutPrefix(got, `{"heldMs":`); held {
+				ms, after, _ := strings.Cut(after, ",")
+				if got = "{" + after; ms != strconv.FormatInt(waited.Milliseconds(), 10) || waited < time.Second {
+					t.Errorf("line %d says it waited %s ms, not %v", received, ms, waited)
+				}
+			}
+			if got+"\n" != want.text {
+				t.Fatalf("line %d arrived as %.200s, want %.200s", received, got, want.text)
+			}
+			if waited < 0 || waited > want.wait {
+				t.Errorf("line %d arrived after %v: %.200s", received, waited, got)
+			}
+			received++
+		}
+	}
+	if whole && (received != len(lines) || arrived.Len() != 0) {
+		t.Errorf("%d of %d lines arrived, and %d bytes more", received, len(lines), arrived.Len())
 	}
 }
 
@@ -187,27 +445,6 @@ func TestAcpStreamPaceSaysHowLongALineWaited(t *testing.T) {
 			t.Errorf("with a pace of %v for prompts the batch is\n%s, want\n%s", promptPace, got, want)
 		}
 	}
-}
-
-// waitForPrompts returns once the bridge's answer about stream arrived.
-func (h *acpStreamTestHarness) waitForPrompts(stream string) {
-	h.t.Helper()
-	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		h.server.mu.Lock()
-		for client := range h.server.controls {
-			if s := client.acpControlStream(stream); s != nil {
-				s.mu.Lock()
-				known := len(s.pace.prompted) > 0
-				s.mu.Unlock()
-				if known {
-					h.server.mu.Unlock()
-					return
-				}
-			}
-		}
-		h.server.mu.Unlock()
-	}
-	h.t.Fatal("the bridge was not asked for its prompts")
 }
 
 func (h *acpStreamTestHarness) openPaced(stream string, pace time.Duration) net.Conn {

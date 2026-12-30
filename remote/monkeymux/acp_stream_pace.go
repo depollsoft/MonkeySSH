@@ -152,7 +152,7 @@ func (p *acpStreamPace) waitLocked(now time.Time) time.Duration {
 // as how long a tool ran, so every line says for how long it waited.
 func (p *acpStreamPace) takeLocked(now time.Time) []byte {
 	pending, held := p.pending, p.held
-	p.pending, p.held, p.checked = nil, nil, 0
+	p.emptyLocked()
 	if len(held) == 0 || now.Sub(held[0].since) < acpHeldLineMinAge {
 		return pending
 	}
@@ -165,6 +165,11 @@ func (p *acpStreamPace) takeLocked(now time.Time) []byte {
 		}
 	}
 	return append(out, pending[sent:]...)
+}
+
+// emptyLocked forgets the pending output and what is known about it.
+func (p *acpStreamPace) emptyLocked() {
+	p.pending, p.held, p.checked = nil, nil, 0
 }
 
 func (p *acpStreamPace) forgetPrompts() {
@@ -182,6 +187,10 @@ func (p *acpStreamPace) stopTimerLocked() {
 // relayOutput sends bridge output to the client, now or with the next batch.
 func (s *acpControlStream) relayOutput(data []byte) {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.unacked += len(data)
 	s.pace.pending = append(s.pace.pending, data...)
 	wait := s.pace.waitLocked(time.Now())
@@ -203,12 +212,12 @@ func (s *acpControlStream) flushOutput() {
 	defer s.sendMu.Unlock()
 	s.mu.Lock()
 	s.pace.stopTimerLocked()
-	now, read := time.Now(), len(s.pace.pending)
-	pending := s.pace.takeLocked(now)
-	if s.closed || len(pending) == 0 {
+	if s.closed || len(s.pace.pending) == 0 {
 		s.mu.Unlock()
 		return
 	}
+	now, read := time.Now(), len(s.pace.pending)
+	pending := s.pace.takeLocked(now)
 	s.unacked += len(pending) - read
 	s.pace.midLine = pending[len(pending)-1] != '\n'
 	s.pace.lastSentAt = now
