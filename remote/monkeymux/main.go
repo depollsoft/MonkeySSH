@@ -11425,12 +11425,18 @@ func (s *muxServer) snapshotsLocked() []windowSnapshot {
 	return windows
 }
 
+// addWrittenBytesLocked completes what snapshotsLocked just returned.
 func (s *muxServer) addWrittenBytesLocked(snapshots []windowSnapshot) {
-	for i := range snapshots {
-		if window := s.windowByIDLocked(snapshots[i].ID); window != nil && window.screen != nil {
-			written := window.screen.Written()
-			snapshots[i].WrittenBytes = &written
+	next := 0
+	for _, window := range s.windows {
+		if window.closed {
+			continue
 		}
+		if window.screen != nil {
+			written := window.screen.Written()
+			snapshots[next].WrittenBytes = &written
+		}
+		next++
 	}
 }
 
