@@ -1366,6 +1366,17 @@ class SSHClient {
   Future<void> ping() async {
     await _authenticated.future;
     await _sendGlobalRequest(SSH_Message_Global_Request.keepAlive());
+    _answersPings = true;
+  }
+
+  /// Whether the server has answered a [ping] on this connection. Every server
+  /// should, but only one that did can be asked whether the link still works.
+  bool get answersPings => _answersPings;
+  var _answersPings = false;
+
+  /// Finds out [answersPings] with one [ping], unless it is known.
+  void learnAnswersPings() {
+    if (!_answersPings) _sharedKeepAlivePing();
   }
 
   /// Shutdown the entire SSH connection. Sessions and channels will also be

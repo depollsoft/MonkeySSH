@@ -12,6 +12,7 @@ import 'host_key_verification_cases.dart';
 import 'kitty_clipboard_protocol_cases.dart';
 import 'monetization_service_cases.dart';
 import 'monkeymux_acp_writer_lease_cases.dart';
+import 'monkeymux_control_pause_cases.dart';
 import 'performance_diagnostics_service_cases.dart';
 import 'socks_browser_proxy_service_cases.dart';
 import 'socks_browser_store_service_cases.dart';
@@ -32,6 +33,7 @@ void main() {
   registerDomainServicesKittyClipboardProtocolTests();
   registerDomainServicesMonetizationServiceTests();
   registerDomainServicesMonkeymuxAcpWriterLeaseTests();
+  registerDomainServicesMonkeymuxControlPauseTests();
   registerDomainServicesPerformanceDiagnosticsServiceTests();
   registerDomainServicesSocksBrowserProxyServiceTests();
   registerDomainServicesSocksBrowserStoreServiceTests();

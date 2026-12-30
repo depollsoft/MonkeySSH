@@ -46,6 +46,14 @@ typedef _MonkeyMuxAgentSessionMetadata = ({
 
 const _oneShotControlResponseTimeout = Duration(seconds: 10);
 const _oneShotRunCommandResponseTimeout = Duration(seconds: 25);
+
+/// How long a command that got no answer in time waits for the SSH server to
+/// answer a ping. Only the last bound for a link that stands still: a
+/// connection that is lost ends its commands itself.
+const _silentServerLimit = Duration(seconds: 45);
+
+/// How much later than the SSH server's answer the helper's may come.
+const _answerAfterServerGrace = Duration(seconds: 2);
 const _monkeyMuxSessionStdinCloseTimeout = Duration(milliseconds: 250);
 
 /// Last-resort deadline for a shared window-list query.
@@ -5359,6 +5367,7 @@ class _MonkeyMuxWindowChangeObserver {
       );
       _controlOpenedAt = clock.now();
       _drainCommands();
+      _learnWhetherServerAnswers();
       DiagnosticsLogService.instance.info(
         'monkeymux.watch',
         'started',
@@ -5526,9 +5535,51 @@ class _MonkeyMuxWindowChangeObserver {
     }
   }
 
+  void _learnWhetherServerAnswers() {
+    try {
+      session.client.learnAnswersPings();
+    } on Object {
+      // Then commands keep their plain limit.
+    }
+  }
+
+  /// Gives a [request] that is out of time a last chance: the SSH server is
+  /// asked for an answer too.
+  ///
+  /// The host carries out what was sent, however late it arrives. Giving up
+  /// because the link stands still, or because other output goes first, would
+  /// call failed what happens a moment later, and end every chat on this
+  /// channel. The server answers a ping behind all it had to send before, so
+  /// only a helper that is still silent after that hangs. Nothing is sent
+  /// twice.
+  ///
+  /// Returns false when the server is not known to answer.
+  bool _askServer(_MonkeyMuxControlRequest request) {
+    final Future<void> answer;
+    try {
+      final client = session.client;
+      if (client.isClosed || !client.answersPings) return false;
+      answer = client.ping();
+    } on Object {
+      return false;
+    }
+    void giveUp() => _handleRequestTimeout(request);
+    request
+      ..askedServer = true
+      ..extendTimeout(_silentServerLimit, giveUp);
+    answer.then<void>(
+      (_) => request.extendTimeout(_answerAfterServerGrace, giveUp),
+      onError: (Object _) {
+        // The connection ended, and this channel's commands with it.
+      },
+    );
+    return true;
+  }
+
   void _handleRequestTimeout(_MonkeyMuxControlRequest request) {
     if (request.isCompleted) return;
     final sent = _pendingCommands.containsKey(request.id);
+    if (sent && !request.askedServer && _askServer(request)) return;
     final armedAt = request.armedAt;
     final lastLineAt = _lastLineAt;
     final channelSilent =
@@ -5553,6 +5604,7 @@ class _MonkeyMuxWindowChangeObserver {
         'windowLaunch': requestType == 'create_window',
         'queuedBehindLaunch': request.queuedBehindLaunch,
         'channelSilent': channelSilent,
+        'askedServer': request.askedServer,
         'recycle': recycle,
       },
     );
@@ -5914,6 +5966,9 @@ class _MonkeyMuxControlRequest {
   Timer? _timeoutTimer;
   bool queuedBehindLaunch = false;
 
+  /// Whether this request ran out of time and waits for the SSH server.
+  bool askedServer = false;
+
   /// When the response deadline was armed; lines received after this point
   /// prove the channel is alive even if this request never completes.
   DateTime? armedAt;
@@ -5938,8 +5993,14 @@ class _MonkeyMuxControlRequest {
   /// actually written to the control channel after channel open finishes).
   void rescheduleTimeout(Duration timeout, void Function() onTimeout) {
     if (_completer.isCompleted) return;
-    _timeoutTimer?.cancel();
     armedAt = DateTime.now();
+    extendTimeout(timeout, onTimeout);
+  }
+
+  /// Moves the deadline on, still counting the silence from [armedAt].
+  void extendTimeout(Duration timeout, void Function() onTimeout) {
+    if (_completer.isCompleted) return;
+    _timeoutTimer?.cancel();
     _timeoutTimer = Timer(timeout, onTimeout);
   }
 
