@@ -696,6 +696,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
+  /// The client for a new action: the old one if no new one can be opened.
+  Future<SftpClient> _sftpForAction() async {
+    final (sftp, session) = (_sftp!, _session);
+    if (!sftp.isGivenUp || session == null) return sftp;
+    try {
+      return _sftp = await _openSftpClient(session);
+    } on Object {
+      return sftp;
+    }
+  }
+
   void _handleConnectFailure(
     Object error,
     SftpClient? pendingSftp,
@@ -839,7 +850,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required bool showRefreshProgress,
   }) async {
     final sftp = _sftp;
-    if (sftp == null || (_session?.isSftpClientRetired(sftp) ?? false)) {
+    if (sftp == null || sftp.isGivenUp) {
       return _reconnectSftpAndLoadDirectory(
         path,
         request: request,
@@ -864,7 +875,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     try {
       final items = await listSftpDirectoryWithProgressTimeout(
-        _sftp!,
+        sftp,
         path,
         stillWanted: () => mounted && request == _directoryRequest,
       );
@@ -904,6 +915,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         return false;
       }
       if (rethrowTimeout && e is TimeoutException) {
+        _session?.discardSftpClient(sftp, timedOut: true);
         rethrow;
       }
       return _handleLoadDirectoryFailure(
@@ -930,14 +942,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (!mounted || request != _directoryRequest) {
       return false;
     }
-    final timedOut = error is TimeoutException;
-    if (!allowReconnect && _shouldReconnectSftpAfterDirectoryError(error)) {
-      _session?.discardSftpClient(_sftp, timedOut: timedOut);
-    } else if (_shouldReconnectSftpAfterDirectoryError(error)) {
+    if (_shouldReconnectSftpAfterDirectoryError(error)) {
+      _session?.discardSftpClient(_sftp, timedOut: error is TimeoutException);
+    }
+    if (allowReconnect && _shouldReconnectSftpAfterDirectoryError(error)) {
       final reconnected = await _reconnectSftpAndLoadDirectory(
         path,
         request: request,
-        timedOut: timedOut,
         nextHistory: nextHistory,
         showError: showError,
         showRefreshProgress: showRefreshProgress,
@@ -980,7 +991,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   Future<bool> _reconnectSftpAndLoadDirectory(
     String path, {
     required int request,
-    bool timedOut = false,
     bool Function()? stillWanted,
     List<String>? nextHistory,
     bool showError = true,
@@ -1005,9 +1015,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       'reconnect_start',
       fields: {'connectionId': connectionId},
     );
-    if (_sftp != null) {
-      session.discardSftpClient(_sftp, timedOut: timedOut);
-    }
     // Rebuild, so Upload and New folder go while no client is open.
     setState(() => _sftp = null);
 
@@ -2745,7 +2752,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     final remotePath = joinRemotePath(_currentPath, name.trim());
     try {
-      await _sftp!.mkdir(remotePath);
+      await (await _sftpForAction()).mkdir(remotePath);
       await _loadDirectory(_currentPath);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2778,9 +2785,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       ),
     );
 
-    final sftp = _sftp;
-    if (newName != null && newName != file.filename && sftp != null) {
+    if (newName != null && newName != file.filename && _sftp != null) {
       try {
+        final sftp = await _sftpForAction();
         if (!await _renameWithoutReplacing(sftp, file.filename, newName)) {
           _showMessage('"$newName" already exists here');
           return;
@@ -2860,11 +2867,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (confirmed && _sftp != null) {
       try {
         final path = joinRemotePath(_currentPath, file.filename);
-        if (file.attr.isDirectory) {
-          await _sftp!.rmdir(path);
-        } else {
-          await _sftp!.remove(path);
-        }
+        final sftp = await _sftpForAction();
+        await (file.attr.isDirectory ? sftp.rmdir(path) : sftp.remove(path));
         await _loadDirectory(_currentPath);
         _showMessage('Deleted "${file.filename}"');
       } on Object catch (e) {
@@ -3446,7 +3450,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (!mounted || _sftp == null) {
       return;
     }
-    final sftp = _sftp!;
+    final sftp = await _sftpForAction();
+    if (!mounted) return;
     unawaited(
       telemetryService.logSftpTransferStarted(
         direction: 'upload',

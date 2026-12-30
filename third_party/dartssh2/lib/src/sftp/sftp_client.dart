@@ -651,6 +651,7 @@ class SftpClient {
 
   void _handleData(SSHChannelData data) {
     if (_terminalState.isTerminated) return;
+    _silence.reset();
     try {
       _buffer.add(data.bytes);
       _handlePackets();
@@ -677,7 +678,6 @@ class SftpClient {
       final packet = _buffer.consume(lengthHeader + length);
       final payload = Uint8List.sublistView(packet, lengthHeader);
       _handlePacket(payload);
-      _silence.reset();
       _idle = _replyWaiters.isEmpty;
     }
   }

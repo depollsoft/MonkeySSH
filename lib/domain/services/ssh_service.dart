@@ -4801,6 +4801,14 @@ String _sshEndpointKey(SshConnectionConfig config) {
 /// the window it paints (`remote/monkeymux` `monkeyMuxReplayWindowOSC`).
 const monkeyMuxReplayWindowOsc = '7502';
 
+final _givenUpSftpClients = Expando<bool>();
+
+/// Tells holders of a shared client when to ask [SshSession.sftp] again.
+extension SharedSftpClient on SftpClient {
+  /// Whether it is closed, or only there for transfers that already use it.
+  bool get isGivenUp => isClosed || (_givenUpSftpClients[this] ?? false);
+}
+
 /// An active SSH session.
 class SshSession {
   /// Creates a new [SshSession].
@@ -7574,14 +7582,10 @@ class SshSession {
     if (silence == null) {
       _closeSftpClientBestEffort(sftpClient);
     } else {
+      _givenUpSftpClients[sftpClient] = true;
       _closeOnceSilent(sftpClient, silence);
     }
   }
-
-  /// Whether [sftpClient] was discarded and is only there for the transfers
-  /// that already use it.
-  bool isSftpClientRetired(SftpClient sftpClient) =>
-      _retiredSftpClients.containsKey(sftpClient);
 
   void _closeOnceSilent(SftpClient sftpClient, Duration silence) {
     if (silence >= _sftpSilenceLimit) {

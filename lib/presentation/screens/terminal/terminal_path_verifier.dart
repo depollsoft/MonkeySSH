@@ -256,7 +256,7 @@ class TerminalPathVerifier {
 
     final cachedSftp = _terminalPathVerificationSftp;
     if (cachedSftp != null) {
-      if (!session.isSftpClientRetired(cachedSftp)) return cachedSftp;
+      if (!cachedSftp.isGivenUp) return cachedSftp;
       _forgetSftp();
     }
 

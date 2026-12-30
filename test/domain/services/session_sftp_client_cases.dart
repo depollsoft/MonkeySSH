@@ -8,6 +8,7 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_sftp_client_cache.dart';
 import 'package:monkeyssh/presentation/screens/terminal/terminal_path_verifier.dart';
 
 import '../../helpers/mocks.dart';
@@ -212,6 +213,71 @@ void registerDomainServicesSessionSftpClientTests() {
         expect(stuck.lookups, 1);
         expect(terminal.servers.last.lookups, 1);
         expect(stuck.client.isClosed, isFalse);
+      });
+    });
+
+    test('does not go to a client that has been closed meanwhile', () {
+      withTerminal(const Duration(milliseconds: 500), (async, terminal) {
+        terminal.showPath('lib/main.dart');
+        final stuck = terminal.servers.single..hang();
+        terminal.startUpload();
+        async.elapse(const Duration(seconds: 10));
+        terminal.session.discardSftpClient(stuck.client, timedOut: true);
+        async.elapse(const Duration(minutes: 1));
+        expect(stuck.client.isClosed, isTrue);
+
+        terminal.showPath('lib/other.dart');
+        expect(terminal.servers, hasLength(2));
+        expect(terminal.servers.last.lookups, 1);
+      });
+    });
+
+    test('gets the chat a new client too', () {
+      withTerminal(const Duration(milliseconds: 500), (async, terminal) {
+        final chat = AcpSftpClientCache();
+        SftpClient? chatClient() {
+          SftpClient? client;
+          chat
+              .ensure(connectionId: 7, open: terminal.session.sftp)
+              .then((sftp) => client = sftp);
+          async.flushMicrotasks();
+          expect(chat.clientForConnection(7), same(client));
+          return client;
+        }
+
+        final stuck = chatClient();
+        terminal.startUpload();
+        async.elapse(const Duration(seconds: 4));
+        expect(chatClient(), same(stuck));
+        terminal.servers.single.hang();
+        terminal.showPath('lib/main.dart');
+        expect(chat.clientForConnection(7), isNull);
+        final second = chatClient();
+        expect(second, isNot(same(stuck)));
+        expect(second, same(terminal.shared));
+
+        // As when the server ends the channel.
+        second!.close();
+        expect(chat.clientForConnection(7), isNull);
+        expect(chatClient(), isNot(same(second)));
+        expect(terminal.servers, hasLength(3));
+      });
+    });
+
+    test('sees that half an answer is an answer', () {
+      withTerminal(const Duration(milliseconds: 10), (async, terminal) {
+        final client = terminal.shared;
+        terminal.servers.single.timePerByte = const Duration(seconds: 1);
+        SftpFileAttrs? answer;
+        client.stat('/tmp').then((attrs) => answer = attrs);
+        async.elapse(const Duration(milliseconds: 10500));
+        expect(answer, isNull);
+        expect(
+          SftpClient.silenceOf(client),
+          lessThan(const Duration(seconds: 1)),
+        );
+        async.elapse(const Duration(seconds: 20));
+        expect(answer, isNotNull);
       });
     });
 

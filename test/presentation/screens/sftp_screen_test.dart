@@ -1759,6 +1759,93 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    testWidgets('a retry after a stuck first folder opens a new client', (
+      tester,
+    ) async {
+      final sshClient = ClosableMockSshClient();
+      final servers = <OneByOneSftpServer>[];
+      when(sshClient.sftp).thenAnswer((_) async {
+        final server = OneByOneSftpServer()..hangsOnFolders = servers.isEmpty;
+        servers.add(server);
+        return server.client;
+      });
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 11));
+      final failure = find.text(sftpTimeoutMessage('opening the SFTP browser'));
+      expect(failure, findsOneWidget);
+      expect(servers, hasLength(1));
+
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(servers, hasLength(2));
+      expect(failure, findsNothing);
+      expect(find.text('Retry'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    for (final action in ['New folder', 'Upload files']) {
+      testWidgets('$action does not wait for a client that was given up', (
+        tester,
+      ) async {
+        final previous = FilePickerPlatform.instance;
+        FilePickerPlatform.instance = _SftpFilePicker()
+          ..files = [AppPlatformFile(name: 'a.txt', bytes: Uint8List(10))];
+        addTearDown(() => FilePickerPlatform.instance = previous);
+        final sshClient = ClosableMockSshClient();
+        final servers = <OneByOneSftpServer>[];
+        when(sshClient.sftp).thenAnswer((_) async {
+          final server = OneByOneSftpServer();
+          servers.add(server);
+          return server.client;
+        });
+        final session = _sftpSession(sshClient);
+        addTearDown(session.close);
+        await tester.pumpWidget(
+          _buildSftpTestApp(
+            session: session,
+            child: const SftpScreen(hostId: 1, connectionId: 7),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // The terminal finds out that the server is stuck.
+        final stuck = servers.single..hang();
+        stuck.client.stat('/tmp').ignore();
+        await tester.pump(const Duration(seconds: 5));
+        session.discardSftpClient(stuck.client, timedOut: true);
+        final before = stuck.requests;
+
+        await tester.tap(findTooltip('Add to folder'));
+        await tester.pumpAndSettle();
+        // An empty folder offers them as well, behind the sheet.
+        await tester.tap(find.text(action).last);
+        await tester.pumpAndSettle();
+        if (action == 'New folder') {
+          await tester.enterText(_dialogTextField, 'new-folder');
+          await tester.pumpAndSettle();
+          await tester.tap(find.widgetWithText(FilledButton, 'Create'));
+          await tester.pumpAndSettle();
+          expect(
+            find.text(sftpCreatedDirectorySnackBarMessage('/home/new-folder')),
+            findsOneWidget,
+          );
+        }
+        expect(stuck.requests, before);
+        expect(stuck.client.isClosed, isFalse);
+        expect(servers, hasLength(2));
+        expect(servers.last.requests, greaterThan(1));
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
     testWidgets('a refresh during a failing reconnect clears the bar', (
       tester,
     ) async {
@@ -4114,7 +4201,8 @@ void main() {
             await tester.pumpAndSettle();
             expect(find.text(url), findsOneWidget);
             expect(launcher.opened, isEmpty);
-            await tester.tap(find.text(action));
+            // An empty folder offers them as well, behind the sheet.
+            await tester.tap(find.text(action).last);
             await tester.pumpAndSettle();
           }
           expect(launcher.opened, [url]);

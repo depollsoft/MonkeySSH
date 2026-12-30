@@ -37,11 +37,20 @@ class OneByOneSftpServer {
   /// Bytes written so far.
   int written = 0;
 
+  /// Everything asked so far.
+  int requests = 0;
+
   /// Paths looked up so far.
   int lookups = 0;
 
   /// Whether the server never answers when a path is looked up.
   bool forgetsLookups = false;
+
+  /// Whether the server gets stuck when a folder is opened.
+  bool hangsOnFolders = false;
+
+  /// The time that each byte of a reply takes. Null sends replies whole.
+  Duration? timePerByte;
 
   late final SSHChannelController _channel;
   final _received = ChunkBuffer();
@@ -67,6 +76,8 @@ class OneByOneSftpServer {
       if (_received.length < 4 + length) return;
       _received.consume(4);
       final request = Uint8List.fromList(_received.consume(length));
+      requests++;
+      if (hangsOnFolders && request[0] == SftpOpenDirPacket.packetType) hang();
       final now = clock.now();
       if (_free.isBefore(now)) _free = now;
       if (request[0] == SftpWritePacket.packetType) _free = _free.add(pace);
@@ -114,8 +125,15 @@ class OneByOneSftpServer {
     final writer = SSHMessageWriter()
       ..writeUint32(reply.length)
       ..writeBytes(reply);
-    _channel.handleMessage(
-      SSH_Message_Channel_Data(recipientChannel: 1, data: writer.takeBytes()),
-    );
+    final bytes = writer.takeBytes();
+    final timePerByte = this.timePerByte;
+    if (timePerByte == null) return _deliver(bytes);
+    for (final (i, byte) in bytes.indexed) {
+      Timer(timePerByte * i, () => _deliver(Uint8List.fromList([byte])));
+    }
   }
+
+  void _deliver(Uint8List bytes) => _channel.handleMessage(
+    SSH_Message_Channel_Data(recipientChannel: 1, data: bytes),
+  );
 }
