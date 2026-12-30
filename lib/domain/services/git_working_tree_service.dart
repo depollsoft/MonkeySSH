@@ -26,6 +26,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:collection/collection.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -36,12 +37,18 @@ import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 
-/// Most status output read, in bytes. The status section comes first, so a
-/// cap drops line counts before it drops files.
+/// Most status output read, in bytes. Also bounds the line counts, which come
+/// from a command of their own.
 const int kGitStatusMaxBytes = 2 * 1024 * 1024;
 
 /// Most changed paths parsed from one status read.
 const int kGitStatusMaxEntries = 5000;
+
+/// Most lists of changes one connection keeps.
+const int kGitKeptStatusLimit = 8;
+
+/// Most files in all the lists one connection keeps.
+const int kGitKeptStatusMaxFiles = 10000;
 
 /// Most bytes of one file's diff read from the host.
 const int kGitDiffMaxBytes = 512 * 1024;
@@ -124,51 +131,117 @@ String? validateGitBaseRef(String? ref) {
 final _gitBaseRefForbidden = RegExp(r'[\x00-\x20\x7f]');
 final _gitCommitOidPattern = RegExp(r'^[0-9a-fA-F]{40,64}$');
 
+/// What one connection remembers of the work trees read over it: the last
+/// lists of changes in a few directories, and the status reads under way, each
+/// for a directory and the base ref chosen for it.
+///
+/// Held in memory only, and only as long as the connection's [SshSession].
+class GitStatusMemory {
+  final _kept = <String, GitWorkingTreeSnapshot>{};
+  final _loading = <(String, String?), Future<GitWorkingTreeSnapshot>>{};
+
+  void _keep(String directory, GitWorkingTreeSnapshot snapshot) {
+    _kept.remove(directory);
+    if (snapshot.files.isEmpty && snapshot.baseFiles.isEmpty) {
+      return;
+    }
+    _kept[directory] = snapshot;
+    int size(GitWorkingTreeSnapshot kept) =>
+        kept.files.length + kept.baseFiles.length;
+    var files = _kept.values.map(size).sum;
+    while (_kept.length > kGitKeptStatusLimit ||
+        files > kGitKeptStatusMaxFiles) {
+      files -= size(_kept.remove(_kept.keys.first)!);
+    }
+  }
+}
+
 /// Reads git status and per-file diffs through a [GitCommandRunner].
 class GitWorkingTreeService {
-  /// Creates a service that runs commands through [run], and the untracked
-  /// line counts, which nothing waits on, through [backgroundRun] (or [run]).
+  /// Creates a service that runs commands through [run], and the line counts,
+  /// which nothing waits on, through [backgroundRun] (or [run]).
+  /// [stopBackgroundRuns] ends the commands [backgroundRun] still has going.
   GitWorkingTreeService(
     GitCommandRunner run, {
     GitCommandRunner? backgroundRun,
+    void Function()? stopBackgroundRuns,
+    GitStatusMemory? memory,
     String Function()? markerFactory,
     DateTime Function()? clock,
   }) : _run = run,
        _backgroundRun = backgroundRun ?? run,
+       _stopBackgroundRuns = stopBackgroundRuns,
+       _memory = memory ?? GitStatusMemory(),
        _markerFactory = markerFactory ?? _randomMarker,
        _clock = clock ?? DateTime.now;
 
   /// Creates a service that runs scripts over [session]'s exec queue.
   ///
   /// Opening the channel and reading its output share one [kGitCommandTimeout]
-  /// budget. Untracked line counts run at low priority, so they never hold
-  /// both of the connection's exec slots alongside a diff. The in-app App
-  /// Review demo host cannot run scripts, so it gets a canned work tree.
+  /// budget. Line counts run at low priority, so they never hold both of the
+  /// connection's exec slots alongside a diff. The in-app App Review demo host
+  /// cannot run scripts, so it gets a canned work tree.
   factory GitWorkingTreeService.ssh(SshSession session) {
     if (isAppReviewDemoSession(session)) {
       return _AppReviewDemoGitWorkingTreeService();
     }
+    var stop = Completer<void>();
     return GitWorkingTreeService(
       _sshRunner(session, SshExecPriority.normal),
-      backgroundRun: _sshRunner(session, SshExecPriority.low),
+      backgroundRun: (script, {required maxBytes, required timeout}) =>
+          _sshRunner(session, SshExecPriority.low, stop: stop)(
+            script,
+            maxBytes: maxBytes,
+            timeout: timeout,
+          ),
+      stopBackgroundRuns: () {
+        stop.complete();
+        stop = Completer<void>();
+      },
+      memory: _memories[session] ??= GitStatusMemory(),
     );
   }
 
+  static final _memories = Expando<GitStatusMemory>('git-statuses');
+
   final GitCommandRunner _run;
   final GitCommandRunner _backgroundRun;
+  final void Function()? _stopBackgroundRuns;
+  final GitStatusMemory _memory;
   final String Function() _markerFactory;
   final DateTime Function() _clock;
 
+  /// The last status that [loadStatus] read for [directory] over this
+  /// connection, against the base branch it detected, to show while it reads a
+  /// new one. The work tree may have changed since.
+  GitWorkingTreeSnapshot? recentStatus(String directory) =>
+      _memory._kept[directory];
+
   /// Reads the status (and base-branch diff summary) of the work tree that
-  /// contains [directory].
+  /// contains [directory], without line counts: git reads every changed file
+  /// for those, which can take far longer than the lists (see
+  /// [loadTrackedCounts]).
   ///
   /// When [baseRef] is omitted, the host auto-detects the base branch from
   /// git branch metadata, creation reflog, MonkeySSH worktree marker,
   /// non-self upstream, or repository default branch.
+  ///
+  /// A call made while the connection already does the same read shares it.
   Future<GitWorkingTreeSnapshot> loadStatus(
     String directory, {
     String? baseRef,
-  }) async {
+  }) {
+    final key = (directory, baseRef);
+    return _memory._loading[key] ??= _readStatus(directory, baseRef)
+        .whenComplete(() {
+          _memory._loading.remove(key);
+        });
+  }
+
+  Future<GitWorkingTreeSnapshot> _readStatus(
+    String directory,
+    String? baseRef,
+  ) async {
     final marker = _markerFactory();
     final output = await _runOrTimeout(
       buildGitWorkingTreeStatusScript(
@@ -184,6 +257,9 @@ class GitWorkingTreeService {
       outputTruncated: output.truncated,
       refreshedAt: _clock(),
     );
+    if (baseRef == null) {
+      _memory._keep(directory, snapshot);
+    }
     DiagnosticsLogService.instance.info(
       'git_changes',
       'status_loaded',
@@ -198,6 +274,35 @@ class GitWorkingTreeService {
     );
     return snapshot;
   }
+
+  /// Reads the line counts of the tracked files among [files], one of the lists
+  /// in [snapshot], by [GitChangedFile.id]. Files missing from the result have
+  /// no count.
+  Future<Map<String, GitLineCounts>> loadTrackedCounts(
+    GitWorkingTreeSnapshot snapshot,
+    List<GitChangedFile> files,
+  ) async {
+    final marker = _markerFactory();
+    final diffs = gitDiffsToCount(files, baseCommit: snapshot.baseMergeBase);
+    final output = await _runOrTimeout(
+      buildGitTrackedCountsScript(
+        snapshot.repositoryRoot!,
+        marker: marker,
+        diffs: diffs,
+      ),
+      maxBytes: kGitStatusMaxBytes,
+      run: _backgroundRun,
+    );
+    final counts = parseGitTrackedCounts(
+      output.stdout,
+      marker: marker,
+      diffs: diffs,
+    );
+    return {for (final file in files) file.id: ?counts[file.group]?[file.path]};
+  }
+
+  /// Ends the line counts being read, once nobody will see them.
+  void stopCounts() => _stopBackgroundRuns?.call();
 
   /// Reads line counts for up to [kGitUntrackedCountLimit] of [paths],
   /// relative to [repositoryRoot]. Paths missing from the result have no
@@ -330,9 +435,18 @@ class GitWorkingTreeService {
   }
 }
 
-GitCommandRunner _sshRunner(SshSession session, SshExecPriority priority) =>
+/// Runs scripts over [session]. Completing [stop] ends a running script and
+/// keeps a queued one from starting; both then throw.
+GitCommandRunner _sshRunner(
+  SshSession session,
+  SshExecPriority priority, {
+  Completer<void>? stop,
+}) =>
     (script, {required maxBytes, required timeout}) =>
         session.runQueuedExec(() async {
+          if (stop?.isCompleted ?? false) {
+            throw const SshExecStoppedException();
+          }
           final elapsed = Stopwatch()..start();
           final exec = await openSshExec(
             session.execute(kGitHostCommandLine),
@@ -344,6 +458,7 @@ GitCommandRunner _sshRunner(SshSession session, SshExecPriority priority) =>
             stdin: utf8.encode(script),
             maxBytes: maxBytes,
             timeout: remaining > Duration.zero ? remaining : Duration.zero,
+            stop: stop?.future,
           );
         }, priority: priority);
 
@@ -392,18 +507,21 @@ String _randomMarker() {
 ///
 /// Once the cap is reached the channel is destroyed rather than drained, so a
 /// huge diff stops streaming instead of tying up the connection. Throws
-/// [TimeoutException] when the command does not finish within [timeout].
+/// [TimeoutException] when the command does not finish within [timeout], and
+/// treats [stop] as [readCappedSshExecOutput] does.
 Future<GitCommandOutput> collectCappedSshExecOutput(
   SSHSession exec, {
   required int maxBytes,
   required Duration timeout,
   List<int>? stdin,
+  Future<void>? stop,
 }) async {
   final result = await readCappedSshExecOutput(
     exec,
     maxBytes: maxBytes,
     timeout: timeout,
     stdin: stdin,
+    stop: stop,
   );
   return GitCommandOutput(stdout: result.stdout, truncated: result.truncated);
 }
@@ -448,10 +566,8 @@ String _gitScript(String marker, List<String> lines) => [
 ].join('\n');
 
 /// Builds the read-only `/bin/sh` script that reports the work tree
-/// containing [directory]: its root, porcelain v2 status, base-branch diff
-/// metadata and file list, then per-side numstat, each in a section introduced
-/// by `<marker>:<name>`. Status and file lists come before numstat so the byte
-/// cap never drops them.
+/// containing [directory]: its root, porcelain v2 status, then base-branch diff
+/// metadata and file list, each in a section introduced by `<marker>:<name>`.
 String buildGitWorkingTreeStatusScript(
   String directory, {
   required String marker,
@@ -596,17 +712,52 @@ git for-each-ref --count=100 --sort=-committerdate --format='%(refname:short)' r
     '  $_gitDiff $_gitDiffFlags -M --raw -z "\$merge_base" -- 2>/dev/null',
     r"""  printf '\n%s:base-raw-exit:%s\n' "$m" "$?" """,
     'fi',
-    r"""printf '\n%s:unstaged\n' "$m" """,
-    '$_gitDiff $_gitDiffFlags -M --numstat -z 2>/dev/null',
-    r"""printf '\n%s:staged\n' "$m" """,
-    '$_gitDiff --cached $_gitDiffFlags -M --numstat -z 2>/dev/null',
-    r'if [ -n "$merge_base" ]; then',
-    r"""  printf '\n%s:base-numstat\n' "$m" """,
-    '  $_gitDiff $_gitDiffFlags -M --numstat -z "\$merge_base" -- 2>/dev/null',
-    'fi',
-    r"""printf '\n%s:end\n' "$m" """,
   ]);
 }
+
+/// A `git diff` whose line counts are read: the groups of files it counts, and
+/// the arguments that say what it compares.
+typedef GitDiffToCount = ({List<GitChangeGroup> groups, String compare});
+
+/// The diffs that count the tracked files among [files]. [baseCommit] is the
+/// commit that the files in [GitChangeGroup.branch] are compared with.
+List<GitDiffToCount> gitDiffsToCount(
+  Iterable<GitChangedFile> files, {
+  String? baseCommit,
+}) {
+  final groups = {for (final file in files) file.group};
+  return [
+    for (final GitDiffToCount diff in [
+      (
+        groups: const [GitChangeGroup.unstaged, GitChangeGroup.conflicted],
+        compare: '',
+      ),
+      (groups: const [GitChangeGroup.staged], compare: '--cached'),
+      if (baseCommit != null)
+        (
+          groups: const [GitChangeGroup.branch],
+          compare: '${shellEscapePosix(baseCommit)} --',
+        ),
+    ])
+      if (diff.groups.any(groups.contains)) diff,
+  ];
+}
+
+/// Builds the read-only `/bin/sh` script that prints numstat for each of
+/// [diffs] in [repositoryRoot], in a section named after its first group and
+/// followed by an end marker.
+String buildGitTrackedCountsScript(
+  String repositoryRoot, {
+  required String marker,
+  required List<GitDiffToCount> diffs,
+}) => _gitScript(marker, [
+  'cd ${gitShellPathArgument(repositoryRoot)} 2>/dev/null || $_reportNoDir',
+  for (final (:groups, :compare) in diffs) ...[
+    "printf '\\n%s:${groups.first.name}\\n' \"\$m\"",
+    '$_gitDiff $_gitDiffFlags -M --numstat -z $compare 2>/dev/null',
+    "printf '\\n%s:${groups.first.name}-end\\n' \"\$m\"",
+  ],
+]);
 
 /// Builds the read-only `/bin/sh` script that prints [file]'s unified diff
 /// from [repositoryRoot], in a `<marker>:diff` section followed by the exit
@@ -821,26 +972,7 @@ GitWorkingTreeSnapshot parseGitWorkingTreeOutput(
     complete: statusFinished,
     maxEntries: maxEntries,
   );
-  // A numstat section is whole only when the next marker follows it; a
-  // cut-off one ends in a partial path that could match another file.
-  final unstaged = parseGitNumstatZ(
-    sections['unstaged'] ?? '',
-    complete: sections.containsKey('staged'),
-  );
-  final staged = parseGitNumstatZ(
-    sections['staged'] ?? '',
-    complete:
-        sections.containsKey('base-numstat') || sections.containsKey('end'),
-  );
-  final files = [
-    for (final file in parsed.files)
-      file.withCounts(switch (file.group) {
-        GitChangeGroup.staged => staged[file.path],
-        GitChangeGroup.unstaged ||
-        GitChangeGroup.conflicted => unstaged[file.path],
-        GitChangeGroup.branch || GitChangeGroup.untracked => null,
-      }),
-  ];
+  final files = parsed.files;
 
   final statusTruncated =
       outputTruncated || !statusFinished || parsed.truncated;
@@ -899,15 +1031,11 @@ GitWorkingTreeSnapshot parseGitWorkingTreeOutput(
           complete: baseRawFinished,
           maxEntries: maxEntries,
         );
-        final baseNumstat = parseGitNumstatZ(
-          sections['base-numstat'] ?? '',
-          complete: sections.containsKey('end'),
-        );
         for (final file in parsedBase.files) {
           if (conflictedPaths.contains(file.path)) {
             continue;
           }
-          baseFiles.add(file.withCounts(baseNumstat[file.path]));
+          baseFiles.add(file);
         }
         baseTruncated =
             statusTruncated || !baseRawFinished || parsedBase.truncated;
@@ -1049,6 +1177,26 @@ List<String> parseGitBaseBranchCandidates(
     }
   }
   return (files: files, truncated: truncated);
+}
+
+/// Parses the output of [buildGitTrackedCountsScript] into counts keyed by path
+/// for each group of files.
+Map<GitChangeGroup, Map<String, GitLineCounts>> parseGitTrackedCounts(
+  String output, {
+  required String marker,
+  required List<GitDiffToCount> diffs,
+}) {
+  final sections = _gitSections(output, marker);
+  return {
+    for (final (:groups, compare: _) in diffs)
+      for (final group in groups)
+        group: parseGitNumstatZ(
+          sections[groups.first.name] ?? '',
+          // A section is whole only when its end marker follows it; a cut-off
+          // one ends in a partial path that could match another file.
+          complete: sections.containsKey('${groups.first.name}-end'),
+        ),
+  };
 }
 
 /// Parses `git diff --numstat -z` output into counts keyed by path (the new
@@ -1529,6 +1677,13 @@ class _AppReviewDemoGitWorkingTreeService extends GitWorkingTreeService {
       ],
     );
   }
+
+  /// The canned list already carries its counts.
+  @override
+  Future<Map<String, GitLineCounts>> loadTrackedCounts(
+    GitWorkingTreeSnapshot snapshot,
+    List<GitChangedFile> files,
+  ) async => const {};
 
   @override
   Future<Map<String, GitLineCounts>> loadUntrackedCounts(

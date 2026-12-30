@@ -123,6 +123,15 @@ Future<SSHSession> openSshExec(
   },
 );
 
+/// Thrown for a command that its caller stopped.
+class SshExecStoppedException implements Exception {
+  /// Creates a stopped error.
+  const SshExecStoppedException();
+
+  @override
+  String toString() => 'SshExecStoppedException';
+}
+
 /// Bounded UTF-8 output captured from a short-lived SSH exec channel.
 typedef CappedSshExecOutput = ({String stdout, bool truncated, int? exitCode});
 
@@ -132,11 +141,16 @@ typedef CappedSshExecOutput = ({String stdout, bool truncated, int? exitCode});
 /// Reaching [maxBytes] or [timeout] destroys the channel rather than draining
 /// it, so large outputs or hung commands cannot tie up the connection. Throws
 /// [TimeoutException] when the command does not finish within [timeout].
+///
+/// Throws [SshExecStoppedException] once [stop] completes. A command that takes
+/// a [stop] is also sent `TERM` when it is left unfinished: a closed channel
+/// alone only ends a command that writes output.
 Future<CappedSshExecOutput> readCappedSshExecOutput(
   SSHSession exec, {
   required int maxBytes,
   required Duration timeout,
   List<int>? stdin,
+  Future<void>? stop,
 }) async {
   final bytes = BytesBuilder(copy: false);
   var truncated = false;
@@ -176,6 +190,7 @@ Future<CappedSshExecOutput> readCappedSshExecOutput(
     await Future.any<void>([
       Future.wait<void>([stdoutDone.future, exec.done]),
       capReached.future,
+      if (stop != null) stop.then((_) => throw const SshExecStoppedException()),
     ]).timeout(timeout);
     finished = !truncated;
   } finally {
@@ -184,6 +199,13 @@ Future<CappedSshExecOutput> readCappedSshExecOutput(
     if (finished) {
       exec.close();
     } else {
+      if (stop != null) {
+        try {
+          exec.kill(SSHSignal.TERM);
+        } on Object {
+          // The channel is already gone, and the command's output with it.
+        }
+      }
       await closeAbandonedSshExec(exec, grace: Duration.zero);
     }
   }

@@ -239,6 +239,14 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
   bool _loading = false;
   String? _loadError;
   Map<String, GitLineCounts> _untrackedCounts = const {};
+
+  /// Line counts of the tracked files in each scope's list, by file id.
+  final _trackedCounts = <GitChangesScope, Map<String, GitLineCounts>>{};
+
+  /// Whether [_trackedCounts] is in for a scope of [_snapshot]: false while it
+  /// is being read, when the counts on screen are missing or from an earlier
+  /// list, and absent for a scope that has not been on screen.
+  final _countsRead = <GitChangesScope, bool>{};
   int _generation = 0;
 
   GitChangedFile? _selected;
@@ -275,8 +283,20 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     super.initState();
     _directories = _computeDirectories();
     _activeDirectory = _directories.firstOrNull;
+    _snapshot = _recentStatus();
     unawaited(_refresh());
   }
+
+  @override
+  void dispose() {
+    widget.service?.stopCounts();
+    super.dispose();
+  }
+
+  /// The last status read of the active directory, shown while [_refresh] reads
+  /// it again.
+  GitWorkingTreeSnapshot? _recentStatus() =>
+      _canLoad ? widget.service!.recentStatus(_activeDirectory!) : null;
 
   @override
   void didUpdateWidget(covariant WorkingTreeChangesSheet oldWidget) {
@@ -298,9 +318,10 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
       _activeDirectory = directory;
       _scope = null;
       _selectedBaseRef = null;
-      _snapshot = null;
+      _snapshot = _recentStatus();
       _loadError = null;
       _untrackedCounts = const {};
+      _trackedCounts.clear();
       _selected = null;
       _diff = null;
       _diffError = null;
@@ -329,6 +350,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
   void _selectScope(GitChangesScope next) {
     if (_scope == next) return;
     setState(() => _scope = next);
+    unawaited(_loadTrackedCounts());
   }
 
   Future<void> _pickBaseBranch() async {
@@ -369,6 +391,8 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
       (_activeDirectory?.trim().isNotEmpty ?? false);
 
   Future<void> _refresh() async {
+    // Counts still being read belong to the list this replaces.
+    widget.service?.stopCounts();
     if (!_canLoad) {
       return;
     }
@@ -378,6 +402,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     final generation = ++_generation;
     setState(() {
       _loading = true;
+      _countsRead.clear();
       _loadError = null;
     });
     try {
@@ -387,14 +412,24 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
       if (!mounted || generation != _generation) {
         return;
       }
+      final previous = _snapshot;
+      final sameRepository =
+          previous?.repositoryRoot == snapshot.repositoryRoot;
       final selected = _selected;
       final visible = _visibleFiles(snapshot);
-      final stillSelected = selected == null
+      final stillSelected = selected == null || !sameRepository
           ? null
           : visible.firstWhereOrNull((file) => file.id == selected.id);
       setState(() {
         _snapshot = snapshot;
         _loading = false;
+        // Counts on screen stay until the new ones are in, unless they are
+        // another comparison's.
+        if (!sameRepository) {
+          _trackedCounts.clear();
+        } else if (previous?.baseBranch != snapshot.baseBranch) {
+          _trackedCounts.remove(GitChangesScope.baseBranch);
+        }
         _untrackedCounts = const {};
         if (selected != null && stillSelected == null) {
           _selected = null;
@@ -407,6 +442,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
       if (stillSelected != null && !_isUntrackedDirectory(stillSelected)) {
         unawaited(_loadDiff(stillSelected));
       }
+      unawaited(_loadTrackedCounts());
       unawaited(_loadUntrackedCounts(snapshot, generation));
     } on Object catch (error) {
       if (!mounted || generation != _generation) {
@@ -426,6 +462,45 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
                   'try again.';
       });
     }
+  }
+
+  /// Reads the line counts of the tracked files on screen, unless that was
+  /// done for this list. Each scope has a read of its own, so that one that
+  /// fails or takes long costs the other nothing.
+  Future<void> _loadTrackedCounts() async {
+    final snapshot = _snapshot;
+    if (snapshot?.repositoryRoot == null || _loading) {
+      return;
+    }
+    final scope = _effectiveScope(snapshot);
+    final files = _visibleFiles(snapshot!);
+    if (_countsRead.containsKey(scope) ||
+        files.every((file) => file.group == GitChangeGroup.untracked)) {
+      return;
+    }
+    final generation = _generation;
+    setState(() => _countsRead[scope] = false);
+    // If this fails, the list goes without counts: those on screen are from an
+    // earlier read.
+    var counts = const <String, GitLineCounts>{};
+    try {
+      counts = await widget.service!.loadTrackedCounts(snapshot, files);
+    } on Object catch (error) {
+      if (mounted && generation == _generation) {
+        DiagnosticsLogService.instance.debug(
+          'git_changes',
+          'tracked_counts_failed',
+          fields: {'errorType': error.runtimeType},
+        );
+      }
+    }
+    if (!mounted || generation != _generation) {
+      return;
+    }
+    setState(() {
+      _trackedCounts[scope] = counts;
+      _countsRead[scope] = true;
+    });
   }
 
   Future<void> _loadUntrackedCounts(
@@ -547,6 +622,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
 
   GitLineCounts? _countsFor(GitChangedFile file) =>
       file.counts ??
+      _trackedCounts[_effectiveScope(_snapshot)]?[file.id] ??
       (file.group == GitChangeGroup.untracked
           ? _untrackedCounts[file.path]
           : null);
@@ -784,7 +860,11 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
           if (_canLoad)
             SizedBox.square(
               dimension: 48,
-              child: _loading || _diffLoading
+              child:
+                  _loading ||
+                      _diffLoading ||
+                      (selected == null &&
+                          _countsRead[_effectiveScope(snapshot)] == false)
                   ? Center(
                       child: Semantics(
                         label: 'Refreshing',
@@ -1195,9 +1275,9 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
             headerTrailing: widget.canAskAgent
                 ? _AskAgentButton(
                     compact: compactActions,
-                    // A refresh is rereading this diff; what is on screen
-                    // may already be stale.
-                    onPressed: _diffLoading
+                    // A refresh is rereading the list or this diff; what is
+                    // on screen may already be stale.
+                    onPressed: _loading || _diffLoading
                         ? null
                         : () => _askAboutHunk(
                             file,

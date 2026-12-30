@@ -95,6 +95,107 @@ GitFileDiff twoHunkDiff({bool truncated = false}) => GitFileDiff(
   truncated: truncated,
 );
 
+/// A host whose git answers when the test says so, behind the real service.
+class _GitHost {
+  final memory = GitStatusMemory();
+
+  /// The commands run so far: `status`, `counts` or `diff`.
+  final asked = <String>[];
+  final _unanswered = <(String, Completer<GitCommandOutput>)>[];
+  int stops = 0;
+
+  /// The service for one opening of the sheet.
+  GitWorkingTreeService open() => GitWorkingTreeService(
+    (script, {required maxBytes, required timeout}) {
+      final command = script.contains('--porcelain')
+          ? 'status'
+          : script.contains('--numstat')
+          ? 'counts'
+          : 'diff';
+      asked.add(command);
+      final answer = Completer<GitCommandOutput>();
+      _unanswered.add((command, answer));
+      return answer.future;
+    },
+    stopBackgroundRuns: () => stops++,
+    memory: memory,
+    markerFactory: () => 'M',
+    clock: () => refreshedAt,
+  );
+
+  Completer<GitCommandOutput> _oldest(String command) {
+    final index = _unanswered.indexWhere((entry) => entry.$1 == command);
+    return _unanswered.removeAt(index).$2;
+  }
+
+  void answer(String command, String stdout) =>
+      _oldest(command)
+          .complete(GitCommandOutput(stdout: stdout, truncated: false));
+
+  void fail(String command, Object error) =>
+      _oldest(command).completeError(error);
+
+  /// Answers a status with unstaged changes to [paths], and changes against
+  /// [base] to [basePaths] when there is one.
+  void answerStatus(
+    List<String> paths, {
+    String root = '/r',
+    String? base,
+    List<String> basePaths = const [],
+  }) => answer(
+    'status',
+    [
+      'M:root\n$root\nM:status\n',
+      for (final path in paths)
+        '1 .M N... 100644 100644 100644 a a $path\u0000',
+      '\nM:status-exit:0\n',
+      if (base != null) ...[
+        'M:base-ref\n$base\nM:base-oid\n${'0' * 40}\nM:base-raw\n',
+        for (final path in basePaths) ':100644 100644 a b M\u0000$path\u0000',
+        '\nM:base-raw-exit:0\n',
+      ],
+    ].join(),
+  );
+
+  /// Answers the counts of the files in [group] with [added] lines each.
+  void answerCounts(Map<String, int> added, {String group = 'unstaged'}) =>
+      answer(
+        'counts',
+        [
+          '\nM:$group\n',
+          for (final MapEntry(:key, :value) in added.entries)
+            '$value\t0\t$key\u0000',
+          '\nM:$group-end\n',
+        ].join(),
+      );
+}
+
+/// Shows the sheet's contents as they are the moment a sheet opens; [key]
+/// tells one opening from the next.
+Future<void> _openContents(
+  WidgetTester tester,
+  _GitHost host, {
+  required int key,
+  List<String> directories = const ['/r'],
+}) async {
+  final controller = ScrollController();
+  addTearDown(controller.dispose);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: WorkingTreeChangesSheet(
+          key: ValueKey(key),
+          service: host.open(),
+          directory: directories.first,
+          directories: directories,
+          scrollController: controller,
+          canAskAgent: true,
+        ),
+      ),
+    ),
+  );
+}
+
 /// Hosts the sheet behind a button so tests can read the popped prompt.
 class _Host extends StatefulWidget {
   const _Host({
@@ -747,6 +848,331 @@ void main() {
       expect(askSize.width, greaterThanOrEqualTo(44));
       await tester.pumpWidget(const SizedBox.shrink());
     }
+  });
+
+  group('while the host is still answering', () {
+    Finder refreshing() => find.bySemanticsLabel('Refreshing');
+
+    testWidgets('files show before their counts, which move nothing', (
+      tester,
+    ) async {
+      final host = _GitHost();
+      final paths = [for (var i = 10; i < 70; i++) 'src/f$i.txt'];
+      await _openContents(tester, host, key: 1);
+      host.answerStatus(paths);
+      await tester.pump();
+
+      expect(find.text('unstaged · 60'), findsOneWidget);
+      expect(find.textContaining('+'), findsNothing);
+      expect(
+        find.bySemanticsLabel('src/f10.txt, unstaged, modified'),
+        findsOneWidget,
+      );
+      expect(refreshing(), findsOneWidget);
+
+      await tester.drag(find.text('f15.txt'), const Offset(0, -400));
+      await tester.pump();
+      final rows = find.descendant(
+        of: find.byType(ListView),
+        matching: find.byType(InkWell),
+      );
+      final before = [
+        for (final row in rows.evaluate())
+          tester.getRect(find.byWidget(row.widget)),
+      ];
+      host.answerCounts({for (final path in paths) path: 7});
+      await tester.pump();
+
+      expect(find.text('+7'), findsWidgets);
+      expect(refreshing(), findsNothing);
+      expect([
+        for (final row in rows.evaluate())
+          tester.getRect(find.byWidget(row.widget)),
+      ], before);
+      expect(host.asked, ['status', 'counts']);
+    });
+
+    for (final (name, error) in [
+      ('fail', StateError('no channel')),
+      ('time out', TimeoutException('slow')),
+    ]) {
+      testWidgets('the list stays when the counts $name', (tester) async {
+        final host = _GitHost();
+        await _openContents(tester, host, key: 1);
+        host.answerStatus(['a.txt']);
+        await tester.pump();
+        host.answerCounts({'a.txt': 7});
+        await tester.pump();
+
+        await tester.tap(findTooltip('Refresh'));
+        await tester.pump();
+        host.answerStatus(['a.txt', 'b.txt']);
+        await tester.pump();
+        // The last count stays while the new one is read, and no longer.
+        expect(find.text('+7'), findsOneWidget);
+        expect(refreshing(), findsOneWidget);
+        host.fail('counts', error);
+        await tester.pump();
+
+        expect(find.text('a.txt'), findsOneWidget);
+        expect(find.text('b.txt'), findsOneWidget);
+        expect(find.text('+7'), findsNothing);
+        expect(find.text('Refresh failed'), findsNothing);
+        expect(findTooltip('Refresh'), findsOneWidget);
+      });
+    }
+
+    testWidgets('the last list shows at once when reopened, marked as old', (
+      tester,
+    ) async {
+      final host = _GitHost();
+      await _openContents(tester, host, key: 1);
+      host.answerStatus(['a.txt', 'gone.txt']);
+      await tester.pump();
+      host.answerCounts({'a.txt': 7});
+      await tester.pump();
+
+      await _openContents(tester, host, key: 2);
+      // No pump since: this is the first frame.
+      expect(find.text('a.txt'), findsOneWidget);
+      expect(find.text('gone.txt'), findsOneWidget);
+      expect(find.textContaining('+'), findsNothing);
+      expect(refreshing(), findsOneWidget);
+      expect(findTooltip('Refresh'), findsNothing);
+
+      host.answerStatus(['a.txt', 'new.txt']);
+      await tester.pump();
+      expect(find.text('gone.txt'), findsNothing);
+      expect(find.text('new.txt'), findsOneWidget);
+    });
+
+    testWidgets('a file that is gone from the old list offers nothing', (
+      tester,
+    ) async {
+      final host = _GitHost();
+      await _openContents(tester, host, key: 1);
+      host.answerStatus(['a.txt', 'gone.txt']);
+      await tester.pump();
+
+      await _openContents(tester, host, key: 2);
+      await tester.tap(find.text('gone.txt'));
+      await tester.pump();
+      // What it shows is read now, not taken from the old list.
+      expect(host.asked.last, 'diff');
+      host.answer('diff', 'M:diff\n\nM:exit:0\n');
+      await tester.pump();
+      expect(find.text('No text changes in this file.'), findsOneWidget);
+      expect(askAgent, findsNothing);
+
+      host.answerStatus(['a.txt']);
+      await tester.pump();
+      expect(find.text('No text changes in this file.'), findsNothing);
+      expect(find.text('gone.txt'), findsNothing);
+      expect(find.text('a.txt'), findsOneWidget);
+    });
+
+    testWidgets('nothing is asked about a hunk while the list is old', (
+      tester,
+    ) async {
+      final host = _GitHost();
+      await _openContents(tester, host, key: 1);
+      host.answerStatus(['a.txt']);
+      await tester.pump();
+
+      await _openContents(tester, host, key: 2);
+      await tester.tap(find.text('a.txt'));
+      await tester.pump();
+      const diff = 'M:diff\n@@ -1 +1 @@\n-a\n+b\n\nM:exit:0\n';
+      host.answer('diff', diff);
+      await tester.pump();
+      VoidCallback? ask() => tester
+          .widget<ButtonStyleButton>(
+            find.ancestor(
+              of: find.text('Ask agent'),
+              matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
+            ),
+          )
+          .onPressed;
+      expect(ask(), isNull);
+      host.answerStatus(['a.txt']);
+      await tester.pump();
+      host.answer('diff', diff);
+      await tester.pump();
+      expect(ask(), isNotNull);
+    });
+
+    testWidgets('each scope reads its own counts, once it shows', (
+      tester,
+    ) async {
+      final host = _GitHost();
+      await _openContents(tester, host, key: 1);
+      host.answerStatus(['a.txt'], base: 'main', basePaths: ['a.txt', 'b.txt']);
+      await tester.pump();
+      expect(find.text('a.txt'), findsOneWidget);
+      expect(find.text('b.txt'), findsOneWidget);
+      expect(find.textContaining('+'), findsNothing);
+      expect(refreshing(), findsOneWidget);
+      host.answerCounts({'a.txt': 7, 'b.txt': 8}, group: 'branch');
+      await tester.pump();
+      expect(find.text('+7'), findsOneWidget);
+      expect(find.text('+8'), findsOneWidget);
+      expect(host.asked, ['status', 'counts']);
+
+      await tester.tap(find.text('Uncommitted'));
+      await tester.pump();
+      expect(find.text('a.txt'), findsOneWidget);
+      expect(find.text('b.txt'), findsNothing);
+      expect(find.textContaining('+'), findsNothing);
+      expect(refreshing(), findsOneWidget);
+      host.fail('counts', TimeoutException('slow'));
+      await tester.pump();
+      expect(find.text('a.txt'), findsOneWidget);
+      expect(find.textContaining('+'), findsNothing);
+      expect(refreshing(), findsNothing);
+
+      // The other scope keeps its counts, and neither reads them again.
+      await tester.tap(find.text('vs main'));
+      await tester.pump();
+      expect(find.text('+7'), findsOneWidget);
+      await tester.tap(find.text('Uncommitted'));
+      await tester.pump();
+      expect(host.asked, ['status', 'counts', 'counts']);
+    });
+
+    testWidgets("a scope's failed counts leave the other's to be read", (
+      tester,
+    ) async {
+      final host = _GitHost();
+      await _openContents(tester, host, key: 1);
+      host.answerStatus(['a.txt'], base: 'main', basePaths: ['b.txt']);
+      await tester.pump();
+      host.fail('counts', TimeoutException('slow'));
+      await tester.pump();
+      expect(find.text('b.txt'), findsOneWidget);
+      expect(find.textContaining('+'), findsNothing);
+
+      await tester.tap(find.text('Uncommitted'));
+      await tester.pump();
+      host.answerCounts({'a.txt': 7});
+      await tester.pump();
+      expect(find.text('+7'), findsOneWidget);
+    });
+
+    testWidgets(
+      "another base branch takes over none of the last one's counts",
+      (tester) async {
+        final host = _GitHost();
+        await _openContents(tester, host, key: 1);
+        host.answerStatus([], base: 'main', basePaths: ['a.txt']);
+        await tester.pump();
+        host.answerCounts({'a.txt': 7}, group: 'branch');
+        await tester.pump();
+
+        await tester.tap(findTooltip('Refresh'));
+        await tester.pump();
+        host.answerStatus([], base: 'main', basePaths: ['a.txt']);
+        await tester.pump();
+        expect(find.text('+7'), findsOneWidget);
+        host.answerCounts({'a.txt': 7}, group: 'branch');
+        await tester.pump();
+
+        await tester.tap(findTooltip('Refresh'));
+        await tester.pump();
+        host.answerStatus([], base: 'release', basePaths: ['a.txt']);
+        await tester.pump();
+        expect(find.text('a.txt'), findsOneWidget);
+        expect(find.text('+7'), findsNothing);
+      },
+    );
+
+    testWidgets('another repository in the directory takes over nothing', (
+      tester,
+    ) async {
+      final host = _GitHost();
+      await _openContents(tester, host, key: 1);
+      host.answerStatus(['a.txt']);
+      await tester.pump();
+      host.answerCounts({'a.txt': 7});
+      await tester.pump();
+
+      await _openContents(tester, host, key: 2);
+      await tester.tap(find.text('a.txt'));
+      await tester.pump();
+      host.answerStatus(['a.txt'], root: '/r/nested');
+      await tester.pump();
+      // Back in the list: the open file was the other repository's.
+      expect(find.text('unstaged · 1'), findsOneWidget);
+      expect(find.text('+7'), findsNothing);
+    });
+
+    testWidgets('each directory shows its own last list', (tester) async {
+      final host = _GitHost();
+      const directories = ['/r/one', '/r/two', '/r/three'];
+      await _openContents(tester, host, key: 1, directories: directories);
+      host.answerStatus(['one.txt'], root: '/r/one');
+      await tester.pump();
+      await tester.tap(find.widgetWithText(ChoiceChip, 'two'));
+      await tester.pump();
+      expect(find.text('one.txt'), findsNothing);
+      host.answerStatus(['two.txt'], root: '/r/two');
+      await tester.pump();
+      expect(find.text('two.txt'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(ChoiceChip, 'one'));
+      await tester.pump();
+      expect(find.text('one.txt'), findsOneWidget);
+      expect(find.text('two.txt'), findsNothing);
+      await tester.tap(find.widgetWithText(ChoiceChip, 'three'));
+      await tester.pump();
+      expect(find.text('one.txt'), findsNothing);
+      expect(find.text('two.txt'), findsNothing);
+    });
+
+    testWidgets('reopening shares the read, and closing stops the counts', (
+      tester,
+    ) async {
+      final host = _GitHost();
+      await _openContents(tester, host, key: 1);
+      await _openContents(tester, host, key: 2);
+      expect(host.asked, ['status']);
+      host.answerStatus(['a.txt']);
+      await tester.pump();
+      expect(find.text('a.txt'), findsOneWidget);
+      // Only the sheet still open asks for the counts.
+      expect(host.asked, ['status', 'counts']);
+
+      host.stops = 0;
+      await tester.pumpWidget(const SizedBox());
+      expect(host.stops, 1);
+    });
+
+    testWidgets('changing directory stops the counts', (tester) async {
+      final host = _GitHost();
+      await _openContents(
+        tester,
+        host,
+        key: 1,
+        directories: const ['/r/one', '/r/two'],
+      );
+      host.answerStatus(['a.txt', 'one.txt']);
+      await tester.pump();
+      host.stops = 0;
+      await tester.tap(find.widgetWithText(ChoiceChip, 'two'));
+      await tester.pump();
+      expect(host.stops, 1);
+      host.answerStatus(['a.txt', 'two.txt']);
+      await tester.pump();
+      // Counts that come all the same are not taken for this directory's.
+      host.answerCounts({'a.txt': 7, 'one.txt': 7});
+      await tester.pump();
+      expect(find.text('two.txt'), findsOneWidget);
+      expect(find.text('one.txt'), findsNothing);
+      expect(find.text('+7'), findsNothing);
+      host.answerCounts({'a.txt': 3, 'two.txt': 4});
+      await tester.pump();
+      expect(find.text('+3'), findsOneWidget);
+      expect(find.text('+4'), findsOneWidget);
+    });
   });
 
   group('resolveWorkingTreeChangesDirectory', () {

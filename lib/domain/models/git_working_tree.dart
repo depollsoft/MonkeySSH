@@ -125,8 +125,7 @@ class GitChangedFile extends Equatable {
   /// What happened to the path.
   final GitChangeKind kind;
 
-  /// Line counts, or null while unknown (for example an untracked file whose
-  /// count has not loaded, or output that was cut off).
+  /// Line counts that came with the list, or null when they are read after it.
   final GitLineCounts? counts;
 
   /// The two-letter porcelain code (such as `UU` or `AA`) for conflicts.
@@ -137,17 +136,6 @@ class GitChangedFile extends Equatable {
 
   /// Stable identity of this entry within a snapshot.
   String get id => '${group.name}\u0000$path';
-
-  /// Returns a copy with [counts] replaced.
-  GitChangedFile withCounts(GitLineCounts? counts) => GitChangedFile(
-    path: path,
-    group: group,
-    kind: kind,
-    originalPath: originalPath,
-    counts: counts,
-    statusCode: statusCode,
-    isSubmodule: isSubmodule,
-  );
 
   @override
   List<Object?> get props => [
