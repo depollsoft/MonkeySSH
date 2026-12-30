@@ -169,6 +169,7 @@ void registerDomainServicesShellCompletionServiceTests() {
         final service = ShellCompletionService(
           timeout: const Duration(milliseconds: 10),
           historyTimeout: const Duration(milliseconds: 10),
+          historyLoadTimeout: const Duration(milliseconds: 10),
         );
         final client = MockSshClient();
         final session = _buildShellCompletionSession(
@@ -198,6 +199,60 @@ void registerDomainServicesShellCompletionServiceTests() {
       },
     );
 
+    test('history from a slow link is loaded once and nobody waits for it', () {
+      fakeAsync((async) {
+        final client = MockSshClient();
+        final session = _buildShellCompletionSession(
+          client,
+          connectionId: 108,
+          hostId: 108,
+        );
+        final history = _PendingHistoryExec(client);
+        var loads = 0;
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          call,
+        ) async {
+          final command = call.positionalArguments.single as String;
+          if (command.contains('__FLUTTY_HISTORY_START__')) {
+            loads++;
+            return history.exec;
+          }
+          final exec = MockSessionWithChannel();
+          when(() => exec.stdout).thenAnswer(
+            (_) =>
+                Stream.value(Uint8List.fromList(utf8.encode('command\tgit'))),
+          );
+          when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
+          when(() => exec.done).thenAnswer((_) => Future<void>.value());
+          return exec;
+        });
+        final service = ShellCompletionService();
+        List<String>? shown;
+        void type(String text) {
+          shown = null;
+          final invocation = _commandInvocation(text, '/repo');
+          service
+            ..primeHistory(session, invocation)
+            ..complete(session, invocation).then(
+              (suggestions) => shown = [
+                for (final suggestion in suggestions) suggestion.label,
+              ],
+            );
+          async.elapse(const Duration(milliseconds: 800));
+        }
+
+        type('g');
+        expect(shown, ['git']);
+        type('gi');
+        expect(shown, ['git']);
+        unawaited(history.complete(['git status']));
+        async.flushMicrotasks();
+        type('git');
+        expect(shown, contains('git status'));
+        expect(loads, 1);
+      });
+    });
+
     for (final lateResult in ['never', 'channel', 'error']) {
       test(
         'history and completion opens time out with late $lateResult',
@@ -205,6 +260,7 @@ void registerDomainServicesShellCompletionServiceTests() {
           final service = ShellCompletionService(
             timeout: const Duration(milliseconds: 10),
             historyTimeout: const Duration(milliseconds: 10),
+            historyLoadTimeout: const Duration(milliseconds: 10),
           );
           final client = MockSshClient();
           final session = _buildShellCompletionSession(
@@ -1225,7 +1281,57 @@ void registerDomainServicesShellCompletionServiceTests() {
         expect(command, contains(r'tail -n 1200 "$flutty_path"'));
         expect(command, contains(r'${HISTFILE:-$HOME/.zsh_history}'));
         expect(command, contains('__FLUTTY_HISTORY_DONE__'));
+        // One write for each line costs an SSH packet for each line.
+        expect(command, isNot(contains('read -r')));
       });
+
+      test(
+        'history remote command prints the newest commands as they are',
+        () async {
+          final home = await Directory.systemTemp.createTemp('history-test-');
+          addTearDown(() => home.delete(recursive: true));
+          Future<List<String>> load(List<int> history) async {
+            await File('${home.path}/.bash_history').writeAsBytes(history);
+            final result = await Process.run(
+              'sh',
+              [
+                '-c',
+                buildShellHistoryRemoteCommand(_commandInvocation('g', '')),
+              ],
+              environment: {
+                'HOME': home.path,
+                'SHELL': '/bin/bash',
+                'HISTFILE': '',
+              },
+              stdoutEncoding: const Utf8Codec(allowMalformed: true),
+            );
+            final output = result.stdout as String;
+            // The app reads no more than this.
+            expect(output.length, lessThan(80000));
+            expect(output, endsWith('\n__FLUTTY_HISTORY_DONE__\n'));
+            return parseShellHistoryOutput(output);
+          }
+
+          const commands = [
+            r'printf "%s\n" a\\b',
+            'echo "é"  &',
+            "sed 's/a/b/'",
+          ];
+          // The last line has no end yet, and another is not valid UTF-8.
+          expect(
+            await load([
+              ...latin1.encode('echo \xff\n'),
+              ...utf8.encode(commands.join('\n')),
+            ]),
+            ['echo \ufffd', ...commands],
+          );
+          final many = [for (var i = 0; i < 1500; i++) 'echo $i ${'x' * 100}'];
+          final loaded = await load(utf8.encode('${many.join('\n')}\n'));
+          expect(loaded.last, many.last);
+          expect(loaded.length, greaterThan(600));
+        },
+        skip: Platform.isWindows,
+      );
     });
 
     test('escapeShellCompletionToken escapes shell metacharacters', () {
@@ -1532,7 +1638,7 @@ void registerDomainServicesShellCompletionServiceTests() {
       // payload must stay compact under Windows's 8,191-char limit, and both
       // calls forward their timeouts to the remote helper.
       expect(capturedCommands[1].length, lessThan(8191));
-      expect(capturedTimeouts, [service.historyTimeout, service.timeout]);
+      expect(capturedTimeouts, [service.historyLoadTimeout, service.timeout]);
       verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
     });
 
@@ -1602,7 +1708,7 @@ void registerDomainServicesShellCompletionServiceTests() {
           session,
           'main',
           any(that: isNot(contains('"'))),
-          timeout: service.historyTimeout,
+          timeout: service.historyLoadTimeout,
         ),
       ).called(1);
       expect(executed, hasLength(1));
