@@ -251,26 +251,56 @@ func (s *muxServer) holdAttachImages(client *attachClient, window *muxWindow) {
 	}
 }
 
-// imagesInRedrawLocked names the images that redraw sends itself, or none
-// when it changes the screen: the client keeps the images of each screen
-// apart.
+// imagesInRedrawLocked names the images that redraw sends itself before it uses
+// them, or none when it changes the screen: the client keeps the images of each
+// screen apart.
 func (w *muxWindow) imagesInRedrawLocked(redraw []byte) map[string]struct{} {
 	if len(kittyScreenModeChanges(redraw)) > 0 {
 		return nil
 	}
-	return w.kittyImageIDsTransmittedInLocked(redraw)
+	images := w.kittyImageIDsTransmittedInLocked(redraw)
+	var sent []string
+	for len(images) > 0 {
+		start := bytes.Index(redraw, []byte("\x1b_G"))
+		if start < 0 {
+			break
+		}
+		end, control, _ := kittyGraphicsControlAt(redraw, start)
+		redraw = redraw[max(end, start+1):]
+		keys := parseKittyControl(control)
+		id := cmp.Or(keys["i"], w.kittyImageNumberToID[keys["I"]])
+		switch cmp.Or(keys["a"], "t") {
+		case "d":
+			continue
+		case "t", "T":
+			sent = append(sent, id)
+		}
+		// It uses the image, or the one of its parent, before redraw sent it.
+		for _, used := range []string{id, keys["P"]} {
+			if !slices.Contains(sent, used) {
+				delete(images, used)
+			}
+		}
+	}
+	return images
 }
 
 // enqueueAttachImages queues images before output of the size the caller
 // queues next. Nothing would send an image again that was left out for want of
 // room, so a queue too full for both counts only the part that fits: the limit
-// then neither drops an image nor closes the client over it.
+// then neither drops an image nor closes the client over it. It does so for one
+// batch at a time. A client too slow to take that before the next is closed at
+// the limit, as it is for other output.
 func (c *attachClient) enqueueAttachImages(images []byte, output int) {
 	if len(images) == 0 {
 		return
 	}
 	c.queueMu.Lock()
 	room := attachWriteQueueLimitBytes - c.queuedBytes - output
+	if c.uncountedBytes > 0 {
+		room = len(images)
+	}
 	c.queueMu.Unlock()
-	c.queueWrite(attachWrite{data: images, reservedBytes: max(0, min(len(images), room))})
+	counted := max(0, min(len(images), room))
+	c.queueWrite(attachWrite{data: images, reservedBytes: counted, uncountedBytes: len(images) - counted})
 }

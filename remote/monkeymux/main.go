@@ -1563,6 +1563,7 @@ type attachFocusResult struct {
 type attachWrite struct {
 	data             []byte
 	reservedBytes    int
+	uncountedBytes   int
 	complete         chan error
 	responseWindowID string
 	responseCount    int
@@ -1708,8 +1709,10 @@ type attachClient struct {
 	closeOnce   sync.Once
 	queueMu     sync.Mutex
 	queuedBytes int
-	queueClosed bool
-	pace        attachPace
+	// uncountedBytes is what enqueueAttachImages left out of queuedBytes.
+	uncountedBytes int
+	queueClosed    bool
+	pace           attachPace
 }
 
 func main() {
@@ -7830,9 +7833,14 @@ func (c *attachClient) nextQueuedWrite() (attachWrite, bool) {
 	}
 }
 
+func (c *attachClient) releaseWriteLocked(write attachWrite) {
+	c.queuedBytes -= write.reservedBytes
+	c.uncountedBytes -= write.uncountedBytes
+}
+
 func (c *attachClient) finishQueuedWrite(write attachWrite, err error) {
 	c.queueMu.Lock()
-	c.queuedBytes -= write.reservedBytes
+	c.releaseWriteLocked(write)
 	c.queueMu.Unlock()
 	// writeLoop registered a sent write's replies as awaited before sending
 	// it, so they stay counted.
@@ -7855,7 +7863,7 @@ func (c *attachClient) failQueuedWrites(err error) {
 		write := c.queue[0]
 		c.queue[0] = attachWrite{}
 		c.queue = c.queue[1:]
-		c.queuedBytes -= write.reservedBytes
+		c.releaseWriteLocked(write)
 		c.queueMu.Unlock()
 		c.trackQueryWrite(write, -1)
 		if write.complete != nil {
@@ -8027,6 +8035,7 @@ func (c *attachClient) queueWrite(write attachWrite) (<-chan error, bool) {
 		return nil, false
 	}
 	c.queuedBytes += write.reservedBytes
+	c.uncountedBytes += write.uncountedBytes
 	queueWasEmpty := len(c.queue) == 0
 	if attachWritesCanCoalesce(write) && len(c.queue) > 0 {
 		last := &c.queue[len(c.queue)-1]
@@ -8034,6 +8043,7 @@ func (c *attachClient) queueWrite(write attachWrite) (<-chan error, bool) {
 			len(last.data)+len(write.data) <= attachWriteChunkBytes {
 			last.data = append(last.data, write.data...)
 			last.reservedBytes += write.reservedBytes
+			last.uncountedBytes += write.uncountedBytes
 			wake := c.pace.noteQueuedLocked(write, c.queuedBytes, time.Now())
 			c.queueMu.Unlock()
 			if wake {
@@ -12947,7 +12957,7 @@ func (s *muxServer) resumePausedAttachForwarding(
 					buffered = queryData
 					failoverBuffered = queryData
 					secondaryBuffered = nil
-				} else if frame.late {
+				} else if frame.late && len(window.kittyImageOrder) > 0 {
 					// The redraw may paint every row anew, as Pi's does, over a
 					// frame that was made for another size. So it goes before the
 					// images too, which are placed where it left them.

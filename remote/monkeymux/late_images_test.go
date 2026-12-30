@@ -62,7 +62,14 @@ func attachDuringRedraw(t *testing.T, stream string) (*muxServer, *muxWindow, *r
 	}, func() {
 		t.Fatal("the attach did not ask for a redraw")
 	})
-	// The attach has attachMu from the start of the pause until it has left
+	holdRedrawPause(t, server, window)
+	return server, window, conn
+}
+
+// holdRedrawPause keeps the redraw pause of window until resumeHeldRedraw.
+func holdRedrawPause(t *testing.T, server *muxServer, window *muxWindow) {
+	t.Helper()
+	// An attach has attachMu from the start of the pause until it has left
 	// the images that the client still lacks.
 	server.attachMu.Lock()
 	server.mu.Lock()
@@ -72,9 +79,8 @@ func attachDuringRedraw(t *testing.T, stream string) (*muxServer, *muxWindow, *r
 	server.mu.Unlock()
 	server.attachMu.Unlock()
 	if !held {
-		t.Skip("the attach's redraw pause ended before the test could hold it")
+		t.Skip("the redraw pause ended before the test could hold it")
 	}
-	return server, window, conn
 }
 
 func resumeHeldRedraw(t *testing.T, server *muxServer, window *muxWindow) {
@@ -235,10 +241,11 @@ func TestAttachSendsImagesBeforeRedrawThatPlacesThem(t *testing.T) {
 		redraw string
 		sent   [2]int
 	}{
-		"places both":         {"\x1b[2;2H\x1b_Ga=p,i=1,C=1,q=2\x1b\\\x1b[4;2H\x1b_Ga=p,i=2,C=1,q=2\x1b\\", [2]int{1, 1}},
-		"sends one again":     {placedImage(1, 2, 2) + "\x1b[4;2H\x1b_Ga=p,i=2,C=1,q=2\x1b\\", [2]int{0, 1}},
-		"iTerm2 picture":      {picture, [2]int{1, 1}},
-		"on the other screen": {"\x1b[?1049l" + placedImage(1, 2, 2) + "\x1b[?1049h\x1b[2;2H\x1b_Ga=p,i=1,C=1,q=2\x1b\\", [2]int{1, 1}},
+		"places both":          {"\x1b[2;2H\x1b_Ga=p,i=1,C=1,q=2\x1b\\\x1b[4;2H\x1b_Ga=p,i=2,C=1,q=2\x1b\\", [2]int{1, 1}},
+		"sends one again":      {placedImage(1, 2, 2) + "\x1b[4;2H\x1b_Ga=p,i=2,C=1,q=2\x1b\\", [2]int{0, 1}},
+		"shows it, then sends": {"\x1b[4;2H\x1b_Ga=p,i=1,c=2,r=1,q=2\x1b\\behind it" + placedImage(1, 2, 2), [2]int{1, 1}},
+		"iTerm2 picture":       {picture, [2]int{1, 1}},
+		"on the other screen":  {"\x1b[?1049l" + placedImage(1, 2, 2) + "\x1b[?1049h\x1b[2;2H\x1b_Ga=p,i=1,C=1,q=2\x1b\\", [2]int{1, 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server, window, conn := attachDuringRedraw(t, pictureProgramStream(2))
@@ -333,6 +340,63 @@ func TestTakingOverShowsTextBeforeImages(t *testing.T) {
 			}
 			assertClientShows(t, window, conn.String())
 			assertClientShows(t, window, first.String())
+		})
+	}
+}
+
+// TestClientsOfAWindowWithoutImages spells out what the clients of a window
+// without images get, which has nothing to do with the order of images: a
+// replay as one attaches or takes over, then the redraw as the program wrote
+// it, or the screen as it was and what the program printed since.
+func TestClientsOfAWindowWithoutImages(t *testing.T) {
+	for name, test := range map[string]struct {
+		output  string
+		redraws bool
+	}{
+		"no output": {"", false},
+		"an update": {"\x1b[2;1Hspinner tick", false},
+		"a redraw":  {clearScreen + "painted again\x1b[?2026l", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, window, first := attachDuringRedraw(t, "\x1b[?1049h\x1b[2J\x1b[Hready\x1b[4;2H")
+			replay := func(frame []byte) string {
+				server.mu.Lock()
+				defer server.mu.Unlock()
+				mainScreen, _ := window.mainScreenReplayLocked(0)
+				return string(buildWindowReplay(window, mainScreen, frame, false))
+			}
+			wantFirst := replay(nil)
+			// redraw prints the output in the pause that the attach began, ends
+			// it and returns what every client gets.
+			redraw := func() string {
+				screen := window.screenLocked().Clone()
+				server.handleWindowOutput(window.id, []byte(test.output))
+				want := test.output
+				if !test.redraws {
+					want = replay(screen.RenderFrame()) + want
+				}
+				resumeHeldRedraw(t, server, window)
+				return terminalSynchronizedOutputBegin + want + terminalSynchronizedOutputEnd
+			}
+			wantFirst += redraw()
+
+			second := &recordingConn{}
+			client := registerTestAttachClient(t, server, second, "monkeyssh-2-0", 80, 40)
+			server.mu.Lock()
+			server.attachConn = second
+			server.mu.Unlock()
+			wantSecond := replay(nil)
+			if !server.replayFocusedWindowToClient(client, 80, 40) {
+				t.Fatal("the window was not replayed")
+			}
+			holdRedrawPause(t, server, window)
+			both := redraw()
+			if got := first.String(); got != wantFirst+both {
+				t.Errorf("the client that attached got\n%q, want\n%q", got, wantFirst+both)
+			}
+			if got := second.String(); got != wantSecond+both {
+				t.Errorf("the client that took over got\n%q, want\n%q", got, wantSecond+both)
+			}
 		})
 	}
 }
@@ -499,7 +563,7 @@ func TestAttachSendsImagesWithoutARedraw(t *testing.T) {
 
 // TestAttachImagesPassAFullQueue covers a client that takes over a window
 // while its link still has output queued, and a redraw as large as the queue
-// takes.
+// takes. Images that arrive faster than the link takes them do not pile up.
 func TestAttachImagesPassAFullQueue(t *testing.T) {
 	image := bytes.Repeat([]byte("1"), 2<<20)
 	for name, test := range map[string]struct{ queued, output int }{
@@ -523,11 +587,15 @@ func TestAttachImagesPassAFullQueue(t *testing.T) {
 			if at < 0 || at == len(client.queue)-1 {
 				t.Errorf("the image is write %d of %d", at, len(client.queue))
 			}
-			for _, write := range client.queue {
-				client.queuedBytes -= write.reservedBytes
+			client.enqueueAttachImages(image, 0)
+			if !client.queueClosed {
+				t.Error("images piled up in a full queue")
 			}
-			if client.queuedBytes != 0 {
-				t.Errorf("the queue counts %d bytes too many", client.queuedBytes)
+			for _, write := range client.queue {
+				client.releaseWriteLocked(write)
+			}
+			if client.queuedBytes != 0 || client.uncountedBytes != 0 {
+				t.Errorf("an empty queue counts %d bytes, and %d over its limit", client.queuedBytes, client.uncountedBytes)
 			}
 		})
 	}
