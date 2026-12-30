@@ -89,13 +89,13 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
 
     test('a new badge restores the last windows of its workspace', () async {
       const work = (backend: RemoteMuxBackend.tmux, name: 'work');
-      MuxBadgeController rebuilt() {
+      MuxBadgeController rebuilt({String extraFlags = '-L test'}) {
         final next = MuxBadgeController(
           getSession: () => session,
           resolveBackend: (_) => backend,
           resolveSessionName: (_, _) async => 'work',
           serviceForBackend: (_) => mux,
-          extraFlags: () => '-L test',
+          extraFlags: () => extraFlags,
           onWindowsChanged: published.add,
           disconnect: (_) async {},
         );
@@ -115,6 +115,9 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       final other = rebuilt()
         ..restore(session, (backend: RemoteMuxBackend.tmux, name: 'other'));
       expect(other.windows, isNull);
+      // The same name on another tmux server is another workspace.
+      final moved = rebuilt(extraFlags: '-L other')..restore(session, work);
+      expect(moved.windows, isNull);
       final next = rebuilt()..restore(session, work);
       expect(next.queried, isTrue);
       expect(next.windows, windows);

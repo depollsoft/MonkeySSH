@@ -640,6 +640,32 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    testWidgets('a plain shell shows the workspace it moves to', (
+      tester,
+    ) async {
+      final listed = <String>[];
+      final home = await pump(
+        tester,
+        live: [
+          LiveProject(
+            1,
+            'first',
+            [_window(0, 'inner')],
+            assigned: null,
+            openedAs: 'docs',
+          ),
+        ],
+        onListWindows: listed.add,
+      );
+      expect(listed.toSet(), {'first'});
+      listed.clear();
+      home.sessions.switchTo(1, 'second');
+      await tester.pumpAndSettle();
+      expect(listed.toSet(), {'second'});
+      expect(find.text('inner'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('the menu spares a terminal that has left the project', (
       tester,
     ) async {

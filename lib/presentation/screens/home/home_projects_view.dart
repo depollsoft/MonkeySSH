@@ -275,7 +275,10 @@ class _ProjectHostSection extends ConsumerWidget {
     // The newest attachment listed here wins. One shown as a shell, or under
     // another project, must not take the windows away from this project.
     final lists =
-        <(String, RemoteMuxBackend?), ({int id, RemoteMuxBackend? backend})>{};
+        <
+          (String, RemoteMuxBackend?),
+          ({int id, RemoteMuxBackend? backend, String workspace})
+        >{};
     for (final id in ids) {
       final assignment = ref.watch(connectionProjectProvider(id));
       final live = ref.watch(
@@ -285,6 +288,7 @@ class _ProjectHostSection extends ConsumerWidget {
               : (
                   connected: c.state == SshConnectionState.connected,
                   backend: c.remoteMuxBackend,
+                  workspace: c.remoteMuxSessionName?.trim() ?? '',
                   endpoint: c.endpointKey,
                 ),
         ),
@@ -296,7 +300,15 @@ class _ProjectHostSection extends ConsumerWidget {
       }
       final backend = live.backend ?? assignment?.backend;
       if (live.connected && (backend != null || assignment == null)) {
-        lists[(live.endpoint, backend)] = (id: id, backend: backend);
+        lists[(live.endpoint, backend)] = (
+          id: id,
+          backend: backend,
+          // A plain shell keeps its project while the multiplexer inside it
+          // moves between workspaces.
+          workspace: live.backend == null || live.workspace.isEmpty
+              ? entry.project.name
+              : live.workspace,
+        );
       }
     }
     final row = _ProjectHostRow(entry: entry);
@@ -323,7 +335,7 @@ class _ProjectHostSection extends ConsumerWidget {
               children: [
                 for (final id in shells)
                   _ProjectShellRow(hostId: entry.hostId, connectionId: id),
-                for (final (:id, :backend) in lists.values) ...[
+                for (final (:id, :backend, :workspace) in lists.values) ...[
                   if (lists.length > 1)
                     if (sessions.getActiveConnection(id)?.config
                         case final config?)
@@ -350,7 +362,7 @@ class _ProjectHostSection extends ConsumerWidget {
                       initiallyExpanded: false,
                       secondaryAttachments: const {},
                       connectionId: id,
-                      preferredSessionName: entry.project.name,
+                      preferredSessionName: workspace,
                       configuredMuxBackend:
                           backend ??
                           RemoteMuxBackendPresentation.fromStorageValue(

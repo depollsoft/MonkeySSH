@@ -19,7 +19,9 @@ typedef MuxWorkspace = ({RemoteMuxBackend backend, String name});
 /// disposed, and has to come back at its old height or it moves the rows
 /// around it. Entries go away with their session.
 final _lastWindows =
-    Expando<({MuxWorkspace workspace, List<TmuxWindow> windows})>();
+    Expando<
+      ({MuxWorkspace workspace, String? extraFlags, List<TmuxWindow> windows})
+    >();
 
 /// The workspace [session] has open, or was opened for. [backend] and [name]
 /// apply while neither is known.
@@ -94,10 +96,19 @@ class MuxBadgeController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Flags can select another tmux server, where the same window IDs mean
+  /// other windows.
+  String? _flagsFor(RemoteMuxBackend backend) =>
+      backend == RemoteMuxBackend.tmux ? extraFlags() : null;
+
   /// Shows the windows last listed for [workspace] until a query answers.
   void restore(SshSession session, MuxWorkspace workspace) {
     final last = _lastWindows[session];
-    if (last == null || last.workspace != workspace) return;
+    if (last == null ||
+        last.workspace != workspace ||
+        last.extraFlags != _flagsFor(workspace.backend)) {
+      return;
+    }
     windows = last.windows;
     sessionName = workspace.name;
     muxBackend = workspace.backend;
@@ -118,6 +129,7 @@ class MuxBadgeController extends ChangeNotifier {
         ? null
         : (
             workspace: (backend: muxBackend, name: sessionName),
+            extraFlags: _flagsFor(muxBackend),
             windows: windows,
           );
     _restored = false;
@@ -261,7 +273,7 @@ class MuxBadgeController extends ChangeNotifier {
         .watchWindowChanges(
           session,
           sessionName,
-          extraFlags: muxBackend == RemoteMuxBackend.tmux ? extraFlags() : null,
+          extraFlags: _flagsFor(muxBackend),
         )
         .listen((event) {
           if (!_isCurrentTmuxQuery(queryGeneration)) return;
@@ -359,7 +371,7 @@ class MuxBadgeController extends ChangeNotifier {
       final listed = await mux.listWindows(
         session,
         sessionName,
-        extraFlags: muxBackend == RemoteMuxBackend.tmux ? extraFlags() : null,
+        extraFlags: _flagsFor(muxBackend),
       );
       if (!_isCurrentTmuxQuery(queryGeneration)) {
         return;
