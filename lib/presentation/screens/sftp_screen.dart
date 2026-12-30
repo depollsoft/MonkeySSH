@@ -3448,7 +3448,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (e is! Exception && !isExpectedSshOperationError(e)) rethrow;
       return _showMessage('Upload failed. Check the connection and try again.');
     }
-    if (!mounted) return;
+    if (!mounted || _batchRunning) return;
     unawaited(
       telemetryService.logSftpTransferStarted(
         direction: 'upload',

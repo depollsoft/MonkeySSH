@@ -1863,6 +1863,45 @@ void main() {
       }
     }
 
+    testWidgets('Upload does not start twice while a new client opens', (
+      tester,
+    ) async {
+      final previous = FilePickerPlatform.instance;
+      FilePickerPlatform.instance = _SftpFilePicker()
+        ..files = [AppPlatformFile(name: 'a.txt', bytes: Uint8List(10))];
+      addTearDown(() => FilePickerPlatform.instance = previous);
+      final sshClient = ClosableMockSshClient();
+      final first = OneByOneSftpServer();
+      final second = OneByOneSftpServer();
+      final opened = Completer<SftpClient>();
+      var opens = 0;
+      when(sshClient.sftp)
+          .thenAnswer((_) async => opens++ == 0 ? first.client : opened.future);
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      first.client.close().ignore();
+      for (var i = 0; i < 2; i++) {
+        await tester.tap(findTooltip('Add to folder'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Upload files').last);
+        await tester.pumpAndSettle();
+      }
+      expect(second.requests, 1);
+      opened.complete(second.client);
+      await tester.pumpAndSettle();
+      expect(second.written, 10);
+      expect(opens, 2);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('a folder that finds only closed clients tries one more', (
       tester,
     ) async {
