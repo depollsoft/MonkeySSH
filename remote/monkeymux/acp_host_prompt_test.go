@@ -387,10 +387,21 @@ func TestOrchestratorPromptThatIsGivenUpIsNoWork(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
+	busy := func() string {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		return bridge.busyReasonLocked(time.Now())
+	}
 	waiting(1)
+	if busy() == "" {
+		t.Fatal("the chat may be stopped as idle with a prompt waiting")
+	}
 	// The caller hangs up before its prompt's turn came.
 	_ = peer.Close()
 	<-answered
 	waiting(0)
+	if reason := busy(); reason != "" {
+		t.Fatalf("the chat is still busy: %s", reason)
+	}
 	expectNoProviderLine(t, lines)
 }

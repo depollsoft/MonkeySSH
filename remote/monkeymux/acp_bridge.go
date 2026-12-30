@@ -5272,6 +5272,9 @@ func (b *acpBridge) busyReasonLocked(now time.Time) string {
 			return "native ACP chat has queued messages waiting to send"
 		}
 	}
+	if len(b.waitingPrompts) > 0 {
+		return "native ACP chat has messages of other agents waiting to send"
+	}
 	pending := b.push.pendingAttentionLocked(b.pendingRequests)
 	if pending.permission > 0 || pending.input > 0 {
 		return "native ACP chat has pending approvals or input requests"
