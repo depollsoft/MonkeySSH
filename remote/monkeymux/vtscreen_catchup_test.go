@@ -144,7 +144,7 @@ func (s *terminalStream) sgr() string {
 func (s *terminalStream) unknown() string {
 	return s.pick("\x1b[?6h", "\x1b[?5h", "\x1b[?J", "\x1b[20h", "\x1b[53m", "\x1b[6m", "\x1b[38;2;1m", "\x1b[99m", "\x1b(A", "\x1b*0", "\x1b#8",
 		"\x1bZ", "\x1b[3g", "\x1bH", "\x1b[8;5;9t", "\x1b[12\x18", "\x1b[1\x1b[2m", "\x1b\x1b[2m", "\x1bPq\x07", "\x1b_Ga=T;AAAA\x1b\\", "\x1b]1337;File=inline=1:aGk=\x07",
-		"\xff", "\x9b1m", "\xe6 ", "\x1c", "\x1b[2r\x1b[?1049h", "\x1b(0\x1b[?47h")
+		"\xff", "\xc0\xaf", "\x9b1m", "\xe6 ", "\x1c", "\x1b[2r\x1b[?1049h", "\x1b(0\x1b[?47h")
 }
 
 func (s *terminalStream) barrier() string {
@@ -225,7 +225,9 @@ func (s *terminalStream) piece() string {
 		return "\r" + strings.Repeat("w", s.width) + s.pick("", "\x1b[m", "\x1b7", "漢", "z")
 	case 25, 26:
 		return fmt.Sprintf("\x1b[%s;%sH\x1b]8;%s;https://example.com/%d\x07%s\x1b]8;;\x07", n, column,
-			s.pick("", "", "id=a", "id="+n), s.IntN(400), s.pick("", s.sgr())+s.text(s.width))
+			s.pick("", "", "id=a", "id="+n), s.IntN(400), s.pick("", s.sgr())+
+				// The cursor may jump before or in the label.
+				s.pick("", "", "\x1b["+strconv.Itoa(1+s.IntN(s.height))+";"+column+"H")+s.text(s.width)+s.pick("", "", "\x1b[C", "\x1b["+column+"G", "\r\n", "\b", "\x1b[A")+s.text(4))
 	case 27:
 		// A hyperlink that loses its first or its last cells.
 		first, text := 1+s.IntN(s.width), strings.Repeat("l", 1+s.IntN(s.width))
@@ -449,7 +451,9 @@ func TestCatchUpStopsWhereTheAppMayDiffer(t *testing.T) {
 		"\x1b[20h", "\x1b[2l", "\x1b[?3h", "\x1b[?5h", "\x1b[?6h", "\x1b[?1;1999h", "\x1b[?J", "\x1b[1;2;3r", "\x1b[1:2H", "\x1b[5y", "\x1b[4$h", "\x1b[8;5;9t",
 		"\x1b[2;4r\x1b[?1049h\x1b[r", "\x1b(0\x1b[?47h\x1b(B", "\x0e\x1b[?47h\x0f",
 		"\x1b[1\x1b[m", "\x1b[1\x18", "\x1b\x1b[m", "\x1b[\n1m", "\x1c", "\x1bPq\x07", "\x1bPtmux;\x1b\x1b[m\x1b\\", "\x1b]0;name\x18\x07",
-		"\x9b1m", "\x9d0;name\x07", "\xff", "\xe6 ",
+		"\x9b1m", "\x9d0;name\x07", "\xff", "\xe6 ", "\xc0\xaf", "\xed\xa0\x80",
+		"\x1b]8;;https://example.com\x07notes\x1b[1K\x1b]8;;\x07", "\x1b]8;;https://example.com\x07\x1bM\x1b]8;;\x07",
+		"\x1b]8;;https://example.com\x07\x1b[?1049h\x1b]8;;\x07", "\x1b[4h\x1b]8;;https://example.com\x07notes\x1b]8;;\x07\x1b[4l",
 		"\x1b_Ga=T;AAAA\x1b\\", "\x1b]1337;File=inline=1:aGVsbG8=\x07", "\x1b]66;s=2;big\x07", "\x1b]8\x07",
 	} {
 		screen := newTerminalScreen(20, 5)
@@ -458,11 +462,17 @@ func TestCatchUpStopsWhereTheAppMayDiffer(t *testing.T) {
 			t.Errorf("output after %q can be replaced", sequence)
 		}
 		// Only a real resize makes up for a size that the program asked for.
-		screen.Write([]byte("\x1bc"))
 		screen.Resize(20, 6)
+		screen.Write([]byte("\x1bc"))
 		if screen.Mark() == nil {
 			t.Errorf("output cannot be replaced after %q and a reset", sequence)
 		}
+	}
+	screen := newTerminalScreen(20, 5)
+	screen.Write([]byte("\x1b[8;5;9t\x1bcnotes at that size\r\n"))
+	screen.Resize(20, 6)
+	if screen.Mark() != nil {
+		t.Error("output after what another size wrapped can be replaced")
 	}
 }
 
@@ -499,15 +509,17 @@ func TestCatchUpRefusesWhatItCannotCarry(t *testing.T) {
 		"a hyperlink that scrolls off":       {"", link + "notes\x1b]8;;\x07" + strings.Repeat("\r\n", 30) + last},
 		"one that begins in the scrollback":  {"\x1b[5;1H" + link + strings.Repeat("a", 25) + "\x1b]8;;\x07\r\n\n\n\n\x1b[0m", "\x1b[1;1Hnotes" + last},
 		"one that ends below its first row":  {"\x1b[5;1H" + link + strings.Repeat("a", 45) + "\x1b]8;;\x07\r\n\n\n\x1b[0m", "\x1b[2;1Hnotes" + last},
+		"one longer than the screen":         {"", link + strings.Repeat("a", 150) + "\x1b]8;;\x07" + last},
 		"a title longer than is kept":        {"", "\x1b]0;" + strings.Repeat("a", 600) + "\x07"},
 		"an address longer than is kept":     {"", "\x1b]8;;https://example.com/" + strings.Repeat("a", 600) + "\x07notes\x1b]8;;\x07" + last},
 		"an address before many others":      {"", link + "notes\x1b]8;;\x07" + strings.Repeat("\x1b[2;1H\x1b]8;;https://example.com/2\x07x\x1b]8;;\x07", vtLinksKept) + last},
 		"a row with such an address":         {"\x1b]8;;https://example.com/" + strings.Repeat("a", 600) + "\x07notes\x1b]8;;\x07\x1b[0m", "\x1b[1;9Hmore" + last},
 		"a hyperlink on half a glyph":        {"\u2764\x1b[0m", link + "\ufe0f\x1b]8;;\x07" + last},
+		"one on half of the last glyph":      {"\x1b[2;1Hnotes\x1b[1;1H漢\x1b[1;2H" + link + "\x1b[C\x1b]8;;\x07\x1b[0m", "\x1b[2;1H\x1b[K"},
 		"a glyph that may go on":             {"", "e"},
 		"half a sequence":                    {"", "\x1b[3"},
 		"a synchronized block":               {"", "\x1b[?2026h"},
-		"a hyperlink in a prompt":            {"\r\n\x1b]133;B\x07" + link + "notes\x1b]8;;\x07\x1b]133;C\x07\x1b[0m", "\x1b[1;1Hnotes" + last},
+		"a hyperlink in a prompt":            {"\r\n\x1b]133;B\x07" + link + strings.Repeat("a", 25) + "\x1b]8;;\x07\x1b]133;C\x07\x1b[0m", "\x1b[1;1Hnotes" + last},
 		"a cursor saved behind a prompt":     {"\x1b]133;B\x07" + strings.Repeat("a", 20) + "\x1b]133;C\x07\x1b[0m", "\x1b7" + last},
 		"a line wrapped below a prompt":      {"\x1b]133;B\x07" + strings.Repeat("a", 20) + "\x1b]133;C\x07", "notes" + last},
 		"a scroll region":                    {"\x1b[2;5r", last},

@@ -495,6 +495,7 @@ func (s *terminalScreen) Reset() {
 	s.kittyLast = vtKittyPlaceholder{}
 	// Nothing is left for REP to repeat, as in the client.
 	s.lastPrinted = 0
+	s.links.open = 0
 	// The client clears both screens' placements but keeps the images, with
 	// their virtual placements, and a transmission still open (fullReset).
 	s.kittyDirect = nil
@@ -648,7 +649,7 @@ func (s *terminalScreen) Clone() *terminalScreen {
 	c.scrollback = s.scrollback.clone()
 	c.tabs = append([]bool(nil), s.tabs...)
 	c.parser = s.parser.clone()
-	c.links.targets = slices.Clone(s.links.targets)
+	c.links.kept = slices.Clone(s.links.kept)
 	c.kittyPlaceholderOrder = append([]string(nil), s.kittyPlaceholderOrder...)
 	c.kittyDirect = append([]vtKittyPlacement(nil), s.kittyDirect...)
 	c.kittyCommands = append([]vtKittyCommand(nil), s.kittyCommands...)
@@ -706,8 +707,10 @@ func (s *terminalScreen) Resize(width, height int) {
 	s.trail.barriers++
 	s.resizeMain(width, height)
 	s.resizeAlt(width, height)
-	// Lines may have moved between the scrollback and the screen.
-	s.links.above = s.links.last != 0
+	s.links.resized(s.width, width, height)
+	if s.links.open != 0 {
+		s.stray()
+	}
 	if width != s.width {
 		tabs := make([]bool, width)
 		for i := range tabs {
@@ -1095,8 +1098,9 @@ func (s *terminalScreen) pushScrollback(row []vtCell, wrapped bool, prompt uint8
 func (s *terminalScreen) appendScrollback(row []vtCell, wrapped bool, prompt uint8) {
 	s.trail.pushed++
 	sem, linked := vtScrollbackSem(row)
-	s.links.above = linked && vtLinkAtEnd(row)
+	s.links.above = max(s.links.above-1, 0)
 	if linked {
+		s.links.above = max(s.links.above, s.links.reach(row))
 		s.trail.barriers++
 	}
 	s.scrollbackScratch = renderVTCells(s.scrollbackScratch[:0], row)
@@ -1363,7 +1367,7 @@ func (s *terminalScreen) printASCIIRun(data []byte) int {
 			row[col-1] = s.blankCell()
 		}
 		for j := 0; j < count; j++ {
-			row[col+j] = vtCell{r: rune(data[i+j]), width: 1, sem: sem, attrs: s.attrs, link: s.links.open}
+			row[col+j] = vtCell{r: rune(data[i+j]), width: 1, sem: sem, attrs: s.attrs}
 		}
 		if col+count < len(row) && row[col+count].width == 0 {
 			row[col+count] = blankedHalf(row[col+count])
@@ -1396,7 +1400,11 @@ func (s *terminalScreen) step(b byte) {
 				p.utf8[p.utf8Len] = b
 				p.utf8Len++
 				if p.utf8Len == p.utf8Need {
-					r, _ := utf8.DecodeRune(p.utf8[:p.utf8Len])
+					r, size := utf8.DecodeRune(p.utf8[:p.utf8Len])
+					if size != p.utf8Len {
+						// The app's terminal may print several replacements.
+						s.stray()
+					}
 					p.utf8Need = 0
 					p.utf8Len = 0
 					s.print(r)
@@ -2015,6 +2023,12 @@ func (s *terminalScreen) scrollRegionUp(top, bottom, n int) {
 			s.pushScrollback(g.rows[top+i], g.wrapped[top+i], g.prompt[top+i])
 		}
 	}
+	if s.links.open != 0 {
+		s.links.row -= n
+		if top != 0 || bottom != s.height-1 || s.altActive && s.links.row < 0 {
+			s.stray()
+		}
+	}
 	// Recycle the rows leaving the region as the fresh rows entering it, so
 	// scrolling output allocates nothing per line.
 	recycled := s.recycleRows(g.rows[top : top+n])
@@ -2202,14 +2216,14 @@ func (s *terminalScreen) print(r rune) {
 		row[col+1] = blankedHalf(row[col+1])
 	}
 	sem := s.semantic().content
-	row[col] = vtCell{r: r, width: uint8(width), sem: sem, attrs: s.attrs, link: s.links.open}
+	row[col] = vtCell{r: r, width: uint8(width), sem: sem, attrs: s.attrs}
 	s.lastPrinted = r
 	// A one-column screen has no room for the second half.
 	if width == 2 && col+1 < len(row) {
 		if col+2 < len(row) && row[col+1].width == 2 {
 			row[col+2] = blankedHalf(row[col+2])
 		}
-		row[col+1] = vtCell{width: 0, sem: sem, attrs: s.attrs, link: s.links.open}
+		row[col+1] = vtCell{width: 0, sem: sem, attrs: s.attrs}
 	}
 	if col+width >= s.width {
 		g.cursorCol = s.width - 1
@@ -2598,7 +2612,7 @@ func (s *terminalScreen) switchScreen(toAlt bool, savedCursor bool) {
 		return
 	}
 	// The client keeps the scroll region and the character sets per screen.
-	if s.top != 0 || s.bottom != s.height-1 || s.g0Graphics || s.g1Graphics || s.shiftOut {
+	if s.top != 0 || s.bottom != s.height-1 || s.g0Graphics || s.g1Graphics || s.shiftOut || s.links.open != 0 {
 		s.stray()
 	}
 	from := s.grid()
