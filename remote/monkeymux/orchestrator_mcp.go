@@ -309,10 +309,10 @@ func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope st
 			_, _, _, _, _ = s.applySessionWorktrees(scopedKey, livePaths, rev, "")
 			return livePaths, updated, serverID, orderRevision, stateRevision, nil
 		} else if window.nativeAcpSessionID == "" {
-			window.nativeAcpSessionID = scopedSessionID
+			window.setNativeAcpSessionIDLocked(scopedSessionID)
 		}
 	} else if discoveredNativeSessionID != "" && window.nativeAcpBridgeID == bridgeID && window.nativeAcpSessionID == "" {
-		window.nativeAcpSessionID = discoveredNativeSessionID
+		window.setNativeAcpSessionIDLocked(discoveredNativeSessionID)
 	}
 
 	key, hasKey := window.windowSessionKeyLocked()
@@ -1396,7 +1396,13 @@ const orchestratorMcpInstructions = "A MonkeyMux workspace holds terminal and na
 	"and alert the user with `notify_user` if needed. " +
 	"By default tools target the current MonkeyMux workspace (omit `workspace`), and `create_window` opens new windows " +
 	"in the background (`background: true`) so you do not disrupt the user's active view unless you set `background: false` " +
-	"or call `select_window`. Call `list_windows` first to orient yourself and see which window is yours (`isSelf: true`)."
+	"or call `select_window`. Call `list_windows` first to orient yourself and see which window is yours (`isSelf: true`). " +
+	"After creating a pull request or issue, immediately call `report_artifact` with its canonical HTTPS URL, title, " +
+	"repository, number, and current status (`draft` or `open`). Report the same URL again when you observe a status " +
+	"change (`draft`, `open`, `merged`, or `closed`). Also call `report_artifact` with `kind: \"file\"` and `path` " +
+	"for durable local files you create specifically for the user to inspect (such as specs, plans, reports, or " +
+	"generated images), not routine source edits. Do not report incidental links, repeat unchanged reports, or poll " +
+	"solely to refresh artifacts. Call `remove_artifact` if you reported an artifact in error."
 
 func orchestratorObjectSchema(required []string, properties map[string]any) map[string]any {
 	if required == nil {
@@ -1475,7 +1481,11 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			},
 			"yolo": map[string]any{
 				"type":        "boolean",
-				"description": "When launching `agent`, include its auto-approve permission flags.",
+				"description": "When launching `agent`, enable or disable auto-approve permissions. Omit to inherit from your current session. Cannot be combined with `read_only: true`.",
+			},
+			"read_only": map[string]any{
+				"type":        "boolean",
+				"description": "When launching `agent`, restrict the window to read-only permissions (disables auto-approve, applies read-only CLI flags when supported, and defaults `orchestrator_mcp` to false). Omit to inherit from your current session. Cannot be combined with `yolo: true`.",
 			},
 			"resume_session": map[string]any{
 				"type":        "string",
@@ -1631,7 +1641,11 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			},
 			"yolo": map[string]any{
 				"type":        "boolean",
-				"description": "When launching `agent`, pass its auto-approve permission flags when supported.",
+				"description": "When launching `agent`, enable or disable auto-approve permissions (CLI flags for terminal windows, and bridge/provider permissions for `kind: \"acp\"`). Omit to inherit from your current session. Cannot be combined with `read_only: true`.",
+			},
+			"read_only": map[string]any{
+				"type":        "boolean",
+				"description": "When launching `agent`, restrict the window to read-only permissions (selects a read-only/plan mode and denies non-read permission requests for `kind: \"acp\"`, applies read-only CLI flags when supported for terminal windows, and defaults `orchestrator_mcp` to false). Omit to inherit from your current session. Cannot be combined with `yolo: true`.",
 			},
 			"resume_session": map[string]any{
 				"type":        "string",
@@ -2074,6 +2088,67 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"force": map[string]any{
 				"type":        "boolean",
 				"description": "Deliver even if a device appears to be currently viewing the target window (still obeys opt-in preferences and rate limits).",
+			},
+		}),
+	},
+	{
+		Name:  "report_artifact",
+		Title: "Link a PR, issue, or local file to this window",
+		Description: "Attach or update a pull request, issue, or durable local file on your own MonkeyMux " +
+			"window so MonkeySSH can surface a quick jump pill for the user (opening PRs/issues in the browser " +
+			"and local files over SFTP in MonkeySSH's viewer). Call immediately after creating a PR or issue, " +
+			"and call again with the same URL when its status changes. Upserts idempotently by canonical URL " +
+			"or path and preserves omitted fields.",
+		InputSchema: orchestratorObjectSchema([]string{"kind"}, map[string]any{
+			"kind": map[string]any{
+				"type":        "string",
+				"enum":        []string{"pull_request", "issue", "file"},
+				"description": "Artifact category.",
+			},
+			"url": map[string]any{
+				"type":        "string",
+				"description": "Canonical HTTPS URL (required for pull_request and issue; no embedded credentials).",
+			},
+			"path": map[string]any{
+				"type":        "string",
+				"description": "Remote filesystem path on this host to open over SFTP (required for file; relative paths resolve against the window working directory).",
+			},
+			"title": map[string]any{
+				"type":        "string",
+				"description": "Short human-readable title (e.g. the pull request title or document name).",
+			},
+			"repo": map[string]any{
+				"type":        "string",
+				"description": "Optional repository identifier (e.g. \"owner/repo\"). Inferred automatically from recognized GitHub/GitLab/Bitbucket/Codeberg/Azure URLs when omitted.",
+			},
+			"number": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"description": "Optional pull request or issue number. Inferred automatically from recognized URLs when omitted.",
+			},
+			"ref": map[string]any{
+				"type":        "string",
+				"description": "Optional short reference label when no numeric ID applies.",
+			},
+			"status": map[string]any{
+				"type":        "string",
+				"description": "Optional status for the kind: pull_request (open, draft, merged, closed), issue (open, closed), file (draft, ready).",
+			},
+		}),
+	},
+	{
+		Name:  "remove_artifact",
+		Title: "Remove a linked artifact from this window",
+		Description: "Unlink an artifact previously attached to your own MonkeyMux window with `report_artifact`, " +
+			"such as an erroneous URL or path. Do not call this when a PR or issue merges or closes; update its status with `report_artifact` instead.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"url": map[string]any{
+				"type":        "string",
+				"description": "Canonical HTTPS URL of the pull_request or issue artifact to remove.",
+			},
+			"path": map[string]any{
+				"type":        "string",
+				"description": "Filesystem path of the file artifact to remove.",
 			},
 		}),
 	},

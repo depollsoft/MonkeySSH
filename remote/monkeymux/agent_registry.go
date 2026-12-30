@@ -79,6 +79,7 @@ type agentLaunchSpec struct {
 	executable            string
 	executableSearchOrder []string
 	permissionFlags       string
+	readOnlyFlags         string
 	yoloEnvKey            string
 	yoloEnvValue          string
 	resumeArgument        string
@@ -256,6 +257,7 @@ func init() {
 			launch: agentLaunchSpec{
 				executable:          "claude",
 				permissionFlags:     "--dangerously-skip-permissions",
+				readOnlyFlags:       "--permission-mode plan",
 				resumeArgument:      "--resume",
 				wrappedLaunch:       true,
 				prepareLaunch:       claudePrepareLaunch,
@@ -333,6 +335,7 @@ func init() {
 			launch: agentLaunchSpec{
 				executable:      "codex",
 				permissionFlags: "--yolo",
+				readOnlyFlags:   "--sandbox read-only",
 				resumeArgument:  "resume",
 				wrappedLaunch:   true,
 				prepareLaunch:   codexPrepareLaunch,

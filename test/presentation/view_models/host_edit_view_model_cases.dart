@@ -81,6 +81,7 @@ HostEditDraft _draft({
   disableAgentTmuxStatusBar: false,
   startClisInYoloMode: false,
   autoForwardPorts: autoForwardPorts,
+  connectOnLaunch: false,
   notificationPrefs: const HostNotificationPrefs(),
   agentFeatures: agentFeatures,
 );

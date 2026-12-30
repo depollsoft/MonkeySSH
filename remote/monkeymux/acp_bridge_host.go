@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 )
@@ -514,15 +516,76 @@ func (b *acpBridge) waitHostIdleWithGate(
 
 var errAcpHostPromptAborted = errors.New("host prompt aborted before send")
 
+func stricterAcpPermissionPolicy(a, b string) string {
+	a = normalizeAcpPermissionPolicy(a)
+	b = normalizeAcpPermissionPolicy(b)
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	if acpPermissionPolicyRank(b) < acpPermissionPolicyRank(a) {
+		return b
+	}
+	return a
+}
+
+func (b *acpBridge) childRetainedPermissionPolicyLocked(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	index, ok := b.childIndex[sessionID]
+	if !ok || index < 0 || index >= len(b.childAssociations) {
+		return ""
+	}
+	meta, ok := parseAcpChildMonkeySSHMeta(b.childAssociations[index].Update.Meta)
+	if !ok {
+		return ""
+	}
+	return normalizeAcpPermissionPolicy(meta.PermissionPolicy)
+}
+
+func parseAcpRequestPermissionPolicy(requestParams json.RawMessage) string {
+	if len(requestParams) == 0 {
+		return ""
+	}
+	var params struct {
+		Meta json.RawMessage `json:"_meta"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil || len(params.Meta) == 0 {
+		return ""
+	}
+	meta, ok := parseAcpChildMonkeySSHMeta(params.Meta)
+	if !ok {
+		return ""
+	}
+	return normalizeAcpPermissionPolicy(meta.PermissionPolicy)
+}
+
 func (b *acpBridge) hostAutoApproveForSessionLocked(sessionID string) bool {
+	return b.hostPermissionPolicyForSessionLocked(sessionID) == acpPermissionPolicyYolo
+}
+
+func (b *acpBridge) hostPermissionPolicyForSessionLocked(sessionID string) string {
 	seen := map[string]bool{}
+	resolved := ""
+	hasExplicit := false
 	for current := sessionID; current != "" && !seen[current]; {
 		seen[current] = true
-		// Honor the nearest explicit per-session override (such as a downgraded
-		// handoff child's auto_approve: false) before inheriting from ancestors
-		// or the bridge default.
-		if enabled, ok := b.hostAutoApproveBySession[current]; ok {
-			return enabled
+		if policy, ok := b.hostPermissionPolicyBySession[current]; ok && policy != "" {
+			resolved = stricterAcpPermissionPolicy(resolved, policy)
+			hasExplicit = true
+		} else if enabled, ok := b.hostAutoApproveBySession[current]; ok {
+			if enabled {
+				resolved = stricterAcpPermissionPolicy(resolved, acpPermissionPolicyYolo)
+			} else {
+				resolved = stricterAcpPermissionPolicy(resolved, acpPermissionPolicyAsk)
+			}
+			hasExplicit = true
+		}
+		if childPolicy := b.childRetainedPermissionPolicyLocked(current); childPolicy != "" {
+			resolved = stricterAcpPermissionPolicy(resolved, childPolicy)
 		}
 		// A child a rewind removed keeps to what its parent's chat allows.
 		parent := b.childParentLocked(current)
@@ -531,7 +594,350 @@ func (b *acpBridge) hostAutoApproveForSessionLocked(sessionID string) bool {
 		}
 		current = parent
 	}
-	return b.hostAutoApprove
+	bridgePolicy := normalizeAcpPermissionPolicy(b.hostPermissionPolicy)
+	if bridgePolicy == "" && b.hostAutoApprove {
+		bridgePolicy = acpPermissionPolicyYolo
+	}
+	if !hasExplicit || !b.hostSessionScopedPolicy {
+		resolved = stricterAcpPermissionPolicy(resolved, bridgePolicy)
+	}
+	return resolved
+}
+
+func (b *acpBridge) hostReadOnlyAutoApproveReadsForSessionLocked(sessionID string) bool {
+	seen := map[string]bool{}
+	for current := sessionID; current != "" && !seen[current]; {
+		seen[current] = true
+		if enabled, ok := b.hostReadOnlyAutoApproveReadsBySession[current]; ok {
+			return enabled
+		}
+		parent := b.childParentLocked(current)
+		if parent == "" {
+			parent = b.rootSessionIDLocked(current)
+		}
+		current = parent
+	}
+	return b.hostReadOnlyAutoApproveReads
+}
+
+type acpPendingPermissionMeta struct {
+	rawID     json.RawMessage
+	sessionID string
+	params    json.RawMessage
+	rawData   json.RawMessage
+}
+
+type acpHostTrackedToolCall struct {
+	kind               string
+	hasNonReadKind     bool
+	hasMutationContent bool
+}
+
+type acpHostPermissionDecision int
+
+const (
+	acpHostPermissionRelay acpHostPermissionDecision = iota
+	acpHostPermissionApprove
+	acpHostPermissionDeny
+)
+
+const (
+	acpHostMaxTrackedToolCallMeta     = 512
+	acpHostMaxEvictedToolCallMeta     = 1024
+	acpHostMaxEvictedOverflowSessions = 256
+)
+
+func isAcpReadToolKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "read", "search", "think":
+		return true
+	default:
+		return false
+	}
+}
+
+func acpContentContainsMutation(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return false
+	}
+	checkOne := func(item json.RawMessage) bool {
+		var obj struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(item, &obj) != nil {
+			return true
+		}
+		switch strings.ToLower(strings.TrimSpace(obj.Type)) {
+		case "content", "terminal":
+			return false
+		default:
+			// "diff", "session_reference", or unknown content fails closed.
+			return true
+		}
+	}
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if json.Unmarshal(trimmed, &items) != nil {
+			return true
+		}
+		for _, item := range items {
+			if checkOne(item) {
+				return true
+			}
+		}
+		return false
+	}
+	return checkOne(trimmed)
+}
+
+func (b *acpBridge) observeHostToolCallUpdateLocked(sessionID, kind string, params json.RawMessage) {
+	if sessionID == "" || len(params) == 0 {
+		return
+	}
+	var payload struct {
+		Update struct {
+			ToolCallID json.RawMessage `json:"toolCallId"`
+			Kind       string          `json:"kind"`
+			Content    json.RawMessage `json:"content"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &payload) != nil {
+		return
+	}
+	toolCallID := acpJSONIdentifier(payload.Update.ToolCallID)
+	if toolCallID == "" {
+		return
+	}
+	key := sessionID + "\x00" + toolCallID
+	if b.hostToolCalls == nil {
+		b.hostToolCalls = map[string]acpHostTrackedToolCall{}
+	}
+	entry, exists := b.hostToolCalls[key]
+	if !exists {
+		if _, wasEvictedUnsafe := b.hostEvictedToolCalls[key]; wasEvictedUnsafe {
+			entry.hasNonReadKind = true
+			entry.hasMutationContent = true
+		}
+	}
+	if toolKind := strings.TrimSpace(payload.Update.Kind); toolKind != "" {
+		entry.kind = toolKind
+		if !isAcpReadToolKind(toolKind) {
+			entry.hasNonReadKind = true
+		}
+	}
+	if acpContentContainsMutation(payload.Update.Content) {
+		entry.hasMutationContent = true
+	}
+	b.hostToolCalls[key] = entry
+	if !exists {
+		b.hostToolCallOrder = append(b.hostToolCallOrder, key)
+		for len(b.hostToolCallOrder) > acpHostMaxTrackedToolCallMeta {
+			oldest := b.hostToolCallOrder[0]
+			b.hostToolCallOrder = b.hostToolCallOrder[1:]
+			evicted := b.hostToolCalls[oldest]
+			delete(b.hostToolCalls, oldest)
+			if evicted.hasNonReadKind || evicted.hasMutationContent {
+				b.recordEvictedUnsafeToolCallLocked(oldest)
+			}
+		}
+	}
+}
+
+func (b *acpBridge) recordEvictedUnsafeToolCallLocked(key string) {
+	if b.hostEvictedToolCalls == nil {
+		b.hostEvictedToolCalls = map[string]struct{}{}
+	}
+	if _, exists := b.hostEvictedToolCalls[key]; exists {
+		return
+	}
+	b.hostEvictedToolCalls[key] = struct{}{}
+	b.hostEvictedToolCallOrder = append(b.hostEvictedToolCallOrder, key)
+	for len(b.hostEvictedToolCallOrder) > acpHostMaxEvictedToolCallMeta {
+		dropped := b.hostEvictedToolCallOrder[0]
+		b.hostEvictedToolCallOrder = b.hostEvictedToolCallOrder[1:]
+		delete(b.hostEvictedToolCalls, dropped)
+		sessionID, _, _ := strings.Cut(dropped, "\x00")
+		if sessionID == "" {
+			b.hostEvictedToolCallsOverflow = true
+			continue
+		}
+		if b.hostEvictedOverflowSessions == nil {
+			b.hostEvictedOverflowSessions = map[string]bool{}
+		}
+		if !b.hostEvictedOverflowSessions[sessionID] {
+			if len(b.hostEvictedOverflowSessions) >= acpHostMaxEvictedOverflowSessions {
+				b.hostEvictedToolCallsOverflow = true
+			} else {
+				b.hostEvictedOverflowSessions[sessionID] = true
+			}
+		}
+	}
+}
+
+func (b *acpBridge) acpIsReadOnlyPermissionRequestLocked(sessionID string, requestParams json.RawMessage) bool {
+	if acpIsInteractionPermission(requestParams) {
+		return false
+	}
+	var params struct {
+		ToolCall *struct {
+			ToolCallID json.RawMessage `json:"toolCallId"`
+			Kind       string          `json:"kind"`
+			Content    json.RawMessage `json:"content"`
+		} `json:"toolCall"`
+		Subject *struct {
+			Type     string `json:"type"`
+			ToolCall *struct {
+				ToolCallID json.RawMessage `json:"toolCallId"`
+				Kind       string          `json:"kind"`
+				Content    json.RawMessage `json:"content"`
+			} `json:"toolCall"`
+		} `json:"subject"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil {
+		return false
+	}
+	if params.Subject != nil {
+		subjectType := strings.ToLower(strings.TrimSpace(params.Subject.Type))
+		if subjectType != "" && subjectType != "tool_call" {
+			return false
+		}
+	}
+	var requestKind string
+	var hasMutationContent bool
+	if params.ToolCall != nil {
+		requestKind = strings.TrimSpace(params.ToolCall.Kind)
+		if acpContentContainsMutation(params.ToolCall.Content) {
+			hasMutationContent = true
+		}
+	}
+	if params.Subject != nil && params.Subject.ToolCall != nil {
+		subjKind := strings.TrimSpace(params.Subject.ToolCall.Kind)
+		if subjKind != "" {
+			if requestKind != "" && !strings.EqualFold(requestKind, subjKind) {
+				return false
+			}
+			if requestKind == "" {
+				requestKind = subjKind
+			}
+		}
+		if acpContentContainsMutation(params.Subject.ToolCall.Content) {
+			hasMutationContent = true
+		}
+	}
+	if hasMutationContent {
+		return false
+	}
+	if requestKind != "" && !isAcpReadToolKind(requestKind) {
+		return false
+	}
+	if b.hostEvictedToolCallsOverflow || (sessionID != "" && b.hostEvictedOverflowSessions[sessionID]) {
+		return false
+	}
+	toolCallID := acpPermissionToolCallID(requestParams)
+	var tracked acpHostTrackedToolCall
+	if sessionID != "" && toolCallID != "" {
+		key := sessionID + "\x00" + toolCallID
+		if _, evictedUnsafe := b.hostEvictedToolCalls[key]; evictedUnsafe {
+			return false
+		}
+		if b.hostToolCalls != nil {
+			tracked = b.hostToolCalls[key]
+		}
+	}
+	if tracked.hasNonReadKind || tracked.hasMutationContent {
+		return false
+	}
+	resolvedKind := requestKind
+	if resolvedKind == "" {
+		resolvedKind = tracked.kind
+	}
+	return isAcpReadToolKind(resolvedKind)
+}
+
+func (b *acpBridge) acpIsSafeReadOnlyInteractionQuestionLocked(sessionID string, requestParams json.RawMessage) bool {
+	ids := parseAcpPermissionIdentifiers(requestParams)
+	if !ids.anyInteraction || ids.conflicting || ids.canonicalID == "" {
+		return false
+	}
+	var params struct {
+		ToolCall *struct {
+			Kind    string          `json:"kind"`
+			Content json.RawMessage `json:"content"`
+		} `json:"toolCall"`
+		Subject *struct {
+			Type     string `json:"type"`
+			ToolCall *struct {
+				Kind    string          `json:"kind"`
+				Content json.RawMessage `json:"content"`
+			} `json:"toolCall"`
+		} `json:"subject"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil {
+		return false
+	}
+	if params.Subject != nil {
+		subjectType := strings.ToLower(strings.TrimSpace(params.Subject.Type))
+		if subjectType != "" && subjectType != "tool_call" {
+			return false
+		}
+	}
+	if params.ToolCall != nil {
+		if k := strings.TrimSpace(params.ToolCall.Kind); k != "" && !isAcpReadToolKind(k) {
+			return false
+		}
+		if acpContentContainsMutation(params.ToolCall.Content) {
+			return false
+		}
+	}
+	if params.Subject != nil && params.Subject.ToolCall != nil {
+		if k := strings.TrimSpace(params.Subject.ToolCall.Kind); k != "" && !isAcpReadToolKind(k) {
+			return false
+		}
+		if acpContentContainsMutation(params.Subject.ToolCall.Content) {
+			return false
+		}
+	}
+	if b.hostEvictedToolCallsOverflow || (sessionID != "" && b.hostEvictedOverflowSessions[sessionID]) {
+		return false
+	}
+	if sessionID != "" {
+		key := sessionID + "\x00" + ids.canonicalID
+		if _, evictedUnsafe := b.hostEvictedToolCalls[key]; evictedUnsafe {
+			return false
+		}
+		if b.hostToolCalls != nil {
+			tracked := b.hostToolCalls[key]
+			if tracked.hasNonReadKind || tracked.hasMutationContent ||
+				(tracked.kind != "" && !isAcpReadToolKind(tracked.kind)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (b *acpBridge) hostPermissionDecisionForSessionLocked(sessionID string, requestParams json.RawMessage) acpHostPermissionDecision {
+	policy := stricterAcpPermissionPolicy(
+		b.hostPermissionPolicyForSessionLocked(sessionID),
+		parseAcpRequestPermissionPolicy(requestParams),
+	)
+	if policy == acpPermissionPolicyReadOnly {
+		if b.acpIsSafeReadOnlyInteractionQuestionLocked(sessionID, requestParams) {
+			return acpHostPermissionRelay
+		}
+		if b.acpIsReadOnlyPermissionRequestLocked(sessionID, requestParams) {
+			if b.hostReadOnlyAutoApproveReadsForSessionLocked(sessionID) {
+				return acpHostPermissionApprove
+			}
+			return acpHostPermissionRelay
+		}
+		return acpHostPermissionDeny
+	}
+	if policy == acpPermissionPolicyYolo {
+		return acpHostPermissionApprove
+	}
+	return acpHostPermissionRelay
 }
 
 // hostPrompt sends text to sessionID as a prompt once the session is idle,
@@ -860,6 +1266,15 @@ func acpIsInteractionPermission(requestParams json.RawMessage) bool {
 	return ids.anyInteraction || ids.conflicting
 }
 
+// acpIsUserInteractionQuestion reports whether a permission request is a
+// well-formed, non-conflicting interaction_* user-input question exempt from
+// automatic readOnly denial. Conflicting or malformed identifiers fail closed
+// under readOnly.
+func acpIsUserInteractionQuestion(requestParams json.RawMessage) bool {
+	ids := parseAcpPermissionIdentifiers(requestParams)
+	return ids.anyInteraction && !ids.conflicting
+}
+
 // acpAllowOnceOption returns the allow-once option of a permission request,
 // or nothing when it offers none or is an interaction_* user-input request.
 func acpAllowOnceOption(requestParams json.RawMessage) string {
@@ -883,19 +1298,206 @@ func acpAllowOnceOption(requestParams json.RawMessage) string {
 	return ""
 }
 
+// acpRejectOnceOption returns the reject-once option of a permission request,
+// or nothing when none is offered. Never picks reject_always so a persistent
+// provider deny cannot outlive a session's read-only limit.
+func acpRejectOnceOption(requestParams json.RawMessage) string {
+	var params struct {
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Kind     string `json:"kind"`
+		} `json:"options"`
+	}
+	if json.Unmarshal(requestParams, &params) != nil {
+		return ""
+	}
+	for _, option := range params.Options {
+		if option.Kind == "reject_once" && option.OptionID != "" {
+			return option.OptionID
+		}
+	}
+	return ""
+}
+
+// acpResponseApprovesPermission reports whether a JSON-RPC result for
+// session/request_permission approves the request (or fails to parse cleanly
+// as a cancellation or rejection).
+func acpResponseApprovesPermission(result json.RawMessage, requestParams json.RawMessage) bool {
+	if len(bytes.TrimSpace(result)) == 0 {
+		return false
+	}
+	var res struct {
+		Outcome struct {
+			Outcome  string `json:"outcome"`
+			OptionID string `json:"optionId"`
+		} `json:"outcome"`
+	}
+	if json.Unmarshal(result, &res) != nil {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(res.Outcome.Outcome), "cancelled") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(res.Outcome.Outcome), "selected") {
+		var params struct {
+			Options []struct {
+				OptionID string `json:"optionId"`
+				Kind     string `json:"kind"`
+			} `json:"options"`
+		}
+		if json.Unmarshal(requestParams, &params) == nil {
+			for _, opt := range params.Options {
+				if opt.OptionID == res.Outcome.OptionID {
+					kind := strings.ToLower(strings.TrimSpace(opt.Kind))
+					return kind != "reject_once" && kind != "reject_always"
+				}
+			}
+		}
+		return true
+	}
+	return true
+}
+
+// denyProhibitedPendingPermissionsLocked atomically denies every still-pending
+// permission request that is now prohibited under the bridge's live readOnly
+// policy and tracked tool-call state. Callers must flush the returned payloads
+// via flushHostPermissionDenials after releasing b.mu.
+func (b *acpBridge) denyProhibitedPendingPermissionsLocked() (responses []json.RawMessage, resolvedIDs []json.RawMessage) {
+	if b.state != "running" || len(b.pendingPermissions) == 0 {
+		return nil, nil
+	}
+	keys := slices.Sorted(maps.Keys(b.pendingPermissions))
+	for _, key := range keys {
+		meta := b.pendingPermissions[key]
+		if _, pending := b.pendingRequests[key]; !pending {
+			if _, claimed := b.claimedRequests[key]; !claimed {
+				delete(b.pendingPermissions, key)
+			}
+			continue
+		}
+		if b.hostPermissionDecisionForSessionLocked(meta.sessionID, meta.params) != acpHostPermissionDeny {
+			continue
+		}
+		delete(b.pendingPermissions, key)
+		delete(b.pendingRequests, key)
+		delete(b.directed, key)
+		delete(b.push.attention, key)
+		b.releasePendingReplayLocked(key)
+		b.rememberCancelledRequestLocked(key)
+		if response := buildAcpHostDenyPermissionResponse(acpEnvelope{ID: meta.rawID, Params: meta.params}); response != nil {
+			responses = append(responses, response)
+			resolvedIDs = append(resolvedIDs, meta.rawID)
+		}
+	}
+	return responses, resolvedIDs
+}
+
+func (b *acpBridge) flushHostPermissionDenials(responses, resolvedIDs []json.RawMessage) bool {
+	for _, id := range resolvedIDs {
+		b.publishNotice(acpRequestResolvedNotice(id), acpEventRoute{})
+	}
+	for _, response := range responses {
+		if errors.Is(b.queueProviderInput(response, nil), errAcpProviderInputFull) {
+			return false
+		}
+	}
+	return true
+}
+
 // hostApprovePermission answers a permission request the way the app does
 // for a session that approves on its own: with the request's allow-once
-// option. Interaction questions (interaction_*) and requests without an
-// allow-once option are left for the user. The app may answer the same
-// request; the bridge forwards whichever answer claims it first.
+// option. Before claiming the request, it revalidates the live permission
+// policy and tracked tool state atomically under b.mu so a concurrent
+// downgrade to ask or readOnly cannot be bypassed by an already-scheduled
+// host approval.
 func (b *acpBridge) hostApprovePermission(request acpEnvelope) {
 	option := acpAllowOnceOption(request.Params)
 	if option == "" {
 		return
 	}
-	b.hostAnswer(request.ID, "result", map[string]any{
-		"outcome": map[string]string{"outcome": "selected", "optionId": option},
+	key := acpRequestKey(request.ID)
+	b.mu.Lock()
+	if _, cancelled := b.cancelledRequests[key]; cancelled {
+		b.mu.Unlock()
+		return
+	}
+	if _, pending := b.pendingRequests[key]; !pending {
+		b.mu.Unlock()
+		return
+	}
+	meta, hasPerm := b.pendingPermissions[key]
+	if !hasPerm {
+		meta = acpPendingPermissionMeta{
+			rawID:     slices.Clone(request.ID),
+			sessionID: acpSessionID(request.Params),
+			params:    slices.Clone(request.Params),
+		}
+	}
+	switch b.hostPermissionDecisionForSessionLocked(meta.sessionID, meta.params) {
+	case acpHostPermissionApprove:
+		delete(b.pendingRequests, key)
+		if b.claimedRequests == nil {
+			b.claimedRequests = map[string]bool{}
+		}
+		b.claimedRequests[key] = false
+		b.mu.Unlock()
+		response, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      request.ID,
+			"result": map[string]any{
+				"outcome": map[string]string{"outcome": "selected", "optionId": option},
+			},
+		})
+		if err != nil {
+			b.unclaimClientResponse(acpEnvelope{ID: request.ID})
+			return
+		}
+		_ = b.forwardHostApproveInput(response, parseAcpEnvelope(response))
+	case acpHostPermissionDeny:
+		delete(b.pendingPermissions, key)
+		delete(b.pendingRequests, key)
+		delete(b.directed, key)
+		delete(b.push.attention, key)
+		b.releasePendingReplayLocked(key)
+		b.rememberCancelledRequestLocked(key)
+		denyResp := buildAcpHostDenyPermissionResponse(acpEnvelope{ID: meta.rawID, Params: meta.params})
+		b.mu.Unlock()
+		if denyResp != nil {
+			b.flushHostPermissionDenials([]json.RawMessage{denyResp}, []json.RawMessage{meta.rawID})
+		}
+	default:
+		// Policy downgraded away from YOLO before the scheduled approval ran;
+		// leave the request pending for the user and re-relay it to any parent
+		// host relay that skipped the original frame while approving was true.
+		reRelay := b.hostRelay
+		reRelayData := slices.Clone(meta.rawData)
+		b.mu.Unlock()
+		if reRelay != nil && len(reRelayData) > 0 {
+			reRelay(acpHostRelayFrame{
+				envelope: parseAcpEnvelope(reRelayData),
+				data:     reRelayData,
+			})
+		}
+	}
+}
+
+// buildAcpHostDenyPermissionResponse builds the JSON-RPC response rejecting a
+// permission request under a readOnly policy, picking reject_once when offered
+// or cancelling otherwise.
+func buildAcpHostDenyPermissionResponse(request acpEnvelope) json.RawMessage {
+	outcome := map[string]string{"outcome": "cancelled"}
+	if option := acpRejectOnceOption(request.Params); option != "" {
+		outcome = map[string]string{"outcome": "selected", "optionId": option}
+	}
+	response, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      request.ID,
+		"result":  map[string]any{"outcome": outcome},
 	})
+	if err != nil {
+		return nil
+	}
+	return response
 }
 
 // hostAnswer answers one of the provider's own requests as the bridge, with

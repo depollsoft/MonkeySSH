@@ -84,6 +84,7 @@ Host _host({
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 AcpRecentSessionRef _chat({
