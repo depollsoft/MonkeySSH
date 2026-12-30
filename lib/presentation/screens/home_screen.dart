@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/rendering.dart' show RenderSliverMainAxisGroup;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
@@ -4652,7 +4653,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                       ),
                       if (alerts.isNotEmpty) ...[
                         const SizedBox(width: 6),
-                        _buildAttentionCount(theme, alerts),
+                        _AttentionCount(alerts),
                       ],
                       const SizedBox(width: 12),
                       Icon(
@@ -5002,8 +5003,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                   ),
                 ),
               ),
-              if (hiddenAlerts.isNotEmpty)
-                _buildAttentionCount(theme, hiddenAlerts),
+              if (hiddenAlerts.isNotEmpty) _AttentionCount(hiddenAlerts),
             ],
           ),
         ),
@@ -5625,10 +5625,18 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       );
     }
   }
+}
 
-  /// The collapsed list's count of rows that need the user, in the pill
-  /// style and with the icon of the most urgent of them.
-  Widget _buildAttentionCount(ThemeData theme, List<AttentionReason> alerts) {
+/// How many windows of a collapsed list need the user, in the pill style and
+/// with the icon of the most urgent of them.
+class _AttentionCount extends StatelessWidget {
+  const _AttentionCount(this.alerts);
+
+  final List<AttentionReason> alerts;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     final urgent = alerts.reduce((a, b) => a.index <= b.index ? a : b);
     final (foreground, background) = attentionToneColors(
       theme.colorScheme,

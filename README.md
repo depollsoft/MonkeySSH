@@ -28,6 +28,8 @@ In **Hosts**, tap the host to open its default project or tap a folder below it 
 
 Once a host has a project besides its default one, tap **projects** in the Hosts header to list everything by project instead. Projects with the same name are grouped across hosts, with each host's open windows underneath. Open projects come first, and the app remembers the view you chose. Default projects are left out because opening their host opens them.
 
+Tap a project heading to collapse the hosts and windows under it. The heading still counts windows whose agents are waiting for you. Tap its pin to keep the project at the top. For a project on a single row, choose **Pin to top** in its menu. The app remembers your collapsed and pinned projects.
+
 When the app comes back from the background or after an unexpected close, MonkeySSH reconnects the hosts and projects that were still open, a few at a time. It waits for you to open a project before starting a shell. To turn this off, use **Settings → Terminal & Input → Reconnect open hosts**. To connect to a host every time you open the app, even if you had closed it, turn on **Edit Host → Connect when the app opens**. Nearby sync, encrypted host transfers and app backups include project settings. Files and running workspaces stay on the server.
 
 ## Give agents project instructions

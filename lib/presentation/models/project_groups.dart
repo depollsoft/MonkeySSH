@@ -4,6 +4,9 @@ import '../../data/database/database.dart';
 import '../../domain/models/host_project.dart';
 import '../../domain/models/tmux_state.dart';
 
+/// Projects of the same name match without case, so this names the group.
+String projectKey(String name) => name.trim().toLowerCase();
+
 /// A live connection and the project or workspace it has open, when known.
 ///
 /// [agentWorkspace] is the one its host's coding agent starts in, if any.
@@ -55,8 +58,8 @@ final class ProjectGroup {
   /// Hosts in the user's own order.
   final List<ProjectHostEntry> hosts;
 
-  /// Names match without case, so each group has one stable key.
-  String get key => _key(name);
+  /// Stable key for the group's row, its pin and whether it is collapsed.
+  String get key => projectKey(name);
 
   /// Whether any host has the project open.
   bool get isOpen => hosts.any((entry) => entry.connectionIds.isNotEmpty);
@@ -64,6 +67,9 @@ final class ProjectGroup {
 
 /// Home's saved hosts and live connections, arranged by project.
 typedef ProjectOverview = ({
+  /// Projects the user pinned, open or not, by name.
+  List<ProjectGroup> pinned,
+
   /// Projects with a live connection, by name.
   List<ProjectGroup> open,
 
@@ -77,8 +83,6 @@ typedef ProjectOverview = ({
   List<ProjectConnection> connections,
 });
 
-String _key(String name) => name.trim().toLowerCase();
-
 /// Whether [connection] shows the workspace that [host] opens by itself.
 bool _showsDefault(ProjectConnection connection, Host? host) =>
     connection.project == connection.agentWorkspace ||
@@ -91,11 +95,12 @@ bool _showsDefault(ProjectConnection connection, Host? host) =>
 
 /// Groups [hosts] and [connections] by project name.
 ///
-/// Open projects come first. A host's default workspace is no project: it is
+/// Projects whose key is in [pinned] come first, then open ones. A host's default workspace is no project: it is
 /// usually named after the host, and opening the host opens it.
 ProjectOverview groupByProject({
   required List<Host> hosts,
   required List<ProjectConnection> connections,
+  Set<String> pinned = const {},
 }) {
   final hostById = {for (final host in hosts) host.id: host};
   final savedByHost = {
@@ -117,7 +122,7 @@ ProjectOverview groupByProject({
 
   final groups = <String, List<ProjectHostEntry>>{};
   void add(ProjectHostEntry entry) =>
-      (groups[_key(entry.project.name)] ??= []).add(entry);
+      (groups[projectKey(entry.project.name)] ??= []).add(entry);
 
   final withoutProject = <Host>[];
   for (final host in hosts) {
@@ -166,8 +171,13 @@ ProjectOverview groupByProject({
   ];
   final listed = {for (final host in withoutProject) host.id};
   return (
-    open: [...sorted.where((group) => group.isOpen)],
-    saved: [...sorted.where((group) => !group.isOpen)],
+    pinned: [...sorted.where((group) => pinned.contains(group.key))],
+    open: [
+      ...sorted.where((group) => group.isOpen && !pinned.contains(group.key)),
+    ],
+    saved: [
+      ...sorted.where((group) => !group.isOpen && !pinned.contains(group.key)),
+    ],
     hosts: withoutProject,
     connections: [
       ...loose.where((connection) => !listed.contains(connection.hostId)),
@@ -205,6 +215,7 @@ ProjectOverview filterProjects(
         ProjectGroup(name: group.name, hosts: hosts),
   ];
   return (
+    pinned: filter(overview.pinned),
     open: filter(overview.open),
     saved: filter(overview.saved),
     hosts: [...overview.hosts.where((host) => hostMatchesQuery(host, query))],

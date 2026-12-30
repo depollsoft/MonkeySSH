@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
@@ -16,6 +17,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
@@ -202,8 +204,15 @@ Widget projectsHome({
     return controller.stream;
   }
 
-  when(() => mux.watchWindowStatusChanges(any(), any()))
-      .thenAnswer((_) => idle());
+  when(() => mux.watchWindowStatusChanges(any(), any())).thenAnswer((call) {
+    final session = call.positionalArguments.first as SshSession;
+    final controller =
+        StreamController<TmuxWindowChangeEvent>(onCancel: () async {})..add(
+          TmuxWindowListEvent(sessions.live[session.connectionId - 1].windows),
+        );
+    addTearDown(controller.close);
+    return controller.stream;
+  });
   when(() => mux.watchWindowChanges(any(), any())).thenAnswer((_) => idle());
   when(() => mux.listWindows(any(), any())).thenAnswer((call) async {
     onListWindows?.call(call.positionalArguments[1] as String);
@@ -384,6 +393,45 @@ void registerHomeProjectsCases() {
       expect(overview.hosts.map((host) => host.id), [2]);
     });
 
+    test('pinned projects come first and hold their place', () {
+      final hosts = [
+        projectHost(
+          1,
+          'Studio',
+          projects: [project('zeta'), project('API'), project('docs')],
+        ),
+        projectHost(2, 'Linux', projects: [project('api'), project('web')]),
+      ];
+      ProjectOverview overview(List<String> live) => groupByProject(
+        hosts: hosts,
+        connections: [
+          for (final (index, name) in live.indexed)
+            (id: index, hostId: 1, project: name, agentWorkspace: null),
+        ],
+        pinned: {'zeta', 'api', 'gone'},
+      );
+      for (final live in [
+        <String>[],
+        ['zeta'],
+        ['API', 'docs'],
+      ]) {
+        final groups = overview(live);
+        expect(_shape(groups.pinned), {
+          'API': ['Studio', 'Linux'],
+          'zeta': ['Studio'],
+        });
+        expect(_shape(groups.open).keys, [if (live.contains('docs')) 'docs']);
+        expect(_shape(groups.saved).keys, [
+          if (!live.contains('docs')) 'docs',
+          'web',
+        ]);
+      }
+      final found = filterProjects(overview(const []), 'linux', hosts: hosts);
+      expect(_shape(found.pinned), {
+        'API': ['Linux'],
+      });
+    });
+
     test('search keeps a matching project whole and narrows by host', () {
       final hosts = [
         projectHost(1, 'Studio', projects: [project('api', '~/src/server')]),
@@ -439,6 +487,8 @@ void registerHomeProjectsCases() {
       void Function(String workspace)? onListWindows,
       Duration? listDelay,
       bool byProject = true,
+      List<String> pinned = const [],
+      List<String> collapsed = const [],
       Size size = const Size(390, 844),
     }) async {
       hosts ??= defaultHosts;
@@ -451,6 +501,13 @@ void registerHomeProjectsCases() {
       if (byProject) {
         await SettingsService(db)
             .setBool(SettingKeys.homeGroupsByProject, value: true);
+      }
+      for (final (key, names) in [
+        (SettingKeys.homePinnedProjects, pinned),
+        (SettingKeys.homeCollapsedProjects, collapsed),
+      ]) {
+        if (names.isEmpty) continue;
+        await SettingsService(db).setString(key, jsonEncode(names));
       }
       final sessions = ProjectSessions(
         live ??
@@ -1035,6 +1092,237 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    testWidgets('tapping a project collapses it until it is tapped again', (
+      tester,
+    ) async {
+      final home = await pump(tester);
+      Future<String?> saved() =>
+          SettingsService(home.db).getString(SettingKeys.homeCollapsedProjects);
+      final header = find.widgetWithText(InkWell, 'app');
+      expect(tester.getSize(header).height, greaterThanOrEqualTo(48));
+      expect(
+        tester.getSemantics(header),
+        isSemantics(isHeader: true, isButton: true, isExpanded: true),
+      );
+
+      await tester.tap(header);
+      await tester.pumpAndSettle();
+      expect(find.text('window 0'), findsNothing);
+      expect(find.text('Studio'), findsNothing);
+      expect(find.text('Linux'), findsNothing);
+      expect(find.text('2 hosts'), findsOneWidget);
+      expect(tester.getSemantics(header), isSemantics(isExpanded: false));
+      expect(home.routes, isEmpty);
+      expect(await saved(), '["app"]');
+
+      await tester.tap(header);
+      await tester.pumpAndSettle();
+      expect(find.text('window 0'), findsOneWidget);
+      expect(find.text('Linux'), findsOneWidget);
+      expect(await saved(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a collapsed project names its only host', (tester) async {
+      await pump(
+        tester,
+        live: [
+          LiveProject(1, 'docs', [_window(0, 'shell')]),
+        ],
+        collapsed: ['docs', 'app'],
+      );
+      final docs = tester.getCenter(find.text('docs')).dy;
+      expect(tester.getCenter(find.text('Studio')).dy, closeTo(docs, 2));
+      expect(find.text('shell'), findsNothing);
+      // A saved project on two hosts collapses too.
+      expect(find.text('app'), findsOneWidget);
+      expect(find.text('/srv/app'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('search looks inside collapsed projects', (tester) async {
+      await pump(tester, collapsed: ['app']);
+      expect(find.text('/srv/app'), findsNothing);
+      await tester.tap(findTooltip('Search projects'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'linux');
+      await tester.pumpAndSettle();
+      expect(find.text('/srv/app'), findsOneWidget);
+      // Every match shows, so there is nothing to collapse.
+      expect(find.byIcon(Icons.expand_less), findsNothing);
+      expect(
+        tester.widget<InkWell>(find.widgetWithText(InkWell, 'app')).onTap,
+        isNull,
+      );
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a collapsed project counts the windows that wait', (
+      tester,
+    ) async {
+      TmuxWindow blocked(int index) => TmuxWindow(
+        id: '@$index',
+        index: index,
+        name: 'agent $index',
+        isActive: false,
+        programStatus: const TerminalProgramStatus(
+          state: TerminalProgramState.blocked,
+          kind: TerminalProgramBlockedKind.permission,
+        ),
+      );
+      final key = AcpSessionKey.of(
+        hostId: 1,
+        providerId: 'builtin:claude-code',
+        bridgeId: 'bridge-app',
+        acpSessionId: 'session-app',
+      );
+      await pump(
+        tester,
+        collapsed: ['app', 'docs'],
+        live: [
+          LiveProject(1, 'app', [
+            blocked(0),
+            TmuxWindow(
+              id: '@1',
+              index: 1,
+              name: 'chat',
+              isActive: true,
+              nativeAcpBridgeId: key.bridgeId,
+              nativeAcpProviderId: key.providerId,
+            ),
+          ]),
+          LiveProject(1, 'docs', [_window(0, 'shell')]),
+        ],
+        chats: [
+          fakeAcpSession(
+            key: key,
+            title: 'Ship it',
+            // Two requests in one window count once.
+            pendingPermissions: [
+              for (final request in ['r1', 'r2'])
+                AcpPendingPermission(
+                  requestKey: request,
+                  sessionId: 'session-app',
+                  toolCallId: request,
+                  options: const [],
+                  requestedAt: DateTime(2026),
+                ),
+            ],
+          ),
+        ],
+      );
+      final count = find.byKey(const ValueKey('connection-attention-count'));
+      expect(count, findsOneWidget);
+      expect(find.descendant(of: count, matching: find.text('2')), findsOne);
+      expect(
+        tester.getCenter(count).dy,
+        closeTo(tester.getCenter(find.text('app')).dy, 2),
+      );
+      expect(find.bySemanticsLabel(RegExp('2 windows need')), findsOne);
+
+      // It stays while a menu covers the page.
+      await tester.longPress(find.text('Router'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byWidgetPredicate((widget) => widget is PopupMenuItem),
+        findsWidgets,
+      );
+      expect(count, findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('pins from the header and from the menu of a saved project', (
+      tester,
+    ) async {
+      final home = await pump(tester);
+      Future<String?> saved() =>
+          SettingsService(home.db).getString(SettingKeys.homePinnedProjects);
+      double top(String text) => tester.getTopLeft(find.text(text)).dy;
+      expect(find.text('pinned'), findsNothing);
+
+      await tester.tap(findTooltip('Actions for docs on Studio'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Pin to top'));
+      await tester.pumpAndSettle();
+      expect(await saved(), '["docs"]');
+      var order = ['pinned', 'docs', 'open', 'app', 'no project', 'Router'];
+      expect(order.map(top).toList(), order.map(top).toList()..sort());
+      expect(find.text('saved'), findsNothing);
+
+      await tester.tap(findTooltip('Pin to top: app'));
+      await tester.pumpAndSettle();
+      // By name, with its windows, although only one of them is open.
+      order = ['pinned', 'app', 'window 0', 'docs', 'no project', 'Router'];
+      expect(order.map(top).toList(), order.map(top).toList()..sort());
+      expect(find.text('open'), findsNothing);
+
+      await tester.tap(findTooltip('Unpin: app'));
+      await tester.pumpAndSettle();
+      expect(await saved(), '["docs"]');
+      expect(top('app'), greaterThan(top('open')));
+      await tester.tap(findTooltip('Actions for docs on Studio'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Unpin'));
+      await tester.pumpAndSettle();
+      expect(await saved(), isNull);
+      expect(find.text('pinned'), findsNothing);
+      expect(home.routes, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('collapsing a scrolled project keeps its header in place', (
+      tester,
+    ) async {
+      const names = ['alpha', 'beta', 'delta', 'gamma', 'kappa'];
+      await pump(
+        tester,
+        hosts: [
+          projectHost(
+            1,
+            'Studio',
+            projects: [for (final name in names) project(name)],
+          ),
+        ],
+        live: [
+          for (final name in names)
+            LiveProject(1, name, [
+              for (var i = 0; i < 6; i++) _window(i, '$name $i'),
+            ]),
+        ],
+      );
+      final position = tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: find.byType(CustomScrollView),
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position;
+      double top(String name) =>
+          tester.getTopLeft(find.widgetWithText(InkWell, name)).dy;
+      final viewport = tester.getTopLeft(find.byType(CustomScrollView)).dy;
+      // Scroll until only beta's last windows are left under its header.
+      position.jumpTo(position.pixels + top('beta') - viewport + 250);
+      await tester.pumpAndSettle();
+      expect(top('beta'), closeTo(viewport, 0.01));
+      // Its first window has scrolled past the top.
+      expect(tester.getTopLeft(find.text('beta 0')).dy, lessThan(viewport));
+
+      await tester.tap(find.widgetWithText(InkWell, 'beta'));
+      await tester.pump();
+      await tester.pump();
+      expect(top('beta'), closeTo(viewport, 0.01));
+      expect(top('delta'), closeTo(viewport + 49, 1));
+
+      // A header that is not stuck leaves the scroll position alone.
+      final pixels = position.pixels;
+      await tester.tap(find.widgetWithText(InkWell, 'delta'));
+      await tester.pumpAndSettle();
+      expect(position.pixels, pixels);
+      expect(top('delta'), closeTo(viewport + 49, 1));
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('folds a long window list', (tester) async {
       await pump(tester, windows: 8);
       expect(find.text('window 4'), findsOneWidget);
@@ -1056,8 +1344,14 @@ void registerHomeProjectsCases() {
       testWidgets('fits $size at text scale $scale', (tester) async {
         tester.platformDispatcher.textScaleFactorTestValue = scale;
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await pump(tester, windows: 8, size: size);
+        await pump(tester, windows: 8, size: size, pinned: ['docs']);
         expect(tester.takeException(), isNull);
+        await tester.tap(find.text('app'));
+        await tester.pumpAndSettle();
+        expect(find.text('window 0'), findsNothing);
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.text('app'));
+        await tester.pumpAndSettle();
         await tester.drag(find.byType(CustomScrollView), const Offset(0, -600));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);

@@ -9,8 +9,8 @@ const _projectTextGap = 12.0;
 
 /// Hosts and connections arranged by project, then host, then window.
 ///
-/// Open projects come first and hold their place while agents work. Only
-/// opening or closing a project moves it between the groups.
+/// Pinned projects come first, then open ones. They hold their place while
+/// agents work. Only pinning, opening or closing a project moves it.
 class _ProjectsView extends ConsumerWidget {
   const _ProjectsView({
     required this.hosts,
@@ -44,15 +44,59 @@ class _ProjectsView extends ConsumerWidget {
                   .sessionName,
             ),
       ],
+      pinned: ref.watch(homePinnedProjectsNotifierProvider),
     );
+    final collapsed = ref.watch(homeCollapsedProjectsNotifierProvider);
+    // A search opens every project, so no match stays out of sight.
+    bool isCollapsed(ProjectGroup group) =>
+        query.isEmpty && collapsed.contains(group.key);
     final visible = filterProjects(overview, query, hosts: hosts);
     final hostById = {for (final host in hosts) host.id: host};
-    final hasProjects = visible.open.isNotEmpty || visible.saved.isNotEmpty;
+    final hasPinned = visible.pinned.isNotEmpty;
+    final hasProjects =
+        hasPinned || visible.open.isNotEmpty || visible.saved.isNotEmpty;
     final hasOthers =
         visible.hosts.isNotEmpty || visible.connections.isNotEmpty;
     if (query.isNotEmpty && !hasProjects && !hasOthers) {
       return const LibraryNoResults('projects');
     }
+
+    _ProjectHeader headerOf(ProjectGroup group) => _ProjectHeader(
+      group: group,
+      isCollapsed: isCollapsed(group),
+      canCollapse: query.isEmpty,
+    );
+    Widget openProject(ProjectGroup group) => SliverMainAxisGroup(
+      key: ValueKey('project-${group.key}'),
+      slivers: [
+        PinnedHeaderSliver(child: headerOf(group)),
+        if (!isCollapsed(group))
+          SliverList.list(
+            children: [
+              for (final entry in group.hosts)
+                _ProjectHostSection(
+                  key: ValueKey((entry.hostId, entry.project.name)),
+                  entry: entry,
+                ),
+            ],
+          ),
+        const SliverToBoxAdapter(child: _ProjectDivider()),
+      ],
+    );
+    Widget savedProject(ProjectGroup group) => Column(
+      key: ValueKey('project-${group.key}'),
+      children: [
+        // One host needs no level of its own until windows open.
+        if (group.hosts.length == 1)
+          _ProjectHostRow(entry: group.hosts.single, compact: true)
+        else ...[
+          headerOf(group),
+          if (!isCollapsed(group))
+            for (final entry in group.hosts) _ProjectHostRow(entry: entry),
+        ],
+        const _ProjectDivider(),
+      ],
+    );
     return CustomScrollView(
       // Keeps its place when home changes layout or tab and builds it anew.
       key: PageStorageKey(
@@ -60,49 +104,25 @@ class _ProjectsView extends ConsumerWidget {
       ),
       slivers: [
         if (query.isEmpty) SliverToBoxAdapter(child: header),
+        if (hasPinned) ...[
+          const _ProjectsHeading('pinned'),
+          for (final group in visible.pinned)
+            if (group.isOpen)
+              openProject(group)
+            else
+              SliverToBoxAdapter(child: savedProject(group)),
+        ],
         if (visible.open.isNotEmpty) ...[
-          if (visible.saved.isNotEmpty || hasOthers)
+          if (hasPinned || visible.saved.isNotEmpty || hasOthers)
             const _ProjectsHeading('open'),
-          for (final group in visible.open)
-            SliverMainAxisGroup(
-              key: ValueKey('project-${group.key}'),
-              slivers: [
-                PinnedHeaderSliver(child: _ProjectHeader(group: group)),
-                SliverList.list(
-                  children: [
-                    for (final entry in group.hosts)
-                      _ProjectHostSection(
-                        key: ValueKey((entry.hostId, entry.project.name)),
-                        entry: entry,
-                      ),
-                  ],
-                ),
-                const SliverToBoxAdapter(child: _ProjectDivider()),
-              ],
-            ),
+          for (final group in visible.open) openProject(group),
         ],
         if (visible.saved.isNotEmpty) ...[
-          if (visible.open.isNotEmpty || hasOthers)
+          if (hasPinned || visible.open.isNotEmpty || hasOthers)
             const _ProjectsHeading('saved'),
           SliverList.builder(
             itemCount: visible.saved.length,
-            itemBuilder: (context, index) {
-              final group = visible.saved[index];
-              return Column(
-                key: ValueKey('project-${group.key}'),
-                children: [
-                  // One host needs no level of its own until windows open.
-                  if (group.hosts.length == 1)
-                    _ProjectHostRow(entry: group.hosts.single, compact: true)
-                  else ...[
-                    _ProjectHeader(group: group),
-                    for (final entry in group.hosts)
-                      _ProjectHostRow(entry: entry),
-                  ],
-                  const _ProjectDivider(),
-                ],
-              );
-            },
+            itemBuilder: (context, index) => savedProject(visible.saved[index]),
           ),
         ],
         if (hasOthers) ...[
@@ -166,67 +186,198 @@ class _ProjectDivider extends StatelessWidget {
       Divider(height: 1, color: Theme.of(context).colorScheme.outlineVariant);
 }
 
-/// A project's name, pinned while its hosts and windows scroll under it.
-class _ProjectHeader extends StatelessWidget {
-  const _ProjectHeader({required this.group});
+/// A project's name, which collapses its hosts and windows and stays on screen
+/// while they scroll under it.
+class _ProjectHeader extends ConsumerWidget {
+  const _ProjectHeader({
+    required this.group,
+    required this.isCollapsed,
+    required this.canCollapse,
+  });
 
   final ProjectGroup group;
+  final bool isCollapsed;
+  final bool canCollapse;
+
+  void _toggle(BuildContext context, WidgetRef ref) {
+    if (!isCollapsed) _holdPlace(context);
+    unawaited(
+      ref
+          .read(homeCollapsedProjectsNotifierProvider.notifier)
+          .toggle(group.key),
+    );
+  }
+
+  /// Keeps the header where it is when rows that scrolled under it go away.
+  void _holdPlace(BuildContext context) {
+    final sliver = context
+        .findAncestorRenderObjectOfType<RenderSliverMainAxisGroup>();
+    if (sliver == null) return;
+    final position = Scrollable.of(context).position;
+    final start = sliver.constraints.precedingScrollExtent;
+    if (position.pixels > start) position.jumpTo(start);
+  }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     // One host can save names that differ only by case.
     final hostCount = {for (final entry in group.hosts) entry.hostId}.length;
-    return ColoredBox(
-      color: theme.scaffoldBackgroundColor,
-      child: Padding(
-        padding: const EdgeInsetsDirectional.fromSTEB(
-          _projectInset,
-          12,
-          _projectInset,
-          4,
+    final label = hostCount > 1
+        ? '$hostCount hosts'
+        : isCollapsed
+        ? _projectHostName(ref, group.hosts.first)
+        : null;
+    final row = Row(
+      children: [
+        Icon(
+          group.isOpen ? Icons.folder_open_rounded : Icons.folder_outlined,
+          size: _projectIconSize,
+          color: group.isOpen
+              ? colors.onPrimaryContainer
+              : colors.onSurfaceVariant,
         ),
-        child: Row(
-          children: [
-            Icon(
-              group.isOpen ? Icons.folder_open_rounded : Icons.folder_outlined,
-              size: _projectIconSize,
-              color: group.isOpen
-                  ? colors.onPrimaryContainer
-                  : colors.onSurfaceVariant,
+        const SizedBox(width: _projectTextGap),
+        Expanded(
+          child: Text(
+            group.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: FluttyTheme.itemTitle(theme, fontSize: 16, selected: true),
+          ),
+        ),
+        if (isCollapsed && group.isOpen) _ProjectAttention(group: group),
+        if (label != null) ...[
+          const SizedBox(width: 8),
+          ConstrainedBox(
+            // The project's own name keeps most of the line.
+            constraints: BoxConstraints(
+              maxWidth: MediaQuery.sizeOf(context).width * 0.3,
             ),
-            const SizedBox(width: _projectTextGap),
-            Expanded(
-              child: Semantics(
-                header: true,
-                child: Text(
-                  group.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: FluttyTheme.itemTitle(
-                    theme,
-                    fontSize: 16,
-                    selected: true,
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ],
+        if (canCollapse) ...[
+          const SizedBox(width: 8),
+          Icon(
+            isCollapsed ? Icons.expand_more : Icons.expand_less,
+            size: 22,
+            color: colors.onSurfaceVariant,
+          ),
+        ],
+      ],
+    );
+    return Material(
+      color: theme.scaffoldBackgroundColor,
+      child: Row(
+        children: [
+          Expanded(
+            child: Semantics(
+              header: true,
+              button: canCollapse,
+              expanded: canCollapse ? !isCollapsed : null,
+              child: InkWell(
+                onTap: canCollapse ? () => _toggle(context, ref) : null,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Padding(
+                    padding: const EdgeInsetsDirectional.only(
+                      start: _projectInset,
+                    ),
+                    child: row,
                   ),
                 ),
               ),
             ),
-            if (hostCount > 1) ...[
-              const SizedBox(width: 8),
-              Text(
-                '$hostCount hosts',
-                style: theme.textTheme.labelMedium?.copyWith(
-                  color: colors.onSurfaceVariant,
-                ),
-              ),
-            ],
-          ],
-        ),
+          ),
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: 8),
+            child: _ProjectPinButton(group: group),
+          ),
+        ],
       ),
     );
   }
 }
+
+/// Windows in a collapsed project whose agents wait for the user.
+class _ProjectAttention extends ConsumerStatefulWidget {
+  const _ProjectAttention({required this.group});
+
+  final ProjectGroup group;
+
+  @override
+  ConsumerState<_ProjectAttention> createState() => _ProjectAttentionState();
+}
+
+class _ProjectAttentionState extends ConsumerState<_ProjectAttention> {
+  List<AttentionReason> _alerts = const [];
+
+  @override
+  Widget build(BuildContext context) {
+    // Under a menu or another screen, keep the last count without polling.
+    if (attentionSurfaceVisible(context)) {
+      _alerts = watchWaitingWindows(ref, [
+        for (final entry in widget.group.hosts) ...entry.connectionIds,
+      ]);
+    }
+    final alerts = _alerts;
+    if (alerts.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(start: 8),
+      child: _AttentionCount(alerts),
+    );
+  }
+}
+
+({IconData icon, String label}) _projectPinAction({required bool pinned}) =>
+    pinned
+    ? (icon: Icons.push_pin, label: 'Unpin')
+    : (icon: Icons.push_pin_outlined, label: 'Pin to top');
+
+class _ProjectPinButton extends ConsumerWidget {
+  const _ProjectPinButton({required this.group});
+
+  final ProjectGroup group;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final action = _projectPinAction(
+      pinned: ref.watch(
+        homePinnedProjectsNotifierProvider.select(
+          (pinned) => pinned.contains(group.key),
+        ),
+      ),
+    );
+    return IconButton(
+      onPressed: () => unawaited(
+        ref.read(homePinnedProjectsNotifierProvider.notifier).toggle(group.key),
+      ),
+      tooltip: '${action.label}: ${group.name}',
+      icon: Icon(action.icon, size: 18),
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+    );
+  }
+}
+
+String _projectHostName(WidgetRef ref, ProjectHostEntry entry) =>
+    entry.host?.label ??
+    (entry.connectionIds.isEmpty
+        ? null
+        : ref
+              .read(activeSessionsProvider.notifier)
+              .getActiveConnection(entry.connectionIds.last)
+              ?.config
+              .hostLabel) ??
+    'Host ${entry.hostId}';
 
 /// The connection that speaks for [ids]: the newest one that is connected.
 int? _leadConnection(Iterable<int> ids, Map<int, SshConnectionState> states) =>
@@ -409,12 +560,7 @@ class _ProjectHostRow extends ConsumerWidget {
         ),
       ),
     );
-    final sessions = ref.read(activeSessionsProvider.notifier);
-    final config = ids.isEmpty
-        ? null
-        : sessions.getActiveConnection(ids.last)?.config;
-    final hostName =
-        entry.host?.label ?? config?.hostLabel ?? 'Host ${entry.hostId}';
+    final hostName = _projectHostName(ref, entry);
     final unprojected = entry.project.name.isEmpty;
     final directory = entry.project.directory.isEmpty
         ? '~'
@@ -431,7 +577,14 @@ class _ProjectHostRow extends ConsumerWidget {
         ? null
         : 'Disconnected';
     Future<void> showActions(BuildContext context, Offset position) =>
-        _showProjectEntryMenu(context, ref, position, entry, hostName);
+        _showProjectEntryMenu(
+          context,
+          ref,
+          position,
+          entry,
+          hostName,
+          canPin: compact,
+        );
 
     void open() => _openProjectEntry(context, ref, entry);
     void showActionsHere() => unawaited(
@@ -589,8 +742,9 @@ Future<void> _showProjectEntryMenu(
   WidgetRef ref,
   Offset position,
   ProjectHostEntry entry,
-  String hostName,
-) async {
+  String hostName, {
+  required bool canPin,
+}) async {
   final overlay = Overlay.of(context).context.findRenderObject()! as RenderBox;
   final theme = Theme.of(context);
   final sessions = ref.read(activeSessionsProvider.notifier);
@@ -609,6 +763,10 @@ Future<void> _showProjectEntryMenu(
       container.read(connectionWorkspaceProvider(session.connectionId)) ==
           opened[session];
   final name = entry.project.name;
+  final key = projectKey(name);
+  final pin = _projectPinAction(
+    pinned: ref.read(homePinnedProjectsNotifierProvider).contains(key),
+  );
   final title = name.isEmpty ? hostName : '$name · $hostName';
   Widget item(IconData icon, String label) => ListTile(
     contentPadding: EdgeInsets.zero,
@@ -653,6 +811,7 @@ Future<void> _showProjectEntryMenu(
                 : 'Disconnect #${session.connectionId}',
           ),
         ),
+      if (canPin) PopupMenuItem(value: 'pin', child: item(pin.icon, pin.label)),
       if (entry.host != null)
         PopupMenuItem(
           value: 'edit',
@@ -677,6 +836,10 @@ Future<void> _showProjectEntryMenu(
           project: entry.project,
           connectionIds: current,
         ),
+      );
+    case 'pin':
+      unawaited(
+        ref.read(homePinnedProjectsNotifierProvider.notifier).toggle(key),
       );
     case 'edit':
       unawaited(context.push('/hosts/edit/${entry.hostId}'));

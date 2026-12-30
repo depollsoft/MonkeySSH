@@ -1592,6 +1592,54 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   ], unavailable: unavailable.values);
 });
 
+/// Why agents wait in the workspaces open on [connectionIds], one reason for
+/// each window, most urgent first.
+///
+/// Watching this starts [connectionBridgeMetadataProvider] polling.
+List<AttentionReason> watchWaitingWindows(
+  WidgetRef ref,
+  Iterable<int> connectionIds,
+) {
+  final ids = connectionIds.toSet();
+  final sessions = ref.read(activeSessionsProvider.notifier);
+  final secondary = ref.watch(secondaryMuxAttachmentsProvider);
+  final chats = <(int, String, String)>{};
+  // Attachments of one workspace share its windows, so ask only the newest.
+  for (final id in ids.difference(secondary)) {
+    final state = ref.watch(activeSessionsProvider.select((s) => s[id]));
+    if (state != SshConnectionState.connected) continue;
+    final session = sessions.getSession(id);
+    if (session == null || session.isClosing) continue;
+    final (backend, workspace, _) = ref.watch(_terminalSource(session));
+    if (backend != RemoteMuxBackend.monkeyMux ||
+        workspace == null ||
+        workspace.isEmpty) {
+      continue;
+    }
+    final attention = ref
+        .watch(_workspaceAttention((session, workspace)))
+        .asData
+        ?.value;
+    if (attention == null) continue;
+    for (final (bridge, provider) in attention.nativeBridges) {
+      chats.add((session.hostId, bridge, provider));
+    }
+  }
+  final reasons = <Object, AttentionReason>{};
+  for (final item in ref.watch(waitingOnYouProvider).items) {
+    final window = switch (item) {
+      WaitingTerminal(:final target) =>
+        ids.contains(target.connectionId) ? target : null,
+      WaitingOnYouItem(:final key) =>
+        chats.contains((key.hostId, key.bridgeId, key.providerId))
+            ? (key.hostId, key.bridgeId, key.providerId)
+            : null,
+    };
+    if (window != null) reasons.putIfAbsent(window, () => item.reason);
+  }
+  return [...reasons.values];
+}
+
 /// Resolves where Open should land for [item].
 ///
 /// A restored project's first shell needs the same workspace name that
