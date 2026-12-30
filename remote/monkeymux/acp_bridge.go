@@ -129,6 +129,7 @@ type acpWireMessage struct {
 	Sequence          uint64          `json:"sequence,omitempty"`
 	Ack               uint64          `json:"ack,omitempty"`
 	LastAck           uint64          `json:"lastAck,omitempty"`
+	TailBytes         int             `json:"tailBytes,omitempty"` // in an attach hello; see pagedTailLocked
 	RetainedFrom      uint64          `json:"retainedFrom,omitempty"`
 	Data              json.RawMessage `json:"data,omitempty"`
 	State             string          `json:"state,omitempty"`
@@ -231,6 +232,9 @@ type acpBridgeInfo struct {
 	LastActivity     int64    `json:"lastActivityUnix"`
 	StartedAt        int64    `json:"startedAtUnix"`
 	NextSequence     uint64   `json:"nextSequence"`
+	// RecentFrom is set when the end of SessionID's conversation is less to
+	// send than all output after an earlier sequence. See recentFromLocked.
+	RecentFrom uint64 `json:"recentFrom,omitempty"`
 	// InFlightSessionRefs names, by acpPushSessionIDRef, the sessions that
 	// InFlightTurn counts a request or a turn for, so a client showing one
 	// chat is not kept busy by another on the same bridge. It is null when
@@ -4343,7 +4347,7 @@ func (b *acpBridge) handleAttach(
 		if takesTranscript {
 			tail := acpWholeTail
 			if slices.Contains(hello.Capabilities, acpHistoryPagesCapability) {
-				tail, earlierSessions = b.pagedTailLocked()
+				tail, earlierSessions = b.pagedTailLocked(hello.TailBytes)
 			}
 			primed = b.appendTranscriptTailLocked(primed, tail)
 			primed = b.appendLiveChildrenLocked(primed)
@@ -5265,6 +5269,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		LastActivity:     b.lastActivity.Unix(),
 		StartedAt:        b.startedAt.Unix(),
 		NextSequence:     b.nextSequence,
+		RecentFrom:       b.recentFromLocked(),
 		Writer:           b.writerInfoLocked(now),
 		ActiveChildren:   b.activeSubagentCountLocked(now),
 

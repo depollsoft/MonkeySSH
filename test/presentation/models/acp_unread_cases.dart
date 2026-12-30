@@ -50,8 +50,14 @@ d.AcpToolCallEntry _tool(
 d.AcpTimeline _timeline(
   List<d.AcpTimelineEntry> entries, {
   Object? source,
+  Object? endOf,
   bool overflowed = false,
-}) => d.AcpTimeline(entries: entries, source: source, overflowed: overflowed);
+}) => d.AcpTimeline(
+  entries: entries,
+  source: source,
+  endOf: endOf,
+  overflowed: overflowed,
+);
 
 AcpUnreadState? _unread(
   AcpLastSeenMarker? marker,
@@ -416,6 +422,43 @@ void registerAcpUnreadTests() {
       expect(waiting.dividerEntryIndex, 0);
       expect(waiting.earlierHistoryUnavailable, isTrue);
       expect(waiting.digest!.summary, '1 request waiting · 1 error');
+    });
+
+    test('all of the end that came after a long absence is unread', () {
+      final marker = AcpLastSeenMarker.of(_timeline(seen, source: source));
+      final end = [
+        _user(0, 'Go on'),
+        _agent(1, 'Done'),
+        _tool(2, 'new', status: d.AcpToolStatus.failed),
+        _agent(3, 'Failed'),
+      ];
+      final state = _unread(
+        marker,
+        _timeline(end, source: Object(), endOf: source),
+      )!;
+      expect(state.dividerEntryIndex, 0);
+      expect(state.earlierHistoryUnavailable, isFalse);
+      expect(
+        state.digest!.summary,
+        'at least 1 reply · 1 tool call (1 read), 1 failed',
+      );
+      // Not all of it if the last seen message is there.
+      final some = _unread(
+        marker,
+        _timeline(
+          [_agent(0, 'Looking.'), _agent(1, 'Done')],
+          source: Object(),
+          endOf: source,
+        ),
+      )!;
+      expect(some.dividerEntryIndex, 1);
+      expect(some.earlierHistoryUnavailable, isFalse);
+      // Nothing is known if it took the place of another copy.
+      final unknown = _unread(
+        marker,
+        _timeline(end, source: Object(), endOf: Object()),
+      )!;
+      expect(unknown.digest, isNull);
     });
 
     for (final kind in ['compaction', 'message']) {

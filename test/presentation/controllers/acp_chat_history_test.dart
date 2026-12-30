@@ -523,6 +523,36 @@ void main() {
     });
   }
 
+  for (final atEnd in [true, false]) {
+    test('goes on ${atEnd ? 'at the end' : 'in the pages'} with a copy that '
+        'does not follow them', () async {
+      start();
+      view();
+      await settle();
+      reads('Prompt 35', nearStart: true);
+      await settle();
+      final rows = view().entries;
+      expect(rowsOf(view()), turns(30, 40));
+      // A tall screen begins in the page.
+      history.show(
+        firstRow: rows[12].id,
+        lastRow: rows[rows.length - (atEnd ? 1 : 2)].id,
+        nearStart: false,
+        nearEnd: true,
+      );
+      for (var turn = 0; turn < 30; turn++) {
+        host.addTurn();
+      }
+      live = host.live(turns: 3);
+      session = FakeHistoryHost.session(live.snapshot());
+      expect(rowsOf(view()), atEnd ? turns(67, 70) : turns(30, 35));
+      expect(view().hasLater, !atEnd);
+      expect(history.lostPlaces, atEnd ? 1 : 0);
+      await catchUp();
+      expect(dotsOf(view()), allPrompts(70));
+    });
+  }
+
   test('starts anew when the host replaced the conversation', () async {
     start();
     view();

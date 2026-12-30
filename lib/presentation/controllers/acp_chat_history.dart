@@ -400,12 +400,13 @@ class AcpChatHistory extends ChangeNotifier {
 
   /// Goes on with a live timeline that does not follow the pages as the one
   /// before did. A reader of the pages stays where they are, and the host is
-  /// asked which of the pages still are of the conversation.
-  void _liveReplaced() {
+  /// asked which of the pages still are of the conversation. A reader of the
+  /// newest messages, [readsLast], goes on with those.
+  void _liveReplaced({bool readsLast = false}) {
     if (_pages.isEmpty) return _restart(isCopy: true);
     if (_joined) {
       _leaveLive();
-      if (!_showsReader) return _restart();
+      if (readsLast || !_showsReader) return _restart();
     }
     _abandonRequests();
     _indexIsOld = true;
@@ -423,6 +424,7 @@ class AcpChatHistory extends ChangeNotifier {
 
   void _follow(AcpSessionState session) {
     final previous = _session?.timeline;
+    final lastRow = _view?.entries.lastOrNull?.id;
     if (session.status == AcpConnectionStatus.ready &&
         _session?.status != AcpConnectionStatus.ready) {
       // What failed without a connection can work now.
@@ -437,7 +439,11 @@ class AcpChatHistory extends ChangeNotifier {
     _restedLive = null;
     if (before == null || identical(previous, live)) return;
     // A copy built anew numbers its entries afresh.
-    if (!identical(before.source, live.source)) return _liveReplaced();
+    if (!identical(before.source, live.source)) {
+      return _liveReplaced(
+        readsLast: lastRow != null && _visible?.$2 == lastRow,
+      );
+    }
     if (before.rewinds != live.rewinds) {
       if (_pages.isEmpty) return _restart();
       // The pages still meet the live timeline if a part of it is left from

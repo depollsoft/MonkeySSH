@@ -1669,6 +1669,7 @@ final class AcpTimeline {
     Iterable<AcpMessageEntry> queuedPrompts = const [],
     this.overflowed = false,
     this.source,
+    this.endOf,
     this.cursors = const AcpSessionCursors.empty(),
     this.userMessageAliases = const {},
     Map<String, AcpChildLabel> childLabels = const {},
@@ -1688,6 +1689,7 @@ final class AcpTimeline {
       queuedPrompts = const [],
       overflowed = false,
       source = null,
+      endOf = null,
       cursors = const AcpSessionCursors.empty(),
       userMessageAliases = const <String, String>{},
       childLabels = const <String, AcpChildLabel>{},
@@ -1713,6 +1715,10 @@ final class AcpTimeline {
   /// A rebuilt timeline, such as one a reload replays from scratch, numbers
   /// its entries afresh. Not part of equality.
   final Object? source;
+
+  /// The [source] of the copy that this one took the place of, if this one was
+  /// built from the end of the conversation. Not part of equality.
+  final Object? endOf;
 
   /// The root session's cursors, anchored to [entries]. A replay that
   /// rebuilds the timeline rebuilds them too.
@@ -2528,14 +2534,17 @@ class AcpTimelineBuilder {
   /// Creates a timeline builder bounded by [limits].
   ///
   /// Its first entry gets [firstOrder]. An earlier part of a conversation
-  /// that is built on its own counts from below the orders of the rest.
+  /// that is built on its own counts from below the orders of the rest. One
+  /// for the end of a conversation takes the place of [endOf].
   AcpTimelineBuilder({
     AcpTimelineLimits limits = const AcpTimelineLimits(),
     Map<String, AcpToolCallEntry> toolCallDefaults = const {},
     DateTime Function()? clock,
     bool recordTimestamps = true,
     int firstOrder = 0,
+    AcpTimelineBuilder? endOf,
   }) : _limits = limits,
+       _endOf = endOf?._source,
        _toolCallDefaults = Map.of(toolCallDefaults),
        _clock = clock ?? DateTime.now,
        _recordTimestamps = recordTimestamps,
@@ -2546,6 +2555,7 @@ class AcpTimelineBuilder {
 
   final AcpTimelineLimits _limits;
   final Object _source = Object();
+  final Object? _endOf;
   final List<AcpTimelineEntry> _entries = <AcpTimelineEntry>[];
 
   /// How many entries were dropped from the start of [_entries] since
@@ -3785,6 +3795,7 @@ class AcpTimelineBuilder {
     queuedPrompts: _queuedPrompts.values,
     overflowed: _overflowed,
     source: _source,
+    endOf: _endOf,
     cursors: _cursors.snapshot(),
     userMessageAliases: _cursors.snapshot().isEmpty
         ? const {}

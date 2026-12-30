@@ -29,6 +29,8 @@ const (
 	// acpHistoryTailBytes is how much of a conversation comes with the attach,
 	// more to reach the start of a turn or of a running tool call.
 	acpHistoryTailBytes = 1024 * 1024
+	// acpHistoryTailMinBytes is the least of it that a view can ask for.
+	acpHistoryTailMinBytes = 64 * 1024
 	// acpHistoryPageBytes and acpHistoryPageEntries bound a page. It is sent
 	// compressed, to a fifth or less of this.
 	acpHistoryPageBytes   = 768 * 1024
@@ -260,6 +262,33 @@ func (b *acpBridge) hasSpilledLocked(root string) bool {
 	})
 }
 
+// recentFromLocked returns the sequence that the last acpHistoryTailBytes of
+// output start with, or 0 if the bridge has no more than that.
+//
+// A view that has missed more gets its place back sooner from the end of the
+// conversation, and has the rest sent as the user goes there. That needs a
+// transcript with nothing missing. This is 0 too while a request waits that a
+// device may have acted on: attached as a new one, it would get it again.
+func (b *acpBridge) recentFromLocked() uint64 {
+	_, whole := b.transcript.whole[b.sessionID]
+	_, open := b.openSessions[b.sessionID]
+	if b.replayBytes <= acpHistoryTailBytes || !whole || !open || b.loadInTreeLocked(b.sessionID) {
+		return 0
+	}
+	for key := range b.directed {
+		if _, pending := b.pendingRequests[key]; pending {
+			return 0
+		}
+	}
+	recent := 0
+	for index := len(b.replay) - 1; index >= 0; index-- {
+		if recent += b.replay[index].bytes; recent > acpHistoryTailBytes {
+			return b.replay[index].message.Sequence + 1
+		}
+	}
+	return 0
+}
+
 // tailStartsLocked returns where the part of each root session's conversation
 // starts that a view which pages gets as it attaches. A session that is sent
 // whole, or that a load is replaying, is not named.
@@ -270,6 +299,7 @@ func (b *acpBridge) hasSpilledLocked(root string) bool {
 func (b *acpBridge) tailStartsLocked(
 	units acpHistoryUnits,
 	rootOf func(string) string,
+	tailBytes int,
 ) (map[string]uint64, map[string]*acpTranscriptEntry) {
 	type tail struct {
 		bytes int
@@ -315,11 +345,11 @@ func (b *acpBridge) tailStartsLocked(
 		tail.bytes += entry.bytes
 		tail.starts = min(tail.starts, start)
 		tail.at = entry.serial
-		if tail.starts < entry.serial || tail.bytes < acpHistoryTailBytes {
+		if tail.starts < entry.serial || tail.bytes < tailBytes {
 			continue
 		}
 		opensTurn := entry.kind == "user_message" || entry.kind == "user_message_chunk"
-		tail.done = tail.bytes >= 2*acpHistoryTailBytes ||
+		tail.done = tail.bytes >= 2*tailBytes ||
 			(opensTurn && !b.childSessionLocked(entry.sessionID))
 	}
 	starts := map[string]uint64{}
@@ -386,11 +416,16 @@ type acpTranscriptView struct {
 
 // pagedTailLocked returns what a view that pages gets as it attaches, and the
 // root sessions whose conversation starts before that. The cursors before that
-// come with the pages of the messages that they name.
-func (b *acpBridge) pagedTailLocked() (acpTranscriptView, []string) {
+// come with the pages of the messages that they name. The view can ask for
+// fewer than acpHistoryTailBytes.
+func (b *acpBridge) pagedTailLocked(tailBytes int) (acpTranscriptView, []string) {
+	if tailBytes <= 0 {
+		tailBytes = acpHistoryTailBytes
+	}
+	tailBytes = min(max(tailBytes, acpHistoryTailMinBytes), acpHistoryTailBytes)
 	units := b.placeConversationsLocked(func(string) bool { return true })
 	rootOf := b.sessionRootsLocked()
-	starts, cut := b.tailStartsLocked(units, rootOf)
+	starts, cut := b.tailStartsLocked(units, rootOf, tailBytes)
 	if len(starts) == 0 {
 		return acpWholeTail, nil
 	}

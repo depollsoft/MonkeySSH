@@ -81,6 +81,7 @@ final class AcpBridgeSession {
     MonkeyMuxAcpBridgeMetadata? Function()? handshakeMetadata,
     int Function()? lastDeliveredSequence,
     void Function(String sessionId, {required int limitBytes})? holdNextLoad,
+    void Function(int bytes)? setTailBytes,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     AcpInputDelivery Function(String sessionId, Object requestId)?
     promptDeliveryByRequestId,
@@ -113,6 +114,7 @@ final class AcpBridgeSession {
        _handshakeMetadata = handshakeMetadata,
        _lastDeliveredSequence = lastDeliveredSequence,
        _holdNextLoad = holdNextLoad,
+       _setTailBytes = setTailBytes,
        _promptDelivery = promptDelivery,
        _promptDeliveryByRequestId = promptDeliveryByRequestId,
        _waitForReplay = waitForReplay,
@@ -149,6 +151,7 @@ final class AcpBridgeSession {
   final int Function()? _lastDeliveredSequence;
   final void Function(String sessionId, {required int limitBytes})?
   _holdNextLoad;
+  final void Function(int bytes)? _setTailBytes;
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
   final AcpInputDelivery Function(String sessionId, Object requestId)?
   _promptDeliveryByRequestId;
@@ -259,6 +262,10 @@ final class AcpBridgeSession {
   /// says whether there is more. Only while no other chat uses this session.
   void holdNextLoad(String sessionId, {required int limitBytes}) =>
       _holdNextLoad?.call(sessionId, limitBytes: limitBytes);
+
+  /// Asks for a shorter end of a long conversation than the bridge sends by
+  /// itself, on a fresh attach that has yet to connect.
+  void setTailBytes(int bytes) => _setTailBytes?.call(bytes);
 
   /// Whether fresh transport attach established a remote high-water baseline
   /// instead of downloading historical bridge output.
@@ -988,6 +995,7 @@ final class MonkeyMuxAcpBridgeConnector
       handshakeMetadata: () => transport.handshakeMetadata,
       lastDeliveredSequence: () => transport.lastDeliveredSequence,
       holdNextLoad: transport.holdNextLoad,
+      setTailBytes: (bytes) => transport.tailBytes = bytes,
       promptDelivery: transport.promptDelivery,
       promptDeliveryByRequestId: (sessionId, requestId) =>
           transport.promptDelivery(sessionId, requestId: requestId),

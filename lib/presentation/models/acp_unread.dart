@@ -556,7 +556,9 @@ final class AcpUnreadState {
 /// - Rebuilt timeline (a reload replayed it afresh): the last seen entry is
 ///   looked up with [AcpLastSeenMarker.relocateIn]. If it cannot be found,
 ///   the divider falls back to "earlier history not available" at the top
-///   with no digest, because what changed is unknown.
+///   with no digest, because what changed is unknown. When only the end of
+///   the conversation was sent because so much came since, all of it is unread
+///   and the counts are minimums.
 ///
 /// Tool calls that were running when the user left and have since finished
 /// or failed count too, even though they sit above the divider.
@@ -593,6 +595,7 @@ AcpUnreadState? computeAcpUnreadState({
 
   int? anchor;
   var trimmed = false;
+  var onlyEnd = false;
   final sameSource = identical(marker.source, timeline.source);
   if (sameSource) {
     anchor = marker.order;
@@ -600,6 +603,13 @@ AcpUnreadState? computeAcpUnreadState({
     trimmed = domainEntries.first.order > marker.order + 1;
   } else {
     anchor = marker.relocateIn(domainEntries);
+    if (anchor == null &&
+        timeline.endOf != null &&
+        identical(marker.source, timeline.endOf)) {
+      // So much came since that the end of it is all that was sent.
+      anchor = domainEntries.first.order - 1;
+      onlyEnd = true;
+    }
   }
   if (anchor == null) {
     // What changed in the timeline is unknown, but a request or error known
@@ -670,7 +680,7 @@ AcpUnreadState? computeAcpUnreadState({
       reportedFileChanges: counter.changedPaths.length,
       pendingRequests: pendingRequestIds.length,
       sessionError: newError,
-      partial: trimmed,
+      partial: trimmed || onlyEnd,
     ),
   );
 }
