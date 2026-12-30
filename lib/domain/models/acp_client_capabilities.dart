@@ -114,29 +114,37 @@ final class AcpPendingFileWrite extends AcpPendingClientRequest {
   /// UTF-8 text to write. This is intentionally never logged.
   final String content;
 
-  /// Whether the file was written, though the agent may not know it yet.
-  bool get isWritten => _written;
-  bool _written = false;
+  Future<void>? _writing;
+
+  /// Whether the write was started.
+  ///
+  /// It is started once, whatever comes of it. When the connection closes
+  /// before the agent hears of that, [report] is all that is left to do.
+  bool get isStarted => _writing != null;
 
   /// Completes this write after user approval.
+  Future<void> approve(
+    Future<void> Function() write, {
+    required Duration timeout,
+  }) async {
+    if (request.isStranded) throw const AcpConnectionClosedException();
+    _writing ??= write();
+    await report(timeout);
+  }
+
+  /// Tells the agent that the file was written, or fails as the write did.
   ///
-  /// When the connection closes before the agent hears of it, this can be
-  /// approved again, and the file is not written a second time.
-  Future<void> approve(Future<void> Function() write) async {
-    if (!_written) {
-      if (request.isStranded) throw const AcpConnectionClosedException();
-      await write();
-      _written = true;
-    }
+  /// The write goes on after [timeout], and can still be reported then.
+  Future<void> report(Duration timeout) async {
+    await _writing!.timeout(timeout);
     await request.respond();
   }
 
   /// Refuses this write without exposing the target path or content.
-  ///
-  /// A file that was written already is reported as written.
-  Future<void> reject() => _written
-      ? request.respond()
-      : request.respondError(-32001, 'File write was not approved');
+  Future<void> reject() => request.respondError(
+    -32001,
+    isStarted ? 'Request was cancelled' : 'File write was not approved',
+  );
 }
 
 /// A pending `elicitation/create` request awaiting the user.

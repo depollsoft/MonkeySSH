@@ -906,8 +906,9 @@ final class AcpClientCapabilityService {
             continue;
           }
           // Writes already inside `approveWrite` recheck the policy after
-          // path validation and respond with the same error.
-          if (_approvingWrites.contains(pending)) continue;
+          // path validation and respond with the same error. It is too late
+          // for one that was started.
+          if (pending.isStarted || _approvingWrites.contains(pending)) continue;
           registry.remove(pending.id);
           unawaited(
             _respondWriteFailure(
@@ -1353,7 +1354,7 @@ final class AcpClientCapabilityService {
     }
     try {
       // Only the answer is missing, whatever has become of the path since.
-      if (pending.isWritten) return await pending.approve(() async {});
+      if (pending.isStarted) return await pending.report(limits.fileTimeout);
       if (permissionPolicyForSession(pending.sessionId) ==
           AcpPermissionPolicy.readOnly) {
         throw const AcpClientCapabilityException(
@@ -1380,7 +1381,10 @@ final class AcpClientCapabilityService {
       if (path != pending.path) {
         throw const AcpClientCapabilityException('Write target changed');
       }
-      await pending.approve(() => _writeFile(path, pending.content));
+      await pending.approve(
+        () => _writeFile(path, pending.content),
+        timeout: limits.fileTimeout,
+      );
     } on TimeoutException {
       await _respondWriteFailure(pending, 'Remote operation timed out');
       rethrow;
@@ -1403,12 +1407,14 @@ final class AcpClientCapabilityService {
     }
   }
 
-  /// Rejects an unapproved file write.
+  /// Rejects a file write that was not started.
   Future<void> rejectWrite(String requestId) async {
     final pending = registry._requests[requestId];
     if (pending is! AcpPendingFileWrite) {
       throw StateError('No pending file write for request');
     }
+    // Too late: the agent hears what came of it.
+    if (pending.isStarted) return approveWrite(requestId);
     try {
       await pending.reject();
     } finally {
@@ -2034,7 +2040,7 @@ final class AcpClientCapabilityService {
       );
     }
     if (AcpPermissionPolicyEvaluator.shouldAutoApproveValidatedWrite(policy)) {
-      await _writeFile(path, content);
+      await _writeFile(path, content).timeout(limits.fileTimeout);
       _ensureRequestActive(request);
       await request.respond();
       _diagnostics.info(
@@ -2071,7 +2077,7 @@ final class AcpClientCapabilityService {
         'Write exceeds the configured limit',
       );
     }
-    await fileSystem!.write(path, bytes).timeout(limits.fileTimeout);
+    await fileSystem!.write(path, bytes);
   }
 
   Future<void> _createTerminal(AcpJsonRpcServerRequest request) async {
