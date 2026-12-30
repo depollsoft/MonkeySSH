@@ -137,6 +137,11 @@ type terminalScreen struct {
 	semAlt  vtSemanticState
 	shell   vtShellState
 
+	// trail is what a catch-up needs to know about the output read so far;
+	// see vtscreen_catchup.go.
+	trail vtTrail
+	links vtLinks
+
 	parser vtParser
 }
 
@@ -222,6 +227,7 @@ type vtScrollback struct {
 	n         int
 	bytes     int
 	byteLimit int // overrides vtScrollbackByteLimit when positive (used by tests)
+	lineLimit int // overrides vtScrollbackLimit when positive (used by tests)
 	slab      []byte
 	slabOff   int
 }
@@ -231,6 +237,13 @@ func (b *vtScrollback) maxBytes() int {
 		return b.byteLimit
 	}
 	return vtScrollbackByteLimit
+}
+
+func (b *vtScrollback) maxLines() int {
+	if b.lineLimit > 0 {
+		return b.lineLimit
+	}
+	return vtScrollbackLimit
 }
 
 // copyBytes returns an immutable copy of src, carving from a shared slab for
@@ -320,7 +333,7 @@ func (b *vtScrollback) clear() {
 
 // clone copies the ring; the rendered lines are never mutated and are shared.
 func (b *vtScrollback) clone() vtScrollback {
-	c := vtScrollback{lines: make([]vtScrollbackLine, b.n), n: b.n, bytes: b.bytes, byteLimit: b.byteLimit}
+	c := vtScrollback{lines: make([]vtScrollbackLine, b.n), n: b.n, bytes: b.bytes, byteLimit: b.byteLimit, lineLimit: b.lineLimit}
 	for i := range c.lines {
 		c.lines[i] = *b.at(i)
 	}
@@ -375,7 +388,9 @@ type vtCell struct {
 	comb  []rune
 	width uint8
 	// sem is what the cell was written as (vtSemOutput, ...).
-	sem   uint8
+	sem uint8
+	// link is the hyperlink the cell was written in (vtLinks), or 0.
+	link  uint16
 	attrs vtAttrs
 }
 
@@ -579,6 +594,7 @@ func csiKeepsCursor(p *vtParser, final byte) bool {
 // terminal may have run as a mode change or a resize: the cursor is unknown,
 // and stays so through CUPs until a reset and a real resize.
 func (s *terminalScreen) distrustCursor() {
+	s.trail.barriers++
 	s.cursorKnown = false
 	s.absoluteUntrusted = true
 	s.sizeUnsynced = true
@@ -632,6 +648,7 @@ func (s *terminalScreen) Clone() *terminalScreen {
 	c.scrollback = s.scrollback.clone()
 	c.tabs = append([]bool(nil), s.tabs...)
 	c.parser = s.parser.clone()
+	c.links.targets = slices.Clip(s.links.targets)
 	c.kittyPlaceholderOrder = append([]string(nil), s.kittyPlaceholderOrder...)
 	c.kittyDirect = append([]vtKittyPlacement(nil), s.kittyDirect...)
 	c.kittyCommands = append([]vtKittyCommand(nil), s.kittyCommands...)
@@ -686,6 +703,7 @@ func (s *terminalScreen) Resize(width, height int) {
 	// step again.
 	s.cursorKnown = false
 	s.sizeUnsynced = false
+	s.trail.barriers++
 	s.resizeMain(width, height)
 	s.resizeAlt(width, height)
 	if width != s.width {
@@ -1073,6 +1091,12 @@ func (s *terminalScreen) pushScrollback(row []vtCell, wrapped bool, prompt uint8
 }
 
 func (s *terminalScreen) appendScrollback(row []vtCell, wrapped bool, prompt uint8) {
+	s.trail.pushed++
+	s.trail.linkCut = vtLinkAtEnd(row)
+	if len(s.links.targets) > 0 && slices.ContainsFunc(row, func(c vtCell) bool { return c.link != 0 }) {
+		// The scrollback does not keep hyperlinks.
+		s.trail.barriers++
+	}
 	s.scrollbackScratch = renderVTCells(s.scrollbackScratch[:0], row)
 	s.scrollback.push(vtScrollbackLine{
 		text:    s.scrollback.copyBytes(s.scrollbackScratch),
@@ -1088,7 +1112,7 @@ func (s *terminalScreen) appendScrollback(row []vtCell, wrapped bool, prompt uin
 func (s *terminalScreen) trimScrollback() {
 	b := &s.scrollback
 	trimmed := false
-	for b.len() > vtScrollbackLimit || (b.len() > 0 && b.bytes > b.maxBytes()) {
+	for b.len() > b.maxLines() || (b.len() > 0 && b.bytes > b.maxBytes()) {
 		s.noteEvictedKittyPlaceholders(b.at(0))
 		b.popFront()
 		trimmed = true
@@ -1296,6 +1320,7 @@ func (s *terminalScreen) Written() int64 {
 // returns how many bytes it consumed.
 func (s *terminalScreen) printASCIIRun(data []byte) int {
 	s.cursorKnown = false
+	s.trail.afterGlyph = true
 	s.lastByteESC = false
 	if s.kittyPending.valid {
 		// Printable ASCII is never a placeholder diacritic, so the placeholder
@@ -1336,7 +1361,7 @@ func (s *terminalScreen) printASCIIRun(data []byte) int {
 			row[col-1] = s.blankCell()
 		}
 		for j := 0; j < count; j++ {
-			row[col+j] = vtCell{r: rune(data[i+j]), width: 1, sem: sem, attrs: s.attrs}
+			row[col+j] = vtCell{r: rune(data[i+j]), width: 1, sem: sem, link: s.links.open, attrs: s.attrs}
 		}
 		if col+count < len(row) && row[col+count].width == 0 {
 			row[col+count] = blankedHalf(row[col+count])
@@ -1379,6 +1404,7 @@ func (s *terminalScreen) step(b byte) {
 			// Invalid continuation: emit a replacement and reprocess b.
 			p.utf8Need = 0
 			p.utf8Len = 0
+			s.trail.barriers++
 			s.print(utf8.RuneError)
 		}
 		switch {
@@ -1396,17 +1422,21 @@ func (s *terminalScreen) step(b byte) {
 			p.clear()
 			p.c1 = true
 			s.cursorKnown = false
+			s.trail.barriers++
 		case b == 0x9d:
 			p.state = vtOSCString
 			p.stringUtf8 = 0
 			p.oscHead = p.oscHead[:0]
 			s.cursorKnown = false
+			s.trail.barriers++
 		case b == 0x90:
 			p.beginString('P')
 			s.cursorKnown = false
+			s.trail.barriers++
 		case b == 0x9c:
 			// A stray string terminator.
 			s.cursorKnown = false
+			s.trail.barriers++
 		case b&0xE0 == 0xC0:
 			p.utf8[0] = b
 			p.utf8Len = 1
@@ -1420,6 +1450,7 @@ func (s *terminalScreen) step(b byte) {
 			p.utf8Len = 1
 			p.utf8Need = 4
 		default:
+			s.trail.barriers++
 			s.print(utf8.RuneError)
 		}
 	case vtEscape:
@@ -1427,6 +1458,7 @@ func (s *terminalScreen) step(b byte) {
 		case b == 0x1b:
 			s.cursorKnown = false
 			s.afterAbandon = true
+			s.trail.barriers++
 			p.clear()
 		case b == '[':
 			p.state = vtCSIEntry
@@ -1438,6 +1470,7 @@ func (s *terminalScreen) step(b byte) {
 			p.oscHead = p.oscHead[:0]
 		case b == 'P' || b == 'X' || b == '^' || b == '_':
 			p.beginString(b)
+			s.trail.barriers++
 			// Another ESC would have begun the sequence again, so the last
 			// one began this one.
 			s.kittyAPCStart = s.escAt
@@ -1455,6 +1488,7 @@ func (s *terminalScreen) step(b byte) {
 		case b == 0x1b:
 			s.cursorKnown = false
 			s.afterAbandon = true
+			s.trail.barriers++
 			p.state = vtEscape
 			p.clear()
 		case b >= 0x20 && b <= 0x2f:
@@ -1462,6 +1496,7 @@ func (s *terminalScreen) step(b byte) {
 				p.intermediates = append(p.intermediates, b)
 			} else {
 				s.cursorKnown = false
+				s.trail.barriers++
 				p.state = vtCSIIgnore
 			}
 		case b < 0x20:
@@ -1475,6 +1510,9 @@ func (s *terminalScreen) step(b byte) {
 	case vtOSCString:
 		switch {
 		case p.inStringRune(b):
+			if keepsOSC(p.oscHead) {
+				p.oscHead = append(p.oscHead, b)
+			}
 		case b == 0x07:
 			p.state = vtGround
 			s.endOSC()
@@ -1487,7 +1525,7 @@ func (s *terminalScreen) step(b byte) {
 			p.state = vtGround
 			s.endStringEarly()
 		default:
-			if len(p.oscHead) < vtOSCHeadLimit ||
+			if len(p.oscHead) < vtOSCHeadLimit || keepsOSC(p.oscHead) ||
 				(len(p.oscHead) < vtSemanticOSCLimit && isSemanticPromptOSC(p.oscHead)) {
 				p.oscHead = append(p.oscHead, b)
 			}
@@ -1576,6 +1614,7 @@ func (s *terminalScreen) endOSC() {
 	if isSemanticPromptOSC(s.parser.oscHead) {
 		s.applySemanticPromptOSC(s.parser.oscHead)
 	}
+	s.noteOSC(s.parser.oscHead)
 	s.parser.oscHead = s.parser.oscHead[:0]
 }
 
@@ -1590,6 +1629,7 @@ func (s *terminalScreen) AtGround() bool {
 // sequence. The decoder holds everything after it until a BEL or ESC \.
 func (s *terminalScreen) endStringEarly() {
 	s.cursorKnown = false
+	s.trail.barriers++
 	s.decoderInString = true
 }
 
@@ -1790,6 +1830,7 @@ func (s *terminalScreen) execute(b byte) {
 	if b != 0x07 || s.parser.state != vtGround {
 		s.cursorKnown = false
 	}
+	s.trail.noteControl(b, s.parser.state == vtGround)
 	g := s.grid()
 	switch b {
 	case 0x08: // BS
@@ -1818,6 +1859,7 @@ func (s *terminalScreen) escapeDispatch(final byte) {
 	if !escapeKeepsCursor(p.intermediates, final) {
 		s.cursorKnown = false
 	}
+	s.trail.noteEscape(p.intermediates, final)
 	if len(p.intermediates) > 0 {
 		switch p.intermediates[0] {
 		case '(':
@@ -2078,11 +2120,12 @@ var decGraphicsMap = map[rune]rune{
 	'`': '◆', 'a': '▒', 'b': '␉', 'c': '␌', 'd': '␍', 'e': '␊', 'f': '°', 'g': '±',
 	'h': '␤', 'i': '␋', 'j': '┘', 'k': '┐', 'l': '┌', 'm': '└', 'n': '┼', 'o': '⎺',
 	'p': '⎻', 'q': '─', 'r': '⎼', 's': '⎽', 't': '├', 'u': '┤', 'v': '┴', 'w': '┬',
-	'x': '│', 'y': '≤', 'z': '≥', '{': 'π', '|': '≠', '}': '£', '~': '·',
+	'x': '│', 'y': '≤', 'z': '≥', '{': 'π', '|': '≠', '}': '£', '~': '·', '_': '\u00a0',
 }
 
 func (s *terminalScreen) print(r rune) {
 	s.cursorKnown = false
+	s.trail.afterGlyph = true
 	graphics := s.g0Graphics
 	if s.shiftOut {
 		graphics = s.g1Graphics
@@ -2165,14 +2208,14 @@ func (s *terminalScreen) print(r rune) {
 		row[col+1] = blankedHalf(row[col+1])
 	}
 	sem := s.semantic().content
-	row[col] = vtCell{r: r, width: uint8(width), sem: sem, attrs: s.attrs}
+	row[col] = vtCell{r: r, width: uint8(width), sem: sem, link: s.links.open, attrs: s.attrs}
 	s.lastPrinted = r
 	// A one-column screen has no room for the second half.
 	if width == 2 && col+1 < len(row) {
 		if col+2 < len(row) && row[col+1].width == 2 {
 			row[col+2] = blankedHalf(row[col+2])
 		}
-		row[col+1] = vtCell{width: 0, sem: sem, attrs: s.attrs}
+		row[col+1] = vtCell{width: 0, sem: sem, link: s.links.open, attrs: s.attrs}
 	}
 	if col+width >= s.width {
 		g.cursorCol = s.width - 1
@@ -2326,6 +2369,7 @@ func (s *terminalScreen) csiDispatch(final byte) {
 		s.cursorKnown = false
 	}
 	s.noteUnsyncedCursorState(final)
+	s.trail.noteCSI(p, final)
 	if len(p.intermediates) > 0 {
 		if string(p.intermediates) == "!" && final == 'p' {
 			s.softReset()
@@ -2606,7 +2650,9 @@ func (s *terminalScreen) eraseDisplay(mode int) {
 		// Only the main screen has a scrollback; on the alternate screen
 		// this erases nothing, as in the client's Buffer.clearScrollback.
 		if !s.altActive {
-			s.scrollback = vtScrollback{}
+			s.scrollback = vtScrollback{byteLimit: s.scrollback.byteLimit, lineLimit: s.scrollback.lineLimit}
+			s.trail.clears++
+			s.trail.clearedAt = s.trail.pushed
 			// The top row continues nothing now, as in the client.
 			g.wrapped[0] = false
 			// The client empties its own, however long.
@@ -2851,6 +2897,8 @@ func (s *terminalScreen) applySGR(groups [][]int) {
 			s.attrs.fg = vtColor{kind: vtColorIndexed, index: uint8(code - 90 + 8)}
 		case code >= 100 && code <= 107:
 			s.attrs.bg = vtColor{kind: vtColorIndexed, index: uint8(code - 100 + 8)}
+		default:
+			s.trail.barriers++
 		}
 	}
 }

@@ -67,7 +67,9 @@ type attachPace struct {
 	// alert is set while the queue holds a bell or a notice.
 	alert  bool
 	screen pacedScreenState
-	wake   chan struct{}
+	// stretch is the queued output that redraws an unseen terminal.
+	stretch awayStretch
+	wake    chan struct{}
 }
 
 func paceFromRequest(paceMs int) time.Duration {
@@ -86,6 +88,9 @@ func (c *attachClient) setPace(interval time.Duration) {
 		c.pace.screen = pacedScreenState{}
 	}
 	c.pace.interval = interval
+	if interval < awayOutputPace {
+		c.pace.stretch = awayStretch{}
+	}
 	c.queueMu.Unlock()
 	c.wakePacedWriter()
 }
@@ -137,6 +142,7 @@ func (p *attachPace) noteQueuedLocked(write attachWrite, queuedBytes int, now ti
 
 // noteDequeuedLocked records that the writer takes the first of queued writes.
 func (p *attachPace) noteDequeuedLocked(write attachWrite, queued int) {
+	p.stretch.noteDequeued()
 	if !attachWritesCanCoalesce(write) && p.urgent > 0 {
 		p.urgent--
 	}

@@ -103,7 +103,7 @@ func (s *terminalScreen) joinCluster(r rune) bool {
 			row[prevCol] = s.blankCell()
 			s.wrapToNextLine()
 			row, prevCol = g.rows[g.cursorRow], 0
-			row[0] = vtCell{r: moved.r, comb: moved.comb, width: 2, sem: s.semantic().content, attrs: s.attrs}
+			row[0] = vtCell{r: moved.r, comb: moved.comb, width: 2, sem: s.semantic().content, link: s.links.open, attrs: s.attrs}
 			cell = &row[0]
 		} else {
 			cell.width = 2
@@ -112,7 +112,7 @@ func (s *terminalScreen) joinCluster(r rune) bool {
 		if half+1 < len(row) && row[half].width == 2 {
 			row[half+1] = blankedHalf(row[half+1])
 		}
-		row[half] = vtCell{width: 0, sem: s.semantic().content, attrs: s.attrs}
+		row[half] = vtCell{width: 0, sem: s.semantic().content, link: s.links.open, attrs: s.attrs}
 		if half == s.width-1 {
 			g.cursorCol, g.pendingWrap = half, true
 		} else {
