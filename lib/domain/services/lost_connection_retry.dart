@@ -53,7 +53,8 @@ class LostConnectionRetry {
   Timer? _pause;
   EngagementTimer? _watch;
 
-  /// The networks when the addresses were last read.
+  /// The networks when the addresses were last read, each with its interface:
+  /// Wi-Fi and mobile data may use the same private address.
   Set<String>? _networks;
   bool _isOffline = false;
 
@@ -143,7 +144,7 @@ class LostConnectionRetry {
     final now = _networks = {
       for (final interface in interfaces)
         for (final address in interface.addresses)
-          if (!address.isLoopback) _networkOf(address),
+          if (!address.isLoopback) '${interface.name} ${_networkOf(address)}',
     };
     _isOffline = interfaces.every(
       (interface) =>

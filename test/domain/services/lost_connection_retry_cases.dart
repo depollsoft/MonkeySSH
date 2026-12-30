@@ -68,8 +68,8 @@ void registerDomainServicesLostConnectionRetryTests() {
 
     test('tries at once when Wi-Fi goes and mobile data stays', () {
       fakeAsync((async) {
-        const mobile = {'pdp_ip0': '10.20.30.40'};
-        final networks = FakeNetworks({...wifi, ...mobile});
+        const mobile = {'pdp_ip0': '10.0.0.2'};
+        final networks = FakeNetworks({'en0': '10.0.0.2', ...mobile});
         final run = failing(async, networks);
         async.elapse(const Duration(seconds: 20));
         networks.addresses = mobile;
