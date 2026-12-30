@@ -466,10 +466,13 @@ func (p *acpBridgePushSignals) settleHeldTurnsLocked(busy func(sessionID string)
 	}
 }
 
-// workingSessionRefsLocked lists the sessions that promptInFlightLocked holds
-// for, or nothing when they are too many to list.
+// workingSessionRefsLocked lists the sessions with a turn that has not counted
+// as completed yet, or nothing when they are too many to list.
 func (p *acpBridgePushSignals) workingSessionRefsLocked() []string {
-	sessions := make(map[string]struct{}, len(p.activeTurns)+len(p.prompts))
+	sessions := maps.Clone(p.heldTurns)
+	if sessions == nil {
+		sessions = map[string]struct{}{}
+	}
 	for session := range p.activeTurns {
 		sessions[session] = struct{}{}
 	}

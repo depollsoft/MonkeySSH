@@ -1287,6 +1287,7 @@ type muxWindow struct {
 	terminalOutputForwarding   bool
 	kittyClipboard             kittyClipboardWindowState
 	lastActivity               time.Time
+	selectedAt                 time.Time // when it last became the active window by choice
 	outputGeneration           uint64
 	lastProcessMetadataRefresh time.Time
 	metadataRefreshInFlight    bool
@@ -11821,6 +11822,7 @@ func (s *muxServer) selectWindowWithoutReplay(windowID string) error {
 	if s.activeID != windowID {
 		s.lastActiveID = s.activeID
 		s.activeID = windowID
+		window.selectedAt = time.Now()
 		s.refreshWindowVisibilityLocked()
 	}
 	window.alert = false
@@ -11922,6 +11924,7 @@ func (s *muxServer) selectWindowWithSkip(
 	if s.activeID != windowID {
 		s.lastActiveID = s.activeID
 		s.activeID = windowID
+		window.selectedAt = time.Now()
 		s.refreshWindowVisibilityLocked()
 	}
 	if replayOnly {

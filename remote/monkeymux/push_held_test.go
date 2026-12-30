@@ -95,6 +95,7 @@ func (h *pushHeldTest) selectWindow(id string) {
 	h.server.mu.Lock()
 	defer h.server.mu.Unlock()
 	h.server.activeID = id
+	h.server.windowByIDLocked(id).selectedAt = h.clock.Now()
 }
 
 // after polls until d has passed.
@@ -191,6 +192,27 @@ func TestPushAfterLockGoesByTheTimeOfTheEvent(t *testing.T) {
 	h.deliverQueued()
 	h.after(5 * time.Minute)
 	h.expect("asked before the lock", "")
+}
+
+// Another device can turn to the window while the event is still in the queue.
+func TestPushAfterLockCountsALookBeforeTheEventIsHeld(t *testing.T) {
+	for _, stays := range []bool{true, false} {
+		h := newPushHeldTest(t, false)
+		tablet := newPushTestDevice(t, 2)
+		registerTestAttachClient(t, h.server, &recordingConn{}, tablet.id, 80, 24)
+		h.lock(h.phone)
+		h.after(5 * time.Second)
+		h.server.handleWindowOutput("@1", []byte(programStatusOsc(pushHeldAsks)))
+		h.clock.Advance(50 * time.Millisecond)
+		h.look(tablet)
+		h.clock.Advance(50 * time.Millisecond)
+		if !stays {
+			h.lock(tablet)
+		}
+		h.deliverQueued()
+		h.after(5 * time.Minute)
+		h.expect("after the grace", "")
+	}
 }
 
 func TestPushAfterLockIsForgottenOnceItNoLongerHolds(t *testing.T) {
@@ -319,6 +341,19 @@ func TestPushAfterLockIsForgottenOnceSomebodyLooks(t *testing.T) {
 			h.after(5 * time.Second)
 			h.selectWindow("@2")
 		}, ""},
+		{"another device, which then chooses the window and closes the app", func(h *pushHeldTest, tablet pushTestDevice) {
+			h.selectWindow("@2")
+			h.look(tablet)
+			h.after(5 * time.Second)
+			h.selectWindow("@1")
+			h.clock.Advance(time.Second)
+			h.lock(tablet)
+		}, ""},
+		{"nobody, but an agent chooses the window", func(h *pushHeldTest, _ pushTestDevice) {
+			h.selectWindow("@2")
+			h.after(5 * time.Second)
+			h.selectWindow("@1")
+		}, "input"},
 		{"the phone, at another window", func(h *pushHeldTest, _ pushTestDevice) {
 			h.selectWindow("@2")
 			h.look(h.phone)
@@ -361,27 +396,94 @@ func TestPushAfterSwitchingWindows(t *testing.T) {
 	}
 }
 
-// Each device has its own grace. A computer that shows the window all the time
-// says nothing about who looks at it: later events reach the phone too.
-func TestPushAfterLockIsPerDevice(t *testing.T) {
+// The window comes back on screen because the one shown before it has closed.
+func TestPushAfterAnotherWindowCloses(t *testing.T) {
 	h := newPushHeldTest(t, false)
-	tablet, computer := newPushTestDevice(t, 2), newPushTestDevice(t, 3)
-	h.register(t, tablet)
-	h.register(t, computer)
-	registerTestAttachClient(t, h.server, &recordingConn{}, computer.id, 80, 24)
-	h.look(computer)
+	h.selectWindow("@2")
+	h.after(5 * time.Second)
+	h.report("@1", pushHeldAsks)
+	h.after(5 * time.Second)
+	h.server.mu.Lock()
+	h.server.activeID = "@1"
+	h.server.mu.Unlock()
+	for range 3 {
+		h.look(h.phone)
+		h.after(15 * time.Second)
+	}
+	h.selectWindow("@2")
+	h.after(5 * time.Minute)
+	h.expect("seen on the phone", "")
+}
+
+// A chat covers the terminal. Leaving it shows the terminal again.
+func TestPushAfterLockCountsLeavingAChat(t *testing.T) {
+	h := newPushHeldTest(t, false)
+	tablet := newPushTestDevice(t, 2)
+	registerTestAttachClient(t, h.server, &recordingConn{}, tablet.id, 80, 24)
+	chat := pushNativeChat{BridgeID: pushTestBridgeID, SessionRef: acpPushSessionRef(json.RawMessage(`{"sessionId":"chat-a"}`))}
+	h.presenceReport(t, tablet, tablet.id, pushControlRequest{Foreground: true, pushNativeChat: chat})
 	h.lock(h.phone)
 	h.after(5 * time.Second)
 	h.report("@1", pushHeldAsks)
-	if got := h.ticketsSent(); got != "2" {
-		t.Fatalf("pushed to %q at once, want the tablet, which showed nothing", got)
+	h.after(5 * time.Second)
+	h.look(tablet)
+	h.after(5 * time.Minute)
+	h.expect("after the grace", "")
+}
+
+// Each device has its own grace. A computer that shows the window all the time
+// says nothing about who looks at it: later events reach the phone too.
+func TestPushAfterLockIsPerDevice(t *testing.T) {
+	for _, follows := range []bool{false, true} {
+		h := newPushHeldTest(t, false)
+		tablet, computer := newPushTestDevice(t, 2), newPushTestDevice(t, 3)
+		h.register(t, tablet)
+		h.register(t, computer)
+		registerTestAttachClient(t, h.server, &recordingConn{}, computer.id, 80, 24)
+		if follows {
+			// The computer came to the window because the phone chose it.
+			h.selectWindow("@2")
+			h.look(computer)
+			h.after(5 * time.Second)
+			h.selectWindow("@1")
+			h.look(h.phone)
+			h.after(5 * time.Second)
+		} else {
+			h.look(computer)
+		}
+		h.lock(h.phone)
+		h.after(5 * time.Second)
+		h.report("@1", pushHeldAsks)
+		if got := h.ticketsSent(); got != "2" {
+			t.Fatalf("follows = %v: pushed to %q at once, want the tablet, which showed nothing", follows, got)
+		}
+		for range 5 {
+			h.look(computer)
+			h.after(10 * time.Second)
+		}
+		if got := h.ticketsSent(); got != "1,2" {
+			t.Fatalf("follows = %v: pushed to %q after the grace, want the phone too and the computer never", follows, got)
+		}
 	}
-	for range 5 {
-		h.look(computer)
-		h.after(10 * time.Second)
-	}
-	if got := h.ticketsSent(); got != "1,2" {
-		t.Fatalf("pushed to %q after the grace, want the phone too and the computer never", got)
+}
+
+// Choosing a window is what tells a look from a window that follows.
+func TestSelectingAWindowRecordsWhen(t *testing.T) {
+	server, _, _, _ := newVisibilityTestServer(t)
+	first, second := server.windows[0], server.windows[1]
+	server.activeID = first.id
+	for _, choose := range []func(string) error{server.selectWindow, server.selectWindowWithoutReplay} {
+		first.selectedAt, second.selectedAt = time.Time{}, time.Time{}
+		before := time.Now()
+		if err := choose(first.id); err != nil || !first.selectedAt.IsZero() {
+			t.Fatalf("choosing the active window: %v, recorded %v", err, first.selectedAt)
+		}
+		if err := choose(second.id); err != nil || second.selectedAt.Before(before) {
+			t.Fatalf("choosing another window: %v, recorded %v", err, second.selectedAt)
+		}
+		if err := choose(first.id); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -393,23 +495,50 @@ func TestPushAfterLockCoversTheBellOfTheEvent(t *testing.T) {
 	h.finishTurn()
 	h.holdAlert("@1", pushAlertBell)
 	h.clock.Advance(pushAlertHold)
-	h.releaseHeld()
-	h.expect("just after the grace", "")
+	// The end of the grace lets the event go, and the bell waits for it.
+	for h.releaseHeld() > 0 {
+		h.clock.Advance(250 * time.Millisecond)
+	}
 	h.after(5 * time.Minute)
 	h.expect("after the grace", "finished")
 }
 
 // A held event that will not be sent does not take the place of a bell.
-func TestPushAfterLockLeavesTheBellOfAnUnwantedEvent(t *testing.T) {
-	h := newPushHeldTest(t, false)
-	h.lock(h.phone)
-	h.after(pushViewGrace - time.Second)
-	h.finishTurn()
-	h.registerEvents(t, h.phone, pushTestEvents(pushEventAttention, pushEventBell))
-	h.holdAlert("@1", pushAlertBell)
-	h.clock.Advance(pushAlertHold)
-	h.releaseHeld()
-	h.expect("just after the grace", "alert")
+func TestPushAfterLockLeavesTheBellOfAnUnsentEvent(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		then func(*pushHeldTest)
+	}{
+		{"kind turned off", func(h *pushHeldTest) {
+			h.registerEvents(t, h.phone, pushTestEvents(pushEventAttention, pushEventBell))
+		}},
+		{"no budget left", func(h *pushHeldTest) {
+			h.notifier.mu.Lock()
+			defer h.notifier.mu.Unlock()
+			// The push of an earlier question does not stand for this one.
+			h.notifier.statusSent[pushDeviceWindow{h.phone.id, "@1"}] = pushStatusSent{
+				attention: pushKindInput, attentionAt: h.clock.Now().Add(-time.Hour),
+			}
+			h.notifier.backoffUntil[pushBudgetKey{h.phone.id, pushBudgetFor(pushKindInput)}] = h.clock.Now().Add(time.Hour)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPushHeldTest(t, false)
+			h.lock(h.phone)
+			h.after(pushViewGrace - time.Second)
+			if test.name == "no budget left" {
+				h.report("@1", pushHeldAsks)
+			} else {
+				h.finishTurn()
+			}
+			test.then(h)
+			h.holdAlert("@1", pushAlertBell)
+			h.clock.Advance(pushAlertHold)
+			h.releaseHeld()
+			h.after(time.Minute)
+			h.expect("after the grace", "alert")
+		})
+	}
 }
 
 // A status can wait in the queue. Its push tells when the agent asked.
