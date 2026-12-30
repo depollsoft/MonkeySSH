@@ -238,6 +238,10 @@ void registerDomainServicesSettingsServiceTests() {
         expect(SettingKeys.cursorStyle, 'cursor_style');
         expect(SettingKeys.bellSound, 'bell_sound');
         expect(SettingKeys.shellCompletions, 'shell_completions');
+        expect(
+          SettingKeys.showLinkedArtifactPills,
+          'show_linked_artifact_pills',
+        );
         expect(SettingKeys.autoLockTimeout, 'auto_lock_timeout');
       });
     });
@@ -396,6 +400,11 @@ void registerDomainServicesSettingsServiceTests() {
           true,
         ),
         (shellCompletionsNotifierProvider, SettingKeys.shellCompletions, true),
+        (
+          showLinkedArtifactPillsNotifierProvider,
+          SettingKeys.showLinkedArtifactPills,
+          true,
+        ),
         (sharedClipboardNotifierProvider, SettingKeys.sharedClipboard, false),
         (
           sharedClipboardLocalReadNotifierProvider,

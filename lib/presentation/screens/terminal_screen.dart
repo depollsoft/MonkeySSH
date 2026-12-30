@@ -59,6 +59,7 @@ import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/models/window_linked_artifact.dart';
 import '../../domain/services/acp_bridge_connector.dart' show acpWindowOrigin;
 import '../../domain/services/acp_launch_profile_service.dart';
 import '../../domain/services/acp_notification_target.dart';
@@ -156,6 +157,8 @@ import '../widgets/incoming_share.dart';
 import '../widgets/key_install_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/keyboard_toolbar.dart';
+import '../widgets/linked_artifact_floating_bar.dart';
+import '../widgets/linked_artifacts_sheet.dart';
 import '../widgets/monkey_terminal_view.dart';
 import '../widgets/monkeymux_offer_sheet.dart';
 import '../widgets/monkeymux_recovery_dialog.dart';
@@ -1019,6 +1022,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       SystemKeyboardVisibilityController.instance;
   final _nativeComposerFocusController = AcpComposerFocusController();
   final _nativeChatActions = AcpChatActionsController(parentHandlesBack: true);
+  final _activeLinkedArtifactsNotifier =
+      ValueNotifier<List<WindowLinkedArtifact>>(const <WindowLinkedArtifact>[]);
+  final _muxWindowsRevision = ValueNotifier<int>(0);
+  StreamSubscription<TmuxWindowChangeEvent>? _hiddenMuxBarArtifactsWatch;
+  int? _hiddenMuxBarArtifactsConnectionId;
+  String? _hiddenMuxBarArtifactsSessionName;
+  List<TmuxWindow> _latestMuxWindows = const <TmuxWindow>[];
+  List<WindowLinkedArtifact> _activeWindowLinkedArtifacts =
+      const <WindowLinkedArtifact>[];
+  String? _activeArtifactsWindowId;
+  bool? _terminalArtifactsCollapsedOverride;
   bool _keyboardVisibilityRebuildScheduled = false;
   int _terminalFocusRestoreGeneration = 0;
   final _toolbarController = KeyboardToolbarController();
@@ -2301,6 +2315,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         label: 'Tasks',
         action: 'tasks_chat',
       ),
+      if (_activeWindowLinkedArtifacts.isNotEmpty)
+        _terminalOverflowMenuItem(
+          context: context,
+          icon: Icons.link_rounded,
+          label: 'Linked artifacts (${_activeWindowLinkedArtifacts.length})',
+          action: 'linked_artifacts',
+        ),
       if (sessionState?.status == AcpConnectionStatus.ready)
         _terminalOverflowMenuItem(
           context: context,
@@ -2390,8 +2411,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: _showTmuxBar ? 'Hide tmux bar' : 'Show tmux bar',
           action: 'toggle_tmux_bar',
         ),
-      if (_isTmuxActive && _activeMuxBackend == RemoteMuxBackend.monkeyMux)
+      if (_isTmuxActive && _activeMuxBackend == RemoteMuxBackend.monkeyMux) ...[
+        _terminalOverflowCheckboxMenuItem(
+          context: context,
+          label: 'Linked artifact pills',
+          checked: ref.read(showLinkedArtifactPillsNotifierProvider),
+          action: 'toggle_linked_artifact_pills',
+        ),
         const AgentUsageRingsMenuItem(),
+      ],
       if (inputItems.isNotEmpty) ...[
         _terminalOverflowMenuDivider(context),
         TerminalMenuStyles.sectionHeader(context, 'input'),
@@ -9025,7 +9053,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   void _clearTmuxState() {
+    _cancelHiddenMuxBarArtifactsWatch();
     _automaticPortForwardRootSyncGeneration++;
+    _latestMuxWindows = const <TmuxWindow>[];
+    _activeArtifactsWindowId = null;
+    _activeWindowLinkedArtifacts = const <WindowLinkedArtifact>[];
+    _activeLinkedArtifactsNotifier.value = const <WindowLinkedArtifact>[];
+    _muxWindowsRevision.value++;
     final session = _observedSession ?? _activeSession();
     _clearPublishedMuxWindowSnapshot(session);
     if (session != null) {
@@ -9631,6 +9665,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             detectionGeneration: detectionGeneration,
           ),
         );
+        _syncHiddenMuxBarArtifactsWatch();
         session
           ..remoteMuxBackend = muxBackend
           ..remoteMuxSessionName = sessionName;
@@ -10413,131 +10448,173 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// viewport, and therefore the remote pty, keeps its size for the duration
   /// of an upload. [applyBottomSafeArea] lifts it above the home indicator
   /// when nothing else (keyboard toolbar, tmux handle) already reserves that
-  /// inset.
+  /// inset. Like the keyboard toolbar's divider, it stops at iPhone Duo's
+  /// vertical bar, whose strip holds the screen's controls.
   Widget _overlayUploadProgressStrip(
     Widget terminalView, {
     required bool applyBottomSafeArea,
-  }) => Stack(
-    fit: StackFit.expand,
-    children: [
-      terminalView,
-      Positioned(
-        left: 0,
-        right: 0,
-        bottom: FluttyTheme.spacingMd,
-        child: SafeArea(
-          top: false,
-          bottom: applyBottomSafeArea,
-          child: Center(
-            child: ValueListenableBuilder<bool>(
-              valueListenable: _creatingWorktree,
-              builder: (context, creating, _) {
-                final disableAnimations =
-                    MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-                return AnimatedSwitcher(
-                  duration: disableAnimations
-                      ? Duration.zero
-                      : const Duration(milliseconds: 150),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeOutCubic,
-                  child: creating
-                      ? const AgentWorktreeCreatingIndicator(
-                          key: Key('terminal-worktree-creating'),
-                        )
-                      : const SizedBox.shrink(),
-                );
-              },
+  }) {
+    final showArtifactPills = ref.watch(
+      showLinkedArtifactPillsNotifierProvider,
+    );
+    final showsTerminalFloatingArtifacts =
+        showArtifactPills &&
+        _activeNativeAcpSessionKey == null &&
+        _nativeAcpLaunchState == null &&
+        _activeWindowLinkedArtifacts.isNotEmpty &&
+        _scrollbackSearch == null &&
+        _readCurrentConnectionState() == SshConnectionState.connected;
+    final terminalArtifactsCollapsed =
+        _terminalArtifactsCollapsedOverride ?? _isUsingAltBuffer;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        terminalView,
+        if (showsTerminalFloatingArtifacts)
+          Positioned(
+            top: 4,
+            left: 0,
+            right: 0,
+            child: SafeArea(
+              top: false,
+              bottom: false,
+              child: LinkedArtifactFloatingBar(
+                barKey: const ValueKey('terminal-floating-artifacts'),
+                artifacts: _activeWindowLinkedArtifacts,
+                collapsed: terminalArtifactsCollapsed,
+                onToggleCollapsed: () => setState(
+                  () => _terminalArtifactsCollapsedOverride =
+                      !terminalArtifactsCollapsed,
+                ),
+                onOpenSheet: () => unawaited(_openActiveLinkedArtifactsSheet()),
+                onOpenFile: _openLinkedArtifactFile,
+              ),
+            ),
+          ),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: FluttyTheme.spacingMd,
+          child: SafeArea(
+            top: false,
+            bottom: applyBottomSafeArea,
+            child: Center(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _creatingWorktree,
+                builder: (context, creating, _) {
+                  final disableAnimations =
+                      MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+                  return AnimatedSwitcher(
+                    duration: disableAnimations
+                        ? Duration.zero
+                        : const Duration(milliseconds: 150),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeOutCubic,
+                    child: creating
+                        ? const AgentWorktreeCreatingIndicator(
+                            key: Key('terminal-worktree-creating'),
+                          )
+                        : const SizedBox.shrink(),
+                  );
+                },
+              ),
             ),
           ),
         ),
-      ),
-      Positioned(
-        left: 0,
-        right: 0,
-        bottom: 0,
-        child: ListenableBuilder(
-          listenable: _uploadProgressListenable,
-          builder: (context, _) {
-            final strip = _currentUploadProgressStrip();
-            final readyUpdate = strip == null && !_creatingWorktree.value
-                ? _readyMonkeyMuxUpdate
-                : null;
-            final outdatedOffer =
-                strip == null && readyUpdate == null && !_creatingWorktree.value
-                ? _currentTerminalOutdatedRestartOffer()
-                : null;
-            final disableAnimations =
-                MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-            return AnimatedSwitcher(
-              duration: disableAnimations
-                  ? Duration.zero
-                  : const Duration(milliseconds: 150),
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeOutCubic,
-              child: strip != null
-                  ? SafeArea(
-                      key: const ValueKey<String>(
-                        'terminal-paste-upload-strip',
-                      ),
-                      top: false,
-                      left: false,
-                      right: false,
-                      bottom: applyBottomSafeArea,
-                      child: strip,
-                    )
-                  : readyUpdate != null
-                  ? _buildRestartNotice(
-                      key: const ValueKey<String>('terminal-monkeymux-update'),
-                      applyBottomSafeArea: applyBottomSafeArea,
-                      child: MonkeyMuxUpdateReadyBanner(
-                        version: readyUpdate,
-                        onRestart: () => unawaited(
-                          _reloadMonkeyMux(
-                            MonkeyMuxServerUpdatePolicy.always,
-                            message: 'Restarting MonkeyMux…',
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: ListenableBuilder(
+            listenable: _uploadProgressListenable,
+            builder: (context, _) {
+              final strip = _currentUploadProgressStrip();
+              final readyUpdate = strip == null && !_creatingWorktree.value
+                  ? _readyMonkeyMuxUpdate
+                  : null;
+              final outdatedOffer =
+                  strip == null &&
+                      readyUpdate == null &&
+                      !_creatingWorktree.value
+                  ? _currentTerminalOutdatedRestartOffer()
+                  : null;
+              final verticalBarEdge = SystemVerticalBarScope.maybeOf(context)
+                  ?.edge;
+              final disableAnimations =
+                  MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+              return AnimatedSwitcher(
+                duration: disableAnimations
+                    ? Duration.zero
+                    : const Duration(milliseconds: 150),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeOutCubic,
+                child: strip != null
+                    ? SafeArea(
+                        key: const ValueKey<String>(
+                          'terminal-paste-upload-strip',
+                        ),
+                        top: false,
+                        left: verticalBarEdge == SystemVerticalBarEdge.left,
+                        right: verticalBarEdge == SystemVerticalBarEdge.right,
+                        bottom: applyBottomSafeArea,
+                        child: strip,
+                      )
+                    : readyUpdate != null
+                    ? _buildRestartNotice(
+                        key: const ValueKey<String>(
+                          'terminal-monkeymux-update',
+                        ),
+                        applyBottomSafeArea: applyBottomSafeArea,
+                        child: MonkeyMuxUpdateReadyBanner(
+                          version: readyUpdate,
+                          onRestart: () => unawaited(
+                            _reloadMonkeyMux(
+                              MonkeyMuxServerUpdatePolicy.always,
+                              message: 'Restarting MonkeyMux…',
+                            ),
                           ),
+                          onDismiss: () {
+                            final connectionId = _connectionId;
+                            if (connectionId != null) {
+                              _monkeyMuxInstallerService.dismissReadyUpdate(
+                                connectionId,
+                              );
+                            }
+                            _focusKeyboardInput();
+                          },
                         ),
-                        onDismiss: () {
-                          final connectionId = _connectionId;
-                          if (connectionId != null) {
-                            _monkeyMuxInstallerService.dismissReadyUpdate(
-                              connectionId,
+                      )
+                    : outdatedOffer != null
+                    ? _buildRestartNotice(
+                        key: ValueKey<String>(
+                          'terminal-outdated-restart:${outdatedOffer.dismissalKey}',
+                        ),
+                        applyBottomSafeArea: applyBottomSafeArea,
+                        child: AgentOutdatedRestartBanner(
+                          offer: outdatedOffer,
+                          restarting: _isRestartingActiveTerminalWindow,
+                          onRestart: () => unawaited(
+                            _restartOutdatedTerminalWindow(outdatedOffer),
+                          ),
+                          onDismiss: () {
+                            setState(
+                              () => _dismissedTerminalOutdatedOfferKey =
+                                  outdatedOffer.dismissalKey,
                             );
-                          }
-                          _focusKeyboardInput();
-                        },
-                      ),
-                    )
-                  : outdatedOffer != null
-                  ? _buildRestartNotice(
-                      key: ValueKey<String>(
-                        'terminal-outdated-restart:${outdatedOffer.dismissalKey}',
-                      ),
-                      applyBottomSafeArea: applyBottomSafeArea,
-                      child: AgentOutdatedRestartBanner(
-                        offer: outdatedOffer,
-                        restarting: _isRestartingActiveTerminalWindow,
-                        onRestart: () => unawaited(
-                          _restartOutdatedTerminalWindow(outdatedOffer),
+                            _focusKeyboardInput();
+                          },
                         ),
-                        onDismiss: () {
-                          setState(
-                            () => _dismissedTerminalOutdatedOfferKey =
-                                outdatedOffer.dismissalKey,
-                          );
-                          _focusKeyboardInput();
-                        },
+                      )
+                    : const SizedBox.shrink(
+                        key: ValueKey<String>('terminal-paste-upload-hidden'),
                       ),
-                    )
-                  : const SizedBox.shrink(
-                      key: ValueKey<String>('terminal-paste-upload-hidden'),
-                    ),
-            );
-          },
+              );
+            },
+          ),
         ),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 
   Widget _buildRestartNotice({
     required Key key,
@@ -10722,6 +10799,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _preloadNativeAcpMuxWindows(session, windows);
         }
         _publishActiveMuxWindowSnapshot(session, windows);
+        _syncActiveWindowLinkedArtifacts(windows);
         _syncTerminalOutdatedAgentOffer(session, windows);
         _syncAutomaticPortForwardProcessRoots(
           session,
@@ -10759,6 +10837,264 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final windowCwd = _activeNativeAcpMuxWindow?.currentPath?.trim();
     if (windowCwd != null && windowCwd.isNotEmpty) return windowCwd;
     return null;
+  }
+
+  void _cancelHiddenMuxBarArtifactsWatch() {
+    unawaited(_hiddenMuxBarArtifactsWatch?.cancel());
+    _hiddenMuxBarArtifactsWatch = null;
+    _hiddenMuxBarArtifactsConnectionId = null;
+    _hiddenMuxBarArtifactsSessionName = null;
+  }
+
+  /// Keeps MonkeyMux window/artifact updates flowing on the shared control
+  /// channel when the user hides the mux bar, without enabling periodic
+  /// process discovery.
+  void _syncHiddenMuxBarArtifactsWatch({bool? shouldWatchOverride}) {
+    final session = _activeSession();
+    final sessionName = _tmuxSessionName;
+    final shouldWatch =
+        mounted &&
+        (shouldWatchOverride ?? !_showTmuxBar) &&
+        _isTmuxActive &&
+        _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        session != null &&
+        sessionName != null &&
+        sessionName.isNotEmpty;
+    if (!shouldWatch) {
+      _cancelHiddenMuxBarArtifactsWatch();
+      return;
+    }
+    if (_hiddenMuxBarArtifactsWatch != null &&
+        _hiddenMuxBarArtifactsConnectionId == session.connectionId &&
+        _hiddenMuxBarArtifactsSessionName == sessionName) {
+      return;
+    }
+    _cancelHiddenMuxBarArtifactsWatch();
+    _hiddenMuxBarArtifactsConnectionId = session.connectionId;
+    _hiddenMuxBarArtifactsSessionName = sessionName;
+    _hiddenMuxBarArtifactsWatch = _monkeyMuxService
+        .watchWindowStatusChanges(session, sessionName)
+        .listen((event) {
+          if (!mounted || _showTmuxBar) return;
+          if (event is TmuxWindowListEvent) {
+            _syncActiveWindowLinkedArtifacts(event.windows);
+          }
+        });
+  }
+
+  void _syncActiveWindowLinkedArtifacts(List<TmuxWindow> windows) {
+    _latestMuxWindows = windows;
+    _muxWindowsRevision.value++;
+    final active = _resolveActiveWindowForArtifacts(windows);
+    final nextArtifacts =
+        active?.linkedArtifacts ?? const <WindowLinkedArtifact>[];
+    final nextWindowId = active?.id?.trim();
+    if (listEquals(_activeWindowLinkedArtifacts, nextArtifacts) &&
+        _activeArtifactsWindowId == nextWindowId) {
+      return;
+    }
+    if (_activeArtifactsWindowId != nextWindowId) {
+      _terminalArtifactsCollapsedOverride = null;
+    }
+    _activeArtifactsWindowId = nextWindowId;
+    _activeWindowLinkedArtifacts = nextArtifacts;
+    _activeLinkedArtifactsNotifier.value = nextArtifacts;
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  TmuxWindow? _resolveActiveWindowForArtifacts(List<TmuxWindow> windows) {
+    final activeNativeKey = _activeNativeAcpSessionKey;
+    if (activeNativeKey != null) {
+      for (final window in windows) {
+        if (MonkeyMuxService.windowOwnsAcpSession(
+          window,
+          bridgeId: activeNativeKey.bridgeId,
+          acpSessionId: activeNativeKey.acpSessionId,
+          includePrevious: true,
+        )) {
+          return window;
+        }
+      }
+      return null;
+    }
+    return activeTmuxWindow(windows);
+  }
+
+  Future<void> _openActiveLinkedArtifactsSheet() async {
+    if (_activeWindowLinkedArtifacts.isEmpty || !mounted) return;
+    final session = _activeSession();
+    final sessionName = _tmuxSessionName ?? session?.remoteMuxSessionName;
+    final ownerNativeKey = _activeNativeAcpSessionKey;
+    final ownerWindow = _resolveActiveWindowForArtifacts(_latestMuxWindows);
+    final ownerWindowId = ownerWindow?.id?.trim() ?? _activeArtifactsWindowId;
+    final ownerAcpSessionId = ownerWindow?.nativeAcpSessionId?.trim();
+    final canMutate =
+        _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        session != null &&
+        sessionName != null &&
+        sessionName.isNotEmpty &&
+        ownerWindowId != null &&
+        ownerWindowId.isNotEmpty;
+    final muxService = canMutate ? ref.read(monkeyMuxServiceProvider) : null;
+
+    TmuxWindow? resolveOwnerWindow() {
+      if (ownerNativeKey != null) {
+        for (final window in _latestMuxWindows) {
+          if (MonkeyMuxService.windowOwnsAcpSession(
+            window,
+            bridgeId: ownerNativeKey.bridgeId,
+            acpSessionId: ownerNativeKey.acpSessionId,
+            includePrevious: true,
+          )) {
+            return window;
+          }
+        }
+        return null;
+      }
+      if (ownerWindowId == null || ownerWindowId.isEmpty) return null;
+      for (final window in _latestMuxWindows) {
+        if (window.id?.trim() == ownerWindowId) {
+          return window;
+        }
+      }
+      return null;
+    }
+
+    final sheetArtifacts = ValueNotifier<List<WindowLinkedArtifact>>(
+      _activeWindowLinkedArtifacts,
+    );
+    void syncSheetArtifacts() {
+      final liveOwner = resolveOwnerWindow();
+      final next = liveOwner?.linkedArtifacts ?? const <WindowLinkedArtifact>[];
+      if (!listEquals(sheetArtifacts.value, next)) {
+        sheetArtifacts.value = next;
+      }
+    }
+
+    _muxWindowsRevision.addListener(syncSheetArtifacts);
+
+    Future<bool> mutateOwner(
+      Future<bool> Function(
+        SshSession activeSession,
+        String muxSessionName,
+        String targetWindowId,
+        String? agentSessionId,
+      )
+      action,
+      WindowLinkedArtifact artifact,
+    ) async {
+      if (muxService == null || !mounted) return false;
+      final liveSession = _activeSession();
+      final liveSessionName =
+          _tmuxSessionName ?? liveSession?.remoteMuxSessionName;
+      if (liveSession == null ||
+          liveSessionName == null ||
+          liveSessionName.isEmpty) {
+        return false;
+      }
+      final liveOwner = resolveOwnerWindow();
+      final targetWindowId = liveOwner?.id?.trim();
+      if (targetWindowId == null || targetWindowId.isEmpty) {
+        return false;
+      }
+      final expectedSessionId = ownerNativeKey?.acpSessionId.trim() ?? '';
+      final agentSessionId =
+          artifact.sessionId ??
+          liveOwner?.nativeAcpSessionId?.trim() ??
+          ownerAcpSessionId ??
+          (expectedSessionId.isEmpty ? null : expectedSessionId);
+      return action(
+        liveSession,
+        liveSessionName,
+        targetWindowId,
+        agentSessionId,
+      );
+    }
+
+    try {
+      await showLinkedArtifactsSheet(
+        context: context,
+        artifacts: sheetArtifacts.value,
+        artifactsListenable: sheetArtifacts,
+        onOpenFile: _openLinkedArtifactFile,
+        onRemove: muxService != null
+            ? (artifact) => mutateOwner(
+                (
+                  activeSession,
+                  muxSessionName,
+                  targetWindowId,
+                  agentSessionId,
+                ) => muxService.removeWindowArtifact(
+                  activeSession,
+                  muxSessionName,
+                  windowId: targetWindowId,
+                  artifact: artifact,
+                  agentSessionId: agentSessionId,
+                ),
+                artifact,
+              )
+            : null,
+        onRestore: muxService != null
+            ? (artifact) => mutateOwner(
+                (
+                  activeSession,
+                  muxSessionName,
+                  targetWindowId,
+                  agentSessionId,
+                ) => muxService.reportWindowArtifact(
+                  activeSession,
+                  muxSessionName,
+                  windowId: targetWindowId,
+                  artifact: artifact,
+                  agentSessionId: agentSessionId,
+                ),
+                artifact,
+              )
+            : null,
+      );
+    } finally {
+      _muxWindowsRevision.removeListener(syncSheetArtifacts);
+      sheetArtifacts.dispose();
+    }
+  }
+
+  Future<void> _openLinkedArtifactFile(WindowLinkedArtifact artifact) async {
+    final path = artifact.path?.trim();
+    final connectionId = _connectionId;
+    if (path == null || path.isEmpty || connectionId == null || !mounted) {
+      return;
+    }
+    await _runExclusiveTerminalAction(
+      _TerminalExclusiveAction.sftpBrowser,
+      () async {
+        final cwd = _currentTerminalPaneWorkingDirectory;
+        final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
+        try {
+          _pathVerifier.disposeTerminalPathVerificationSftp();
+          final error = await context.pushNamed<String>(
+            Routes.sftp,
+            pathParameters: {'hostId': widget.hostId.toString()},
+            queryParameters: _buildSftpBrowserQueryParameters(
+              connectionId: connectionId,
+              initialPath: path,
+              workingDirectory: cwd,
+              literalPath: true,
+            ),
+          );
+          if (error != null && mounted) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text(error)));
+          }
+        } finally {
+          _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
+          _resetTerminalScrollAfterSftpBrowserClosed(
+            focusAlreadyRestored: shouldRestoreKeyboard,
+          );
+        }
+      },
+    );
   }
 
   /// Publishes this screen's foreground mux window for notification routing.
@@ -13065,6 +13401,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           : acpAuthenticationChooser(context, share: share),
       stillWanted: share == null ? null : requestIsCurrent,
       autoApprovePermissions: _startClisInYoloMode,
+      permissionPolicy:
+          manager.state.byKeyValue(provisionalKey.value) == null &&
+              bridge != null &&
+              (remoteSessionId == null ||
+                  remoteSessionId.isEmpty ||
+                  remoteSessionId == acpSessionId)
+          ? bridge.permissionPolicy
+          : null,
       knownRemoteBridge: afterSignIn ? null : bridge,
       restoredWindow: _restoredNativeWindows.contains(provisionalKey),
       replace: replace,
@@ -13330,6 +13674,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     setState(() {
       _nativeAcpLaunchState = null;
       _activeNativeAcpSessionKey = key;
+      final active = _resolveActiveWindowForArtifacts(_latestMuxWindows);
+      _activeArtifactsWindowId = active?.id?.trim();
+      _activeWindowLinkedArtifacts =
+          active?.linkedArtifacts ?? const <WindowLinkedArtifact>[];
+      _activeLinkedArtifactsNotifier.value = _activeWindowLinkedArtifacts;
     });
     _persistNativeAcpFocus(key);
     if (isMonkeyMuxActive && !preserveNavigationGeneration) {
@@ -13589,7 +13938,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // Paint the frozen terminal immediately. Only after that first frame do we
     // resume parsing and request one frame-budgeted MonkeyMux replay, so the
     // viewport switch itself never waits on a large terminal backlog.
-    setState(() => _activeNativeAcpSessionKey = null);
+    setState(() {
+      _activeNativeAcpSessionKey = null;
+      final active = _resolveActiveWindowForArtifacts(_latestMuxWindows);
+      _activeArtifactsWindowId = active?.id?.trim();
+      _activeWindowLinkedArtifacts =
+          active?.linkedArtifacts ?? const <WindowLinkedArtifact>[];
+      _activeLinkedArtifactsNotifier.value = _activeWindowLinkedArtifacts;
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _activeNativeAcpSessionKey != null) {
         return;
@@ -13840,6 +14196,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       deferPreview: _deferNativeAcpPreview,
       initialScrollState: _nativeAcpScrollStates[key.value],
       onScrollChanged: _updateNativeAcpScroll,
+      linkedArtifacts: _activeWindowLinkedArtifacts,
+      onOpenLinkedArtifacts: () => unawaited(_openActiveLinkedArtifactsSheet()),
+      onOpenLinkedArtifactFile: _openLinkedArtifactFile,
     );
   }
 
@@ -15668,7 +16027,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _terminalTextInputController
       ..removeListener(_handleTerminalKeyboardVisibilityChanged)
       ..dispose();
+    _cancelHiddenMuxBarArtifactsWatch();
     _deviceDebugController?.removeListener(_handleDeviceDebugStateChanged);
+    _muxWindowsRevision.dispose();
+    _activeLinkedArtifactsNotifier.dispose();
     _nativeChatActions.dispose();
     _titleChanges.dispose();
     _toolbarController.dispose();
@@ -16171,6 +16533,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Find',
           action: 'find_in_scrollback',
         ),
+        if (_activeWindowLinkedArtifacts.isNotEmpty)
+          _terminalOverflowMenuItem(
+            context: context,
+            icon: Icons.link_rounded,
+            label: 'Linked artifacts (${_activeWindowLinkedArtifacts.length})',
+            action: 'linked_artifacts',
+          ),
         _terminalOverflowMenuItem(
           context: context,
           icon: Icons.code_rounded,
@@ -18663,6 +19032,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? tmuxPaneDirectory,
     bool openInEditor = false,
     bool createIfMissing = false,
+    bool literalPath = false,
   }) {
     final queryParameters = <String, String>{};
 
@@ -18683,6 +19053,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     if (createIfMissing) {
       queryParameters['create'] = '1';
+    }
+    if (literalPath) {
+      queryParameters['literal'] = '1';
     }
 
     return queryParameters;
@@ -19875,6 +20248,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       case 'working_tree_changes':
         await _openWorkingTreeChanges();
         break;
+      case 'linked_artifacts':
+        await _openActiveLinkedArtifactsSheet();
+        break;
       case 'force_monkeymux_reload':
         if (!_forceMonkeyMuxReloadMenuState.enabled) return;
         await _reloadMonkeyMux(
@@ -19892,6 +20268,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         final shouldShowTmuxBar = !_showTmuxBar;
         if (!shouldShowTmuxBar) {
           _collapseTmuxBarIfExpanded();
+          _syncHiddenMuxBarArtifactsWatch(shouldWatchOverride: true);
         }
         setState(() {
           _showTmuxBar = shouldShowTmuxBar;
@@ -19899,6 +20276,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             _isTmuxSidebarExpanded = _stickySidebarExpanded;
           }
         });
+        if (shouldShowTmuxBar) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              _syncHiddenMuxBarArtifactsWatch();
+            }
+          });
+        }
+        break;
+      case 'toggle_linked_artifact_pills':
+        final notifier = ref.read(
+          showLinkedArtifactPillsNotifierProvider.notifier,
+        );
+        await notifier.setEnabled(
+          enabled: !ref.read(showLinkedArtifactPillsNotifierProvider),
+        );
         break;
       case 'toggle_tap_keyboard':
         final notifier = ref.read(tapToShowKeyboardNotifierProvider.notifier);

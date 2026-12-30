@@ -80,6 +80,7 @@ import '../widgets/host_setup_checklist.dart';
 import '../widgets/key_details_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/library_panel.dart';
+import '../widgets/linked_artifacts_sheet.dart';
 import '../widgets/mono_header_title.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/mux_window_status_badge.dart' show statusPillIconSize;
@@ -5347,6 +5348,20 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             showProgress: _badge.muxBackend == RemoteMuxBackend.monkeyMux,
           );
 
+    final activeSession = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(widget.connectionId);
+    final muxSessionName = _badge.sessionName;
+    final windowId = window?.id?.trim();
+    final muxService =
+        _badge.muxBackend == RemoteMuxBackend.monkeyMux &&
+            activeSession != null &&
+            muxSessionName != null &&
+            windowId != null &&
+            windowId.isNotEmpty
+        ? ref.read(monkeyMuxServiceProvider)
+        : null;
+
     return MuxWindowRow(
       key: ValueKey(entry.identity),
       inBar: true,
@@ -5354,6 +5369,76 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       connectionStatus: ConnectionWindowStatusChip(entry: entry),
       canEditLayout: canEdit,
       onTogglePin: canEdit ? () => unawaited(_togglePin(window)) : null,
+      onOpenLinkedArtifacts: presentation.linkedArtifacts.isNotEmpty
+          ? () => unawaited(
+              showLinkedArtifactsSheet(
+                context: context,
+                artifacts: presentation.linkedArtifacts,
+                onOpenFile: (activeSession?.hostId ?? key?.hostId) == null
+                    ? null
+                    : (artifact) async {
+                        final path = artifact.path?.trim();
+                        final targetHostId =
+                            activeSession?.hostId ?? key?.hostId;
+                        if (path == null ||
+                            path.isEmpty ||
+                            targetHostId == null ||
+                            !context.mounted) {
+                          return;
+                        }
+                        final cwd = window?.currentPath ?? session?.cwd;
+                        final router = GoRouter.of(context);
+                        final messenger = ScaffoldMessenger.of(context);
+                        final location = Uri(
+                          path: '/sftp/$targetHostId',
+                          queryParameters: {
+                            'path': path,
+                            'cwd': ?cwd,
+                            if (activeSession != null)
+                              'connectionId': '${activeSession.connectionId}',
+                            'literal': '1',
+                          },
+                        ).toString();
+                        final error = await router.push<String>(location);
+                        if (error != null && mounted) {
+                          messenger.showSnackBar(
+                            SnackBar(content: Text(error)),
+                          );
+                        }
+                      },
+                onRemove:
+                    muxService != null &&
+                        activeSession != null &&
+                        muxSessionName != null &&
+                        windowId != null
+                    ? (artifact) => muxService.removeWindowArtifact(
+                        activeSession,
+                        muxSessionName,
+                        windowId: windowId,
+                        artifact: artifact,
+                        agentSessionId:
+                            artifact.sessionId ??
+                            window?.nativeAcpSessionId?.trim(),
+                      )
+                    : null,
+                onRestore:
+                    muxService != null &&
+                        activeSession != null &&
+                        muxSessionName != null &&
+                        windowId != null
+                    ? (artifact) => muxService.reportWindowArtifact(
+                        activeSession,
+                        muxSessionName,
+                        windowId: windowId,
+                        artifact: artifact,
+                        agentSessionId:
+                            artifact.sessionId ??
+                            window?.nativeAcpSessionId?.trim(),
+                      )
+                    : null,
+              ),
+            )
+          : null,
       onTap: key == null
           ? () => _switchAndOpenWindow(window!)
           : () => _openTerminalRoute(
