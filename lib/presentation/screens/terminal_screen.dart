@@ -1614,6 +1614,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _pendingInitialTmuxWindowTarget == null &&
       _pendingInitialNativeAcpSessionKey == _shownChat;
 
+  bool get _returnsToShownChat => _shownChat != null && _returnsToShownView;
+
   /// Whether this screen's session ended through [_disconnect] rather than
   /// a dropped connection or an error.
   bool _sessionEndedCleanly = false;
@@ -4863,10 +4865,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         !session.isClosing &&
         (_continuationTarget == null || _continuationCurrent);
     if (!stillOwnsSession()) return false;
-    void releaseBarSpace() {
-      if (_keepsBarSpace && stillOwnsSession()) {
-        setState(() => _keepsBarSpace = false);
-      }
+    final returnsToChat = _returnsToShownChat;
+    // Called once it is known which window there is.
+    void finishReturn() {
+      if (!stillOwnsSession()) return;
+      if (_keepsBarSpace) setState(() => _keepsBarSpace = false);
+      if (returnsToChat) _revealInitialMonkeyMuxWindow(session);
     }
 
     _clearInitialMonkeyMuxWindowWait();
@@ -4980,7 +4984,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         }
 
         if (_continuationTarget != null) {
-          releaseBarSpace();
+          finishReturn();
           return true;
         }
 
@@ -4998,10 +5002,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               session,
               skipDelay: !expectMuxOnReopen,
               isReopeningExistingTerminal: true,
-            ).whenComplete(releaseBarSpace),
+            ).whenComplete(finishReturn),
           );
-        } else {
-          releaseBarSpace();
         }
         return true;
       }
@@ -5124,7 +5126,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
       if (_continuationTarget != null) {
         _suppressRemoteMuxDetectionConnectionId = null;
-        releaseBarSpace();
+        finishReturn();
         return true;
       }
 
@@ -5154,7 +5156,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _suppressRemoteMuxDetectionConnectionId = null;
         _completePendingOrchestratorAttach(connectionId: session.connectionId);
         _activateWindowlessInitialNativeTargetIfNeeded(session);
-        releaseBarSpace();
+        finishReturn();
       } else {
         final hasExpectedMuxSession =
             _preferredTmuxSessionName(_host) != null ||
@@ -5165,7 +5167,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             skipDelay:
                 !hasExpectedMuxSession &&
                 _pendingInitialNativeAcpSessionKey != null,
-          ).whenComplete(releaseBarSpace),
+          ).whenComplete(finishReturn),
         );
       }
       return true;
@@ -5273,16 +5275,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // A fresh MonkeyMux shell and the active-window report arrive on
     // separate channels. Leave the connecting view in place until the bar
     // chooses the initial surface. Do not block forwarding or detection.
-    if (!reusedTerminal &&
-        _isTmuxActive &&
-        _showTmuxBar &&
-        _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
-        _nativeAcpLaunchState == null &&
-        _activeNativeAcpSessionKey == null &&
-        activeTmuxWindow(_currentTmuxWindowsSnapshot ?? const []) == null) {
+    // A chat that is on screen stays until the search for its window is over.
+    final returnsToChat = _returnsToShownChat;
+    if (returnsToChat ||
+        !reusedTerminal &&
+            _isTmuxActive &&
+            _showTmuxBar &&
+            _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+            _nativeAcpLaunchState == null &&
+            _activeNativeAcpSessionKey == null &&
+            activeTmuxWindow(_currentTmuxWindowsSnapshot ?? const []) == null) {
       // A slow or unavailable watch must not strand a usable shell.
       _initialMonkeyMuxWindowWait = Timer(
-        const Duration(milliseconds: 350),
+        returnsToChat
+            ? const Duration(seconds: 12)
+            : const Duration(milliseconds: 350),
         () => _revealInitialMonkeyMuxWindow(session),
       );
     }
@@ -16674,7 +16681,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final showsNativeAgent =
         _activeNativeAcpSessionKey != null ||
         _nativeAcpLaunchState != null ||
-        (_shownChat != null && _returnsToShownView);
+        _returnsToShownChat;
     final showsTerminalViewportMenuActions =
         resolveShowTerminalViewportMenuActions(
           nativeAgentActive: showsNativeAgent,
@@ -18422,7 +18429,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _activeNativeAcpSessionKey == null &&
         _nativeAcpLaunchState == null &&
         overlayMessage == null;
-    final isConnecting = _isConnecting || resolvingWindow;
+    final isConnecting =
+        _isConnecting ||
+        resolvingWindow ||
+        _returnsToShownChat && overlayMessage == null;
     final keepsView =
         isConnecting &&
         _returnsToShownView &&
