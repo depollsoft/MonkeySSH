@@ -61,6 +61,9 @@ class _TransferWindow {
   /// The files whose data waits, the one whose turn is next in front.
   final _waiting = <SftpFile, Queue<_Transfer>>{};
 
+  /// The request that was sent last of those without an answer.
+  int? get newestId => _underWay.lastOrNull?.id;
+
   Iterable<int> get waitingIds =>
       _waiting.values.expand((transfers) => transfers).map((t) => t.id);
 

@@ -174,6 +174,32 @@ void registerDomainServicesSftpTransferWindowTests() {
       });
     });
 
+    test('may wait for room behind data in the other direction', () {
+      fakeAsync((async) {
+        final server = _Server(async, bytesPerSecond: 32 * _kib);
+        final files = <SftpFile>[];
+        for (var i = 0; i < 3; i++) {
+          server.client.open('/home/demo/big').then(files.add);
+        }
+        async.elapse(const Duration(seconds: 1));
+        // This keeps the server busy for half a minute.
+        server.upload(4 * _mib).ignore();
+        async.flushMicrotasks();
+        final results = <Object>[];
+        for (final file in files) {
+          SftpClient.withRequestTimeout(
+            const Duration(seconds: 10),
+            () => file.readBytes(length: 512 * _kib),
+          ).then<void>(
+            (bytes) => results.add(bytes.length),
+            onError: results.add,
+          );
+        }
+        async.elapse(const Duration(minutes: 5));
+        expect(results, List.filled(3, 512 * _kib));
+      });
+    });
+
     test('ignores an answer to data that was not sent yet', () {
       fakeAsync((async) {
         final server = _Server(async, bytesPerSecond: 64 * _kib);

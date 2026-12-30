@@ -498,8 +498,7 @@ class SftpClient {
 
   /// Sends the [request] for [transfer] when it is its turn.
   ///
-  /// The limit on its reply already runs while it waits, and starts again with
-  /// each answer that moves the window on.
+  /// The limit on its reply already runs while it waits.
   Future<SftpResponsePacket> _sendInTurn(
     SftpRequestPacket request,
     _TransferWindow window,
@@ -518,10 +517,6 @@ class SftpClient {
           ? reply
           : _replyWithin(timeout, id, reply));
       window.answered(transfer);
-      final now = _clock.elapsed;
-      for (final id in window.waitingIds) {
-        if (_movedUpAt.containsKey(id)) _movedUpAt[id] = now;
-      }
       return answer;
     } finally {
       window.remove(transfer);
@@ -736,11 +731,19 @@ class SftpClient {
   }
 
   bool _dispatchReply(SftpResponsePacket packet) {
-    final place = _places.remove(packet.requestId);
+    final place = _places[packet.requestId];
     // Nobody waits for it any more, or it was not even sent.
     if (place == null) return false;
     final now = _clock.elapsed;
     _movedUpAt.updateAll((id, at) => (_places[id] ?? 0) > place ? now : at);
+    for (final window in [_uploads, _downloads]) {
+      // What waits for room moves up with the data under way.
+      if ((_places[window.newestId] ?? -1) < place) continue;
+      for (final id in window.waitingIds) {
+        if (_movedUpAt.containsKey(id)) _movedUpAt[id] = now;
+      }
+    }
+    _places.remove(packet.requestId);
     return _replyWaiters.complete(packet.requestId, packet);
   }
 
