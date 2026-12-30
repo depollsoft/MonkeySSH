@@ -1418,7 +1418,66 @@ void main() {
       expect(snap.baseBranch, 'main');
       expect(snap.baseMergeBase, isNull);
       expect(snap.baseFiles, isEmpty);
+      expect(snap.baseError, GitBaseComparisonError.noCommonHistory);
     });
+
+    test(
+      'skips same-named remote in creation reflog for tracked feature branches',
+      () async {
+        final bare = Directory('${temp.path}/origin-pushed.git')..createSync();
+        await _git(bare, ['init', '--bare', '-q']);
+
+        final seed = Directory('${temp.path}/seed-pushed')..createSync();
+        await _git(seed, ['init', '-q']);
+        _write(seed, 'app.txt', 'v1\n');
+        await _git(seed, ['add', '.']);
+        await _git(seed, ['commit', '-qm', 'init']);
+        await _git(seed, ['remote', 'add', 'origin', bare.path]);
+        await _git(seed, ['push', '-qu', 'origin', 'main']);
+
+        await _git(seed, ['checkout', '-qb', 'feat/pushed']);
+        _write(seed, 'feature.txt', 'committed on feature\n');
+        await _git(seed, ['add', 'feature.txt']);
+        await _git(seed, ['commit', '-qm', 'add feature']);
+        await _git(seed, ['push', '-qu', 'origin', 'feat/pushed']);
+
+        // Clone fresh and check out the tracked feature branch from origin/feat/pushed.
+        final clone = Directory('${temp.path}/clone-pushed');
+        await _git(temp, ['clone', '-q', bare.path, clone.path]);
+        await _git(clone, ['checkout', '-q', '--track', 'origin/feat/pushed']);
+
+        final snap = await service.loadStatus(clone.path);
+        expect(snap.state, GitWorkingTreeState.ready);
+        expect(snap.branch, 'feat/pushed');
+        expect(snap.baseBranch, 'origin/main');
+        expect(
+          [for (final f in snap.baseFiles) '${f.group.name}:${f.path}'],
+          ['branch:feature.txt'],
+        );
+      },
+    );
+
+    test(
+      'reports missing explicit baseRef while keeping uncommitted status',
+      () async {
+        final repo = Directory('${temp.path}/missing-base')..createSync();
+        await _git(repo, ['init', '-q']);
+        _write(repo, 'app.txt', 'v1\n');
+        await _git(repo, ['add', '.']);
+        await _git(repo, ['commit', '-qm', 'init']);
+        _write(repo, 'app.txt', 'v2\n');
+
+        final snap = await service.loadStatus(
+          repo.path,
+          baseRef: 'origin/does-not-exist',
+        );
+        expect(snap.state, GitWorkingTreeState.ready);
+        expect(snap.baseBranch, 'origin/does-not-exist');
+        expect(snap.baseMergeBase, isNull);
+        expect(snap.baseError, GitBaseComparisonError.refNotFound);
+        expect([for (final f in snap.files) f.path], ['app.txt']);
+      },
+    );
   }, skip: Platform.isWindows ? 'Needs /bin/sh and git' : false);
 
   group('base branch helpers', () {
@@ -1496,6 +1555,83 @@ void main() {
           'working tree):',
         ),
       );
+    });
+
+    test('parseGitWorkingTreeOutput propagates base diff failure and truncation', () {
+      const marker = 'M';
+      const mergeBase = '0123456789abcdef0123456789abcdef01234567';
+
+      // Nonzero base-raw-exit reports diffFailed while keeping uncommitted files.
+      final failedOut = [
+        '$marker:root\n/repo',
+        '$marker:status\n# branch.head feat/x\u00001 .M N... 100644 100644 100644 1 2 a.dart\u0000',
+        '$marker:status-exit:0',
+        '$marker:base-ref\norigin/main',
+        '$marker:base-oid\n$mergeBase',
+        '$marker:base-refs\norigin/main',
+        '$marker:base-raw\n',
+        '$marker:base-raw-exit:128',
+        '$marker:unstaged\n1\t0\ta.dart\u0000',
+        '$marker:staged\n',
+        '$marker:end',
+      ].join('\n');
+      final failed = parseGitWorkingTreeOutput(
+        failedOut,
+        marker: marker,
+        outputTruncated: false,
+        refreshedAt: DateTime(2026),
+      );
+      expect(failed.state, GitWorkingTreeState.ready);
+      expect(failed.baseError, GitBaseComparisonError.diffFailed);
+      expect(failed.baseExitCode, 128);
+      expect(failed.baseFiles, isEmpty);
+      expect([for (final f in failed.files) f.path], ['a.dart']);
+
+      // Porcelain truncation (capped untracked files) marks baseTruncated true.
+      final cappedUntrackedOut = [
+        '$marker:root\n/repo',
+        '$marker:status\n# branch.head feat/x\u0000? u1.txt\u0000? u2.txt\u0000? u3.txt\u0000',
+        '$marker:status-exit:0',
+        '$marker:base-ref\norigin/main',
+        '$marker:base-oid\n$mergeBase',
+        '$marker:base-refs\norigin/main',
+        '$marker:base-raw\n',
+        '$marker:base-raw-exit:0',
+        '$marker:unstaged\n',
+        '$marker:staged\n',
+        '$marker:base-numstat\n',
+        '$marker:end',
+      ].join('\n');
+      final capped = parseGitWorkingTreeOutput(
+        cappedUntrackedOut,
+        marker: marker,
+        outputTruncated: false,
+        refreshedAt: DateTime(2026),
+        maxEntries: 2,
+      );
+      expect(capped.truncated, isTrue);
+      expect(capped.baseTruncated, isTrue);
+      expect(capped.baseFiles.length, 2);
+
+      // Output truncated after base metadata before first complete base-raw entry.
+      final cutBeforeBaseRaw = [
+        '$marker:root\n/repo',
+        '$marker:status\n# branch.head feat/x\u0000',
+        '$marker:status-exit:0',
+        '$marker:base-ref\norigin/main',
+        '$marker:base-oid\n$mergeBase',
+        '$marker:base-refs\norigin/main',
+        '$marker:base-raw\n:100644 100644',
+      ].join('\n');
+      final cut = parseGitWorkingTreeOutput(
+        cutBeforeBaseRaw,
+        marker: marker,
+        outputTruncated: true,
+        refreshedAt: DateTime(2026),
+      );
+      expect(cut.baseError, isNull);
+      expect(cut.baseFiles, isEmpty);
+      expect(cut.baseTruncated, isTrue);
     });
   });
 }

@@ -491,6 +491,20 @@ mssh_ok_base() {
   case "$1" in ""|-*) return 1 ;; esac
   if [ -n "$cur_branch" ] && [ "$1" = "$cur_branch" ]; then return 1; fi
   git rev-parse --verify --quiet "$1^{commit}" >/dev/null 2>&1
+}
+mssh_is_self_remote() {
+  [ -n "$cur_branch" ] || return 1
+  case "$1" in
+    */"$cur_branch")
+      git show-ref --verify --quiet "refs/remotes/$1" 2>/dev/null || return 1
+      _mssh_remote=${1%/"$cur_branch"}
+      case "$_mssh_remote" in
+        */*) git remote 2>/dev/null | grep -Fxq -- "$_mssh_remote" ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
 }''',
     if (requestedBase != null)
       'base_ref=${shellEscapePosix(requestedBase)}'
@@ -514,9 +528,10 @@ if [ -z "$base_ref" ] && [ -n "$cur_branch" ]; then
       case "$cand" in
         HEAD|"") ;;
         *)
-          if git show-ref --verify --quiet "refs/heads/$cand" 2>/dev/null ||
+          if ! mssh_is_self_remote "$cand" && {
+             git show-ref --verify --quiet "refs/heads/$cand" 2>/dev/null ||
              git show-ref --verify --quiet "refs/remotes/$cand" 2>/dev/null ||
-             git show-ref --verify --quiet "refs/tags/$cand" 2>/dev/null; then
+             git show-ref --verify --quiet "refs/tags/$cand" 2>/dev/null; }; then
             if mssh_ok_base "$cand"; then base_ref=$cand; fi
           fi
           ;;
@@ -535,7 +550,8 @@ if [ -z "$base_ref" ] && [ -n "$cur_branch" ]; then
   up=$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)
   if [ -n "$up" ]; then
     up_remote=$(git config --get "branch.$cur_branch.remote" 2>/dev/null || true)
-    if [ -z "$up_remote" ] || [ "$up" != "$up_remote/$cur_branch" ]; then
+    if ! mssh_is_self_remote "$up" && {
+       [ -z "$up_remote" ] || [ "$up" != "$up_remote/$cur_branch" ]; }; then
       if mssh_ok_base "$up"; then base_ref=$up; fi
     fi
   fi
@@ -554,16 +570,23 @@ if [ -z "$base_ref" ]; then
 fi''',
     r'''
 merge_base=
+base_error=
 if [ -n "$base_ref" ]; then
   base_commit=$(git rev-parse --verify --quiet "$base_ref^{commit}" 2>/dev/null || true)
-  if [ -n "$base_commit" ]; then
+  if [ -z "$base_commit" ]; then
+    base_error=ref-not-found
+  else
     merge_base=$(git merge-base -- "$base_commit" HEAD 2>/dev/null || true)
+    if [ -z "$merge_base" ]; then
+      base_error=no-common-history
+    fi
   fi
 fi
 if [ -n "$base_ref" ]; then printf '%s:base-ref\n%s\n' "$m" "$base_ref"; fi
 if [ -n "$merge_base" ]; then printf '%s:base-oid\n%s\n' "$m" "$merge_base"; fi
+if [ -n "$base_error" ]; then printf '%s:base-error\n%s\n' "$m" "$base_error"; fi
 printf '%s:base-refs\n' "$m"
-git for-each-ref --count=60 --sort=-committerdate --format='%(refname:short)' refs/heads refs/remotes 2>/dev/null''',
+git for-each-ref --count=100 --sort=-committerdate --format='%(refname:short)' refs/heads refs/remotes 2>/dev/null''',
     r'if [ -n "$merge_base" ]; then',
     r"""  printf '\n%s:base-raw\n' "$m" """,
     '  $_gitDiff $_gitDiffFlags -M --raw -z "\$merge_base" -- 2>/dev/null',
@@ -815,6 +838,8 @@ GitWorkingTreeSnapshot parseGitWorkingTreeOutput(
       }),
   ];
 
+  final statusTruncated =
+      outputTruncated || !statusFinished || parsed.truncated;
   final baseBranch = _nonEmptySection(sections['base-ref']);
   final rawBaseOid = _nonEmptySection(sections['base-oid']);
   final baseMergeBase =
@@ -826,47 +851,63 @@ GitWorkingTreeSnapshot parseGitWorkingTreeOutput(
     currentBranch: parsed.branch,
     activeBaseBranch: baseBranch,
   );
+  final rawBaseError = _nonEmptySection(sections['base-error']);
+  GitBaseComparisonError? baseError;
+  int? baseExitCode;
   final baseFiles = <GitChangedFile>[];
   var baseTruncated = false;
-  if (baseMergeBase != null) {
-    final conflictedPaths = <String>{};
-    for (final file in files) {
-      if (file.group == GitChangeGroup.conflicted) {
-        conflictedPaths.add(file.path);
-        baseFiles.add(file);
-      } else if (file.group == GitChangeGroup.untracked) {
-        baseFiles.add(file);
-      }
-    }
-    final baseRaw = sections['base-raw'];
-    final baseRawExit = _sectionExitCode(sections, 'base-raw-exit');
-    final baseRawFinished = baseRawExit != null;
-    if (baseRaw != null && (baseRawExit == null || baseRawExit == 0)) {
-      final parsedBase = parseGitDiffRawZ(
-        baseRaw,
-        complete: baseRawFinished,
-        maxEntries: maxEntries,
-      );
-      final baseNumstat = parseGitNumstatZ(
-        sections['base-numstat'] ?? '',
-        complete: sections.containsKey('end'),
-      );
-      for (final file in parsedBase.files) {
-        if (conflictedPaths.contains(file.path)) {
-          continue;
+  if (baseBranch != null) {
+    if (rawBaseError == 'ref-not-found') {
+      baseError = GitBaseComparisonError.refNotFound;
+    } else if (rawBaseError == 'no-common-history' || baseMergeBase == null) {
+      baseError = GitBaseComparisonError.noCommonHistory;
+    } else {
+      final baseRaw = sections['base-raw'];
+      final baseRawExit = _sectionExitCode(sections, 'base-raw-exit');
+      final baseRawFinished = baseRawExit != null;
+      if (baseRawExit != null && baseRawExit != 0) {
+        baseError = GitBaseComparisonError.diffFailed;
+        baseExitCode = baseRawExit;
+      } else if (baseRaw == null) {
+        if (outputTruncated) {
+          baseTruncated = true;
+        } else {
+          baseError = GitBaseComparisonError.diffFailed;
         }
-        baseFiles.add(file.withCounts(baseNumstat[file.path]));
+      } else {
+        final conflictedPaths = <String>{};
+        for (final file in files) {
+          if (file.group == GitChangeGroup.conflicted) {
+            conflictedPaths.add(file.path);
+            baseFiles.add(file);
+          } else if (file.group == GitChangeGroup.untracked) {
+            baseFiles.add(file);
+          }
+        }
+        final parsedBase = parseGitDiffRawZ(
+          baseRaw,
+          complete: baseRawFinished,
+          maxEntries: maxEntries,
+        );
+        final baseNumstat = parseGitNumstatZ(
+          sections['base-numstat'] ?? '',
+          complete: sections.containsKey('end'),
+        );
+        for (final file in parsedBase.files) {
+          if (conflictedPaths.contains(file.path)) {
+            continue;
+          }
+          baseFiles.add(file.withCounts(baseNumstat[file.path]));
+        }
+        baseTruncated =
+            statusTruncated || !baseRawFinished || parsedBase.truncated;
+        if (baseFiles.length > maxEntries) {
+          baseFiles.removeRange(maxEntries, baseFiles.length);
+          baseTruncated = true;
+        }
+        baseFiles.sort(_compareChangedFiles);
       }
-      baseTruncated =
-          outputTruncated || !baseRawFinished || parsedBase.truncated;
-    } else if (!baseRawFinished) {
-      baseTruncated = outputTruncated;
     }
-    if (baseFiles.length > maxEntries) {
-      baseFiles.removeRange(maxEntries, baseFiles.length);
-      baseTruncated = true;
-    }
-    baseFiles.sort(_compareChangedFiles);
   }
 
   return GitWorkingTreeSnapshot(
@@ -876,12 +917,14 @@ GitWorkingTreeSnapshot parseGitWorkingTreeOutput(
     repositoryRoot: sections['root'],
     branch: parsed.branch,
     detached: parsed.detached,
-    truncated: outputTruncated || !statusFinished || parsed.truncated,
+    truncated: statusTruncated,
     baseBranch: baseBranch,
     baseMergeBase: baseMergeBase,
     baseBranchCandidates: baseCandidates,
     baseFiles: baseFiles,
     baseTruncated: baseTruncated,
+    baseError: baseError,
+    baseExitCode: baseExitCode,
   );
 }
 

@@ -184,6 +184,20 @@ enum GitWorkingTreeState {
   failed,
 }
 
+/// Why a base-branch comparison could not be computed even though the
+/// repository's uncommitted status succeeded.
+enum GitBaseComparisonError {
+  /// The requested base ref did not resolve to a commit.
+  refNotFound,
+
+  /// `HEAD` shares no common ancestor with the base commit (unrelated
+  /// histories or an unborn branch).
+  noCommonHistory,
+
+  /// `git diff` against the merge-base exited with a non-zero status.
+  diffFailed,
+}
+
 /// A read of a working tree's status (and optional base-branch comparison) at
 /// one moment.
 @immutable
@@ -203,6 +217,8 @@ class GitWorkingTreeSnapshot {
     List<String> baseBranchCandidates = const <String>[],
     List<GitChangedFile> baseFiles = const <GitChangedFile>[],
     this.baseTruncated = false,
+    this.baseError,
+    this.baseExitCode,
   }) : files = List<GitChangedFile>.unmodifiable(files),
        baseBranchCandidates = List<String>.unmodifiable(baseBranchCandidates),
        baseFiles = List<GitChangedFile>.unmodifiable(baseFiles);
@@ -251,6 +267,14 @@ class GitWorkingTreeSnapshot {
   /// Whether the base-branch diff output was cut off, so [baseFiles] may be
   /// incomplete.
   final bool baseTruncated;
+
+  /// Why the base-branch comparison failed, when [state] is
+  /// [GitWorkingTreeState.ready] and uncommitted status is still usable.
+  final GitBaseComparisonError? baseError;
+
+  /// Exit status of `git diff` against the merge-base when [baseError] is
+  /// [GitBaseComparisonError.diffFailed].
+  final int? baseExitCode;
 
   /// Whether this snapshot has a resolved base branch name.
   bool get hasBaseBranch => baseBranch != null && baseBranch!.trim().isNotEmpty;

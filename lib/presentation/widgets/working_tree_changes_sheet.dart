@@ -333,7 +333,10 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
 
   Future<void> _pickBaseBranch() async {
     final snapshot = _snapshot;
-    if (snapshot == null || snapshot.baseBranchCandidates.isEmpty) {
+    if (snapshot == null ||
+        (!snapshot.hasBaseBranch &&
+            snapshot.baseBranchCandidates.isEmpty &&
+            _selectedBaseRef == null)) {
       return;
     }
     final picked = await showModalBottomSheet<_BaseBranchChoice>(
@@ -594,9 +597,9 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     final scope = _effectiveScope(snapshot);
     final baseBranch = snapshot.baseBranch;
     final showBasePicker =
-        snapshot.baseBranchCandidates.length > 1 ||
-        _selectedBaseRef != null ||
-        (!snapshot.hasBaseBranch && snapshot.baseBranchCandidates.isNotEmpty);
+        snapshot.hasBaseBranch ||
+        snapshot.baseBranchCandidates.isNotEmpty ||
+        _selectedBaseRef != null;
     return Padding(
       padding: const EdgeInsets.fromLTRB(
         FluttyTheme.spacingMd,
@@ -967,18 +970,56 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     }
     final scope = _effectiveScope(snapshot);
     final visibleFiles = _visibleFiles(snapshot);
-    if (visibleFiles.isEmpty) {
+    final visibleTruncated = _isVisibleTruncated(snapshot);
+    if (scope == GitChangesScope.baseBranch && snapshot.hasBaseBranch) {
+      final baseBranch = snapshot.baseBranch!;
+      final baseError =
+          snapshot.baseError ??
+          (snapshot.baseMergeBase == null
+              ? GitBaseComparisonError.noCommonHistory
+              : null);
+      if (baseError != null) {
+        return switch (baseError) {
+          GitBaseComparisonError.refNotFound => _scrollableState(
+            BrandErrorState(
+              title: 'base branch not found',
+              message:
+                  '$baseBranch could not be resolved to a commit. Pick '
+                  'another base branch or switch to Uncommitted.',
+              onRetry: _refresh,
+            ),
+          ),
+          GitBaseComparisonError.noCommonHistory => _scrollableState(
+            BrandEmptyState(
+              title: 'no common history',
+              message: 'HEAD shares no common ancestor with $baseBranch.',
+              primaryLabel: 'Refresh',
+              primaryIcon: Icons.refresh,
+              onPrimary: _refresh,
+            ),
+          ),
+          GitBaseComparisonError.diffFailed => _scrollableState(
+            BrandErrorState(
+              title: 'base diff failed',
+              message: snapshot.baseExitCode == null
+                  ? 'git stopped before reporting changes against $baseBranch. '
+                        'Switch to Uncommitted or try again.'
+                  : 'git diff against $baseBranch exited with status '
+                        '${snapshot.baseExitCode}. Switch to Uncommitted or '
+                        'try again.',
+              onRetry: _refresh,
+            ),
+          ),
+        };
+      }
+    }
+    if (visibleFiles.isEmpty && !visibleTruncated) {
       if (scope == GitChangesScope.baseBranch && snapshot.hasBaseBranch) {
         final baseBranch = snapshot.baseBranch!;
-        final noCommonHistory = snapshot.baseMergeBase == null;
         return _scrollableState(
           BrandEmptyState(
-            title: noCommonHistory
-                ? 'no common history'
-                : 'no changes vs $baseBranch',
-            message: noCommonHistory
-                ? 'HEAD shares no common ancestor with $baseBranch.'
-                : 'Branch and working tree match $baseBranch.',
+            title: 'no changes vs $baseBranch',
+            message: 'Branch and working tree match $baseBranch.',
             primaryLabel: 'Refresh',
             primaryIcon: Icons.refresh,
             onPrimary: _refresh,
@@ -1006,7 +1047,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     );
     final items = <Object>[
       ?banner,
-      if (_isVisibleTruncated(snapshot)) const _TruncatedNotice(),
+      if (visibleTruncated) const _TruncatedNotice(),
     ];
     final groups = scope == GitChangesScope.baseBranch
         ? const [
@@ -1816,147 +1857,211 @@ class _BaseBranchPickerSheetState extends State<_BaseBranchPickerSheet> {
     super.dispose();
   }
 
+  void _submitCustomRef(String raw) {
+    final valid = validateGitBaseRef(raw);
+    if (valid == null) {
+      return;
+    }
+    Navigator.of(context).pop(_BaseBranchChoice.ref(valid));
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final query = _query.trim().toLowerCase();
+    final viewInsets = MediaQuery.viewInsetsOf(context);
+    final keyboardVisible = viewInsets.bottom > 0;
+    final trimmed = _query.trim();
+    final query = trimmed.toLowerCase();
     final filtered = query.isEmpty
         ? widget.candidates
         : [
             for (final candidate in widget.candidates)
               if (candidate.toLowerCase().contains(query)) candidate,
           ];
-    final showFilter = widget.candidates.length > 8;
-    return DraggableScrollableSheet(
-      initialChildSize: 0.55,
-      minChildSize: 0.35,
-      maxChildSize: 0.85,
-      expand: false,
-      builder: (context, scrollController) => Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              FluttyTheme.spacingMd,
-              0,
-              FluttyTheme.spacingSm,
-              FluttyTheme.spacingSm,
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Semantics(
-                    header: true,
-                    child: Text(
-                      'Base branch',
-                      style: FluttyTheme.displayMono(
-                        fontSize: 18,
-                        color: scheme.onSurface,
-                      ),
+    final customRef = validateGitBaseRef(trimmed);
+    final hasExactMatch =
+        customRef != null && widget.candidates.contains(customRef);
+    final showCustomRefOption = customRef != null && !hasExactMatch;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final availableHeight = constraints.maxHeight > viewInsets.bottom
+            ? constraints.maxHeight - viewInsets.bottom
+            : constraints.maxHeight;
+        return AnimatedPadding(
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+          padding: EdgeInsets.only(bottom: viewInsets.bottom),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: availableHeight),
+            child: DraggableScrollableSheet(
+              initialChildSize: keyboardVisible ? 0.85 : 0.6,
+              minChildSize: keyboardVisible ? 0.6 : 0.4,
+              maxChildSize: 0.95,
+              expand: false,
+              builder: (context, scrollController) => Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      FluttyTheme.spacingMd,
+                      0,
+                      FluttyTheme.spacingSm,
+                      FluttyTheme.spacingSm,
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Semantics(
+                            header: true,
+                            child: Text(
+                              'Base branch',
+                              style: FluttyTheme.displayMono(
+                                fontSize: 18,
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: MaterialLocalizations.of(context)
+                              .closeButtonTooltip,
+                          onPressed: () => Navigator.of(context).pop(),
+                          icon: const Icon(Icons.close),
+                        ),
+                      ],
                     ),
                   ),
-                ),
-                IconButton(
-                  tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: const Icon(Icons.close),
-                ),
-              ],
-            ),
-          ),
-          if (showFilter)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                FluttyTheme.spacingMd,
-                0,
-                FluttyTheme.spacingMd,
-                FluttyTheme.spacingSm,
-              ),
-              child: TextField(
-                controller: _filterController,
-                onChanged: (value) => setState(() => _query = value),
-                style: FluttyTheme.monoStyle.copyWith(fontSize: 13),
-                decoration: InputDecoration(
-                  hintText: 'Filter branches',
-                  isDense: true,
-                  prefixIcon: const Icon(Icons.search, size: 18),
-                  suffixIcon: _query.isEmpty
-                      ? null
-                      : IconButton(
-                          tooltip: 'Clear filter',
-                          onPressed: () {
-                            _filterController.clear();
-                            setState(() => _query = '');
-                          },
-                          icon: const Icon(Icons.close, size: 18),
-                        ),
-                  border: const OutlineInputBorder(),
-                ),
-              ),
-            ),
-          const Divider(height: 1),
-          Expanded(
-            child: ListView(
-              controller: scrollController,
-              padding: const EdgeInsets.only(bottom: FluttyTheme.spacingLg),
-              children: [
-                if (widget.hasManualOverride && query.isEmpty) ...[
-                  ListTile(
-                    leading: Icon(
-                      Icons.auto_awesome_outlined,
-                      size: 18,
-                      color: scheme.onSurfaceVariant,
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      FluttyTheme.spacingMd,
+                      0,
+                      FluttyTheme.spacingMd,
+                      FluttyTheme.spacingSm,
                     ),
-                    title: Text(
-                      'Auto-detect base branch',
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: scheme.onSurface,
+                    child: TextField(
+                      controller: _filterController,
+                      onChanged: (value) => setState(() => _query = value),
+                      onSubmitted: (value) {
+                        if (filtered.length == 1 && !showCustomRefOption) {
+                          Navigator.of(context)
+                              .pop(_BaseBranchChoice.ref(filtered.single));
+                        } else {
+                          _submitCustomRef(value);
+                        }
+                      },
+                      textInputAction: TextInputAction.done,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      style: FluttyTheme.monoStyle.copyWith(fontSize: 13),
+                      decoration: InputDecoration(
+                        hintText: 'Filter or enter branch / ref',
+                        isDense: true,
+                        prefixIcon: const Icon(Icons.search, size: 18),
+                        suffixIcon: _query.isEmpty
+                            ? null
+                            : IconButton(
+                                tooltip: 'Clear filter',
+                                onPressed: () {
+                                  _filterController.clear();
+                                  setState(() => _query = '');
+                                },
+                                icon: const Icon(Icons.close, size: 18),
+                              ),
+                        border: const OutlineInputBorder(),
                       ),
                     ),
-                    onTap: () =>
-                        Navigator.of(context)
-                            .pop(const _BaseBranchChoice.auto()),
                   ),
                   const Divider(height: 1),
-                ],
-                if (filtered.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.all(FluttyTheme.spacingLg),
-                    child: Text(
-                      'No matching branches.',
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: scheme.onSurfaceVariant,
+                  Expanded(
+                    child: ListView(
+                      controller: scrollController,
+                      padding: const EdgeInsets.only(
+                        bottom: FluttyTheme.spacingLg,
                       ),
-                    ),
-                  )
-                else
-                  for (final branch in filtered)
-                    ListTile(
-                      title: Text(
-                        branch,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FluttyTheme.monoStyle.copyWith(
-                          fontSize: 13,
-                          color: scheme.onSurface,
-                        ),
-                      ),
-                      trailing: branch == widget.activeBaseBranch
-                          ? Icon(
-                              Icons.check_rounded,
+                      children: [
+                        if (widget.hasManualOverride && query.isEmpty) ...[
+                          ListTile(
+                            leading: Icon(
+                              Icons.auto_awesome_outlined,
+                              size: 18,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            title: Text(
+                              'Auto-detect base branch',
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                            onTap: () =>
+                                Navigator.of(context)
+                                    .pop(const _BaseBranchChoice.auto()),
+                          ),
+                          const Divider(height: 1),
+                        ],
+                        if (showCustomRefOption) ...[
+                          ListTile(
+                            leading: Icon(
+                              Icons.call_split_rounded,
                               size: 18,
                               color: scheme.primary,
-                            )
-                          : null,
-                      onTap: () =>
-                          Navigator.of(context)
-                              .pop(_BaseBranchChoice.ref(branch)),
+                            ),
+                            title: Text(
+                              'Use "$customRef"',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FluttyTheme.monoStyle.copyWith(
+                                fontSize: 13,
+                                color: scheme.primary,
+                              ),
+                            ),
+                            onTap: () => _submitCustomRef(customRef),
+                          ),
+                          if (filtered.isNotEmpty) const Divider(height: 1),
+                        ],
+                        if (filtered.isEmpty && !showCustomRefOption)
+                          Padding(
+                            padding: const EdgeInsets.all(
+                              FluttyTheme.spacingLg,
+                            ),
+                            child: Text(
+                              'No matching branches.',
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          )
+                        else
+                          for (final branch in filtered)
+                            ListTile(
+                              title: Text(
+                                branch,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FluttyTheme.monoStyle.copyWith(
+                                  fontSize: 13,
+                                  color: scheme.onSurface,
+                                ),
+                              ),
+                              trailing: branch == widget.activeBaseBranch
+                                  ? Icon(
+                                      Icons.check_rounded,
+                                      size: 18,
+                                      color: scheme.primary,
+                                    )
+                                  : null,
+                              onTap: () =>
+                                  Navigator.of(context)
+                                      .pop(_BaseBranchChoice.ref(branch)),
+                            ),
+                      ],
                     ),
-              ],
+                  ),
+                ],
+              ),
             ),
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }

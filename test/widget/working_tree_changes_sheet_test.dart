@@ -1113,4 +1113,142 @@ void main() {
     await _pumpSheet(tester, service: orphanService);
     expect(find.text('no common history'), findsOneWidget);
   });
+
+  testWidgets(
+    'allows typing an unlisted base ref and pads picker above mobile keyboard',
+    (tester) async {
+      const mergeBase = '0123456789abcdef0123456789abcdef01234567';
+      const oldBranchFile = GitChangedFile(
+        path: 'lib/legacy.dart',
+        group: GitChangeGroup.branch,
+        kind: GitChangeKind.modified,
+      );
+      final service = FakeGitWorkingTreeService(
+        snapshots: [
+          GitWorkingTreeSnapshot(
+            state: GitWorkingTreeState.ready,
+            refreshedAt: refreshedAt,
+            repositoryRoot: '/home/dev/monkeyssh',
+            branch: 'feat/base-ui',
+            baseBranch: 'origin/main',
+            baseMergeBase: mergeBase,
+            baseBranchCandidates: const ['origin/main', 'main'],
+          ),
+          GitWorkingTreeSnapshot(
+            state: GitWorkingTreeState.ready,
+            refreshedAt: refreshedAt,
+            repositoryRoot: '/home/dev/monkeyssh',
+            branch: 'feat/base-ui',
+            baseBranch: 'origin/release-1.0',
+            baseMergeBase: mergeBase,
+            baseBranchCandidates: const ['origin/release-1.0', 'origin/main'],
+            baseFiles: const [oldBranchFile],
+          ),
+        ],
+      );
+
+      await _pumpSheet(tester, service: service);
+      await tester.tap(findTooltip('Change base branch'));
+      await tester.pumpAndSettle();
+
+      // Simulate mobile keyboard opening while filtering.
+      tester.view.viewInsets = const FakeViewPadding(bottom: 600);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.enterText(find.byType(TextField), 'origin/release-1.0');
+      await tester.pumpAndSettle();
+
+      expect(find.text('Use "origin/release-1.0"'), findsOneWidget);
+      await tester.tap(find.text('Use "origin/release-1.0"'));
+      await tester.pumpAndSettle();
+
+      expect(service.statusBaseRefs, [null, 'origin/release-1.0']);
+      expect(find.text('legacy.dart'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'shows base comparison error while keeping Uncommitted view usable',
+    (tester) async {
+      const unstagedFile = GitChangedFile(
+        path: 'lib/wip.dart',
+        group: GitChangeGroup.unstaged,
+        kind: GitChangeKind.modified,
+      );
+      final service = FakeGitWorkingTreeService(
+        snapshots: [
+          GitWorkingTreeSnapshot(
+            state: GitWorkingTreeState.ready,
+            refreshedAt: refreshedAt,
+            repositoryRoot: '/home/dev/monkeyssh',
+            branch: 'feat/x',
+            files: const [unstagedFile],
+            baseBranch: 'origin/main',
+            baseMergeBase: '0123456789abcdef0123456789abcdef01234567',
+            baseBranchCandidates: const ['origin/main'],
+            baseError: GitBaseComparisonError.diffFailed,
+            baseExitCode: 128,
+          ),
+        ],
+      );
+
+      await _pumpSheet(tester, service: service);
+      expect(find.text('base diff failed'), findsOneWidget);
+      expect(find.text('no changes vs origin/main'), findsNothing);
+
+      // Switching to Uncommitted still shows the working tree changes.
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Uncommitted'));
+      await tester.pumpAndSettle();
+      expect(find.text('wip.dart'), findsOneWidget);
+    },
+  );
+
+  testWidgets('shows missing base branch error when ref is not found', (
+    tester,
+  ) async {
+    final service = FakeGitWorkingTreeService(
+      snapshots: [
+        GitWorkingTreeSnapshot(
+          state: GitWorkingTreeState.ready,
+          refreshedAt: refreshedAt,
+          repositoryRoot: '/home/dev/monkeyssh',
+          branch: 'feat/x',
+          baseBranch: 'origin/missing',
+          baseBranchCandidates: const ['origin/missing', 'origin/main'],
+          baseError: GitBaseComparisonError.refNotFound,
+        ),
+      ],
+    );
+    await _pumpSheet(tester, service: service);
+    expect(find.text('base branch not found'), findsOneWidget);
+  });
+
+  testWidgets(
+    'shows truncation notice instead of clean empty state when baseFiles is empty and truncated',
+    (tester) async {
+      final service = FakeGitWorkingTreeService(
+        snapshots: [
+          GitWorkingTreeSnapshot(
+            state: GitWorkingTreeState.ready,
+            refreshedAt: refreshedAt,
+            repositoryRoot: '/home/dev/monkeyssh',
+            branch: 'feat/huge',
+            baseBranch: 'origin/main',
+            baseMergeBase: '0123456789abcdef0123456789abcdef01234567',
+            baseBranchCandidates: const ['origin/main'],
+            baseTruncated: true,
+          ),
+        ],
+      );
+
+      await _pumpSheet(tester, service: service);
+      expect(find.text('no changes vs origin/main'), findsNothing);
+      expect(
+        find.text(
+          'Too many changes to read in full, so some files or line counts are '
+          'missing.',
+        ),
+        findsOneWidget,
+      );
+    },
+  );
 }
