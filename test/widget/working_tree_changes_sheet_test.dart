@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/presentation/widgets/acp_diff.dart';
 import 'package:monkeyssh/presentation/widgets/working_tree_changes_sheet.dart';
 
@@ -135,19 +136,21 @@ class _GitHost {
   void fail(String command, Object error) =>
       _oldest(command).completeError(error);
 
-  /// Answers a status with unstaged changes to [paths], and changes against
-  /// [base] to [basePaths] when there is one.
+  /// Answers a status with unstaged changes to [paths], the new files
+  /// [untracked], and changes against [base] to [basePaths] when there is one.
   void answerStatus(
     List<String> paths, {
     String root = '/r',
     String? base,
     List<String> basePaths = const [],
+    List<String> untracked = const [],
   }) => answer(
     'status',
     [
       'M:root\n$root\nM:status\n',
       for (final path in paths)
         '1 .M N... 100644 100644 100644 a a $path\u0000',
+      for (final path in untracked) '? $path\u0000',
       '\nM:status-exit:0\n',
       if (base != null) ...[
         'M:base-ref\n$base\nM:base-oid\n${'0' * 40}\nM:base-raw\n',
@@ -852,6 +855,10 @@ void main() {
 
   group('while the host is still answering', () {
     Finder refreshing() => find.bySemanticsLabel('Refreshing');
+    Finder counting() => find.descendant(
+      of: findTooltip('Refresh'),
+      matching: find.byType(CircularProgressIndicator),
+    );
 
     testWidgets('files show before their counts, which move nothing', (
       tester,
@@ -868,7 +875,7 @@ void main() {
         find.bySemanticsLabel('src/f10.txt, unstaged, modified'),
         findsOneWidget,
       );
-      expect(refreshing(), findsOneWidget);
+      expect(counting(), findsOneWidget);
 
       await tester.drag(find.text('f15.txt'), const Offset(0, -400));
       await tester.pump();
@@ -884,7 +891,7 @@ void main() {
       await tester.pump();
 
       expect(find.text('+7'), findsWidgets);
-      expect(refreshing(), findsNothing);
+      expect(counting(), findsNothing);
       expect([
         for (final row in rows.evaluate())
           tester.getRect(find.byWidget(row.widget)),
@@ -910,7 +917,7 @@ void main() {
         await tester.pump();
         // The last count stays while the new one is read, and no longer.
         expect(find.text('+7'), findsOneWidget);
-        expect(refreshing(), findsOneWidget);
+        expect(counting(), findsOneWidget);
         host.fail('counts', error);
         await tester.pump();
 
@@ -918,7 +925,7 @@ void main() {
         expect(find.text('b.txt'), findsOneWidget);
         expect(find.text('+7'), findsNothing);
         expect(find.text('Refresh failed'), findsNothing);
-        expect(findTooltip('Refresh'), findsOneWidget);
+        expect(counting(), findsNothing);
       });
     }
 
@@ -1011,7 +1018,7 @@ void main() {
       expect(find.text('a.txt'), findsOneWidget);
       expect(find.text('b.txt'), findsOneWidget);
       expect(find.textContaining('+'), findsNothing);
-      expect(refreshing(), findsOneWidget);
+      expect(counting(), findsOneWidget);
       host.answerCounts({'a.txt': 7, 'b.txt': 8}, group: 'branch');
       await tester.pump();
       expect(find.text('+7'), findsOneWidget);
@@ -1023,12 +1030,12 @@ void main() {
       expect(find.text('a.txt'), findsOneWidget);
       expect(find.text('b.txt'), findsNothing);
       expect(find.textContaining('+'), findsNothing);
-      expect(refreshing(), findsOneWidget);
+      expect(counting(), findsOneWidget);
       host.fail('counts', TimeoutException('slow'));
       await tester.pump();
       expect(find.text('a.txt'), findsOneWidget);
       expect(find.textContaining('+'), findsNothing);
-      expect(refreshing(), findsNothing);
+      expect(counting(), findsNothing);
 
       // The other scope keeps its counts, and neither reads them again.
       await tester.tap(find.text('vs main'));
@@ -1037,6 +1044,75 @@ void main() {
       await tester.tap(find.text('Uncommitted'));
       await tester.pump();
       expect(host.asked, ['status', 'counts', 'counts']);
+    });
+
+    testWidgets('the list can be refreshed while lines are counted', (
+      tester,
+    ) async {
+      final host = _GitHost();
+      await _openContents(tester, host, key: 1);
+      host.answerStatus(['a.txt']);
+      await tester.pump();
+      expect(counting(), findsOneWidget);
+
+      host.stops = 0;
+      await tester.tap(findTooltip('Refresh'));
+      await tester.pump();
+      expect(host.stops, 1);
+      expect(refreshing(), findsOneWidget);
+      host.answerStatus(['a.txt', 'b.txt']);
+      await tester.pump();
+      expect(find.text('b.txt'), findsOneWidget);
+      expect(host.asked, ['status', 'counts', 'status', 'counts']);
+    });
+
+    testWidgets('changing scope puts the counts now on screen first', (
+      tester,
+    ) async {
+      final host = _GitHost();
+      await _openContents(tester, host, key: 1);
+      host.answerStatus(
+        ['a.txt'],
+        untracked: ['new.txt'],
+        base: 'main',
+        basePaths: ['b.txt'],
+      );
+      await tester.pump();
+      // The branch's files, then the untracked ones.
+      expect(host.asked, ['status', 'counts', 'counts']);
+
+      host.stops = 0;
+      await tester.tap(find.text('Uncommitted'));
+      await tester.pump();
+      expect(host.stops, 1);
+      expect(counting(), findsOneWidget);
+      expect(host.asked, hasLength(5));
+      // Both reads were stopped, and what they still say is not used.
+      host
+        ..answerCounts({'b.txt': 8}, group: 'branch')
+        ..fail('counts', const SshExecStoppedException());
+      await tester.pump();
+      expect(counting(), findsOneWidget);
+      host
+        ..answerCounts({'a.txt': 7})
+        ..answer(
+          'counts',
+          'M:counts\n2\t0\t\u0000/dev/null\u0000./new.txt\u0000\nM:end\n',
+        );
+      await tester.pump();
+      expect(find.text('+7'), findsOneWidget);
+      expect(find.text('+2'), findsOneWidget);
+      expect(counting(), findsNothing);
+
+      // The counts that were stopped are read when their files show again.
+      await tester.tap(find.text('vs main'));
+      await tester.pump();
+      expect(find.text('+2'), findsOneWidget);
+      expect(find.text('+8'), findsNothing);
+      expect(host.asked, hasLength(6));
+      host.answerCounts({'b.txt': 8}, group: 'branch');
+      await tester.pump();
+      expect(find.text('+8'), findsOneWidget);
     });
 
     testWidgets("a scope's failed counts leave the other's to be read", (

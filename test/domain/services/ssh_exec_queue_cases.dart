@@ -15,52 +15,83 @@ void registerDomainServicesSshExecQueueTests() {
     group('ssh_exec_queue', () {
       tearDown(resetQueuedSshExecsForTesting);
 
-      for (final lateResult in ['never', 'channel', 'error']) {
-        test(
-          'bounded opens release queue slots with late $lateResult',
-          () async {
-            final openings = [Completer<SSHSession>(), Completer<SSHSession>()];
-            final jobs = [
-              for (final opening in openings)
-                runQueuedSshExec(
-                  5,
-                  () => openSshExec(
-                    opening.future,
-                    const Duration(milliseconds: 10),
-                  ),
+      for (final (stops, lateResult) in [
+        for (final stops in [false, true])
+          for (final lateResult in ['never', 'channel', 'error'])
+            (stops, lateResult),
+      ]) {
+        test('${stops ? 'stopped' : 'bounded'} opens release queue slots with '
+            'late $lateResult', () async {
+          final stop = Completer<void>();
+          final openings = [Completer<SSHSession>(), Completer<SSHSession>()];
+          final jobs = [
+            for (final opening in openings)
+              runQueuedSshExec(
+                5,
+                () => openSshExec(
+                  opening.future,
+                  stops
+                      ? const Duration(minutes: 1)
+                      : const Duration(milliseconds: 10),
+                  stop: stop.future,
                 ),
-            ];
-            final errors = [
-              for (final job in jobs)
-                expectLater(job, throwsA(isA<TimeoutException>())),
-            ];
-            final next = runQueuedSshExec(5, () async => 'next');
-            expect(activeQueuedSshExecCountForTesting(5), 2);
-            expect(pendingQueuedSshExecCountForTesting(5), 1);
-            await Future.wait(errors);
-            expect(await next, 'next');
-            expect(activeQueuedSshExecCountForTesting(5), 0);
-            expect(pendingQueuedSshExecCountForTesting(5), 0);
-            final channels = <SSHSession>[];
-            for (final opening in openings) {
-              if (lateResult == 'channel') {
-                final channel = MockSSHSession();
-                when(() => channel.channel)
-                    .thenReturn(MockUnderlyingSshChannel());
-                channels.add(channel);
-                opening.complete(channel);
-              } else if (lateResult == 'error') {
-                opening.completeError(StateError('late failure'));
-              }
+              ),
+          ];
+          final errors = [
+            for (final job in jobs)
+              expectLater(
+                job,
+                throwsA(
+                  stops
+                      ? isA<SshExecStoppedException>()
+                      : isA<TimeoutException>(),
+                ),
+              ),
+          ];
+          final next = runQueuedSshExec(5, () async => 'next');
+          expect(activeQueuedSshExecCountForTesting(5), 2);
+          expect(pendingQueuedSshExecCountForTesting(5), 1);
+          if (stops) stop.complete();
+          await Future.wait(errors);
+          expect(await next, 'next');
+          expect(activeQueuedSshExecCountForTesting(5), 0);
+          expect(pendingQueuedSshExecCountForTesting(5), 0);
+          final channels = <SSHSession>[];
+          for (final opening in openings) {
+            if (lateResult == 'channel') {
+              final channel = MockSSHSession();
+              when(() => channel.channel)
+                  .thenReturn(MockUnderlyingSshChannel());
+              channels.add(channel);
+              opening.complete(channel);
+            } else if (lateResult == 'error') {
+              opening.completeError(StateError('late failure'));
             }
-            await pumpEventQueue();
-            for (final channel in channels) {
-              final underlying = channel.channel;
-              verify(underlying.destroy).called(1);
-            }
-          },
-        );
+          }
+          if (!stops) stop.complete();
+          await pumpEventQueue();
+          for (final channel in channels) {
+            final underlying = channel.channel;
+            verify(underlying.destroy).called(1);
+          }
+        });
       }
+
+      test('stopping an open channel leaves it to its reader', () async {
+        final stop = Completer<void>();
+        final channel = MockSSHSession();
+        final underlying = MockUnderlyingSshChannel();
+        when(() => channel.channel).thenReturn(underlying);
+        final opened = await openSshExec(
+          Future.value(channel),
+          const Duration(minutes: 1),
+          stop: stop.future,
+        );
+        stop.complete();
+        await pumpEventQueue();
+        expect(opened, same(channel));
+        verifyNever(underlying.destroy);
+      });
 
       for (final peerCloses in [true, false]) {
         test('abandoned exec cleanup destroys the channel when the peer '

@@ -100,6 +100,9 @@ class _RecordingSshSession extends Fake implements SshSession {
   /// When set, queued jobs start only once it completes.
   Completer<void>? gate;
 
+  /// When set, channels open only once it completes.
+  Completer<void>? opening;
+
   @override
   SSHClient get client => _FakeSshClient();
 
@@ -122,6 +125,7 @@ class _RecordingSshSession extends Fake implements SshSession {
   @override
   Future<SSHSession> execute(String command, {SSHPtyConfig? pty}) async {
     commandLines.add(command);
+    await opening?.future;
     final exec = MockSessionWithChannel();
     // Closed by the code under test once the script is written.
     // ignore: close_sinks
@@ -815,6 +819,28 @@ void main() {
       final next = service.loadTrackedCounts(list, list.files);
       expect(await next.timeout(const Duration(seconds: 2)), isNotEmpty);
       await stopped;
+    });
+
+    test('a count stopped while its channel opens is never sent', () async {
+      final session = _RecordingSshSession(_trackedChangeReply);
+      final service = GitWorkingTreeService.ssh(session);
+      final list = await service.loadStatus('/srv/x');
+
+      final opening = session.opening = Completer<void>();
+      final stopped = expectLater(
+        service.loadTrackedCounts(list, list.files),
+        throwsA(isA<SshExecStoppedException>()),
+      );
+      await pumpEventQueue();
+      expect(session.commandLines, hasLength(2));
+      service.stopCounts();
+      session.opening = null;
+      final next = service.loadTrackedCounts(list, list.files);
+      expect(await next.timeout(const Duration(seconds: 2)), isNotEmpty);
+      await stopped;
+      opening.complete();
+      await pumpEventQueue();
+      expect(session.scripts, hasLength(2));
     });
 
     test('reads untracked line counts at low priority', () async {

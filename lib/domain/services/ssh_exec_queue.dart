@@ -103,13 +103,18 @@ Future<void> closeAbandonedSshExec(
 
 /// Bounds channel creation and closes channels that arrive after the deadline.
 /// Late opening failures are consumed without changing the timeout result.
+///
+/// Throws [SshExecStoppedException] when [stop] completes first, and then
+/// closes a late channel as well.
 Future<SSHSession> openSshExec(
   Future<SSHSession> opening,
   Duration timeout, {
   void Function(Object error, StackTrace stackTrace)? onLateError,
-}) => opening.timeout(
-  timeout,
-  onTimeout: () {
+  Future<void>? stop,
+}) {
+  var waiting = true;
+  Never abandon(Exception reason) {
+    waiting = false;
     opening
         .then((session) => closeAbandonedSshExec(session, grace: Duration.zero))
         .then<void>(
@@ -119,9 +124,24 @@ Future<SSHSession> openSshExec(
           },
         )
         .ignore();
-    throw TimeoutException('Timed out opening SSH exec channel', timeout);
-  },
-);
+    throw reason;
+  }
+
+  final opened = stop == null
+      ? opening
+      : Future.any([
+          opening.whenComplete(() => waiting = false),
+          stop.then(
+            (_) => waiting ? abandon(const SshExecStoppedException()) : opening,
+          ),
+        ]);
+  return opened.timeout(
+    timeout,
+    onTimeout: () => abandon(
+      TimeoutException('Timed out opening SSH exec channel', timeout),
+    ),
+  );
+}
 
 /// Thrown for a command that its caller stopped.
 class SshExecStoppedException implements Exception {

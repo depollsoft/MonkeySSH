@@ -451,6 +451,7 @@ GitCommandRunner _sshRunner(
           final exec = await openSshExec(
             session.execute(kGitHostCommandLine),
             timeout,
+            stop: stop?.future,
           );
           final remaining = timeout - elapsed.elapsed;
           return collectCappedSshExecOutput(

@@ -247,6 +247,11 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
   /// is being read, when the counts on screen are missing or from an earlier
   /// list, and absent for a scope that has not been on screen.
   final _countsRead = <GitChangesScope, bool>{};
+  bool _untrackedCountsRead = false;
+
+  /// Counts the times that reading counts was stopped. What comes in for an
+  /// earlier number is not used.
+  int _countsRun = 0;
   int _generation = 0;
 
   GitChangedFile? _selected;
@@ -349,8 +354,10 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
 
   void _selectScope(GitChangesScope next) {
     if (_scope == next) return;
+    // The connection counts for one list at a time.
+    _stopCounts();
     setState(() => _scope = next);
-    unawaited(_loadTrackedCounts());
+    _loadCounts();
   }
 
   Future<void> _pickBaseBranch() async {
@@ -392,7 +399,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
 
   Future<void> _refresh() async {
     // Counts still being read belong to the list this replaces.
-    widget.service?.stopCounts();
+    _stopCounts();
     if (!_canLoad) {
       return;
     }
@@ -431,6 +438,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
           _trackedCounts.remove(GitChangesScope.baseBranch);
         }
         _untrackedCounts = const {};
+        _untrackedCountsRead = false;
         if (selected != null && stillSelected == null) {
           _selected = null;
           _diff = null;
@@ -442,8 +450,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
       if (stillSelected != null && !_isUntrackedDirectory(stillSelected)) {
         unawaited(_loadDiff(stillSelected));
       }
-      unawaited(_loadTrackedCounts());
-      unawaited(_loadUntrackedCounts(snapshot, generation));
+      _loadCounts();
     } on Object catch (error) {
       if (!mounted || generation != _generation) {
         return;
@@ -464,6 +471,18 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     }
   }
 
+  /// Stops reading line counts. [_loadCounts] reads those still missing.
+  void _stopCounts() {
+    widget.service?.stopCounts();
+    _countsRun++;
+    _countsRead.removeWhere((_, read) => !read);
+  }
+
+  void _loadCounts() {
+    unawaited(_loadTrackedCounts());
+    unawaited(_loadUntrackedCounts());
+  }
+
   /// Reads the line counts of the tracked files on screen, unless that was
   /// done for this list. Each scope has a read of its own, so that one that
   /// fails or takes long costs the other nothing.
@@ -478,7 +497,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
         files.every((file) => file.group == GitChangeGroup.untracked)) {
       return;
     }
-    final generation = _generation;
+    final run = _countsRun;
     setState(() => _countsRead[scope] = false);
     // If this fails, the list goes without counts: those on screen are from an
     // earlier read.
@@ -486,7 +505,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     try {
       counts = await widget.service!.loadTrackedCounts(snapshot, files);
     } on Object catch (error) {
-      if (mounted && generation == _generation) {
+      if (mounted && run == _countsRun) {
         DiagnosticsLogService.instance.debug(
           'git_changes',
           'tracked_counts_failed',
@@ -494,7 +513,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
         );
       }
     }
-    if (!mounted || generation != _generation) {
+    if (!mounted || run != _countsRun) {
       return;
     }
     setState(() {
@@ -503,24 +522,28 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
     });
   }
 
-  Future<void> _loadUntrackedCounts(
-    GitWorkingTreeSnapshot snapshot,
-    int generation,
-  ) async {
-    final root = snapshot.repositoryRoot;
-    final untracked = snapshot.filesIn(GitChangeGroup.untracked);
-    if (root == null || untracked.isEmpty) {
+  Future<void> _loadUntrackedCounts() async {
+    final root = _snapshot?.repositoryRoot;
+    final untracked = _snapshot?.filesIn(GitChangeGroup.untracked) ?? const [];
+    if (root == null || untracked.isEmpty || _loading || _untrackedCountsRead) {
       return;
     }
+    final run = _countsRun;
     try {
       final counts = await widget.service!.loadUntrackedCounts(root, [
         for (final file in untracked) file.path,
       ]);
-      if (!mounted || generation != _generation) {
+      if (!mounted || run != _countsRun) {
         return;
       }
-      setState(() => _untrackedCounts = counts);
+      setState(() {
+        _untrackedCounts = counts;
+        _untrackedCountsRead = true;
+      });
     } on Object catch (error) {
+      if (!mounted || run != _countsRun) {
+        return;
+      }
       DiagnosticsLogService.instance.debug(
         'git_changes',
         'untracked_counts_failed',
@@ -860,11 +883,7 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
           if (_canLoad)
             SizedBox.square(
               dimension: 48,
-              child:
-                  _loading ||
-                      _diffLoading ||
-                      (selected == null &&
-                          _countsRead[_effectiveScope(snapshot)] == false)
+              child: _loading || _diffLoading
                   ? Center(
                       child: Semantics(
                         label: 'Refreshing',
@@ -877,7 +896,11 @@ class _WorkingTreeChangesSheetState extends State<WorkingTreeChangesSheet> {
                   : IconButton(
                       tooltip: 'Refresh',
                       onPressed: _refresh,
-                      icon: const Icon(Icons.refresh),
+                      icon:
+                          selected == null &&
+                              _countsRead[_effectiveScope(snapshot)] == false
+                          ? const _CountingIcon()
+                          : const Icon(Icons.refresh),
                     ),
             ),
           IconButton(
@@ -1431,6 +1454,28 @@ class _WorkingTreeLoading extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The Refresh icon in a turning ring, while line counts are being read.
+class _CountingIcon extends StatelessWidget {
+  const _CountingIcon();
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: 'Counting lines',
+    child: const RepaintBoundary(
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Icon(Icons.refresh, size: 18),
+          SizedBox.square(
+            dimension: 28,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ],
+      ),
+    ),
+  );
 }
 
 /// Shown when a refresh fails after an earlier read succeeded, so the
