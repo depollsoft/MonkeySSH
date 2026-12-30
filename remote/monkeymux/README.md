@@ -515,7 +515,9 @@ about 64 KB. It is for a client that comes back after it missed a lot. The
 `bridge` of a status answer has `recentFrom` if the bridge has more than 1 MB of
 output and all of the conversation of its `sessionId`: a sequence from which on
 the output is at most 1 MB. A client whose `lastAck` is older than that can
-attach as a new one, with no `lastAck`, and get there with less to send.
+attach as a new one, with no `lastAck`, and get there with less to send. If the
+bridge has lost a part of the conversation in between, `earlierSessions` does not
+name it, and the client is better off with all that it missed.
 
 A bridge whose hello advertises `history_rewinds` helps a client to follow a
 rewind without starting over:

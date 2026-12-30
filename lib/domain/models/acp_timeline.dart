@@ -4173,6 +4173,16 @@ class AcpTimelineBuilder {
     }
   }
 
+  /// Has the local prompts that wait to be sent as [other], the other copy of
+  /// this chat, has them.
+  void takeQueuedPromptsOf(AcpTimelineBuilder other) {
+    _queuedPrompts.clear();
+    retainPendingPromptsFrom(
+      other,
+      pendingMessageIds: other._queuedPrompts.keys.toSet(),
+    );
+  }
+
   /// Whether the user message [messageId] is here.
   bool hasUserMessage(String messageId) => _entries.any(
     (entry) =>

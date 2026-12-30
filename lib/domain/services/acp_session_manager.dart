@@ -9265,7 +9265,6 @@ class _SessionController {
         !_state.attached ||
         _state.status != AcpConnectionStatus.ready ||
         _isAgentWorking ||
-        _promptQueue.isNotEmpty ||
         _historyReplayPublicationHeld ||
         _sessionUpdatesApplied != _sessionUpdatesEnqueued ||
         !attachment.sharesAttach) {
@@ -9291,7 +9290,7 @@ class _SessionController {
   }
 
   /// Whether nothing waits here for something that the bridge or the agent has
-  /// yet to say.
+  /// yet to say or to be sent.
   bool get _awaitsNothing {
     final registry = attachment.capabilityService?.registry;
     // Requests are not saved, and an attach with this mark would not bring
@@ -9299,6 +9298,7 @@ class _SessionController {
     return (registry == null ||
             (registry.requests.isEmpty &&
                 registry.awaitingElicitations.isEmpty)) &&
+        _promptQueue.isEmpty &&
         _state.pendingHandoffContext == null &&
         _pendingV2Turn == null &&
         _pendingV2SteerTurn == null &&
@@ -9852,6 +9852,16 @@ class _SessionController {
       earlierMessages: before.historyGap ? null : before.earlierMessages,
     );
     _managerNotificationPending = true;
+  }
+
+  /// Has the prompts that wait to be sent also in the copy that is shown while
+  /// this chat is opened anew, and to which it may go back.
+  void _publishQueueDuringReopen() {
+    final shown = _beforeReopen?.timeline
+      ?..takeQueuedPromptsOf(_timelineBuilder);
+    if (shown == null || !_manager._controllers.containsValue(this)) return;
+    _publishedState = publishedState.copyWith(timeline: shown.snapshot());
+    _manager._emit();
   }
 
   /// The attachment this chat already loaded its history on.
@@ -21117,6 +21127,7 @@ class _SessionController {
     final previousStatus = _state.status;
     final previousPromptStatus = _state.promptStatus;
     final previousError = _state.error;
+    final previousQueue = _state.timeline.queuedPrompts;
     final previousNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);
@@ -21200,6 +21211,9 @@ class _SessionController {
       if (_coalescingSessionUpdateNotifications ||
           _historyReplayPublicationHeld) {
         _managerNotificationPending = true;
+        if (!listEquals(previousQueue, _state.timeline.queuedPrompts)) {
+          _publishQueueDuringReopen();
+        }
       } else {
         _managerNotificationPending = false;
         _manager._onControllerChanged(this);

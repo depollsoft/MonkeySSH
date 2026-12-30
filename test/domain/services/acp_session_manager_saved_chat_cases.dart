@@ -498,6 +498,30 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       expect(conversation(), ['agent: The end', 'agent: More']);
     });
 
+    test('a copy with a message that waits to be sent goes on', () async {
+      await saved();
+      bridge
+        ..says('Later', id: 'two')
+        ..says('The end', id: 'three')
+        ..recentFrom = 5;
+      await manager.loadSavedChats(1);
+      showSaved();
+      final outcome = manager
+          .prompt(key, const [AcpTextContent('Do it')])
+          .then<Object?>((result) => result, onError: (Object error) => error);
+      await open();
+      expect(host.attachments.single.resumedFrom, 3);
+      expect(host.attachments.single.prompts, hasLength(1));
+      expect(conversation(), [
+        'agent: Hello there',
+        'agent: Later',
+        'agent: The end',
+        'user: Do it',
+      ]);
+      await manager.detachSession(key);
+      expect(await outcome, isNot(isA<AcpPromptNotSentException>()));
+    });
+
     test('a copy that lacks nothing older goes on', () async {
       await saved();
       bridge

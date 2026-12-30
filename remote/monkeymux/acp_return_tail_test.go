@@ -130,6 +130,36 @@ func TestAcpTailBytesShortensTheEndThatAnAttachBrings(t *testing.T) {
 	}
 }
 
+func TestAcpShortEndNeedsAllThatIsBeforeIt(t *testing.T) {
+	for _, test := range []struct {
+		asked int
+		lost  bool
+		want  []string
+	}{
+		{128 * 1024, false, []string{"root"}},
+		{128 * 1024, true, nil},
+		{0, true, []string{"root"}},
+	} {
+		t.Run(fmt.Sprintf("asked=%d lost=%v", test.asked, test.lost), func(t *testing.T) {
+			bridge := newHistoryTestBridge(t)
+			publishHistoryTurns(t, bridge, 0, 20, 100*1024)
+			if bridge.snapshot().RecentFrom == 0 {
+				t.Fatal("no recentFrom")
+			}
+			if test.lost {
+				// After the client saw that status, before it attached.
+				publishTranscriptTest(t, bridge,
+					historyTestText("agent_message_chunk", "huge", strings.Repeat("x", acpTranscriptEntryMaxBytes)))
+			}
+			frames := returnTestAttach(t, bridge, acpWireMessage{TailBytes: test.asked})
+			end := frames[len(frames)-1]
+			if !slices.Equal(end.EarlierSessions, test.want) || len(end.WholeSessions) != 0 {
+				t.Fatalf("earlier = %v, whole = %v, want %v and none", end.EarlierSessions, end.WholeSessions, test.want)
+			}
+		})
+	}
+}
+
 func TestAcpReturnToTheEndLeavesTheOtherDeviceAlone(t *testing.T) {
 	bridge := newHistoryTestBridge(t)
 	stays, stayed := attachTestClient(t, bridge, acpWireMessage{

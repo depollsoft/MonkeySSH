@@ -4348,6 +4348,14 @@ func (b *acpBridge) handleAttach(
 			tail := acpWholeTail
 			if slices.Contains(hello.Capabilities, acpHistoryPagesCapability) {
 				tail, earlierSessions = b.pagedTailLocked(hello.TailBytes)
+				if hello.TailBytes > 0 {
+					// The view has a copy, and all that it missed is better than an
+					// end with a part of what is before it missing.
+					earlierSessions = slices.DeleteFunc(earlierSessions, func(sessionID string) bool {
+						_, whole := b.transcript.whole[sessionID]
+						return !whole
+					})
+				}
 			}
 			primed = b.appendTranscriptTailLocked(primed, tail)
 			primed = b.appendLiveChildrenLocked(primed)

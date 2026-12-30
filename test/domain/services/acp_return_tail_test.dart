@@ -404,6 +404,63 @@ void main() {
       expect(await _scrollToStart(chat, state, until), _turns(0, before));
     });
 
+    for (final (name, given, up) in [
+      ('', _turns(90, 101), false),
+      (', also if that is not taken', _turns(30, 101), true),
+    ]) {
+      test('sent while the new end comes shows at once and goes out once'
+          '$name', () async {
+        final bridge = FakeReturningBridge();
+        await open(bridge);
+        await leave();
+        bridge
+          ..addTurns(40)
+          ..tailGate = Completer();
+        final back = attach();
+        await until(() => bridge.hellos.length == 2);
+        List<String> waiting() => [
+          for (final prompt in state().timeline.queuedPrompts)
+            for (final block in prompt.content.whereType<AcpTextContent>())
+              block.text,
+        ];
+        Future<Object?> prompt(String text) => manager
+            .prompt(key, [AcpTextContent(text)])
+            .then<Object?>(
+              (result) => result,
+              onError: (Object error) => error,
+            );
+        final outcome = prompt('Prompt 100');
+        final takenBack = prompt('Not this');
+        expect(waiting(), ['Prompt 100', 'Not this']);
+        expect(shown(), _turns(30, 60));
+        manager.cancelQueuedPrompt(
+          key,
+          state().timeline.queuedPrompts.last.messageId!,
+        );
+        expect(await takenBack, isA<AcpQueuedPromptCancelledException>());
+        expect(waiting(), ['Prompt 100']);
+
+        if (up) manager.setFollowsLatest(key, follows: false);
+        bridge.tailGate!.complete();
+        final seen = <String>{};
+        final changes = manager.states.listen(
+          (_) => seen.add([...shown(), ...waiting()].last),
+        );
+        expect(await back, isA<AcpSessionLaunchStarted>());
+        await until(() => bridge.prompts.isNotEmpty);
+        await changes.cancel();
+        expect(seen, {'Prompt 100'});
+        bridge
+          ..work()
+          ..finish();
+        expect(await outcome, isNot(isA<Exception>()));
+        await until(() => shown().last == 'Answer 100');
+        expect(bridge.prompts, ['Prompt 100']);
+        expect(waiting(), isEmpty);
+        expect(shown(), given);
+      });
+    }
+
     test('that waits to be sent goes out once, after all that was '
         'missed', () async {
       final bridge = FakeReturningBridge();
