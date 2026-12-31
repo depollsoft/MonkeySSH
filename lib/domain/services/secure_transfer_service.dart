@@ -262,6 +262,7 @@ class SecureTransferService {
     SettingKeys.desktopAutoUpdate,
     SettingKeys.desktopLastUpdateCheck,
     SettingKeys.terminalGlyphTexture,
+    SettingKeys.muxInboxView,
   };
 
   /// Settings that stay on this device and never travel. The MonkeyMux offer
@@ -912,6 +913,7 @@ class SecureTransferService {
     int? snippetId,
     Value<int> sortOrder = const Value.absent(),
     bool legacyAgentHandoffDefault = false,
+    bool connectOnLaunch = false,
   }) => HostsCompanion.insert(
     label: _requiredString(item, 'label'),
     hostname: _requiredString(item, 'hostname'),
@@ -962,6 +964,7 @@ class SecureTransferService {
       (item['agentHandoff'] as bool?) ?? legacyAgentHandoffDefault,
     ),
     agentOrchestrator: Value((item['agentOrchestrator'] as bool?) ?? false),
+    connectOnLaunch: Value(connectOnLaunch),
     sortOrder: sortOrder,
   );
 
@@ -1033,6 +1036,9 @@ class SecureTransferService {
           requiresAutoConnectReview: requiresAutoConnectReview,
           sortOrder: Value(_optionalInt(item['sortOrder']) ?? 0),
           legacyAgentHandoffDefault: legacyAgentHandoffDefault,
+          // Only a full backup restores this. A single host can come from
+          // someone else, who should not make this app connect by itself.
+          connectOnLaunch: (item['connectOnLaunch'] as bool?) ?? false,
         ),
       );
 

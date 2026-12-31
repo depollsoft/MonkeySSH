@@ -6,6 +6,7 @@ import 'command_names.dart';
 import 'terminal_backend.dart';
 import 'terminal_program_status.dart';
 import 'terminal_progress.dart';
+import 'window_linked_artifact.dart';
 
 /// Field separator used for tmux format strings.
 ///
@@ -180,6 +181,30 @@ TmuxWindow? activeTmuxWindow(Iterable<TmuxWindow> windows) {
   return null;
 }
 
+/// An agent's assessment of the assignment, independent of turn activity.
+enum MuxTaskStatus {
+  /// Carrying out the assignment.
+  inProgress,
+
+  /// Monitoring work such as a review or merge.
+  watching,
+
+  /// A person has a decision or action to take.
+  needsInput,
+
+  /// The agent confirmed completion, merge and no remaining follow-up.
+  settled;
+
+  /// Unknown values from newer helpers leave the window in the normal list.
+  static MuxTaskStatus? fromWire(Object? value) => switch (value) {
+    'in_progress' => inProgress,
+    'watching' => watching,
+    'needs_input' => needsInput,
+    'settled' => settled,
+    _ => null,
+  };
+}
+
 /// Represents a single window within a tmux session.
 @immutable
 class TmuxWindow {
@@ -220,9 +245,12 @@ class TmuxWindow {
     this.terminalProgress,
     this.programStatus,
     this.programStatusReporter = false,
+    this.taskStatus,
+    this.settledAtEpochSeconds,
     int? idleSeconds,
     this.lastActivityEpochSeconds,
     this.pendingNotifications = const [],
+    this.linkedArtifacts = const [],
   }) : _snapshotIdleSeconds = idleSeconds;
 
   /// Parses a [TmuxWindow] from a tmux format string.
@@ -424,6 +452,12 @@ class TmuxWindow {
   /// as work. Plain tmux snapshots leave this false.
   final bool programStatusReporter;
 
+  /// Task status explicitly reported by the agent in this window.
+  final MuxTaskStatus? taskStatus;
+
+  /// When the agent settled this task, in server time.
+  final int? settledAtEpochSeconds;
+
   /// Progress to draw for this window: work a program reported through OSC
   /// 7501, otherwise its OSC 9;4 progress.
   ///
@@ -444,6 +478,12 @@ class TmuxWindow {
   ///
   /// Only MonkeyMux reports these; plain tmux snapshots leave this empty.
   final List<MuxWindowNotification> pendingNotifications;
+
+  /// Durable external artifacts (such as pull requests, issues, CI runs,
+  /// previews, or documents) reported for this MonkeyMux window via MCP.
+  ///
+  /// Plain tmux snapshots and older MonkeyMux helpers leave this empty.
+  final List<WindowLinkedArtifact> linkedArtifacts;
 
   final int? _snapshotIdleSeconds;
 
@@ -507,6 +547,7 @@ class TmuxWindow {
     bool clearActiveAgentLaunchProfile = false,
     int? lastActivityEpochSeconds,
     bool clearLastActivityEpochSeconds = false,
+    List<WindowLinkedArtifact>? linkedArtifacts,
   }) => TmuxWindow(
     index: index ?? this.index,
     id: id,
@@ -557,11 +598,14 @@ class TmuxWindow {
     terminalProgress: terminalProgress,
     programStatus: programStatus,
     programStatusReporter: programStatusReporter,
+    taskStatus: taskStatus,
+    settledAtEpochSeconds: settledAtEpochSeconds,
     idleSeconds: _snapshotIdleSeconds,
     lastActivityEpochSeconds: clearLastActivityEpochSeconds
         ? null
         : lastActivityEpochSeconds ?? this.lastActivityEpochSeconds,
     pendingNotifications: pendingNotifications,
+    linkedArtifacts: linkedArtifacts ?? this.linkedArtifacts,
   );
 
   /// A best-effort coding-agent session identifier found in tmux metadata.
@@ -917,9 +961,12 @@ class TmuxWindow {
           terminalProgress == other.terminalProgress &&
           programStatus == other.programStatus &&
           programStatusReporter == other.programStatusReporter &&
+          taskStatus == other.taskStatus &&
+          settledAtEpochSeconds == other.settledAtEpochSeconds &&
           lastActivityEpochSeconds == other.lastActivityEpochSeconds &&
           _snapshotIdleSeconds == other._snapshotIdleSeconds &&
-          listEquals(pendingNotifications, other.pendingNotifications);
+          listEquals(pendingNotifications, other.pendingNotifications) &&
+          listEquals(linkedArtifacts, other.linkedArtifacts);
 
   @override
   int get hashCode => Object.hashAll([
@@ -958,9 +1005,12 @@ class TmuxWindow {
     terminalProgress,
     programStatus,
     programStatusReporter,
+    taskStatus,
+    settledAtEpochSeconds,
     lastActivityEpochSeconds,
     _snapshotIdleSeconds,
     Object.hashAll(pendingNotifications),
+    Object.hashAll(linkedArtifacts),
   ]);
 }
 

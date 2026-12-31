@@ -40,6 +40,7 @@ type acpOrchestratorTranscriptRequest struct {
 	SinceSerial  uint64 `json:"sinceSerial,omitempty"`
 	HasSince     bool   `json:"hasSince,omitempty"`
 	MetadataOnly bool   `json:"metadataOnly,omitempty"`
+	SessionScope string `json:"sessionScope,omitempty"`
 }
 
 type acpOrchestratorTranscriptItem struct {
@@ -366,29 +367,30 @@ func (b *acpBridge) offersOrchestratorMcp() bool {
 // entry into ACP session setup requests when the bridge belongs to a MonkeyMux
 // workspace and no "monkeymux" entry is already present.
 func (b *acpBridge) injectOrchestratorMcpServer(raw json.RawMessage) json.RawMessage {
-	return b.injectOrchestratorMcpServerForRequest(raw, "", "")
+	rewritten, _ := b.injectOrchestratorMcpServerForRequest(raw, "", "")
+	return rewritten
 }
 
 func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 	raw json.RawMessage,
 	method string,
 	requestID string,
-) json.RawMessage {
+) (json.RawMessage, bool) {
 	if !b.offersOrchestratorMcp() {
-		return raw
+		return raw, false
 	}
 	var msg map[string]json.RawMessage
 	if json.Unmarshal(raw, &msg) != nil {
-		return raw
+		return raw, false
 	}
 	var params map[string]json.RawMessage
 	if json.Unmarshal(msg["params"], &params) != nil || params == nil {
-		return raw
+		return raw, false
 	}
 	var servers []json.RawMessage
 	if rawServers, ok := params["mcpServers"]; ok && len(bytes.TrimSpace(rawServers)) > 0 && string(bytes.TrimSpace(rawServers)) != "null" {
 		if json.Unmarshal(rawServers, &servers) != nil {
-			return raw
+			return raw, false
 		}
 	}
 	for _, server := range servers {
@@ -396,13 +398,13 @@ func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 			Name string `json:"name"`
 		}
 		if json.Unmarshal(server, &entry) == nil && strings.EqualFold(strings.TrimSpace(entry.Name), orchestratorMcpServerName) {
-			return raw
+			return raw, false
 		}
 	}
 	session, socket, windowID, bridgeID := b.orchestratorContext()
 	exe, exeArgs, err := orchestratorMcpCommandSpec(socket, session, windowID, "", bridgeID)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	if method == "" {
 		_ = json.Unmarshal(msg["method"], &method)
@@ -424,29 +426,35 @@ func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 		"args":    exeArgs,
 		"env":     []any{},
 	}
+	// Some adapters give MCP subprocesses a minimal environment. The
+	// workspace socket is explicit, but the native bridge socket also
+	// needs the same runtime directory as the server.
+	if dir, ok := envLookupValue(osEnvironSlice(), "XDG_RUNTIME_DIR"); ok && dir != "" {
+		entry["env"] = []map[string]string{{"name": "XDG_RUNTIME_DIR", "value": dir}}
+	}
 	if b.isAcpV2() {
 		entry["type"] = "stdio"
 	}
 	encodedEntry, err := json.Marshal(entry)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	servers = append(servers, encodedEntry)
 	encodedServers, err := json.Marshal(servers)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	params["mcpServers"] = encodedServers
 	encodedParams, err := json.Marshal(params)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	msg["params"] = encodedParams
 	encoded, err := json.Marshal(msg)
 	if err != nil || len(encoded) > acpMaxFrameBytes {
-		return raw
+		return raw, false
 	}
-	return encoded
+	return encoded, true
 }
 
 func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message acpWireMessage) {
@@ -480,7 +488,15 @@ func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message a
 	if maxChars > orchestratorAcpMaxTranscriptChars {
 		maxChars = orchestratorAcpMaxTranscriptChars
 	}
-	resp := b.orchestratorTranscriptSnapshotWithOptions(req, maxEntries, maxChars)
+	resp, err := b.orchestratorTranscriptSnapshotWithOptionsChecked(req, maxEntries, maxChars)
+	if err != nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   err.Error(),
+		})
+		return
+	}
 	data, err := json.Marshal(resp)
 	if err != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -546,12 +562,33 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 	maxEntries int,
 	maxChars int,
 ) acpOrchestratorTranscriptResponse {
+	resp, _ := b.orchestratorTranscriptSnapshotWithOptionsChecked(req, maxEntries, maxChars)
+	return resp
+}
+
+func (b *acpBridge) orchestratorTranscriptSnapshotWithOptionsChecked(
+	req acpOrchestratorTranscriptRequest,
+	maxEntries int,
+	maxChars int,
+) (acpOrchestratorTranscriptResponse, error) {
+	scopedSessionID := ""
+	if strings.TrimSpace(req.SessionScope) != "" {
+		sid, ok := b.orchestratorScopeSessionID(req.SessionScope)
+		if !ok || sid == "" {
+			return acpOrchestratorTranscriptResponse{}, errors.New("unknown or unbound ACP session scope")
+		}
+		scopedSessionID = sid
+	}
 	b.mu.Lock()
 	info := b.snapshotLocked()
+	targetSessionID := cmp.Or(scopedSessionID, info.SessionID)
+	if scopedSessionID != "" {
+		info.PermissionPolicy = b.hostPermissionPolicyForSessionLocked(scopedSessionID)
+	}
 	lastSeq := b.nextSequence
 	lastSerial := b.transcript.serial
 	pendingRequests := b.extractOrchestratorPendingRequestsLocked()
-	optionsSnap := b.snapshotOrchestratorOptionsLocked(info.SessionID)
+	optionsSnap := b.snapshotOrchestratorOptionsLocked(targetSessionID)
 	subagents := b.snapshotOrchestratorSubagentsLocked(b.clock())
 
 	type trackedItem struct {
@@ -641,7 +678,7 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 			PendingRequests: pendingRequests,
 			Options:         optionsSnap,
 			Subagents:       subagents,
-		}
+		}, nil
 	}
 
 	items := make([]acpOrchestratorTranscriptItem, 0, len(tracked))
@@ -695,7 +732,7 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 		PendingRequests: pendingRequests,
 		Options:         optionsSnap,
 		Subagents:       subagents,
-	}
+	}, nil
 }
 
 func (b *acpBridge) observeSessionOptionsSetupLocked(sessionID string, rawResult json.RawMessage) {
@@ -823,10 +860,14 @@ func (b *acpBridge) snapshotOrchestratorOptionsLocked(sessionID string) *orchest
 	if len(b.sessionOptions) == 0 {
 		return nil
 	}
-	opts, ok := b.sessionOptions[sessionID]
-	if !ok {
-		opts, ok = b.sessionOptions[b.sessionID]
+	targetSessionID := strings.TrimSpace(sessionID)
+	if targetSessionID == "" {
+		targetSessionID = b.sessionID
 	}
+	if targetSessionID == "" {
+		return nil
+	}
+	opts, ok := b.sessionOptions[targetSessionID]
 	if !ok || !opts.hasAny() {
 		return nil
 	}

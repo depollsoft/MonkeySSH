@@ -847,6 +847,38 @@ exit 17
         );
       });
 
+      test(
+        'task reports survive copies and clear on the next full snapshot',
+        () {
+          TmuxWindow parse(String? status) =>
+              parseMonkeyMuxWindowSnapshotForTesting({
+                'id': '@2',
+                'index': 1,
+                'name': 'agent',
+                'active': false,
+                'taskStatus': ?status,
+                if (status == 'settled') 'settledAtEpochSeconds': 123,
+              })!;
+          final settled = parse('settled');
+          expect(settled.taskStatus, MuxTaskStatus.settled);
+          expect(settled.settledAtEpochSeconds, 123);
+          expect(
+            settled.copyWith(isActive: true).taskStatus,
+            MuxTaskStatus.settled,
+          );
+          expect(parse('in_progress').taskStatus, MuxTaskStatus.inProgress);
+          expect(parse('watching').taskStatus, MuxTaskStatus.watching);
+          expect(parse('needs_input').taskStatus, MuxTaskStatus.needsInput);
+          expect(parse('later'), parse(null));
+          expect(parse('watching'), isNot(parse(null)));
+          final updated = applyTmuxWindowChangeEvent([
+            settled,
+          ], TmuxWindowSnapshotEvent(parse(null)));
+          expect(updated.single.taskStatus, isNull);
+          expect(updated.single.settledAtEpochSeconds, isNull);
+        },
+      );
+
       test('maps helper program status onto tmux windows', () {
         final window = parseMonkeyMuxWindowSnapshotForTesting({
           'id': '@1',
@@ -1421,9 +1453,7 @@ exit 17
             when(() => control.stderr).thenAnswer(
               (_) => Stream.value(
                 utf8.encode(
-                  missing
-                      ? 'monkeymux: monkeymux session "work" is not running; attach before opening control'
-                      : 'transport dropped',
+                  missing ? _missingWorkspaceMessage() : 'transport dropped',
                 ),
               ),
             );
@@ -1441,6 +1471,7 @@ exit 17
                       ),
               ),
             );
+            expect(await service.isWorkspaceMissing(session, 'work'), missing);
           },
         );
       }
@@ -5468,6 +5499,15 @@ class _MockByteSink extends Mock implements StreamSink<Uint8List> {}
 
 class _MockMonkeyMuxInstaller extends Mock
     implements MonkeyMuxInstallerService {}
+
+/// What the bundled helper prints when no server runs workspace "work".
+String _missingWorkspaceMessage() {
+  final helper = File('remote/monkeymux/main.go').readAsStringSync();
+  final message = RegExp(
+    r'Errorf\("([^"]*%q is not running; attach before opening control)"',
+  ).firstMatch(helper)!.group(1)!;
+  return 'monkeymux: ${message.replaceAll('%q', '"work"')}\n';
+}
 
 const _fakeInstallation = MonkeyMuxInstallation(
   executablePath: '/home/tester/.monkeyssh/bin/monkeymux',

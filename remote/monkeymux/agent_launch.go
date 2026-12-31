@@ -35,6 +35,7 @@ func (ctx *agentLaunchContext) customInstructions() customInstructionsBundle {
 	bundle := resolveCustomInstructions(ctx.effectiveCwd(), ctx.env)
 	if _, _, hasMcp := ctx.orchestratorMcpCommand(); hasMcp {
 		bundle = bundle.withBuiltinInstruction(orchestratorWorktreeSystemPrompt)
+		bundle = bundle.withTerminalLinkedArtifacts(ctx.env)
 	}
 	return bundle
 }
