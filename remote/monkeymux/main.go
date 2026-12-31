@@ -9682,13 +9682,13 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		client.close()
 		return
 	}
+	delete(s.attachClients, client.conn)
 	var detachedAt time.Time
 	var view pushServerView
-	if client.id != "" && s.pushNotifier().store.mayHaveDevices() {
+	if client.id != "" && s.pushNotifier().store.mayHaveDevices() && s.attachClientByIDLocked(client.id) == nil {
 		detachedAt = s.pushNotifier().now()
 		view = pushServerView{activeID: s.activeID, visits: s.pushWindowVisitsLocked()}
 	}
-	delete(s.attachClients, client.conn)
 	s.forgetClientVisibilityLocked(client.id)
 	s.refreshWindowVisibilityLocked()
 	// Its read loop has ended, so the replies it holds can only go down; its

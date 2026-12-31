@@ -1186,10 +1186,16 @@ func (n *pushNotifier) rememberDetachedVisits(clientID string, view pushServerVi
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, p := range n.presence {
-		if p.clientID == clientID && p.foreground && p.freshAt(at) && !p.since.IsZero() && !p.since.After(at) {
+		if p.clientID != clientID || p.reportedAt.After(at) {
+			continue
+		}
+		if p.foreground && p.freshAt(at) && !p.since.IsZero() {
 			p.rememberTerminalVisits(view.visits, at)
 			p.recordView(view.activeID, p.chat, at, false)
 		}
+		// Reusing this ID must not revive the old foreground or local
+		// notification claim. The next presence report starts a new visit.
+		p.clientID = ""
 	}
 }
 

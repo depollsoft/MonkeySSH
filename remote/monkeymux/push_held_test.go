@@ -590,6 +590,40 @@ func TestPushAfterLockRemembersVisitsBeforeDisconnect(t *testing.T) {
 	}
 }
 
+// A transport can reconnect with the same client ID. Only a fresh
+// foreground report means the user has returned to that conversation.
+func TestPushAfterLockCountsAVisitOnReattach(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		native bool
+		look   bool
+		want   string
+	}{
+		{"terminal", false, true, ""},
+		{"chat", true, true, ""},
+		{"transport only", false, false, "finished"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPushHeldTest(t, test.native)
+			tablet := newPushTestDevice(t, 2)
+			client := registerTestAttachClient(t, h.server, &recordingConn{}, tablet.id, 80, 24)
+			h.look(tablet)
+			h.lock(h.phone)
+			h.after(time.Second)
+			h.server.removeAttachClient(client)
+			h.after(5 * time.Second)
+			h.finishTurn()
+			h.after(5 * time.Second)
+			registerTestAttachClient(t, h.server, &recordingConn{}, tablet.id, 80, 24)
+			if test.look {
+				h.look(tablet)
+			}
+			h.after(time.Minute)
+			h.expect("after the grace", test.want)
+		})
+	}
+}
+
 // The app switches windows without a report of its own.
 func TestPushAfterSwitchingWindows(t *testing.T) {
 	for _, back := range []bool{true, false} {
