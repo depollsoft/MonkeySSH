@@ -70,9 +70,15 @@ func (b customInstructionsBundle) withTaskStatus(env []string) customInstruction
 // Many agents see an MCP tool schema without acting on initialize instructions.
 // Deliver this rule through their native instruction channel alongside any
 // custom instruction files when MonkeyMux MCP is enabled.
+const linkedArtifactOrderingGuidance = "Order artifacts thoughtfully with `pinned` and `placement` (`\"front\"`, `\"back\"`, or `\"keep\"`), because MonkeySSH shows the first few as quick-jump pills. " +
+	"Generally put newer artifacts first while keeping the pull request you are actively working on pinned first (`pinned: true`, the default for new open or draft PRs). " +
+	"Use good judgment: pass `pinned: false` for secondary or reference PRs, unpin an older PR when focus shifts, use `placement: \"back\"` for background context, and pin or promote a file or issue when that is what the user needs to open first. " +
+	"Merging or closing an artifact unpins it automatically."
+
 const linkedArtifactGuidance = "When your MonkeyMux workspace provides `report_artifact`, call it immediately after creating a pull request or issue with its canonical HTTPS URL, title, repository, number, and current status (`draft` or `open`). " +
 	"Call `report_artifact` again with the same URL when you observe a status change (`draft`, `open`, `merged`, or `closed`). " +
 	"Also report durable local files you create specifically for the user to inspect (such as specs, plans, reports, or generated images) with `kind: \"file\"` and `path`, not routine source edits. " +
+	linkedArtifactOrderingGuidance + " " +
 	"Do not report incidental links, repeat unchanged reports, or poll solely to refresh artifacts. Call `remove_artifact` if you reported an artifact in error."
 
 func (b customInstructionsBundle) withLinkedArtifacts(env []string) customInstructionsBundle {
