@@ -7646,7 +7646,11 @@ class _BridgeAttachment {
       _session.holdNextLoad(sessionId, limitBytes: limitBytes);
   bool reconnectNow({bool resetAttempts = false}) =>
       _session.reconnectNow(resetAttempts: resetAttempts);
-  Future<void> waitForReplay() => _session.waitForReplay();
+  Future<void> waitForReplay() async {
+    await _session.waitForReplay();
+    _capabilityService?.takeOverWaitingRequests();
+  }
+
   Completer<void>? _readingStatus;
 
   Future<MonkeyMuxAcpBridgeMetadata> readStatus({bool fresh = false}) async {
