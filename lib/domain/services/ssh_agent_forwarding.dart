@@ -191,9 +191,9 @@ Duration Function()? sshKeepAliveIntervalNow(Duration? interval) =>
           ? interval * 2
           : interval;
 
-/// Whether an SSH client's long downloads leave room for something else now.
+/// Whether an SSH client's file transfers leave room for something else now.
 /// Someone who only waits for them gets all of the link.
-bool sshDownloadsLeaveRoomNow() =>
+bool sshTransfersLeaveRoomNow() =>
     UserEngagementMonitor.instance.level.value == UserEngagement.interacting;
 
 /// Default [SshAgentForwardingClientFactory].
@@ -220,7 +220,7 @@ SSHClient createAgentForwardingSshClient(
   identities: identities,
   keepAliveInterval: keepAliveInterval,
   currentKeepAliveInterval: sshKeepAliveIntervalNow(keepAliveInterval),
-  downloadsLeaveRoom: sshDownloadsLeaveRoomNow,
+  transfersLeaveRoom: sshTransfersLeaveRoomNow,
   agentHandler: agentHandler,
   pipelineChannelRequests: true,
 );

@@ -176,7 +176,7 @@ void registerDomainServicesSshAgentForwardingTests() {
       expect(client.currentKeepAliveInterval!(), const Duration(seconds: 60));
     });
 
-    test('downloads leave room only while somebody uses the app', () {
+    test('transfers leave room only while somebody uses the app', () {
       final client = createAgentForwardingSshClient(
         _IdleSocket(),
         username: 'demo',
@@ -188,10 +188,10 @@ void registerDomainServicesSshAgentForwardingTests() {
         client.close();
       });
 
-      expect(client.downloadsLeaveRoom!(), isTrue);
+      expect(client.transfersLeaveRoom!(), isTrue);
       for (final other in [UserEngagement.watching, UserEngagement.away]) {
         level.value = other;
-        expect(client.downloadsLeaveRoom!(), isFalse);
+        expect(client.transfersLeaveRoom!(), isFalse);
       }
     });
 

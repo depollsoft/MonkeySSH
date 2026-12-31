@@ -22,8 +22,8 @@ class SftpFile {
 
   var _isClosed = false;
 
-  /// How much of it has arrived.
-  var _received = 0;
+  /// How much of it has arrived, here or at the server.
+  var _moved = 0;
 
   /// Whether this file handle has been closed.
   bool get isClosed => _isClosed;
