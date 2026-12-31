@@ -17,15 +17,14 @@ const _webImageLimit = Duration(minutes: 3);
 ///
 /// Returns null for a failed request, a non-image response, or a body over
 /// [maxBytes]; the caller shows the image's alt text instead. So it does when
-/// nothing arrived for [silence] or the image was not complete after [limit].
-/// Its body is read no further once [wanted] says that nobody waits for the
-/// image any more.
+/// nothing arrived for [silence] or the image was not complete after three
+/// minutes. Its body is read no further once [wanted] says that nobody waits for
+/// the image any more.
 Future<Uint8List?> fetchWebImageBytes(
   Uri uri, {
   http.Client? client,
   int maxBytes = maxWebImageBytes,
   Duration silence = _webImageSilence,
-  Duration limit = _webImageLimit,
   bool Function()? wanted,
 }) async {
   if (uri.scheme != 'http' && uri.scheme != 'https') {
@@ -60,7 +59,7 @@ Future<Uint8List?> fetchWebImageBytes(
       response.stream,
       maxBytes: maxBytes,
       silence: silence,
-      remaining: limit - elapsed.elapsed,
+      remaining: _webImageLimit - elapsed.elapsed,
       wanted: wanted,
     );
   } on Exception {
