@@ -552,7 +552,8 @@ type pushHeldAlert struct {
 	eligible   pushEligibility
 	windowID   string
 	categories pushAlertCategories
-	at         time.Time
+	at         time.Time // start of the hold, after dequeue
+	eventAt    time.Time // most recent alert in the group, before enqueue
 }
 
 // pushNotifier holds a server's push state. Its mutex is never held while the
@@ -1573,12 +1574,12 @@ func pushDevicesByID(devices []pushDeviceRecord) []pushDeviceRecord {
 
 // notePushAlert queues a window alert from the PTY reader without blocking
 // it. Nothing is queued while no device is registered.
-func (s *muxServer) notePushAlert(windowID string, categories pushAlertCategories) {
+func (s *muxServer) notePushAlert(windowID string, categories pushAlertCategories, at time.Time) {
 	notifier := s.pushNotifier()
 	if categories == 0 || !notifier.store.mayHaveDevices() {
 		return
 	}
-	notifier.enqueue(pushAlertEvent{windowID: windowID, categories: categories})
+	notifier.enqueue(pushAlertEvent{windowID: windowID, categories: categories, at: at})
 }
 
 // enqueue queues event for the push loop, counted in queued until it is
@@ -1657,6 +1658,9 @@ func (s *muxServer) deliverPushAlertEvent(event pushAlertEvent) {
 		if held.windowID == event.windowID {
 			held.eligible.include(eligible)
 			notifier.held[index].categories |= event.categories
+			if event.at.After(held.eventAt) {
+				notifier.held[index].eventAt = event.at
+			}
 			return
 		}
 	}
@@ -1668,6 +1672,7 @@ func (s *muxServer) deliverPushAlertEvent(event pushAlertEvent) {
 		windowID:   event.windowID,
 		categories: event.categories,
 		at:         notifier.now(),
+		eventAt:    event.at,
 	})
 }
 
@@ -1715,7 +1720,7 @@ func (s *muxServer) releaseHeldPushAlertsAt(all bool) time.Duration {
 	}
 	notifier.mu.Unlock()
 	for _, held := range due {
-		s.raiseEligiblePush(held.windowID, pushKindAlert, pushNativeChat{}, held.categories, held.at, held.eligible)
+		s.raiseEligiblePush(held.windowID, pushKindAlert, pushNativeChat{}, held.categories, held.eventAt, held.eligible)
 		if counted {
 			notifier.inflight.Done()
 		}

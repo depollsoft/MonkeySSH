@@ -23,6 +23,25 @@ func TestPushAfterLockCountsTheWindowChosenByAClose(t *testing.T) {
 		{"closed on a device that stays", true, false, closed, ""},
 		{"closed on a device that locks", true, true, closed, ""},
 		{"closed with no terminal on screen", false, false, closed, "input"},
+		{"native watcher finishes a requested close", true, false, func(h *pushHeldTest) {
+			h.server.mu.Lock()
+			h.server.windowByIDLocked("@2").nativeAcpBridgeID = pushTestBridgeID
+			h.server.mu.Unlock()
+			original := beginStopNativeAcpBridgeForWindow
+			defer func() { beginStopNativeAcpBridgeForWindow = original }()
+			watcherRan := false
+			beginStopNativeAcpBridgeForWindow = func(string) (string, bool, error) {
+				if !watcherRan {
+					watcherRan = true
+					h.server.markWindowClosed("@2")
+				}
+				return "", false, nil
+			}
+			closed(h)
+			if !watcherRan {
+				h.t.Fatal("bridge watcher did not run")
+			}
+		}, ""},
 		{"program ended", true, false, func(h *pushHeldTest) { h.server.markWindowClosed("@2") }, "input"},
 		{"restart failed", true, false, func(h *pushHeldTest) { h.server.activateFallbackAfterFailedReplace("@2", true) }, "input"},
 	} {
@@ -68,6 +87,7 @@ func TestPushAfterOpeningAChatGoesByTheTimeOfTheEvent(t *testing.T) {
 		{"asked before a switch and the chat", programStatusOsc(pushHeldAsks), true, true, ""},
 		{"asked behind the chat", programStatusOsc(pushHeldAsks), false, false, "input"},
 		{"rang before the chat", "\a", true, false, ""},
+		{"rang before a switch and the chat while queued", "\a", true, true, ""},
 		{"rang behind the chat", "\a", false, false, "alert"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -75,7 +95,7 @@ func TestPushAfterOpeningAChatGoesByTheTimeOfTheEvent(t *testing.T) {
 			ask := func() { h.server.handleWindowOutput("@1", []byte(test.output)) }
 			if test.before {
 				ask()
-				if test.output == "\a" {
+				if test.output == "\a" && !test.switched {
 					// A bell waits after the queue.
 					h.deliverQueued()
 				}
