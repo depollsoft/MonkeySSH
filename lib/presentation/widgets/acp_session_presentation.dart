@@ -481,11 +481,32 @@ List<AcpSessionState> acpSessionsInWorkspace(
 Map<(String, String), AcpSessionState> acpWindowSessionsByBridge(
   List<AcpSessionState> sessions, {
   AcpSessionKey? selectedChat,
+  List<TmuxWindow> windows = const [],
 }) {
+  // A failed local transport stays visible only for its server conversation.
+  // It must not displace a live sibling on the same bridge.
+  Map<(String, String), String?>? serverSessions;
   final byBridge = <(String, String), AcpSessionState>{};
   for (final session in sessions) {
     final bridge = (session.key.bridgeId, session.key.providerId);
-    if (selectedChat == null || byBridge[bridge]?.key != selectedChat) {
+    if (!session.isOpenMuxWindow) {
+      if (!session.isMuxWindowCandidate) continue;
+      serverSessions ??= {
+        for (final window in windows)
+          if (window.isNativeAcp)
+            (window.nativeAcpBridgeId!, window.nativeAcpProviderId!):
+                window.nativeAcpSessionId,
+      };
+      if (!serverSessions.containsKey(bridge)) continue;
+      final id = serverSessions[bridge];
+      if (id != null && id != session.key.acpSessionId) continue;
+      byBridge.putIfAbsent(bridge, () => session);
+      continue;
+    }
+    final current = byBridge[bridge];
+    if (current == null ||
+        !current.isOpenMuxWindow ||
+        current.key != selectedChat) {
       byBridge[bridge] = session;
     }
   }

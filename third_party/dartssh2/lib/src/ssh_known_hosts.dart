@@ -5,6 +5,7 @@ import 'package:dartssh2/src/algorithm/ssh_hostkey_type.dart';
 import 'package:dartssh2/src/hostkey/hostkey_certificate.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/ssh_algorithm.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
@@ -410,6 +411,7 @@ String _keyTypeOf(SSHHostkeyType algorithm) => switch (algorithm) {
       SSHHostkeyType.rsaSha256Cert ||
       SSHHostkeyType.rsaSha512Cert =>
         'ssh-rsa',
+      SSHHostkeyType.mlDsa44Ed25519Cert => SSHMlDsa44Ed25519PublicKey.type,
       SSHHostkeyType.ed25519Cert => 'ssh-ed25519',
       SSHHostkeyType.ecdsa256Cert => 'ecdsa-sha2-nistp256',
       SSHHostkeyType.ecdsa384Cert => 'ecdsa-sha2-nistp384',
@@ -419,6 +421,7 @@ String _keyTypeOf(SSHHostkeyType algorithm) => switch (algorithm) {
 
 /// The host certificate algorithm for each plain one.
 const _certificateFor = {
+  SSHHostkeyType.mlDsa44Ed25519: SSHHostkeyType.mlDsa44Ed25519Cert,
   SSHHostkeyType.ed25519: SSHHostkeyType.ed25519Cert,
   SSHHostkeyType.rsaSha512: SSHHostkeyType.rsaSha512Cert,
   SSHHostkeyType.rsaSha256: SSHHostkeyType.rsaSha256Cert,
@@ -431,6 +434,7 @@ const _certificateFor = {
 /// default (`CASignatureAlgorithms`), of those this library verifies: not
 /// `ssh-rsa`, which signs with SHA-1.
 const _certificateSignatureAlgorithms = {
+  SSHMlDsa44Ed25519PublicKey.type,
   'ssh-ed25519',
   'ecdsa-sha2-nistp256',
   'ecdsa-sha2-nistp384',
@@ -530,6 +534,10 @@ Uint8List? _canonicalPublicKey(Uint8List blob, {bool allowTrailing = false}) {
     final reader = SSHMessageReader(blob);
     final type = reader.readUtf8();
     switch (type) {
+      case SSHMlDsa44Ed25519PublicKey.type:
+        final key = SSHMlDsa44Ed25519PublicKey(reader.readString());
+        if (!allowTrailing && !reader.isDone) return null;
+        return key.encode();
       case SSHEd25519PublicKey.type:
         final key = reader.readString();
         if (key.length != 32 || (!allowTrailing && !reader.isDone)) {

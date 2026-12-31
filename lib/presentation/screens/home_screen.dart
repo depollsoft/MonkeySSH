@@ -86,6 +86,7 @@ import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/library_panel.dart';
 import '../widgets/linked_artifacts_sheet.dart';
 import '../widgets/mono_header_title.dart';
+import '../widgets/mux_inbox.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/mux_window_status_badge.dart' show statusPillIconSize;
 import '../widgets/panel_header.dart';
@@ -1364,6 +1365,7 @@ class HostsPanel extends ConsumerWidget {
       count: hostsAsync.asData?.value.length ?? 0,
       // Projects are sorted by name.
       canArrange: !byProject,
+      viewAction: byProject ? const MuxInboxButton() : null,
       add: showsAddButton && (!empty || bar != null)
           ? (icon: Icons.add, label: 'Add Host', run: () => _addHost(context))
           : null,
@@ -4583,7 +4585,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 .where(
                   (session) =>
                       session.key.hostId == targetHostId &&
-                      session.isOpenMuxWindow,
+                      session.isMuxWindowCandidate,
                 )
                 .toList(growable: false);
           }()
@@ -4609,6 +4611,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       ref.watch(monetizationStateProvider),
     );
     final totalWindowCount = entries.length;
+    final monkeyMux = _badge.muxBackend == RemoteMuxBackend.monkeyMux;
+    final inboxView =
+        monkeyMux &&
+        (widget.windowsOnly || _expanded) &&
+        ref.watch(muxInboxViewProvider);
     final folders = acpWindowFolderLabels([
       if (_expanded || widget.windowsOnly)
         for (final entry in entries)
@@ -4621,8 +4628,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         if (entry.reason case final reason? when reason.tier <= 1) reason,
     ];
     if (widget.windowsOnly) {
-      // Never fold away a single row: its toggle would take the same space.
-      final folds = totalWindowCount > _foldedWindowCount + 1;
+      // Inbox partitions the whole workspace. A request beyond the normal
+      // preview limit must stay visible even while both groups are folded.
+      final folds = !inboxView && totalWindowCount > _foldedWindowCount + 1;
       final shown = folds && !_expanded
           ? entries.take(_foldedWindowCount).toList(growable: false)
           : entries;
@@ -4632,7 +4640,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _buildWindowList(theme, shown, folders, selectedChat),
+            _buildWindowList(
+              theme,
+              shown,
+              folders,
+              selectedChat,
+              inboxView: inboxView,
+            ),
             if (folds)
               _buildFoldToggle(
                 theme,
@@ -4680,6 +4694,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           ),
                         ),
                       ),
+                      if (_expanded && monkeyMux) const MuxInboxButton(),
                       if (alerts.isNotEmpty) ...[
                         const SizedBox(width: 6),
                         _AttentionCount(alerts),
@@ -4700,7 +4715,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           // Expanded window list.
           if (_expanded) ...[
             const SizedBox(height: 4),
-            _buildWindowList(theme, entries, folders, selectedChat),
+            _buildWindowList(
+              theme,
+              entries,
+              folders,
+              selectedChat,
+              inboxView: inboxView,
+            ),
 
             const SizedBox(height: 4),
             if (hasAgentSessionAccess) ...[
@@ -4968,33 +4989,52 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     ThemeData theme,
     List<ConnectionWindowEntry> entries,
     Map<AcpSessionKey, String> folders,
-    AcpSessionKey? selectedChat,
-  ) => WindowTitleViewer(
-    connectionId: widget.connectionId,
-    child: _attention.holdOrderWhileTouched(
-      child: Material(
-        type: MaterialType.transparency,
-        child: Column(
-          children: [
-            for (final (i, entry) in entries.indexed) ...[
-              if (i > 0 &&
-                  entries[i - 1].window?.isPinned == true &&
-                  entry.window != null &&
-                  !entry.window!.isPinned)
-                buildMuxPartitionDivider(theme),
-              _buildWindowRow(
-                entry,
-                folders[entry.session?.key],
-                selected: entry.session != null
-                    ? entry.session!.key == selectedChat
-                    : isMuxWindowSelectedHere(entry.window!, selectedChat),
-              ),
+    AcpSessionKey? selectedChat, {
+    required bool inboxView,
+  }) {
+    final inbox = MuxInbox<ConnectionWindowEntry>(enabled: inboxView);
+    bool isSelected(ConnectionWindowEntry entry) => entry.session != null
+        ? entry.session!.key == selectedChat
+        : isMuxWindowSelectedHere(entry.window!, selectedChat);
+    Widget row(ConnectionWindowEntry entry) => _buildWindowRow(
+      entry,
+      folders[entry.session?.key],
+      selected: isSelected(entry),
+    );
+    final visible = [
+      for (final entry in entries)
+        if (inbox.keep(
+          entry,
+          window: entry.window,
+          session: entry.session,
+          bridge: entry.bridge,
+          reason: entry.reason,
+          selected: isSelected(entry),
+        ))
+          entry,
+    ];
+    return WindowTitleViewer(
+      connectionId: widget.connectionId,
+      child: _attention.holdOrderWhileTouched(
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            children: [
+              for (final (i, entry) in visible.indexed) ...[
+                if (i > 0 &&
+                    visible[i - 1].window?.isPinned == true &&
+                    entry.window != null &&
+                    !entry.window!.isPinned)
+                  buildMuxPartitionDivider(theme),
+                row(entry),
+              ],
+              ...inbox.sections(row),
             ],
-          ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _buildFoldToggle(
     ThemeData theme,
@@ -5596,7 +5636,15 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       key: ValueKey(entry.identity),
       inBar: true,
       presentation: presentation,
-      connectionStatus: ConnectionWindowStatusChip(entry: entry),
+      connectionStatus:
+          muxTaskBadge(
+            context,
+            window,
+            session,
+            reason: entry.reason,
+            bridge: entry.bridge,
+          ) ??
+          ConnectionWindowStatusChip(entry: entry),
       canEditLayout: canEdit,
       onTogglePin: canEdit ? () => unawaited(_togglePin(window, owner)) : null,
       onOpenLinkedArtifacts: presentation.linkedArtifacts.isNotEmpty
