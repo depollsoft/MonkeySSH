@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
-import 'package:highlight/highlight.dart' show highlight;
 
 import 'highlight_nodes.dart';
 
@@ -129,9 +128,8 @@ class SyntaxHighlightController extends TextEditingController {
     }
 
     try {
-      final result = highlight.parse(source, language: resolvedLanguage);
-      final nodes = result.nodes;
-      if (nodes == null || nodes.isEmpty) {
+      final nodes = parseHighlightNodes(source, language: resolvedLanguage);
+      if (nodes == null) {
         return super.buildTextSpan(
           context: context,
           style: style,
