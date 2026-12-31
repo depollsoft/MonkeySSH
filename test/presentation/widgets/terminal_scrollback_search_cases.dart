@@ -140,6 +140,102 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
         expect(search.currentMatchRow, 12);
       });
 
+      test('reuses only unchanged single rows when refining a query', () async {
+        final terminal = Terminal()
+          ..resize(20, 4)
+          ..write('猫 abc abc\r\nabc');
+        final search = _search(terminal)..setQuery('ab');
+        addTearDown(search.dispose);
+        await _settle(search);
+        final first = search.matches.first.line;
+        final last = search.matches.last.line;
+
+        search.setQuery('abc');
+        await _settle(search);
+        expect(search.matches.first.line, same(first));
+        expect(search.matches.last.line, same(last));
+
+        terminal.write('\r\x1b[2Knew abc');
+        await _settle(search);
+        expect(search.matches.first.line, same(first));
+        expect(search.matches.last.line, isNot(same(last)));
+        expect(search.matches.map((m) => (m.startRow.index, m.start, m.end)), [
+          (0, 2, 5),
+          (0, 6, 9),
+          (1, 4, 7),
+        ]);
+
+        search.setQuery('');
+        await _settle(search);
+        search.setQuery('abc');
+        await _settle(search);
+        expect(search.matches.first.line, isNot(same(first)));
+      });
+
+      test('a row that gains a continuation is searched as a whole', () async {
+        final terminal = Terminal()
+          ..resize(8, 4)
+          ..write('12345abc');
+        final search = _search(terminal)..setQuery('abc');
+        addTearDown(search.dispose);
+        await _settle(search);
+        final first = search.matches.single.line;
+
+        terminal.write('def');
+        search.setQuery('abcdef');
+        await _settle(search);
+        expect(search.matches.single.line, isNot(same(first)));
+        expect(search.matches.single.line.text, '12345abcdef');
+        expect(search.hitsForRow(terminal.buffer.lines[1]), [
+          (startColumn: 0, endColumn: 3, isCurrent: true),
+        ]);
+      });
+
+      test(
+        'a superseded read cannot replace results from a new terminal',
+        () async {
+          final terminal = Terminal()
+            ..resize(16, 4)
+            ..write('old needle\r\n' * 40);
+          final search = TerminalScrollbackSearchController(
+            terminal: terminal,
+            typingDebounce: Duration.zero,
+            sliceBudget: Duration.zero,
+          );
+          addTearDown(search.dispose);
+          search.setQuery('needle');
+          await Future<void>.delayed(Duration.zero);
+          expect(search.status, TerminalSearchStatus.searching);
+          search.terminal = Terminal()
+            ..resize(16, 4)
+            ..write('needle new\r\nnew needle');
+          await _settle(search);
+          expect(
+            search.matches.map((m) => (m.startRow.index, m.start, m.end)),
+            [(0, 0, 6), (1, 4, 10)],
+          );
+        },
+      );
+
+      test(
+        'uncached wide rows still find grapheme and wide glyph spans',
+        () async {
+          final terminal = Terminal()
+            ..resize(300, 4)
+            ..write('猫e\u0301🙂abc');
+          final search = _search(terminal)..setQuery('abc');
+          addTearDown(search.dispose);
+          await _settle(search);
+          final first = search.matches.single.line;
+          search.setQuery('e\u0301🙂a');
+          await _settle(search);
+          expect(search.matches.single.line, isNot(same(first)));
+          expect(search.hitsForRow(terminal.buffer.lines[0]), [
+            (startColumn: 2, endColumn: 6, isCurrent: true),
+          ]);
+        },
+      );
+
       test('evicted rows stop painting and leave the results', () async {
         final terminal = Terminal(maxLines: 32)
           ..resize(20, 4)

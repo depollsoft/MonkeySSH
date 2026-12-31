@@ -139,16 +139,26 @@ final class TerminalWorkSlicer {
 
   final Stopwatch _stopwatch;
 
-  /// Yields if this slice has used its budget. Returns false when
-  /// [isCancelled] reports that the caller should stop.
-  Future<bool> maybeYield(bool Function() isCancelled) async {
-    if (_stopwatch.elapsed < budget) {
-      return !isCancelled();
-    }
+  /// Check synchronously so short rows do not each schedule a microtask.
+  bool get shouldYield => _stopwatch.elapsed >= budget;
+
+  /// Gives the event loop a turn and starts another slice.
+  Future<void> yieldNow() async {
     await Future<void>.delayed(Duration.zero);
     _stopwatch.reset();
-    return !isCancelled();
   }
+}
+
+/// A Find session's last reading of the buffer. Only standalone rows can be
+/// reused by their revision alone. The surrounding wrap flags can change
+/// without editing a row, so every read still groups wrapped rows anew.
+final class TerminalTextLineCache {
+  // Bound additional storage for unusually tall or wide terminals. The usual
+  // scrollback holds 10,000 rows, with fewer than 256 code units per row.
+  static const _maxRows = 10000;
+  static const _maxLength = 256;
+
+  Map<BufferLine, (int, TerminalTextLine)> _rows = Map.identity();
 }
 
 bool _neverCancelled() => false;
@@ -164,6 +174,7 @@ bool _neverCancelled() => false;
 /// [isCancelled] reports true between slices.
 Future<List<TerminalTextLine>?> readTerminalTextLines(
   Buffer buffer, {
+  TerminalTextLineCache? cache,
   bool Function() isCancelled = _neverCancelled,
   Duration sliceBudget = kTerminalTextSliceBudget,
 }) async {
@@ -180,34 +191,48 @@ Future<List<TerminalTextLine>?> readTerminalTextLines(
   );
   final slicer = TerminalWorkSlicer(budget: sliceBudget);
   final lines = <TerminalTextLine>[];
+  final next = cache == null
+      ? null
+      : Map<BufferLine, (int, TerminalTextLine)>.identity();
   final out = StringBuffer();
   var index = 0;
   while (index < lineCount) {
-    if (!await slicer.maybeYield(isCancelled)) {
-      return null;
-    }
+    if (slicer.shouldYield) await slicer.yieldNow();
+    if (isCancelled()) return null;
     var end = index + 1;
     while (end < lineCount && wrapped[end]) {
       end++;
     }
     if (end == index + 1) {
       final row = rows[index];
-      out.clear();
-      _writeRowText(row, out, null);
-      lines.add(
-        TerminalTextLine(
+      final prior = cache?._rows[row];
+      if (prior != null && next != null && prior.$1 == row.revision) {
+        lines.add(prior.$2);
+        if (next.length < TerminalTextLineCache._maxRows) next[row] = prior;
+      } else {
+        out.clear();
+        _writeRowText(row, out, null);
+        final line = TerminalTextLine(
           rows: <BufferLine>[row],
           rowStarts: const <int>[0],
           text: out.toString(),
-        ),
-      );
+        );
+        lines.add(line);
+        if (next != null &&
+            next.length < TerminalTextLineCache._maxRows &&
+            row.length <= TerminalTextLineCache._maxLength &&
+            line.text.length <= TerminalTextLineCache._maxLength) {
+          next[row] = (row.revision, line);
+        }
+      }
     } else {
       out.clear();
       final lineRows = rows.sublist(index, end);
       final rowStarts = List<int>.filled(lineRows.length, 0);
       for (var rowIndex = 0; rowIndex < lineRows.length; rowIndex++) {
-        if (rowIndex > 0 && !await slicer.maybeYield(isCancelled)) {
-          return null;
+        if (rowIndex > 0) {
+          if (slicer.shouldYield) await slicer.yieldNow();
+          if (isCancelled()) return null;
         }
         rowStarts[rowIndex] = out.length;
         _writeRowText(lineRows[rowIndex], out, null);
@@ -222,6 +247,7 @@ Future<List<TerminalTextLine>?> readTerminalTextLines(
     }
     index = end;
   }
+  if (cache != null) cache._rows = next!;
   return lines;
 }
 

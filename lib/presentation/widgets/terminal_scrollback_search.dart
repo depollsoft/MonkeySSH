@@ -186,6 +186,7 @@ class TerminalScrollbackSearchController extends ChangeNotifier
   final Duration sliceBudget;
 
   Terminal _terminal;
+  TerminalTextLineCache? _lineCache;
   bool _wasUsingAltBuffer;
   bool _disposed = false;
 
@@ -252,6 +253,7 @@ class TerminalScrollbackSearchController extends ChangeNotifier
       return;
     }
     _paused = value;
+    if (value) _lineCache = null;
     if (!value && _changedWhilePaused) {
       _changedWhilePaused = false;
       _handleTerminalChanged(force: true);
@@ -482,6 +484,7 @@ class TerminalScrollbackSearchController extends ChangeNotifier
   // error stays until the user changes the query; listeners still hear of
   // the new screen, a turn later because this can run during a build.
   void _restartForNewBuffer() {
+    _lineCache = null;
     if (!_holdsError) {
       _scheduleSearch(Duration.zero, reveal: false);
       return;
@@ -566,6 +569,7 @@ class TerminalScrollbackSearchController extends ChangeNotifier
       final usingAltBuffer = _terminal.isUsingAltBuffer;
       final lines = await readTerminalTextLines(
         _terminal.buffer,
+        cache: _paused ? null : _lineCache ??= TerminalTextLineCache(),
         isCancelled: isStale,
         sliceBudget: sliceBudget,
       );
@@ -675,6 +679,7 @@ class TerminalScrollbackSearchController extends ChangeNotifier
     _capped = capped;
     _rowHits = rowHits;
     _status = status;
+    if (status != TerminalSearchStatus.ready) _lineCache = null;
     if (reveal) {
       _revealPending = false;
     }
@@ -789,6 +794,7 @@ class TerminalScrollbackSearchController extends ChangeNotifier
   @override
   void dispose() {
     _disposed = true;
+    _lineCache = null;
     _cancelInFlight();
     _debounceTimer?.cancel();
     _refreshTimer?.cancel();
