@@ -119,6 +119,34 @@ func TestPushAfterOpeningAChatGoesByTheTimeOfTheEvent(t *testing.T) {
 	}
 }
 
+func TestPushHeldAlertTracksEachRecipientsUnseenCategories(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		events []string
+		want   string
+	}{
+		{"bell already seen", []string{pushEventBell}, "2"},
+		{"notice still wanted", []string{pushEventBell, pushEventNotice}, "1,2"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPushHeldTest(t, false)
+			h.registerEvents(t, h.phone, &test.events)
+			h.registerEvents(t, newPushTestDevice(t, 2), &[]string{pushEventNotice})
+			h.holdAlert("@1", pushAlertBell)
+			h.clock.Advance(50 * time.Millisecond)
+			h.presenceReport(t, h.phone, h.phone.id, pushControlRequest{Foreground: true, pushNativeChat: pushHeldOtherChat})
+			h.clock.Advance(50 * time.Millisecond)
+			h.holdAlert("@1", pushAlertNotice)
+			h.clock.Advance(pushAlertHold)
+			h.releaseHeld()
+			h.after(5 * time.Minute)
+			if got := h.ticketsSent(); got != test.want {
+				t.Fatalf("tickets sent = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 // The terminal of a chat's window does not show the chat.
 func TestPushAfterOpeningAnotherChatTellsOfTheOne(t *testing.T) {
 	h := newPushHeldTest(t, true)

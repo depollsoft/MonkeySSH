@@ -547,13 +547,45 @@ type pushClosedWindowInfo struct {
 	at       time.Time
 }
 
+// A newer notice must not revive a bell that its recipient already saw.
+// Aliases of the same device can subscribe to different categories.
+type pushAlertTarget struct {
+	alias    pushAlias
+	category pushAlertCategories
+}
+
 // pushHeldAlert is a window alert waiting out pushAlertHold.
 type pushHeldAlert struct {
-	eligible   pushEligibility
+	latest     map[pushAlertTarget]time.Time
 	windowID   string
 	categories pushAlertCategories
 	at         time.Time // start of the hold, after dequeue
 	eventAt    time.Time // most recent alert in the group, before enqueue
+}
+
+func (held *pushHeldAlert) include(eligible pushEligibility, categories pushAlertCategories, at time.Time) {
+	held.categories |= categories
+	if at.After(held.eventAt) {
+		held.eventAt = at
+	}
+	for alias, wanted := range eligible {
+		for _, category := range [...]pushAlertCategories{pushAlertBell, pushAlertNotice} {
+			target := pushAlertTarget{alias, category}
+			if wanted&category != 0 && at.After(held.latest[target]) {
+				held.latest[target] = at
+			}
+		}
+	}
+}
+
+func (held *pushHeldAlert) unseenLocked(n *pushNotifier) pushEligibility {
+	eligible := make(pushEligibility)
+	for target, at := range held.latest {
+		if !n.coveredSinceLocked(target.alias.deviceID, held.windowID, at) {
+			eligible[target.alias] |= target.category
+		}
+	}
+	return eligible
 }
 
 // pushNotifier holds a server's push state. Its mutex is never held while the
@@ -1656,24 +1688,20 @@ func (s *muxServer) deliverPushAlertEvent(event pushAlertEvent) {
 	}
 	for index, held := range notifier.held {
 		if held.windowID == event.windowID {
-			held.eligible.include(eligible)
-			notifier.held[index].categories |= event.categories
-			if event.at.After(held.eventAt) {
-				notifier.held[index].eventAt = event.at
-			}
+			notifier.held[index].include(eligible, event.categories, event.at)
 			return
 		}
 	}
 	if len(notifier.held) >= pushEventQueueSize {
 		notifier.held = notifier.held[1:]
 	}
-	notifier.held = append(notifier.held, pushHeldAlert{
-		eligible:   eligible,
-		windowID:   event.windowID,
-		categories: event.categories,
-		at:         notifier.now(),
-		eventAt:    event.at,
-	})
+	held := pushHeldAlert{
+		latest:   make(map[pushAlertTarget]time.Time),
+		windowID: event.windowID,
+		at:       notifier.now(),
+	}
+	held.include(eligible, event.categories, event.at)
+	notifier.held = append(notifier.held, held)
 }
 
 // releaseHeldPushAlerts pushes the held alerts whose hold has passed, and
@@ -1720,7 +1748,12 @@ func (s *muxServer) releaseHeldPushAlertsAt(all bool) time.Duration {
 	}
 	notifier.mu.Unlock()
 	for _, held := range due {
-		s.raiseEligiblePush(held.windowID, pushKindAlert, pushNativeChat{}, held.categories, held.eventAt, held.eligible)
+		notifier.mu.Lock()
+		eligible := held.unseenLocked(notifier)
+		notifier.mu.Unlock()
+		if len(eligible) > 0 {
+			s.raiseEligiblePush(held.windowID, pushKindAlert, pushNativeChat{}, held.categories, held.eventAt, eligible)
+		}
 		if counted {
 			notifier.inflight.Done()
 		}
