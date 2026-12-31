@@ -102,6 +102,8 @@ void registerDomainServicesAcpPhotoCopiesTests() {
       // Panoramas.
       expect(acpPhotoSize(9000, 3000), (width: 3375, height: 1125));
       expect(acpPhotoSize(16382, 3784), (width: 4096, height: 946));
+      // Rounded to an eighth, this one would be too low.
+      expect(acpPhotoSize(10240, 2250), isNull);
       // A page scrolled into one picture.
       expect(acpPhotoSize(1080, 12000), isNull);
     });

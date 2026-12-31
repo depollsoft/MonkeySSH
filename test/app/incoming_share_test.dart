@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -160,6 +161,42 @@ void main() {
         expect(composer.appendShare('', tiny), isTrue);
         expect(composer.appendShare('caption', tiny), isFalse);
         expect(composer.text, 'draft');
+      },
+    );
+
+    test(
+      'a photo counts in full for an agent that takes no pictures',
+      () async {
+        final photo = AcpMemoryAttachmentCandidate(
+          name: 'a.jpg',
+          bytes: Uint8List(400000)
+            ..setAll(0, img.encodeJpg(img.Image(width: 700, height: 700))),
+        );
+        for (final (limits, problem) in const [
+          (AcpAttachmentLimits(maxTotalBytes: 400001), 'make room'),
+          (AcpAttachmentLimits(maxEmbeddedBytes: 300000), 'too large'),
+        ]) {
+          final manager = FakeAcpSessionManager();
+          addTearDown(manager.dispose);
+          final composer = AcpComposerController(
+            manager: manager,
+            sessionKey: fakeAcpKey(),
+            initialSession: fakeAcpSession(
+              capabilities: const AcpAgentCapabilities(
+                prompt: AcpPromptCapabilities(embeddedContext: true),
+              ),
+            ),
+            preparationService: AcpAttachmentPreparationService(limits: limits),
+          )..addAttachment(photo, photo: true);
+          addTearDown(composer.dispose);
+          await AcpPhotoCopies.workOn(photo);
+          expect(composer.attachments.single.sent, isNot(same(photo)));
+          final file = AcpMemoryAttachmentCandidate(
+            name: 'a.bin',
+            bytes: Uint8List(2),
+          );
+          expect(composer.sharedDraftProblem(file), contains(problem));
+        }
       },
     );
 

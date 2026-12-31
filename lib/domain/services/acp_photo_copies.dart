@@ -56,10 +56,10 @@ abstract final class AcpPhotoCopies {
   final short = math.min(width, height);
   var scale = math.max(2576 / long, math.min(1288 / short, 4096 / long));
   if (scale >= 1) return (width: width, height: height);
-  if (short * scale < 900) return null;
   // JPEG decodes to eighths of its size without scaling. Take the eighth the
   // engine picks rather than let it enlarge the picture again.
   scale = math.min(scale, math.max(1, (scale * 8).round()) / 8);
+  if (short * scale < 900) return null;
   return (width: (width * scale).round(), height: (height * scale).round());
 }
 
@@ -112,8 +112,12 @@ Future<AcpMemoryAttachmentCandidate?> _smallerCopy(
         : acpPhotoSize(picture.width, picture.height);
     if (target == null) return null;
     (:width, :height) = target;
-    // A photo of its final size is worth the work only at a high quality.
-    if (!isBitmap && width == picture.width && size * 2 <= width * height) {
+    // A photo of its final size is worth the work only at a high quality, or
+    // if agents cannot read it.
+    if (!isBitmap &&
+        !isHeic &&
+        width == picture.width &&
+        size * 2 <= width * height) {
       return null;
     }
     final codec = await picture.instantiateCodec(

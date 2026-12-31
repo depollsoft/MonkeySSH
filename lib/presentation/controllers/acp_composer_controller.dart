@@ -823,10 +823,13 @@ class AcpComposerController extends ChangeNotifier {
         _clientCommandForDraft(_text) != null) {
       return 'Finish the current command first.';
     }
+    // An agent that takes no pictures gets a photo as it is, as a file.
+    AcpAttachmentCandidate sent(AcpComposerAttachment item) =>
+        promptCapabilities.image ? item.sent : item.candidate;
     if (file != null) {
       final used = _attachments.fold<int>(
         0,
-        (sum, item) => sum + (item.sent.sizeBytes ?? 0),
+        (sum, item) => sum + (sent(item).sizeBytes ?? 0),
       );
       if (!canAddAttachment ||
           file.bytes.length > limits.maxFileBytes ||
@@ -844,7 +847,7 @@ class AcpComposerController extends ChangeNotifier {
         'This draft would be too large to send. Shorten it or remove an attachment.';
     if (remaining < 0) return tooLarge;
     for (final (candidate, fallback) in [
-      for (final item in _attachments) (item.sent, item.fallback),
+      for (final item in _attachments) (sent(item), item.fallback),
       if (file != null) (file, AcpAttachmentFallback.reject),
     ]) {
       try {
