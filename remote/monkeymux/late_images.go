@@ -146,10 +146,12 @@ func redrawWithoutImages(redraw []byte, images []string) (text []byte, ok bool) 
 			return nil, false
 		}
 		keys := parseKittyControl(control)
+		quiet, _ := kittyNumber(keys["q"])
 		switch action := cmp.Or(keys["a"], "t"); {
 		case more:
-			// The next part of an image's data. Any other command abandons it.
-			if !kittyBareContinuation(keys) {
+			// The next part of an image's data, which may end the quiet. Any
+			// other command abandons it.
+			if !kittyBareContinuation(keys) || keys["q"] != "" && quiet <= 0 {
 				return nil, false
 			}
 		case action == "d":
@@ -159,7 +161,7 @@ func redrawWithoutImages(redraw []byte, images []string) (text []byte, ok bool) 
 		case action != "t" && action != "T" && action != "p",
 			!slices.Contains(images, kittyIDValue(keys["i"])),
 			keys["P"] != "",
-			cmp.Or(keys["q"], "0") == "0",
+			quiet <= 0,
 			action != "t" && keys["C"] != "1" && keys["U"] != "1":
 			return nil, false
 		}
@@ -173,7 +175,8 @@ func redrawWithoutImages(redraw []byte, images []string) (text []byte, ok bool) 
 // images where a client has them that applied redraw to frame, the text of the
 // screen before it. It has not when redraw scrolled an image off the screen: the
 // client crops that one, or keeps it in its scrollback. Nor has it when the size
-// changed in between, unless redraw painted over all that this moved.
+// changed in between, unless redraw painted over all that this moved. The
+// cursor goes to where s has it once the images are placed.
 func (s *terminalScreen) placesImagesAfterRedraw(before *terminalScreen, frame, redraw []byte) bool {
 	if s.kittyScrolledOff != before.kittyScrolledOff {
 		return false
@@ -184,8 +187,7 @@ func (s *terminalScreen) placesImagesAfterRedraw(before *terminalScreen, frame, 
 	client := newTerminalScreen(s.width, s.height)
 	client.Write(frame)
 	client.Write(redraw)
-	want, got := s.grid(), client.grid()
-	return got.cursorRow == want.cursorRow && got.cursorCol == want.cursorCol && vtRowsEqual(got.rows, want.rows)
+	return vtRowsEqual(client.grid().rows, s.grid().rows)
 }
 
 // foregroundReplayPartsLocked returns what a window whose program redraws it
@@ -246,17 +248,16 @@ func (images attachImages) before(redraw map[string]struct{}) []byte {
 	return append(out, images.placements...)
 }
 
-// outside returns the images that frame does not send, to send before it, but
-// for those that the program has deleted since. The kept placements are in the
-// frame.
-func (images attachImages) outside(frame windowFrame, retained map[string]uint32) []byte {
-	var out []byte
-	for _, image := range images.images {
-		if _, ok := retained[image.id]; ok && !slices.Contains(frame.imageIDs, image.id) {
-			out = image.appendTo(out)
-		}
-	}
-	return out
+// heldImagesOutsideLocked returns the held images that frame does not send, to
+// send before it, as they are now: the program may have deleted or replaced
+// some since. The kept placements are in the frame.
+func (w *muxWindow) heldImagesOutsideLocked(held attachImages, frame windowFrame) []byte {
+	ids := slices.DeleteFunc(replayImageIDs(held.images), func(id string) bool {
+		return slices.Contains(frame.imageIDs, id)
+	})
+	return appendReplayImages(nil, w.kittyReplayImagesOntoLocked(
+		ids, 0, maxKittyImageRepairBytes, w.alternateScreenModeActiveLocked(),
+	))
 }
 
 // attachReplayLocked returns the replay of window, the active one, for a

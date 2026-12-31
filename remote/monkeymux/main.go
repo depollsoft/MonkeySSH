@@ -13085,7 +13085,7 @@ func (s *muxServer) resumePausedAttachForwarding(
 			if len(frame.text) > 0 {
 				// The frame has no room for all of them when the program has
 				// sent or placed too many others since.
-				missingImages[client] = held.outside(frame, window.kittyImageToken)
+				missingImages[client] = window.heldImagesOutsideLocked(held, frame)
 				continue
 			}
 			// The program painted the screen again itself, and what it places
