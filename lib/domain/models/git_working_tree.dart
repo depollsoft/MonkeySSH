@@ -1,14 +1,31 @@
 import 'package:equatable/equatable.dart';
 import 'package:flutter/foundation.dart';
 
-/// Which side of git's index a working tree change sits on.
+/// Which comparison scope the changes sheet displays.
+enum GitChangesScope {
+  /// All changes relative to the base branch's merge-base (committed +
+  /// uncommitted edits, plus untracked files).
+  baseBranch,
+
+  /// Uncommitted working tree changes only (conflicts, staged, unstaged,
+  /// untracked).
+  uncommitted,
+}
+
+/// Which side of git's index (or base-branch diff) a change sits on.
 ///
-/// A path can appear in more than one group: a file with staged edits and
-/// further unstaged edits is listed once as [staged] and once as [unstaged],
-/// each with its own counts and diff, exactly as git models it.
+/// In uncommitted view, a path can appear in more than one group: a file with
+/// staged edits and further unstaged edits is listed once as [staged] and once
+/// as [unstaged], each with its own counts and diff, exactly as git models it.
+/// In base-branch view, tracked changes relative to the merge-base appear once
+/// in [branch].
 enum GitChangeGroup {
   /// Unmerged paths left by a merge, rebase, or cherry-pick.
   conflicted,
+
+  /// Tracked changes relative to the base branch's merge-base (committed and
+  /// uncommitted combined).
+  branch,
 
   /// Changes recorded in the index (HEAD vs index).
   staged,
@@ -167,7 +184,22 @@ enum GitWorkingTreeState {
   failed,
 }
 
-/// A read of a working tree's status at one moment.
+/// Why a base-branch comparison could not be computed even though the
+/// repository's uncommitted status succeeded.
+enum GitBaseComparisonError {
+  /// The requested base ref did not resolve to a commit.
+  refNotFound,
+
+  /// `HEAD` shares no common ancestor with the base commit (unrelated
+  /// histories or an unborn branch).
+  noCommonHistory,
+
+  /// `git diff` against the merge-base exited with a non-zero status.
+  diffFailed,
+}
+
+/// A read of a working tree's status (and optional base-branch comparison) at
+/// one moment.
 @immutable
 class GitWorkingTreeSnapshot {
   /// Creates a snapshot.
@@ -180,7 +212,16 @@ class GitWorkingTreeSnapshot {
     this.detached = false,
     this.truncated = false,
     this.exitCode,
-  }) : files = List<GitChangedFile>.unmodifiable(files);
+    this.baseBranch,
+    this.baseMergeBase,
+    List<String> baseBranchCandidates = const <String>[],
+    List<GitChangedFile> baseFiles = const <GitChangedFile>[],
+    this.baseTruncated = false,
+    this.baseError,
+    this.baseExitCode,
+  }) : files = List<GitChangedFile>.unmodifiable(files),
+       baseBranchCandidates = List<String>.unmodifiable(baseBranchCandidates),
+       baseFiles = List<GitChangedFile>.unmodifiable(baseFiles);
 
   /// What the read found.
   final GitWorkingTreeState state;
@@ -188,7 +229,7 @@ class GitWorkingTreeSnapshot {
   /// When the read finished.
   final DateTime refreshedAt;
 
-  /// Changed paths, grouped and sorted.
+  /// Uncommitted changed paths, grouped and sorted.
   final List<GitChangedFile> files;
 
   /// Absolute repository root on the host.
@@ -200,15 +241,51 @@ class GitWorkingTreeSnapshot {
   /// Whether HEAD is detached.
   final bool detached;
 
-  /// Whether output was cut off, so [files] may be incomplete.
+  /// Whether uncommitted status output was cut off, so [files] may be
+  /// incomplete.
   final bool truncated;
 
   /// Exit status of `git status` when [state] is [GitWorkingTreeState.failed].
   final int? exitCode;
 
-  /// Files in [group], in display order.
+  /// Base branch ref used for [baseFiles] (such as `origin/main` or
+  /// `release-2.0`), or null when no base branch could be resolved.
+  final String? baseBranch;
+
+  /// Hex commit OID of `git merge-base <baseBranch> HEAD`, or null when no
+  /// common ancestor exists (for example an unborn branch or unrelated
+  /// histories).
+  final String? baseMergeBase;
+
+  /// Candidate refs the user can pick as the base branch.
+  final List<String> baseBranchCandidates;
+
+  /// Changed paths relative to [baseMergeBase] (conflicts, tracked changes vs
+  /// merge-base, and untracked files), grouped and sorted.
+  final List<GitChangedFile> baseFiles;
+
+  /// Whether the base-branch diff output was cut off, so [baseFiles] may be
+  /// incomplete.
+  final bool baseTruncated;
+
+  /// Why the base-branch comparison failed, when [state] is
+  /// [GitWorkingTreeState.ready] and uncommitted status is still usable.
+  final GitBaseComparisonError? baseError;
+
+  /// Exit status of `git diff` against the merge-base when [baseError] is
+  /// [GitBaseComparisonError.diffFailed].
+  final int? baseExitCode;
+
+  /// Whether this snapshot has a resolved base branch name.
+  bool get hasBaseBranch => baseBranch != null && baseBranch!.trim().isNotEmpty;
+
+  /// Uncommitted files in [group], in display order.
   List<GitChangedFile> filesIn(GitChangeGroup group) =>
       files.where((file) => file.group == group).toList(growable: false);
+
+  /// Base-branch files in [group], in display order.
+  List<GitChangedFile> baseFilesIn(GitChangeGroup group) =>
+      baseFiles.where((file) => file.group == group).toList(growable: false);
 }
 
 /// One `@@` hunk of a unified diff.

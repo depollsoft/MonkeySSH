@@ -369,6 +369,13 @@ A card groups related work on Raised Slate or white with a 1px outline,
 - **Panel headers** pair a lowercase mono title and cursor with search and
   creation tools. Reduce secondary actions to icons or overflow as space
   narrows. Keep search and manual ordering in separate modes.
+- **Panel views** sit side by side in the header as 20px titles. The current one
+  carries the cursor. Hosts offers `hosts` and `projects` once a host has a
+  project besides its default one, which the project view leaves out. The view
+  nests project, host and window on one spine, with pinned projects first, then
+  open ones. A project header is a 48px row that collapses the project. While
+  collapsed it names the only host and counts the windows that wait. A search
+  shows every match and hides the chevron. Collapsing never moves the header.
 - **Connections** keeps the host and endpoint visible while its windows scroll.
   A hairline joins the preview and window list to that connection. Show each
   MonkeyMux workspace under its newest confirmed attachment on that host.

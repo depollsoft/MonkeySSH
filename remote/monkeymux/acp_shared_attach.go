@@ -916,6 +916,12 @@ func (b *acpBridge) inFlightSessionRefsLocked() []string {
 	for session := range b.push.activeTurns {
 		sessions[session] = struct{}{}
 	}
+	return acpStatusSessionRefs(sessions)
+}
+
+// acpStatusSessionRefs names sessions for a status, or nothing when they are
+// too many to list.
+func acpStatusSessionRefs(sessions map[string]struct{}) []string {
 	if len(sessions) > acpInFlightSessionRefsMax {
 		return nil
 	}

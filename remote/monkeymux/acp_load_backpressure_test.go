@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -237,5 +238,55 @@ func TestAcpHistoryLoadDoesNotHoldBackRequests(t *testing.T) {
 	case <-client.done:
 		t.Fatal("the client was detached")
 	default:
+	}
+}
+
+// A device that already shows the conversation gets only the number of what
+// is replayed for another, so a large update is nothing it has to make room for.
+func TestAcpHistoryLoadChargesADeviceOnlyWhatItIsSent(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		update   json.RawMessage
+		behind   int
+		detached int
+	}{
+		"the other device is behind": {stallTestUpdate(acpLoadQueueHighWaterBytes), 1, -1},
+		"the loading one is behind":  {stallTestUpdate(acpLoadQueueHighWaterBytes), 0, 0},
+		"an update both are sent": {
+			json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","text":"` +
+				strings.Repeat("x", acpLoadQueueHighWaterBytes) + `"}}}`), 1, 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bridge := newTestAcpBridge()
+			bridge.clientWriteTimeout = time.Minute
+			bridge.loadClientStall = 50 * time.Millisecond
+			loading, _ := newLoadBackpressureClient(t, bridge)
+			other, _ := newLoadBackpressureClient(t, bridge)
+			clients := []*acpBridgeClient{loading, other}
+			bridge.mu.Lock()
+			for _, client := range clients {
+				client.shared = true
+				client.queuedBytes.Store(0)
+			}
+			bridge.loadClients = map[string]string{"n:1": loading.identity()}
+			// A little of it waits, which the client is not reading.
+			clients[test.behind].queuedBytes.Store(1000)
+			bridge.mu.Unlock()
+
+			bridge.waitForLoadClients(test.update)
+			for i, client := range clients {
+				detached := false
+				select {
+				case <-client.done:
+					detached = true
+				default:
+				}
+				if detached != (i == test.detached) {
+					t.Errorf("client %d detached = %t, want %t", i, detached, i == test.detached)
+				}
+			}
+		})
 	}
 }
