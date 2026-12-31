@@ -90,8 +90,8 @@ class _AttachmentTile extends StatelessWidget {
     final failed = attachment.status == AcpComposerAttachmentStatus.failed;
     final uploading =
         attachment.status == AcpComposerAttachmentStatus.uploading;
-    final sizeLabel = attachment.candidate.sizeBytes != null
-        ? formatResourceSize(attachment.candidate.sizeBytes!)
+    final sizeLabel = attachment.sent.sizeBytes != null
+        ? formatResourceSize(attachment.sent.sizeBytes!)
         : null;
 
     return Semantics(
@@ -204,7 +204,7 @@ class _Thumbnail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final candidate = attachment.candidate;
+    final candidate = attachment.sent;
     Widget child;
     if (candidate is AcpMemoryAttachmentCandidate && attachment.isImage) {
       final cacheSize = (40 * MediaQuery.devicePixelRatioOf(context))

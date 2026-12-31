@@ -11,6 +11,7 @@ import 'package:uuid/uuid.dart';
 import '../models/acp_attachment.dart';
 import '../models/acp_content.dart';
 import '../models/acp_protocol.dart';
+import 'acp_photo_copies.dart';
 import 'diagnostics_log_service.dart';
 import 'remote_file_service.dart';
 
@@ -19,16 +20,18 @@ const _defaultMimeType = 'application/octet-stream';
 
 /// Mutable cancellation signal shared with attachment preparation.
 final class AcpAttachmentCancellationToken {
-  bool _isCancelled = false;
+  final _cancelled = Completer<void>();
 
   /// Whether cancellation was requested.
-  bool get isCancelled => _isCancelled;
+  bool get isCancelled => _cancelled.isCompleted;
 
   /// Requests cancellation.
-  void cancel() => _isCancelled = true;
+  void cancel() {
+    if (!isCancelled) _cancelled.complete();
+  }
 
   void _throwIfCancelled() {
-    if (_isCancelled) {
+    if (isCancelled) {
       throw const AcpAttachmentException(
         AcpAttachmentFailure.cancelled,
         'Attachment preparation was cancelled.',
@@ -287,6 +290,7 @@ final class AcpAttachmentPreparationService {
   const AcpAttachmentPreparationService({
     this.limits = const AcpAttachmentLimits(),
     this.diagnostics = const NoopDiagnosticsLogger(),
+    this.photoCopyWait = const Duration(seconds: 10),
   });
 
   /// Safety and resource limits.
@@ -294,6 +298,11 @@ final class AcpAttachmentPreparationService {
 
   /// Safe diagnostics sink.
   final DiagnosticsLogger diagnostics;
+
+  /// How long a prompt waits for the smaller copy of each photo before it
+  /// takes the original. An iPhone makes none while the app is in the
+  /// background.
+  final Duration photoCopyWait;
 
   // Memory candidates are immutable. Do not re-decode a multi-megabyte
   // text file on every composer keystroke while the user decides.
@@ -466,7 +475,7 @@ final class AcpAttachmentPreparationService {
               limits.effectiveMaxTotalEmbeddedBytes - embeddedWireBytes,
             );
             final prepared = await _prepareAttachment(
-              draft: item,
+              draft: await _withPhotoCopy(item, capabilities, cancellation),
               capabilities: capabilities,
               uploader: uploader,
               cancellation: cancellation,
@@ -508,6 +517,24 @@ final class AcpAttachmentPreparationService {
       );
       rethrow;
     }
+  }
+
+  /// [draft] with the smaller copy of its photo, if there is one. An agent
+  /// that takes no pictures gets the original, as a file.
+  Future<AcpAttachmentDraft> _withPhotoCopy(
+    AcpAttachmentDraft draft,
+    AcpPromptCapabilities capabilities,
+    AcpAttachmentCancellationToken cancellation,
+  ) async {
+    final work = AcpPhotoCopies.workOn(draft.candidate);
+    if (work == null || !capabilities.image) return draft;
+    await Future.any([work, cancellation._cancelled.future])
+        .timeout(photoCopyWait, onTimeout: () {});
+    cancellation._throwIfCancelled();
+    return AcpAttachmentDraft(
+      candidate: AcpPhotoCopies.current(draft.candidate),
+      fallback: draft.fallback,
+    );
   }
 
   Future<({AcpContentBlock block, int bytes, int embeddedWireBytes})>

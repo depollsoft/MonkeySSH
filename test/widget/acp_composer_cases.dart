@@ -18,6 +18,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/acp_attachment_service.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
+import 'package:monkeyssh/domain/services/acp_photo_copies.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
@@ -1296,6 +1297,13 @@ void registerWidgetAcpComposerTests() {
       expect(controller.attachments, hasLength(1));
       expect(controller.attachments.single.isImage, isTrue);
       expect(controller.attachments.single.name, 'Pasted image.png');
+
+      // Android's clipboard hands over the file itself, here a JPEG.
+      focusController.pasteImage(Uint8List.fromList(const [0xFF, 0xD8, 0xFF]));
+      final photo = controller.attachments.last.candidate;
+      expect((photo.name, photo.mimeType), ('Pasted image.jpg', 'image/jpeg'));
+      expect(AcpPhotoCopies.workOn(photo), isNotNull);
+      await tester.pump();
     });
 
     testWidgets('Android keyboard rich image becomes an attachment', (
@@ -1347,6 +1355,36 @@ void registerWidgetAcpComposerTests() {
       await tester.tap(findTooltip('Remove notes.txt'));
       await tester.pump();
       expect(controller.attachments, isEmpty);
+    });
+
+    testWidgets('makes photos smaller, but no files', (tester) async {
+      final controller = _makeController(_RecordingManager());
+      addTearDown(controller.dispose);
+      Future<List<AcpAttachmentCandidate>> pick(BuildContext _) async => [
+        AcpAttachmentCandidate.memory(name: 'a.jpg', bytes: Uint8List(3)),
+      ];
+      await _pump(
+        tester,
+        controller,
+        actions: AcpComposerAttachmentActions(
+          pickPhotos: pick,
+          pickFiles: pick,
+        ),
+      );
+      for (final source in ['Photo or video', 'Choose file']) {
+        await tester.tap(find.byIcon(Icons.add));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(source));
+        await tester.pumpAndSettle();
+      }
+
+      expect(
+        [
+          for (final attachment in controller.attachments)
+            AcpPhotoCopies.workOn(attachment.candidate) != null,
+        ],
+        [true, false],
+      );
     });
 
     testWidgets('a failing picker shows an attachment error', (tester) async {

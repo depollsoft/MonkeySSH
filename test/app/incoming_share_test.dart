@@ -6,6 +6,7 @@ import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/services/acp_attachment_service.dart';
+import 'package:monkeyssh/domain/services/acp_photo_copies.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/models/incoming_share.dart';
 
@@ -151,6 +152,7 @@ void main() {
         expect(composer.appendShare('caption', image), isFalse);
         expect(composer.text, 'draft');
         expect(composer.attachments.single.candidate, same(image));
+        expect(AcpPhotoCopies.workOn(image), isNotNull);
         final tiny = IncomingShare.decode({
           'name': 'a.png',
           'bytes': Uint8List(1),

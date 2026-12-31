@@ -371,6 +371,9 @@ the concurrency choice must not stop an already running session.
 - Ask Copilot to view a remote PNG larger than 512 KiB. Its preview should
   appear in the tool card without expanding it. Tap the preview to zoom,
   then expand the tool details and open the original file link.
+- Add a photo taken upright with **Photo or video**. After a moment the chip shows
+  the photo and a size below 1 MB, and the agent describes it the right way up.
+  Under **Choose file** the same photo keeps its size and its location data.
 - Try an unsupported or oversized attachment. The UI must reject it clearly
   without sending partial content.
 - Confirm image/resource bytes appear only in the intended session and are not

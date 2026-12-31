@@ -267,6 +267,7 @@ sealed class AcpSavedDraftAttachment {
           path: path,
           stamp: AcpDraftFileStamp(sizeBytes: size, modifiedMs: modified),
           mimeType: mime,
+          photo: json['photo'] == true,
           fallback: fallback,
           addedAt: addedAt,
         );
@@ -336,6 +337,7 @@ final class AcpSavedLocalFile extends AcpSavedDraftAttachment {
     required super.fallback,
     required super.addedAt,
     this.mimeType,
+    this.photo = false,
   });
 
   /// Storage tag.
@@ -350,6 +352,9 @@ final class AcpSavedLocalFile extends AcpSavedDraftAttachment {
   /// Picker-provided MIME type.
   final String? mimeType;
 
+  /// Whether a smaller copy is sent if this is a photo.
+  final bool photo;
+
   @override
   Map<String, Object?> toJson() => {
     ..._common(kind),
@@ -357,6 +362,7 @@ final class AcpSavedLocalFile extends AcpSavedDraftAttachment {
     'size': stamp.sizeBytes,
     'modified': stamp.modifiedMs,
     'mime': ?mimeType,
+    if (photo) 'photo': true,
   };
 }
 
