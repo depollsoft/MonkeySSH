@@ -1,0 +1,282 @@
+// ignore_for_file: public_member_api_docs
+
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_json.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
+import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
+import 'package:monkeyssh/presentation/widgets/acp_diff.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
+
+const _path = '/work/lib/file.dart';
+
+void _apply(AcpTimelineBuilder chat, AcpJsonMap update) =>
+    chat.apply(AcpSessionUpdate.fromJson(AcpJson.object(update)!));
+
+AcpTimelineBuilder _chat(
+  List<(String?, String)> edits, {
+  AcpJsonMap? rawInput,
+}) {
+  final chat = AcpTimelineBuilder(clock: () => DateTime(2026));
+  _apply(chat, {
+    'sessionUpdate': 'tool_call',
+    'toolCallId': 'edit',
+    'title': 'edit file.dart',
+    'kind': 'edit',
+    'status': 'completed',
+    'rawInput': ?rawInput,
+    'content': [
+      for (final (oldText, newText) in edits)
+        {'type': 'diff', 'path': _path, 'oldText': oldText, 'newText': newText},
+    ],
+  });
+  return chat;
+}
+
+p.AcpToolCall _card(AcpTimelineBuilder chat) => mapAcpSessionTimeline(
+  AcpSessionState(
+    key: AcpSessionKey.of(
+      hostId: 1,
+      providerId: 'pi',
+      bridgeId: 'bridge',
+      acpSessionId: 'session',
+    ),
+    providerLabel: 'Pi',
+    cwd: '/work',
+    status: AcpConnectionStatus.ready,
+    createdAt: DateTime(2026),
+    lastActivityAt: DateTime(2026),
+    timeline: chat.snapshot(),
+  ),
+).whereType<p.AcpToolCallEntry>().single.toolCall;
+
+p.AcpDiff _diff(String? oldText, String newText) =>
+    _card(_chat([(oldText, newText)])).diffs.single;
+
+Iterable<String> _starting(p.AcpDiff diff, String mark) =>
+    diff.unifiedDiff.split('\n').skip(2).where((line) => line.startsWith(mark));
+
+void main() {
+  setUp(() => FluttyTheme.debugUseSystemFonts = true);
+  tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+
+  final lines = [for (var line = 0; line < 9000; line++) 'line $line of it'];
+  final file = lines.join('\n');
+  String changed(Map<int, String> changes) =>
+      [for (final (index, line) in lines.indexed) changes[index] ?? line]
+          .join('\n');
+
+  test('shows a change past the limit with its place', () {
+    expect(file.length, greaterThan(kAcpMapperMaxDiffSourceChars));
+    final diff = _diff(file, changed({8990: 'other'}));
+    expect(diff.unifiedDiff.split('\n'), [
+      '--- a/$_path',
+      '+++ b/$_path',
+      '@@ -8988,7 +8988,7 @@',
+      ' line 8987 of it',
+      ' line 8988 of it',
+      ' line 8989 of it',
+      '-line 8990 of it',
+      '+other',
+      ' line 8991 of it',
+      ' line 8992 of it',
+      ' line 8993 of it',
+    ]);
+    expect(diff.fastLineCounts, (added: 1, removed: 1));
+  });
+
+  test('shows two changes far from each other', () {
+    final diff = _diff(file, changed({3: 'first', 8990: 'second'}));
+    expect('@@ -'.allMatches(diff.unifiedDiff), hasLength(2));
+    expect(_starting(diff, '+'), ['+first', '+second']);
+    expect(diff.unifiedDiff, isNot(contains(kAcpDiffCutNotice)));
+    expect(diff.fastLineCounts, (added: 2, removed: 2));
+  });
+
+  test('shows where a line longer than the limit differs', () {
+    // One of the cuts would be between the two halves of a character.
+    for (final start in ['😀' * 100000, 'a${'😀' * 100000}']) {
+      final diff = _diff('$start old end', '$start new end');
+      expect(
+        _starting(diff, '-').single,
+        allOf(startsWith('-…😀'), endsWith('😀 old end')),
+      );
+      expect(
+        _starting(diff, '+').single,
+        allOf(startsWith('+…😀'), endsWith('😀 new end')),
+      );
+      expect(diff.unifiedDiff, endsWith(kAcpDiffCutNotice));
+      expect(diff.fastLineCounts, (added: 1, removed: 1));
+    }
+  });
+
+  test('cuts a change that is too large itself, and says so', () {
+    const limit = kAcpMapperMaxDiffSourceChars;
+    for (final (name, old, now, added, removed) in [
+      ('all of it', file, file.toUpperCase(), 9000, 9000),
+      ('a new file', null, file, 9000, 0),
+      ('an emptied file', file, '', 0, 9000),
+      ('added lines', 'begin\nend', 'begin\n$file\nend', 9000, 0),
+      ('removed lines', 'begin\n$file\nend', 'begin\nend', 0, 9000),
+      ('one line added', 'end', '${'a' * 200000}\nend', 1, 0),
+    ]) {
+      final diff = _diff(old, now);
+      expect(diff.unifiedDiff, endsWith(kAcpDiffCutNotice), reason: name);
+      expect(diff.unifiedDiff.length, lessThan(2.2 * limit), reason: name);
+      expect(diff.fastLineCounts, (
+        added: added,
+        removed: removed,
+      ), reason: name);
+      for (final (mark, count) in [('+', added), ('-', removed)]) {
+        final shown = _starting(diff, mark);
+        expect(shown.isEmpty, count == 0, reason: name);
+        expect(shown.length, lessThanOrEqualTo(count), reason: name);
+        expect(shown.join().length, lessThan(1.1 * limit), reason: name);
+      }
+    }
+  });
+
+  test('says that a change is too large to compare or to keep', () {
+    const notice =
+        '--- a/$_path\n+++ b/$_path\n'
+        '$kAcpDiffLeftOutNotice';
+    final short = _diff('\n' * 300000, '${'\n' * 300000}a');
+    expect(short.unifiedDiff, notice);
+    expect(short.fastLineCounts, (added: 1, removed: 1));
+
+    final huge = file * 9;
+    final chat = _chat([(huge, '$huge!'), ('a\nb', 'a\nc'), (huge, '!$huge')]);
+    final entry = chat.snapshot().entries.whereType<AcpToolCallEntry>().single;
+    expect(entry.content.cast<AcpToolDiff>().map((diff) => diff.isLeftOut), [
+      true,
+      false,
+      true,
+    ]);
+    final record = jsonDecode(jsonEncode(chat.record()!.toJson()));
+    for (final view in [
+      chat,
+      acpTimelineBuilderFromRecord(AcpJson.object(record)!),
+    ]) {
+      final diffs = _card(view).diffs;
+      expect(diffs.map((diff) => diff.path), everyElement(_path));
+      expect(diffs.map((diff) => diff.unifiedDiff == notice), [
+        false,
+        true,
+        true,
+      ]);
+      expect(diffs.first.unifiedDiff, contains('+c'));
+    }
+  });
+
+  test('prefers what the agent was asked to do over that notice', () {
+    final huge = file * 9;
+    final card = _card(
+      _chat(
+        [(huge, '$huge!')],
+        rawInput: {
+          'path': _path,
+          'edits': [
+            {'oldText': 'before', 'newText': 'after'},
+          ],
+        },
+      ),
+    );
+    expect(card.diffs.single.unifiedDiff, contains('+after'));
+  });
+
+  test('gives up on many changes in a long file that repeats itself', () {
+    // Lines fit in many places here, and all of them are tried.
+    String text(int changed) => [
+      for (var line = 0; line < 100000; line++)
+        if (line % 2000 == changed) 'line $line' else line % 2,
+    ].join('\n');
+    final diff = _diff(text(0), text(1000));
+    expect(diff.fastLineCounts!.added, greaterThan(90000));
+    expect(diff.unifiedDiff, endsWith(kAcpDiffCutNotice));
+  });
+
+  testWidgets('a card can be opened to see that a change is too large', (
+    tester,
+  ) async {
+    for (final text in ['\n' * 300000, file * 9]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.dark.copyWith(
+            splashFactory: NoSplash.splashFactory,
+          ),
+          home: Scaffold(
+            body: AcpToolCallView(
+              key: ValueKey(text.length),
+              toolCall: _card(_chat([(text, '$text!')])),
+            ),
+          ),
+        ),
+      );
+      expect(find.text(kAcpDiffLeftOutNotice), findsNothing);
+      await tester.tap(find.byType(InkWell).first);
+      await tester.pumpAndSettle();
+      expect(find.text(kAcpDiffLeftOutNotice), findsOneWidget);
+    }
+  });
+
+  testWidgets('compares the files of an edit once', (tester) async {
+    final chat = _chat([
+      (file, changed({8990: 'other'})),
+    ]);
+    debugAcpDiffComparisons = 0;
+    Future<void> show({required bool open}) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.dark,
+          home: Scaffold(
+            body: ListView(
+              children: [
+                AcpToolCallView(
+                  key: ValueKey(open),
+                  toolCall: _card(chat),
+                  initiallyExpanded: open,
+                ),
+                const SizedBox(height: 5000),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    await show(open: false);
+    expect(find.textContaining('+1', findRichText: true), findsOneWidget);
+    expect(debugAcpDiffComparisons, 1);
+    await show(open: true);
+    expect(find.text('+other'), findsOneWidget);
+    expect(find.byType(AcpDiffView), findsOneWidget);
+    expect(debugAcpDiffComparisons, 2);
+
+    for (var update = 0; update < 5; update++) {
+      _apply(chat, {
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': 'Done. '},
+      });
+      await show(open: update.isEven);
+      await tester.drag(find.byType(ListView), const Offset(0, -2000));
+      await tester.pump();
+      await tester.drag(find.byType(ListView), const Offset(0, 2000));
+      await tester.pump();
+    }
+    _apply(chat, {
+      'sessionUpdate': 'tool_call_update',
+      'toolCallId': 'edit',
+      'status': 'completed',
+    });
+    await show(open: true);
+    expect(debugAcpDiffComparisons, 2);
+  });
+}

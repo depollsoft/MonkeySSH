@@ -5585,11 +5585,17 @@ class AcpTimelineBuilder {
             _toolContentRank(entry.content[b]);
         return rank != 0 ? rank : a - b;
       });
-    final keptContent = <int>{};
+    final keptContent = <int, AcpToolContent>{};
     for (final index in byCost) {
-      final bytes = _approximateToolContentBytes(entry.content[index]);
+      var item = entry.content[index];
+      if (item is AcpToolDiff &&
+          _approximateToolContentBytes(item) > remaining) {
+        // The user can be asked to allow it, and has to be told.
+        item = AcpToolDiff.leftOut(item.path);
+      }
+      final bytes = _approximateToolContentBytes(item);
       if (bytes > remaining) continue;
-      keptContent.add(index);
+      keptContent[index] = item;
       remaining -= bytes;
     }
     final locations = <AcpToolLocation>[];
@@ -5655,10 +5661,7 @@ class AcpTimelineBuilder {
       toolKind: entry.toolKind,
       status: entry.status,
       imageState: boundedImageState,
-      content: [
-        for (var i = 0; i < entry.content.length; i++)
-          if (keptContent.contains(i)) entry.content[i],
-      ],
+      content: [for (var i = 0; i < entry.content.length; i++) ?keptContent[i]],
       hasWholeContent: entry.hasWholeContent,
       locations: locations,
       rawInput: rawInput,
