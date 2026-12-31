@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.399"
+	monkeyMuxVersion                  = "0.1.400"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -11147,13 +11147,14 @@ func (w *muxWindow) setNativeAcpSessionIDLocked(sessionID string) bool {
 		w.nativeAcpPermissionPolicy = ""
 		w.linkedArtifacts = nil
 	} else if len(w.linkedArtifacts) > 0 {
-		// Restored windows can carry session-stamped artifacts before the bridge
-		// reports its first session ID. Retain unstamped or matching artifacts
-		// and discard ones stamped for a different conversation.
+		// Bind unstamped links (including handoffs) to the first session.
+		// A restored window can also carry links stamped for another chat,
+		// which must be discarded.
 		filtered := w.linkedArtifacts[:0]
 		for _, artifact := range w.linkedArtifacts {
 			stamped := strings.TrimSpace(artifact.SessionID)
 			if stamped == "" || stamped == sessionID {
+				artifact.SessionID = sessionID
 				filtered = append(filtered, artifact)
 			}
 		}

@@ -597,7 +597,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	// contend on session files or locks. Confirm outgoing bridge shutdown
 	// before retiring the outgoing window so a failed stop also leaves the
 	// existing window retryable and never orphans a running provider.
-	startBeforeStop := crossProvider && sessionID == "" && oldWindow != nil
+	freshHandoff := crossProvider && sessionID == "" && oldWindow != nil
 
 	var (
 		bridge             *acpBridge
@@ -612,7 +612,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		oldPty             muxPty
 	)
 
-	if startBeforeStop {
+	if freshHandoff {
 		startCtx, startCancel := context.WithTimeout(ctx, acpBridgeStartTimeout)
 		defer startCancel()
 		bridge, err = startAcpBridgeForReplace(
@@ -672,7 +672,12 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			hasOldWindow = true
 			oldOrder = s.windowOrderLocked(current)
 			oldPinned = current.pinned
-			if !crossProvider && strings.TrimSpace(current.nativeAcpSessionID) == sessionID {
+			switch {
+			case freshHandoff:
+				// Keep the conversation's links, but let the new provider's
+				// first session claim them. An explicit resume is a different chat.
+				oldLinkedArtifacts = rebindWindowLinkedArtifactsSession(current.linkedArtifacts, "")
+			case !crossProvider && strings.TrimSpace(current.nativeAcpSessionID) == sessionID:
 				oldLinkedArtifacts = copyWindowLinkedArtifacts(current.linkedArtifacts)
 			}
 			oldOrchestratorMcpDisable = current.orchestratorMcpDisabled
