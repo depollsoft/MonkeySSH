@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/src/algorithm/ssh_hostkey_type.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/ssh_hostkey.dart';
@@ -39,12 +40,20 @@ class OpenSSHCertificate {
   static const host = 2;
 
   /// Whether [type], a key or algorithm name, is a certificate's.
-  static bool isCertificate(String type) => type.endsWith(suffix);
+  static bool isCertificate(String type) =>
+      type == SSHMlDsa44Ed25519PublicKey.certificateType ||
+      type.endsWith(suffix);
+
+  /// Composite certificates use the new short suffix.
+  static String typeFor(String algorithm) =>
+      algorithm == SSHMlDsa44Ed25519PublicKey.type
+          ? SSHMlDsa44Ed25519PublicKey.certificateType
+          : '$algorithm$suffix';
 
   /// Reads the certificate in [blob].
   ///
   /// Throws [FormatException] if [blob] is not a certificate this library can
-  /// read: Ed25519, RSA or ECDSA, laid out as `PROTOCOL.certkeys` says.
+  /// read: ML-DSA-44/Ed25519, Ed25519, RSA or ECDSA, laid out as `PROTOCOL.certkeys` says.
   factory OpenSSHCertificate.parse(Uint8List blob) {
     try {
       final reader = SSHMessageReader(blob);
@@ -52,9 +61,14 @@ class OpenSSHCertificate {
       if (!isCertificate(type)) {
         throw FormatException('Not a certificate: $type');
       }
-      final keyType = type.substring(0, type.length - suffix.length);
+      final keyType = type == SSHMlDsa44Ed25519PublicKey.certificateType
+          ? SSHMlDsa44Ed25519PublicKey.type
+          : type.substring(0, type.length - suffix.length);
+      if (typeFor(keyType) != type) {
+        throw const FormatException('Invalid certificate type');
+      }
       final fields = switch (keyType) {
-        'ssh-ed25519' => 1,
+        'ssh-ed25519' || SSHMlDsa44Ed25519PublicKey.type => 1,
         'ssh-rsa' => 2, // e, n
         'ecdsa-sha2-nistp256' ||
         'ecdsa-sha2-nistp384' ||
@@ -171,6 +185,10 @@ class OpenSSHCertificate {
 /// The certificate type each certificate host key algorithm takes, and the
 /// signature algorithm its key signs with.
 const certificateHostKeyAlgorithms = {
+  SSHHostkeyType.mlDsa44Ed25519Cert: (
+    type: SSHMlDsa44Ed25519PublicKey.certificateType,
+    signature: SSHMlDsa44Ed25519PublicKey.type,
+  ),
   SSHHostkeyType.ed25519Cert: (
     type: 'ssh-ed25519-cert-v01@openssh.com',
     signature: 'ssh-ed25519',
@@ -215,6 +233,8 @@ bool verifySSHSignature(
     if (keyType != null && SSHHostKey.getType(key) != keyType) return false;
     if (signatureType != null && type != signatureType) return false;
     switch (SSHHostKey.getType(key)) {
+      case SSHMlDsa44Ed25519PublicKey.type:
+        return SSHMlDsa44Ed25519PublicKey.decode(key).verify(data, signature);
       case SSHEd25519PublicKey.type:
         return SSHEd25519PublicKey.decode(key)
             .verify(data, SSHEd25519Signature.decode(signature));

@@ -799,6 +799,15 @@ Tools exposed by `monkeymux mcp`:
   and native ACP windows (in-flight turns, active subagents with names/states,
   current model/mode/config options, and pending permission/elicitation prompt
   details), plus optional output previews.
+- `report_task_status` to share the assignment's status in the caller's own
+  window. `list_windows` returns it as `taskStatus` alongside live `status`.
+  Use `in_progress` while doing the work, `watching` while monitoring checks,
+  review or a merge, and `needs_input` when the user must act. A finished
+  turn alone never settles a conversation. As your last tool call, use
+  `{"status":"settled","complete":true,"merged":true,"no_follow_up":true}`
+  only after verifying the entire assignment is done, the merge has landed
+  and nobody needs to act. The agent makes these assertions. MonkeyMux
+  does not contact the Git host to verify them.
 - `create_window` to open a terminal window (`kind: "terminal"`, default) or
   initialized native ACP window (`kind: "acp"`), in the background by default,
   with optional `yolo`, `resume_session` / `continue_last`, `model`, `mode`,
@@ -832,6 +841,33 @@ Tools exposed by `monkeymux mcp`:
   canonical HTTPS URL or normalized remote path, persist across helper upgrades
   and terminal/native chat conversions, clear on ACP session switches, and
   surface in `list_windows` and MonkeySSH's top floating pills and sheet.
+
+When workspace controls are on, MonkeyMux asks agents in new native chats
+and wrapped terminal windows to report task changes automatically. No
+`.agents/monkeymux.md` file is needed. The instruction follows the same
+delivery paths as custom instructions and respects
+`MONKEYMUX_CUSTOM_INSTRUCTIONS=0`. Existing instructions and tool
+permissions still apply. Agents decide whether to call the tool.
+
+Copilot CLI can ask before reporting. To allow just this call for a
+trusted launch, pass `--allow-tool=monkeymux(report_task_status)` as one
+agent argument (quote it in a shell). MonkeyMux never adds this permission.
+
+The regular window list shows every open window in workspace order.
+Task reports change the badges without moving the rows. Use the inbox
+icon to turn on **Inbox view** for this device. It folds background work
+into **Working** and completed conversations into **Settled**, newest
+first. A request, error or new input brings a conversation back into
+view. Reading a chat leaves it settled. Arrange always shows the full
+window list.
+
+MonkeyMux checks hourly for windows settled for at least 72 hours. It
+closes eligible windows through the normal close path, leaving the agent's
+saved history alone. It skips visible terminals, busy chats and native
+chats with an attached or expected client. A terminal must still have
+a quiet, resumable agent in the original process group. A new native
+prompt, queued message, steering input, terminal typing or mouse click
+clears the report. A replacement agent starts with no report.
 
 MCP results identify workspaces with `workspace`, `workspaces`,
 `currentWorkspace` and `workspaceCreated`. The `sessionId` field and the
