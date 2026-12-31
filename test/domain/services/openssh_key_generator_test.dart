@@ -71,6 +71,17 @@ Future<String> _sshKeygenPublicKey(String pem, String passphrase) async {
   }
 }
 
+bool _hybridKeygenAvailable() {
+  try {
+    final result = Process.runSync('ssh', ['-Q', 'key']);
+    return const LineSplitter()
+        .convert(result.stdout as String)
+        .contains('ssh-mldsa44-ed25519');
+  } on ProcessException {
+    return false;
+  }
+}
+
 void main() {
   final sshKeygen = _sshKeygenAvailable();
 
@@ -89,6 +100,43 @@ void main() {
   });
 
   group('generateOpenSshKey', () {
+    test(
+      'hybrid private keys must match both public fields and both seeds',
+      () async {
+        final generated = await generateOpenSshKey(
+          keyType: SshKeyType.mlDsa44Ed25519,
+          comment: 'hybrid',
+        );
+        final key = SSHKeyPair.fromPem(generated.privateKeyPem).single;
+        expect(key.type, 'ssh-mldsa44-ed25519');
+        expect(key.toPublicKey().encode(), generated.publicKeyBlob);
+        expect(key.comment, 'hybrid');
+        final outer = OpenSSHKeyPairs.decode(
+          SSHPem.decode(generated.privateKeyPem).content,
+        );
+        final blob = outer.publicKeys.single;
+        // Two checkints precede the repeated public blob and the seed string.
+        final seed = 8 + blob.length + 4;
+        for (final offset in [8 + blob.length - 1, seed, seed + 32]) {
+          final damaged = Uint8List.fromList(outer.privateKeyBlob);
+          damaged[offset] ^= 1;
+          final pem = OpenSSHKeyPairs.unencrypted(
+            publicKeys: [blob],
+            privateKeyBlob: damaged,
+          ).toPem();
+          expect(
+            () => SSHKeyPair.fromPem(pem),
+            throwsA(isA<SSHKeyDecodeError>()),
+          );
+        }
+        blob[blob.length - 1] ^= 1;
+        expect(
+          () => SSHKeyPair.fromPem(outer.toPem()),
+          throwsA(isA<SSHKeyDecodeError>()),
+        );
+      },
+    );
+
     test('generates a parseable unencrypted Ed25519 key', () async {
       final (privateKeyPem: pem, :publicKeyBlob) = await generateOpenSshKey(
         kdfRounds: 1,
@@ -197,6 +245,91 @@ void main() {
   });
 
   group('OpenSSH interop (real ssh-keygen)', () {
+    test(
+      'OpenSSH 10.6 reads hybrid keys and signs interoperable certificates',
+      () async {
+        const algorithm = 'ssh-mldsa44-ed25519';
+        const passphrase = 'interop-secret';
+        final generated = await generateOpenSshKey(
+          keyType: SshKeyType.mlDsa44Ed25519,
+          comment: 'test',
+          passphrase: passphrase,
+          kdfRounds: 1,
+        );
+        final public = await _sshKeygenPublicKey(
+          generated.privateKeyPem,
+          passphrase,
+        );
+        expect(public.split(' ').take(2), [
+          algorithm,
+          base64Encode(generated.publicKeyBlob),
+        ]);
+        final dir = await Directory.systemTemp.createTemp('hybrid-cert-');
+        addTearDown(() => dir.delete(recursive: true));
+        final ca = '${dir.path}/ca';
+        final subject = '${dir.path}/subject';
+        final created = await Process.run('ssh-keygen', [
+          '-q',
+          '-t',
+          algorithm,
+          '-f',
+          ca,
+          '-N',
+          '',
+          '-C',
+          'authority',
+        ]);
+        expect(created.exitCode, 0);
+        final authority = SSHKeyPair.fromPem(await File(ca).readAsString())
+            .single;
+        final known = SSHKnownHosts.parse(
+          '@cert-authority ${SSHKnownHosts.line('test.example', authority.toPublicKey().encode())}',
+        );
+        expect(
+          known.hostKeyAlgorithms('test.example').first,
+          SSHHostkeyType.mlDsa44Ed25519Cert,
+        );
+        await File('$subject.pub').writeAsString('$public\n');
+        for (final host in [true, false]) {
+          final signed = await Process.run('ssh-keygen', [
+            '-q',
+            '-s',
+            ca,
+            '-I',
+            'test',
+            if (host) '-h',
+            '-n',
+            'test.example',
+            '$subject.pub',
+          ]);
+          expect(signed.exitCode, 0);
+          final text = await File('$subject-cert.pub').readAsString();
+          if (host) {
+            final cert = base64Decode(text.split(' ')[1]);
+            expect(
+              known.verify('test.example', cert),
+              SSHKnownHostStatus.known,
+            );
+            cert[cert.length - 1] ^= 1;
+            expect(
+              known.verify('test.example', cert),
+              isNot(SSHKnownHostStatus.known),
+            );
+          } else {
+            final key = SSHKeyPair.fromPem(
+              generated.privateKeyPem,
+              passphrase,
+            ).single;
+            final identity = SSHCertificateIdentity.fromText(key, text);
+            expect(identity.type, '$algorithm-cert');
+          }
+        }
+      },
+      skip: _hybridKeygenAvailable()
+          ? false
+          : 'Requires OpenSSH 10.6 hybrid keys',
+    );
+
     test('ssh-keygen accepts an unencrypted Ed25519 key', () async {
       final pem = (await generateOpenSshKey(
         kdfRounds: 1,

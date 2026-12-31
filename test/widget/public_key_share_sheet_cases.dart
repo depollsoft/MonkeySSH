@@ -1,5 +1,8 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:convert';
+
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -89,6 +92,24 @@ void registerWidgetPublicKeyShareSheetTests() {
         buildManualAuthorizedKeyCommand('$_publicKey Phone-key'),
       ]);
       expect(clipboard.join(), isNot(contains('PRIVATE')));
+    });
+
+    testWidgets('shares the full hybrid public line and install command', (
+      tester,
+    ) async {
+      final pair = OpenSSHMlDsa44Ed25519KeyPair.generate('test');
+      final public =
+          '${pair.type} ${base64Encode(pair.toPublicKey().encode())}';
+      await pump(tester, _key(publicKey: public).copyWith(keyType: pair.type));
+      final line = '$public Phone-key';
+      expect(find.text(line), findsOneWidget);
+      for (final label in ['Copy Key', 'Copy Command']) {
+        final button = find.text(label);
+        await tester.ensureVisible(button);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+      }
+      expect(clipboard, [line, buildManualAuthorizedKeyCommand(line)]);
     });
 
     testWidgets('an unrecognized key still offers a copy but no command', (
