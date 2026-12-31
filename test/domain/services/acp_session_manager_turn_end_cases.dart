@@ -1231,6 +1231,24 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
           return sent;
         }
 
+        test(
+          'a fresh running state supersedes an earlier replayed idle for $what',
+          () async {
+            delivery = AcpInputDelivery.delivered;
+            final sent = await send();
+            link().replays = true;
+            state('idle');
+            state('running');
+            taken();
+            await _pump();
+            expect(statusOf(key), AcpPromptStatus.streaming);
+            state('idle');
+            expect((await sent).stopReason, AcpStopReason.endTurn);
+            await _pump();
+            expect(statusOf(key), AcpPromptStatus.idle);
+          },
+        );
+
         test('ends, with the answer to $what after the end', () async {
           delivery = AcpInputDelivery.delivered;
           final sent = await send();

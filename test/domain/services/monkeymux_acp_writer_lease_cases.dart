@@ -1158,6 +1158,36 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         expect(bridge.got, [1, 'session/cancel']);
       });
 
+      test(
+        'rejecting an insertion does not lose Stop for the active turn',
+        () async {
+          for (final stillRunning in [true, false]) {
+            final bridge = await connected();
+            final first = bridge.prompt(1);
+            await _settle();
+            bridge.output({
+              'id': 1,
+              'result': {'messageId': 'm1'},
+            });
+            await first;
+            final insertion = bridge.prompt(2);
+            await _settle();
+            bridge.losing = true;
+            await bridge.cancel();
+            await _settle();
+            if (stillRunning) bridge.turns.add('chat');
+            bridge.replay = (channel) => bridge.output({
+              'id': 2,
+              'error': {'code': -32602, 'message': 'Cannot insert'},
+            }, to: channel);
+            await bridge.breakLink();
+            expect(await insertion, isA<AcpRemoteException>());
+            expect(bridge.got, [1, 2, if (stillRunning) 'session/cancel']);
+            await bridge.close();
+          }
+        },
+      );
+
       test('a request that nobody waits for does not go out', () async {
         final bridge = await connected();
         bridge.losing = true;

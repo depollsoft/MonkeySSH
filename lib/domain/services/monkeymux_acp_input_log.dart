@@ -75,6 +75,10 @@ final class MonkeyMuxAcpInputFrame {
   /// the user meant.
   bool outdated = false;
 
+  /// A rejected prompt may have been an insertion into a running turn.
+  /// Check the session's status after replay before discarding its Stop.
+  bool checkTurnBeforeCancel = false;
+
   /// Whether this is a request that waits for an answer.
   bool get isRequest =>
       method != null && method != acpCancelRequestMethod && id != null;
@@ -197,11 +201,18 @@ final class MonkeyMuxAcpInputLog {
           break;
         }
         if (endedTurn) {
-          outdate(
-            (frame) =>
-                frame.isCancel &&
-                (endedSession == null || frame.sessionId == endedSession),
-          );
+          for (final frame
+              in _written.followedBy(_untaken).followedBy(waiting)) {
+            if (!frame.isCancel ||
+                (endedSession != null && frame.sessionId != endedSession)) {
+              continue;
+            }
+            if (message['error'] != null && endedSession != null) {
+              frame.checkTurnBeforeCancel = true;
+            } else {
+              frame.outdated = true;
+            }
+          }
         }
       case 'session/update':
         if (isAcpIdleUpdate(message)) {
@@ -258,7 +269,10 @@ final class MonkeyMuxAcpInputLog {
       final untaken = index < untakenCount;
       if (!frame.isRequest) {
         if (frame.isCancel) (laterCancels[frame.sessionId] ??= []).add(frame);
-        if (frame.outdated) dropped.add(frame);
+        if (frame.outdated ||
+            (frame.checkTurnBeforeCancel && !hasOpenTurn(frame.sessionId!))) {
+          dropped.add(frame);
+        }
         continue;
       }
       final isPrompt = frame.prompt != null;
