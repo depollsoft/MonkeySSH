@@ -1,5 +1,4 @@
 import ActivityKit
-import CryptoKit
 import SwiftUI
 import UIKit
 import WidgetKit
@@ -122,6 +121,7 @@ struct ConnectionStatusLiveActivityWidget: Widget {
         detail = "Last known SSH status"
         count = waiting > 0 ? waiting : (working > 0 ? working : total)
         if waiting > 0 {
+          url = LiveActivityLink.waiting
           symbol = "exclamationmark.bubble.fill"
           tint = .orange
         } else if working > 0 {
@@ -141,9 +141,7 @@ struct ConnectionStatusLiveActivityWidget: Widget {
         let preferences = PushNotificationContext(json: data),
         let event = PushNotificationPresentation.liveActivity(payload: payload, context: preferences)
       else { return }
-      // A link can select a delivered push, never supply its own target.
-      let digest = SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
-      url = URL(string: "monkeyssh://activity/\(digest)")
+      url = LiveActivityLink.event(event.kind, payload: payload)
       tint = .green
       title = event.text.title
       detail = event.text.body

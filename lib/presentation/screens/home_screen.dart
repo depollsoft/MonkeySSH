@@ -12,6 +12,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/app_metadata.dart';
+import '../../app/notification_navigation.dart';
 import '../../app/store_capture.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
@@ -103,6 +104,7 @@ import '../widgets/tmux_window_navigator.dart'
         showMuxSessionPicker;
 import '../widgets/tmux_window_policy.dart'
     show
+        WindowListLabels,
         liveMonkeyMuxResumableAgentTools,
         mergeLiveMonkeyMuxAgentSessions,
         resolveResumableInstalledAgentTools;
@@ -141,6 +143,7 @@ class HomeScreen extends ConsumerStatefulWidget {
     super.key,
     this.initialTab = HomeScreenTab.hosts,
     this.navigationId,
+    this.waitingNavigation,
   });
 
   /// The tab selected when the home screen route is opened.
@@ -150,6 +153,9 @@ class HomeScreen extends ConsumerStatefulWidget {
   /// [initialTab] again, while other rebuilds keep the user's tab.
   final String? navigationId;
 
+  /// Optional one-time action when a Live Activity opens Connections.
+  final WaitingNavigation? waitingNavigation;
+
   @override
   ConsumerState<HomeScreen> createState() => _HomeScreenState();
 }
@@ -158,6 +164,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     with WidgetsBindingObserver {
   late int _selectedIndex;
   bool _isOpeningTerminalRoute = false;
+  final _waitingSection = GlobalKey<ConnectionsWaitingSectionState>();
+
+  // Keep the list stable across Home rebuilds, including the book layout.
+  late final _connections = KeyboardListNavigation(
+    autofocus: true,
+    child: _ConnectionsPanel(waitingKey: _waitingSection),
+  );
+
+  void _selectInitialTab() {
+    _selectedIndex = widget.initialTab.index;
+    final waiting = widget.waitingNavigation;
+    if (waiting == null) return;
+    final id = widget.navigationId;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.navigationId == id) {
+        _waitingSection.currentState?.reveal(
+          openSingle: waiting == WaitingNavigation.openSingle,
+        );
+      }
+    });
+  }
 
   /// Switches to the Connections tab so the user lands there when
   /// returning from the terminal.
@@ -265,7 +292,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   @override
   void initState() {
     super.initState();
-    _selectedIndex = widget.initialTab.index;
+    _selectInitialTab();
     WidgetsBinding.instance.addObserver(this);
     if (supportsDesktopUpdates) {
       final updates = ref.read(desktopUpdateServiceProvider);
@@ -300,7 +327,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     if (oldWidget.initialTab != widget.initialTab ||
         widget.navigationId != null &&
             oldWidget.navigationId != widget.navigationId) {
-      _selectedIndex = widget.initialTab.index;
+      _selectInitialTab();
     }
   }
 
@@ -715,29 +742,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
 
   /// Live connections on a fold's right page, set off from the left page by
   /// a hairline.
-  Widget _buildConnectionsPage({AppBar? appBar}) {
-    // Arrows, Return and Esc drive the list here too.
-    const connections = KeyboardListNavigation(
-      autofocus: true,
-      child: _ConnectionsPanel(),
-    );
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        border: Border(
-          left: BorderSide(
-            color: Theme.of(context).colorScheme.outline.withAlpha(60),
-          ),
+  Widget _buildConnectionsPage({AppBar? appBar}) => DecoratedBox(
+    decoration: BoxDecoration(
+      border: Border(
+        left: BorderSide(
+          color: Theme.of(context).colorScheme.outline.withAlpha(60),
         ),
       ),
-      child: appBar == null
-          ? const SafeArea(child: connections)
-          : Scaffold(
-              resizeToAvoidBottomInset: false,
-              appBar: appBar,
-              body: const SafeArea(top: false, child: connections),
-            ),
-    );
-  }
+    ),
+    child: appBar == null
+        ? SafeArea(child: _connections)
+        : Scaffold(
+            resizeToAvoidBottomInset: false,
+            appBar: appBar,
+            body: SafeArea(top: false, child: _connections),
+          ),
+  );
 
   Widget _buildSettingsButton() => IconButton(
     icon: const Icon(Icons.settings_outlined),
@@ -1033,10 +1053,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             onShowConnections: showsQueue ? switchToConnectionsTab : null,
           ),
           // Arrows, Return and Esc drive the list from a hardware keyboard.
-          1 => const KeyboardListNavigation(
-            autofocus: true,
-            child: _ConnectionsPanel(),
-          ),
+          1 => _connections,
           2 => _KeysPanel(showsAddButton: showsAddButtons),
           3 => SnippetsPanel(
             key: _snippetsPanelKey,
@@ -1385,10 +1402,12 @@ class HostsPanel extends ConsumerWidget {
         ),
         data: (hosts) {
           if (byProject) {
-            return _ProjectsView(
-              hosts: hosts,
-              query: query,
-              header: _buildListHeader(context),
+            return _RestsWhileCovered(
+              child: _ProjectsView(
+                hosts: hosts,
+                query: query,
+                header: _buildListHeader(context),
+              ),
             );
           }
           if (hosts.isEmpty) return _buildEmptyState(context);
@@ -2597,7 +2616,9 @@ class _HostProjects extends ConsumerWidget {
 }
 
 class _ConnectionsPanel extends ConsumerWidget {
-  const _ConnectionsPanel();
+  const _ConnectionsPanel({required this.waitingKey});
+
+  final GlobalKey<ConnectionsWaitingSectionState> waitingKey;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -2694,14 +2715,14 @@ class _ConnectionsPanel extends ConsumerWidget {
         const PanelHeader(title: 'connections'),
         Expanded(
           child: connectionIds.isEmpty
-              ? const Center(
+              ? Center(
                   child: SingleChildScrollView(
-                    padding: EdgeInsets.symmetric(horizontal: 24),
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        ConnectionsWaitingSection(),
-                        BrandEmptyState(
+                        ConnectionsWaitingSection(key: waitingKey),
+                        const BrandEmptyState(
                           title: 'no active sessions',
                           message:
                               'Open a host and your live terminals show up '
@@ -2714,8 +2735,8 @@ class _ConnectionsPanel extends ConsumerWidget {
               : CustomScrollView(
                   key: const PageStorageKey('home-connections'),
                   slivers: [
-                    const SliverToBoxAdapter(
-                      child: ConnectionsWaitingSection(),
+                    SliverToBoxAdapter(
+                      child: ConnectionsWaitingSection(key: waitingKey),
                     ),
                     for (final group in groups.entries)
                       if (group.key is int)
@@ -4052,6 +4073,69 @@ class _SnippetRow extends ConsumerWidget {
   }
 }
 
+// Closures for the connection tile follow its current attachment. A project
+// shares one controller between its list and the search for that workspace.
+MuxBadgeController _createHomeBadge({
+  required ActiveSessionsNotifier sessions,
+  required TmuxService tmux,
+  required MonkeyMuxService monkeyMux,
+  required MuxSessionEndHolds holds,
+  required int Function() connectionId,
+  required RemoteMuxBackend Function(SshSession) resolveBackend,
+  required Future<String?> Function(SshSession, RemoteMuxBackend)
+  resolveSessionName,
+  required String? Function() extraFlags,
+  bool searchable = false,
+}) => MuxBadgeController(
+  searchable: searchable,
+  getSession: () => sessions.getSession(connectionId()),
+  resolveBackend: resolveBackend,
+  resolveSessionName: resolveSessionName,
+  serviceForBackend: (backend) =>
+      backend == RemoteMuxBackend.monkeyMux ? monkeyMux : tmux,
+  extraFlags: extraFlags,
+  onWindowsChanged: (windows) => sessions.updateConnectionSessionTitle(
+    connectionId(),
+    windows
+        ?.where((window) => window.isActive)
+        .firstOrNull
+        ?.agentSessionDisplayTitle,
+  ),
+  // A close can finish, and disconnect, after its list is gone.
+  disconnect: (session, stillEnded) => disconnectAndClearMuxCaches(
+    session.connectionId,
+    tmuxService: tmux,
+    monkeyMuxService: monkeyMux,
+    sessions: sessions,
+    stillOwnsConnection: () =>
+        stillEnded() &&
+        identical(sessions.getSession(session.connectionId), session),
+  ),
+  sessionEndHolds: holds,
+);
+
+// Keep timeline chunks out of both the home badges and project search.
+final _hostMuxChats = Provider.autoDispose.family<List<AcpSessionState>, int?>((
+  ref,
+  hostId,
+) {
+  final manager = ref.watch(acpSessionManagerProvider);
+  ref.watch(
+    acpSessionManagerStateProvider.select(
+      (value) => AcpSessionsDigest.forHostMuxWindows(
+        (value.asData?.value ?? manager.state).sessions,
+        hostId: hostId,
+      ),
+    ),
+  );
+  final state =
+      ref.read(acpSessionManagerStateProvider).asData?.value ?? manager.state;
+  return [
+    for (final session in state.sessions)
+      if (session.key.hostId == hostId && session.isMuxWindowCandidate) session,
+  ];
+});
+
 /// Lists the windows of the active tmux session or MonkeyMux workspace.
 class _TmuxConnectionBadge extends ConsumerStatefulWidget {
   const _TmuxConnectionBadge({
@@ -4062,12 +4146,16 @@ class _TmuxConnectionBadge extends ConsumerStatefulWidget {
     required this.onTap,
     this.preferredSessionName,
     this.tmuxExtraFlags,
-    this.windowsOnly = false,
+    this.projectWindows,
+    this.windowQuery,
+    super.key,
   });
 
-  /// Leaves out the workspace summary, recent sessions and agent setup where
-  /// the list already sits under its project. Long lists fold their tail.
-  final bool windowsOnly;
+  /// The project's list already has a heading and a controller.
+  final MuxBadgeController? projectWindows;
+  bool get windowsOnly => projectWindows != null;
+  // Null while browsing, empty when the whole project or host matches.
+  final String? windowQuery;
 
   final Set<int> secondaryAttachments;
   final bool initiallyExpanded;
@@ -4119,23 +4207,28 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   @override
   void initState() {
     super.initState();
+    if (widget.windowsOnly) {
+      _badge.addListener(_badgeChanged);
+      return;
+    }
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
     if (session == null) return;
-    final workspace = widget.windowsOnly
-        ? knownMuxWorkspace(
-            session,
-            backend: widget.configuredMuxBackend,
-            name: widget.preferredSessionName,
-          )
-        : knownMuxWorkspace(session);
+    final workspace = knownMuxWorkspace(session);
     if (workspace != null) _badge.restore(session, workspace);
   }
 
   @override
   void didUpdateWidget(covariant _TmuxConnectionBadge oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.projectWindows case final controller?) {
+      if (!identical(_badge, controller)) {
+        _badge.removeListener(_badgeChanged);
+        _badge = controller..addListener(_badgeChanged);
+      }
+      return;
+    }
     final connectionChanged = oldWidget.connectionId != widget.connectionId;
     final preferredSessionChanged =
         oldWidget.preferredSessionName != widget.preferredSessionName;
@@ -4167,43 +4260,23 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       if (connectionChanged && _showSessions) {
         _loadInstalledTools();
       }
-      _syncConnectionSessionTitle(null);
+      _badge.onWindowsChanged(null);
       _needsTmuxQuery = true;
     }
   }
 
-  late final MuxBadgeController _badge = _createBadge(
-    tmux: ref.read(tmuxServiceProvider),
-    monkeyMux: ref.read(monkeyMuxServiceProvider),
-    sessions: ref.read(activeSessionsProvider.notifier),
-  );
-
-  /// Takes the services because a close can finish, and disconnect, after its
-  /// list is gone and `ref` with it.
-  MuxBadgeController _createBadge({
-    required TmuxService tmux,
-    required MonkeyMuxService monkeyMux,
-    required ActiveSessionsNotifier sessions,
-  }) => MuxBadgeController(
-    getSession: () => ref
-        .read(activeSessionsProvider.notifier)
-        .getSession(widget.connectionId),
-    resolveBackend: _resolveMuxBackend,
-    resolveSessionName: _resolveMuxSessionName,
-    serviceForBackend: _serviceForBackend,
-    extraFlags: () => widget.tmuxExtraFlags,
-    onWindowsChanged: _syncConnectionSessionTitle,
-    disconnect: (session, stillEnded) => disconnectAndClearMuxCaches(
-      session.connectionId,
-      tmuxService: tmux,
-      monkeyMuxService: monkeyMux,
-      sessions: sessions,
-      stillOwnsConnection: () =>
-          stillEnded() &&
-          identical(sessions.getSession(session.connectionId), session),
-    ),
-    sessionEndHolds: ref.read(muxSessionEndHoldsProvider),
-  )..addListener(_badgeChanged);
+  late MuxBadgeController _badge =
+      widget.projectWindows ??
+      (_createHomeBadge(
+        sessions: ref.read(activeSessionsProvider.notifier),
+        tmux: ref.read(tmuxServiceProvider),
+        monkeyMux: ref.read(monkeyMuxServiceProvider),
+        holds: ref.read(muxSessionEndHoldsProvider),
+        connectionId: () => widget.connectionId,
+        resolveBackend: _resolveMuxBackend,
+        resolveSessionName: _resolveMuxSessionName,
+        extraFlags: () => widget.tmuxExtraFlags,
+      )..addListener(_badgeChanged));
 
   // While another screen covers Home, a busy workspace changes the badge every
   // few seconds. The badge is built again when it shows again.
@@ -4224,7 +4297,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     _installedToolsListenable = null;
     _installedToolsGeneration++;
     _badge.removeListener(_badgeChanged);
-    _badge.dispose();
+    if (!widget.windowsOnly) _badge.dispose();
     _attention.dispose();
     super.dispose();
   }
@@ -4458,20 +4531,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     );
   }
 
-  String? _activeConnectionSessionTitle(List<TmuxWindow>? windows) => windows
-      ?.where((window) => window.isActive)
-      .firstOrNull
-      ?.agentSessionDisplayTitle;
-
-  void _syncConnectionSessionTitle(List<TmuxWindow>? windows) {
-    ref
-        .read(activeSessionsProvider.notifier)
-        .updateConnectionSessionTitle(
-          widget.connectionId,
-          _activeConnectionSessionTitle(windows),
-        );
-  }
-
   Future<void> _prefetchPreferredSessionProvider() async {
     if (!_hasAgentSessionAccess) return;
     final toolName = _preferredSessionToolName;
@@ -4530,7 +4589,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       unawaited(_prefetchPreferredSessionProvider());
     }
     _needsTmuxQuery |= preferencesChanged;
-    if (preferences?.isLoading != true &&
+    if (!widget.windowsOnly &&
+        preferences?.isLoading != true &&
         !_tmuxQueryScheduled &&
         (_needsTmuxQuery ||
             (connectionState == SshConnectionState.connected &&
@@ -4546,7 +4606,12 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       });
     }
 
-    if (!_badge.queried || _badge.windows == null) {
+    if (widget.windowQuery != null && _badge.windowLookupFailed) {
+      return _WindowSearchRetry(onRetry: () => unawaited(_badge.queryTmux()));
+    }
+    if (!_badge.queried ||
+        _badge.windows == null ||
+        widget.windowQuery != null && _badge.isRestored) {
       return const SizedBox.shrink();
     }
 
@@ -4563,34 +4628,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           )
         : null;
     final nativeAcpSessions = _badge.muxBackend == RemoteMuxBackend.monkeyMux
-        ? () {
-            final manager = ref.watch(acpSessionManagerProvider);
-            final targetHostId = activeSession?.hostId;
-            // Scope rebuilds to non-timeline fields of open mux windows for
-            // this host so streamed text chunks never rebuild home badges.
-            ref.watch(
-              acpSessionManagerStateProvider.select((asyncState) {
-                final sessions =
-                    asyncState.asData?.value.sessions ?? manager.state.sessions;
-                return AcpSessionsDigest.forHostMuxWindows(
-                  sessions,
-                  hostId: targetHostId,
-                );
-              }),
-            );
-            final managerState =
-                ref.read(acpSessionManagerStateProvider).asData?.value ??
-                manager.state;
-            return managerState.sessions
-                .where(
-                  (session) =>
-                      session.key.hostId == targetHostId &&
-                      session.isMuxWindowCandidate,
-                )
-                .toList(growable: false);
-          }()
+        ? ref.watch(_hostMuxChats(activeSession?.hostId))
         : const <AcpSessionState>[];
-    final entries = _attention.entries(
+    final allEntries = _attention.entries(
       context,
       ref,
       windows: windows,
@@ -4602,6 +4642,12 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       usesMonkeyMux: _badge.muxBackend == RemoteMuxBackend.monkeyMux,
       session: activeSession,
     );
+    // Bind chats and preserve the real window numbers before filtering.
+    final query = widget.windowQuery;
+    final searching = query != null;
+    final entries = query != null && query.isNotEmpty
+        ? _matchingWindows(allEntries, query).toList()
+        : allEntries;
     if (entries.isEmpty) {
       return const SizedBox.shrink();
     }
@@ -4613,6 +4659,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final totalWindowCount = entries.length;
     final monkeyMux = _badge.muxBackend == RemoteMuxBackend.monkeyMux;
     final inboxView =
+        !searching &&
         monkeyMux &&
         (widget.windowsOnly || _expanded) &&
         ref.watch(muxInboxViewProvider);
@@ -4630,7 +4677,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     if (widget.windowsOnly) {
       // Inbox partitions the whole workspace. A request beyond the normal
       // preview limit must stay visible even while both groups are folded.
-      final folds = !inboxView && totalWindowCount > _foldedWindowCount + 1;
+      final folds =
+          !searching && !inboxView && totalWindowCount > _foldedWindowCount + 1;
       final shown = folds && !_expanded
           ? entries.take(_foldedWindowCount).toList(growable: false)
           : entries;
@@ -5178,6 +5226,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final closesLastMonkeyMuxWindow =
         owner.backend == RemoteMuxBackend.monkeyMux &&
         (_badge.windows?.length ?? 0) <= 1;
+    // A close event can remove the last search hit before the reply.
+    final cleanupOwner =
+        context.findAncestorStateOfType<_ProjectsViewState>()?.ref ?? ref;
     final releaseSessionEnd = _badge.holdSessionEnd(session.connectionId);
     // Ending the workspace can detach the terminal too, so look before that.
     if (closesLastMonkeyMuxWindow) _badge.keepsPlainShell = session.hasLeftMux;
@@ -5207,10 +5258,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         }
       }
       // What follows reads the list, which can show another workspace by now.
-      if (mounted && _shows(owner)) {
+      if (cleanupOwner.context.mounted && _shows(owner)) {
         await offerAgentWorktreeRemoval(
-          context: context,
-          ref: ref,
+          context: cleanupOwner.context,
+          ref: cleanupOwner,
           session: session,
           closedWindowDirectory: window.currentPath,
           remainingWindowDirectories: [
@@ -5240,7 +5291,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }();
     _runTmuxPreviewAction(closing.whenComplete(releaseSessionEnd));
 
-    // Optimistically remove from the list.
+    // A project's shared list waits for the server update, which notifies
+    // both the rows and the search that decided whether to show the project.
+    if (widget.windowsOnly) return;
     setState(() {
       _badge.windows = _badge.windows
           ?.where(

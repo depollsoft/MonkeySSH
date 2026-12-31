@@ -78,6 +78,29 @@ abstract interface class AcpHistoryTransport implements AcpTransport {
   Duration get historyAllowance;
 }
 
+/// Optional for a transport that survives a break in the network and sends what
+/// was lost in it again.
+abstract interface class AcpResendingTransport implements AcpTransport {
+  /// The requests of the connection that uses this transport.
+  // The transport only asks and reports; it never hands them out.
+  // ignore: avoid_setters_without_getters
+  set openRequests(AcpOpenRequests requests);
+}
+
+/// The requests of one connection that have no answer yet.
+abstract interface class AcpOpenRequests {
+  /// Whether [requestId] still waits for its answer.
+  bool isWaiting(Object requestId);
+
+  /// Whether [requestId] still waits for its answer, and the one who made it
+  /// still wants it sent although a break in the network took it.
+  bool maySendAgain(Object requestId);
+
+  /// Ends [requestId], which gets no answer: a break in the network took it.
+  /// With [maybeDelivered] the far side may have got it all the same.
+  void lost(Object requestId, {required bool maybeDelivered});
+}
+
 /// A decoded ACP frame. The transport must provide a deeply immutable message.
 final class AcpDecodedFrame {
   /// Creates a frame with its UTF-8 size, excluding the NDJSON newline.
