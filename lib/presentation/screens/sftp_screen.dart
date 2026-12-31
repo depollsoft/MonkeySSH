@@ -715,8 +715,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final opened = await _openSftpClient(session);
     try {
       await withSftpOperationTimeout(opened.handshake);
-    } on TimeoutException {
-      session.discardSftpClient(opened, timedOut: true);
+    } on Object catch (error) {
+      // A failed handshake can leave the SSH channel half open.
+      session.discardSftpClient(opened, timedOut: error is TimeoutException);
       rethrow;
     }
     if (!mounted || opened.isGivenUp || !identical(_session, session)) {

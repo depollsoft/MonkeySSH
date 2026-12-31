@@ -23,6 +23,7 @@ class OneByOneSftpServer {
       remoteMaximumPacketSize: 1 << 20,
       sendMessage: (message) {
         if (message is SSH_Message_Channel_Data) _receive(message.data);
+        if (message is SSH_Message_Channel_Close) receivedClose = true;
       },
     );
     client = SftpClient(_channel.channel);
@@ -33,6 +34,12 @@ class OneByOneSftpServer {
 
   /// The client that this server answers.
   late final SftpClient client;
+
+  /// Ends the server's output during negotiation without closing its input.
+  bool eofOnInit = false;
+
+  /// Whether the client closed the underlying SSH channel.
+  bool receivedClose = false;
 
   /// Bytes written so far.
   int written = 0;
@@ -96,6 +103,10 @@ class OneByOneSftpServer {
         if (forgetsLookups) continue;
       }
       Timer(_free.difference(now), () {
+        if (eofOnInit && request[0] == SftpInitPacket.packetType) {
+          _channel.handleMessage(SSH_Message_Channel_EOF(recipientChannel: 1));
+          return;
+        }
         final reply = _answer(request).encode();
         _hangs ? _held.add(reply) : _send(reply);
       });

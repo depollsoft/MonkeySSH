@@ -1809,9 +1809,11 @@ void main() {
     });
 
     for (final action in ['New folder', 'Upload files']) {
-      for (final opens in [true, false]) {
+      for (final failure in ['', 'open', 'handshake']) {
         testWidgets('$action does not use a client that was given up'
-            '${opens ? '' : ', nor without another one'}', (tester) async {
+            '${failure.isEmpty ? '' : ', even after a failed $failure'}', (
+          tester,
+        ) async {
           final previous = FilePickerPlatform.instance;
           FilePickerPlatform.instance = _SftpFilePicker()
             ..files = [AppPlatformFile(name: 'a.txt', bytes: Uint8List(10))];
@@ -1819,10 +1821,11 @@ void main() {
           final sshClient = ClosableMockSshClient();
           final servers = <OneByOneSftpServer>[];
           when(sshClient.sftp).thenAnswer((_) async {
-            if (servers.isNotEmpty && !opens) {
+            if (servers.isNotEmpty && failure == 'open') {
               return Future.error(SSHStateError('closed'));
             }
-            final server = OneByOneSftpServer();
+            final server = OneByOneSftpServer()
+              ..eofOnInit = servers.isNotEmpty && failure == 'handshake';
             servers.add(server);
             return server.client;
           });
@@ -1856,6 +1859,11 @@ void main() {
           }
           expect(stuck.requests, before);
           expect(stuck.client.isClosed, isFalse);
+          final opens = failure.isEmpty;
+          if (failure == 'handshake') {
+            expect(servers, hasLength(2));
+            expect(servers.last.receivedClose, isTrue);
+          }
           if (opens) {
             expect(servers, hasLength(2));
             expect(servers.last.written, action == 'New folder' ? 0 : 10);
