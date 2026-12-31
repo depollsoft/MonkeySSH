@@ -568,7 +568,10 @@ the beginning, or those that kept their place. It does not look for new output
 in older output, because the size of a frame would then tell somebody who
 watches the connection whether a command printed something twice. What a size can
 still show is that a complete line was printed again exactly where the old one
-would have been. It never shows that for a part of a line.
+would have been, in a card of which at least half stayed the same. The bridge
+cannot tell that from a line that is still there, and without such lines a card
+that repeats its text would not shrink. A size never shows it for a part of a
+line, so nobody can guess a secret piece by piece.
 
 ### Output that nobody can see
 

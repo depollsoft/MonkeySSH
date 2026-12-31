@@ -162,9 +162,11 @@ func (l *acpCardLines) slotFor(card acpCardOf) int {
 // What a tool adds to its output is not looked for in what it printed before:
 // the size of a packet would tell whether the two are alike. The two cards alone
 // cannot show whether a line is still there or was printed again, so a size can
-// confirm a guess of a complete line. It says nothing about a part of a line,
-// from which a guess could be built up piece by piece: the first line, which can
-// be the rest of one, and an unfinished last line always go as text.
+// confirm a guess of a complete line that was printed exactly where the old one
+// would have been. That is accepted, because no card that repeats its text would
+// shrink without such lines. A size says nothing about a part of a line, from
+// which a guess could be built up piece by piece: the first line, which can be
+// the rest of one, and an unfinished last line always go as text.
 func acpCardParts(base, line []byte) []any {
 	var parts []any
 	var same struct{ at, from, bytes int } // line[at:] is base[from:], not in parts yet
