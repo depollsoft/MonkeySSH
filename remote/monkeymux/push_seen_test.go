@@ -119,6 +119,27 @@ func TestPushAfterOpeningAChatGoesByTheTimeOfTheEvent(t *testing.T) {
 	}
 }
 
+func TestPushHeldBellSeenOnTabletBeforeChatDoesNotReachLockedPhone(t *testing.T) {
+	h := newPushHeldTest(t, false)
+	h.lock(h.phone)
+	h.after(pushViewGrace + time.Second)
+	tablet := newPushTestDevice(t, 2)
+	registerTestAttachClient(t, h.server, &recordingConn{}, tablet.id, 80, 24)
+	h.look(tablet)
+	h.clock.Advance(time.Second)
+	h.holdAlert("@1", pushAlertBell)
+	h.clock.Advance(50 * time.Millisecond)
+	h.presenceReport(t, tablet, tablet.id, pushControlRequest{Foreground: true, pushNativeChat: pushHeldOtherChat})
+	h.clock.Advance(pushAlertHold)
+	h.releaseHeld()
+	h.expect("bell shown on tablet before chat", "")
+	h.clock.Advance(time.Second)
+	h.holdAlert("@1", pushAlertBell)
+	h.clock.Advance(pushAlertHold)
+	h.releaseHeld()
+	h.expect("bell behind the tablet chat", "alert")
+}
+
 func TestPushHeldAlertTracksEachRecipientsUnseenCategories(t *testing.T) {
 	for _, test := range []struct {
 		name   string

@@ -579,9 +579,18 @@ func (held *pushHeldAlert) include(eligible pushEligibility, categories pushAler
 }
 
 func (held *pushHeldAlert) unseenLocked(n *pushNotifier) pushEligibility {
+	// As with a terminal still on screen, a bell seen before opening a
+	// chat on any device needs no notification on the others.
+	var coveredThrough time.Time
+	for _, presence := range n.presence {
+		at := presence.covered[pushViewedTarget{windowID: held.windowID}]
+		if at.After(coveredThrough) {
+			coveredThrough = at
+		}
+	}
 	eligible := make(pushEligibility)
 	for target, at := range held.latest {
-		if !n.coveredSinceLocked(target.alias.deviceID, held.windowID, at) {
+		if at.After(coveredThrough) {
 			eligible[target.alias] |= target.category
 		}
 	}
