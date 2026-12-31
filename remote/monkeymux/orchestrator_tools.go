@@ -44,6 +44,7 @@ var (
 	orchestratorCallTimeout           = 15 * time.Second
 	orchestratorPasteDelay            = orchestratorPasteSubmitDelay
 	orchestratorWaitPoll              = orchestratorWaitPollInterval
+	orchestratorListMaxAge            = 100 * time.Millisecond
 	orchestratorBootWaitMax           = orchestratorInitialPromptBootMax
 	orchestratorBootSettle            = orchestratorInitialPromptSettle
 	orchestratorShellSettle           = orchestratorShellPromptSettle
@@ -466,7 +467,7 @@ func (c *orchestratorClient) fetchWindows(
 	if err != nil {
 		return "", nil, "", err
 	}
-	return c.fetchWindowsAtSocket(ctx, requestedSession, sessionName, socket)
+	return c.fetchWindowsAtSocket(ctx, requestedSession, sessionName, socket, false)
 }
 
 func (c *orchestratorClient) fetchWindowsAtSocket(
@@ -474,8 +475,9 @@ func (c *orchestratorClient) fetchWindowsAtSocket(
 	requestedSession string,
 	sessionName string,
 	socket string,
+	writtenBytes bool,
 ) (session string, windows []windowSnapshot, callerWindowID string, err error) {
-	req := controlMessage{Type: "list_windows"}
+	req := controlMessage{Type: "list_windows", WrittenBytes: writtenBytes}
 	// Only send WindowToken when querying the caller's own workspace.
 	if c.isHomeSession(requestedSession) {
 		req.WindowToken = c.windowToken
@@ -3554,6 +3556,7 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		return matches, done
 	}
 
+	var listedAt time.Time
 	// ok is false when the window could not be read this time, which says
 	// nothing about what it is doing. A bridge that has ended is read as nil.
 	readWindowMeta := func(id string, snap windowSnapshot) (written int64, text string, acpInfo *acpBridgeInfo, ok bool) {
@@ -3586,6 +3589,12 @@ func (c *orchestratorClient) waitForWindowsInternal(
 			return written, text, acpInfo, readErr == nil || acpBridgeConfirmedGone(snap.NativeAcpBridgeID, readErr)
 		}
 		needText := condition == "pattern"
+		// A chat that is slow to answer lets the list grow old. What a window
+		// after it has written is then read again, which fails once the wait is
+		// over.
+		if snap.WrittenBytes != nil && waitCtx.Err() == nil && time.Since(listedAt) < orchestratorListMaxAge {
+			return *snap.WrittenBytes, "", nil, true
+		}
 		lines := 1
 		if needText {
 			lines = 200
@@ -3611,7 +3620,8 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		if resolveErr != nil || resolvedSocket == "" {
 			return nil, false
 		}
-		sess, windows, callerID, err := c.fetchWindowsAtSocket(waitCtx, requestedSession, sessionName, resolvedSocket)
+		listedAt = time.Now()
+		sess, windows, callerID, err := c.fetchWindowsAtSocket(waitCtx, requestedSession, sessionName, resolvedSocket, condition != "pattern")
 		if err != nil {
 			if isConfirmedSessionTermination(resolvedSocket, err) {
 				return closedMatches()
