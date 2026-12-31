@@ -30,12 +30,15 @@ func placedImage(id, row, col int) string {
 	return fmt.Sprintf("\x1b[%d;%dH\x1b_Ga=T,i=%d,c=2,r=1,C=1,q=2,%s\x1b\\", row, col, id, kittyPixelRoot)
 }
 
-// attachDuringRedraw attaches a client to a window that has printed stream,
-// and keeps the redraw pause that the attach begins until the test resumes it.
+// attachDuringRedraw attaches a client to a window that has printed stream, an
+// agent's unless it is on the alternate screen, and keeps the redraw pause that the attach begins until the test resumes it.
 func attachDuringRedraw(t *testing.T, stream string) (*muxServer, *muxWindow, *recordingConn) {
 	t.Helper()
 	server := newMuxServerWithSize("test", 80, 40)
 	window := &muxWindow{id: "@1", index: 0, lastActivity: time.Now()}
+	if !strings.HasPrefix(stream, "\x1b[?1049h") {
+		window.agentTool = "codex"
+	}
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
 	server.mu.Lock()
@@ -193,17 +196,26 @@ func TestAttachKeepsRedrawThatNeedsItsImages(t *testing.T) {
 		"more data is to come":        "next to it\x1b_Ga=T,i=1,C=1,q=2,f=32,s=1,v=1,m=1;AP8A\x1b\\",
 		"an iTerm2 picture":           "\x1b]1337;File=inline=1;width=2;height=1:iVBORw0KGgo=\x07next to it",
 		"cells show an image":         "\x1b_Ga=p,U=1,i=1,c=1,r=1,q=2\x1b\\" + cells + "next to it",
+		"an image scrolls away":       "\x1b[40;1H\nnext to it",
+		"a region scrolls one away":   "\x1b[2;9r\x1b[9;1H\nnext to it\x1b[r",
 	} {
-		t.Run(name, func(t *testing.T) {
-			server, window, conn := attachDuringRedraw(t, pictureProgramStream(2))
-			server.handleWindowOutput(window.id, []byte(redraw))
-			resumeHeldRedraw(t, server, window)
-			got := conn.String()
-			if at := strings.Index(got, redraw); at < 0 || imageSends(got[:at], 1) != 1 || imageSends(got[:at], 2) != 1 {
-				t.Errorf("the redraw is at %d, want it as it was and behind the images: %q", at, got)
-			}
-			assertClientShows(t, window, got)
-		})
+		for screen, stream := range map[string]string{
+			"alternate": pictureProgramStream(2),
+			// A replay saves the main screen's cursor.
+			"main": "\x1b7" + strings.TrimPrefix(pictureProgramStream(2), "\x1b[?1049h"),
+		} {
+			t.Run(name+"/"+screen, func(t *testing.T) {
+				server, window, conn := attachDuringRedraw(t, stream)
+				server.handleWindowOutput(window.id, []byte(redraw))
+				resumeHeldRedraw(t, server, window)
+				got := conn.String()
+				if at := strings.Index(got, redraw); at < 0 || imageSends(got[:at], 1) != 1 || imageSends(got[:at], 2) != 1 ||
+					!strings.Contains(got[:at], "\x1b_Ga=p,i=1,") || !strings.Contains(got[:at], "\x1b_Ga=p,i=2,") {
+					t.Errorf("the redraw is at %d, want it as it was and behind the images: %q", at, got)
+				}
+				assertClientShows(t, window, got)
+			})
+		}
 	}
 }
 

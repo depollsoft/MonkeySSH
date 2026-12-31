@@ -708,6 +708,9 @@ func (s *terminalScreen) scrollKittyPlacementsUp(top, bottom, n int) {
 	}
 	for i := range s.kittyDirect {
 		if p := &s.kittyDirect[i]; !p.alt && p.row <= bottom {
+			if p.row >= 0 && p.row < n {
+				s.kittyScrolledOff++
+			}
 			p.row -= n
 		}
 	}
@@ -729,6 +732,7 @@ func (s *terminalScreen) scrollKittyPlacementRegion(top, bottom, delta int) {
 	}
 	margins := top != 0 || bottom != s.height-1
 	alt := s.altActive
+	before := len(s.kittyDirect)
 	s.dropKittyPlacements(func(p *vtKittyPlacement) bool {
 		if p.alt != alt || p.row < top || p.row > bottom {
 			return false
@@ -745,6 +749,7 @@ func (s *terminalScreen) scrollKittyPlacementRegion(top, bottom, delta int) {
 		last += delta
 		return p.row < top || p.row > bottom || (margins && last > bottom)
 	})
+	s.kittyScrolledOff += before - len(s.kittyDirect)
 }
 
 // shiftKittyPlacementCells moves the placements on the cursor's row from

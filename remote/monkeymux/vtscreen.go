@@ -116,8 +116,11 @@ type terminalScreen struct {
 	// of the alternate one, and kittyChunk a transmission still arriving;
 	// see vtscreen_kitty_placements.go.
 	kittyDirect []vtKittyPlacement
-	kittyStores [2]vtKittyStore
-	kittyChunk  vtKittyChunk
+	// kittyScrolledOff counts the placements that a scroll moved off the
+	// screen, or cropped so that the model forgot them.
+	kittyScrolledOff int
+	kittyStores      [2]vtKittyStore
+	kittyChunk       vtKittyChunk
 	// kittyCommands are the latest commands that placed an image at the
 	// cursor on the main screen (vtKittyCommand). written counts the bytes
 	// Write has read, escAt is the offset of the last ESC among them, and
