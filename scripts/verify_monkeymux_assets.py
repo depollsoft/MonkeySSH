@@ -12,6 +12,7 @@ import hashlib
 import json
 import lzma
 from pathlib import Path
+import struct
 import sys
 import tempfile
 
@@ -26,6 +27,21 @@ MAX_MEMBER_BYTES = 32 << 20
 # The dictionary has to reach back over a whole helper to find the same code in
 # the previous one. The app needs this much memory while it unpacks.
 FILTERS = [{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME, 'dict_size': 16 << 20}]
+# Windows charges every process for zeroed variables from the start, used or not.
+# The helpers need less than 1 MB of them.
+MAX_WINDOWS_ZEROED_BYTES = 4 << 20
+# Go files that the Windows helpers are built with an edited copy of.
+GO_EDITS = {
+    # Go 1.26 and 1.27 hold a 32 MB buffer that only FIPS mode uses.
+    # Go 1.28 allocates it when needed. These edits do the same until then.
+    'src/crypto/internal/fips140/drbg/entropy_fips140.go': (
+        ('import entropy "crypto/internal/entropy/v1.0.0"\n',
+         'import entropy "crypto/internal/entropy/v1.0.0"\nimport "sync"\n'),
+        ('var memory entropy.ScratchBuffer\n',
+         'var memory = sync.OnceValue(func() *entropy.ScratchBuffer { return new(entropy.ScratchBuffer) })\n'),
+        ('entropy.Seed(&memory)', 'entropy.Seed(memory())'),
+    ),
+}
 
 
 def _asset(entry):
@@ -144,15 +160,56 @@ def verify(asset_dir, version):
     return manifest, read_helpers(asset_dir, manifest)
 
 
+def write_go_overlay(goroot, work_dir):
+    """Write ``overlay.json`` for ``go build -overlay``, which applies ``GO_EDITS``.
+
+    A file that this Go does not have in the expected form is left out. If the
+    helpers then still hold Go's buffer, ``pack`` rejects them.
+    """
+    replace = {}
+    for name, edits in GO_EDITS.items():
+        source = goroot / name
+        text = source.read_text(encoding='utf-8') if source.is_file() else ''
+        if not all(old in text for old, _ in edits):
+            continue
+        for old, new in edits:
+            text = text.replace(old, new)
+        edited = work_dir / source.name
+        edited.write_text(text, encoding='utf-8', newline='\n')
+        replace[str(source)] = str(edited)
+    (work_dir / 'overlay.json').write_text(json.dumps({'Replace': replace}), encoding='utf-8')
+
+
+def windows_zeroed_bytes(data):
+    """Return the size of the variables an executable has beyond its file."""
+    header, = struct.unpack_from('<I', data, 0x3C)
+    count, optional = struct.unpack_from('<6xH12xH', data, header)
+    sections = (struct.unpack_from('<8xI4xI', data, header + 24 + optional + 40 * i)
+                for i in range(count))
+    return sum(max(0, in_memory - in_file) for in_memory, in_file in sections)
+
+
 def pack(raw_dir, asset_dir, version):
     """Pack ``<raw_dir>/<platform>/monkeymux`` for all six platforms."""
-    write_helpers(asset_dir, version,
-                  {p: (raw_dir / p / 'monkeymux').read_bytes() for p in PLATFORMS})
+    helpers = {p: (raw_dir / p / 'monkeymux').read_bytes() for p in PLATFORMS}
+    for arch in ARCHES:
+        size = windows_zeroed_bytes(helpers[f'windows-{arch}'])
+        if size > MAX_WINDOWS_ZEROED_BYTES:
+            raise SystemExit(
+                f'The windows-{arch} helper has {size >> 20} MB of zeroed variables, which every process '
+                f'on Windows pays for. The limit is {MAX_WINDOWS_ZEROED_BYTES >> 20} MB. If a Go update '
+                'brought this, compare its files with GO_EDITS in scripts/verify_monkeymux_assets.py.')
+    write_helpers(asset_dir, version, helpers)
 
 
 if __name__ == '__main__':
     if sys.argv[1] == 'pack':
         pack(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+        sys.exit()
+    if sys.argv[1] == 'overlay':
+        write_go_overlay(Path(sys.argv[2]), Path(sys.argv[4]))
+        # The files of the module cache as a proxy, for the build that uses the overlay.
+        print((Path(sys.argv[3]) / 'cache/download').as_uri(), end='')
         sys.exit()
     try:
         checked, _ = verify(Path(sys.argv[1]), sys.argv[2])
