@@ -14133,13 +14133,14 @@ class _SessionController {
   }) {
     if (_disposed ||
         _key.acpSessionId.isEmpty ||
-        result.sessionId != _key.acpSessionId) {
+        result.sessionId != _key.acpSessionId ||
+        (result.isReplay &&
+            _key.providerId == AcpBuiltinProviderIds.antigravity)) {
       return;
     }
     final live =
         _key.providerId == AcpBuiltinProviderIds.antigravity &&
         !cached &&
-        !result.isReplay &&
         _setupStatus == null &&
         !_isActivelyLoadingSession;
     if (_pendingSessionUpdates.isNotEmpty ||
@@ -15723,6 +15724,15 @@ class _SessionController {
     final rootPermissionUpdate =
         notification.sessionId == _key.acpSessionId &&
         (update is AcpConfigOptionsUpdate || update is AcpCurrentModeUpdate);
+    // A replay describes a past turn. In particular, a historical Auto
+    // followed by Default must never raise the active permission policy.
+    if (rootPermissionUpdate &&
+        _key.providerId == AcpBuiltinProviderIds.antigravity &&
+        (_historicalNotifications[notification] == true ||
+            notification.isReplay ||
+            _isActivelyLoadingSession)) {
+      return;
+    }
     final previousModePolicy = rootPermissionUpdate
         ? inferAcpModePermissionPolicy(
             _state.configOptions,
@@ -15758,7 +15768,17 @@ class _SessionController {
               _sessionSetupChangeCount++;
               _configOptionUpdateCount++;
             }
-            final reported = _bounded(options, _maxSessionListEntries);
+            final antigravity =
+                _key.providerId == AcpBuiltinProviderIds.antigravity;
+            final reportsMode =
+                antigravity && options.any((option) => option.id == 'mode');
+            final previousMode = antigravity ? _modeOption(next) : null;
+            final reported = _bounded(
+              !reportsMode && previousMode != null
+                  ? [previousMode, ...options]
+                  : options,
+              _maxSessionListEntries,
+            );
             // The bridge passes on the agent's answer to a change another
             // device asked for, and names the change. That choice is now the
             // one waiting for the turn to end, in place of one made here.
@@ -15775,11 +15795,16 @@ class _SessionController {
               configOptions: _configOptionsToShow(reported),
               deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
             );
-            if (!_isActivelyLoadingSession &&
-                !notification.isReplay &&
-                _key.providerId == AcpBuiltinProviderIds.antigravity) {
+            if (reportsMode) {
               final mode = _modeOption(next)?.currentValue;
-              if (mode != null && mode.isNotEmpty) {
+              final requested = update.requestedConfig?.configId;
+              // A peer's unrelated partial reply may carry our existing
+              // selector. That is not a fresh confirmation of its value.
+              if (mode != null &&
+                  mode.isNotEmpty &&
+                  (requested == null ||
+                      requested == 'mode' ||
+                      mode != previousMode?.currentValue)) {
                 _currentModeUpdateCount++;
                 next = _withReportedMode(next, mode);
               }
@@ -18776,12 +18801,13 @@ class _SessionController {
       return options;
     }
     _flushPendingSessionUpdates();
-    if (_currentModeUpdateCount != before) {
+    final hasMode = options.any((option) => option.id == 'mode');
+    if (_currentModeUpdateCount != before || (id != 'mode' && !hasMode)) {
       final mode = _modeOption(_state);
       return [
         for (final option in options)
           if (option.id == 'mode') ?mode else option,
-        if (!options.any((option) => option.id == 'mode')) ?mode,
+        if (!hasMode) ?mode,
       ];
     }
     // A partial answer without a mode cannot confirm a mode request.

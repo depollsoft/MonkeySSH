@@ -3491,6 +3491,31 @@ func (b *acpBridge) publishRouted(
 		b.replayHostChildrenForLoad(providerResponseID)
 	}
 	b.mu.Lock()
+	// Reconcile before consuming the request. The original client, peer
+	// notices, host waiters and retained setup must see the same result.
+	if req, ok := b.sessionOptionRequests[providerResponseID]; ok && len(envelope.Error) == 0 {
+		if result, carried := b.reconcileConfigModeLocked(req, envelope.Result); carried {
+			var reply map[string]json.RawMessage
+			if json.Unmarshal(data, &reply) != nil {
+				b.mu.Unlock()
+				return false
+			}
+			reply["result"] = result
+			rewritten, err := json.Marshal(reply)
+			if err != nil || !acpWireFrameFits(acpWireMessage{
+				Version: acpBridgeProtocolVersion, Type: eventType, BridgeID: b.id,
+				Sequence: math.MaxUint64, Data: rewritten, State: state, ExitCode: exitCode,
+			}) {
+				b.mu.Unlock()
+				return false
+			}
+			data = rewritten
+			messageBytes = len(data) + acpReplayEventOverheadBytes
+			envelope.Result = result
+			req.carriedMode = true
+			b.sessionOptionRequests[providerResponseID] = req
+		}
+	}
 	if pendingID != "" && isAcpMcpOverAcpRequestMethod(envelope.method) && len(b.clients) == 0 && b.hostRelay == nil {
 		// No client is attached to serve MCP-over-ACP requests; fail fast so
 		// the agent degrades gracefully instead of blocking indefinitely.
@@ -3694,9 +3719,6 @@ func (b *acpBridge) publishRouted(
 		delete(b.inFlightSteers, providerResponseID)
 		delete(b.rewindRequests, providerResponseID)
 		b.settleAnnouncedSteerLocked(providerResponseID, envelope)
-		if req, ok := b.sessionOptionRequests[providerResponseID]; ok && len(envelope.Error) == 0 {
-			envelope.Result = b.reconcileConfigModeLocked(req, envelope.Result)
-		}
 		b.settleConfigOptionRequestLocked(providerResponseID, envelope)
 		delete(b.inFlightAuthRequests, providerResponseID)
 		privateClientID, isPrivateResponse = b.privateResponseClients[providerResponseID]

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
@@ -24,6 +25,7 @@ import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_saved_chat_store.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -31,6 +33,18 @@ import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import '../../helpers/acp_test_fakes.dart';
+
+class _ReplayTransport extends FakeAcpTransport implements AcpDecodedTransport {
+  @override
+  Stream<AcpDecodedFrame> get incomingFrames => incoming.map((bytes) {
+    final message = jsonDecode(utf8.decode(bytes)) as Map<String, Object?>;
+    return AcpDecodedFrame(
+      message: message,
+      byteLength: bytes.length,
+      isReplay: message['method'] == 'session/update',
+    );
+  });
+}
 
 const _defaultConfigOptions = <Map<String, Object?>>[
   {
@@ -1823,6 +1837,7 @@ void main() {
         void Function(FakeAcpTransport, Object)? onEdits,
         void Function(FakeAcpTransport, Object)? onDefault,
         void Function(FakeAcpTransport, Object)? onEffort,
+        bool replayModes = false,
         Completer<void Function()>? pendingPrompt,
         bool initialOptions = false,
         MonkeyMuxAcpBridgeMetadata Function(String)? metadataBuilder,
@@ -1865,6 +1880,17 @@ void main() {
               return true;
             }
             if (method == 'session/new' || method == 'session/load') {
+              if (replayModes && method == 'session/load') {
+                for (final mode in ['auto', 'default']) {
+                  wire.notify('session/update', {
+                    'sessionId': 'agy',
+                    'update': {
+                      'sessionUpdate': 'config_option_update',
+                      'configOptions': options(mode),
+                    },
+                  });
+                }
+              }
               // agy starts in Default even on a new process loading history.
               final picks = params['configOptions'] as List?;
               final current =
@@ -2822,46 +2848,113 @@ void main() {
         },
       );
 
-      test('an effort reply preserves the newer live Default mode', () async {
-        final bridge = connector(
-          initialMode: 'auto',
-          onEffort: (wire, id) {
-            wire
-              ..notify('session/update', {
-                'sessionId': 'agy',
-                'update': {
-                  'sessionUpdate': 'current_mode_update',
-                  'currentModeId': 'default',
-                },
-              })
-              ..reply(id, {
-                'configOptions': [
-                  ...options('auto'),
-                  {
-                    'id': 'effort',
-                    'name': 'Effort',
-                    'type': 'select',
-                    'currentValue': 'high',
-                    'options': [
-                      {'value': 'high', 'name': 'High'},
-                    ],
-                  },
-                ],
-              });
-          },
+      test('replayed Auto cannot grant edits on a live Default chat', () async {
+        final bridge = FakeAcpBridgeConnector(
+          transportFactory: (_, _, _, {required takeOver}) =>
+              _ReplayTransport(),
         );
         final manager = buildManager(bridge);
         final key = await startNew(manager, providerId: providerId);
-        await manager.setConfigOption(key, configId: 'effort', value: 'high');
-        final state = manager.state.byKeyValue(key.value)!;
+        final wire = bridge.transportList.single;
+        for (final mode in ['auto', 'default']) {
+          wire.notify('session/update', {
+            'sessionId': key.acpSessionId,
+            'update': {
+              'sessionUpdate': 'config_option_update',
+              'configOptions': options(mode),
+            },
+          });
+        }
+        wire.notify('monkeyssh/session/setup', {
+          'sessionId': key.acpSessionId,
+          'configOptions': options('default'),
+        });
+        await pumpEventQueue();
         expect(
-          state.configOptions.whereType<AcpSelectConfigOption>().map(
-            (o) => o.currentValue,
-          ),
-          ['default', 'high'],
+          manager.state.byKeyValue(key.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
         );
-        expect(state.permissionPolicy, AcpPermissionPolicy.ask);
       });
+
+      test(
+        'historical Auto and Default updates cannot grant edits on load',
+        () async {
+          final bridge = connector(replayModes: true);
+          final manager = buildManager(bridge);
+          final result = await manager.reconnectSession(
+            hostId: 1,
+            providerId: providerId,
+            bridgeId: 'expired',
+            acpSessionId: 'agy',
+            cwd: '/repo',
+          );
+          final key = (result as AcpSessionLaunchStarted).key;
+          await pumpEventQueue();
+          expect(bridge.transportList.last.methods, contains('session/load'));
+          expect(
+            manager.state.byKeyValue(key.value)!.permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+        },
+      );
+
+      for (final partial in [false, true]) {
+        test(
+          'effort reply preserves confirmed Default (partial $partial)',
+          () async {
+            final bridge = connector(
+              initialMode: 'auto',
+              onEffort: (wire, id) {
+                if (!partial) {
+                  wire.notify('session/update', {
+                    'sessionId': 'agy',
+                    'update': {
+                      'sessionUpdate': 'current_mode_update',
+                      'currentModeId': 'default',
+                    },
+                  });
+                }
+                wire.reply(id, {
+                  'configOptions': [
+                    if (!partial) ...options('auto'),
+                    {
+                      'id': 'effort',
+                      'name': 'Effort',
+                      'type': 'select',
+                      'currentValue': 'high',
+                      'options': [
+                        {'value': 'high', 'name': 'High'},
+                      ],
+                    },
+                  ],
+                });
+              },
+            );
+            final manager = buildManager(bridge);
+            final key = await startNew(manager, providerId: providerId);
+            if (partial) {
+              await manager.setConfigOption(
+                key,
+                configId: 'mode',
+                value: 'default',
+              );
+            }
+            await manager.setConfigOption(
+              key,
+              configId: 'effort',
+              value: 'high',
+            );
+            final state = manager.state.byKeyValue(key.value)!;
+            expect(
+              state.configOptions.whereType<AcpSelectConfigOption>().map(
+                (o) => o.currentValue,
+              ),
+              unorderedEquals(['default', 'high']),
+            );
+            expect(state.permissionPolicy, AcpPermissionPolicy.ask);
+          },
+        );
+      }
 
       test(
         'live Default wins over a stale Accept edits config reply',

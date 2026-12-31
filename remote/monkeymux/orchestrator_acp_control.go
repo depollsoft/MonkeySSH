@@ -581,13 +581,26 @@ func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 			}
 		}
 	}
-	if reconciled == "" || reconciled == currentHostPolicy {
+	scoped := b.hostSessionScopedPolicy || (b.sessionID != "" && sessionID != b.sessionID)
+	// A confirmed downgrade is visible to checkpoints before configure_window
+	// synchronizes the handoff policy. Check what the children received too.
+	syncDowngrade := false
+	if b.providerID == "builtin:antigravity-acp" && reconciled == acpPermissionPolicyAsk && currentHostPolicy == reconciled {
+		handoff.mu.Lock()
+		cfg := handoff.config
+		if scoped && handoff.sessionConfigs[sessionID] != nil {
+			cfg = handoff.sessionConfigs[sessionID]
+		}
+		syncDowngrade = acpPermissionPolicyRank(cfg.effectivePermissionPolicy()) > acpPermissionPolicyRank(reconciled) ||
+			acpPermissionPolicyRank(prevMode) > acpPermissionPolicyRank(afterMode)
+		handoff.mu.Unlock()
+	}
+	if reconciled == "" || (reconciled == currentHostPolicy && !syncDowngrade) {
 		b.mu.Unlock()
 		return false
 	}
 
 	isYolo := reconciled == acpPermissionPolicyYolo
-	scoped := b.hostSessionScopedPolicy || (b.sessionID != "" && sessionID != b.sessionID)
 	if scoped {
 		if b.hostPermissionPolicyBySession == nil {
 			b.hostPermissionPolicyBySession = map[string]string{}

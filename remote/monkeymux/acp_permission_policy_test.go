@@ -200,6 +200,20 @@ func TestAntigravityConfigReplyAfterDowngrade(t *testing.T) {
 	}
 	b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"default"}}}`), "", nil)
 	b.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"result":%s}`, setup)), "", nil)
+	owner := b.clients["owner"]
+	foundReply := false
+	for len(owner.send) > 0 {
+		msg := parseAcpEnvelope((<-owner.send).Data)
+		if string(msg.ID) == "7" {
+			foundReply = true
+			if !strings.Contains(string(msg.Result), `"currentValue":"default"`) {
+				t.Error("requester saw a stale mode")
+			}
+		}
+	}
+	if !foundReply {
+		t.Error("requester did not receive the reply with its original ID")
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	found := false
@@ -220,6 +234,25 @@ func TestAntigravityConfigReplyAfterDowngrade(t *testing.T) {
 	}
 	if raw := string(b.sessionSetups["chat"].fields["configOptions"]); !strings.Contains(raw, `"currentValue":"default"`) || !strings.Contains(raw, `"currentValue":"high"`) {
 		t.Error("retained setup lost the downgrade or effort change")
+	}
+}
+
+func TestAntigravityPartialReplyKeepsConfirmedMode(t *testing.T) {
+	b := &acpBridge{state: "running", providerID: "builtin:antigravity-acp", inFlightTurns: map[string]struct{}{}}
+	setup := json.RawMessage(`{"modes":{"currentModeId":"auto","availableModes":[{"id":"auto"},{"id":"default"}]},"configOptions":[{"id":"mode","type":"select","currentValue":"default","options":[{"value":"auto","name":"Auto"},{"value":"default","name":"Default"}]}]}`)
+	b.observeSessionOptionsSetupLocked("chat", setup)
+	b.recordSessionSetupLocked("chat", setup)
+	before := b.sessionSetups["chat"].modeObservedSeq
+	req := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"e","method":"session/set_config_option","params":{"sessionId":"chat","configId":"effort","value":"high"}}`))
+	if _, _, err := b.trackClientRequestFromClient("", req); err != nil {
+		t.Fatal(err)
+	}
+	b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"e","result":{"configOptions":[{"id":"effort","type":"select","currentValue":"high"}]}}`), "", nil)
+	if b.sessionOptions["chat"].modeSpec().current != "default" || !strings.Contains(string(b.sessionSetups["chat"].fields["configOptions"]), `"currentValue":"default"`) {
+		t.Error("partial response dropped confirmed Default")
+	}
+	if b.sessionSetups["chat"].modeObservedSeq != before || b.sessionSetups["chat"].configObservedSeqs["mode"] != 0 {
+		t.Error("copying a mode counted as a new mode report")
 	}
 }
 
@@ -291,10 +324,17 @@ func TestAntigravityRecoveryMode(t *testing.T) {
 		}
 		restored := saved.restore().Windows[0]
 		b.hostPermissionPolicy = acpPermissionPolicyAutoAcceptEdits
+		handoff := b.ensureHandoffState()
+		handoff.config = &handoffConfig{PermissionPolicy: acpPermissionPolicyAutoAcceptEdits}
+		previous := b.snapshotOrchestratorOptionsLocked("chat")
 		b.applySessionOptionResponseLocked(acpSessionOptionRequest{method: "session/set_mode", sessionID: "chat", modeID: "default"}, json.RawMessage(`{"currentModeId":"default"}`))
 		s.enrichRecoveryNativePolicies(windows)
 		if windows[0].NativeAcpMode != "default" || windows[0].NativeAcpPermissionPolicy != acpPermissionPolicyAsk {
 			t.Error("checkpoint preserved the edit grant after a confirmed downgrade")
+		}
+		b.reconcileOrchestratorHostPermissionPolicy("chat", previous, handoffTurnOptions{mode: "default"})
+		if handoff.config.PermissionPolicy != acpPermissionPolicyAsk || handoff.policyGen == 0 {
+			t.Error("downgrade did not reach handoff children")
 		}
 		if restored.NativeAcpMode != mode || restored.NativeAcpPermissionPolicy != acpPermissionPolicyAutoAcceptEdits {
 			t.Fatalf("lost confirmed %q during window recovery", mode)

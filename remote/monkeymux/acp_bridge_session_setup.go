@@ -51,6 +51,7 @@ type acpSessionOptionRequest struct {
 	modeID          string
 	observedSeq     uint64
 	observedModeSeq uint64
+	carriedMode     bool
 }
 
 func isAcpSessionOptionMethod(method string) bool {
@@ -598,7 +599,7 @@ func (e *acpStoredSessionSetup) markConfigObserved(configID string) {
 	e.configObservedSeqs[key]++
 }
 
-func markConfigOptionsObserved(entry *acpStoredSessionSetup, rawOptions json.RawMessage) {
+func markConfigOptionsObserved(entry *acpStoredSessionSetup, rawOptions json.RawMessage, carriedMode bool) {
 	if entry == nil || !acpIsArrayJSON(rawOptions) {
 		return
 	}
@@ -611,7 +612,7 @@ func markConfigOptionsObserved(entry *acpStoredSessionSetup, rawOptions json.Raw
 		return
 	}
 	for _, item := range items {
-		if id := acpConfigOptionItemID(item); id != "" {
+		if id := acpConfigOptionItemID(item); id != "" && !(carriedMode && id == "mode") {
 			entry.markConfigObserved(id)
 		}
 	}
@@ -797,7 +798,7 @@ func (b *acpBridge) observeSessionSetupUpdateLocked(sessionID, kind string, para
 		if acpIsArrayJSON(notification.Update.ConfigOptions) {
 			entry := b.ensureSessionSetupLocked(sessionID)
 			rawOpts := slices.Clone(bytes.TrimSpace(notification.Update.ConfigOptions))
-			markConfigOptionsObserved(entry, rawOpts)
+			markConfigOptionsObserved(entry, rawOpts, false)
 			entry.fields["configOptions"] = rawOpts
 			matchedModel, matchedMode := syncLegacySetupFromConfigOptions(entry)
 			if matchedModel {
@@ -859,24 +860,47 @@ func handoffSelectSpecAllowsValue(spec handoffSelectSpec, value string, isMode b
 
 // A reply to any selector can include an older mode. Reconcile once, before
 // sharing it with peers, retaining it for reattach or waking a host request.
-func (b *acpBridge) reconcileConfigModeLocked(req acpSessionOptionRequest, result json.RawMessage) json.RawMessage {
-	if b.providerID != "builtin:antigravity-acp" || req.method != acpSetConfigOptionMethod ||
-		b.sessionSetupObservedSeqLocked(req.sessionID, "session/set_mode", "") == req.observedModeSeq {
-		return result
+func (b *acpBridge) reconcileConfigModeLocked(req acpSessionOptionRequest, result json.RawMessage) (json.RawMessage, bool) {
+	if b.providerID != "builtin:antigravity-acp" || req.method != acpSetConfigOptionMethod {
+		return result, false
 	}
 	var answer map[string]json.RawMessage
-	if json.Unmarshal(result, &answer) != nil {
-		return result
+	var options []map[string]json.RawMessage
+	if json.Unmarshal(result, &answer) != nil || json.Unmarshal(answer["configOptions"], &options) != nil || len(options) == 0 {
+		return result, false
 	}
-	mode := b.sessionOptions[req.sessionID].modeSpec().current
-	value, _ := json.Marshal(mode)
-	options, changed := patchAcpConfigOptionValue(answer["configOptions"], "mode", value)
-	if !changed {
-		return result
+	// A newer live report supersedes this reply's mode. An unrelated
+	// partial reply must also keep the selector, even without a live update.
+	stale := b.sessionSetupObservedSeqLocked(req.sessionID, "session/set_mode", "") != req.observedModeSeq
+	index := slices.IndexFunc(options, func(item map[string]json.RawMessage) bool {
+		return acpConfigOptionItemID(item) == "mode"
+	})
+	if index >= 0 {
+		if !stale {
+			return result, false
+		}
+		mode := b.sessionOptions[req.sessionID].modeSpec().current
+		options[index]["currentValue"], _ = json.Marshal(mode)
+	} else {
+		entry := b.sessionSetups[req.sessionID]
+		if req.configID == "mode" || entry == nil {
+			return result, false
+		}
+		var retained []map[string]json.RawMessage
+		if json.Unmarshal(entry.fields["configOptions"], &retained) != nil {
+			return result, false
+		}
+		previous := slices.IndexFunc(retained, func(item map[string]json.RawMessage) bool {
+			return acpConfigOptionItemID(item) == "mode"
+		})
+		if previous < 0 {
+			return result, false
+		}
+		options = append(options, retained[previous])
 	}
-	answer["configOptions"] = options
+	answer["configOptions"], _ = json.Marshal(options)
 	patched, _ := json.Marshal(answer)
-	return patched
+	return patched, true
 }
 
 // A recovery checkpoint can run before the app sends its updated policy.
@@ -932,13 +956,13 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 		if json.Unmarshal(rawResult, &answer) == nil && acpIsArrayJSON(answer.ConfigOptions) {
 			entry := b.ensureSessionSetupLocked(req.sessionID)
 			rawOpts := slices.Clone(bytes.TrimSpace(answer.ConfigOptions))
-			markConfigOptionsObserved(entry, rawOpts)
+			markConfigOptionsObserved(entry, rawOpts, req.carriedMode)
 			entry.fields["configOptions"] = rawOpts
 			matchedModel, matchedMode := syncLegacySetupFromConfigOptions(entry)
 			if matchedModel {
 				entry.modelObservedSeq++
 			}
-			if matchedMode {
+			if matchedMode && !req.carriedMode {
 				entry.modeObservedSeq++
 			}
 			var list []json.RawMessage
