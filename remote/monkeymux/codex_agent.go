@@ -67,10 +67,12 @@ func codexPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 		"-c", codexIdentityHookTrustConfig(ctx.hookCommand),
 		"-c", codexNoDaemonAutoStartConfig,
 	}
+	bundle := ctx.customInstructions()
 	if mcpArgs, ok := ctx.codexOrchestratorMcpArgs(); ok {
 		prefix = append(prefix, mcpArgs...)
+		bundle = bundle.withTerminalTaskStatus(ctx.env)
 	}
-	if instArgs := codexCustomInstructionsArgs(ctx.customInstructions(), ctx.args, ctx.env, ctx.effectiveCwd()); len(instArgs) > 0 {
+	if instArgs := codexCustomInstructionsArgs(bundle, ctx.args, ctx.env, ctx.effectiveCwd()); len(instArgs) > 0 {
 		prefix = append(prefix, instArgs...)
 	}
 	return prefix, ctx.env, nil

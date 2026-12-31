@@ -22,6 +22,7 @@ import 'remote_file_service.dart' show shellEscapePosix;
 import 'ssh_exec_queue.dart';
 import 'ssh_identity_cache.dart';
 import 'ssh_service.dart';
+import 'ssh_wire.dart';
 
 /// Marker printed by the install script so login banners cannot confuse the
 /// result parser.
@@ -40,6 +41,7 @@ const _maxSavedJumpChain = 8;
 
 const _supportedKeyTypes = <String>{
   'ssh-ed25519',
+  'ssh-mldsa44-ed25519',
   'ssh-rsa',
   'ssh-dss',
   'ecdsa-sha2-nistp256',
@@ -72,7 +74,7 @@ String buildAuthorizedKeyLine(String publicKey, {String? comment}) {
   if (!_base64Pattern.hasMatch(blob)) {
     throw const FormatException('Public key is not base64');
   }
-  final List<int> bytes;
+  final Uint8List bytes;
   try {
     bytes = base64Decode(blob);
   } on FormatException {
@@ -81,12 +83,20 @@ String buildAuthorizedKeyLine(String publicKey, {String? comment}) {
   if (bytes.length < 4) {
     throw const FormatException('Public key is too short');
   }
-  final length =
-      (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+  final length = readSshUint32(bytes, 0);
   if (length <= 0 ||
       4 + length > bytes.length ||
       ascii.decode(bytes.sublist(4, 4 + length), allowInvalid: true) != type) {
     throw const FormatException('Public key type does not match its data');
+  }
+  if (type == 'ssh-mldsa44-ed25519') {
+    // Exactly one SSH string containing ML-DSA-44 and Ed25519 public keys.
+    final key = readSshString(bytes, 4 + length);
+    if (key == null ||
+        key.length != 1312 + 32 ||
+        bytes.length != 8 + length + key.length) {
+      throw const FormatException('Invalid hybrid public key');
+    }
   }
   final safeComment = (comment ?? '')
       .replaceAll(_commentUnsafe, '-')

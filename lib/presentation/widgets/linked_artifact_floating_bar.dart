@@ -279,7 +279,7 @@ class _LinkedArtifactFloatingChip extends StatelessWidget {
   String get _semanticsLabel {
     final status = artifact.statusLabel;
     final statusPart = status == null ? '' : ', $status';
-    return '${artifact.kind.displayLabel} $_primaryLabel$statusPart';
+    return '${artifact.categoryDisplayLabel} $_primaryLabel$statusPart';
   }
 
   String get _semanticsHint {

@@ -1330,6 +1330,14 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "6.5.4"
+  pqcrypto:
+    dependency: transitive
+    description:
+      name: pqcrypto
+      sha256: "0e39670703f1055d362bfd3e5b91f6ecc09e6acc6ead6992738fdb9a0db8a02c"
+      url: "https://pub.dev"
+    source: hosted
+    version: "0.5.0"
   process:
     dependency: transitive
     description:

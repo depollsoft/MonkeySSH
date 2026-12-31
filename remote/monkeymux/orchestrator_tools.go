@@ -93,7 +93,12 @@ func (c *orchestratorClient) callTool(
 	tool string,
 	rawArgs json.RawMessage,
 ) orchestratorToolOutcome {
-	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
+	var taskToken string
+	if tool == "report_task_status" && c.bridgeID == "" {
+		taskToken = c.windowToken
+	}
+	taskInput, err := c.checkHomeOrchestrator(ctx, taskToken)
+	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
 	properties := orchestratorToolProperties(tool)
@@ -124,6 +129,8 @@ func (c *orchestratorClient) callTool(
 		return c.toolListAvailableAgents(ctx)
 	case "list_recent_sessions":
 		return c.toolListRecentSessions(ctx, rawArgs)
+	case "report_task_status":
+		return c.toolReportTaskStatus(ctx, rawArgs, taskInput)
 	case "list_windows":
 		return c.toolListWindows(ctx, rawArgs)
 	case "create_window":
@@ -212,26 +219,26 @@ func (c *orchestratorClient) resolveTargetSession(requested string) (sessionName
 	return "", "", fmt.Errorf("multiple MonkeyMux workspaces are running (%s); pass the `workspace` parameter", strings.Join(names, ", "))
 }
 
-func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Context) error {
+// For a terminal task report, capture the input generation on the existing
+// policy check. Keep it local to this call because MCP calls can overlap.
+func (c *orchestratorClient) checkHomeOrchestrator(ctx context.Context, taskToken string) (uint64, error) {
 	if c.defaultSocket == "" && c.defaultSession == "" {
-		return orchestratorAccessForSocket("", osEnvironSlice())
+		return 0, orchestratorAccessForSocket("", osEnvironSlice())
 	}
 	_, socket, err := c.resolveTargetSession("")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if socket == "" {
-		return errors.New("MonkeyMux home workspace socket is unavailable")
+		return 0, errors.New("MonkeyMux home workspace socket is unavailable")
 	}
 	if err := orchestratorAccessForSocket(socket, osEnvironSlice()); err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := c.controlRoundTripSocket(ctx, socket, c.defaultSession, controlMessage{
-		Type: "orchestrator_status",
-	}); err != nil {
-		return err
-	}
-	return nil
+	resp, err := c.controlRoundTripSocket(ctx, socket, c.defaultSession, controlMessage{
+		Type: "orchestrator_status", WindowToken: taskToken,
+	})
+	return resp.TaskInput, err
 }
 
 func (c *orchestratorClient) controlRoundTrip(
@@ -394,6 +401,7 @@ type orchestratorAcpSummary struct {
 }
 
 type orchestratorWindowInfo struct {
+	TaskStatus         string                  `json:"taskStatus,omitempty"`
 	ID                 string                  `json:"id"`
 	Index              int                     `json:"index"`
 	Name               string                  `json:"name"`
@@ -559,6 +567,7 @@ func classifyOrchestratorWindowWithMeta(
 	notifications := decodeWindowNotifications(w.Notifications)
 
 	info := orchestratorWindowInfo{
+		TaskStatus:         w.TaskStatus,
 		ID:                 w.ID,
 		Index:              w.Index,
 		Name:               w.Name,
