@@ -94,6 +94,93 @@ void main() {
       );
     });
 
+    test('classifies file artifact types from extensions and filenames', () {
+      const cases = <(String, LinkedArtifactFileType)>[
+        ('/Users/dev/docs/spec.md', LinkedArtifactFileType.markdown),
+        ('/Users/dev/docs/README.MARKDOWN', LinkedArtifactFileType.markdown),
+        ('/Users/dev/docs/post.mdx', LinkedArtifactFileType.markdown),
+        ('/tmp/shots/hero-dark.png', LinkedArtifactFileType.image),
+        ('/tmp/shots/logo.SVG', LinkedArtifactFileType.image),
+        ('/tmp/shots/photo.heic', LinkedArtifactFileType.image),
+        ('/tmp/shots/banner.webp', LinkedArtifactFileType.image),
+        ('/tmp/captures/demo.mp4', LinkedArtifactFileType.video),
+        ('/tmp/captures/clip.MOV', LinkedArtifactFileType.video),
+        ('/tmp/captures/capture.webm', LinkedArtifactFileType.video),
+        ('/tmp/coverage/index.html', LinkedArtifactFileType.html),
+        ('/tmp/coverage/report.HTM', LinkedArtifactFileType.html),
+        (r'C:\Users\dev\Report.PDF', LinkedArtifactFileType.pdf),
+        ('/tmp/audio/voice-memo.m4a', LinkedArtifactFileType.audio),
+        ('/tmp/audio/sample.flac', LinkedArtifactFileType.audio),
+        ('/Users/dev/app/lib/main.dart', LinkedArtifactFileType.code),
+        ('/Users/dev/app/cmd/main.go', LinkedArtifactFileType.code),
+        ('/Users/dev/app/src/index.d.ts', LinkedArtifactFileType.code),
+        ('/Users/dev/app/Dockerfile', LinkedArtifactFileType.code),
+        ('/Users/dev/app/Dockerfile.prod', LinkedArtifactFileType.code),
+        ('/Users/dev/app/Makefile', LinkedArtifactFileType.code),
+        ('/Users/dev/app/CMakeLists.txt', LinkedArtifactFileType.code),
+        ('/Users/dev/app/config.json', LinkedArtifactFileType.data),
+        ('/Users/dev/app/pubspec.yaml', LinkedArtifactFileType.data),
+        ('/Users/dev/app/Cargo.toml', LinkedArtifactFileType.data),
+        ('/Users/dev/app/.env', LinkedArtifactFileType.data),
+        ('/Users/dev/app/.env.production', LinkedArtifactFileType.data),
+        ('/Users/dev/app/.gitignore', LinkedArtifactFileType.data),
+        (
+          '/Users/dev/reports/bench-2026.csv',
+          LinkedArtifactFileType.spreadsheet,
+        ),
+        ('/Users/dev/reports/metrics.xlsx', LinkedArtifactFileType.spreadsheet),
+        ('/Users/dev/scripts/deploy.sh', LinkedArtifactFileType.shell),
+        ('/Users/dev/scripts/build.ps1', LinkedArtifactFileType.shell),
+        ('/Users/dev/.zshrc', LinkedArtifactFileType.shell),
+        ('/Users/dev/changes/fix.patch', LinkedArtifactFileType.diff),
+        ('/Users/dev/changes/pr.diff', LinkedArtifactFileType.diff),
+        ('/Users/dev/dist/release.tar.gz', LinkedArtifactFileType.archive),
+        ('/Users/dev/dist/bundle.zip', LinkedArtifactFileType.archive),
+        ('/Users/dev/logs/session.log', LinkedArtifactFileType.text),
+        ('/Users/dev/notes.txt', LinkedArtifactFileType.text),
+        ('/Users/dev/repo/LICENSE', LinkedArtifactFileType.text),
+        ('/Users/dev/repo/README', LinkedArtifactFileType.text),
+        ('/Users/dev/build/output.bin', LinkedArtifactFileType.generic),
+        ('/Users/dev/build/artifact', LinkedArtifactFileType.generic),
+        ('/Users/dev/.unknown', LinkedArtifactFileType.generic),
+        ('/Users/dev/trailing.', LinkedArtifactFileType.generic),
+        (r'/tmp/reports/report\2026.md', LinkedArtifactFileType.markdown),
+      ];
+
+      for (final (rawPath, expected) in cases) {
+        final artifact = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.file,
+          path: rawPath,
+        );
+        expect(
+          artifact.fileType,
+          expected,
+          reason: 'Expected $expected for $rawPath',
+        );
+        expect(
+          LinkedArtifactFileType.fromFileName(rawPath),
+          expected,
+          reason: 'Expected fromFileName($rawPath) == $expected',
+        );
+        expect(artifact.categoryDisplayLabel, expected.displayLabel);
+        expect(artifact.referenceLabel, expected.displayLabel);
+      }
+
+      const pr = WindowLinkedArtifact(
+        kind: LinkedArtifactKind.pullRequest,
+        url: 'https://github.com/depollsoft/MonkeySSH/pull/482',
+      );
+      expect(pr.fileType, isNull);
+      expect(pr.categoryDisplayLabel, 'Pull request');
+
+      const link = WindowLinkedArtifact(
+        kind: LinkedArtifactKind.link,
+        url: 'https://example.com/report.pdf',
+      );
+      expect(link.fileType, isNull);
+      expect(link.categoryDisplayLabel, 'Link');
+    });
+
     test('restricts direct-open URLs to recognized PR and issue paths', () {
       const recognized = [
         (

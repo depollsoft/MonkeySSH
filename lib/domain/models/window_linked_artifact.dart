@@ -47,6 +47,341 @@ enum LinkedArtifactKind {
   };
 }
 
+/// Semantic file type inferred from a local `file` artifact's filename.
+///
+/// Drives file-type-specific glyphs in `LinkedArtifactIcon` as well as
+/// human-readable category labels in the linked-artifacts sheet and
+/// accessibility announcements.
+enum LinkedArtifactFileType {
+  /// Markdown documentation (`.md`, `.markdown`, `.mdx`, ...).
+  markdown('Markdown'),
+
+  /// Raster or vector image (`.png`, `.jpg`, `.svg`, `.webp`, ...).
+  image('Image'),
+
+  /// Video recording or clip (`.mp4`, `.mov`, `.webm`, ...).
+  video('Video'),
+
+  /// HTML page or web report (`.html`, `.htm`, `.xhtml`).
+  html('HTML'),
+
+  /// PDF document (`.pdf`).
+  pdf('PDF'),
+
+  /// Audio recording or clip (`.mp3`, `.wav`, `.flac`, `.m4a`, ...).
+  audio('Audio'),
+
+  /// Source code or build definition (`.dart`, `.go`, `.py`, `Dockerfile`, ...).
+  code('Code'),
+
+  /// Structured data or config (`.json`, `.yaml`, `.toml`, `.xml`, `.env`, ...).
+  data('Data'),
+
+  /// Tabular data or spreadsheet (`.csv`, `.tsv`, `.xlsx`, ...).
+  spreadsheet('Spreadsheet'),
+
+  /// Shell or command script (`.sh`, `.bash`, `.zsh`, `.ps1`, `.bat`, ...).
+  shell('Shell'),
+
+  /// Unified diff or patch file (`.diff`, `.patch`).
+  diff('Diff'),
+
+  /// Compressed archive or package (`.zip`, `.tar`, `.gz`, `.7z`, ...).
+  archive('Archive'),
+
+  /// Plain text, log, or prose document (`.txt`, `.log`, `.rst`, `README`, ...).
+  text('Text'),
+
+  /// Unclassified file fallback.
+  generic('File');
+
+  const LinkedArtifactFileType(this.displayLabel);
+
+  /// Human-readable file category label shown in the linked-artifacts sheet
+  /// and screen-reader announcements.
+  final String displayLabel;
+
+  /// Classifies [fileName] (basename or full path) into a
+  /// [LinkedArtifactFileType], falling back to [generic] when unrecognized.
+  static LinkedArtifactFileType fromFileName(String fileName) {
+    final baseName = _extractArtifactFileName(fileName);
+    if (baseName.isEmpty) return LinkedArtifactFileType.generic;
+    final lowerName = baseName.toLowerCase();
+
+    final exactMatch = _exactFileNames[lowerName];
+    if (exactMatch != null) return exactMatch;
+
+    if (lowerName.startsWith('.env.')) return LinkedArtifactFileType.data;
+    if (lowerName.startsWith('dockerfile.') ||
+        lowerName.startsWith('containerfile.')) {
+      return LinkedArtifactFileType.code;
+    }
+
+    final dot = lowerName.lastIndexOf('.');
+    if (dot <= 0 || dot == lowerName.length - 1) {
+      return LinkedArtifactFileType.generic;
+    }
+    final ext = lowerName.substring(dot);
+    return _extensionFileTypes[ext] ?? LinkedArtifactFileType.generic;
+  }
+
+  static const _exactFileNames = <String, LinkedArtifactFileType>{
+    'dockerfile': LinkedArtifactFileType.code,
+    'containerfile': LinkedArtifactFileType.code,
+    'makefile': LinkedArtifactFileType.code,
+    'gnumakefile': LinkedArtifactFileType.code,
+    'cmakelists.txt': LinkedArtifactFileType.code,
+    'gemfile': LinkedArtifactFileType.code,
+    'rakefile': LinkedArtifactFileType.code,
+    'vagrantfile': LinkedArtifactFileType.code,
+    'podfile': LinkedArtifactFileType.code,
+    'fastfile': LinkedArtifactFileType.code,
+    'appfile': LinkedArtifactFileType.code,
+    'matchfile': LinkedArtifactFileType.code,
+    'brewfile': LinkedArtifactFileType.code,
+    'justfile': LinkedArtifactFileType.code,
+    'procfile': LinkedArtifactFileType.code,
+    '.bashrc': LinkedArtifactFileType.shell,
+    '.bash_profile': LinkedArtifactFileType.shell,
+    '.zshrc': LinkedArtifactFileType.shell,
+    '.zprofile': LinkedArtifactFileType.shell,
+    '.profile': LinkedArtifactFileType.shell,
+    '.kshrc': LinkedArtifactFileType.shell,
+    '.env': LinkedArtifactFileType.data,
+    '.gitignore': LinkedArtifactFileType.data,
+    '.gitattributes': LinkedArtifactFileType.data,
+    '.editorconfig': LinkedArtifactFileType.data,
+    '.dockerignore': LinkedArtifactFileType.data,
+    '.npmrc': LinkedArtifactFileType.data,
+    '.prettierrc': LinkedArtifactFileType.data,
+    '.eslintrc': LinkedArtifactFileType.data,
+    'readme': LinkedArtifactFileType.text,
+    'license': LinkedArtifactFileType.text,
+    'licence': LinkedArtifactFileType.text,
+    'changelog': LinkedArtifactFileType.text,
+    'changes': LinkedArtifactFileType.text,
+    'notice': LinkedArtifactFileType.text,
+    'authors': LinkedArtifactFileType.text,
+    'contributing': LinkedArtifactFileType.text,
+    'todo': LinkedArtifactFileType.text,
+    'copying': LinkedArtifactFileType.text,
+  };
+
+  static const _extensionFileTypes = <String, LinkedArtifactFileType>{
+    // Markdown
+    '.md': LinkedArtifactFileType.markdown,
+    '.markdown': LinkedArtifactFileType.markdown,
+    '.mdown': LinkedArtifactFileType.markdown,
+    '.mkd': LinkedArtifactFileType.markdown,
+    '.mkdn': LinkedArtifactFileType.markdown,
+    '.mdx': LinkedArtifactFileType.markdown,
+
+    // Images
+    '.png': LinkedArtifactFileType.image,
+    '.jpg': LinkedArtifactFileType.image,
+    '.jpeg': LinkedArtifactFileType.image,
+    '.gif': LinkedArtifactFileType.image,
+    '.webp': LinkedArtifactFileType.image,
+    '.bmp': LinkedArtifactFileType.image,
+    '.svg': LinkedArtifactFileType.image,
+    '.avif': LinkedArtifactFileType.image,
+    '.heic': LinkedArtifactFileType.image,
+    '.heif': LinkedArtifactFileType.image,
+    '.ico': LinkedArtifactFileType.image,
+    '.tif': LinkedArtifactFileType.image,
+    '.tiff': LinkedArtifactFileType.image,
+
+    // Video
+    '.mp4': LinkedArtifactFileType.video,
+    '.mov': LinkedArtifactFileType.video,
+    '.m4v': LinkedArtifactFileType.video,
+    '.webm': LinkedArtifactFileType.video,
+    '.mkv': LinkedArtifactFileType.video,
+    '.avi': LinkedArtifactFileType.video,
+    '.ogv': LinkedArtifactFileType.video,
+    '.wmv': LinkedArtifactFileType.video,
+    '.flv': LinkedArtifactFileType.video,
+    '.3gp': LinkedArtifactFileType.video,
+
+    // HTML
+    '.html': LinkedArtifactFileType.html,
+    '.htm': LinkedArtifactFileType.html,
+    '.xhtml': LinkedArtifactFileType.html,
+    '.mhtml': LinkedArtifactFileType.html,
+
+    // PDF
+    '.pdf': LinkedArtifactFileType.pdf,
+
+    // Audio
+    '.mp3': LinkedArtifactFileType.audio,
+    '.wav': LinkedArtifactFileType.audio,
+    '.flac': LinkedArtifactFileType.audio,
+    '.m4a': LinkedArtifactFileType.audio,
+    '.aac': LinkedArtifactFileType.audio,
+    '.ogg': LinkedArtifactFileType.audio,
+    '.opus': LinkedArtifactFileType.audio,
+    '.weba': LinkedArtifactFileType.audio,
+    '.aiff': LinkedArtifactFileType.audio,
+    '.aif': LinkedArtifactFileType.audio,
+    '.wma': LinkedArtifactFileType.audio,
+
+    // Code
+    '.dart': LinkedArtifactFileType.code,
+    '.go': LinkedArtifactFileType.code,
+    '.py': LinkedArtifactFileType.code,
+    '.js': LinkedArtifactFileType.code,
+    '.mjs': LinkedArtifactFileType.code,
+    '.cjs': LinkedArtifactFileType.code,
+    '.jsx': LinkedArtifactFileType.code,
+    '.ts': LinkedArtifactFileType.code,
+    '.tsx': LinkedArtifactFileType.code,
+    '.rs': LinkedArtifactFileType.code,
+    '.c': LinkedArtifactFileType.code,
+    '.h': LinkedArtifactFileType.code,
+    '.cpp': LinkedArtifactFileType.code,
+    '.cxx': LinkedArtifactFileType.code,
+    '.cc': LinkedArtifactFileType.code,
+    '.hpp': LinkedArtifactFileType.code,
+    '.hxx': LinkedArtifactFileType.code,
+    '.m': LinkedArtifactFileType.code,
+    '.mm': LinkedArtifactFileType.code,
+    '.java': LinkedArtifactFileType.code,
+    '.kt': LinkedArtifactFileType.code,
+    '.kts': LinkedArtifactFileType.code,
+    '.scala': LinkedArtifactFileType.code,
+    '.groovy': LinkedArtifactFileType.code,
+    '.gradle': LinkedArtifactFileType.code,
+    '.clj': LinkedArtifactFileType.code,
+    '.cs': LinkedArtifactFileType.code,
+    '.fs': LinkedArtifactFileType.code,
+    '.vb': LinkedArtifactFileType.code,
+    '.swift': LinkedArtifactFileType.code,
+    '.rb': LinkedArtifactFileType.code,
+    '.pl': LinkedArtifactFileType.code,
+    '.pm': LinkedArtifactFileType.code,
+    '.lua': LinkedArtifactFileType.code,
+    '.r': LinkedArtifactFileType.code,
+    '.php': LinkedArtifactFileType.code,
+    '.tcl': LinkedArtifactFileType.code,
+    '.ex': LinkedArtifactFileType.code,
+    '.exs': LinkedArtifactFileType.code,
+    '.erl': LinkedArtifactFileType.code,
+    '.hrl': LinkedArtifactFileType.code,
+    '.hs': LinkedArtifactFileType.code,
+    '.lhs': LinkedArtifactFileType.code,
+    '.ml': LinkedArtifactFileType.code,
+    '.mli': LinkedArtifactFileType.code,
+    '.jl': LinkedArtifactFileType.code,
+    '.nim': LinkedArtifactFileType.code,
+    '.css': LinkedArtifactFileType.code,
+    '.scss': LinkedArtifactFileType.code,
+    '.sass': LinkedArtifactFileType.code,
+    '.less': LinkedArtifactFileType.code,
+    '.sql': LinkedArtifactFileType.code,
+    '.proto': LinkedArtifactFileType.code,
+    '.graphql': LinkedArtifactFileType.code,
+    '.gql': LinkedArtifactFileType.code,
+    '.vue': LinkedArtifactFileType.code,
+    '.svelte': LinkedArtifactFileType.code,
+    '.astro': LinkedArtifactFileType.code,
+    '.zig': LinkedArtifactFileType.code,
+    '.v': LinkedArtifactFileType.code,
+    '.asm': LinkedArtifactFileType.code,
+    '.s': LinkedArtifactFileType.code,
+    '.cmake': LinkedArtifactFileType.code,
+    '.mk': LinkedArtifactFileType.code,
+    '.dockerfile': LinkedArtifactFileType.code,
+    '.tf': LinkedArtifactFileType.code,
+    '.tfvars': LinkedArtifactFileType.code,
+    '.hcl': LinkedArtifactFileType.code,
+    '.nix': LinkedArtifactFileType.code,
+    '.sol': LinkedArtifactFileType.code,
+    '.glsl': LinkedArtifactFileType.code,
+    '.wgsl': LinkedArtifactFileType.code,
+    '.metal': LinkedArtifactFileType.code,
+
+    // Data / config
+    '.json': LinkedArtifactFileType.data,
+    '.jsonc': LinkedArtifactFileType.data,
+    '.jsonl': LinkedArtifactFileType.data,
+    '.ndjson': LinkedArtifactFileType.data,
+    '.yaml': LinkedArtifactFileType.data,
+    '.yml': LinkedArtifactFileType.data,
+    '.toml': LinkedArtifactFileType.data,
+    '.xml': LinkedArtifactFileType.data,
+    '.xsl': LinkedArtifactFileType.data,
+    '.xsd': LinkedArtifactFileType.data,
+    '.plist': LinkedArtifactFileType.data,
+    '.ini': LinkedArtifactFileType.data,
+    '.cfg': LinkedArtifactFileType.data,
+    '.conf': LinkedArtifactFileType.data,
+    '.properties': LinkedArtifactFileType.data,
+    '.env': LinkedArtifactFileType.data,
+    '.lock': LinkedArtifactFileType.data,
+
+    // Spreadsheets / tables
+    '.csv': LinkedArtifactFileType.spreadsheet,
+    '.tsv': LinkedArtifactFileType.spreadsheet,
+    '.xls': LinkedArtifactFileType.spreadsheet,
+    '.xlsx': LinkedArtifactFileType.spreadsheet,
+    '.ods': LinkedArtifactFileType.spreadsheet,
+    '.numbers': LinkedArtifactFileType.spreadsheet,
+    '.parquet': LinkedArtifactFileType.spreadsheet,
+
+    // Shell / scripts
+    '.sh': LinkedArtifactFileType.shell,
+    '.bash': LinkedArtifactFileType.shell,
+    '.zsh': LinkedArtifactFileType.shell,
+    '.fish': LinkedArtifactFileType.shell,
+    '.ksh': LinkedArtifactFileType.shell,
+    '.csh': LinkedArtifactFileType.shell,
+    '.ps1': LinkedArtifactFileType.shell,
+    '.psm1': LinkedArtifactFileType.shell,
+    '.bat': LinkedArtifactFileType.shell,
+    '.cmd': LinkedArtifactFileType.shell,
+
+    // Diffs / patches
+    '.diff': LinkedArtifactFileType.diff,
+    '.patch': LinkedArtifactFileType.diff,
+
+    // Archives / packages
+    '.zip': LinkedArtifactFileType.archive,
+    '.tar': LinkedArtifactFileType.archive,
+    '.gz': LinkedArtifactFileType.archive,
+    '.tgz': LinkedArtifactFileType.archive,
+    '.bz2': LinkedArtifactFileType.archive,
+    '.tbz2': LinkedArtifactFileType.archive,
+    '.xz': LinkedArtifactFileType.archive,
+    '.txz': LinkedArtifactFileType.archive,
+    '.zst': LinkedArtifactFileType.archive,
+    '.7z': LinkedArtifactFileType.archive,
+    '.rar': LinkedArtifactFileType.archive,
+    '.dmg': LinkedArtifactFileType.archive,
+    '.pkg': LinkedArtifactFileType.archive,
+    '.apk': LinkedArtifactFileType.archive,
+    '.ipa': LinkedArtifactFileType.archive,
+    '.deb': LinkedArtifactFileType.archive,
+    '.rpm': LinkedArtifactFileType.archive,
+    '.whl': LinkedArtifactFileType.archive,
+    '.jar': LinkedArtifactFileType.archive,
+    '.war': LinkedArtifactFileType.archive,
+
+    // Plain text / prose documents
+    '.txt': LinkedArtifactFileType.text,
+    '.log': LinkedArtifactFileType.text,
+    '.rst': LinkedArtifactFileType.text,
+    '.rtf': LinkedArtifactFileType.text,
+    '.adoc': LinkedArtifactFileType.text,
+    '.asciidoc': LinkedArtifactFileType.text,
+    '.tex': LinkedArtifactFileType.text,
+    '.org': LinkedArtifactFileType.text,
+    '.doc': LinkedArtifactFileType.text,
+    '.docx': LinkedArtifactFileType.text,
+    '.odt': LinkedArtifactFileType.text,
+    '.pages': LinkedArtifactFileType.text,
+  };
+}
+
 /// Known agent-reported status values across artifact kinds.
 enum LinkedArtifactStatus {
   /// Open PR or issue.
@@ -263,17 +598,18 @@ class WindowLinkedArtifact {
   }
 
   /// Basename of [path] for local file artifacts.
-  String get fileName {
-    final raw = path?.trim() ?? '';
-    if (raw.isEmpty) return '';
-    final isWindows = _isWindowsArtifactPath(raw);
-    final normalized = isWindows ? raw.replaceAll(r'\', '/') : raw;
-    final trimmed = normalized.endsWith('/')
-        ? normalized.substring(0, normalized.length - 1)
-        : normalized;
-    final slash = trimmed.lastIndexOf('/');
-    return slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
-  }
+  String get fileName => _extractArtifactFileName(path ?? '');
+
+  /// Semantic file type inferred from [fileName] for local file artifacts, or
+  /// `null` for non-file artifacts (PRs, issues, links).
+  LinkedArtifactFileType? get fileType =>
+      isLocalFile ? LinkedArtifactFileType.fromFileName(fileName) : null;
+
+  /// Human-readable category label reflecting the specific [fileType] for
+  /// local files (e.g. `Markdown`, `Image`, `Video`, `HTML`) or the artifact
+  /// [kind] for PRs, issues, and links.
+  String get categoryDisplayLabel =>
+      fileType?.displayLabel ?? kind.displayLabel;
 
   /// Tail-preserving compact path for sheet display (e.g.
   /// `…/docs/reconnect-spec.md`) so the filename and parent directory stay
@@ -357,7 +693,7 @@ class WindowLinkedArtifact {
 
   /// Secondary repository/reference line shown in the linked-artifacts sheet.
   String? get referenceLabel {
-    if (isLocalFile) return kind.displayLabel;
+    if (isLocalFile) return categoryDisplayLabel;
     if (repo != null && repo!.isNotEmpty && number != null && number! > 0) {
       return '$repo$compactLabel';
     }
@@ -503,6 +839,18 @@ class WindowLinkedArtifact {
     final trimmed = raw.trim();
     return trimmed.isEmpty ? null : trimmed;
   }
+}
+
+String _extractArtifactFileName(String raw) {
+  final trimmedRaw = raw.trim();
+  if (trimmedRaw.isEmpty) return '';
+  final isWindows = _isWindowsArtifactPath(trimmedRaw);
+  final normalized = isWindows ? trimmedRaw.replaceAll(r'\', '/') : trimmedRaw;
+  final trimmed = normalized.endsWith('/')
+      ? normalized.substring(0, normalized.length - 1)
+      : normalized;
+  final slash = trimmed.lastIndexOf('/');
+  return slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
 }
 
 bool _isWindowsArtifactPath(String p) {
