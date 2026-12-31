@@ -8477,6 +8477,7 @@ final class _PendingV2Turn {
   final String? steerLocalMessageId;
   final List<AcpContentBlock>? steerContent;
   final Completer<_V2TurnOutcome> completer = Completer<_V2TurnOutcome>();
+  Object? requestId;
   bool sent = false;
   bool inserted = false;
   bool sawPriorForegroundIdle = false;
@@ -9971,6 +9972,14 @@ class _SessionController {
       _state.v2BackgroundWork.isNotEmpty ||
       _state.childStates.values.any((child) => _isChildWorking(child.status)) ||
       (_copilotBridge?.hasActiveTasks ?? false);
+
+  /// Whether this attachment has heard from the agent whether it works, or
+  /// waits to hear so. What is replayed after that is not history, but what
+  /// came during a break in the connection.
+  bool get _followsRootState =>
+      _liveRootExecutionState != null ||
+      identical(_pendingV2Turn?.attachment, attachment) ||
+      identical(_pendingV2SteerTurn?.attachment, attachment);
 
   bool get _isActivelyLoadingSession =>
       attachment.client.connection.isLoadingSession(_key.acpSessionId);
@@ -14766,17 +14775,21 @@ class _SessionController {
             !_isRewoundChild(notification.sessionId)) {
       _recordLiveTool(notification.sessionId, update);
     }
-    if (notification.sessionId == _key.acpSessionId &&
-        !notification.isReplay &&
-        !_isActivelyLoadingSession) {
+    // A turn can end while the connection is broken. The end is then replayed.
+    final isLive =
+        !_isActivelyLoadingSession &&
+        (!notification.isReplay ||
+            (notification.update is AcpStateUpdate &&
+                notification.sessionId == _key.acpSessionId &&
+                _followsRootState));
+    if (notification.sessionId == _key.acpSessionId && isLive) {
       _observeLiveRootSteerUpdate(notification.update);
       if (notification.update case final AcpStateUpdate stateUpdate) {
         _onLiveRootStateUpdate(stateUpdate);
       }
     }
     final hadAgentTurnBeforeObserve = _backgroundWork.state.agentTurn;
-    if (!notification.isReplay &&
-        !_isActivelyLoadingSession &&
+    if (isLive &&
         _backgroundWork.observe(
           scope: _childScope(notification.sessionId),
           sessionId: notification.sessionId,
@@ -14902,6 +14915,15 @@ class _SessionController {
     }
   }
 
+  /// The transport can still be holding this prompt while the chat catches
+  /// up. Even a live idle after the replay boundary then ends an older turn.
+  bool _wasUntaken(_PendingV2Turn turn) =>
+      turn.attachment.promptDelivery(
+        _key.acpSessionId,
+        requestId: turn.requestId,
+      ) ==
+      AcpInputDelivery.notSent;
+
   void _onLiveRootStateUpdate(AcpStateUpdate update) {
     _liveRootExecutionState = update.state;
     final pending = _pendingV2Turn;
@@ -14990,6 +15012,8 @@ class _SessionController {
           // that earlier work and must not complete the newly queued prompt
           // awaiting insertion.
           pending.sawPriorForegroundIdle = true;
+        } else if (_wasUntaken(pending)) {
+          // Another turn ended.
         } else {
           // Genuine fast idle after our prompt left the client (and after any
           // prior foreground work already went idle). Buffer until the async
@@ -15008,7 +15032,7 @@ class _SessionController {
           // Earlier detached foreground work went idle before our steer prompt
           // started its own turn.
           pendingSteer.sawPriorForegroundIdle = true;
-        } else if (pendingSteer.sent) {
+        } else if (pendingSteer.sent && !_wasUntaken(pendingSteer)) {
           pendingSteer.bufferedFastIdleOutcome = outcome;
           return;
         }
@@ -16808,6 +16832,7 @@ class _SessionController {
       sessionId: sessionId,
       content: queued.content,
       onRequestId: (id) => requestId = id,
+      maySendAgain: () => _maySendAgain(queued),
       onSent: () {
         sent = true;
         _hadPromptSubmission = true;
@@ -16929,7 +16954,7 @@ class _SessionController {
         steerAttachment,
         error,
         stackTrace,
-        sent: true,
+        sent: !_neverArrived(error),
         outputAtDispatch: outputAtDispatch,
         outputAtError: getOutputAtError(),
         requestId: getRequestId(),
@@ -16937,6 +16962,29 @@ class _SessionController {
         seq: seq,
       );
     }
+  }
+
+  /// Whether a break in the network took a request before the agent got it.
+  static bool _neverArrived(Object error) =>
+      error is AcpRequestLostException && !error.maybeDelivered;
+
+  /// Whether [queued], which a break in the network took before the agent got
+  /// it, may go out now. The user may have stopped it since, or have given up
+  /// on it and typed the same again.
+  bool _maySendAgain(_QueuedAcpPrompt queued) =>
+      !_disposed &&
+      _state.promptStatus != AcpPromptStatus.cancelling &&
+      !_queuedAgain(queued);
+
+  bool _queuedAgain(_QueuedAcpPrompt queued) {
+    String encode(_QueuedAcpPrompt prompt) =>
+        jsonEncode([for (final block in prompt.content) block.toJson()]);
+    return _promptQueue.any(
+      (later) =>
+          !identical(later, queued) &&
+          later.encodedBytes == queued.encodedBytes &&
+          encode(later) == encode(queued),
+    );
   }
 
   void _handlePromptError(
@@ -17041,11 +17089,23 @@ class _SessionController {
         ? _timelineBuilder.snapshot()
         : _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
     final mapped = _mapPromptError(error);
+    // Typed again since: that copy goes out, so this one is not handed back.
+    final sentTwice = _neverArrived(error) && _queuedAgain(queued);
+    // Nothing the user has to be told: they stopped it or sent it again, or
+    // the chat already says why it is closed.
+    final silent =
+        _neverArrived(error) &&
+        (sentTwice ||
+            detached ||
+            _state.promptStatus == AcpPromptStatus.cancelling);
     if (turn != null) {
       final olderStillInFlight = turn.hasOlderInFlight(seq);
       final recordTurnError =
-          !preAdmission ||
-          (!olderStillInFlight && !turn.detachedOrigin && !turn.hasOutcome);
+          !silent &&
+          (!preAdmission ||
+              (!olderStillInFlight &&
+                  !turn.detachedOrigin &&
+                  !turn.hasOutcome));
       if (recordTurnError) {
         turn.recordError(seq, mapped);
       }
@@ -17080,7 +17140,7 @@ class _SessionController {
           promptStatus: AcpPromptStatus.idle,
           activeModel: rollbackModel ? modelChange.previousModel : null,
           clearActiveModel: rollbackModel && modelChange.previousModel == null,
-          error: mapped,
+          error: silent ? null : mapped,
           timeline: rolledBackTimeline,
         ),
         syncActiveModel: !rollbackModel,
@@ -17088,7 +17148,9 @@ class _SessionController {
     }
     if (!queued.completer.isCompleted) {
       queued.completer.completeError(
-        !sent
+        sentTwice
+            ? const AcpQueuedPromptCancelledException()
+            : !sent
             ? const AcpPromptNotSentException()
             : midTurn
             ? AcpPromptFailedMidTurnException(error)
@@ -17209,6 +17271,7 @@ class _SessionController {
         final result = await steerAttachment.client.steer(
           sessionId: sessionId,
           content: queued.content,
+          maySendAgain: () => _maySendAgain(queued),
           onSent: () => sent = true,
         );
         outcome = result.outcome;
@@ -17236,6 +17299,7 @@ class _SessionController {
           fallbackToInterrupt = true;
           outcome = AcpSteeringOutcome.declined;
         } else if (!sent ||
+            _neverArrived(error) ||
             (error is AcpRemoteException &&
                 error is! AcpRequestCancelledException)) {
           outcome = AcpSteeringOutcome.declined;
@@ -17394,6 +17458,8 @@ class _SessionController {
         sessionId: sessionId,
         content: queued.content,
         idempotencyKey: queued.idempotencyKey,
+        onRequestId: (id) => steerTurn.requestId = id,
+        maySendAgain: () => _maySendAgain(queued),
         onSent: () {
           sent = true;
           _hadPromptSubmission = true;
@@ -17473,6 +17539,7 @@ class _SessionController {
       return outcome;
     } on Object catch (error, stack) {
       if (!sent ||
+          _neverArrived(error) ||
           (error is AcpRemoteException &&
               error is! AcpRequestCancelledException)) {
         return AcpSteeringOutcome.declined;
@@ -18070,7 +18137,11 @@ class _SessionController {
             idempotencyKey: promptAttachment.client.isV2
                 ? queued.idempotencyKey
                 : null,
-            onRequestId: (id) => requestId = id,
+            onRequestId: (id) {
+              requestId = id;
+              v2Turn?.requestId = id;
+            },
+            maySendAgain: () => _maySendAgain(queued),
             onSent: () {
               sent = true;
               _hadPromptSubmission = true;
@@ -18214,6 +18285,7 @@ class _SessionController {
             }
           }
         } on Object catch (error, stackTrace) {
+          if (_neverArrived(error)) sent = false;
           _writingOwnPrompt = false;
           if (identical(_pendingV2Turn, v2Turn)) {
             _pendingV2Turn = null;
@@ -21796,6 +21868,12 @@ class _SessionController {
       kind: AcpSessionErrorKind.transport,
       message: 'The agent connection closed.',
       retryable: true,
+    ),
+    AcpRequestLostException(:final maybeDelivered) => AcpSessionError(
+      kind: AcpSessionErrorKind.transport,
+      message: maybeDelivered
+          ? 'The connection dropped before the agent answered.'
+          : 'The connection dropped before your message reached the agent.',
     ),
     MonkeyMuxAcpBridgeException() => _manager._mapBridgeError(error),
     _ => const AcpSessionError(
