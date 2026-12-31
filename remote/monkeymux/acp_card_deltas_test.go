@@ -791,18 +791,25 @@ func TestAcpCardDeltasKeepCallsApart(t *testing.T) {
 	plan := func(fields string) string {
 		return historyTestUpdate("root", "plan_update", fmt.Sprintf(`"plan":{%s"type":"markdown","content":%s}`, fields, text))
 	}
+	one := plan(`"planId":"a",`)
+	// As many texts in front of the long one as the card of a call has.
+	like := plan(`"planId":"a","title":"b",`)
+	call := card(`"toolCallId":"a"`)
 	for name, test := range map[string]struct {
-		second, want string
+		first, second, want string
 	}{
-		"one plan":           {plan(`"planId":"a",`), change},
-		"two plans":          {plan(`"planId":"b",`), whole},
-		"a plan without ID":  {plan(""), unmarked},
-		"an ID out of place": {strings.Replace(plan(""), `"plan":{`, `"planId":"a","toolCallId":"a","plan":{`, 1), unmarked},
+		"one plan":                    {one, one, change},
+		"two plans":                   {one, plan(`"planId":"b",`), whole},
+		"a plan without ID":           {one, plan(""), unmarked},
+		"an ID out of place":          {one, strings.Replace(plan(""), `"plan":{`, `"planId":"a","toolCallId":"a","plan":{`, 1), unmarked},
+		"a call with a plan's ID":     {like, call, whole},
+		"a plan with a call's ID":     {call, like, whole},
+		"a call, by its other update": {call, strings.Replace(call, "tool_call_update", "tool_call", 1), change},
 	} {
 		client := &acpBridgeClient{cards: new(acpCardLines)}
 		app := &cardTestApp{T: t}
 		var sent bytes.Buffer
-		for index, frame := range []string{plan(`"planId":"a",`), test.second} {
+		for index, frame := range []string{test.first, test.second} {
 			sent.Reset()
 			message := cardTestMessage(uint64(index+1), frame)
 			if err := client.writeFrame(&sent, message); err != nil {

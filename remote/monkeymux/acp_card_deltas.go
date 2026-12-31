@@ -46,6 +46,12 @@ type acpCardOf struct {
 	acpCardCall
 }
 
+// follows says whether both are cards of one call or of one plan. A call and a
+// plan can have the same ID.
+func (c acpCardOf) follows(last acpCardOf) bool {
+	return c.acpCardCall == last.acpCardCall && (c.kind == "plan_update") == (last.kind == "plan_update")
+}
+
 // acpCardMark goes in front of a line. Without a base, the line is whole.
 type acpCardMark struct {
 	Slot     int    `json:"slot"`
@@ -102,7 +108,7 @@ func (c *acpBridgeClient) writeFrame(writer io.Writer, message acpWireMessage) e
 	last := &c.cards[slot]
 	mark := acpCardMark{Slot: slot, Sequence: message.Sequence}
 	send := acpWireMessage{Card: &mark}
-	if last.line != nil && last.card.acpCardCall == message.card.acpCardCall {
+	if last.line != nil && message.card.follows(last.card) {
 		if parts := acpCardParts(last.line, line); parts != nil {
 			mark.Base, mark.Sum, mark.Parts = last.sequence, acpCardSum(line), parts
 			send.Version, send.Type, send.BridgeID = message.Version, message.Type, message.BridgeID
@@ -147,7 +153,7 @@ func (c acpCardOf) outline() json.RawMessage {
 func (l *acpCardLines) slotFor(card acpCardOf) int {
 	oldest := 0
 	for i := range l {
-		if l[i].line != nil && l[i].card.acpCardCall == card.acpCardCall {
+		if l[i].line != nil && card.follows(l[i].card) {
 			return i
 		}
 		if l[i].sequence < l[oldest].sequence {
