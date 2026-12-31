@@ -26,7 +26,8 @@ class _Server extends SlowSftpServer {
          DistantSftpClient(
            InMemorySftpClient()
              ..writeFile('/home/demo/big', Uint8List(size))
-             ..writeFile('/home/demo/picture', Uint8List(128 * _kib)),
+             ..writeFile('/home/demo/picture', Uint8List(128 * _kib))
+             ..writeFile('/home/demo/empty', Uint8List(0)),
          ),
        );
 
@@ -106,6 +107,25 @@ void registerDomainServicesSftpTransferWindowTests() {
           hasLength(lessThan(5)),
           reason: '$waits',
         );
+      });
+    });
+
+    test('does not take empty files for a fast link', () {
+      fakeAsync((async) {
+        final server = _Server(async, bytesPerSecond: 512 * _kib);
+        // Their size is not known before, so each asks for a whole chunk.
+        for (var i = 0; i < 16; i++) {
+          server.download('empty').ignore();
+        }
+        async.elapse(const Duration(seconds: 1));
+        server.download('big').ignore();
+        for (var i = 0; i < 6; i++) {
+          async.elapse(const Duration(milliseconds: 500));
+          expect(
+            server.time(() => server.client.stat('/home/demo')),
+            lessThan(const Duration(seconds: 2)),
+          );
+        }
       });
     });
 
