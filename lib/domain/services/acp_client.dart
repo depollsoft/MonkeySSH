@@ -1082,17 +1082,27 @@ final class AcpClient {
     return AcpSessionSetupResult.fromJson(_requireObject(result)).configOptions;
   }
 
-  /// Sets the legacy ACP session mode.
-  Future<void> setMode({
+  /// Returns the provider's mode, or null for a bare acknowledgement.
+  Future<String?> setMode({
     required String sessionId,
     required String modeId,
     Duration? timeout,
   }) async {
-    await connection.request(
+    final response = await connection.request(
       'session/set_mode',
       params: <String, Object?>{'sessionId': sessionId, 'modeId': modeId},
       timeout: timeout,
     );
+    final result = AcpJson.object(response);
+    if (result == null) return null;
+    for (final fields in [result, AcpJson.object(result['modes'])]) {
+      if (fields == null) continue;
+      for (final key in ['currentModeId', 'modeId']) {
+        final id = AcpJson.identifier(fields, key)?.trim();
+        if (id != null && id.isNotEmpty) return id;
+      }
+    }
+    return null;
   }
 
   /// Sets a provider's legacy ACP model extension.

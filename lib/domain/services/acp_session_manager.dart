@@ -1941,8 +1941,9 @@ class AcpSessionManager {
           ? 'accept-edits'
           : cachedMode;
       final restartMode =
-          permissionPolicy == null ||
-              permissionPolicy == AcpPermissionPolicy.autoAcceptEdits
+          providerId == AcpBuiltinProviderIds.antigravity &&
+              (permissionPolicy == null ||
+                  permissionPolicy == AcpPermissionPolicy.autoAcceptEdits)
           ? _SessionController._confirmedRestartMode(
               recovery?.recoveryMode ?? fallbackMode,
               hostPolicy ?? previous?.permissionPolicy,
@@ -15750,39 +15751,16 @@ class _SessionController {
           case AcpUsageUpdate():
             next = next.copyWith(usage: update);
           case AcpCurrentModeUpdate(:final modeId):
-            if (!_isActivelyLoadingSession && !notification.isReplay) {
+            final live = !_isActivelyLoadingSession && !notification.isReplay;
+            if (live) {
               _sessionSetupChangeCount++;
               _currentModeUpdateCount++;
-              // Antigravity exposes the same control through both APIs.
-              // Reconcile from the live mode even when the config selector
-              // has not received a separate config_option_update.
-              if (_key.providerId == AcpBuiltinProviderIds.antigravity) {
-                final mode = _modeOption(next);
-                if (mode != null && mode.offers(modeId)) {
-                  _configOptionUpdateCount++;
-                  next = next.copyWith(
-                    configOptions: [
-                      for (final option in next.configOptions)
-                        if (identical(option, mode))
-                          mode.withCurrentValue(modeId)
-                        else
-                          option,
-                    ],
-                  );
-                }
+              if (_key.providerId == AcpBuiltinProviderIds.antigravity &&
+                  _modeOption(next)?.offers(modeId) == true) {
+                _configOptionUpdateCount++;
               }
             }
-            final modes = next.modeState;
-            if (modes != null) {
-              next = next.copyWith(
-                modeState: AcpSessionModeState(
-                  currentModeId: modeId,
-                  availableModes: modes.availableModes,
-                  meta: modes.meta,
-                  extensions: modes.extensions,
-                ),
-              );
-            }
+            next = _withReportedMode(next, modeId, live: live);
           case AcpCurrentModelUpdate(:final modelId):
             final models = next.modelState;
             if (models != null) {
@@ -18387,12 +18365,6 @@ class _SessionController {
     }
     final mode =
         _modeOption(state)?.currentValue ?? state.modeState?.currentModeId;
-    // Older clients could save a local edit grant without switching
-    // Antigravity out of Default. Request only that edit capability.
-    if ((mode == 'default' || mode == null) &&
-        state.permissionPolicy == AcpPermissionPolicy.autoAcceptEdits) {
-      return 'accept-edits';
-    }
     return _confirmedRestartMode(mode, state.permissionPolicy);
   }
 
@@ -18400,6 +18372,13 @@ class _SessionController {
     String? mode,
     AcpPermissionPolicy? policy,
   ) {
+    // Older clients saved a local grant without switching Antigravity out
+    // of Default. A local copy and the corresponding bridge snapshot must
+    // both request Accept edits and wait for provider confirmation.
+    if ((mode == 'default' || mode == null) &&
+        policy == AcpPermissionPolicy.autoAcceptEdits) {
+      return 'accept-edits';
+    }
     if (mode == 'default' || mode == 'plan') return mode;
     return policy == AcpPermissionPolicy.autoAcceptEdits &&
             (mode == 'auto' || mode == 'accept-edits')
@@ -18992,9 +18971,12 @@ class _SessionController {
     // A restrictive launch override is scoped to this chat. Persisting it
     // here would silently disable the saved edit grant on the next launch.
     final saved = _savedConfigForNewSession;
+    final savedMode = saved?.configOptions['mode'] ?? saved?.legacyModeId;
     if (_key.providerId == AcpBuiltinProviderIds.antigravity &&
         (confirmed['mode'] == 'default' || confirmed['mode'] == 'plan') &&
-        saved?.permissionPolicy == AcpPermissionPolicy.autoAcceptEdits) {
+        (saved?.permissionPolicy == AcpPermissionPolicy.autoAcceptEdits ||
+            savedMode == 'auto' ||
+            savedMode == 'accept-edits')) {
       confirmed.remove('mode');
     }
     if (confirmed.isEmpty) return;
@@ -19248,30 +19230,9 @@ class _SessionController {
       final timeout = remainingBudget();
       if (timeout != null) {
         try {
-          final beforeModeUpdate = _currentModeUpdateCount;
-          await attachment.client.setMode(
-            sessionId: _key.acpSessionId,
-            modeId: savedModeId,
-            timeout: timeout,
-          );
+          await _requestLegacyMode(savedModeId, timeout: timeout);
           applied++;
           if (_disposed || !_holdsAttachment) return;
-          _flushPendingSessionUpdates();
-          final latestModes = _state.modeState;
-          if (beforeModeUpdate == _currentModeUpdateCount &&
-              latestModes != null &&
-              latestModes.currentModeId != savedModeId) {
-            _update(
-              (s) => s.copyWith(
-                modeState: AcpSessionModeState(
-                  currentModeId: savedModeId,
-                  availableModes: latestModes.availableModes,
-                  meta: latestModes.meta,
-                  extensions: latestModes.extensions,
-                ),
-              ),
-            );
-          }
         } on AcpConnectionClosedException {
           rethrow;
         } on Object catch (error) {
@@ -19520,43 +19481,21 @@ class _SessionController {
               }
             } else if (desiredMode != modeState.currentModeId) {
               _sessionSetupChangeCount++;
-              final modeSeqBefore = _currentModeUpdateCount;
               try {
-                await attachment.client.setMode(
-                  sessionId: _key.acpSessionId,
-                  modeId: desiredMode,
+                final confirmed = await _requestLegacyMode(
+                  desiredMode,
                   timeout: timeout,
                 );
                 if (_disposed || !_holdsAttachment) return;
-                _flushPendingSessionUpdates();
-                final latestModes = _state.modeState;
-                final hasAuthoritativeModeUpdate =
-                    _currentModeUpdateCount > modeSeqBefore;
-                if (hasAuthoritativeModeUpdate) {
-                  if (isDowngrade &&
-                      latestModes != null &&
-                      latestModes.currentModeId != desiredMode) {
-                    throw _LaunchException(
-                      _key,
-                      const AcpSessionError(
-                        kind: AcpSessionErrorKind.protocol,
-                        message:
-                            'Target agent did not apply the inherited '
-                            'permission restriction.',
-                        retryable: true,
-                      ),
-                    );
-                  }
-                } else if (latestModes != null &&
-                    latestModes.currentModeId != desiredMode) {
-                  _update(
-                    (s) => s.copyWith(
-                      modeState: AcpSessionModeState(
-                        currentModeId: desiredMode,
-                        availableModes: latestModes.availableModes,
-                        meta: latestModes.meta,
-                        extensions: latestModes.extensions,
-                      ),
+                if (isDowngrade && !confirmed) {
+                  throw _LaunchException(
+                    _key,
+                    const AcpSessionError(
+                      kind: AcpSessionErrorKind.protocol,
+                      message:
+                          'Target agent did not apply the inherited '
+                          'permission restriction.',
+                      retryable: true,
                     ),
                   );
                 }
@@ -19881,6 +19820,59 @@ class _SessionController {
     }
   }
 
+  // A live update wins over the RPC result. Only a bare acknowledgement
+  // without a live update implies that the requested mode took effect.
+  Future<bool> _requestLegacyMode(String requested, {Duration? timeout}) async {
+    final before = _currentModeUpdateCount;
+    final reported = await attachment.client.setMode(
+      sessionId: _key.acpSessionId,
+      modeId: requested,
+      timeout: timeout,
+    );
+    if (_disposed || !_holdsAttachment) return false;
+    _flushPendingSessionUpdates();
+    final modes = _state.modeState;
+    if (before != _currentModeUpdateCount) {
+      return modes?.currentModeId == requested;
+    }
+    final active = reported ?? requested;
+    if (modes != null) {
+      _update((s) => _withReportedMode(s, active));
+    }
+    return active == requested;
+  }
+
+  AcpSessionState _withReportedMode(
+    AcpSessionState state,
+    String id, {
+    bool live = true,
+  }) {
+    final modes = state.modeState;
+    final selector =
+        live && _key.providerId == AcpBuiltinProviderIds.antigravity
+        ? _modeOption(state)
+        : null;
+    return state.copyWith(
+      modeState: modes == null
+          ? null
+          : AcpSessionModeState(
+              currentModeId: id,
+              availableModes: modes.availableModes,
+              meta: modes.meta,
+              extensions: modes.extensions,
+            ),
+      configOptions: selector != null && selector.offers(id)
+          ? [
+              for (final option in state.configOptions)
+                if (identical(option, selector))
+                  selector.withCurrentValue(id)
+                else
+                  option,
+            ]
+          : state.configOptions,
+    );
+  }
+
   Future<void> setMode(
     String modeId, {
     bool remember = true,
@@ -19888,31 +19880,13 @@ class _SessionController {
   }) async {
     _sessionSetupChangeCount++;
     _pendingAntigravityRestriction = null;
-    final modeSeqBefore = _currentModeUpdateCount;
     final previousModePolicy = inferAcpModePermissionPolicy(
       _state.configOptions,
       _state.modeState,
       providerId: _key.providerId,
     );
-    await attachment.client.setMode(
-      sessionId: _key.acpSessionId,
-      modeId: modeId,
-    );
-    _flushPendingSessionUpdates();
-    final modes = _state.modeState;
-    final hasAuthoritativeModeUpdate = _currentModeUpdateCount > modeSeqBefore;
-    if (!hasAuthoritativeModeUpdate && modes != null) {
-      _update(
-        (s) => s.copyWith(
-          modeState: AcpSessionModeState(
-            currentModeId: modeId,
-            availableModes: modes.availableModes,
-            meta: modes.meta,
-            extensions: modes.extensions,
-          ),
-        ),
-      );
-    }
+    final confirmed = await _requestLegacyMode(modeId);
+    if (_disposed || !_holdsAttachment) return;
     final changedPermissionMode =
         _state.modeState != null &&
         isAcpPermissionModeState(_state.modeState!) &&
@@ -19925,8 +19899,12 @@ class _SessionController {
       fromUserAction: fromUserAction && changedPermissionMode,
     );
     if (remember &&
-        (!hasAuthoritativeModeUpdate ||
-            _state.modeState?.currentModeId == modeId)) {
+        !confirmed &&
+        _key.providerId == AcpBuiltinProviderIds.antigravity &&
+        (modeId == 'default' || modeId == 'plan')) {
+      _pendingAntigravityRestriction = modeId;
+    }
+    if (remember && confirmed) {
       if (_key.providerId == AcpBuiltinProviderIds.antigravity) {
         if (fromUserAction) await _rememberAntigravityRestriction(modeId);
         await _rememberConfigOption(

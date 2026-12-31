@@ -1817,6 +1817,7 @@ void main() {
         String initialMode = 'default',
         bool legacyOnly = false,
         bool keepDefault = false,
+        String? modeReply,
         bool Function()? failLoad,
         void Function(FakeAcpTransport, Object)? onEdits,
         void Function(FakeAcpTransport, Object)? onDefault,
@@ -1845,7 +1846,7 @@ void main() {
                   },
                 });
               }
-              wire.reply(id, const <String, Object?>{});
+              wire.reply(id, <String, Object?>{'currentModeId': ?modeReply});
               return true;
             }
             if (method == 'session/load' && failLoad?.call() == true) {
@@ -2159,27 +2160,102 @@ void main() {
         },
       );
 
-      test('a legacy restore keeps the agent-reported Default', () async {
-        await configStore.saveConfigOption(
-          1,
-          providerId,
-          configId: 'mode',
-          value: 'auto',
-        );
-        final bridge = connector(legacyOnly: true, keepDefault: true);
+      test('a legacy mode reply can decline an edit grant without sending an update', () async {
+        final bridge = connector(legacyOnly: true, modeReply: 'default');
         final manager = buildManager(bridge);
         final key = await startNew(manager, providerId: providerId);
-        expect(
-          bridge.transportList.single
-              .paramsFor('session/set_mode')
-              .single['modeId'],
-          'auto',
-        );
+        await manager.setMode(key, 'auto');
         final state = manager.state.byKeyValue(key.value)!;
         expect(state.modeState!.currentModeId, 'default');
         expect(state.permissionPolicy, AcpPermissionPolicy.ask);
+        expect(
+          (await configStore.read(1, providerId)).configOptions['mode'],
+          isNull,
+        );
       });
 
+      test('a legacy mode reply can reject an edits-only handoff', () async {
+        final bridge = connector(
+          legacyOnly: true,
+          initialMode: 'auto',
+          modeReply: 'auto',
+        );
+        final manager = buildManager(bridge);
+        final key = await startNew(
+          manager,
+          permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+        );
+        final result = await manager.handOffSession(
+          key,
+          providerId: providerId,
+          cwd: '/repo',
+          permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+        );
+        expect(
+          bridge.transportList.last
+              .paramsFor('session/set_mode')
+              .single['modeId'],
+          'accept-edits',
+        );
+        expect(result, isA<AcpSessionLaunchFailed>());
+      });
+
+      test(
+        'a restrictive launch preserves a provider-only Auto preference',
+        () async {
+          final manager = buildManager(connector(initialOptions: true));
+          final first = await startNew(manager, providerId: providerId);
+          await manager.setConfigOption(first, configId: 'mode', value: 'auto');
+          final restricted = await startNew(
+            manager,
+            providerId: providerId,
+            workspace: AcpSessionWorkspaceOptions(
+              initialConfigOptions: const {'mode': 'plan'},
+            ),
+          );
+          expect(
+            manager.state.byKeyValue(restricted.value)!.permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+          final next = await startNew(manager, providerId: providerId);
+          expect(
+            (manager.state.byKeyValue(next.value)!.configOptions.single
+                    as AcpSelectConfigOption)
+                .currentValue,
+            'auto',
+          );
+        },
+      );
+
+      for (final notify in [true, false]) {
+        test(
+          'a legacy restore keeps the agent-reported Default (notification $notify)',
+          () async {
+            await configStore.saveConfigOption(
+              1,
+              providerId,
+              configId: 'mode',
+              value: 'auto',
+            );
+            final bridge = connector(
+              legacyOnly: true,
+              keepDefault: notify,
+              modeReply: notify ? null : 'default',
+            );
+            final manager = buildManager(bridge);
+            final key = await startNew(manager, providerId: providerId);
+            expect(
+              bridge.transportList.single
+                  .paramsFor('session/set_mode')
+                  .single['modeId'],
+              'auto',
+            );
+            final state = manager.state.byKeyValue(key.value)!;
+            expect(state.modeState!.currentModeId, 'default');
+            expect(state.permissionPolicy, AcpPermissionPolicy.ask);
+          },
+        );
+      }
       test('retry after replacement load failure keeps Auto', () async {
         var fail = true;
         final bridge = connector(failLoad: () => fail);
@@ -2242,6 +2318,7 @@ void main() {
 
       for (final (mode, requested, expected) in [
         (null, null, 'accept-edits'),
+        ('default', null, 'accept-edits'),
         ('auto', null, 'auto'),
         ('accept-edits', AcpPermissionPolicy.autoAcceptEdits, 'accept-edits'),
         ('auto', AcpPermissionPolicy.ask, 'default'),
