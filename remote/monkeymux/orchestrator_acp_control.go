@@ -45,8 +45,6 @@ func orchestratorAcpInitializeParams(protocolVersion int) map[string]any {
 		"subagent-transcript": true,
 		"terminal-auth":       true,
 		"terminal_output":     true,
-		// Grok Build: no second copy of a command's output as a list of bytes.
-		"x.ai/incrementalBashOutput": true,
 		"io.modelcontextprotocol/ui": map[string]any{
 			"mimeTypes": []string{"text/html;profile=mcp-app"},
 		},

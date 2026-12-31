@@ -267,11 +267,6 @@ void registerAcpClientTests() {
             as Map?)?['terminal_output'],
         isTrue,
       );
-      expect(
-        ((initializeParams['clientCapabilities'] as Map?)?['_meta']
-            as Map?)?['x.ai/incrementalBashOutput'],
-        isTrue,
-      );
       expect(initialization.agentCapabilities.session.list, isTrue);
       expect(sessions.map((session) => session.sessionId), [
         'session-1',
