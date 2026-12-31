@@ -9682,16 +9682,11 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		client.close()
 		return
 	}
-	var visits map[string]pushWindowVisit
+	var detachedAt time.Time
+	var view pushServerView
 	if client.id != "" && s.pushNotifier().store.mayHaveDevices() {
-		visits = s.pushWindowVisitsLocked()
-		// End the current visit only in this client's snapshot. Other
-		// clients can still be looking at the very same window.
-		if s.activeID != "" {
-			active := visits[s.activeID]
-			active.left = s.pushNotifier().now()
-			visits[s.activeID] = active
-		}
+		detachedAt = s.pushNotifier().now()
+		view = pushServerView{activeID: s.activeID, visits: s.pushWindowVisitsLocked()}
 	}
 	delete(s.attachClients, client.conn)
 	s.forgetClientVisibilityLocked(client.id)
@@ -9734,8 +9729,8 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		width != s.publishedWidth ||
 			height != s.publishedHeight
 	s.mu.Unlock()
-	if len(visits) > 0 {
-		s.pushNotifier().rememberDetachedVisits(client.id, visits)
+	if !detachedAt.IsZero() {
+		s.pushNotifier().rememberDetachedVisits(client.id, view, detachedAt)
 	}
 	client.close()
 	if sizeChanged {

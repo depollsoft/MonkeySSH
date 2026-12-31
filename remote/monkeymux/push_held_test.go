@@ -95,6 +95,17 @@ func (h *pushHeldTest) lock(device pushTestDevice) {
 	h.presenceReport(h.t, device, device.id, pushControlRequest{})
 }
 
+func (h *pushHeldTest) disconnectPhone() {
+	h.t.Helper()
+	h.server.mu.Lock()
+	client := h.server.attachClientByIDLocked(h.phone.id)
+	h.server.mu.Unlock()
+	if client == nil {
+		h.t.Fatal("phone was already disconnected")
+	}
+	h.server.removeAttachClient(client)
+}
+
 func (h *pushHeldTest) selectWindow(id string) {
 	h.server.mu.Lock()
 	defer h.server.mu.Unlock()
@@ -211,10 +222,7 @@ func TestPushAfterSwitchGoesByTheTimeOfTheEvent(t *testing.T) {
 			case "lock":
 				h.lock(h.phone)
 			case "disconnect":
-				h.server.mu.Lock()
-				client := h.server.attachClientByIDLocked(h.phone.id)
-				h.server.mu.Unlock()
-				h.server.removeAttachClient(client)
+				h.disconnectPhone()
 			}
 			h.deliverQueued()
 			h.after(5 * time.Minute)
@@ -233,10 +241,7 @@ func TestPushAfterDisconnectGoesByTheTimeOfTheEvent(t *testing.T) {
 			ask()
 		}
 		h.clock.Advance(time.Second)
-		h.server.mu.Lock()
-		client := h.server.attachClientByIDLocked(h.phone.id)
-		h.server.mu.Unlock()
-		h.server.removeAttachClient(client)
+		h.disconnectPhone()
 		h.clock.Advance(time.Second)
 		want := ""
 		if !before {
@@ -246,6 +251,39 @@ func TestPushAfterDisconnectGoesByTheTimeOfTheEvent(t *testing.T) {
 		h.deliverQueued()
 		h.after(time.Minute)
 		h.expect("after disconnect", want)
+	}
+}
+
+// A completed native turn is only discovered by polling the bridge.
+func TestPushAfterDisconnectChecksTheChatThatWasOnScreen(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		otherChat       bool
+		afterDisconnect bool
+		want            string
+	}{
+		{"seen before the disconnect", false, false, ""},
+		{"a different chat was visible", true, false, "finished"},
+		{"completed after the disconnect", false, true, "finished"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPushHeldTest(t, true)
+			if test.otherChat {
+				h.presenceReport(t, h.phone, h.phone.id, pushControlRequest{Foreground: true, pushNativeChat: pushHeldOtherChat})
+			}
+			h.after(5 * time.Second)
+			if !test.afterDisconnect {
+				h.finishTurn()
+			}
+			h.clock.Advance(time.Second)
+			h.disconnectPhone()
+			h.after(5 * time.Second)
+			if test.afterDisconnect {
+				h.finishTurn()
+			}
+			h.after(time.Minute)
+			h.expect("after the grace", test.want)
+		})
 	}
 }
 

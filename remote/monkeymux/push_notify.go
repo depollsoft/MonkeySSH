@@ -1166,15 +1166,29 @@ func (presence *pushPresence) rememberTerminalVisits(visits map[string]pushWindo
 	}
 }
 
-// Losing the connection may leave no final presence report. The selection
-// times were captured while this client was still attached.
-func (n *pushNotifier) rememberDetachedVisits(clientID string, visits map[string]pushWindowVisit) {
-	now := n.now()
+// A native chat covers the shared terminal. Record only what was visible.
+func (p *pushPresence) recordView(windowID string, chat pushNativeChat, at time.Time, turned bool) {
+	if chat.BridgeID == "" && windowID == "" {
+		return
+	}
+	target := pushTarget(windowID, chat)
+	if at.After(p.viewed[target]) {
+		p.viewed[target] = at
+	}
+	if turned {
+		p.turned[target] = at
+	}
+}
+
+// Losing the connection may leave no final presence report. End the
+// disconnecting device's visit at the time captured under the server lock.
+func (n *pushNotifier) rememberDetachedVisits(clientID string, view pushServerView, at time.Time) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for _, presence := range n.presence {
-		if presence.clientID == clientID && presence.foreground && presence.freshAt(now) {
-			presence.rememberTerminalVisits(visits, now)
+	for _, p := range n.presence {
+		if p.clientID == clientID && p.foreground && p.freshAt(at) && !p.since.IsZero() && !p.since.After(at) {
+			p.rememberTerminalVisits(view.visits, at)
+			p.recordView(view.activeID, p.chat, at, false)
 		}
 	}
 }
@@ -1198,18 +1212,6 @@ func (n *pushNotifier) recordPresence(
 		presence = &pushPresence{viewed: map[pushViewedTarget]time.Time{}, turned: map[pushViewedTarget]time.Time{}}
 		n.presence[deviceID] = presence
 	}
-	// A native chat covers the shared terminal. Record just the conversation
-	// the device saw, including when it leaves for the background.
-	record := func(chat pushNativeChat, turned bool) {
-		if chat.BridgeID == "" && view.activeID == "" {
-			return
-		}
-		target := pushTarget(view.activeID, chat)
-		presence.viewed[target] = now
-		if turned {
-			presence.turned[target] = now
-		}
-	}
 	viewing := foreground && clientID != "" && view.attached[clientID]
 	wasViewing := presence.foreground && n.presentLocked(presence, view, now)
 	if wasViewing {
@@ -1220,9 +1222,9 @@ func (n *pushNotifier) recordPresence(
 		if turned {
 			presence.since = now
 		}
-		record(chat, turned)
+		presence.recordView(view.activeID, chat, now, turned)
 	} else if wasViewing {
-		record(presence.chat, false)
+		presence.recordView(view.activeID, presence.chat, now, false)
 	}
 	// A new chat supersedes the previous conversation or terminal. Do not
 	// resurrect that target's grace period when the app backgrounds.
