@@ -171,12 +171,16 @@ func (b *acpBridge) rewoundAtLocked(sessionID, cursorID string) (uint64, bool) {
 }
 
 // replacedAtLocked returns the sequence of the last output that replaced or
-// rewound the current conversation, or 0 if none is known.
+// rewound the current conversation, or 0 if none did. Once older epochs may be
+// gone, it is at least that of the oldest one here.
 func (b *acpBridge) replacedAtLocked() uint64 {
 	for _, epoch := range slices.Backward(b.transcript.epochs) {
 		if b.sameSessionTreeLocked(epoch.sessionID, b.sessionID) {
 			return epoch.sequence
 		}
+	}
+	if len(b.transcript.epochs) >= acpTranscriptEpochsMax {
+		return b.transcript.epochs[0].sequence
 	}
 	return 0
 }

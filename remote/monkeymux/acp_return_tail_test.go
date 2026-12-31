@@ -140,6 +140,15 @@ func TestAcpReplacedAtSaysWhereTheConversationLastChangedBehindAView(t *testing.
 	expect("a load of another conversation", rewound)
 	// A client that has all of the load has what replaced the conversation.
 	expect("a load", load("root")+1)
+
+	publishHistoryTurns(t, bridge, 10, 1, 1024)
+	for range acpTranscriptEpochsMax {
+		bridge.mu.Lock()
+		bridge.beginEpochLocked(acpTranscriptEpoch{sessionID: "other"})
+		bridge.mu.Unlock()
+	}
+	// That of the load is gone, so it can have been any of what came before.
+	expect("many loads of another conversation", bridge.nextSequence)
 }
 
 func TestAcpTailBytesShortensTheEndThatAnAttachBrings(t *testing.T) {
