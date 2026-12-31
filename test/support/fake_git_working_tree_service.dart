@@ -21,15 +21,21 @@ class FakeGitWorkingTreeService extends GitWorkingTreeService {
   final Map<String, Object> diffs;
   final Map<String, GitLineCounts> untrackedCounts;
   final statusDirectories = <String>[];
+  final statusBaseRefs = <String?>[];
   final diffRequests = <String>[];
+  final diffBaseCommits = <String?>[];
   Completer<void>? untrackedGate;
 
   /// When set, [loadDiff] waits for it before answering.
   Completer<void>? diffGate;
 
   @override
-  Future<GitWorkingTreeSnapshot> loadStatus(String directory) async {
+  Future<GitWorkingTreeSnapshot> loadStatus(
+    String directory, {
+    String? baseRef,
+  }) async {
     statusDirectories.add(directory);
+    statusBaseRefs.add(baseRef);
     final index = (statusDirectories.length - 1).clamp(0, snapshots.length - 1);
     final next = snapshots[index];
     if (next is GitWorkingTreeSnapshot) {
@@ -53,9 +59,11 @@ class FakeGitWorkingTreeService extends GitWorkingTreeService {
   @override
   Future<GitFileDiff> loadDiff(
     String repositoryRoot,
-    GitChangedFile file,
-  ) async {
+    GitChangedFile file, {
+    String? baseCommit,
+  }) async {
     diffRequests.add('${file.group.name}:${file.path}');
+    diffBaseCommits.add(baseCommit);
     await diffGate?.future;
     final diff = diffs[file.path];
     if (diff is GitFileDiff) {

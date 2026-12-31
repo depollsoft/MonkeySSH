@@ -128,6 +128,7 @@ void registerDomainCommandsSaveHostCommandTests() {
             tmuxWorkingDirectory: '~/src',
             tmuxExtraFlags: '-f ~/.tmux.conf',
             autoForwardPorts: true,
+            connectOnLaunch: true,
             portProxyName: 'database',
           );
           final id = await command.execute(input: input);
@@ -143,6 +144,7 @@ void registerDomainCommandsSaveHostCommandTests() {
           expect(host.tmuxWorkingDirectory, '~/src');
           expect(host.tmuxExtraFlags, '-f ~/.tmux.conf');
           expect(host.autoForwardPorts, isTrue);
+          expect(host.connectOnLaunch, isTrue);
           expect(host.portProxyName, 'database');
         });
 

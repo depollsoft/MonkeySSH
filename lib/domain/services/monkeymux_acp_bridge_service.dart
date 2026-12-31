@@ -14,6 +14,7 @@ import '../models/acp_authentication.dart';
 import '../models/acp_background_work.dart';
 import '../models/acp_handoff.dart';
 import '../models/acp_json.dart';
+import '../models/acp_permission_policy.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_timeline.dart';
 import '../models/acp_writer_lease.dart';
@@ -2205,6 +2206,7 @@ final class MonkeyMuxAcpTransport
     implements
         AcpDecodedTransport,
         AcpDecodedOutputTransport,
+        AcpHistoryTransport,
         AcpAuthBrowserTransport {
   MonkeyMuxAcpTransport._({
     required MonkeyMuxInstallerService installer,
@@ -2334,6 +2336,20 @@ final class MonkeyMuxAcpTransport
   Future<void>? _releaseFuture;
   var _generation = 0;
   var _reconnectAttempt = 0;
+  // Connections in a row that the bridge accepted and that broke off without
+  // bringing the chat any further. They space out the next ones, but never
+  // make the transport give up: the bridge is there.
+  var _fruitlessConnections = 0;
+  var _connectionFirstSequence = 0;
+  final _connectedFor = clock.stopwatch();
+  static const _stableConnection = Duration(seconds: 10);
+  // The history this connection has brought, and the most that any did since
+  // the chat last got further. A connection that starts the same history over
+  // makes no progress until it gets past that.
+  var _historyBytes = 0;
+  var _mostHistoryBytes = 0;
+  final _sinceHistoryGrew = clock.stopwatch();
+  static const _historyStall = Duration(seconds: 30);
   var _retryImmediatelyOnFailure = false;
   late int _lastDeliveredSequence;
   late bool _freshBaselineEstablished;
@@ -2390,6 +2406,48 @@ final class MonkeyMuxAcpTransport
   /// Whether the writer handshake completed.
   bool get isConnected => _connected;
 
+  /// Whether the bridge still sends, or has yet to send, what the chat missed.
+  ///
+  /// A replay can end short of the sequence the handshake advertised, so an
+  /// answered status request counts too; see [waitForReplay].
+  bool get _awaitsHistory =>
+      !_replayComplete &&
+      (!_connected ||
+          _acceptsPendingFrames ||
+          _lastDeliveredSequence < (_handshakeHighWaterSequence ?? 0));
+
+  @override
+  Duration get historyAllowance {
+    if (_closed || _terminalFailure || !_sinceHistoryGrew.isRunning) {
+      return Duration.zero;
+    }
+    final left = _historyStall - _sinceHistoryGrew.elapsed;
+    return left > Duration.zero ? left : Duration.zero;
+  }
+
+  void _noteHistory(int bytes) {
+    if (!_awaitsHistory) return;
+    _historyBytes += bytes;
+    if (_historyBytes <= _mostHistoryBytes) return;
+    _mostHistoryBytes = _historyBytes;
+    _sinceHistoryGrew
+      ..reset()
+      ..start();
+  }
+
+  /// Judges the connection that is being given up.
+  void _noteConnectionEnd() {
+    if (!_connected) return;
+    if (_lastDeliveredSequence > _connectionFirstSequence) {
+      _mostHistoryBytes = 0;
+      _fruitlessConnections = 0;
+    } else if (!_awaitsHistory && _connectedFor.elapsed >= _stableConnection) {
+      _fruitlessConnections = 0;
+    } else {
+      _fruitlessConnections += 1;
+    }
+  }
+
   /// Nudges a reconnecting transport to retry right away instead of waiting out
   /// its backoff timer.
   ///
@@ -2407,6 +2465,7 @@ final class MonkeyMuxAcpTransport
     _reconnectTimer = null;
     if (resetAttempts) {
       _reconnectAttempt = 0;
+      _fruitlessConnections = 0;
     }
     if (!hadTimer && !hasOpenChannel) {
       // An open attempt is already in flight before any channel exists. Keep
@@ -2684,22 +2743,33 @@ final class MonkeyMuxAcpTransport
     }
     final waiter = _statusWaiter ??= Completer<MonkeyMuxAcpBridgeMetadata>();
     _requestStatus();
-    return waiter.future.timeout(
-      timeout,
-      onTimeout: () {
-        final error = TimeoutException(
-          'Timed out reading ACP bridge status',
-          timeout,
-        );
-        if (identical(_statusWaiter, waiter) && _statusRequested) {
-          // Status frames carry no request id. Reconnect before retrying so
-          // a late idle response cannot complete a newer turn's poll.
-          _handleChannelLoss(_generation, error);
-        }
-        throw error;
-      },
-    );
+    return _awaitStatus(waiter, timeout, timeout);
   }
+
+  Future<MonkeyMuxAcpBridgeMetadata> _awaitStatus(
+    Completer<MonkeyMuxAcpBridgeMetadata> waiter,
+    Duration timeout,
+    Duration wait,
+  ) => waiter.future.timeout(
+    wait,
+    onTimeout: () {
+      // The status comes behind the chat's history.
+      final allowance = historyAllowance;
+      if (allowance > Duration.zero) {
+        return _awaitStatus(waiter, timeout, allowance);
+      }
+      final error = TimeoutException(
+        'Timed out reading ACP bridge status',
+        timeout,
+      );
+      if (identical(_statusWaiter, waiter) && _statusRequested) {
+        // Status frames carry no request id. Reconnect before retrying so
+        // a late idle response cannot complete a newer turn's poll.
+        _handleChannelLoss(_generation, error);
+      }
+      throw error;
+    },
+  );
 
   void _requestStatus({bool withHello = false}) {
     if (!_connected && !withHello) return;
@@ -3041,6 +3111,7 @@ final class MonkeyMuxAcpTransport
 
   void _handleWireBytes(Uint8List bytes, int generation) {
     if (generation != _generation || _closed || _terminalFailure) return;
+    _noteHistory(bytes.length);
     final load = _historyLoad;
     if (load != null) {
       // Decoded before the stream began handing its output over undecoded.
@@ -3317,6 +3388,8 @@ final class MonkeyMuxAcpTransport
         ? null
         : (bytes, credit, {required raw}) {
             if (generation != _generation) return;
+            // What the bridge sent, without the control frame around it.
+            _noteHistory(credit);
             if (!identical(_historyLoad, load)) {
               // Unreachable while a load owns the sink; decode as usual.
               final wire = raw ? stream.decodeRawLine(bytes) : bytes;
@@ -3435,6 +3508,10 @@ final class MonkeyMuxAcpTransport
               // A worker told to finish returns the update that asked, and
               // the controller then sees it here.
               if (load.finishing) break;
+              if (query.requireApproval) {
+                _finishHistoryLoad(load);
+                break;
+              }
               final adopt = load.onChildSession(query.parent, query.child);
               if (adopt == null) {
                 _finishHistoryLoad(load);
@@ -3777,6 +3854,10 @@ final class MonkeyMuxAcpTransport
     _connected = true;
     _handshakeMetadata = metadata;
     _reconnectAttempt = 0;
+    _connectionFirstSequence = _lastDeliveredSequence;
+    _connectedFor
+      ..reset()
+      ..start();
     _retryImmediatelyOnFailure = false;
     _heldWriterLease = true;
     _lastWriterGeneration = _generation;
@@ -4730,7 +4811,9 @@ final class MonkeyMuxAcpTransport
 
   void _dropChannel() {
     _completePendingOrchestratorHandshake();
+    _noteConnectionEnd();
     _connected = false;
+    _historyBytes = 0;
     _failHistoryRequests();
     _replayComplete = false;
     _statusRequested = false;
@@ -4778,7 +4861,10 @@ final class MonkeyMuxAcpTransport
     }
     final delay = retryImmediately
         ? Duration.zero
-        : _reconnectBackoff[_reconnectAttempt];
+        : _reconnectBackoff[math.min(
+            math.max(_reconnectAttempt, _fruitlessConnections - 1),
+            _reconnectBackoff.length - 1,
+          )];
     _reconnectAttempt += 1;
     _emitState(
       MonkeyMuxAcpTransportStatus.reconnecting,
@@ -5247,7 +5333,16 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     ),
     nextSequence: nextSequence,
     writer: writer is Map ? _parseLeaseHolder(writer) : null,
+    permissionPolicy: _parseBridgePermissionPolicy(map['permissionPolicy']),
   );
+}
+
+AcpPermissionPolicy? _parseBridgePermissionPolicy(Object? raw) {
+  if (raw is! String || raw.isEmpty) return null;
+  for (final candidate in AcpPermissionPolicy.values) {
+    if (candidate.name == raw) return candidate;
+  }
+  return null;
 }
 
 // Match the helper's bounds in acp_session_claim.go. Never truncate an id.

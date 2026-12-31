@@ -48,12 +48,18 @@ final class ResolvedAcpNotificationTarget {
 /// Finds the open connection and MonkeyMux window owning a native ACP target.
 /// Prefers the connection already showing the chat when several share a
 /// workspace, but verifies window membership before trusting saved focus.
+///
+/// [includeRestoredProjects] also checks projects that have an SSH login but
+/// no shell yet. The caller must route with the returned workspace name so
+/// the first shell attaches to that project.
 Future<ResolvedAcpNotificationTarget?> resolveAcpNotificationTarget({
   required AcpSessionKey target,
   required Iterable<SshSession> sessions,
   required Future<List<TmuxWindow>> Function(SshSession, String) listWindows,
+  bool includeRestoredProjects = false,
 }) => _resolveNativeAcpTarget(
   hostId: target.hostId,
+  includeRestoredProjects: includeRestoredProjects,
   matchesFocus: (session) => session.activeNativeAcpSessionKey == target,
   matchesWindow: (window) =>
       window.hasNativeAcpBridge(target.bridgeId) &&
@@ -110,6 +116,7 @@ Future<ResolvedAcpNotificationTarget?> _resolveNativeAcpTarget({
   required bool Function(TmuxWindow) matchesWindow,
   required Iterable<SshSession> sessions,
   required Future<List<TmuxWindow>> Function(SshSession, String) listWindows,
+  bool includeRestoredProjects = false,
 }) async {
   final candidates =
       sessions
@@ -121,15 +128,24 @@ Future<ResolvedAcpNotificationTarget?> _resolveNativeAcpTarget({
           if (aFocused == bFocused) return 0;
           return aFocused ? -1 : 1;
         });
+  String? workspaceFor(SshSession session) {
+    if (session.remoteMuxBackend == RemoteMuxBackend.monkeyMux) {
+      return session.remoteMuxSessionName;
+    }
+    if (includeRestoredProjects &&
+        session.remoteMuxBackend == null &&
+        session.projectBackend == RemoteMuxBackend.monkeyMux &&
+        session.isUnopenedRestore) {
+      return session.project?.name;
+    }
+    return null;
+  }
+
   // Start every lookup before awaiting results so stale connections share one
   // watchdog interval. Consume in preference order, regardless of finish order.
   final lookups = candidates.map((session) async {
-    final workspace = session.remoteMuxSessionName;
-    if (session.remoteMuxBackend != RemoteMuxBackend.monkeyMux ||
-        workspace == null ||
-        workspace.isEmpty) {
-      return null;
-    }
+    final workspace = workspaceFor(session);
+    if (workspace == null || workspace.isEmpty) return null;
     try {
       final windows = await listWindows(session, workspace);
       for (final window in windows) {
@@ -154,15 +170,20 @@ Future<ResolvedAcpNotificationTarget?> _resolveNativeAcpTarget({
     }
     return null;
   }).toList();
-  for (final lookup in lookups) {
+  for (final (index, lookup) in lookups.indexed) {
     final resolved = await lookup;
-    if (resolved != null) return resolved;
+    if (resolved == null) continue;
+    // This connection could have switched workspaces while we waited for
+    // a more preferred lookup to finish.
+    final session = candidates[index];
+    if (!session.isClosing &&
+        workspaceFor(session) == resolved.tmuxSessionName) {
+      return resolved;
+    }
   }
   for (final session in candidates) {
-    if (matchesFocus(session)) {
-      final workspace = session.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-          ? session.remoteMuxSessionName
-          : null;
+    if (!session.isClosing && matchesFocus(session)) {
+      final workspace = workspaceFor(session);
       return ResolvedAcpNotificationTarget(
         connectionId: session.connectionId,
         tmuxSessionName: workspace != null && workspace.isNotEmpty
