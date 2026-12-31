@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -219,6 +220,61 @@ func TestPushAfterSwitchGoesByTheTimeOfTheEvent(t *testing.T) {
 			h.after(5 * time.Minute)
 			h.expect("asked before the switch", "")
 		})
+	}
+}
+
+// A disconnect without a final presence report ends the last visible
+// window's visit. Events that follow the disconnect are still wanted.
+func TestPushAfterDisconnectGoesByTheTimeOfTheEvent(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		h := newPushHeldTest(t, false)
+		ask := func() { h.server.handleWindowOutput("@1", []byte(programStatusOsc(pushHeldAsks))) }
+		if before {
+			ask()
+		}
+		h.clock.Advance(time.Second)
+		h.server.mu.Lock()
+		client := h.server.attachClientByIDLocked(h.phone.id)
+		h.server.mu.Unlock()
+		h.server.removeAttachClient(client)
+		h.clock.Advance(time.Second)
+		want := ""
+		if !before {
+			ask()
+			want = "input"
+		}
+		h.deliverQueued()
+		h.after(time.Minute)
+		h.expect("after disconnect", want)
+	}
+}
+
+func TestCreatingAWindowRecordsLeavingOnlyOnActivation(t *testing.T) {
+	server := newMuxServer("push-create")
+	t.Cleanup(server.close)
+	create := func(background bool) *muxWindow {
+		t.Helper()
+		window, err := server.createWindowWithStarter(createWindowOptions{background: background}, func(*exec.Cmd, int, int) (muxPty, muxProcess, error) {
+			return newLifecyclePty(), newLifecycleProcess(), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return window
+	}
+	first := create(false)
+	create(true)
+	server.mu.Lock()
+	left := first.pushVisit.left
+	server.mu.Unlock()
+	if !left.IsZero() {
+		t.Fatal("a background window ended the visit")
+	}
+	next := create(false)
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	if first.pushVisit.left.IsZero() || !first.pushVisit.left.Equal(next.pushVisit.selected) {
+		t.Fatalf("left at %v, activated at %v", first.pushVisit.left, next.pushVisit.selected)
 	}
 }
 

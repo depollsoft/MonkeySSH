@@ -6417,12 +6417,10 @@ func (s *muxServer) createWindowWithStarter(
 	}
 	shouldActivate := !(options.background || options.activateOnlyIfNoActive) || s.activeID == ""
 	if shouldActivate {
-		if s.activeID != "" && s.activeID != window.id {
-			s.lastActiveID = s.activeID
-		}
-		s.activeID = window.id
+		s.switchActiveWindowLocked(window, time.Now())
+	} else {
+		s.refreshWindowVisibilityLocked()
 	}
-	s.refreshWindowVisibilityLocked()
 	// Seed the Kitty image cache from any restored history so an image shown
 	// before a server restart can still be replayed on the next reattach.
 	if window.observeKittyGraphicsLocked(window.history) {
@@ -9687,6 +9685,13 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 	var visits map[string]pushWindowVisit
 	if client.id != "" && s.pushNotifier().store.mayHaveDevices() {
 		visits = s.pushWindowVisitsLocked()
+		// End the current visit only in this client's snapshot. Other
+		// clients can still be looking at the very same window.
+		if s.activeID != "" {
+			active := visits[s.activeID]
+			active.left = s.pushNotifier().now()
+			visits[s.activeID] = active
+		}
 	}
 	delete(s.attachClients, client.conn)
 	s.forgetClientVisibilityLocked(client.id)
@@ -11851,10 +11856,12 @@ func (s *muxServer) switchActiveWindowLocked(window *muxWindow, now time.Time) {
 	if s.activeID == window.id {
 		return
 	}
-	if previous := s.windowByIDLocked(s.activeID); previous != nil {
-		previous.pushVisit.left = now
+	if s.activeID != "" {
+		if previous := s.windowByIDLocked(s.activeID); previous != nil {
+			previous.pushVisit.left = now
+		}
+		s.lastActiveID = s.activeID
 	}
-	s.lastActiveID = s.activeID
 	s.activeID = window.id
 	window.pushVisit.selected = now
 	s.refreshWindowVisibilityLocked()
