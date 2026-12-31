@@ -1693,7 +1693,9 @@ func (s *muxServer) deliverPushAlertEvent(event pushAlertEvent) {
 		return
 	}
 	if event.kind != "" {
-		s.raiseEligiblePush(event.windowID, event.kind, pushNativeChat{}, 0, event.at, eligible)
+		s.raiseEligiblePush(event.windowID, event.kind, pushNativeChat{}, 0, event.at, func(*pushNotifier) pushEligibility {
+			return eligible
+		})
 		return
 	}
 	notifier.mu.Lock()
@@ -1763,12 +1765,7 @@ func (s *muxServer) releaseHeldPushAlertsAt(all bool) time.Duration {
 	}
 	notifier.mu.Unlock()
 	for _, held := range due {
-		notifier.mu.Lock()
-		eligible := held.unseenLocked(notifier)
-		notifier.mu.Unlock()
-		if len(eligible) > 0 {
-			s.raiseEligiblePush(held.windowID, pushKindAlert, pushNativeChat{}, held.categories, held.eventAt, eligible)
-		}
+		s.raiseEligiblePush(held.windowID, pushKindAlert, pushNativeChat{}, held.categories, held.eventAt, held.unseenLocked)
 		if counted {
 			notifier.inflight.Done()
 		}
@@ -2235,7 +2232,7 @@ func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat,
 
 // raiseEligiblePush sends an event that happened at at, or later, to the
 // devices that are not watching.
-func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNativeChat, alerts pushAlertCategories, at time.Time, eligible pushEligibility) {
+func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNativeChat, alerts pushAlertCategories, at time.Time, eligibleLocked func(*pushNotifier) pushEligibility) {
 	notifier := s.pushNotifier()
 	devices, allDevices, salt := notifier.store.deliverySnapshot(s.session)
 	if len(devices) == 0 || windowID == "" {
@@ -2244,10 +2241,12 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 	view := s.pushView(notifier.presenceClientIDs())
 	now := notifier.now()
 
-	if eligible != nil {
-		devices = eligible.recipients(devices, kind, now)
-	}
 	notifier.mu.Lock()
+	// Check which held bells were seen under the same lock that admits
+	// each post. A presence report can arrive while taking the snapshots.
+	if eligibleLocked != nil {
+		devices = eligibleLocked(notifier).recipients(devices, kind, now)
+	}
 	if _, closed := notifier.closedWindows[windowID]; closed || notifier.superseded[chat.BridgeID] {
 		notifier.mu.Unlock()
 		return

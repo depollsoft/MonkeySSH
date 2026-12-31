@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -131,6 +132,35 @@ func TestPushPresenceSnapshotBeforeSwitchDoesNotCoverLaterBell(t *testing.T) {
 	h.clock.Advance(pushAlertHold)
 	h.releaseHeld()
 	h.expect("unseen bell after the switch", "alert")
+}
+
+func TestPushTabletCoversBellDuringRelease(t *testing.T) {
+	h := newPushHeldTest(t, false)
+	h.lock(h.phone)
+	h.after(pushViewGrace + time.Second)
+	tablet := newPushTestDevice(t, 2)
+	registerTestAttachClient(t, h.server, &recordingConn{}, tablet.id, 80, 24)
+	h.look(tablet)
+	h.clock.Advance(time.Second)
+	h.holdAlert("@1", pushAlertBell)
+	h.clock.Advance(50 * time.Millisecond)
+	view := h.server.pushView([]string{tablet.id})
+	h.clock.Advance(pushAlertHold)
+	// The tablet's report is processed after dequeue, as delivery captures
+	// its view, but before the locked phone is admitted for a post.
+	var calls atomic.Int32
+	h.notifier.now = func() time.Time {
+		if calls.Add(1) == 2 {
+			h.notifier.recordPresence(tablet.id, tablet.id, &pushControlRequest{Foreground: true, pushNativeChat: pushHeldOtherChat}, view)
+		}
+		return h.clock.Now()
+	}
+	h.server.releaseHeldPushAlertsAt(true)
+	h.notifier.inflight.Wait()
+	if calls.Load() < 2 {
+		t.Fatal("report did not arrive during release")
+	}
+	h.expect("tablet already showed the bell", "")
 }
 
 func TestPushHeldBellSeenOnTabletBeforeChatDoesNotReachLockedPhone(t *testing.T) {
