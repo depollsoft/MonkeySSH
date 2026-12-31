@@ -96,6 +96,15 @@ Future<GeneratedOpenSshKey> _generateOpenSshKey(_GenerateParams params) async {
   switch (params.keyType) {
     case SshKeyType.ed25519:
       return _buildEd25519Pem(params.comment, passphrase, params.kdfRounds);
+    case SshKeyType.mlDsa44Ed25519:
+      final pair = OpenSSHMlDsa44Ed25519KeyPair.generate(params.comment);
+      return (
+        privateKeyPem: pair.toPem(
+          passphrase: passphrase,
+          rounds: params.kdfRounds,
+        ),
+        publicKeyBlob: pair.toPublicKey().encode(),
+      );
     case SshKeyType.rsa2048:
       return _buildRsaPem(2048, params.comment, passphrase, params.kdfRounds);
     case SshKeyType.rsa4096:
