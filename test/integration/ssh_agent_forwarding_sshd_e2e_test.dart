@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
@@ -10,8 +11,12 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/repositories/known_hosts_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/services/authorized_key_install_service.dart';
 import 'package:monkeyssh/domain/services/host_agent_forwarding_service.dart';
 import 'package:monkeyssh/domain/services/host_key_verification.dart';
+import 'package:monkeyssh/domain/services/key_service.dart';
+import 'package:monkeyssh/domain/services/remote_file_service.dart'
+    show shellEscapePosix;
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -117,8 +122,16 @@ void main() {
       addTearDown(() => dir.delete(recursive: true));
       String path(String name) => '${dir.path}/$name';
 
-      await _keygen(path('host_key'), 'ed25519');
-      await _keygen(path('login'), 'ed25519');
+      // On OpenSSH 10.6+ exercise both signature directions and an onward
+      // login. Older OpenSSH still runs the original Ed25519/RSA scenario.
+      const hybrid = 'ssh-mldsa44-ed25519';
+      final types = await Process.run('ssh', ['-Q', 'key']);
+      final supportsHybrid = const LineSplitter()
+          .convert(types.stdout as String)
+          .contains(hybrid);
+      final algorithm = supportsHybrid ? hybrid : 'ed25519';
+      await _keygen(path('host_key'), algorithm);
+      await _keygen(path('login'), algorithm);
       await _keygen(path('onward_ed25519'), 'ed25519');
       await _keygen(path('onward_rsa'), 'rsa');
       await _keygen(path('unchosen'), 'ed25519');
@@ -139,7 +152,7 @@ void main() {
       Future<int> storeKey(String name, String file) async => keys.insert(
         SshKeysCompanion.insert(
           name: name,
-          keyType: 'ed25519',
+          keyType: file == 'login' && supportsHybrid ? hybrid : 'ed25519',
           publicKey: await File(path('$file.pub')).readAsString(),
           privateKey: await File(path(file)).readAsString(),
         ),
@@ -147,6 +160,18 @@ void main() {
       final loginKey = await storeKey('login', 'login');
       final ed25519Key = await storeKey('phone ed25519', 'onward_ed25519');
       final rsaKey = await storeKey('phone rsa', 'onward_rsa');
+      final hybridKey = supportsHybrid
+          ? await KeyService(keys).generateKey(
+              name: 'phone hybrid',
+              keyType: SshKeyType.mlDsa44Ed25519,
+              passphrase: 'test',
+              kdfRounds: 1,
+            )
+          : null;
+      if (supportsHybrid) {
+        final line = buildAuthorizedKeyLine(hybridKey!.publicKey);
+        await File(path('onward_hybrid.pub')).writeAsString('$line\n');
+      }
       await storeKey('unchosen', 'unchosen');
       for (final name in ['onward_ed25519', 'onward_rsa', 'unchosen']) {
         await File(path(name)).delete();
@@ -157,7 +182,7 @@ void main() {
 Port $port
 ListenAddress 127.0.0.1
 HostKey ${path('host_key')}
-AuthorizedKeysFile ${path('authorized_keys')}
+AuthorizedKeysFile ${path('authorized_keys')} ${path('.ssh/authorized_keys')}
 PidFile ${path('sshd.pid')}
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -193,17 +218,21 @@ AllowAgentForwarding yes
         HostAgentForwardingSettings(
           enabled: true,
           confirmEachSignature: true,
-          keyIds: [ed25519Key, rsaKey],
+          keyIds: [ed25519Key, rsaKey, ?hybridKey?.id],
         ),
       );
       final requests = <SshAgentSignatureRequest>[];
       var approve = true;
       final keyLoader = ForwardedAgentKeyLoader(keys);
+      String? presentedType;
       final service = SshService(
         hostRepository: hosts,
         keyRepository: keys,
         knownHostsRepository: KnownHostsRepository(db),
-        hostKeyPromptHandler: (_) async => HostKeyTrustDecision.trust,
+        hostKeyPromptHandler: (request) async {
+          presentedType = request.presentedHostKey.trustedKeyType;
+          return HostKeyTrustDecision.trust;
+        },
         agentForwardingResolver: (host) => resolveHostAgentForwarding(
           host,
           loadSettings: forwardingSettings.getForHost,
@@ -222,6 +251,7 @@ AllowAgentForwarding yes
 
       final result = await service.connectToHost(hostId);
       expect(result.success, isTrue, reason: result.error);
+      expect(presentedType, supportsHybrid ? hybrid : 'ssh-ed25519');
       final client = result.client!;
       final forwarding = service
           .getSession(result.connectionId!)!
@@ -236,6 +266,36 @@ AllowAgentForwarding yes
           '-i ${path('$key.pub')} -p $port $user@127.0.0.1 echo onward-ok '
           '2>&1';
 
+      if (hybridKey != null) {
+        // Run the app's install script over SSH, with HOME explicitly confined
+        // to the temporary directory. Only the public line crosses the wire.
+        final script = buildAuthorizedKeyInstallScript(
+          buildAuthorizedKeyLine(hybridKey.publicKey, comment: hybridKey.name),
+        );
+        for (final outcome in [
+          AuthorizedKeyInstallOutcome.added,
+          AuthorizedKeyInstallOutcome.alreadyPresent,
+        ]) {
+          final channel = await client.execute(
+            'env HOME=${shellEscapePosix(dir.path)} /bin/sh -s',
+          );
+          final output = channel.stdout
+              .cast<List<int>>()
+              .transform(utf8.decoder)
+              .join();
+          unawaited(channel.stderr.drain<void>());
+          channel.stdin.add(Uint8List.fromList(utf8.encode(script)));
+          await channel.stdin.close();
+          expect(parseAuthorizedKeyInstallOutput(await output), outcome);
+          await channel.done;
+          channel.close();
+        }
+        expect(
+          await File(path('.ssh/authorized_keys')).readAsLines(),
+          hasLength(1),
+        );
+      }
+
       final listed = await run('ssh-add -l');
       expect(listed, contains('phone ed25519'));
       expect(listed, contains('phone rsa'));
@@ -246,18 +306,23 @@ AllowAgentForwarding yes
       // the repeated agent request, but SSH_AUTH_SOCK still reaches it.
       expect(await run(onward('onward_ed25519')), contains('onward-ok'));
       expect(await run(onward('onward_rsa')), contains('onward-ok'));
+      if (supportsHybrid) {
+        expect(listed, contains('phone hybrid'));
+        expect(await run(onward('onward_hybrid')), contains('onward-ok'));
+      }
       expect(requests.map((request) => request.keyLabel), [
         'phone ed25519',
         'phone rsa',
+        if (supportsHybrid) 'phone hybrid',
       ]);
       expect(requests.every((request) => request.username == user), isTrue);
-      expect(forwarding.status.value.signatureCount, 2);
+      expect(forwarding.status.value.signatureCount, supportsHybrid ? 3 : 2);
 
       approve = false;
       final refused = await run(onward('onward_ed25519'));
       expect(refused, isNot(contains('onward-ok')));
       expect(refused, contains('Permission denied'));
-      expect(forwarding.status.value.signatureCount, 2);
+      expect(forwarding.status.value.signatureCount, supportsHybrid ? 3 : 2);
 
       // Turning forwarding off applies to the open connection.
       await forwardingSettings.setForHost(

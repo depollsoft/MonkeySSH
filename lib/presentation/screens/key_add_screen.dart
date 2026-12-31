@@ -19,10 +19,12 @@ import '../widgets/workspace_form.dart';
 import 'ssh_key_validation.dart';
 import 'transfer_screen.dart';
 
+enum _KeyAlgorithm { ed25519, mlDsa44Ed25519, rsa }
+
 typedef _GenerateKeyDraft = ({
   String name,
   String passphrase,
-  String keyType,
+  _KeyAlgorithm keyType,
   int rsaBits,
 });
 
@@ -149,7 +151,7 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
   final _nameController = TextEditingController();
   final _passphraseController = TextEditingController();
 
-  String _keyType = 'ed25519';
+  _KeyAlgorithm _keyType = _KeyAlgorithm.ed25519;
   int _rsaBits = 4096;
   bool _isGenerating = false;
   bool _showPassphrase = false;
@@ -201,17 +203,20 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
         const SizedBox(height: 24),
 
         const FormSectionTitle('key type'),
-        SegmentedButton<String>(
+        SegmentedButton<_KeyAlgorithm>(
+          showSelectedIcon: false,
           segments: [
             ButtonSegment(
-              value: 'ed25519',
+              value: _KeyAlgorithm.ed25519,
               label: Text('Ed25519', style: FluttyTheme.monoStyle),
-              icon: const Icon(Icons.enhanced_encryption),
             ),
             ButtonSegment(
-              value: 'rsa',
+              value: _KeyAlgorithm.mlDsa44Ed25519,
+              label: Text('ML-DSA', style: FluttyTheme.monoStyle),
+            ),
+            ButtonSegment(
+              value: _KeyAlgorithm.rsa,
               label: Text('RSA', style: FluttyTheme.monoStyle),
-              icon: const Icon(Icons.key),
             ),
           ],
           selected: {_keyType},
@@ -220,17 +225,21 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
             _notifyUnsavedChangesChanged();
           },
         ),
-        if (_keyType == 'ed25519') ...[
+        if (_keyType != _KeyAlgorithm.rsa) ...[
           const SizedBox(height: 8),
           Text(
-            'Ed25519 is recommended for its security and performance.',
+            _keyType == _KeyAlgorithm.mlDsa44Ed25519
+                ? 'ML-DSA-44 + Ed25519 combines post-quantum and classical '
+                      'signatures. Requires OpenSSH 10.6 or a compatible server.'
+                : 'Ed25519 works with most servers. Choose ML-DSA for a '
+                      'post-quantum key.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ],
         const SizedBox(height: 24),
 
         // RSA bits (only shown for RSA)
-        if (_keyType == 'rsa') ...[
+        if (_keyType == _KeyAlgorithm.rsa) ...[
           Text('RSA Key Size', style: Theme.of(context).textTheme.titleSmall),
           const SizedBox(height: 8),
           SegmentedButton<int>(
@@ -286,8 +295,9 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
           ? null
           : _passphraseController.text;
       final keyType = switch (_keyType) {
-        'ed25519' => SshKeyType.ed25519,
-        _ => switch (_rsaBits) {
+        _KeyAlgorithm.ed25519 => SshKeyType.ed25519,
+        _KeyAlgorithm.mlDsa44Ed25519 => SshKeyType.mlDsa44Ed25519,
+        _KeyAlgorithm.rsa => switch (_rsaBits) {
           2048 => SshKeyType.rsa2048,
           _ => SshKeyType.rsa4096,
         },
