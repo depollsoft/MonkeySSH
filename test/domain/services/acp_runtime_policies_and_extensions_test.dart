@@ -564,6 +564,19 @@ void main() {
     });
 
     test('extractChangedPaths handles v1 diff, v2 diff changes, rawInput, and fails closed', () {
+      expect(
+        AcpPermissionPolicyEvaluator.extractChangedPaths(
+          const AcpToolCallUpdate(
+            toolCallId: 'conflict',
+            toolKind: AcpToolKind.edit,
+            rawInput: {
+              'file_path': '/workspace/a.dart',
+              'path': '/workspace/b.dart',
+            },
+          ),
+        ),
+        isNull,
+      );
       const v1Call = AcpToolCallUpdate(
         toolCallId: 'c1',
         toolKind: AcpToolKind.edit,
@@ -574,7 +587,7 @@ void main() {
           AcpToolTerminal(terminalId: 't1'),
         ],
         rawInput: {
-          'file_path': '/workspace/a.dart',
+          'file_path': '/workspace/c.dart',
           'path': '/workspace/c.dart',
         },
       );
