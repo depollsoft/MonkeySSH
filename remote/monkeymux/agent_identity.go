@@ -120,6 +120,9 @@ func (w *muxWindow) applyAgentIdentityPayloadLocked(value string) {
 	if !assigned && identity.File != "" {
 		w.agentSessionPath, w.agentSessionDir = identity.File, filepath.Dir(identity.File)
 	}
+	if s := w.agentIdentityServer; s != nil {
+		s.scheduleWindowSessionWorktreeSyncLocked(w)
+	}
 }
 
 // childRegularFileExists checks whether root/<child>/<relative> exists as a

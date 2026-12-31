@@ -242,28 +242,71 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
   }
   addGeneric('Mode', modeOption);
 
-  addGeneric('Permission', permissionOption);
+  final isReadOnlySession =
+      session.permissionPolicy == AcpPermissionPolicy.readOnly;
+  const readOnlySentinelValue = '__monkeyssh_read_only__';
+  if (permissionOption != null && isReadOnlySession) {
+    final allChoices = acpSelectConfigChoices(permissionOption);
+    if (allChoices.isNotEmpty) {
+      displayedOptionIds.add(permissionOption.id);
+      selectors.add(
+        AcpQuickSelectorData(
+          label: 'Permission',
+          currentValue: readOnlySentinelValue,
+          choices: [
+            const AcpQuickChoice(
+              value: readOnlySentinelValue,
+              label: 'Read-only',
+              description: 'Restrict this session to read-only actions.',
+            ),
+            ...allChoices,
+          ],
+          onSelected: (value) {
+            if (value == readOnlySentinelValue) return Future<void>.value();
+            return setConfigOption(permissionOption.id, value);
+          },
+          appliesNextTurn: session.deferredConfigOptionIds.contains(
+            permissionOption.id,
+          ),
+        ),
+      );
+    }
+  } else {
+    addGeneric('Permission', permissionOption);
+  }
   if (permissionOption == null) {
     if (permissionToggle != null) {
       displayedOptionIds.add(permissionToggle.id);
       selectors.add(
         AcpQuickSelectorData(
           label: 'Permission',
-          currentValue: permissionToggle.currentValue ? 'true' : 'false',
-          choices: const [
-            AcpQuickChoice(
+          currentValue: isReadOnlySession
+              ? AcpPermissionPolicy.readOnly.name
+              : (permissionToggle.currentValue ? 'true' : 'false'),
+          choices: [
+            if (isReadOnlySession)
+              AcpQuickChoice(
+                value: AcpPermissionPolicy.readOnly.name,
+                label: 'Read-only',
+                description: 'Restrict this session to read-only actions.',
+              ),
+            const AcpQuickChoice(
               value: 'false',
               label: 'Ask',
               description: 'Ask before protected actions.',
             ),
-            AcpQuickChoice(
+            const AcpQuickChoice(
               value: 'true',
               label: 'YOLO',
               description: 'Auto-approve supported actions for this session.',
             ),
           ],
-          onSelected: (value) =>
-              setConfigOption(permissionToggle.id, value == 'true'),
+          onSelected: (value) {
+            if (value == AcpPermissionPolicy.readOnly.name) {
+              return Future<void>.value();
+            }
+            return setConfigOption(permissionToggle.id, value == 'true');
+          },
         ),
       );
     } else {
@@ -272,6 +315,12 @@ List<AcpQuickSelectorData> buildAcpQuickSelectors(
           label: 'Permission',
           currentValue: session.permissionPolicy.name,
           choices: [
+            if (session.permissionPolicy == AcpPermissionPolicy.readOnly)
+              AcpQuickChoice(
+                value: AcpPermissionPolicy.readOnly.name,
+                label: 'Read-only',
+                description: 'Restrict this session to read-only actions.',
+              ),
             AcpQuickChoice(
               value: AcpPermissionPolicy.ask.name,
               label: 'Ask',

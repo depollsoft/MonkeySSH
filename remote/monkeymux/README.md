@@ -531,7 +531,10 @@ never contains the command, stderr, prompts, responses, or other ACP payload.
 lists the sessions it counts a request or a turn for, each as the hex SHA-256
 of its ID, so a client showing one chat can tell whether that chat is the busy
 one. It is `null` when more than 64 sessions are busy, and absent from older
-bridges; a client then falls back to the count.
+bridges; a client then falls back to the count. `workingSessionRefs` lists in
+the same way the sessions whose prompt the agent or its subagents work on.
+Unlike the other two it leaves out a prompt that has ended but whose request the
+agent has not answered yet.
 Explicit `stop` terminates the provider process tree. Bridges persist until
 explicitly stopped, like MonkeyMux terminal windows. `gc` performs deliberate
 idle cleanup and removes stale socket artifacts. ACP children use ordinary
@@ -775,7 +778,11 @@ Tools exposed by `monkeymux mcp`:
   `orchestrator_mcp`, and initial `prompt`.
 - `configure_window` (switch `model`, `mode`, `thought_level`, or
   `config_options` on a live native ACP window), `resize_window` (set explicit
-  terminal `cols`/`rows`), `select_window`, `rename_window`, and `close_window`
+  terminal `cols`/`rows`), `select_window`, `rename_window`, `set_worktree`
+  (add, replace, remove, or clear active git worktree paths for a window so
+  MonkeySSH reads working-tree diffs from the right location, persisted per
+  agent session in `~/.monkeyssh/state/session-metadata.json` across resumes
+  and terminal/ACP switches), and `close_window`
   (closing the caller's own window requires `allow_self: true`).
 - `read_window` for plain-text terminal screen/scrollback or native ACP
   status, options, subagents, pending requests, and transcript items, with
@@ -791,6 +798,12 @@ Tools exposed by `monkeymux mcp`:
   prompt when matched or timed out), and `notify_user` (explicit E2EE push
   notification to registered MonkeySSH devices, respecting per-device
   preferences, attendance suppression, and rate budgets).
+- `report_artifact` and `remove_artifact` to attach, update, or remove durable
+  artifacts (`pull_request`, `issue`, or remote `file` on disk) on the caller's
+  own MonkeyMux window (`window-artifacts-v1`). Artifacts upsert idempotently by
+  canonical HTTPS URL or normalized remote path, persist across helper upgrades
+  and terminal/native chat conversions, clear on ACP session switches, and
+  surface in `list_windows` and MonkeySSH's top floating pills and sheet.
 
 When workspace controls are on, MonkeyMux asks agents in new native chats
 and wrapped terminal windows to report task changes automatically. No

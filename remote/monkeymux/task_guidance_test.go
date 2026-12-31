@@ -82,7 +82,7 @@ func TestTaskGuidanceTerminal(t *testing.T) {
 						t.Fatalf("wanted status=%v project=%v, got %q", want, project, instructions)
 					}
 					if want {
-						if strings.Count(instructions, "When your MonkeyMux workspace provides") != 1 {
+						if strings.Count(instructions, "When your MonkeyMux workspace provides report_task_status") != 1 {
 							t.Fatal("expected exactly one task status rule")
 						}
 						for _, term := range []string{"in_progress", "watching", "needs_input", "settled", "merged", "no_follow_up"} {

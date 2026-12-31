@@ -179,6 +179,7 @@ class _ReadAhead {
       _silence?.cancel();
       for (final id in [..._waiting.values, ..._probes]) {
         _client._replyWaiters.cancel(id);
+        _client._movedUpAt.remove(id);
       }
     }
     return [for (final page in _pages) ...page];
@@ -194,8 +195,9 @@ class _ReadAhead {
       final request = SftpReadDirPacket(_client._requestId.next, _dir);
       final asked = _clock.elapsed;
       _waiting[page] = request.requestId;
+      _client._movedUpAt[request.requestId] = _client._clock.elapsed;
       _client._sendRequest(request).then<void>((reply) {
-        _waiting.remove(page);
+        _client._movedUpAt.remove(_waiting.remove(page));
         _answered(page, reply, _clock.elapsed - asked);
       }).catchError(_fail);
     }
@@ -270,7 +272,8 @@ class _ReadAhead {
   }
 
   /// Starts to wait for the next reply. The limit is on silence rather than on
-  /// each request: on a slow link the last of many waits for all the others.
+  /// each request: on a slow link the last of many waits for all the others,
+  /// and the first may wait for data that was sent before.
   void _awaitReply() {
     _silence?.cancel();
     final timeout = _timeout ?? _kReaddirDefaultTimeout;
@@ -278,19 +281,28 @@ class _ReadAhead {
     if (timeout ~/ 2 < probeAfter) probeAfter = timeout ~/ 2;
     _silence = Timer(probeAfter, () {
       if (_client._server.parallelReaddir == null) _askForSignOfLife();
-      _silence = Timer(timeout - probeAfter, () {
-        // Silence is only the server's fault if the link works, and not if it
-        // has listed folders this way before.
-        final server = _client._server;
-        if (server._pongs > _pongsBefore) server.parallelReaddir ??= false;
-        // Requests behind the end or behind a failure may never be answered.
-        if (_end != null || _failure != null) return _settle();
-        if (_timeout == null) return;
-        _fail(
-          TimeoutException('SFTP operation timed out', timeout),
-          StackTrace.current,
-        );
-      });
+      _giveUpAfter(timeout - probeAfter, timeout);
+    });
+  }
+
+  void _giveUpAfter(Duration wait, Duration timeout) {
+    _silence = Timer(wait, () {
+      final movedUpAt = _client._movedUpAt[_waiting.values.firstOrNull];
+      if (movedUpAt != null) {
+        final left = timeout - (_client._clock.elapsed - movedUpAt);
+        if (left > Duration.zero) return _giveUpAfter(left, timeout);
+      }
+      // Silence is only the server's fault if the link works, and not if it
+      // has listed folders this way before.
+      final server = _client._server;
+      if (server._pongs > _pongsBefore) server.parallelReaddir ??= false;
+      // Requests behind the end or behind a failure may never be answered.
+      if (_end != null || _failure != null) return _settle();
+      if (_timeout == null) return;
+      _fail(
+        TimeoutException('SFTP operation timed out', timeout),
+        StackTrace.current,
+      );
     });
   }
 

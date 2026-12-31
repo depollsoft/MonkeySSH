@@ -2333,6 +2333,63 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
     }
   }
 
+  void _openLinkedArtifactsForWindow(TmuxWindow window) {
+    if (window.linkedArtifacts.isEmpty) return;
+    final muxService = widget.remoteMultiplexerService is MonkeyMuxService
+        ? widget.remoteMultiplexerService as MonkeyMuxService
+        : null;
+    final windowId = window.id?.trim();
+    final canMutate =
+        widget.activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        muxService != null &&
+        windowId != null &&
+        windowId.isNotEmpty;
+    unawaited(
+      showLinkedArtifactsSheet(
+        context: context,
+        artifacts: window.linkedArtifacts,
+        onOpenFile: (artifact) async {
+          final path = artifact.path?.trim();
+          if (path == null || path.isEmpty || !mounted) return;
+          final location = Uri(
+            path: '/sftp/${widget.session.hostId}',
+            queryParameters: {
+              'path': path,
+              'cwd': ?window.currentPath,
+              'connectionId': '${widget.session.connectionId}',
+              'literal': '1',
+            },
+          ).toString();
+          final error = await context.push<String>(location);
+          if (error != null && mounted) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text(error)));
+          }
+        },
+        onRemove: canMutate
+            ? (artifact) => muxService.removeWindowArtifact(
+                widget.session,
+                widget.tmuxSessionName,
+                windowId: windowId,
+                artifact: artifact,
+                agentSessionId:
+                    artifact.sessionId ?? window.nativeAcpSessionId?.trim(),
+              )
+            : null,
+        onRestore: canMutate
+            ? (artifact) => muxService.reportWindowArtifact(
+                widget.session,
+                widget.tmuxSessionName,
+                windowId: windowId,
+                artifact: artifact,
+                agentSessionId:
+                    artifact.sessionId ?? window.nativeAcpSessionId?.trim(),
+              )
+            : null,
+      ),
+    );
+  }
+
   ({String label, String title, String tooltip, Widget icon})
   _resolveHandlePresentation(ThemeData theme) {
     final displayedWindows = _displayedWindows;
@@ -3539,6 +3596,9 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
                 ),
               );
             }
+          : null,
+      onOpenLinkedArtifacts: window.linkedArtifacts.isNotEmpty
+          ? () => _openLinkedArtifactsForWindow(window)
           : null,
       presentation: _windowPresentation(window),
       onClose: () => unawaited(_confirmCloseWindow(window)),

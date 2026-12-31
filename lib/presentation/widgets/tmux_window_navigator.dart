@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/rendering.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -22,6 +23,7 @@ import '../../domain/models/terminal_chat_bridge.dart';
 import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/models/tmux_state.dart';
+import '../../domain/models/window_linked_artifact.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
@@ -43,6 +45,7 @@ import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
 import 'keyboard_list_navigation.dart';
+import 'linked_artifacts_sheet.dart';
 import 'mux_inbox.dart';
 import 'mux_window_label.dart';
 import 'mux_window_layout_controls.dart';
@@ -2132,6 +2135,56 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
               ),
             )
           : null,
+      onOpenLinkedArtifacts: window.linkedArtifacts.isNotEmpty
+          ? () => unawaited(
+              showLinkedArtifactsSheet(
+                context: context,
+                artifacts: window.linkedArtifacts,
+                onOpenFile: (artifact) async {
+                  final path = artifact.path?.trim();
+                  final router = GoRouter.maybeOf(context);
+                  final messenger = ScaffoldMessenger.maybeOf(context);
+                  if (path == null || path.isEmpty || router == null) return;
+                  final cwd = nativeSession?.cwd ?? window.currentPath;
+                  final location = Uri(
+                    path: '/sftp/${widget.session.hostId}',
+                    queryParameters: {
+                      'path': path,
+                      'cwd': ?cwd,
+                      'connectionId': '${widget.session.connectionId}',
+                      'literal': '1',
+                    },
+                  ).toString();
+                  final error = await router.push<String>(location);
+                  if (error != null && mounted) {
+                    messenger?.showSnackBar(SnackBar(content: Text(error)));
+                  }
+                },
+                onRemove: muxService != null && window.id != null
+                    ? (artifact) => muxService.removeWindowArtifact(
+                        widget.session,
+                        widget.tmuxSessionName,
+                        windowId: window.id!,
+                        artifact: artifact,
+                        agentSessionId:
+                            artifact.sessionId ??
+                            window.nativeAcpSessionId?.trim(),
+                      )
+                    : null,
+                onRestore: muxService != null && window.id != null
+                    ? (artifact) => muxService.reportWindowArtifact(
+                        widget.session,
+                        widget.tmuxSessionName,
+                        windowId: window.id!,
+                        artifact: artifact,
+                        agentSessionId:
+                            artifact.sessionId ??
+                            window.nativeAcpSessionId?.trim(),
+                      )
+                    : null,
+              ),
+            )
+          : null,
       autofocus: widget.focusActiveWindow && isActive,
       onClose: () => unawaited(
         _confirmCloseWindow(window, displayTitle: presentation.actionTitle),
@@ -2784,7 +2837,8 @@ class MuxWindowPresentation {
            ? null
            : session == null
            ? window.activityProgress
-           : _nativeWindowProgress(session);
+           : _nativeWindowProgress(session),
+       linkedArtifacts = window.linkedArtifacts;
 
   /// Projects a tracked native session that has no server window.
   MuxWindowPresentation.session(
@@ -2792,6 +2846,7 @@ class MuxWindowPresentation {
     required this.index,
     required this.isActive,
     this.folder,
+    this.linkedArtifacts = const <WindowLinkedArtifact>[],
   }) : window = null,
        title = acpSessionDisplayTitle(session),
        subtitle = _nativeWindowDetail(session, folder),
@@ -2823,6 +2878,13 @@ class MuxWindowPresentation {
 
   /// Progress reported by native activity or the terminal.
   final TerminalProgress? progress;
+
+  /// Durable external artifacts (such as PRs) linked to this window.
+  final List<WindowLinkedArtifact> linkedArtifacts;
+
+  /// Representative artifact shown as a passive indicator on the window row.
+  WindowLinkedArtifact? get primaryLinkedArtifact =>
+      LinkedArtifactsSummary.from(linkedArtifacts)?.primary;
 
   /// Whether this window is pinned to the top of the window list.
   bool get isPinned => window?.isPinned ?? false;
@@ -2885,6 +2947,7 @@ class MuxWindowRow extends StatefulWidget {
     this.onPromoteToNativeChat,
     this.demoteEligibility = const TerminalDemoteEligibility.hidden(),
     this.onDropToTerminal,
+    this.onOpenLinkedArtifacts,
     super.key,
   });
 
@@ -2956,6 +3019,9 @@ class MuxWindowRow extends StatefulWidget {
   /// Demotes this native chat window in place to a resumed terminal CLI.
   final VoidCallback? onDropToTerminal;
 
+  /// Opens the linked artifacts sheet for this row without switching windows.
+  final VoidCallback? onOpenLinkedArtifacts;
+
   @override
   State<MuxWindowRow> createState() => _MuxWindowRowState();
 }
@@ -2998,36 +3064,54 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     BuildContext menuContext, {
     Offset? position,
   }) async {
-    final hasMenuActions =
-        widget.canEditLayout ||
-        widget.promoteEligibility.showAction ||
-        widget.demoteEligibility.showAction;
-    if (!hasMenuActions || widget.arranging) return;
     final p = widget.presentation;
-    if (p.window == null) return;
+    final hasArtifacts =
+        p.linkedArtifacts.isNotEmpty && widget.onOpenLinkedArtifacts != null;
+    final hasWindowActions =
+        p.window != null &&
+        (widget.canEditLayout ||
+            widget.promoteEligibility.showAction ||
+            widget.demoteEligibility.showAction);
+    if ((!hasArtifacts && !hasWindowActions) || widget.arranging) return;
     if (position == null) {
       unawaited(HapticFeedback.mediumImpact());
     }
+    // While the menu is open, the host can give this row's ID to another
+    // window. These act on the window that the menu was opened for.
+    final MuxWindowRow(:onOpenLinkedArtifacts, :onTogglePin, :onClose) = widget;
     final action = await showMuxWindowContextMenu(
       context: menuContext,
       globalPosition: position,
       isPinned: p.isPinned,
-      showPin: widget.canEditLayout,
-      showArrange: widget.canEditLayout && widget.onEnterArrange != null,
-      showOpenInNativeChat: widget.promoteEligibility.showAction,
+      linkedArtifactCount: hasArtifacts ? p.linkedArtifacts.length : 0,
+      primaryLinkedArtifact: hasArtifacts ? p.primaryLinkedArtifact : null,
+      showPin: p.window != null && widget.canEditLayout,
+      showArrange:
+          p.window != null &&
+          widget.canEditLayout &&
+          widget.onEnterArrange != null,
+      showOpenInNativeChat:
+          p.window != null && widget.promoteEligibility.showAction,
       canOpenInNativeChat:
+          p.window != null &&
           widget.promoteEligibility.canPromote &&
           widget.onPromoteToNativeChat != null,
       openInNativeChatDisabledReason: widget.promoteEligibility.disabledReason,
-      showDropToTerminal: widget.demoteEligibility.showAction,
+      showDropToTerminal:
+          p.window != null && widget.demoteEligibility.showAction,
       canDropToTerminal:
-          widget.demoteEligibility.canDemote && widget.onDropToTerminal != null,
+          p.window != null &&
+          widget.demoteEligibility.canDemote &&
+          widget.onDropToTerminal != null,
       dropToTerminalDisabledReason: widget.demoteEligibility.disabledReason,
+      showClose: p.window != null,
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case MuxWindowContextAction.linkedArtifacts:
+        onOpenLinkedArtifacts?.call();
       case MuxWindowContextAction.togglePin:
-        widget.onTogglePin?.call();
+        onTogglePin?.call();
       case MuxWindowContextAction.arrange:
         widget.onEnterArrange?.call();
       case MuxWindowContextAction.openInNativeChat:
@@ -3035,7 +3119,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       case MuxWindowContextAction.dropToTerminal:
         widget.onDropToTerminal?.call();
       case MuxWindowContextAction.close:
-        widget.onClose();
+        onClose();
     }
   }
 
@@ -3122,12 +3206,15 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         ? '$prefix-progress-$identity'
         : '${widget.inBar ? 'monkeymux-window' : 'native-acp-window'}-progress-$identity';
     final minTouchTarget = muxNavigatorMinTouchTarget(theme.platform);
+    final hasLinkedArtifacts =
+        p.linkedArtifacts.isNotEmpty && widget.onOpenLinkedArtifacts != null;
     final showContextMenu =
-        !orphan &&
         !widget.arranging &&
-        (widget.canEditLayout ||
-            widget.promoteEligibility.showAction ||
-            widget.demoteEligibility.showAction);
+        (hasLinkedArtifacts ||
+            (!orphan &&
+                (widget.canEditLayout ||
+                    widget.promoteEligibility.showAction ||
+                    widget.demoteEligibility.showAction)));
 
     final status =
         widget.connectionStatus ??
@@ -3290,6 +3377,11 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
           pinKey: p.window == null
               ? null
               : ValueKey('$prefix-pin-indicator-${p.window!.stableKey}'),
+          linkedArtifact: p.primaryLinkedArtifact,
+          showLinkedArtifactIndicator: !widget.arranging,
+          linkedArtifactKey: p.primaryLinkedArtifact == null
+              ? null
+              : ValueKey('$prefix-artifact-indicator-$identity'),
           active: p.isActive,
           background: fill,
           status: status,
@@ -3327,16 +3419,26 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       );
     }
 
+    final customActions = <CustomSemanticsAction, VoidCallback>{
+      if (hasLinkedArtifacts)
+        CustomSemanticsAction(
+          label: 'Linked artifacts (${p.linkedArtifacts.length})',
+        ): widget.onOpenLinkedArtifacts!,
+      if (!orphan && widget.canEditLayout && widget.onTogglePin != null)
+        CustomSemanticsAction(label: p.isPinned ? 'Unpin' : 'Pin to top'):
+            widget.onTogglePin!,
+      if (!orphan &&
+          widget.canEditLayout &&
+          widget.canMoveEarlier &&
+          widget.onMoveEarlier != null)
+        const CustomSemanticsAction(label: 'Move up'): widget.onMoveEarlier!,
+      if (!orphan &&
+          widget.canEditLayout &&
+          widget.canMoveLater &&
+          widget.onMoveLater != null)
+        const CustomSemanticsAction(label: 'Move down'): widget.onMoveLater!,
+    };
     if (!orphan && widget.canEditLayout) {
-      final actions = <CustomSemanticsAction, VoidCallback>{
-        if (widget.onTogglePin != null)
-          CustomSemanticsAction(label: p.isPinned ? 'Unpin' : 'Pin to top'):
-              widget.onTogglePin!,
-        if (widget.canMoveEarlier && widget.onMoveEarlier != null)
-          const CustomSemanticsAction(label: 'Move up'): widget.onMoveEarlier!,
-        if (widget.canMoveLater && widget.onMoveLater != null)
-          const CustomSemanticsAction(label: 'Move down'): widget.onMoveLater!,
-      };
       final positionSummary =
           widget.arranging &&
               widget.partitionPosition != null &&
@@ -3352,10 +3454,12 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         onKeyEvent: _handleRowKeyEvent,
         child: Semantics(
           label: positionSummary,
-          customSemanticsActions: actions.isEmpty ? null : actions,
+          customSemanticsActions: customActions.isEmpty ? null : customActions,
           child: tile,
         ),
       );
+    } else if (customActions.isNotEmpty) {
+      tile = Semantics(customSemanticsActions: customActions, child: tile);
     }
 
     if (widget.arranging && orphan) {

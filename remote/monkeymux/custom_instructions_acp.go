@@ -32,11 +32,11 @@ const (
 )
 
 type acpCustomInstructionsState struct {
-	taskStatus      bool
-	mode            acpCustomInstructionsMode
-	cwd             string
-	text            string
-	promptRequestID string
+	orchestratorAdded bool
+	mode              acpCustomInstructionsMode
+	cwd               string
+	text              string
+	promptRequestID   string
 }
 
 type acpCustomInstructionsBridgeState struct {
@@ -301,15 +301,16 @@ func (b *acpBridge) recordCustomInstructionsSessionLocked(sessionID string, stat
 
 // Environment-based providers read the user's files at subprocess startup,
 // before the bridge knows whether this session will get our MCP server.
-// Deliver only the built-in rule at setup or on the first prompt in that case.
-func acpSessionInstructions(cwd string, deliveredViaEnv, taskStatus bool) customInstructionsBundle {
+// Deliver only built-in rules at setup or on the first prompt in that case.
+func acpSessionInstructions(cwd string, deliveredViaEnv, orchestratorAdded bool) customInstructionsBundle {
 	env := osEnvironSlice()
 	var bundle customInstructionsBundle
 	if !deliveredViaEnv {
 		bundle = resolveCustomInstructions(cwd, env)
 	}
-	if taskStatus {
-		bundle = bundle.withTaskStatus(env)
+	if orchestratorAdded {
+		bundle = bundle.withBuiltinInstruction(orchestratorWorktreeSystemPrompt)
+		bundle = bundle.withLinkedArtifacts(env).withTaskStatus(env)
 	}
 	return bundle
 }
@@ -322,14 +323,14 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 	raw json.RawMessage,
 	method string,
 	requestID string,
-	taskStatus bool,
+	orchestratorAdded bool,
 ) json.RawMessage {
 	b.mu.Lock()
 	deliveredViaEnv := b.customInstructions != nil && b.customInstructions.deliveredViaEnv
 	initResult := b.initializeResult
 	bridgeCwd := b.cwd
 	b.mu.Unlock()
-	if deliveredViaEnv && !taskStatus {
+	if deliveredViaEnv && !orchestratorAdded {
 		return raw
 	}
 
@@ -373,7 +374,7 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 	supportsSystemPrompt := acpInitializeSupportsSystemPrompt(initResult)
 	supportsAntigravity := !supportsSystemPrompt && acpInitializeSupportsAntigravitySystemPrompt(initResult)
 
-	bundle := acpSessionInstructions(cwd, deliveredViaEnv, taskStatus)
+	bundle := acpSessionInstructions(cwd, deliveredViaEnv, orchestratorAdded)
 	if !bundle.HasInstructions() {
 		// Even when no file exists right now, arm Tier 3 fallback on new/cold
 		// sessions for providers without systemPrompt capability so creating a
@@ -386,9 +387,9 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 				ci.pendingSetup = make(map[string]acpCustomInstructionsState)
 			}
 			ci.pendingSetup[requestID] = acpCustomInstructionsState{
-				mode:       acpCustomInstructionsPromptPending,
-				taskStatus: taskStatus,
-				cwd:        cwd,
+				mode:              acpCustomInstructionsPromptPending,
+				orchestratorAdded: orchestratorAdded,
+				cwd:               cwd,
 			}
 			b.mu.Unlock()
 		}
@@ -464,9 +465,9 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 				ci.pendingSetup = make(map[string]acpCustomInstructionsState)
 			}
 			ci.pendingSetup[requestID] = acpCustomInstructionsState{
-				mode:       acpCustomInstructionsPromptPending,
-				taskStatus: taskStatus,
-				cwd:        cwd,
+				mode:              acpCustomInstructionsPromptPending,
+				orchestratorAdded: orchestratorAdded,
+				cwd:               cwd,
 			}
 			b.mu.Unlock()
 		}
@@ -546,6 +547,9 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 	deliveredViaEnv := b.customInstructions.deliveredViaEnv
 	state, ok := b.customInstructions.sessions[sessionID]
 	b.mu.Unlock()
+	if deliveredViaEnv && !b.offersOrchestratorMcp() {
+		return raw
+	}
 	if !ok || (state.mode != acpCustomInstructionsPromptPending && state.mode != acpCustomInstructionsPromptDelivered) {
 		return raw
 	}
@@ -580,7 +584,7 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 		return raw
 	}
 
-	bundle := acpSessionInstructions(state.cwd, deliveredViaEnv, state.taskStatus && b.offersOrchestratorMcp())
+	bundle := acpSessionInstructions(state.cwd, deliveredViaEnv, state.orchestratorAdded && b.offersOrchestratorMcp())
 	if !bundle.HasInstructions() {
 		b.mu.Lock()
 		if cur, exists := b.customInstructions.sessions[sessionID]; exists && cur.mode == acpCustomInstructionsPromptPending {

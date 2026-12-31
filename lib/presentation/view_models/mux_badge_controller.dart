@@ -7,10 +7,46 @@ import 'package:flutter/foundation.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../domain/services/monkeymux_service.dart' show MonkeyMuxService;
 import '../../domain/services/mux_session_end_holds.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
 import '../../domain/services/ssh_service.dart';
-import '../../domain/services/tmux_service.dart' show isAppInForeground;
+import '../../domain/services/tmux_service.dart'
+    show TmuxService, isAppInForeground;
+
+/// A workspace on a connection.
+typedef MuxWorkspace = ({RemoteMuxBackend backend, String name});
+
+/// The windows each connection listed last. A list that scrolls away is
+/// disposed, and has to come back at its old height or it moves the rows
+/// around it. Entries go away with their session.
+final _lastWindows =
+    Expando<
+      ({MuxWorkspace workspace, String? extraFlags, List<TmuxWindow> windows})
+    >();
+
+/// The workspace [session] has open, or was opened for. [backend] and [name]
+/// apply while neither is known.
+MuxWorkspace? knownMuxWorkspace(
+  SshSession session, {
+  RemoteMuxBackend? backend,
+  String? name,
+}) {
+  final attached = session.remoteMuxSessionName?.trim() ?? '';
+  final known =
+      session.remoteMuxBackend ??
+      session.projectBackend ??
+      (backend == RemoteMuxBackend.auto ? RemoteMuxBackend.tmux : backend);
+  if (known == null) return null;
+  final workspace = session.remoteMuxBackend != null && attached.isNotEmpty
+      ? attached
+      : session.projectBackend == known
+      ? session.project?.name ?? name
+      : name;
+  return workspace == null || workspace.isEmpty
+      ? null
+      : (backend: known, name: workspace);
+}
 
 class MuxBadgeController extends ChangeNotifier {
   MuxBadgeController({
@@ -33,7 +69,11 @@ class MuxBadgeController extends ChangeNotifier {
   final RemoteMultiplexerService Function(RemoteMuxBackend) serviceForBackend;
   final String? Function() extraFlags;
   final void Function(List<TmuxWindow>?) onWindowsChanged;
-  final Future<void> Function(SshSession) disconnect;
+
+  /// Disconnects a session whose workspace ended. The callback tells whether
+  /// it still should, as the terminal can attach elsewhere meanwhile.
+  final Future<void> Function(SshSession, bool Function() stillEnded)
+  disconnect;
 
   /// Holds that an ended session's disconnect waits for. Shared with the
   /// terminal, so a close made there also holds this badge's disconnect.
@@ -62,6 +102,88 @@ class MuxBadgeController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Flags can select another tmux server, where the same window IDs mean
+  /// other windows.
+  String? _flagsFor(RemoteMuxBackend backend) =>
+      backend == RemoteMuxBackend.tmux ? extraFlags() : null;
+
+  /// Shows the windows last listed for [workspace] until a query answers.
+  void restore(SshSession session, MuxWorkspace workspace) {
+    final last = _lastWindows[session];
+    if (last == null ||
+        last.workspace != workspace ||
+        last.extraFlags != _flagsFor(workspace.backend)) {
+      return;
+    }
+    windows = last.windows;
+    sessionName = workspace.name;
+    muxBackend = workspace.backend;
+    queried = true;
+    _restored = true;
+  }
+
+  /// Whether [windows] come from [restore] and the host has not listed them
+  /// since. A recreated workspace can give their IDs to other windows, and
+  /// events can still describe the old ones from a cache.
+  bool get isRestored => _restored;
+  bool _restored = false;
+
+  /// Whether an event said a restored workspace has no windows left. It can
+  /// come from the workspace that this one replaced.
+  bool _heardEnd = false;
+
+  /// The MonkeyMux server that listed [windows], if known. Another server can
+  /// use their IDs for other windows.
+  String? serverId;
+
+  /// The server now behind workspace [name].
+  String? currentServerId(
+    SshSession session,
+    RemoteMuxBackend backend,
+    String name,
+  ) {
+    final mux = serviceForBackend(backend);
+    return mux is MonkeyMuxService ? mux.windowServerId(session, name) : null;
+  }
+
+  void _show(
+    SshSession session,
+    List<TmuxWindow> windows,
+    String sessionName,
+    RemoteMuxBackend muxBackend, {
+    required String? serverId,
+    bool isListed = false,
+  }) {
+    _lastWindows[session] = windows.isEmpty
+        ? null
+        : (
+            workspace: (backend: muxBackend, name: sessionName),
+            extraFlags: _flagsFor(muxBackend),
+            windows: windows,
+          );
+    if (isListed) _restored = _heardEnd = false;
+    _change(() {
+      this.windows = windows;
+      this.serverId = serverId;
+      this.sessionName = sessionName;
+      this.muxBackend = muxBackend;
+      queried = true;
+    });
+    onWindowsChanged(windows);
+  }
+
+  bool _shows(
+    List<TmuxWindow> windows,
+    String sessionName,
+    RemoteMuxBackend muxBackend, {
+    required String? serverId,
+  }) =>
+      !_restored &&
+      identical(windows, this.windows) &&
+      this.serverId == serverId &&
+      this.sessionName == sessionName &&
+      this.muxBackend == muxBackend;
+
   bool _isCurrentTmuxQuery(int generation) =>
       mounted && generation == _tmuxQueryGeneration;
 
@@ -76,10 +198,13 @@ class MuxBadgeController extends ChangeNotifier {
     _retryAttempt = 0;
     _negativeMuxIdentity = null;
     windows = null;
+    serverId = null;
+    _restored = _heardEnd = false;
     sessionName = null;
     queried = false;
     loadingWindows = false;
     _pendingWindowReload = false;
+    keepsPlainShell = false;
   }
 
   @override
@@ -150,6 +275,14 @@ class MuxBadgeController extends ChangeNotifier {
     });
   }
 
+  /// Events make another query unnecessary, unless restored windows still wait
+  /// for the host to list them.
+  void _cancelRetryAfterEvent() {
+    if (_restored) return;
+    _tmuxRetryTimer?.cancel();
+    _tmuxRetryTimer = null;
+  }
+
   Future<void> queryTmux() async {
     final queryGeneration = ++_tmuxQueryGeneration;
     final session = getSession();
@@ -182,7 +315,7 @@ class MuxBadgeController extends ChangeNotifier {
         .watchWindowChanges(
           session,
           sessionName,
-          extraFlags: muxBackend == RemoteMuxBackend.tmux ? extraFlags() : null,
+          extraFlags: _flagsFor(muxBackend),
         )
         .listen((event) {
           if (!_isCurrentTmuxQuery(queryGeneration)) return;
@@ -223,17 +356,19 @@ class MuxBadgeController extends ChangeNotifier {
       return;
     }
     if (event is TmuxWindowListEvent) {
+      final isEnd =
+          event.windows.isEmpty && muxBackend == RemoteMuxBackend.monkeyMux;
+      if (isEnd && _restored) {
+        // The pending answer decides.
+        _heardEnd = true;
+        return;
+      }
       _windowReloadGeneration += 1;
-      _tmuxRetryTimer?.cancel();
-      _tmuxRetryTimer = null;
-      if (event.windows.isEmpty && muxBackend == RemoteMuxBackend.monkeyMux) {
-        _change(() {
-          windows = const <TmuxWindow>[];
-          this.sessionName = sessionName;
-          this.muxBackend = muxBackend;
-          queried = true;
-        });
-        onWindowsChanged(const <TmuxWindow>[]);
+      _snapshotsDuringReload?.clear();
+      _cancelRetryAfterEvent();
+      final serverId = currentServerId(session, muxBackend, sessionName);
+      if (isEnd) {
+        _show(session, const [], sessionName, muxBackend, serverId: serverId);
         unawaited(disconnectEndedMonkeyMuxSession(session));
         return;
       }
@@ -241,18 +376,10 @@ class MuxBadgeController extends ChangeNotifier {
       final nextWindows = currentWindows == null
           ? event.windows
           : applyTmuxWindowChangeEvent(currentWindows, event);
-      if (identical(nextWindows, currentWindows) &&
-          this.sessionName == sessionName &&
-          this.muxBackend == muxBackend) {
+      if (_shows(nextWindows, sessionName, muxBackend, serverId: serverId)) {
         return;
       }
-      _change(() {
-        windows = nextWindows;
-        this.sessionName = sessionName;
-        this.muxBackend = muxBackend;
-        queried = true;
-      });
-      onWindowsChanged(nextWindows);
+      _show(session, nextWindows, sessionName, muxBackend, serverId: serverId);
       return;
     }
     final currentWindows = windows;
@@ -268,21 +395,13 @@ class MuxBadgeController extends ChangeNotifier {
     // A per-window snapshot cannot remove a closed window, so an in-flight
     // reload still decides membership; the snapshot is replayed onto it.
     _snapshotsDuringReload?.add(event as TmuxWindowSnapshotEvent);
-    _tmuxRetryTimer?.cancel();
-    _tmuxRetryTimer = null;
+    _cancelRetryAfterEvent();
     final nextWindows = applyTmuxWindowChangeEvent(currentWindows, event);
-    if (identical(nextWindows, currentWindows) &&
-        this.sessionName == sessionName &&
-        this.muxBackend == muxBackend) {
+    // The other windows still come from the server that listed them.
+    if (_shows(nextWindows, sessionName, muxBackend, serverId: serverId)) {
       return;
     }
-    _change(() {
-      windows = nextWindows;
-      this.sessionName = sessionName;
-      this.muxBackend = muxBackend;
-      queried = true;
-    });
-    onWindowsChanged(nextWindows);
+    _show(session, nextWindows, sessionName, muxBackend, serverId: serverId);
   }
 
   Future<void> _refreshTmuxWindows(
@@ -301,29 +420,45 @@ class MuxBadgeController extends ChangeNotifier {
     loadingWindows = true;
     final reloadGeneration = ++_windowReloadGeneration;
     final snapshots = _snapshotsDuringReload = <TmuxWindowSnapshotEvent>[];
+    final confirmsRestored = _restored;
     try {
       final mux = serviceForBackend(muxBackend);
-      final listed = await mux.listWindows(
-        session,
-        sessionName,
-        extraFlags: muxBackend == RemoteMuxBackend.tmux ? extraFlags() : null,
-      );
+      final extraFlags = _flagsFor(muxBackend);
+      // An older request or tmux's cache cannot confirm restored windows.
+      final listed = await switch (mux) {
+        TmuxService() when confirmsRestored => mux.freshWindows(
+          session,
+          sessionName,
+          extraFlags: extraFlags,
+        ),
+        MonkeyMuxService() when confirmsRestored => mux.refreshWindows(
+          session,
+          sessionName,
+          extraFlags: extraFlags,
+        ),
+        _ => mux.listWindows(session, sessionName, extraFlags: extraFlags),
+      };
       if (!_isCurrentTmuxQuery(queryGeneration)) {
         return;
       }
-      if (reloadGeneration < _windowReloadGeneration) return;
-      final windows = snapshots.fold(listed, applyTmuxWindowChangeEvent);
+      // A list event is newer, but only this answer confirms restored windows.
+      if (reloadGeneration < _windowReloadGeneration && !confirmsRestored) {
+        return;
+      }
+      // Until now an event could describe old windows from a cache. It could
+      // also be news, so ask once more if this answer disagrees with it.
+      if (confirmsRestored &&
+          (snapshots.isNotEmpty ||
+              reloadGeneration < _windowReloadGeneration) &&
+          !listEquals(listed, this.windows)) {
+        _pendingWindowReload = true;
+      }
+      final windows = confirmsRestored
+          ? listed
+          : snapshots.fold(listed, applyTmuxWindowChangeEvent);
+      final serverId = currentServerId(session, muxBackend, sessionName);
       if (windows.isEmpty && muxBackend == RemoteMuxBackend.monkeyMux) {
-        _tmuxRetryTimer?.cancel();
-        _tmuxRetryTimer = null;
-        _change(() {
-          this.windows = const <TmuxWindow>[];
-          this.sessionName = sessionName;
-          this.muxBackend = muxBackend;
-          queried = true;
-        });
-        onWindowsChanged(const <TmuxWindow>[]);
-        await disconnectEndedMonkeyMuxSession(session);
+        await _showEnded(session, sessionName, serverId: serverId);
         return;
       }
       if (windows.isEmpty) {
@@ -333,21 +468,28 @@ class MuxBadgeController extends ChangeNotifier {
         _tmuxRetryTimer?.cancel();
         _tmuxRetryTimer = null;
       }
-      if (identical(windows, this.windows) &&
-          this.sessionName == sessionName &&
-          this.muxBackend == muxBackend) {
-        return;
-      }
-      _change(() {
-        this.windows = windows;
-        this.sessionName = sessionName;
-        this.muxBackend = muxBackend;
-        queried = true;
-      });
-      onWindowsChanged(windows);
+      if (_shows(windows, sessionName, muxBackend, serverId: serverId)) return;
+      _show(
+        session,
+        windows,
+        sessionName,
+        muxBackend,
+        serverId: serverId,
+        isListed: true,
+      );
     } on Object {
       if (!_isCurrentTmuxQuery(queryGeneration)) {
         return;
+      }
+      final mux = serviceForBackend(muxBackend);
+      if (_restored && mux is MonkeyMuxService) {
+        final isMissing = await mux.isWorkspaceMissing(session, sessionName);
+        if (!_isCurrentTmuxQuery(queryGeneration)) return;
+        if (isMissing && _heardEnd) {
+          await _showEnded(session, sessionName, serverId: null);
+          return;
+        }
+        if (isMissing) _forgetRestored(session);
       }
       _scheduleTmuxRetry();
       _change(() {
@@ -374,12 +516,57 @@ class MuxBadgeController extends ChangeNotifier {
     }
   }
 
+  /// Drops windows whose workspace is gone. No list said that it ended, so
+  /// its server may only be restarting: stay connected and keep looking.
+  void _forgetRestored(SshSession session) {
+    _lastWindows[session] = null;
+    _restored = false;
+    windows = null;
+    onWindowsChanged(null);
+  }
+
+  Future<void> _showEnded(
+    SshSession session,
+    String sessionName, {
+    required String? serverId,
+  }) {
+    _tmuxRetryTimer?.cancel();
+    _tmuxRetryTimer = null;
+    _show(
+      session,
+      const [],
+      sessionName,
+      RemoteMuxBackend.monkeyMux,
+      serverId: serverId,
+      isListed: true,
+    );
+    return disconnectEndedMonkeyMuxSession(session);
+  }
+
+  /// Whether the terminal was already a plain shell when the last window was
+  /// closed here. The shell outlives the workspace that it had left.
+  bool keepsPlainShell = false;
+
   Future<void> disconnectEndedMonkeyMuxSession(SshSession session) async {
-    if (_muxSessionEnding) {
+    final ended = sessionName;
+    // Having no workspace is not a move: ending it detaches the terminal too.
+    bool stillEnded() {
+      final attached = session.remoteMuxSessionName?.trim() ?? '';
+      return ended == null ||
+          attached.isEmpty ||
+          attached == ended &&
+              session.remoteMuxBackend != RemoteMuxBackend.tmux;
+    }
+
+    if (_muxSessionEnding ||
+        (keepsPlainShell && session.hasLeftMux) ||
+        !stillEnded()) {
       return;
     }
     _muxSessionEnding = true;
     await sessionEndHolds.released(session.connectionId);
+    // A move also gives this badge another workspace to follow.
+    if (!stillEnded()) return;
     DiagnosticsLogService.instance.info(
       'tmux.ui',
       'monkeymux_badge_disconnect',
@@ -390,6 +577,6 @@ class MuxBadgeController extends ChangeNotifier {
     final subscription = _windowChangeSubscription;
     _windowChangeSubscription = null;
     await subscription?.cancel();
-    await disconnect(session);
+    await disconnect(session, stillEnded);
   }
 }

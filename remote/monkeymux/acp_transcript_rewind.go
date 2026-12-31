@@ -434,6 +434,8 @@ func (b *acpBridge) rememberRewoundChildLocked(child, parent, root string) {
 	}
 	delete(b.rewoundChildren, quietest)
 	delete(b.hostAutoApproveBySession, quietest)
+	delete(b.hostPermissionPolicyBySession, quietest)
+	delete(b.hostReadOnlyAutoApproveReadsBySession, quietest)
 }
 
 // markAcpChildRemoved adds to an announcement of a subagent that a rewind

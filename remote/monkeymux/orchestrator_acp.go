@@ -17,12 +17,13 @@ import (
 )
 
 const (
-	acpOrchestratorTranscriptCommand  = "orchestrator_transcript"
-	acpOrchestratorPromptCommand      = "orchestrator_prompt"
-	acpOrchestratorCancelCommand      = "orchestrator_cancel"
-	acpOrchestratorConfigureCommand   = "orchestrator_configure"
-	acpOrchestratorInitSessionCommand = "orchestrator_init_session"
-	acpOrchestratorWatchCommand       = "orchestrator_watch"
+	acpOrchestratorTranscriptCommand   = "orchestrator_transcript"
+	acpOrchestratorPromptCommand       = "orchestrator_prompt"
+	acpOrchestratorCancelCommand       = "orchestrator_cancel"
+	acpOrchestratorConfigureCommand    = "orchestrator_configure"
+	acpOrchestratorInitSessionCommand  = "orchestrator_init_session"
+	acpOrchestratorWatchCommand        = "orchestrator_watch"
+	acpOrchestratorResolveScopeCommand = "orchestrator_resolve_scope"
 
 	orchestratorAcpMaxTranscriptEntries = 200
 	orchestratorAcpMaxTranscriptChars   = 64 * 1024
@@ -39,6 +40,7 @@ type acpOrchestratorTranscriptRequest struct {
 	SinceSerial  uint64 `json:"sinceSerial,omitempty"`
 	HasSince     bool   `json:"hasSince,omitempty"`
 	MetadataOnly bool   `json:"metadataOnly,omitempty"`
+	SessionScope string `json:"sessionScope,omitempty"`
 }
 
 type acpOrchestratorTranscriptItem struct {
@@ -486,7 +488,15 @@ func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message a
 	if maxChars > orchestratorAcpMaxTranscriptChars {
 		maxChars = orchestratorAcpMaxTranscriptChars
 	}
-	resp := b.orchestratorTranscriptSnapshotWithOptions(req, maxEntries, maxChars)
+	resp, err := b.orchestratorTranscriptSnapshotWithOptionsChecked(req, maxEntries, maxChars)
+	if err != nil {
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    "error",
+			Error:   err.Error(),
+		})
+		return
+	}
 	data, err := json.Marshal(resp)
 	if err != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -552,12 +562,33 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 	maxEntries int,
 	maxChars int,
 ) acpOrchestratorTranscriptResponse {
+	resp, _ := b.orchestratorTranscriptSnapshotWithOptionsChecked(req, maxEntries, maxChars)
+	return resp
+}
+
+func (b *acpBridge) orchestratorTranscriptSnapshotWithOptionsChecked(
+	req acpOrchestratorTranscriptRequest,
+	maxEntries int,
+	maxChars int,
+) (acpOrchestratorTranscriptResponse, error) {
+	scopedSessionID := ""
+	if strings.TrimSpace(req.SessionScope) != "" {
+		sid, ok := b.orchestratorScopeSessionID(req.SessionScope)
+		if !ok || sid == "" {
+			return acpOrchestratorTranscriptResponse{}, errors.New("unknown or unbound ACP session scope")
+		}
+		scopedSessionID = sid
+	}
 	b.mu.Lock()
 	info := b.snapshotLocked()
+	targetSessionID := cmp.Or(scopedSessionID, info.SessionID)
+	if scopedSessionID != "" {
+		info.PermissionPolicy = b.hostPermissionPolicyForSessionLocked(scopedSessionID)
+	}
 	lastSeq := b.nextSequence
 	lastSerial := b.transcript.serial
 	pendingRequests := b.extractOrchestratorPendingRequestsLocked()
-	optionsSnap := b.snapshotOrchestratorOptionsLocked(info.SessionID)
+	optionsSnap := b.snapshotOrchestratorOptionsLocked(targetSessionID)
 	subagents := b.snapshotOrchestratorSubagentsLocked(b.clock())
 
 	type trackedItem struct {
@@ -647,7 +678,7 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 			PendingRequests: pendingRequests,
 			Options:         optionsSnap,
 			Subagents:       subagents,
-		}
+		}, nil
 	}
 
 	items := make([]acpOrchestratorTranscriptItem, 0, len(tracked))
@@ -701,7 +732,7 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 		PendingRequests: pendingRequests,
 		Options:         optionsSnap,
 		Subagents:       subagents,
-	}
+	}, nil
 }
 
 func (b *acpBridge) observeSessionOptionsSetupLocked(sessionID string, rawResult json.RawMessage) {
@@ -829,10 +860,14 @@ func (b *acpBridge) snapshotOrchestratorOptionsLocked(sessionID string) *orchest
 	if len(b.sessionOptions) == 0 {
 		return nil
 	}
-	opts, ok := b.sessionOptions[sessionID]
-	if !ok {
-		opts, ok = b.sessionOptions[b.sessionID]
+	targetSessionID := strings.TrimSpace(sessionID)
+	if targetSessionID == "" {
+		targetSessionID = b.sessionID
 	}
+	if targetSessionID == "" {
+		return nil
+	}
+	opts, ok := b.sessionOptions[targetSessionID]
 	if !ok || !opts.hasAny() {
 		return nil
 	}

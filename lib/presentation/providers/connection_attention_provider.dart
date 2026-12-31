@@ -1592,24 +1592,94 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   ], unavailable: unavailable.values);
 });
 
+/// Why agents wait in the workspaces open on [connectionIds], one reason for
+/// each window or chat, most urgent first.
+///
+/// Watching this starts [connectionBridgeMetadataProvider] polling.
+List<AttentionReason> watchWaitingWindows(
+  WidgetRef ref,
+  Iterable<int> connectionIds,
+) {
+  final ids = connectionIds.toSet();
+  final sessions = ref.read(activeSessionsProvider.notifier);
+  (int, String, String)? workspaceOf(int? id, String? name) {
+    final connection = id == null ? null : sessions.getActiveConnection(id);
+    final workspace = name?.trim() ?? '';
+    return connection == null || workspace.isEmpty
+        ? null
+        : (connection.hostId, connection.endpointKey, workspace);
+  }
+
+  // The list credits a workspace to its newest attachment, which can belong
+  // to another project, so match the workspace instead of the connection.
+  final secondary = ref.watch(secondaryMuxAttachmentsProvider);
+  final workspaces = <(int, String, String), (SshSession, String)>{};
+  for (final id in ids) {
+    final state = ref.watch(activeSessionsProvider.select((s) => s[id]));
+    if (state != SshConnectionState.connected) continue;
+    final session = sessions.getSession(id);
+    if (session == null || session.isClosing) continue;
+    final (backend, name, _) = ref.watch(_terminalSource(session));
+    final workspace = workspaceOf(id, name);
+    if (backend != RemoteMuxBackend.monkeyMux || workspace == null) continue;
+    if (!secondary.contains(id) || !workspaces.containsKey(workspace)) {
+      workspaces[workspace] = (session, name!);
+    }
+  }
+  final chats = <(int, String, String)>{
+    for (final source in workspaces.values)
+      for (final (bridge, provider)
+          in ref
+                  .watch(_workspaceAttention(source))
+                  .asData
+                  ?.value
+                  .nativeBridges ??
+              const <(String, String)>{})
+        (source.$1.hostId, bridge, provider),
+  };
+  final reasons = <Object, AttentionReason>{};
+  for (final item in ref.watch(waitingOnYouProvider).items) {
+    final (Object row, isHere) = switch (item) {
+      WaitingTerminal(:final target) => (
+        target,
+        target.tmuxSessionName == null
+            ? ids.contains(target.connectionId)
+            : workspaces.containsKey(
+                workspaceOf(target.connectionId, target.tmuxSessionName),
+              ),
+      ),
+      WaitingOnYouItem(:final key) => (
+        key,
+        chats.contains((key.hostId, key.bridgeId, key.providerId)),
+      ),
+    };
+    if (isHere) reasons.putIfAbsent(row, () => item.reason);
+  }
+  return [...reasons.values];
+}
+
 /// Resolves where Open should land for [item].
 ///
-/// Always opens inside the connected MonkeyMux workspace whose window hosts
-/// [item]'s bridge (whether tracked or untracked), using the same lookup a
-/// notification tap uses. When no live window lookup matches, still opens the
-/// host's terminal route with the native target so the terminal attaches and
-/// selects the MonkeyMux window rather than opening a standalone chat without
-/// the MonkeyMux bar.
-Future<String> resolveWaitingOnYouLocation(
+/// A restored project's first shell needs the same workspace name that
+/// verified the bridge. Without a match, keep the host fallback for a single
+/// workspace, but never let host-wide reuse choose between projects.
+Future<String?> resolveWaitingOnYouLocation(
   WaitingOnYouItem item, {
   required Iterable<SshSession> sessions,
   required Future<List<TmuxWindow>> Function(SshSession, String) listWindows,
 }) async {
+  final workspaces = <String>{};
   final resolved = await resolveAcpNotificationTarget(
     target: item.key,
     sessions: sessions,
-    listWindows: listWindows,
+    includeRestoredProjects: true,
+    listWindows: (session, workspace) {
+      workspaces.add(workspace);
+      return listWindows(session, workspace);
+    },
   );
+  // Saved focus alone can refer to a chat from a different project.
+  if (resolved?.tmuxWindowIndex == null && workspaces.length > 1) return null;
   return resolved == null
       ? item.terminalLocation()
       : item.terminalLocation(

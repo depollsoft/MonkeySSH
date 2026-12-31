@@ -1595,17 +1595,37 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
                   SshConnectionState.connected
           ? activeSession
           : null;
+      final target = _workingTreePromptTarget();
       final nativeKey = _activeNativeAcpSessionKey;
-      var directory = nativeKey == null
+      final nativeSessionCwd = nativeKey == null
           ? null
           : ref
                 .read(acpSessionManagerProvider)
                 .state
                 .byKeyValue(nativeKey.value)
                 ?.cwd;
-      if (directory == null && session != null && _isTmuxActive) {
+      final activeMuxWindow = nativeKey != null
+          ? _activeNativeAcpMuxWindow
+          : _activeTerminalMuxWindow;
+      final nativeWindowMatchesSession =
+          nativeKey == null ||
+          _muxWindowMatchesNativeAcpSession(activeMuxWindow, nativeKey);
+      final shouldQueryActiveContext =
+          session != null &&
+          _isTmuxActive &&
+          (nativeKey == null ||
+              (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+                  nativeWindowMatchesSession &&
+                  activeMuxWindow?.isActive == true));
+      TmuxPaneContext? paneContext;
+      if (shouldQueryActiveContext) {
         try {
-          directory = await _resolveCurrentTmuxPaneDirectory();
+          final query = await _queryCurrentTmuxPaneContext();
+          if (!mounted) return;
+          if (query.discarded || _workingTreePromptTarget() != target) {
+            return;
+          }
+          paneContext = query.context;
         } on Object catch (error) {
           // The window's last known directory still works.
           DiagnosticsLogService.instance.warning(
@@ -1613,11 +1633,22 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
             'pane_directory_failed',
             fields: {'errorType': error.runtimeType},
           );
+          if (!mounted || _workingTreePromptTarget() != target) return;
         }
-        if (!mounted) return;
       }
-      directory ??= _workingDirectoryPath;
-      final target = _workingTreePromptTarget();
+      final worktreeWindow = nativeWindowMatchesSession
+          ? activeMuxWindow
+          : null;
+      final directories = resolveWorkingTreeChangesDirectories(
+        paneContext: paneContext,
+        cachedWorktreePaths:
+            worktreeWindow?.effectiveWorktreePaths ?? const <String>[],
+        cachedWorktreePath: worktreeWindow?.worktreePath,
+        nativeSessionCwd: nativeSessionCwd,
+        fallbackDirectory: nativeKey != null
+            ? activeMuxWindow?.currentPath
+            : _workingDirectoryPath,
+      );
       final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
       String? prompt;
       try {
@@ -1626,7 +1657,8 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
           service: session == null
               ? null
               : ref.read(gitWorkingTreeServiceFactoryProvider)(session),
-          directory: directory,
+          directory: directories.firstOrNull,
+          directories: directories,
           unavailableMessage: workingTreeChangesUnavailableReason(session),
           canAskAgent: true,
         );

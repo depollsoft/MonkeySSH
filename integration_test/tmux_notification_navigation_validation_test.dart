@@ -50,6 +50,7 @@ Host _buildHost({required int id, required String tmuxSessionName}) => Host(
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 const _proMonetizationState = MonetizationState(
