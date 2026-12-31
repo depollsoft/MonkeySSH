@@ -2765,6 +2765,38 @@ void main() {
       }
 
       test(
+        'live Default wins over a stale Accept edits config reply',
+        () async {
+          final bridge = connector(
+            onEdits: (wire, id) {
+              wire
+                ..notify('session/update', {
+                  'sessionId': 'agy',
+                  'update': {
+                    'sessionUpdate': 'current_mode_update',
+                    'currentModeId': 'default',
+                  },
+                })
+                ..reply(id, {'configOptions': options('accept-edits')});
+            },
+          );
+          final manager = buildManager(bridge);
+          final key = await startNew(manager, providerId: providerId);
+          await expectLater(
+            manager.setPermissionPolicy(
+              key,
+              AcpPermissionPolicy.autoAcceptEdits,
+            ),
+            throwsStateError,
+          );
+          expect(
+            manager.state.byKeyValue(key.value)!.permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+        },
+      );
+
+      test(
         'Ask chosen during restore runs after the edit confirmation',
         () async {
           await configStore.savePermissionPolicy(

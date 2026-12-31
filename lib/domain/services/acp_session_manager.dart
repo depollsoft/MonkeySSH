@@ -18736,11 +18736,17 @@ class _SessionController {
 
   // Other selectors in a partial reply tell us nothing about a requested
   // mode change. Keep the last reported mode and flush live updates instead.
-  bool _hasConfigReply(String id, List<AcpSessionConfigOption> options) {
+  bool _hasConfigReply(
+    String id,
+    List<AcpSessionConfigOption> options,
+    int beforeModeUpdate,
+  ) {
     if (options.isEmpty) return false;
     if (id != 'mode' || _key.providerId != AcpBuiltinProviderIds.antigravity) {
       return true;
     }
+    _flushPendingSessionUpdates();
+    if (_currentModeUpdateCount != beforeModeUpdate) return false;
     return options.whereType<AcpSelectConfigOption>().any(
       (option) => option.id == 'mode' && option.currentValue.isNotEmpty,
     );
@@ -18772,13 +18778,14 @@ class _SessionController {
             _state.promptStatus != AcpPromptStatus.idle
         ? _resolveReportedModel(_state)
         : null;
+    final beforeModeUpdate = _currentModeUpdateCount;
     final options = await attachment.client.setConfigOption(
       sessionId: _key.acpSessionId,
       configId: configId,
       value: value,
     );
     final List<AcpSessionConfigOption> validationOptions;
-    if (_hasConfigReply(configId, options)) {
+    if (_hasConfigReply(configId, options, beforeModeUpdate)) {
       _noteConfigChoice(
         configId,
         value,
@@ -19187,6 +19194,7 @@ class _SessionController {
         }
         if (nextOption == null || nextValue == null) break;
         try {
+          final beforeModeUpdate = _currentModeUpdateCount;
           final updated = await attachment.client.setConfigOption(
             sessionId: _key.acpSessionId,
             configId: nextOption.id,
@@ -19195,7 +19203,7 @@ class _SessionController {
           );
           applied++;
           if (_disposed || !_holdsAttachment) return;
-          if (_hasConfigReply(nextOption.id, updated)) {
+          if (_hasConfigReply(nextOption.id, updated, beforeModeUpdate)) {
             _update(
               (s) => s.copyWith(
                 configOptions: _configOptionsToShow(
@@ -19361,6 +19369,7 @@ class _SessionController {
           _sessionSetupChangeCount++;
           final configSeqBefore = _configOptionUpdateCount;
           try {
+            final beforeModeUpdate = _currentModeUpdateCount;
             final updated = await attachment.client.setConfigOption(
               sessionId: _key.acpSessionId,
               configId: option.id,
@@ -19369,7 +19378,7 @@ class _SessionController {
             );
             if (_disposed || !_holdsAttachment) return;
             final List<AcpSessionConfigOption> validationOptions;
-            if (_hasConfigReply(option.id, updated)) {
+            if (_hasConfigReply(option.id, updated, beforeModeUpdate)) {
               final shown = _configOptionsToShow(
                 _bounded(updated, _maxSessionListEntries),
               );

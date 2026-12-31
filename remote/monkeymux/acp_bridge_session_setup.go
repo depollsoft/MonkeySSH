@@ -866,6 +866,13 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 	if !validAcpSessionID(req.sessionID) {
 		return acpWireMessage{}, false
 	}
+	// The live mode takes precedence even over an explicit reply. Keep the
+	// retained selector consistent with the clients and handoff tasks.
+	if b.providerID == "builtin:antigravity-acp" &&
+		(req.method == "session/set_mode" || (req.method == "session/set_config_option" && req.configID == "mode")) &&
+		b.sessionSetupObservedSeqLocked(req.sessionID, req.method, req.configID) != req.observedSeq {
+		return acpWireMessage{}, false
+	}
 	switch req.method {
 	case "session/set_config_option":
 		// An empty Antigravity reply only acknowledges the request. Keep

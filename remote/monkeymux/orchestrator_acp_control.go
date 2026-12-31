@@ -171,6 +171,18 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 	isV2 := b.isAcpV2Locked()
 	b.mu.Unlock()
 
+	// hostRequest delivers a reply only after the bridge has reconciled it
+	// with notifications. Do not apply a stale Antigravity mode a second time.
+	verifyAntigravityMode := func(targetID string, beforeSeq uint64) error {
+		b.waitOptionsUpdate(ctx, beforeSeq)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.sessionOptions[sessionID].modeSpec().current != targetID {
+			return errors.New("Antigravity did not confirm the requested mode.")
+		}
+		return nil
+	}
+
 	applySelectConfig := func(kindSingular string, spec handoffSelectSpec, targetID string, beforeSeq uint64) error {
 		params := map[string]any{
 			"sessionId": sessionID,
@@ -183,6 +195,9 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 		raw, err := b.hostRequest(ctx, "session/set_config_option", params)
 		if err != nil {
 			return errors.New(handoffOptionSwitchProblem(label, kindSingular, targetID, err))
+		}
+		if b.providerID == "builtin:antigravity-acp" && spec.optionID == "mode" {
+			return verifyAntigravityMode(targetID, beforeSeq)
 		}
 		var reported string
 		var answer struct {
@@ -209,9 +224,6 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 				reported = strings.TrimSpace(found.currentStr)
 			}
 			b.mu.Unlock()
-		}
-		if b.providerID == "builtin:antigravity-acp" && spec.optionID == "mode" && reported == "" {
-			return errors.New("Antigravity did not confirm the requested mode.")
 		}
 		if problem := verifyHandoffSelectApplied(label, kindSingular, targetID, reported, spec); problem != "" {
 			return errors.New(problem)
@@ -343,25 +355,31 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 				if err != nil {
 					return errors.New(handoffOptionSwitchProblem(label, "mode", targetID, err))
 				}
-				reported := parseHandoffSetModeResult(raw)
-				if reported == "" {
-					b.waitOptionsUpdate(ctx, beforeSeq)
+				if b.providerID == "builtin:antigravity-acp" {
+					if err := verifyAntigravityMode(targetID, beforeSeq); err != nil {
+						return err
+					}
+				} else {
+					reported := parseHandoffSetModeResult(raw)
+					if reported == "" {
+						b.waitOptionsUpdate(ctx, beforeSeq)
+						b.mu.Lock()
+						reported = b.sessionOptions[sessionID].modeSpec().current
+						b.mu.Unlock()
+					}
+					if problem := verifyHandoffSelectApplied(label, "mode", targetID, reported, spec); problem != "" {
+						return errors.New(problem)
+					}
 					b.mu.Lock()
-					reported = b.sessionOptions[sessionID].modeSpec().current
+					if b.sessionOptions == nil {
+						b.sessionOptions = map[string]handoffSessionOptions{}
+					}
+					cur := b.sessionOptions[sessionID]
+					cur.hasLegacyModes = true
+					cur.legacyMode = cmp.Or(reported, targetID)
+					b.sessionOptions[sessionID] = cur
 					b.mu.Unlock()
 				}
-				if problem := verifyHandoffSelectApplied(label, "mode", targetID, reported, spec); problem != "" {
-					return errors.New(problem)
-				}
-				b.mu.Lock()
-				if b.sessionOptions == nil {
-					b.sessionOptions = map[string]handoffSessionOptions{}
-				}
-				cur := b.sessionOptions[sessionID]
-				cur.hasLegacyModes = true
-				cur.legacyMode = cmp.Or(reported, targetID)
-				b.sessionOptions[sessionID] = cur
-				b.mu.Unlock()
 			}
 			if err := reconcileIfDowngradedToReadOnly(exceedsReadOnly); err != nil {
 				return err

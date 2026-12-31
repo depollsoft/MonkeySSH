@@ -1204,14 +1204,17 @@ func (s *handoffBridgeState) applyHandoffLegacyModeDirect(
 			reported = val.(string)
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if task.agent.ProviderID == "builtin:antigravity-acp" && task.observedModeSeq > beforeModeSeq {
+		reported = task.observedMode
+	}
 	if problem := verifyHandoffSelectApplied(label, "mode", targetID, reported, spec); problem != "" {
 		return problem
 	}
-	s.mu.Lock()
 	if task.sessionOpts.hasLegacyModes {
 		task.sessionOpts.legacyMode = cmp.Or(reported, targetID)
 	}
-	s.mu.Unlock()
 	return ""
 }
 
@@ -1252,9 +1255,11 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 		ConfigOptions []json.RawMessage `json:"configOptions"`
 	}
 	if json.Unmarshal(raw, &answer) == nil && len(answer.ConfigOptions) > 0 {
-		s.mu.Lock()
-		task.sessionOpts.mergeConfigOptions(answer.ConfigOptions)
-		s.mu.Unlock()
+		if !antigravityMode {
+			s.mu.Lock()
+			task.sessionOpts.mergeConfigOptions(answer.ConfigOptions)
+			s.mu.Unlock()
+		}
 		if strVal, _, isBool, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, spec.optionID); ok && !isBool {
 			reported = strings.TrimSpace(strVal)
 		} else if kindSingular == "model" {
@@ -1290,15 +1295,24 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 			reported = val.(string)
 		}
 	}
-	if antigravityMode && reported == "" {
-		return "Antigravity did not confirm the requested mode."
+	// Read the last live report and commit the result under the same
+	// lock. A partial or superseded reply must not erase the selector.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if antigravityMode {
+		if task.observedModeSeq > beforeLegacySeq {
+			reported = task.observedMode
+		} else if reported != "" {
+			task.sessionOpts.mergeConfigOptions(answer.ConfigOptions)
+		}
+		if reported == "" {
+			return "Antigravity did not confirm the requested mode."
+		}
 	}
 	if problem := verifyHandoffSelectApplied(label, kindSingular, targetID, reported, spec); problem != "" {
 		return problem
 	}
-	s.mu.Lock()
 	task.sessionOpts.setSelectCurrent(spec.optionID, cmp.Or(reported, targetID))
-	s.mu.Unlock()
 	return ""
 }
 

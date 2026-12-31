@@ -93,15 +93,26 @@ func TestAntigravityEmptyModeResponse(t *testing.T) {
 }
 
 func TestAntigravityHandoffConfirmation(t *testing.T) {
-	for _, live := range []bool{false, true} {
+	const accepted = `{"configOptions":[{"type":"select","id":"mode","currentValue":"accept-edits","options":[{"value":"auto"},{"value":"accept-edits"}]}]}`
+	for _, tc := range []struct {
+		live, reply string
+		ok          bool
+	}{
+		{"", "{}", false},
+		{"accept-edits", "{}", true},
+		{"auto", accepted, false},
+		{"", `{"configOptions":[{"type":"boolean","id":"other","currentValue":true}]}`, false},
+		{"", accepted, true},
+	} {
 		child, lines, _ := newMcpUiTestBridge(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		s := &handoffBridgeState{}
 		task := &handoffTask{agent: handoffAgent{ProviderID: "builtin:antigravity-acp"}, observedModeSeq: 1, observedMode: "accept-edits"}
 		spec := handoffSelectSpec{optionID: "mode", current: "auto", options: []handoffModelOption{{id: "auto"}, {id: "accept-edits"}}}
+		task.sessionOpts.configOptions = []handoffConfigOption{{id: "mode", kind: "select", currentStr: "auto", options: spec.options}}
 		label := "mode"
-		if live {
+		if tc.live != "" {
 			label = "config option mode"
 		}
 		done := make(chan string, 1)
@@ -110,16 +121,51 @@ func TestAntigravityHandoffConfirmation(t *testing.T) {
 		}()
 		select {
 		case line := <-lines:
-			if live {
-				s.observeHandoffSessionUpdate(task, json.RawMessage(`{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"accept-edits"}}`))
+			if tc.live != "" {
+				s.observeHandoffSessionUpdate(task, json.RawMessage(fmt.Sprintf(`{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":%q}}`, tc.live)))
 			}
 			req := parseAcpEnvelope(json.RawMessage(line))
-			child.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{}}`, req.ID)), "", nil)
+			child.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, tc.reply)), "", nil)
 		case <-ctx.Done():
 			t.Fatal("missing option request")
 		}
-		if problem := <-done; (problem == "") != live {
-			t.Errorf("live update %v, problem %q", live, problem)
+		if problem := <-done; (problem == "") != tc.ok {
+			t.Errorf("live update %q, problem %q", tc.live, problem)
+		}
+		if current := task.sessionOpts.modeSpec().current; (!tc.ok && current != "auto") || (tc.ok && current != "accept-edits") {
+			t.Errorf("live update %q, retained mode %q", tc.live, current)
+		}
+	}
+}
+
+func TestAntigravityOrchestratorModeConfirmation(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		b, lines, _ := newMcpUiTestBridge(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		setup := json.RawMessage(`{"configOptions":[{"id":"mode","type":"select","name":"Mode","category":"mode","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"accept-edits","name":"Accept edits"}]}]}`)
+		b.mu.Lock()
+		b.providerID = "builtin:antigravity-acp"
+		b.observeSessionOptionsSetupLocked("chat", setup)
+		b.recordSessionSetupLocked("chat", setup)
+		b.mu.Unlock()
+		done := make(chan error, 1)
+		go func() {
+			done <- b.applyOrchestratorSessionOptions(ctx, "chat", handoffTurnOptions{mode: "accept-edits"})
+		}()
+		select {
+		case line := <-lines:
+			if live {
+				b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}`), "", nil)
+			}
+			req := parseAcpEnvelope(json.RawMessage(line))
+			reply := strings.Replace(string(setup), `"currentValue":"auto"`, `"currentValue":"accept-edits"`, 1)
+			b.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, reply)), "", nil)
+		case <-ctx.Done():
+			t.Fatal("missing option request")
+		}
+		if err := <-done; (err != nil) != live {
+			t.Errorf("conflicting update %v, got %v", live, err)
 		}
 	}
 }
