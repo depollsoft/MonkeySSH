@@ -206,11 +206,14 @@ rm -f "$STAMP_FILE"
 rm -rf "${ASSET_DIR:?}/bin"
 mkdir -p "$ASSET_DIR/bin"
 
+# What the caller's environment must not change about the builds.
+go_settings=(GOENV=off GOFLAGS= GOEXPERIMENT= GOFIPS140=off GOWORK=off GOTOOLCHAIN="$GO_TOOLCHAIN")
+
 # The Windows helpers are built with an edited copy of some of Go's own files,
 # see GO_EDITS in verify_monkeymux_assets.py. Go takes no overlay for files in
 # its module cache, where a downloaded toolchain lives. So these builds call that
 # toolchain directly and fill a module cache of their own from the usual one.
-go_env="$(cd "$REMOTE_DIR" && env GOENV=off GOTOOLCHAIN="$GO_TOOLCHAIN" go env GOHOSTOS GOROOT GOMODCACHE GOPROXY)"
+go_env="$(cd "$REMOTE_DIR" && env "${go_settings[@]}" go env GOHOSTOS GOROOT GOMODCACHE GOPROXY)"
 # Elsewhere a backslash can be part of a name.
 [[ "$go_env" != windows* ]] || go_env="${go_env//\\//}"
 {
@@ -241,9 +244,8 @@ build_target() {
   mkdir -p "$(dirname "$raw_output")"
   (
     cd "$REMOTE_DIR"
-    env GOENV=off GOFLAGS= GOEXPERIMENT= GOFIPS140=off GOWORK=off \
-      GOTOOLCHAIN="$GO_TOOLCHAIN" GOOS="$goos" GOARCH="$goarch" \
-      CGO_ENABLED=0 "${target_env[@]}" "$go" build "${flags[@]}" \
+    env "${go_settings[@]}" GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
+      "${target_env[@]}" "$go" build "${flags[@]}" \
       -ldflags="-s -w" -o "$raw_output" .
   )
 }
