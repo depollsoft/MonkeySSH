@@ -204,6 +204,17 @@ void registerDomainServicesAcpPhotoCopiesTests() {
         end();
       });
 
+      test('gets smaller photos after one that is never done', () async {
+        AcpPhotoCopies.turn = const Duration(milliseconds: 50);
+        addTearDown(() => AcpPhotoCopies.turn = const Duration(seconds: 30));
+        final (photo: _, :end) = stuck();
+        final photo = _pasted(_photo);
+        unawaited(AcpPhotoCopies.make(photo));
+        final block = (await prepare(photo)).single as AcpImageContent;
+        expect(block.data.length, lessThan(_photo.length ~/ 2));
+        end();
+      });
+
       test('can be cancelled while a copy is made', () async {
         final (:photo, :end) = stuck();
         final token = AcpAttachmentCancellationToken();

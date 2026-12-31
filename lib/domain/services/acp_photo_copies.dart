@@ -24,17 +24,35 @@ abstract final class AcpPhotoCopies {
   /// One at a time: a decoded photo takes tens of megabytes.
   static final _queue = SerialTaskQueue();
 
+  /// How long the next photo waits for one that does not get done, which may
+  /// still get done later.
+  @visibleForTesting
+  static Duration turn = const Duration(seconds: 30);
+
   /// Starts on a smaller copy of [photo], and ends when it is there or the
   /// photo has to be sent as it is: a screenshot, an animation, a picture with
   /// transparency, a video, a broken file, or one that is small already.
   static Future<void> make(AcpAttachmentCandidate photo) =>
-      _work[photo] ??= _queue.run(() async {
-        try {
-          _copies[photo] = await _smallerCopy(photo);
-        } on Object {
-          // The original is sent, as if there were no copies.
-        }
-      });
+      _work[photo] ??= _start(photo);
+
+  static Future<void> _start(AcpAttachmentCandidate photo) {
+    final done = Completer<void>();
+    unawaited(
+      _queue.run(() {
+        unawaited(
+          _smallerCopy(photo)
+              // After an error the original is sent.
+              .then(
+                (copy) => _copies[photo] = copy,
+                onError: (Object _) => null,
+              )
+              .whenComplete(done.complete),
+        );
+        return done.future.timeout(turn, onTimeout: () {});
+      }),
+    );
+    return done.future;
+  }
 
   /// The work [make] started on [photo], or null if it was never asked to.
   static Future<void>? workOn(AcpAttachmentCandidate photo) => _work[photo];
