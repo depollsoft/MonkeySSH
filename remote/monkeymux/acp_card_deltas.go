@@ -154,21 +154,19 @@ func (l *acpCardLines) slotFor(card acpCardOf) int {
 
 // acpCardParts returns the parts that make line out of base, or nil if they
 // would not save half of it. Only one thing is ever taken from base: whole lines
-// of a text, for the text at the same path in line, see acpCardSameLines. All
-// else goes as text, also what is the same: short texts, numbers, names of
-// fields, and what is around them.
+// of its texts, for the text with the same number in line, see acpCardTexts and
+// acpCardSameLines. All else goes as text, also what is the same: short texts,
+// numbers, names of fields, and what is around them.
 //
-// So the size of a packet can only depend on which whole lines are alike. It
-// says nothing about a part of a line or about a value, from which a guess could
-// be built up piece by piece. What a tool adds to its output is not looked for
-// in what it printed before either. The two cards alone cannot show whether a
-// line is still there or was printed again, so a size can confirm a guess of a
-// whole line that was printed exactly where the old one would have been. That is
-// accepted, because no card that repeats its text would shrink without it.
+// So the size of a packet depends on nothing but how many values there are and
+// how long, and which whole lines are alike. It says nothing about a part of a
+// line, a value or a name, from which a guess could be built up piece by piece.
+// What a tool adds to its output is not looked for in what it printed before
+// either. The two cards alone cannot show whether a line is still there or was
+// printed again, so a size can confirm a guess of a whole line that was printed
+// exactly where the old one would have been. That is accepted, because no card
+// that repeats its text would shrink without it.
 func acpCardParts(base, line []byte) []any {
-	type span struct{ start, end int }
-	texts := map[string]span{}
-	eachAcpCardText(base, func(path string, start, end int) { texts[path] = span{start, end} })
 	var parts []any
 	var same struct{ at, from, bytes int } // line[at:] is base[from:], not in parts yet
 	text, added := 0, 0                    // where the text not in parts starts
@@ -185,17 +183,21 @@ func acpCardParts(base, line []byte) []any {
 			text = same.at + same.bytes
 		}
 	}
-	eachAcpCardText(line, func(path string, start, end int) {
-		old := texts[path]
-		acpCardSameLines(base[old.start:old.end], line[start:end], func(at, from, bytes int) {
-			at, from = start+at, old.start+from
+	olds := acpCardTexts(base)
+	for number, now := range acpCardTexts(line) {
+		if number == len(olds) {
+			break
+		}
+		old := olds[number]
+		acpCardSameLines(base[old.start:old.end], line[now.start:now.end], func(at, from, bytes int) {
+			at, from = now.start+at, old.start+from
 			if at != same.at+same.bytes || from != same.from+same.bytes {
 				flush()
 				same.at, same.from, same.bytes = at, from, 0
 			}
 			same.bytes += bytes
 		})
-	})
+	}
 	flush()
 	add(len(line))
 	if added > len(line)/2 || !bytes.Equal(joinAcpCardParts(base, parts), line) {
@@ -204,40 +206,19 @@ func acpCardParts(base, line []byte) []any {
 	return parts
 }
 
-// eachAcpCardText reports each string in line, which is valid JSON, that is a
-// value and not too short to take anything from. The path has the names and the
-// places in lists that lead to it.
-func eachAcpCardText(line []byte, report func(path string, start, end int)) {
-	type step struct {
-		name  []byte // with its quotes, or nil in a list
-		index int
-	}
-	var steps []step
-	for start, end := 0, 0; end < len(line); {
-		from := end
-		start, end = acpCardString(line, from)
-		for _, c := range line[from:start] {
-			switch c {
-			case '{', '[':
-				steps = append(steps, step{})
-			case '}', ']':
-				steps = steps[:len(steps)-1]
-			case ',':
-				steps[len(steps)-1].index++
-			}
-		}
-		if bytes.HasPrefix(line[end:], []byte(`":`)) {
-			steps[len(steps)-1].name = line[start-1 : end+1]
-		} else if end-start >= acpCardMatchBytes {
-			var path []byte
-			for _, step := range steps {
-				if path = append(path, step.name...); step.name == nil {
-					path = fmt.Appendf(path, "[%d]", step.index)
-				}
-			}
-			report(string(path), start, end)
+// acpCardSpan is where a text starts and ends in a line.
+type acpCardSpan struct{ start, end int }
+
+// acpCardTexts returns the strings in line that are values, in order. Their
+// numbers stand for the fields that they are in: comparing the names of those
+// would tell whether a guess of a name is right.
+func acpCardTexts(line []byte) (texts []acpCardSpan) {
+	for start, end := acpCardString(line, 0); end < len(line); start, end = acpCardString(line, end) {
+		if !bytes.HasPrefix(line[end:], []byte(`":`)) {
+			texts = append(texts, acpCardSpan{start, end})
 		}
 	}
+	return texts
 }
 
 // acpCardString returns where the first JSON string after line[at] starts and

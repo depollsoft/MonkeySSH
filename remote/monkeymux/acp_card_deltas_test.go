@@ -578,7 +578,7 @@ func (g cardGuess) value(text string, depth int) string {
 }
 
 func (g cardGuess) fields(text string, depth int) string {
-	fields := []string{`"` + g.one("rawInput", "rawOutput", "output") + `":` + g.value(text, depth)}
+	fields := []string{`"` + g.one("rawInput", "rawOutput", "output", "@", "#") + `":` + g.value(text, depth)}
 	for range g.IntN(4) {
 		fields = append(fields, `"`+g.one("title", "status", "kind", "rawInput", "rawOutput", "output", "@", "#")+`":`+g.value("", depth))
 	}
@@ -667,31 +667,31 @@ func TestAcpCardDeltasSizesDoNotConfirmAGuess(t *testing.T) {
 	}
 }
 
-// Lines are taken only from the text at the same path.
-func TestAcpCardDeltasCompareTheSamePath(t *testing.T) {
+// Lines are taken only from the text with the same number, whatever the names of
+// the fields are.
+func TestAcpCardDeltasCompareTheSameText(t *testing.T) {
 	t.Parallel()
-	encoded, _ := json.Marshal(cardTestOutput(100))
-	for name, test := range map[string]struct {
-		first, second string
-		change        bool
+	build, test := cardTestOutput(100), strings.ReplaceAll(cardTestOutput(100), "src", "test")
+	for name, second := range map[string]struct {
+		card   string
+		change bool
 	}{
-		"the same":              {`"rawOutput":{"output":TEXT}`, `"rawOutput":{"output":TEXT}`, true},
-		"behind new fields":     {`"rawOutput":{"output":TEXT}`, `"title":"a","meta":[[{"a":[1]}],[]],"rawOutput":{"exit":[0,1],"output":TEXT}`, true},
-		"behind another text":   {`"rawOutput":{"output":TEXT}`, `"title":"` + strings.Repeat("title", 9) + `","rawOutput":{"output":TEXT}`, true},
-		"another name":          {`"rawOutput":TEXT`, `"rawInput":TEXT`, false},
-		"another name outside":  {`"rawOutput":{"output":TEXT}`, `"rawInput":{"output":TEXT}`, false},
-		"further inside":        {`"rawOutput":{"output":TEXT}`, `"rawOutput":{"output":{"output":TEXT}}`, false},
-		"in a list":             {`"content":TEXT`, `"content":[TEXT]`, false},
-		"in a list in a list":   {`"content":[TEXT]`, `"content":[[TEXT]]`, false},
-		"the same in a list":    {`"content":[[1,2],{"a":3},TEXT]`, `"content":[{"a":[3,4,5]},"b",TEXT,6]`, true},
-		"another one in a list": {`"content":[{"text":TEXT}]`, `"content":[{"text":""},{"text":TEXT}]`, false},
+		"the same":                  {`"rawOutput":{"build":BUILD,"test":TEST}`, true},
+		"by other names":            {`"rawInput":{"a":BUILD,"b":TEST}`, true},
+		"in other places":           {`"content":[[BUILD],{"a":{"b":TEST}}]`, true},
+		"behind values but no text": {`"exit":0,"":[true,null,{}],"rawOutput":{"build":BUILD,"test":TEST}`, true},
+		"the other way around":      {`"rawOutput":{"test":TEST,"build":BUILD}`, false},
+		"behind another text":       {`"title":"","rawOutput":{"build":BUILD,"test":TEST}`, false},
 	} {
 		client := &acpBridgeClient{cards: new(acpCardLines)}
 		app := &cardTestApp{T: t}
-		for index, fields := range []string{test.first, test.second} {
+		for index, fields := range []string{`"rawOutput":{"build":BUILD,"test":TEST}`, second.card} {
+			for mark, text := range map[string]string{"BUILD": build, "TEST": test} {
+				encoded, _ := json.Marshal(text)
+				fields = strings.Replace(fields, mark, string(encoded), 1)
+			}
 			var sent bytes.Buffer
-			message := cardTestMessage(uint64(index+1), historyTestUpdate("root", "tool_call_update",
-				`"toolCallId":"a",`+strings.Replace(fields, "TEXT", string(encoded), 1)))
+			message := cardTestMessage(uint64(index+1), historyTestUpdate("root", "tool_call_update", `"toolCallId":"a",`+fields))
 			if err := client.writeFrame(&sent, message); err != nil {
 				t.Fatal(err)
 			}
@@ -699,7 +699,7 @@ func TestAcpCardDeltasCompareTheSamePath(t *testing.T) {
 				t.Fatalf("%s: frame %d changed", name, index)
 			}
 		}
-		if change := app.deltas > 0; change != test.change {
+		if change := app.deltas > 0; change != second.change {
 			t.Errorf("%s: sent as a change: %t", name, change)
 		}
 	}
