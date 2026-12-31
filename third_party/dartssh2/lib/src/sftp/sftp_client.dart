@@ -718,8 +718,10 @@ class SftpClient {
       await pieces.values.elementAt(i).then<void>((_) {}, onError: (_) {});
     }
     late SftpResponsePacket reply;
-    for (final piece in pieces.values) {
-      reply = await piece;
+    // In the order of the file, so that a refusal is reported and not that the
+    // rest ran out of time after it.
+    for (final at in pieces.keys.toList()..sort()) {
+      reply = await pieces[at]!;
       if (reply is! SftpStatusPacket || reply.code != SftpStatusCode.ok) {
         return reply;
       }
