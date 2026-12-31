@@ -65,6 +65,14 @@ func startHostPrompt(t *testing.T, bridge *acpBridge, text string, gate func() b
 	})
 }
 
+// noteLook tells waitForLook of a look. It never blocks the bridge.
+func noteLook(looked chan<- struct{}) {
+	select {
+	case looked <- struct{}{}:
+	default:
+	}
+}
+
 func waitForLook(t *testing.T, looked <-chan struct{}) {
 	t.Helper()
 	select {
@@ -104,14 +112,20 @@ func TestAcpHostPromptWaitsForTheUsersQueuedPrompt(t *testing.T) {
 		queue acpSessionQueue
 		waits bool
 	}{
+		// "x" may be back any moment, "gone" left too long ago to keep its hold.
 		"next in line": {acpSessionQueue{sending: true, prompts: []*acpQueuedPrompt{{id: "q1"}}}, true},
 		"being edited": {acpSessionQueue{sending: true, prompts: []*acpQueuedPrompt{{id: "q1", heldBy: "x"}}}, false},
+		"left behind":  {acpSessionQueue{sending: true, prompts: []*acpQueuedPrompt{{id: "q1", heldBy: "gone"}}}, true},
 		// The agent did not take it, and the bridge does not try again by itself.
 		"not taken": {acpSessionQueue{prompts: []*acpQueuedPrompt{{id: "q1"}}}, false},
 		"sent":      {acpSessionQueue{sending: true}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bridge, _ := newCancelTestBridge(t)
+			clock := newTestLeaseClock(bridge)
+			bridge.detached = map[string]time.Time{"gone": clock.Now()}
+			clock.Advance(acpSharedDetachGrace)
+			bridge.detached["x"] = clock.Now()
 			bridge.queues = map[string]*acpSessionQueue{"s": &test.queue, "other": {
 				sending: true, prompts: []*acpQueuedPrompt{{id: "q2"}},
 			}}
@@ -173,9 +187,9 @@ func TestAcpHostPromptsFollowTheUsersQueue(t *testing.T) {
 			sendTestClientInput(t, iphone.conn, testPhonePrompt)
 			nextProviderLine(t, lines)
 
-			looked := make(chan struct{}, 1000)
+			looked := make(chan struct{}, 1)
 			gate := func() bool {
-				looked <- struct{}{}
+				noteLook(looked)
 				return true
 			}
 			startHostPrompt(t, bridge, "agent one", gate)
@@ -227,10 +241,10 @@ func TestAcpHostPromptLetsAnOlderClientsOwnQueueGoFirst(t *testing.T) {
 			}
 			// The older app's prompt comes during the pause: at the third look
 			// that finds the turn over. Without a pause the second is the last.
-			looked := make(chan struct{}, 1000)
+			looked := make(chan struct{}, 1)
 			idle := 0
 			startHostPrompt(t, bridge, "agent", func() bool {
-				looked <- struct{}{}
+				noteLook(looked)
 				bridge.mu.Lock()
 				busy := bridge.hostSessionBusyLocked("s")
 				bridge.mu.Unlock()
@@ -261,6 +275,7 @@ func TestAcpHostPromptLetsAnOlderClientsOwnQueueGoFirst(t *testing.T) {
 // waits for the chat must not find it idle before its prompt was even sent.
 func TestOrchestratorWaitCountsAPromptThatIsQueued(t *testing.T) {
 	setupAcpStartTest(t)
+	t.Setenv(orchestratorMcpEnableEnvVar, "1")
 	for _, attached := range []bool{true, false} {
 		name := "with a device"
 		if !attached {
@@ -374,7 +389,7 @@ func TestOrchestratorWaitCountsAPromptThatIsQueued(t *testing.T) {
 
 // A taken prompt that never got to the agent stops counting.
 func TestOrchestratorPromptThatIsGivenUpIsNoWork(t *testing.T) {
-	t.Parallel()
+	t.Setenv(orchestratorMcpEnableEnvVar, "1")
 	bridge, lines := newCancelTestBridge(t)
 	enabled := true
 	bridge.orchestratorMcp = &enabled
@@ -421,6 +436,7 @@ func TestOrchestratorPromptThatIsGivenUpIsNoWork(t *testing.T) {
 // answer, so both turns can end and both prompts go out.
 func TestAcpChatsThatPromptEachOtherDoNotBlock(t *testing.T) {
 	setupAcpStartTest(t)
+	t.Setenv(orchestratorMcpEnableEnvVar, "1")
 	for name, waitSeconds := range map[string]int{"without waiting": 0, "waiting for the result": 1} {
 		t.Run(name, func(t *testing.T) {
 			var bridges [2]*acpBridge

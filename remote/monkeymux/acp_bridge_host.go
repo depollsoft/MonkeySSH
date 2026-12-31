@@ -443,7 +443,8 @@ func (b *acpBridge) hostPromptWaitsLocked(sessionID string) bool {
 // edited, or that the agent did not take, holds nothing up.
 func (b *acpBridge) queuedPromptIsNextLocked(sessionID string) bool {
 	queue := b.queues[sessionID]
-	return queue != nil && queue.sending && len(queue.prompts) > 0 && queue.prompts[0].heldBy == ""
+	return queue != nil && queue.sending && len(queue.prompts) > 0 &&
+		!b.identityHoldsLocked(queue.prompts[0].heldBy, b.clock())
 }
 
 // clientKeepsQueueLocked reports whether a client is attached that does not
