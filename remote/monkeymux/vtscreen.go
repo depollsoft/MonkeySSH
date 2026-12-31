@@ -116,8 +116,11 @@ type terminalScreen struct {
 	// of the alternate one, and kittyChunk a transmission still arriving;
 	// see vtscreen_kitty_placements.go.
 	kittyDirect []vtKittyPlacement
-	kittyStores [2]vtKittyStore
-	kittyChunk  vtKittyChunk
+	// kittyScrolledOff counts the placements that a scroll moved off the
+	// screen, or cropped so that the model forgot them.
+	kittyScrolledOff int
+	kittyStores      [2]vtKittyStore
+	kittyChunk       vtKittyChunk
 	// kittyCommands are the latest commands that placed an image at the
 	// cursor on the main screen (vtKittyCommand). written counts the bytes
 	// Write has read, escAt is the offset of the last ESC among them, and
@@ -381,6 +384,16 @@ type vtCell struct {
 
 func (c vtCell) blank() bool {
 	return (c.r == 0 || c.r == ' ') && len(c.comb) == 0 && c.width != 0
+}
+
+// vtRowsEqual reports whether two grids show the same text and colours. Like a
+// frame, it keeps a cell nothing was written to apart from a written space.
+func vtRowsEqual(a, b [][]vtCell) bool {
+	return slices.EqualFunc(a, b, func(a, b []vtCell) bool {
+		return slices.EqualFunc(a, b, func(x, y vtCell) bool {
+			return x.r == y.r && x.width == y.width && x.attrs == y.attrs && slices.Equal(x.comb, y.comb)
+		})
+	})
 }
 
 // unwritten reports a cell nothing was written to, or one an erase cleared;

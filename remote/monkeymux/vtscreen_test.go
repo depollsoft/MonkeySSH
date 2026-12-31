@@ -41,29 +41,6 @@ func vtText(t *testing.T, s *terminalScreen) string {
 	return strings.Join(s.TextRows(), "\n")
 }
 
-func vtRowsEqual(a, b [][]vtCell) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if len(a[i]) != len(b[i]) {
-			return false
-		}
-		for j := range a[i] {
-			x, y := a[i][j], b[i][j]
-			if x.width != y.width || x.attrs != y.attrs || string(x.comb) != string(y.comb) {
-				return false
-			}
-			// Rendering keeps never-written cells apart from written
-			// spaces, so the round trip must too.
-			if x.r != y.r {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // vtRoundTrip feeds RenderFrame into a fresh screen the way the real replay
 // does (after the reset prefix and the window's private modes) and asserts the
 // picture, cursor, region, scrollback and soft wraps survive.

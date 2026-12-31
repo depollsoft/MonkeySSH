@@ -13068,16 +13068,17 @@ func (s *muxServer) resumePausedAttachForwarding(
 					buffered = queryData
 					failoverBuffered = queryData
 					secondaryBuffered = nil
-				} else if frame.late && len(window.kittyImageOrder) > 0 {
+				} else if screen := window.screenLocked(); frame.late && len(window.kittyImageOrder) > 0 {
 					// The redraw may paint every row anew, as Pi's does, over a
 					// frame that was made for another size. So it goes before the
 					// images too, which are placed where it left them.
-					redrawn := s.foregroundHistoryFallbackReplayForClientLocked(window, window.screenLocked(), fallbackClientHas)
+					redrawn := s.foregroundHistoryFallbackReplayForClientLocked(window, screen, fallbackClientHas)
 					text, ok := redrawWithoutImages(buffered, redrawn.imageIDs)
 					failoverText, failoverOk := redrawWithoutImages(failoverBuffered, redrawn.imageIDs)
 					secondaryText, secondaryOk := redrawWithoutImages(secondaryBuffered, redrawn.imageIDs)
-					if ok && failoverOk && secondaryOk && redrawn.late && len(redrawn.images) > 0 {
-						frame.images, frame.afterRedraw = redrawn.images, true
+					if ok && failoverOk && secondaryOk && redrawn.late && len(redrawn.images) > 0 &&
+						screen.placesImagesAfterRedraw(window.redrawForwardingFallbackScreen, frame.text, secondaryText) {
+						frame.images, frame.imageIDs, frame.afterRedraw = redrawn.images, redrawn.imageIDs, true
 						buffered, failoverBuffered, secondaryBuffered = text, failoverText, secondaryText
 					}
 				}
@@ -13089,11 +13090,17 @@ func (s *muxServer) resumePausedAttachForwarding(
 		}
 	}
 	missingImages := map[*attachClient][]byte{}
-	if len(frame.text) == 0 && s.activeID == windowID {
-		// The program painted the screen again itself, and what it places it
-		// may have sent before the client came. A frame carries its images.
-		for client, images := range window.redrawForwardingAttachImages {
-			missingImages[client] = images.before(window.imagesInRedrawLocked(buffered))
+	if s.activeID == windowID {
+		for client, held := range window.redrawForwardingAttachImages {
+			if len(frame.text) > 0 {
+				// The frame has no room for all of them when the program has
+				// sent or placed too many others since.
+				missingImages[client] = held.outside(frame, window.kittyImageToken)
+				continue
+			}
+			// The program painted the screen again itself, and what it places
+			// it may have sent before the client came.
+			missingImages[client] = held.before(window.imagesInRedrawLocked(buffered))
 		}
 	}
 	window.releaseRedrawForwardingStateLocked()
@@ -13637,6 +13644,7 @@ func (s *muxServer) foregroundHistoryFallbackReplayForClientLocked(
 	if window == nil || screen == nil {
 		return windowFrame{}
 	}
+	clientHas = window.clientImagesForFrameLocked(screen, clientHas)
 	images, replayed := window.kittySelectedImagesLocked(clientHas)
 	// The frame is rendered from the screen model, which drops the APC image
 	// transmissions, so every image its placeholder cells reference must travel
@@ -13699,7 +13707,7 @@ func (s *muxServer) foregroundHistoryFallbackReplayForClientLocked(
 	return windowFrame{
 		text:     buildWindowReplay(window, mainScreen, replayHistory, s.keyboardModesUsed),
 		images:   screen.appendLateImages(nil, late),
-		imageIDs: replayImageIDs(late),
+		imageIDs: append(replayImageIDs(images), replayImageIDs(late)...),
 		late:     len(images)+len(held) == 0,
 	}
 }
