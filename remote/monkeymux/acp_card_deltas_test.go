@@ -307,27 +307,42 @@ func TestAcpCardDeltasRestoreEveryFrame(t *testing.T) {
 
 func TestAcpCardDeltasSendWhatACommandPrintsOnce(t *testing.T) {
 	t.Parallel()
-	client := &acpBridgeClient{cards: new(acpCardLines)}
-	app := &cardTestApp{T: t}
-	output, whole := "", 0
-	for index, line := range strings.SplitAfter(cardTestOutput(1000), "\n") {
-		output += line
-		message := cardTestMessage(uint64(index+1), openCodeCard("root", "build", "in_progress", output))
-		var sent bytes.Buffer
-		if err := client.writeFrame(&sent, message); err != nil {
-			t.Fatal(err)
-		}
-		want := cardTestLine(t, message)
-		if app.restore(sent.String()) != want {
-			t.Fatalf("frame %d changed", index)
-		}
-		whole += len(want)
+	var numbers strings.Builder
+	for number := range 3000 {
+		fmt.Fprintln(&numbers, number)
 	}
-	if got := app.parts + app.whole; got > whole/40 {
-		t.Fatalf("sent %d bytes for %d of output in %d of frames", got, len(output), whole)
-	}
-	if per := app.parts / app.deltas; per > 600 {
-		t.Fatalf("%d bytes for each line of output", per)
+	for name, test := range map[string]struct {
+		prints string
+		times  int // how much smaller the frames have to be
+	}{
+		"long lines":  {cardTestOutput(1000), 40},
+		"short lines": {numbers.String(), 15},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := &acpBridgeClient{cards: new(acpCardLines)}
+			app := &cardTestApp{T: t}
+			output, whole := "", 0
+			for index, line := range strings.SplitAfter(test.prints, "\n") {
+				output += line
+				message := cardTestMessage(uint64(index+1), openCodeCard("root", "build", "in_progress", output))
+				var sent bytes.Buffer
+				if err := client.writeFrame(&sent, message); err != nil {
+					t.Fatal(err)
+				}
+				want := cardTestLine(t, message)
+				if app.restore(sent.String()) != want {
+					t.Fatalf("frame %d changed", index)
+				}
+				whole += len(want)
+			}
+			if got := app.parts + app.whole; got > whole/test.times {
+				t.Fatalf("sent %d bytes for %d of output in %d of frames", got, len(output), whole)
+			}
+			if per := app.parts / app.deltas; per > 600 {
+				t.Fatalf("%d bytes for each line of output", per)
+			}
+		})
 	}
 }
 
@@ -372,10 +387,10 @@ func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
 		return strings.Replace(once(output), `"npm run build"`, string(title), 1)
 	}
 	cut := func(text string) string { return once(strings.TrimPrefix(text, before)) }
-	headed := func(length int) func(string) string {
+	headed := func(heading string, length int) func(string) string {
 		return func(text string) string {
 			if rest, found := strings.CutPrefix(text, before); found {
-				text = "...\n\n" + rest[len(secret)-length:]
+				text = heading + rest[len(secret)-length:]
 			}
 			return once(text)
 		}
@@ -395,13 +410,16 @@ func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
 		"the end of a line and all after it, in new text": {twice, func(guess string) string {
 			return guess[len(guess)-20:] + "\n" + after + cardTestOutput(30)
 		}, false},
-		"the end of a line behind a heading": {headed(60), func(guess string) string {
+		"the end of a line behind a heading": {headed("...\n\n", 60), func(guess string) string {
 			return before + guess + "\n" + after
 		}, false},
-		"the end of a line that was behind a heading": {headed(60), func(guess string) string {
+		"the end of a line behind a long heading": {headed("...\n\n\n\ncut\n\n\n", 60), func(guess string) string {
+			return before + guess + "\n" + after
+		}, false},
+		"the end of a line that was behind a heading": {headed("...\n\n", 60), func(guess string) string {
 			return lines[1] + guess[68:] + "\n" + after
 		}, false},
-		"the short end of a line behind a heading": {headed(20), func(guess string) string {
+		"the short end of a line behind a heading": {headed("...\n\n", 20), func(guess string) string {
 			return before + guess + "\n" + after
 		}, false},
 		"the end of a line after a backslash and an n": {twice, func(guess string) string {

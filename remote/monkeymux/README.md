@@ -565,8 +565,9 @@ The bridge compares each text with the one at the same place in the last card
 of the same call. It takes over a short text whole, and complete lines of a
 long one: those that are still there after more was added at the end or removed
 at the beginning, or those that kept their place. The first line of a long
-text, with a short heading in front of it, and an unfinished last line always
-go as text, because an agent that shortens a text can cut a line there.
+text, with a heading of up to 16 short lines in front of it, and an unfinished
+last line always go as text, because an agent that shortens a text can cut a
+line there.
 
 The bridge does not look for new output in older output, because the size of a
 frame would then tell somebody who watches the connection whether a command
