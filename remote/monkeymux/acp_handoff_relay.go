@@ -149,8 +149,10 @@ func (s *handoffBridgeState) announceContext(ctx context.Context, b *acpBridge, 
 	if model != "" {
 		msshMeta["model"] = model
 	}
-	if task.requireApprovalOverride {
-		msshMeta["permissionPolicy"] = "ask"
+	if task.readOnlyOverride {
+		msshMeta["permissionPolicy"] = acpPermissionPolicyReadOnly
+	} else if task.requireApprovalOverride {
+		msshMeta["permissionPolicy"] = acpPermissionPolicyAsk
 	}
 	if len(msshMeta) > 0 {
 		update["_meta"] = map[string]any{
@@ -342,6 +344,7 @@ func (s *handoffBridgeState) relayRequest(b *acpBridge, task *handoffTask, frame
 	}
 	s.mu.Lock()
 	own, forgotten := task.childSession, task.forgotten
+	effectivePolicy := task.effectivePermissionPolicyLocked()
 	s.mu.Unlock()
 	var fields map[string]json.RawMessage
 	if forgotten || (!permission && method != acpElicitationMethod) ||
@@ -349,9 +352,9 @@ func (s *handoffBridgeState) relayRequest(b *acpBridge, task *handoffTask, frame
 		handoffRefuseRequest(task.child, frame.envelope.ID, permission)
 		return
 	}
-	if permission && task.requireApprovalOverride {
-		// Stamp the child Ask override onto the relayed permission request so
-		// attached clients enforce user approval even when the parent is YOLO.
+	if permission && (effectivePolicy == acpPermissionPolicyReadOnly || task.requireApprovalOverride) {
+		// Stamp the child permission limit onto the relayed permission request
+		// so attached clients enforce it even when the parent is YOLO.
 		var params map[string]json.RawMessage
 		if json.Unmarshal(fields["params"], &params) == nil {
 			var meta map[string]json.RawMessage
@@ -368,7 +371,11 @@ func (s *handoffBridgeState) relayRequest(b *acpBridge, task *handoffTask, frame
 			if mssh == nil {
 				mssh = map[string]any{}
 			}
-			mssh["permissionPolicy"] = "ask"
+			if effectivePolicy == acpPermissionPolicyReadOnly {
+				mssh["permissionPolicy"] = acpPermissionPolicyReadOnly
+			} else {
+				mssh["permissionPolicy"] = acpPermissionPolicyAsk
+			}
 			meta["monkeyssh"], _ = json.Marshal(mssh)
 			params["_meta"], _ = json.Marshal(meta)
 			fields["params"], _ = json.Marshal(params)
@@ -596,27 +603,211 @@ func (s *handoffBridgeState) closeAll() {
 }
 
 // reapplyChildAskOverrides ensures any active downgraded handoff child keeps
-// hostAutoApproveBySession[task.shown] = false on parent bridge b.
+// hostAutoApproveBySession[task.shown] = false and its restricted policy on
+// parent bridge b.
 func (s *handoffBridgeState) reapplyChildAskOverrides(b *acpBridge) {
+	type childOverride struct {
+		shown  string
+		policy string
+	}
 	s.mu.Lock()
-	var askChildren []string
+	var overrides []childOverride
 	for _, task := range s.tasks {
-		if !task.closed && task.requireApprovalOverride {
-			askChildren = append(askChildren, task.shown)
+		if task.closed {
+			continue
+		}
+		if task.readOnlyOverride {
+			overrides = append(overrides, childOverride{shown: task.shown, policy: acpPermissionPolicyReadOnly})
+		} else if task.requireApprovalOverride {
+			overrides = append(overrides, childOverride{shown: task.shown, policy: acpPermissionPolicyAsk})
 		}
 	}
 	s.mu.Unlock()
-	if len(askChildren) == 0 {
+	if len(overrides) == 0 {
 		return
 	}
 	b.mu.Lock()
 	if b.hostAutoApproveBySession == nil {
 		b.hostAutoApproveBySession = map[string]bool{}
 	}
-	for _, shown := range askChildren {
-		b.hostAutoApproveBySession[shown] = false
+	if b.hostPermissionPolicyBySession == nil {
+		b.hostPermissionPolicyBySession = map[string]string{}
+	}
+	for _, item := range overrides {
+		b.hostAutoApproveBySession[item.shown] = false
+		b.hostPermissionPolicyBySession[item.shown] = item.policy
 	}
 	b.mu.Unlock()
+}
+
+// syncChildPermissions updates live child handoff tasks to follow the parent
+// session's current permission policy. Children with an explicit Read-only or
+// Ask override stay capped at that limit. Children whose process or provider
+// was granted broader permissions than newPolicy are stopped so they cannot
+// keep approving actions or be reused by task_send.
+func (s *handoffBridgeState) syncChildPermissions(b *acpBridge, session string, newPolicy string) {
+	s.policySyncMu.Lock()
+	defer s.policySyncMu.Unlock()
+	s.mu.Lock()
+	s.policyGen++
+	gen := s.policyGen
+	s.mu.Unlock()
+	s.syncChildPermissionsAtGen(b, session, newPolicy, gen)
+}
+
+// syncChildPermissionsAtGen runs under s.policySyncMu and rejects stale
+// generations both when computing actions and before applying each child
+// bridge update.
+func (s *handoffBridgeState) syncChildPermissionsAtGen(b *acpBridge, session string, newPolicy string, gen uint64) {
+	newPolicy = normalizeAcpPermissionPolicy(newPolicy)
+	if newPolicy == "" {
+		newPolicy = acpPermissionPolicyAsk
+	}
+
+	// For bridge-wide updates (session == ""), preserve any stricter
+	// per-session host policy on b so scoped forks (e.g. an Ask fork) are
+	// never upgraded by a bridge-wide YOLO configure.
+	var scopedHostPolicies map[string]string
+	if session == "" && b != nil {
+		b.mu.Lock()
+		if len(b.hostPermissionPolicyBySession) > 0 || len(b.hostAutoApproveBySession) > 0 {
+			scopedHostPolicies = make(map[string]string, len(b.hostPermissionPolicyBySession)+len(b.hostAutoApproveBySession))
+			for sid, policy := range b.hostPermissionPolicyBySession {
+				if p := normalizeAcpPermissionPolicy(policy); p != "" {
+					scopedHostPolicies[sid] = p
+				}
+			}
+			for sid, auto := range b.hostAutoApproveBySession {
+				if _, ok := scopedHostPolicies[sid]; ok {
+					continue
+				}
+				if auto {
+					scopedHostPolicies[sid] = acpPermissionPolicyYolo
+				} else {
+					scopedHostPolicies[sid] = acpPermissionPolicyAsk
+				}
+			}
+		}
+		b.mu.Unlock()
+	}
+
+	s.mu.Lock()
+	if gen > 0 && s.policyGen != gen {
+		s.mu.Unlock()
+		return
+	}
+	type childAction struct {
+		task                    *handoffTask
+		policy                  string
+		autoApprove             bool
+		readOnlyAutoApproveRead bool
+		clearParentOverride     bool
+		stop                    bool
+		stopText                string
+	}
+	var actions []childAction
+	for _, task := range s.tasks {
+		if task.closed || (session != "" && task.session != session) {
+			continue
+		}
+		taskPolicy := newPolicy
+		if session == "" {
+			if cfg := s.sessionConfigs[task.session]; cfg != nil {
+				taskPolicy = stricterAcpPermissionPolicy(taskPolicy, cfg.effectivePermissionPolicy())
+			}
+			if scopedPolicy := scopedHostPolicies[task.session]; scopedPolicy != "" {
+				taskPolicy = stricterAcpPermissionPolicy(taskPolicy, scopedPolicy)
+			}
+		}
+		taskRank := acpPermissionPolicyRank(taskPolicy)
+		taskAutoApprove := taskPolicy == acpPermissionPolicyYolo
+
+		if task.readOnlyOverride {
+			actions = append(actions, childAction{
+				task:                    task,
+				policy:                  acpPermissionPolicyReadOnly,
+				autoApprove:             false,
+				readOnlyAutoApproveRead: taskAutoApprove && !task.requireApprovalOverride,
+			})
+			continue
+		}
+		if task.requireApprovalOverride {
+			if taskRank < acpPermissionPolicyRank(acpPermissionPolicyAsk) {
+				task.permissionPolicy = taskPolicy
+				actions = append(actions, childAction{
+					task:     task,
+					policy:   taskPolicy,
+					stop:     true,
+					stopText: "The user lowered the permission level, which ends the agents that started with broader permissions.",
+				})
+			}
+			continue
+		}
+		appliedRank := max(acpPermissionPolicyRank(task.launchedPolicy), acpPermissionPolicyRank(task.maxAppliedPolicy))
+		if task.launchedAutoApprove && appliedRank < acpPermissionPolicyRank(acpPermissionPolicyYolo) {
+			appliedRank = acpPermissionPolicyRank(acpPermissionPolicyYolo)
+		}
+		if taskRank < appliedRank {
+			cause := "The user lowered the permission level, which ends the agents that started with broader permissions."
+			if task.launchedAutoApprove || appliedRank >= acpPermissionPolicyRank(acpPermissionPolicyYolo) {
+				cause = "The user turned off automatic approval, which ends the agents that started with it."
+			}
+			task.permissionPolicy = taskPolicy
+			actions = append(actions, childAction{task: task, policy: taskPolicy, stop: true, stopText: cause})
+		} else {
+			task.permissionPolicy = taskPolicy
+			actions = append(actions, childAction{
+				task:                    task,
+				policy:                  taskPolicy,
+				autoApprove:             taskAutoApprove,
+				readOnlyAutoApproveRead: false,
+				clearParentOverride:     taskPolicy != acpPermissionPolicyReadOnly,
+			})
+		}
+	}
+	s.mu.Unlock()
+
+	for _, action := range actions {
+		if gen > 0 {
+			s.mu.Lock()
+			stale := s.policyGen != gen
+			s.mu.Unlock()
+			if stale {
+				return
+			}
+		}
+		task := action.task
+		task.child.mu.Lock()
+		task.child.hostAutoApprove = !action.stop && action.autoApprove
+		task.child.hostAutoApproveBySession = nil
+		task.child.hostPermissionPolicy = action.policy
+		task.child.hostPermissionPolicyBySession = nil
+		task.child.hostReadOnlyAutoApproveReads = !action.stop && action.readOnlyAutoApproveRead
+		task.child.hostReadOnlyAutoApproveReadsBySession = nil
+		denials, resolvedIDs := task.child.denyProhibitedPendingPermissionsLocked()
+		task.child.mu.Unlock()
+		task.child.flushHostPermissionDenials(denials, resolvedIDs)
+		if action.clearParentOverride {
+			b.mu.Lock()
+			delete(b.hostAutoApproveBySession, task.shown)
+			delete(b.hostPermissionPolicyBySession, task.shown)
+			if index, ok := b.childIndex[task.shown]; ok && index < len(b.childAssociations) {
+				if meta, ok := parseAcpChildMonkeySSHMeta(b.childAssociations[index].Update.Meta); ok && meta.PermissionPolicy != "" {
+					meta.PermissionPolicy = ""
+					b.childAssociations[index].Update.Meta = marshalAcpChildMonkeySSHMeta(meta)
+				}
+			}
+			b.mu.Unlock()
+		}
+		if action.stop {
+			s.mu.Lock()
+			task.stopCause = action.stopText
+			s.mu.Unlock()
+			s.stopTask(b, task, false)
+			s.closeTask(task)
+		}
+	}
+	s.reapplyChildAskOverrides(b)
 }
 
 // downgradeSessionPermissions clears auto-approval on existing child bridges
@@ -624,28 +815,7 @@ func (s *handoffBridgeState) reapplyChildAskOverrides(b *acpBridge) {
 // whose process was launched with permissive CLI flags so it cannot keep
 // approving actions or be reused by task_send.
 func (s *handoffBridgeState) downgradeSessionPermissions(b *acpBridge, session string) {
-	s.mu.Lock()
-	var affected []*handoffTask
-	for _, task := range s.tasks {
-		if task.closed || (session != "" && task.session != session) {
-			continue
-		}
-		affected = append(affected, task)
-	}
-	s.mu.Unlock()
-	for _, task := range affected {
-		task.child.mu.Lock()
-		task.child.hostAutoApprove = false
-		task.child.hostAutoApproveBySession = nil
-		task.child.mu.Unlock()
-		if task.launchedAutoApprove {
-			s.mu.Lock()
-			task.stopCause = "The user turned off automatic approval, which ends the agents that started with it."
-			s.mu.Unlock()
-			s.stopTask(b, task, false)
-			s.closeTask(task)
-		}
-	}
+	s.syncChildPermissions(b, session, acpPermissionPolicyAsk)
 }
 
 // closeWhenIdle stops a task's agent if the turn that just ended is still

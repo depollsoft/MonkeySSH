@@ -1089,6 +1089,7 @@ class AcpSessionManager {
     required List<AcpSessionKey> replace,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     bool preserveHostYoloPermissions = false,
+    bool inheritPermissionPolicy = false,
     bool Function()? cancelled,
     bool unarchiveFirst = false,
     bool fallbackToFreshSessionOnMissing = false,
@@ -1134,6 +1135,7 @@ class AcpSessionManager {
                 existingSessionId: existingSessionId,
                 permissionPolicy: permissionPolicy,
                 preserveHostYoloPermissions: preserveHostYoloPermissions,
+                inheritPermissionPolicy: inheritPermissionPolicy,
                 confirmInstall: confirmInstall,
                 chooseAuthentication: chooseAuthentication,
                 replace: pendingStops,
@@ -1165,6 +1167,7 @@ class AcpSessionManager {
             existingSessionId: existingSessionId,
             permissionPolicy: permissionPolicy,
             preserveHostYoloPermissions: preserveHostYoloPermissions,
+            inheritPermissionPolicy: inheritPermissionPolicy,
             workspace: workspace,
             unarchiveFirst: unarchiveFirst,
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
@@ -3198,16 +3201,20 @@ class AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
     if (_disposed) throw const AcpConnectionClosedException();
+    final sourceController = _controllerFor(key);
     final resolvedPolicy =
         permissionPolicy ??
         (autoApprovePermissions
             ? AcpPermissionPolicy.yolo
-            : await _rememberedPermissionPolicy(key.hostId, providerId) ??
+            : sourceController?._effectivePermissionPolicy ??
+                  await _rememberedPermissionPolicy(key.hostId, providerId) ??
                   AcpPermissionPolicy.ask);
+    final effectiveYolo = resolvedPolicy == AcpPermissionPolicy.yolo;
     final launch = await _resolveLaunch(
       providerId,
-      origin: _controllerFor(key)?._origin,
+      origin: sourceController?._origin,
       launchCommandOverride: launchCommandOverride,
+      startInYoloMode: effectiveYolo,
     );
     if (launch is _LaunchError) {
       return AcpSessionLaunchFailed(key, launch.error);
@@ -3239,7 +3246,8 @@ class AcpSessionManager {
         cwd: workingDirectory.value!,
         workspace: resolvedWorkspace.value!,
         permissionPolicy: resolvedPolicy,
-        preserveHostYoloPermissions: autoApprovePermissions,
+        preserveHostYoloPermissions: effectiveYolo,
+        inheritPermissionPolicy: true,
         refreshBridgeExecutable: launchCommandOverride == null,
         confirmInstall: confirmInstall,
         chooseAuthentication: chooseAuthentication,
@@ -3256,6 +3264,7 @@ class AcpSessionManager {
     required _ResolvedWorkspace workspace,
     required AcpPermissionPolicy permissionPolicy,
     required bool preserveHostYoloPermissions,
+    required bool inheritPermissionPolicy,
     required bool refreshBridgeExecutable,
     required MonkeyMuxInstallConfirmation? confirmInstall,
     required AcpAuthenticationChooser? chooseAuthentication,
@@ -3294,6 +3303,14 @@ class AcpSessionManager {
         return refuse(
           AcpSessionErrorKind.unknown,
           'Stop the current turn before handing off.',
+        );
+      }
+      controller._flushPendingSessionUpdates();
+      if (controller._effectivePermissionPolicy.index <
+          permissionPolicy.index) {
+        return refuse(
+          AcpSessionErrorKind.unknown,
+          'Permission settings changed while starting the handoff. Try again.',
         );
       }
       return null;
@@ -3347,6 +3364,7 @@ class AcpSessionManager {
             cwd: cwd,
             permissionPolicy: permissionPolicy,
             preserveHostYoloPermissions: preserveHostYoloPermissions,
+            inheritPermissionPolicy: inheritPermissionPolicy,
             workspace: workspace,
             confirmInstall: confirmInstall,
             chooseAuthentication: chooseAuthentication,
@@ -3400,6 +3418,7 @@ class AcpSessionManager {
               existingSessionId: null,
               permissionPolicy: permissionPolicy,
               preserveHostYoloPermissions: preserveHostYoloPermissions,
+              inheritPermissionPolicy: inheritPermissionPolicy,
               workspace: workspace,
               chooseAuthentication: chooseAuthentication,
               onSessionPublished: publish,
@@ -3423,6 +3442,7 @@ class AcpSessionManager {
               existingSessionId: null,
               permissionPolicy: permissionPolicy,
               preserveHostYoloPermissions: preserveHostYoloPermissions,
+              inheritPermissionPolicy: inheritPermissionPolicy,
               workspace: workspace,
               chooseAuthentication: chooseAuthentication,
               reservation: reservation,
@@ -5138,6 +5158,7 @@ class AcpSessionManager {
     bool hadConfirmedHistory = false,
     bool publishProvisional = false,
     bool preserveHostYoloPermissions = false,
+    bool inheritPermissionPolicy = false,
     AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
     final Object connector = _connector;
@@ -5318,6 +5339,7 @@ class AcpSessionManager {
           bridgeStartedAt: startedAt,
           permissionPolicy: permissionPolicy,
           preserveHostYoloPermissions: preserveHostYoloPermissions,
+          inheritPermissionPolicy: inheritPermissionPolicy,
           workspace: workspace,
           onSessionPublished: onSessionPublished,
           reservation: reservation,
@@ -5475,6 +5497,7 @@ class AcpSessionManager {
     required _ResolvedWorkspace workspace,
     List<AcpSessionKey> pendingStops = const [],
     bool preserveHostYoloPermissions = false,
+    bool inheritPermissionPolicy = false,
     bool Function()? cancelled,
     bool unarchiveFirst = false,
     AcpAuthenticationChooser? chooseAuthentication,
@@ -5496,6 +5519,7 @@ class AcpSessionManager {
         existingSessionId: existingSessionId,
         permissionPolicy: permissionPolicy,
         preserveHostYoloPermissions: preserveHostYoloPermissions,
+        inheritPermissionPolicy: inheritPermissionPolicy,
         workspace: workspace,
         unarchiveFirst: unarchiveFirst,
         chooseAuthentication: chooseAuthentication,
@@ -5525,6 +5549,7 @@ class AcpSessionManager {
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     required _SlotReservation? reservation,
     bool preserveHostYoloPermissions = false,
+    bool inheritPermissionPolicy = false,
     bool Function()? cancelled,
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
@@ -5646,6 +5671,7 @@ class AcpSessionManager {
       bridgeStartedAt: startedAt,
       permissionPolicy: permissionPolicy,
       preserveHostYoloPermissions: preserveHostYoloPermissions,
+      inheritPermissionPolicy: inheritPermissionPolicy,
       workspace: workspace,
       unarchiveFirst: unarchiveFirst,
       onSessionPublished: onSessionPublished,
@@ -5718,6 +5744,7 @@ class AcpSessionManager {
     required _ResolvedWorkspace workspace,
     bool workspaceChosen = false,
     bool preserveHostYoloPermissions = false,
+    bool inheritPermissionPolicy = false,
     AcpAuthenticationChooser? chooseAuthentication,
     MonkeyMuxAcpBridgeMetadata? liveBridge,
     bool selectOnSuccess = true,
@@ -5794,6 +5821,7 @@ class AcpSessionManager {
       diagnostics: _diagnostics,
       permissionPolicy: permissionPolicy,
       preserveHostYoloPermissions: preserveHostYoloPermissions,
+      inheritPermissionPolicy: inheritPermissionPolicy,
       // A stored session the running agent does not own yet needs the same
       // history load as one opened on a new bridge.
       freshBridge: startedBridge || loadStoredSession,
@@ -6757,6 +6785,7 @@ class AcpSessionManager {
     String providerId, {
     AcpWindowOrigin? origin,
     AcpLaunchCommand? launchCommandOverride,
+    bool startInYoloMode = false,
   }) async {
     final builtin = acpBuiltinProviderForId(providerId);
     if (builtin != null) {
@@ -6769,11 +6798,18 @@ class AcpSessionManager {
           ),
         );
       }
+      final command =
+          launchCommandOverride ??
+          applyAcpAgentLaunchSettings(
+            provider: builtin,
+            command: builtin.launchCommand,
+            startInYoloMode: startInYoloMode,
+          );
       return _ResolvedLaunch(
         origin: origin,
         providerId: builtin.id,
         label: builtin.label,
-        argv: (launchCommandOverride ?? builtin.launchCommand).argv,
+        argv: command.argv,
       );
     }
     final custom = await _customProviders?.getCustomProvider(providerId);
@@ -7576,7 +7612,11 @@ class _BridgeAttachment {
   int get lastDeliveredSequence => _session.lastDeliveredSequence;
   bool reconnectNow({bool resetAttempts = false}) =>
       _session.reconnectNow(resetAttempts: resetAttempts);
-  Future<void> waitForReplay() => _session.waitForReplay();
+  Future<void> waitForReplay() async {
+    await _session.waitForReplay();
+    _capabilityService?.takeOverWaitingRequests();
+  }
+
   Completer<void>? _readingStatus;
 
   Future<MonkeyMuxAcpBridgeMetadata> readStatus({bool fresh = false}) async {
@@ -7620,6 +7660,31 @@ class _BridgeAttachment {
   /// chat keeps the connection.
   bool hasChatFor(String sessionId) =>
       _openSessions.keys.any((chat) => chat._showsRequestsFor(sessionId));
+
+  /// Fallback policy for a session on a non-shared bridge that does not yet
+  /// have an explicit entry in [AcpClientCapabilityService], reflecting the
+  /// live open chat's current permission policy rather than the bridge's
+  /// initial launch policy.
+  AcpPermissionPolicy? fallbackPermissionPolicyFor(String sessionId) {
+    if (_openSessions.isEmpty) return AcpPermissionPolicy.ask;
+    for (final chat in _openSessions.keys) {
+      if (chat._ownsSession(sessionId)) {
+        return sessionId == chat._key.acpSessionId
+            ? chat._permissionPolicy
+            : chat._effectiveChildPermissionPolicy(sessionId);
+      }
+    }
+    AcpPermissionPolicy? shared;
+    for (final chat in _openSessions.keys) {
+      final policy = chat._permissionPolicy;
+      if (shared == null) {
+        shared = policy;
+      } else if (shared != policy) {
+        return AcpPermissionPolicy.ask;
+      }
+    }
+    return shared ?? AcpPermissionPolicy.ask;
+  }
 
   /// Records that [holder], a controller leasing this attachment, has
   /// [sessionId] open, or with `null` that it has none, and tells the bridge
@@ -7730,7 +7795,8 @@ class _BridgeAttachment {
       // hello, and a service kept from an earlier attachment follows this
       // one.
       ..sharesBridge = (() => _session.sharesAttach)
-      ..hasChatFor = hasChatFor;
+      ..hasChatFor = hasChatFor
+      ..fallbackPermissionPolicy = fallbackPermissionPolicyFor;
     // Register every already-open chat's permission policies and allowed roots
     // before attaching to client.serverRequests, so pending permissions or
     // writes replayed during attach are evaluated with the session's policy
@@ -8977,6 +9043,7 @@ class _SessionController {
     required Duration detachedTurnPollInterval,
     AcpWindowOrigin? origin,
     bool preserveHostYoloPermissions = false,
+    bool inheritPermissionPolicy = false,
     bool unarchiveBeforeEstablish = false,
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
@@ -8992,6 +9059,9 @@ class _SessionController {
        _diagnostics = diagnostics,
        _permissionPolicy = permissionPolicy,
        _preserveHostYoloPermissions = preserveHostYoloPermissions,
+       _applyInheritedPermissions =
+           inheritPermissionPolicy ||
+           permissionPolicy == AcpPermissionPolicy.readOnly,
        _freshBridge = freshBridge,
        _unarchiveBeforeEstablish = unarchiveBeforeEstablish,
        _fallbackToFreshSessionOnMissing = fallbackToFreshSessionOnMissing,
@@ -9037,6 +9107,13 @@ class _SessionController {
       .._childDirectories.addAll(chat.childDirectories)
       .._childPermissionOverrides.addAll({
         for (final child in chat.askingChildren) child: AcpPermissionPolicy.ask,
+        for (final MapEntry(:key, :value)
+            in chat.childPermissionPolicies.entries)
+          key:
+              chat.askingChildren.contains(key) &&
+                  AcpPermissionPolicy.ask.index < value.index
+              ? AcpPermissionPolicy.ask
+              : value,
       })
       .._rewoundChildren.addAll(chat.rewoundChildren)
       .._childLabels.addAll(timeline.childLabels)
@@ -9206,6 +9283,7 @@ class _SessionController {
                 in _childPermissionOverrides.entries)
               if (value == AcpPermissionPolicy.ask) key,
           ],
+          childPermissionPolicies: Map.of(_childPermissionOverrides),
           rewoundChildren: _rewoundChildren.toList(growable: false),
           localUserMessageIds: Map.of(_remoteToLocalUserMessageIds),
         ),
@@ -9346,22 +9424,27 @@ class _SessionController {
   final _childPermissionOverrides = <String, AcpPermissionPolicy>{};
 
   AcpPermissionPolicy _effectiveChildPermissionPolicy(String child) {
+    var effective = _permissionPolicy;
     final seen = <String>{};
     String? current = child;
     while (current != null && seen.add(current)) {
-      if (_childPermissionOverrides[current] case final override?) {
-        return override;
+      if (_childPermissionOverrides[current] case final override?
+          when override.index < effective.index) {
+        effective = override;
       }
       current = _childParents[current];
     }
-    return _permissionPolicy;
+    return effective;
   }
 
-  static bool _subagentRequiresApproval(AcpJsonMap fields) =>
-      AcpJson.object(
+  static AcpPermissionPolicy? _subagentPermissionOverride(AcpJsonMap fields) =>
+      switch (AcpJson.object(
         AcpJson.object(fields['_meta'])?['monkeyssh'],
-      )?['permissionPolicy'] ==
-      'ask';
+      )?['permissionPolicy']) {
+        'readOnly' => AcpPermissionPolicy.readOnly,
+        'ask' => AcpPermissionPolicy.ask,
+        _ => null,
+      };
 
   /// Subagents launched by history that a rewind removed. One can still be
   /// running. Its requests are shown, since it waits for the answer, but
@@ -9385,8 +9468,16 @@ class _SessionController {
   final DiagnosticsLogger _diagnostics;
   AcpPermissionPolicy _permissionPolicy;
   bool _preserveHostYoloPermissions;
-  bool get _autoApprovePermissions =>
-      _permissionPolicy == AcpPermissionPolicy.yolo;
+  bool _applyInheritedPermissions;
+  bool _enforcingReadOnlyControls = false;
+  bool get _skipSavedPermissionOptions =>
+      _preserveHostYoloPermissions || _applyInheritedPermissions;
+  AcpPermissionPolicy get _effectivePermissionPolicy =>
+      effectiveAcpPermissionPolicy(
+        localPolicy: _permissionPolicy,
+        configOptions: _state.configOptions,
+        modeState: _state.modeState,
+      );
   bool _freshBridge;
   bool _unarchiveBeforeEstablish;
   bool _fallbackToFreshSessionOnMissing;
@@ -9705,6 +9796,8 @@ class _SessionController {
   AcpCopilotEventBridge? _copilotBridge;
   _TurnModelChange? _currentModelChange;
   var _sessionSetupChangeCount = 0;
+  var _configOptionUpdateCount = 0;
+  var _currentModeUpdateCount = 0;
   void Function(AcpSessionNotification notification)? _onLoadReplayActivity;
   _PendingV2Turn? _pendingV2Turn;
   _PendingV2Turn? _pendingV2SteerTurn;
@@ -9895,7 +9988,7 @@ class _SessionController {
   var _handoffConfigDeferredUntilConnect = false;
   var _handoffConfiguredWithAgents = false;
   var _sentDiscoveryFailureOnAttachment = false;
-  var _lastConfiguredAutoApprove = false;
+  AcpPermissionPolicy? _lastConfiguredHandoffPolicy;
   var _handoffDeliveryInFlight = false;
   Future<void>? _handoffConfigFuture;
   Timer? _handoffRetryTimer;
@@ -10227,7 +10320,7 @@ class _SessionController {
     _handoffConfigDeferredUntilConnect = false;
     _handoffConfiguredWithAgents = false;
     _sentDiscoveryFailureOnAttachment = false;
-    _lastConfiguredAutoApprove = false;
+    _lastConfiguredHandoffPolicy = null;
     _handoffDeliveryInFlight = false;
     _hadTransportConnect = false;
     _queueTransportConnected = false;
@@ -10261,8 +10354,14 @@ class _SessionController {
   /// Tells the bridge how to start other agents, so it can carry out this
   /// session's handoffs while the app is away. Working that out asks the host
   /// what is installed, so it runs beside session setup, never ahead of it.
-  Future<void> _configureHandoff({bool isRetry = false}) {
-    final future = _runConfigureHandoff(isRetry: isRetry);
+  Future<void> _configureHandoff({
+    bool isRetry = false,
+    AcpPermissionPolicy? policyOverride,
+  }) {
+    final future = _runConfigureHandoff(
+      isRetry: isRetry,
+      policyOverride: policyOverride,
+    );
     _handoffConfigFuture = future;
     unawaited(
       future.whenComplete(() {
@@ -10274,7 +10373,10 @@ class _SessionController {
     return future;
   }
 
-  Future<void> _runConfigureHandoff({bool isRetry = false}) async {
+  Future<void> _runConfigureHandoff({
+    bool isRetry = false,
+    AcpPermissionPolicy? policyOverride,
+  }) async {
     final host = _manager.handoffHost;
     if (host == null || _disposed || !_holdsAttachment) return;
     if (!attachment.supportsAgentHandoff) {
@@ -10289,22 +10391,33 @@ class _SessionController {
     _handoffRetryTimer = null;
     if (!isRetry) _handoffRetryAttempts = 0;
     final generation = ++_handoffConfigGeneration;
-    final autoApprove = _autoApprovePermissions;
+    final policy = policyOverride ?? _effectivePermissionPolicy;
+    final autoApprove = policy == AcpPermissionPolicy.yolo;
     final enabled = await host.offersHandoffForHost(_key.hostId);
     final config = enabled
-        ? await host.configFor(_key.hostId, autoApprove: autoApprove)
-        : AcpHandoffConfig.disabled;
+        ? await host.configFor(
+            _key.hostId,
+            autoApprove: autoApprove,
+            permissionPolicy: policy,
+          )
+        : AcpHandoffConfig(
+            enabled: false,
+            autoApprove: autoApprove,
+            permissionPolicy: policy,
+          );
     if (_disposed ||
         generation != _handoffConfigGeneration ||
         !_holdsAttachment) {
       return;
     }
-    final downgradingAutoApprove = _lastConfiguredAutoApprove && !autoApprove;
+    final downgradingPolicy =
+        _lastConfiguredHandoffPolicy != null &&
+        policy.index < _lastConfiguredHandoffPolicy!.index;
     if (config.enabled && config.discoveryFailed) {
       _scheduleHandoffRetry();
       if ((_handoffConfiguredWithAgents ||
               (isRetry && _sentDiscoveryFailureOnAttachment)) &&
-          !downgradingAutoApprove) {
+          !downgradingPolicy) {
         _diagnostics.warning(
           'acp.handoff',
           'configure_deferred',
@@ -10324,7 +10437,7 @@ class _SessionController {
           ),
         ),
       );
-      _lastConfiguredAutoApprove = config.enabled && config.autoApprove;
+      _lastConfiguredHandoffPolicy = config.permissionPolicy;
       if (!config.enabled) {
         _handoffConfiguredWithAgents = false;
         _sentDiscoveryFailureOnAttachment = false;
@@ -11448,7 +11561,9 @@ class _SessionController {
         if (holdHistoryReplay) _historyReplayPublicationHeld = false;
         throw _LaunchException(_key, _mapClientError(error));
       }
-      unawaited(_configureHandoff());
+      if (existingSessionId != null) {
+        unawaited(_configureHandoff());
+      }
 
       _diagnostics.info(
         'acp.session',
@@ -11625,9 +11740,24 @@ class _SessionController {
         attachment.client.finishSessionRoutingSetup();
         _flushPendingSessionUpdates();
         await _applySavedSessionConfig(init: init, cancelled: cancelled);
+        await _applyInheritedPermissionPolicy(cancelled: cancelled);
         if (cancelled?.call() == true || _disposed || !_holdsAttachment) {
           throw _LaunchException(_key, acpBackgroundReconnectCancelled);
         }
+        // Push the session-scoped handoff configuration now that the session
+        // id and any saved/inherited permission options have settled.
+        unawaited(_configureHandoff());
+      } else if (_permissionPolicy == AcpPermissionPolicy.readOnly &&
+          !reattachingActiveTurn &&
+          !_detachedTurnInFlight) {
+        _applyInheritedPermissions = true;
+        await _applyInheritedPermissionPolicy(cancelled: cancelled);
+        if (cancelled?.call() == true || _disposed || !_holdsAttachment) {
+          throw _LaunchException(_key, acpBackgroundReconnectCancelled);
+        }
+        unawaited(_configureHandoff());
+      } else {
+        _applyInheritedPermissions = false;
       }
       _setupStatus = null;
       _freshBridge = false;
@@ -12596,7 +12726,7 @@ class _SessionController {
                 explicit: picks,
                 savedPermissionOptionIds: savedConfig.permissionOptionIds,
                 explicitModelOptionIds: _workspace.initialConfigModelOptionIds,
-                skipSavedPermissions: _preserveHostYoloPermissions,
+                skipSavedPermissions: _skipSavedPermissionOptions,
               )
             : const <String, Object>{};
         final trimmedInstructions = _workspace.instructions?.trim();
@@ -13546,6 +13676,10 @@ class _SessionController {
   }
 
   void _applySetupResult(AcpSessionSetupResult result) {
+    final previousModePolicy = inferAcpModePermissionPolicy(
+      _state.configOptions,
+      _state.modeState,
+    );
     // The bridge passes on what the agent answered a change with, to every
     // device. For a choice the agent applies when the turn ends that is the
     // old value, and it does not undo the choice shown as waiting.
@@ -13572,6 +13706,59 @@ class _SessionController {
       ),
       fromRemoteBaseline: true,
     );
+    _reconcileProviderPermissionPolicy(
+      configOptions: _state.configOptions,
+      modeState: _state.modeState,
+      previousModePolicy: previousModePolicy,
+      isExplicitOrLiveChange: false,
+    );
+  }
+
+  /// Reconciles local [_permissionPolicy] with the provider's active
+  /// permission selector or permission-bearing mode so subagents and handoffs
+  /// inherit changes made through provider-side permission controls.
+  void _reconcileProviderPermissionPolicy({
+    required List<AcpSessionConfigOption> configOptions,
+    required AcpSessionModeState? modeState,
+    required AcpPermissionPolicy? previousModePolicy,
+    required bool isExplicitOrLiveChange,
+    bool fromUserAction = false,
+  }) {
+    if (_applyInheritedPermissions) return;
+    if (_permissionPolicy == AcpPermissionPolicy.readOnly && !fromUserAction) {
+      if (!_enforcingReadOnlyControls &&
+          _holdsAttachment &&
+          !_disposed &&
+          _key.acpSessionId.isNotEmpty &&
+          _hasUnreconciledReadOnlyControls()) {
+        unawaited(_enforceReadOnlyProviderControls());
+      }
+      return;
+    }
+    AcpPermissionPolicy? target;
+    final dedicated = inferAcpDedicatedPermissionPolicy(configOptions);
+    final modePolicy = inferAcpModePermissionPolicy(configOptions, modeState);
+    if (dedicated != null) {
+      target = modePolicy != null && modePolicy.index > dedicated.index
+          ? modePolicy
+          : dedicated;
+    } else if (modePolicy != null) {
+      if (modePolicy.index > _permissionPolicy.index) {
+        target = modePolicy;
+      } else if (isExplicitOrLiveChange &&
+          previousModePolicy != null &&
+          previousModePolicy.index > AcpPermissionPolicy.ask.index &&
+          modePolicy.index < previousModePolicy.index) {
+        target = modePolicy;
+      }
+    }
+    if (target == null || target == _permissionPolicy) return;
+    _permissionPolicy = target;
+    _syncPermissionPolicies();
+    if (_savedConfigForNewSession == null) {
+      unawaited(_configureHandoff());
+    }
+    _update((s) => s.copyWith(permissionPolicy: target));
   }
 
   static bool _isQualifyingLoadReplayNotification(
@@ -14074,7 +14261,7 @@ class _SessionController {
   bool _admitChild(
     String child, {
     required String announcedBy,
-    bool requireApproval = false,
+    AcpPermissionPolicy? permissionPolicyOverride,
   }) {
     if (child.isEmpty || child == _key.acpSessionId || child == announcedBy) {
       return false;
@@ -14082,14 +14269,17 @@ class _SessionController {
     final parent = _childParents[child];
     if (parent != null) {
       if (parent != announcedBy) return false;
-      if (requireApproval &&
-          _childPermissionOverrides[child] != AcpPermissionPolicy.ask) {
-        _childPermissionOverrides[child] = AcpPermissionPolicy.ask;
-        for (final trackedChild in _childParents.keys) {
-          attachment.capabilityService?.setSessionPermissionPolicy(
-            trackedChild,
-            _effectiveChildPermissionPolicy(trackedChild),
-          );
+      if (permissionPolicyOverride != null) {
+        final existing = _childPermissionOverrides[child];
+        if (existing == null ||
+            permissionPolicyOverride.index < existing.index) {
+          _childPermissionOverrides[child] = permissionPolicyOverride;
+          for (final trackedChild in _childParents.keys) {
+            attachment.capabilityService?.setSessionPermissionPolicy(
+              trackedChild,
+              _effectiveChildPermissionPolicy(trackedChild),
+            );
+          }
         }
       }
       return true;
@@ -14102,8 +14292,8 @@ class _SessionController {
     );
     if (_childParents.length >= 256 || claimed) return false;
     _childParents[child] = announcedBy;
-    if (requireApproval) {
-      _childPermissionOverrides[child] = AcpPermissionPolicy.ask;
+    if (permissionPolicyOverride != null) {
+      _childPermissionOverrides[child] = permissionPolicyOverride;
     }
     attachment.capabilityService?.setSessionPermissionPolicy(
       child,
@@ -14150,7 +14340,7 @@ class _SessionController {
       if (!_admitChild(
         child,
         announcedBy: notification.sessionId,
-        requireApproval: _subagentRequiresApproval(fields),
+        permissionPolicyOverride: _subagentPermissionOverride(fields),
       )) {
         return;
       }
@@ -15264,6 +15454,12 @@ class _SessionController {
     final remoteModelUpdate =
         notification.sessionId == _key.acpSessionId &&
         (update is AcpConfigOptionsUpdate || update is AcpCurrentModelUpdate);
+    final rootPermissionUpdate =
+        notification.sessionId == _key.acpSessionId &&
+        (update is AcpConfigOptionsUpdate || update is AcpCurrentModeUpdate);
+    final previousModePolicy = rootPermissionUpdate
+        ? inferAcpModePermissionPolicy(_state.configOptions, _state.modeState)
+        : null;
     _update(
       (s) {
         var next = s.copyWith(lastActivityAt: _clock());
@@ -15290,6 +15486,7 @@ class _SessionController {
           case AcpConfigOptionsUpdate(:final options):
             if (!_isActivelyLoadingSession && !notification.isReplay) {
               _sessionSetupChangeCount++;
+              _configOptionUpdateCount++;
             }
             final reported = _bounded(options, _maxSessionListEntries);
             // The bridge passes on the agent's answer to a change another
@@ -15313,6 +15510,7 @@ class _SessionController {
           case AcpCurrentModeUpdate(:final modeId):
             if (!_isActivelyLoadingSession && !notification.isReplay) {
               _sessionSetupChangeCount++;
+              _currentModeUpdateCount++;
             }
             final modes = next.modeState;
             if (modes != null) {
@@ -15441,6 +15639,15 @@ class _SessionController {
       notifyManager: false,
       fromRemoteBaseline: remoteModelUpdate,
     );
+    if (rootPermissionUpdate) {
+      _reconcileProviderPermissionPolicy(
+        configOptions: _state.configOptions,
+        modeState: _state.modeState,
+        previousModePolicy: previousModePolicy,
+        isExplicitOrLiveChange:
+            !_isActivelyLoadingSession && !notification.isReplay,
+      );
+    }
   }
 
   /// Shown when the agent rewound to a point this device cannot find, so the
@@ -17900,16 +18107,207 @@ class _SessionController {
     AcpPermissionPolicy policy, {
     bool remember = true,
   }) async {
-    if (_permissionPolicy == policy) return;
+    final alreadyAligned =
+        _permissionPolicy == policy &&
+        _effectivePermissionPolicy.index <= policy.index &&
+        (policy != AcpPermissionPolicy.readOnly ||
+            !_hasUnreconciledReadOnlyControls());
+    if (alreadyAligned) return;
     _permissionPolicy = policy;
-    // A handed-off chat approves on its own only when this one does.
-    unawaited(_configureHandoff());
-    // A new session still being set up gets the choice once it is named.
     _syncPermissionPolicies();
     _update((state) => state.copyWith(permissionPolicy: policy));
-    if (remember) {
+    // Synchronize the requested restriction to the bridge immediately before
+    // awaiting provider RPCs so the bridge never retains YOLO while downgrade
+    // RPCs are in flight.
+    unawaited(_configureHandoff(policyOverride: policy));
+    if (_holdsAttachment && !_disposed && _key.acpSessionId.isNotEmpty) {
+      if (policy == AcpPermissionPolicy.readOnly) {
+        final enforced = await _enforceReadOnlyProviderControls();
+        if (!enforced) {
+          throw StateError(
+            'Could not enforce read-only permissions on the provider.',
+          );
+        }
+      } else {
+        await _downgradeProviderControlsForPolicy(policy);
+      }
+    }
+    if (_disposed) return;
+    // Keep the displayed policy aligned with the live effective tier if the
+    // provider rejected a downgrade and remains in a broader mode.
+    final effective = _effectivePermissionPolicy;
+    if (effective != _permissionPolicy &&
+        policy != AcpPermissionPolicy.readOnly &&
+        effective.index > policy.index) {
+      _permissionPolicy = effective;
+      _syncPermissionPolicies();
+      _update((state) => state.copyWith(permissionPolicy: effective));
+    }
+    // A handed-off chat approves on its own only when this one does.
+    unawaited(_configureHandoff());
+    if (remember && _permissionPolicy == policy) {
       await _rememberPermissionPolicy(policy);
     }
+  }
+
+  bool _hasUnreconciledReadOnlyControls() {
+    for (final option in _state.configOptions) {
+      final currentPolicy = inferAcpPermissionPolicyFromOption(option);
+      final desired = selectAcpPermissionOptionValue(
+        option,
+        AcpPermissionPolicy.readOnly,
+      );
+      if (desired == null) {
+        if (acpPermissionPolicyCannotRemainUnchanged(
+          currentPolicy: currentPolicy,
+          targetPolicy: AcpPermissionPolicy.readOnly,
+          dedicated: isAcpPermissionConfigOption(option),
+        )) {
+          return true;
+        }
+        continue;
+      }
+      final matches = switch (option) {
+        AcpSelectConfigOption(:final currentValue) => desired == currentValue,
+        AcpBooleanConfigOption(:final currentValue) => desired == currentValue,
+        AcpUnknownConfigOption() => true,
+      };
+      if (!matches) return true;
+    }
+    final modeState = _state.modeState;
+    final hasGenericPermissionMode = _state.configOptions
+        .whereType<AcpSelectConfigOption>()
+        .any(
+          (opt) =>
+              isAcpPermissionModeOption(opt) ||
+              isAcpReadOnlyCapableModeOption(opt),
+        );
+    if (!hasGenericPermissionMode && modeState != null) {
+      final currentPolicy = inferAcpPermissionPolicyFromModeState(modeState);
+      final desiredMode = selectAcpPermissionModeId(
+        modeState,
+        AcpPermissionPolicy.readOnly,
+      );
+      if (desiredMode == null) {
+        if (acpPermissionPolicyCannotRemainUnchanged(
+          currentPolicy: currentPolicy,
+          targetPolicy: AcpPermissionPolicy.readOnly,
+        )) {
+          return true;
+        }
+      } else if (desiredMode != modeState.currentModeId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<bool> _enforceReadOnlyProviderControls() async {
+    if (_enforcingReadOnlyControls) return !_hasUnreconciledReadOnlyControls();
+    _enforcingReadOnlyControls = true;
+    try {
+      const maxPasses = 4;
+      for (var pass = 0; pass < maxPasses; pass++) {
+        if (_disposed ||
+            !_holdsAttachment ||
+            _permissionPolicy != AcpPermissionPolicy.readOnly) {
+          return true;
+        }
+        final changed = await _downgradeProviderControlsForPolicy(
+          AcpPermissionPolicy.readOnly,
+        );
+        if (!changed || !_hasUnreconciledReadOnlyControls()) break;
+      }
+      if (_disposed ||
+          !_holdsAttachment ||
+          _permissionPolicy != AcpPermissionPolicy.readOnly) {
+        return true;
+      }
+      if (!_hasUnreconciledReadOnlyControls()) return true;
+      _diagnostics.warning(
+        'acp.permissions',
+        'read_only_enforcement_failed_stopping_provider',
+        fields: {'hostId': _key.hostId},
+      );
+      await _manager.stopSession(_key);
+      return false;
+    } finally {
+      _enforcingReadOnlyControls = false;
+    }
+  }
+
+  Future<bool> _downgradeProviderControlsForPolicy(
+    AcpPermissionPolicy targetPolicy,
+  ) async {
+    var changed = false;
+    final optionIds = [for (final opt in _state.configOptions) opt.id];
+    for (final optionId in optionIds) {
+      if (_disposed || !_holdsAttachment) return changed;
+      final option = _state.configOptions
+          .where((item) => item.id == optionId)
+          .firstOrNull;
+      if (option == null) continue;
+      final currentPolicy = inferAcpPermissionPolicyFromOption(option);
+      final needsDowngrade =
+          targetPolicy == AcpPermissionPolicy.readOnly ||
+          (currentPolicy != null && currentPolicy.index > targetPolicy.index);
+      if (!needsDowngrade) continue;
+      final desired = selectAcpPermissionOptionValue(option, targetPolicy);
+      if (desired == null) continue;
+      final alreadyApplied = switch (option) {
+        AcpSelectConfigOption(:final currentValue) => desired == currentValue,
+        AcpBooleanConfigOption(:final currentValue) => desired == currentValue,
+        AcpUnknownConfigOption() => true,
+      };
+      if (alreadyApplied) continue;
+      try {
+        await setConfigOption(
+          configId: option.id,
+          value: desired,
+          remember: false,
+          fromUserAction: false,
+        );
+        changed = true;
+      } on Object catch (error) {
+        _diagnostics.warning(
+          'acp.permissions',
+          'provider_option_downgrade_failed',
+          fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
+        );
+      }
+    }
+    if (_disposed || !_holdsAttachment) return changed;
+    final modeState = _state.modeState;
+    final hasGenericPermissionMode = _state.configOptions
+        .whereType<AcpSelectConfigOption>()
+        .any(
+          (opt) =>
+              isAcpPermissionModeOption(opt) ||
+              (targetPolicy == AcpPermissionPolicy.readOnly &&
+                  isAcpReadOnlyCapableModeOption(opt)),
+        );
+    if (!hasGenericPermissionMode && modeState != null) {
+      final currentPolicy = inferAcpPermissionPolicyFromModeState(modeState);
+      final needsDowngrade =
+          targetPolicy == AcpPermissionPolicy.readOnly ||
+          (currentPolicy != null && currentPolicy.index > targetPolicy.index);
+      if (needsDowngrade) {
+        final desiredMode = selectAcpPermissionModeId(modeState, targetPolicy);
+        if (desiredMode != null && desiredMode != modeState.currentModeId) {
+          try {
+            await setMode(desiredMode, remember: false, fromUserAction: false);
+            changed = true;
+          } on Object catch (error) {
+            _diagnostics.warning(
+              'acp.permissions',
+              'provider_mode_downgrade_failed',
+              fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
+            );
+          }
+        }
+      }
+    }
+    return changed;
   }
 
   Future<void> _rememberPermissionPolicy(AcpPermissionPolicy policy) async {
@@ -17929,9 +18327,18 @@ class _SessionController {
   Future<void> setConfigOption({
     required String configId,
     required Object value,
+    bool remember = true,
+    bool fromUserAction = true,
   }) async {
     _sessionSetupChangeCount++;
-    final setupSeqBefore = _sessionSetupChangeCount;
+    final configSeqBefore = _configOptionUpdateCount;
+    final previousTargetOption = _state.configOptions
+        .where((o) => o.id == configId)
+        .firstOrNull;
+    final previousModePolicy = inferAcpModePermissionPolicy(
+      _state.configOptions,
+      _state.modeState,
+    );
     _reseedActiveModelFromRemote = false;
     final preChangeActiveModel =
         _state.activeModel == null &&
@@ -17961,13 +18368,60 @@ class _SessionController {
       validationOptions = options;
     } else {
       _flushPendingSessionUpdates();
-      // If an authoritative config_option_update arrived during the call,
-      // validate against it so a refused change is not remembered.
-      validationOptions = _sessionSetupChangeCount > setupSeqBefore
-          ? _state.configOptions
-          : const <AcpSessionConfigOption>[];
+      final hasAuthoritativeUpdate = _configOptionUpdateCount > configSeqBefore;
+      if (hasAuthoritativeUpdate) {
+        // Validate against the authoritative config_option_update so a refused
+        // change is not remembered.
+        validationOptions = _state.configOptions;
+      } else {
+        // The provider acknowledged setConfigOption with an empty payload and
+        // emitted no config_option_update; synthesize the acknowledged value
+        // so permission reconciliation, bridge auto-approval, and subsequent
+        // handoffs reflect the new policy.
+        final synthesized = [
+          for (final existing in _state.configOptions)
+            if (existing.id == configId &&
+                existing is AcpSelectConfigOption &&
+                value is String)
+              existing.withCurrentValue(value)
+            else if (existing.id == configId &&
+                existing is AcpBooleanConfigOption &&
+                value is bool)
+              existing.withCurrentValue(value)
+            else
+              existing,
+        ];
+        _update(
+          (s) => s.copyWith(
+            activeModel: s.activeModel ?? preChangeActiveModel,
+            configOptions: synthesized,
+            deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+          ),
+        );
+        validationOptions = const <AcpSessionConfigOption>[];
+      }
     }
-    if (_shouldRememberConfigOption(configId, value, validationOptions)) {
+    final targetOption =
+        _state.configOptions.where((o) => o.id == configId).firstOrNull ??
+        previousTargetOption;
+    final selectedReadOnlyMode =
+        value is String && isAcpReadOnlyModeToken(value);
+    final changedPermissionControl =
+        !selectedReadOnlyMode &&
+        (targetOption != null
+            ? isAcpPermissionConfigOption(targetOption) ||
+                  (targetOption is AcpSelectConfigOption &&
+                      isAcpPermissionModeOption(targetOption))
+            : isAcpPermissionConfigId(configId));
+    _reconcileProviderPermissionPolicy(
+      configOptions: _state.configOptions,
+      modeState: _state.modeState,
+      previousModePolicy: previousModePolicy,
+      isExplicitOrLiveChange: true,
+      fromUserAction: fromUserAction && changedPermissionControl,
+    );
+    if (remember &&
+        _shouldRememberConfigOption(configId, value, validationOptions)) {
       await _rememberConfigOption(
         configId: configId,
         value: value,
@@ -18028,7 +18482,9 @@ class _SessionController {
         ],
         isPermissionOption: matchingOption == null
             ? null
-            : isAcpPermissionConfigOption(matchingOption),
+            : isAcpPermissionConfigOption(matchingOption) ||
+                  (matchingOption is AcpSelectConfigOption &&
+                      isAcpPermissionModeOption(matchingOption)),
       );
     } on Object catch (error) {
       _diagnostics.warning(
@@ -18058,7 +18514,9 @@ class _SessionController {
     final nonPermissionIds = <String>{};
     for (final option in resultOptions) {
       if (!confirmed.containsKey(option.id)) continue;
-      if (isAcpPermissionConfigOption(option)) {
+      if (isAcpPermissionConfigOption(option) ||
+          (option is AcpSelectConfigOption &&
+              isAcpPermissionModeOption(option))) {
         permissionIds.add(option.id);
       } else {
         nonPermissionIds.add(option.id);
@@ -18200,9 +18658,14 @@ class _SessionController {
         Object? nextValue;
         for (final option in ordered) {
           if (attempted.contains(option.id)) continue;
-          if (_preserveHostYoloPermissions &&
+          if (_skipSavedPermissionOptions &&
               (saved.permissionOptionIds.contains(option.id) ||
-                  isAcpPermissionConfigOption(option))) {
+                  isAcpPermissionConfigOption(option) ||
+                  (option is AcpSelectConfigOption &&
+                      (isAcpPermissionModeOption(option) ||
+                          (_permissionPolicy == AcpPermissionPolicy.readOnly &&
+                              (isAcpSandboxSelectConfigOption(option) ||
+                                  isAcpReadOnlyCapableModeOption(option))))))) {
             continue;
           }
           // Explicit launch picks win over remembered defaults.
@@ -18268,6 +18731,11 @@ class _SessionController {
     final modeState = _state.modeState;
     final legacyModeIsEffort =
         modeState != null && isAcpLegacyModeEffort(modeState);
+    final legacyModeIsPermission =
+        modeState != null &&
+        (isAcpPermissionModeState(modeState) ||
+            (_permissionPolicy == AcpPermissionPolicy.readOnly &&
+                isAcpReadOnlyCapableModeState(modeState)));
     final legacyModeCoveredByGeneric = legacyModeIsEffort
         ? _state.configOptions.whereType<AcpSelectConfigOption>().any(
             isAcpEffortConfigOption,
@@ -18279,6 +18747,7 @@ class _SessionController {
         _holdsAttachment &&
         cancelled?.call() != true &&
         savedModeId != null &&
+        !(_skipSavedPermissionOptions && legacyModeIsPermission) &&
         !legacyModeCoveredByGeneric &&
         modeState != null &&
         modeState.currentModeId != savedModeId &&
@@ -18330,6 +18799,395 @@ class _SessionController {
         'saved_config_applied',
         fields: {'hostId': _key.hostId, 'applied': applied, 'failed': failed},
       );
+    }
+    if (applied > 0) {
+      _reconcileProviderPermissionPolicy(
+        configOptions: _state.configOptions,
+        modeState: _state.modeState,
+        previousModePolicy: null,
+        isExplicitOrLiveChange: false,
+      );
+    }
+  }
+
+  /// Applies the parent session's inherited permission policy to the target
+  /// agent's provider-side permission config options or permission-bearing
+  /// mode on a direct chat handoff, without overwriting saved preferences.
+  Future<void> _applyInheritedPermissionPolicy({
+    required bool Function()? cancelled,
+  }) async {
+    if (!_applyInheritedPermissions) return;
+    final targetPolicy = _permissionPolicy;
+    try {
+      if (_disposed ||
+          !_holdsAttachment ||
+          cancelled?.call() == true ||
+          _key.acpSessionId.isEmpty) {
+        return;
+      }
+      const timeout = Duration(seconds: 10);
+      const maxReconcilePasses = 4;
+      for (var pass = 0; pass < maxReconcilePasses; pass++) {
+        final optionIds = [for (final opt in _state.configOptions) opt.id];
+        var changed = false;
+        for (final optionId in optionIds) {
+          if (_disposed || !_holdsAttachment || cancelled?.call() == true) {
+            return;
+          }
+          final option = _state.configOptions
+              .where((item) => item.id == optionId)
+              .firstOrNull;
+          if (option == null) continue;
+          final currentPolicy = inferAcpPermissionPolicyFromOption(option);
+          final isDowngrade =
+              targetPolicy == AcpPermissionPolicy.readOnly ||
+              (currentPolicy != null &&
+                  currentPolicy.index > targetPolicy.index);
+          if (pass > 0 && !isDowngrade) continue;
+          final desired = selectAcpPermissionOptionValue(option, targetPolicy);
+          if (desired == null) {
+            if (acpPermissionPolicyCannotRemainUnchanged(
+              currentPolicy: currentPolicy,
+              targetPolicy: targetPolicy,
+              dedicated: isAcpPermissionConfigOption(option),
+            )) {
+              throw _LaunchException(
+                _key,
+                const AcpSessionError(
+                  kind: AcpSessionErrorKind.protocol,
+                  message:
+                      'Target agent does not offer a selectable permission '
+                      'restriction for the requested policy.',
+                ),
+              );
+            }
+            continue;
+          }
+          final alreadyApplied = switch (option) {
+            AcpSelectConfigOption(:final currentValue) =>
+              desired == currentValue,
+            AcpBooleanConfigOption(:final currentValue) =>
+              desired == currentValue,
+            AcpUnknownConfigOption() => true,
+          };
+          if (alreadyApplied) continue;
+          _sessionSetupChangeCount++;
+          final configSeqBefore = _configOptionUpdateCount;
+          try {
+            final updated = await attachment.client.setConfigOption(
+              sessionId: _key.acpSessionId,
+              configId: option.id,
+              value: desired,
+              timeout: timeout,
+            );
+            if (_disposed || !_holdsAttachment) return;
+            final List<AcpSessionConfigOption> validationOptions;
+            if (updated.isNotEmpty) {
+              final shown = _configOptionsToShow(
+                _bounded(updated, _maxSessionListEntries),
+              );
+              _update(
+                (s) => s.copyWith(
+                  configOptions: shown,
+                  deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+                ),
+              );
+              validationOptions = updated;
+            } else {
+              _flushPendingSessionUpdates();
+              final hasAuthoritativeUpdate =
+                  _configOptionUpdateCount > configSeqBefore;
+              if (hasAuthoritativeUpdate) {
+                validationOptions = _state.configOptions;
+              } else {
+                // The agent acknowledged setConfigOption with an empty payload
+                // and emitted no update; synthesize the acknowledged choice so
+                // downstream policy derivation (such as _configureHandoff) does
+                // not read a stale pre-downgrade YOLO value.
+                final synthesized = [
+                  for (final existing in _state.configOptions)
+                    if (existing.id == option.id &&
+                        existing is AcpSelectConfigOption &&
+                        desired is String)
+                      existing.withCurrentValue(desired)
+                    else if (existing.id == option.id &&
+                        existing is AcpBooleanConfigOption &&
+                        desired is bool)
+                      existing.withCurrentValue(desired)
+                    else
+                      existing,
+                ];
+                _update(
+                  (s) => s.copyWith(
+                    configOptions: synthesized,
+                    deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+                  ),
+                );
+                validationOptions = const <AcpSessionConfigOption>[];
+              }
+            }
+            if (isDowngrade && validationOptions.isNotEmpty) {
+              final reported = validationOptions
+                  .where((item) => item.id == option.id)
+                  .firstOrNull;
+              final keptUnchanged = switch (reported) {
+                AcpSelectConfigOption(:final currentValue) =>
+                  currentValue != desired,
+                AcpBooleanConfigOption(:final currentValue) =>
+                  currentValue != desired,
+                _ => false,
+              };
+              if (keptUnchanged) {
+                throw _LaunchException(
+                  _key,
+                  const AcpSessionError(
+                    kind: AcpSessionErrorKind.protocol,
+                    message:
+                        'Target agent did not apply the inherited permission '
+                        'restriction.',
+                    retryable: true,
+                  ),
+                );
+              }
+            }
+            changed = true;
+          } on AcpConnectionClosedException {
+            rethrow;
+          } on _LaunchException {
+            rethrow;
+          } on Object catch (error) {
+            _diagnostics.warning(
+              'acp.handoff',
+              'inherited_permission_option_failed',
+              fields: {'hostId': _key.hostId, 'errorType': error.runtimeType},
+            );
+            if (isDowngrade) {
+              throw _LaunchException(
+                _key,
+                const AcpSessionError(
+                  kind: AcpSessionErrorKind.protocol,
+                  message:
+                      'Could not apply inherited permission restrictions to '
+                      'the target agent.',
+                  retryable: true,
+                ),
+              );
+            }
+          }
+        }
+        final modeState = _state.modeState;
+        final hasGenericPermissionMode = _state.configOptions
+            .whereType<AcpSelectConfigOption>()
+            .any(
+              (opt) =>
+                  isAcpPermissionModeOption(opt) ||
+                  (targetPolicy == AcpPermissionPolicy.readOnly &&
+                      isAcpReadOnlyCapableModeOption(opt)),
+            );
+        if (!_disposed &&
+            _holdsAttachment &&
+            cancelled?.call() != true &&
+            !hasGenericPermissionMode &&
+            modeState != null) {
+          final currentPolicy = inferAcpPermissionPolicyFromModeState(
+            modeState,
+          );
+          final isDowngrade =
+              targetPolicy == AcpPermissionPolicy.readOnly ||
+              (currentPolicy != null &&
+                  currentPolicy.index > targetPolicy.index);
+          if (pass == 0 || isDowngrade) {
+            final desiredMode = selectAcpPermissionModeId(
+              modeState,
+              targetPolicy,
+            );
+            if (desiredMode == null) {
+              if (acpPermissionPolicyCannotRemainUnchanged(
+                currentPolicy: currentPolicy,
+                targetPolicy: targetPolicy,
+              )) {
+                throw _LaunchException(
+                  _key,
+                  const AcpSessionError(
+                    kind: AcpSessionErrorKind.protocol,
+                    message:
+                        'Target agent does not offer a selectable mode '
+                        'restriction for the requested policy.',
+                  ),
+                );
+              }
+            } else if (desiredMode != modeState.currentModeId) {
+              _sessionSetupChangeCount++;
+              final modeSeqBefore = _currentModeUpdateCount;
+              try {
+                await attachment.client.setMode(
+                  sessionId: _key.acpSessionId,
+                  modeId: desiredMode,
+                  timeout: timeout,
+                );
+                if (_disposed || !_holdsAttachment) return;
+                _flushPendingSessionUpdates();
+                final latestModes = _state.modeState;
+                final hasAuthoritativeModeUpdate =
+                    _currentModeUpdateCount > modeSeqBefore;
+                if (hasAuthoritativeModeUpdate) {
+                  if (isDowngrade &&
+                      latestModes != null &&
+                      latestModes.currentModeId != desiredMode) {
+                    throw _LaunchException(
+                      _key,
+                      const AcpSessionError(
+                        kind: AcpSessionErrorKind.protocol,
+                        message:
+                            'Target agent did not apply the inherited '
+                            'permission restriction.',
+                        retryable: true,
+                      ),
+                    );
+                  }
+                } else if (latestModes != null &&
+                    latestModes.currentModeId != desiredMode) {
+                  _update(
+                    (s) => s.copyWith(
+                      modeState: AcpSessionModeState(
+                        currentModeId: desiredMode,
+                        availableModes: latestModes.availableModes,
+                        meta: latestModes.meta,
+                        extensions: latestModes.extensions,
+                      ),
+                    ),
+                  );
+                }
+                changed = true;
+              } on AcpConnectionClosedException {
+                rethrow;
+              } on _LaunchException {
+                rethrow;
+              } on Object catch (error) {
+                _diagnostics.warning(
+                  'acp.handoff',
+                  'inherited_permission_mode_failed',
+                  fields: {
+                    'hostId': _key.hostId,
+                    'errorType': error.runtimeType,
+                  },
+                );
+                if (isDowngrade) {
+                  throw _LaunchException(
+                    _key,
+                    const AcpSessionError(
+                      kind: AcpSessionErrorKind.protocol,
+                      message:
+                          'Could not apply inherited permission restrictions '
+                          'to the target agent.',
+                      retryable: true,
+                    ),
+                  );
+                }
+              }
+            }
+          }
+        }
+        if (!changed) break;
+      }
+
+      if (_disposed || !_holdsAttachment || cancelled?.call() == true) return;
+      for (final option in _state.configOptions) {
+        final currentPolicy = inferAcpPermissionPolicyFromOption(option);
+        final desired = selectAcpPermissionOptionValue(option, targetPolicy);
+        if (desired == null) {
+          if (acpPermissionPolicyCannotRemainUnchanged(
+            currentPolicy: currentPolicy,
+            targetPolicy: targetPolicy,
+            dedicated: isAcpPermissionConfigOption(option),
+          )) {
+            throw _LaunchException(
+              _key,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.protocol,
+                message:
+                    'Target agent permission controls could not be reconciled '
+                    'with the requested policy.',
+              ),
+            );
+          }
+          continue;
+        }
+        final isDowngrade =
+            targetPolicy == AcpPermissionPolicy.readOnly ||
+            (currentPolicy != null && currentPolicy.index > targetPolicy.index);
+        final matches = switch (option) {
+          AcpSelectConfigOption(:final currentValue) => desired == currentValue,
+          AcpBooleanConfigOption(:final currentValue) =>
+            desired == currentValue,
+          AcpUnknownConfigOption() => true,
+        };
+        if (isDowngrade && !matches) {
+          throw _LaunchException(
+            _key,
+            const AcpSessionError(
+              kind: AcpSessionErrorKind.protocol,
+              message:
+                  'Target agent permission controls could not be reconciled '
+                  'with the requested policy.',
+              retryable: true,
+            ),
+          );
+        }
+      }
+      final finalModeState = _state.modeState;
+      final finalHasGenericPermissionMode = _state.configOptions
+          .whereType<AcpSelectConfigOption>()
+          .any(
+            (opt) =>
+                isAcpPermissionModeOption(opt) ||
+                (targetPolicy == AcpPermissionPolicy.readOnly &&
+                    isAcpReadOnlyCapableModeOption(opt)),
+          );
+      if (!finalHasGenericPermissionMode && finalModeState != null) {
+        final currentPolicy = inferAcpPermissionPolicyFromModeState(
+          finalModeState,
+        );
+        final desiredMode = selectAcpPermissionModeId(
+          finalModeState,
+          targetPolicy,
+        );
+        if (desiredMode == null) {
+          if (acpPermissionPolicyCannotRemainUnchanged(
+            currentPolicy: currentPolicy,
+            targetPolicy: targetPolicy,
+          )) {
+            throw _LaunchException(
+              _key,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.protocol,
+                message:
+                    'Target agent mode could not be reconciled with the '
+                    'requested policy.',
+              ),
+            );
+          }
+        } else {
+          final isDowngrade =
+              targetPolicy == AcpPermissionPolicy.readOnly ||
+              (currentPolicy != null &&
+                  currentPolicy.index > targetPolicy.index);
+          if (isDowngrade && desiredMode != finalModeState.currentModeId) {
+            throw _LaunchException(
+              _key,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.protocol,
+                message:
+                    'Target agent mode could not be reconciled with the '
+                    'requested policy.',
+                retryable: true,
+              ),
+            );
+          }
+        }
+      }
+    } finally {
+      _applyInheritedPermissions = false;
     }
   }
 
@@ -18497,14 +19355,25 @@ class _SessionController {
     }
   }
 
-  Future<void> setMode(String modeId) async {
+  Future<void> setMode(
+    String modeId, {
+    bool remember = true,
+    bool fromUserAction = true,
+  }) async {
     _sessionSetupChangeCount++;
+    final modeSeqBefore = _currentModeUpdateCount;
+    final previousModePolicy = inferAcpModePermissionPolicy(
+      _state.configOptions,
+      _state.modeState,
+    );
     await attachment.client.setMode(
       sessionId: _key.acpSessionId,
       modeId: modeId,
     );
+    _flushPendingSessionUpdates();
     final modes = _state.modeState;
-    if (modes != null) {
+    final hasAuthoritativeModeUpdate = _currentModeUpdateCount > modeSeqBefore;
+    if (!hasAuthoritativeModeUpdate && modes != null) {
       _update(
         (s) => s.copyWith(
           modeState: AcpSessionModeState(
@@ -18516,7 +19385,22 @@ class _SessionController {
         ),
       );
     }
-    await _rememberLegacyMode(modeId);
+    final changedPermissionMode =
+        _state.modeState != null &&
+        isAcpPermissionModeState(_state.modeState!) &&
+        !isAcpReadOnlyModeToken(modeId);
+    _reconcileProviderPermissionPolicy(
+      configOptions: _state.configOptions,
+      modeState: _state.modeState,
+      previousModePolicy: previousModePolicy,
+      isExplicitOrLiveChange: true,
+      fromUserAction: fromUserAction && changedPermissionMode,
+    );
+    if (remember &&
+        (!hasAuthoritativeModeUpdate ||
+            _state.modeState?.currentModeId == modeId)) {
+      await _rememberLegacyMode(modeId);
+    }
   }
 
   Future<void> setModel(String modelId) async {
@@ -18634,6 +19518,7 @@ class _SessionController {
         clock: _clock,
         diagnostics: _diagnostics,
         permissionPolicy: _permissionPolicy,
+        preserveHostYoloPermissions: _preserveHostYoloPermissions,
         freshBridge: false,
         hadConfirmedHistory: !canFallbackToFreshSessionOnMissing,
         detachedTurnPollInterval: _detachedTurnPollInterval,
@@ -20546,19 +21431,25 @@ final class _ResolvedWorkspace {
 final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
   final bridgeService = ref.watch(monkeyMuxAcpBridgeServiceProvider);
   final sshService = ref.watch(sshServiceProvider);
+  Future<SshSession> resolve(int hostId, [String? bridgeId]) async {
+    final session = MonkeyMuxService.nativeChatSession(
+      sshService.getSessionsForHost(hostId),
+      bridgeId: bridgeId,
+    );
+    if (session == null) {
+      throw StateError('No active SSH session for host $hostId.');
+    }
+    return session;
+  }
+
   return MonkeyMuxAcpBridgeConnector(
     bridgeService: bridgeService,
     monkeyMux: ref.watch(monkeyMuxServiceProvider),
     orchestratorPolicyCoordinator: ref.watch(
       hostOrchestratorPolicyCoordinatorProvider,
     ),
-    sessionResolver: (hostId) async {
-      final session = sshService.getSessionsForHost(hostId).firstOrNull;
-      if (session == null) {
-        throw StateError('No active SSH session for host $hostId.');
-      }
-      return session;
-    },
+    sessionResolver: resolve,
+    bridgeSessionResolver: resolve,
     connectionSessionResolver: (connectionId) async {
       final session = sshService.getSession(connectionId);
       if (session == null) {

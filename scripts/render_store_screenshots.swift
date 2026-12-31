@@ -934,14 +934,15 @@ struct Composer {
         let top = place(try capture.text("RSA")).maxY + note * 4, row = note * 3.5
         let facts = Self.facts
         if device == "mac" {
-            // Wide and short, so they go side by side.
-            let spots: [CGPoint] = [.init(x: -0.27, y: 0.2), .init(x: 0.26, y: -1.6), .init(x: 0.075, y: 1.3),
+            // Leave space for the rotated bottom row, five note sizes below the origin.
+            let originY = min(top, canvas.maxY - 7.5 * note)
+            let spots: [CGPoint] = [.init(x: -0.27, y: 0.2), .init(x: 0.34, y: -0.8), .init(x: 0.075, y: 1.3),
                                     .init(x: -0.24, y: 4.7), .init(x: 0.31, y: 5)]
             return AnyView(ZStack(alignment: .topLeading) {
                 ForEach(Array(zip(facts, spots).enumerated()), id: \.offset) { _, sticker in
                     let (fact, spot) = sticker
                     Note(text: fact.0, size: note * 1.22).rotationEffect(.degrees(fact.2))
-                        .position(x: screen.midX + screen.width * spot.x, y: top + note * spot.y)
+                        .position(x: screen.midX + screen.width * spot.x, y: originY + note * spot.y)
                 }
             })
         }

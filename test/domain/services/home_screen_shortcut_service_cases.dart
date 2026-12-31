@@ -50,6 +50,7 @@ Host _buildHost({
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 /// Registers tests from home_screen_shortcut_service_test.dart.

@@ -705,6 +705,11 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
   /// Measures the anchor once every child is placed and before the children
   /// outside the cache area are dropped, which a large shrink above the
   /// anchor can do to the anchor itself.
+  ///
+  /// The children before the cache area stay when such a shrink moved them
+  /// there, as the correction that follows moves them back. One made anew
+  /// instead would start with the size it has while it loads, and shrink
+  /// again, without end.
   @override
   void collectGarbage(int leadingGarbage, int trailingGarbage) {
     final anchor = _anchor;
@@ -716,7 +721,16 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
         _anchorShift = _displacement(anchor, trailingGarbage);
       });
     }
-    super.collectGarbage(leadingGarbage, trailingGarbage);
+    final shift = _anchorShift ?? 0;
+    final comesBack =
+        shift < -precisionErrorTolerance &&
+        // Those without a place are never of use.
+        childScrollOffset(firstChild!) != null &&
+        // The list keeps only its last child when none reaches the cache area.
+        (trailingGarbage > 0 ||
+            _endOf(lastChild!) >=
+                constraints.scrollOffset + constraints.cacheOrigin);
+    super.collectGarbage(comesBack ? 0 : leadingGarbage, trailingGarbage);
   }
 
   /// The first block that starts at or past the leading edge of the viewport

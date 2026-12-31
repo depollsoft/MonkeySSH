@@ -24,6 +24,7 @@ class SlowSftpServer {
     this.disk, {
     required int bytesPerSecond,
     this.delay = const Duration(milliseconds: 25),
+    int initialRequestId = 0,
   }) {
     _up = _SlowLink(bytesPerSecond);
     _down = _SlowLink(bytesPerSecond);
@@ -39,7 +40,7 @@ class SlowSftpServer {
         _up.send(message.data, delay, _receive);
       },
     );
-    client = SftpClient(_channel.channel);
+    client = SftpClient(_channel.channel, initialRequestId: initialRequestId);
   }
 
   static const _packetSize = 32768;
