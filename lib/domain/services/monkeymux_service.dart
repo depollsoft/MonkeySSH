@@ -112,7 +112,7 @@ bool monkeyMuxVersionSupportsOrchestratorMcp(String? version) {
 }
 
 /// First MonkeyMux helper version that accepts `--held-images`.
-const _monkeyMuxMinHeldImagesVersion = (0, 1, 394);
+const _monkeyMuxMinHeldImagesVersion = (0, 1, 396);
 
 const _maxHeldTerminalImages = 64;
 
