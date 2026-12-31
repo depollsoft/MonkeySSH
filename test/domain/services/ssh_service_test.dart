@@ -12537,6 +12537,69 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(storedHost!.hostKey, originalHostKey.encodedHostKey);
     });
 
+    test('strict first contact distinguishes signature, socket and algorithm failures', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final config = SshConnectionConfig(
+        hostname: 'example.com',
+        port: 22,
+        username: 'tester',
+        requirePostQuantum: true,
+        privateKey: OpenSSHMlDsa44Ed25519KeyPair.generate('test').toPem(),
+      );
+      for (final (reason, expected, unreachable) in [
+        (
+          SSHHostkeyError('Signature verification failed'),
+          'Host key verification failed: Signature verification failed',
+          false,
+        ),
+        (
+          SSHSocketError(const SocketException('closed')),
+          'The SSH connection failed.',
+          true,
+        ),
+        for (final algorithm in ['key exchange', 'host key'])
+          (
+            SSHInternalError(StateError('No matching $algorithm algorithm')),
+            'Post-quantum SSH requires',
+            false,
+          ),
+      ]) {
+        final client = MockSshClient();
+        when(client.close).thenAnswer((_) async {});
+        when(() => client.authenticated).thenAnswer(
+          (_) => Future<void>.error(
+            SSHAuthAbortError(
+              'Connection closed before authentication',
+              reason,
+            ),
+          ),
+        );
+        final service = SshService(
+          knownHostsRepository: KnownHostsRepository(db),
+          hostKeyPromptHandler: (_) =>
+              fail('Must not prompt for an unverified key'),
+          socketConnector: (_, _, {timeout}) async =>
+              _DestroyTrackingSocket(_FakeHostKeySocket(Uint8List(0))),
+          clientFactory: (
+            socket, {
+            required username,
+            onVerifyHostKey,
+            onPasswordRequest,
+            onUserInfoRequest,
+            identities,
+            keepAliveInterval,
+            requirePostQuantum = false,
+          }) => client,
+        );
+        final result = await service.connect(config);
+        expect(result.success, isFalse);
+        expect(result.error, startsWith(expected));
+        expect(result.unreachable, unreachable);
+        verify(client.close).called(1);
+      }
+    });
+
     test('connect reports wrapped SSHHostkeyError without prompting when the '
         'callback did not reject a trusted key', () async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());

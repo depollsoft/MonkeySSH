@@ -3781,11 +3781,10 @@ class SshService {
           );
           try {
             await (cancellationToken?.guard(probe) ?? probe);
-          } on SSHError {
-            // A credential-free probe is expected to fail after verification.
-            if (callbackKeyType == null) {
-              throw const HostKeyVerificationException(_postQuantumServerError);
-            }
+          } on SSHAuthFailError {
+            // Only a rejected credential-free login is expected. Let the
+            // connection handler distinguish negotiation, signature and I/O errors.
+            if (callbackKeyType == null) rethrow;
           }
         } else {
           probeAuthentication = _drainHostKeyProbeAuthentication(probeClient);
