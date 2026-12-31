@@ -3354,17 +3354,20 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               share.isCurrent?.call() == false) {
             throw StateError('The shared upload was cancelled.');
           }
-          await withSftpOperationTimeout(
-            ref
+          // The time counts from the server's last answer, as a slow link can
+          // need longer for the file.
+          await SftpClient.requestWithTimeout(
+            transfer,
+            RemoteFileService.shareTimeout,
+            () => ref
                 .read(remoteFileServiceProvider)
                 .createFileBytes(
                   sftp: transfer,
                   remotePath: path,
                   bytes: file.bytes,
                   requireStaging: true,
-                  onPublishedCleanup: (pending) => cleanup = pending,
+                  onCleanup: (pending) => cleanup = pending,
                 ),
-            timeout: const Duration(minutes: 2),
           );
         } finally {
           void release() => session.discardSftpClient(transfer);
@@ -4279,7 +4282,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       // Folder links in the editor's preview check this: leaving the editor
       // to open a folder would skip its unsaved-changes guard.
       _openEditorCount++;
-      final markdownPreview = _markdownPreviewBuilder(remotePath);
+      final markdownView = _MarkdownView();
+      final markdownPreview = _markdownPreviewBuilder(remotePath, markdownView);
       if (markdownPreview != null) {
         _markdownSessionCount++;
       }
@@ -4328,7 +4332,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       );
       _openEditorCount--;
       if (markdownPreview != null) {
-        _endMarkdownSession();
+        _endMarkdownSession(markdownView);
       }
       controller.dispose();
       if (result != true && result is! RemoteEditorSavedCopy) {
