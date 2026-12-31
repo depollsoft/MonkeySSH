@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -506,6 +507,32 @@ func TestOrchestratorEndToEndNativeAcpWindow(t *testing.T) {
 		t.Fatalf("unexpected native ACP window info: %+v", foundAcp)
 	}
 
+	// Native ACP artifact reporting is scoped to the bridge's active session.
+	server.seedNativeAcpSessionID(acpWindow.id, bridge.id, newParsed.SessionID)
+	native := newOrchestratorClient(sock, "orch-acp", "", "")
+	native.bridgeID = bridge.id
+	native.sessionScope = bridge.registerOrchestratorScope("", "other-session")
+	if res := native.callTool(t.Context(), "report_artifact", json.RawMessage(`{"kind":"pull_request","url":"https://github.com/depollsoft/MonkeySSH/pull/999"}`)); !res.IsError {
+		t.Fatal("accepted artifact report from a different conversation on this bridge")
+	}
+	native.sessionScope = bridge.registerOrchestratorScope("", newParsed.SessionID)
+	callOrchestratorToolJSON(t, native, "report_artifact", map[string]any{
+		"kind":   "pull_request",
+		"url":    "https://github.com/depollsoft/MonkeySSH/pull/482",
+		"title":  "Fix reconnect after sleep",
+		"status": "open",
+	})
+	snapAfterReport := server.snapshot(acpWindow)
+	if len(snapAfterReport.LinkedArtifacts) != 1 || snapAfterReport.LinkedArtifacts[0].Number != 482 || len(server.snapshot(primary).LinkedArtifacts) != 0 {
+		t.Fatalf("unexpected native ACP artifacts: %+v", snapAfterReport.LinkedArtifacts)
+	}
+	callOrchestratorToolJSON(t, native, "remove_artifact", map[string]any{
+		"url": "https://github.com/depollsoft/MonkeySSH/pull/482",
+	})
+	if remaining := server.snapshot(acpWindow).LinkedArtifacts; len(remaining) != 0 {
+		t.Fatalf("expected artifact removed, got %+v", remaining)
+	}
+
 	// 2. send_prompt sends a real ACP prompt and returns the assistant's reply.
 	promptResp := callOrchestratorToolJSON(t, client, "send_prompt", map[string]any{
 		"window":       acpWindow.id,
@@ -681,7 +708,10 @@ func runFakeOrchestratorAcpProvider() {
 			_ = json.Unmarshal(msg.Params, &params)
 			text := ""
 			if len(params.Prompt) > 0 {
-				text = params.Prompt[0].Text
+				// Providers without session.systemPrompt receive MonkeyMux's
+				// built-in instructions as a prepended text block on turn 1;
+				// the user's message is the last block.
+				text = params.Prompt[len(params.Prompt)-1].Text
 			}
 			if text == "WAIT_CANCEL" {
 				pendingPromptID = append(json.RawMessage(nil), msg.ID...)
@@ -3293,4 +3323,1378 @@ done
 			t.Fatal("expected live ACP bridge to be disabled")
 		}
 	})
+}
+
+func TestOrchestratorCreateWindowInheritsParentPermissions(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	server, socket := startOrchestratorTestServer(t, "orch-perm-inherit")
+
+	mockProviderScript := `
+import json, sys
+
+cur_mode = "default"
+cur_approval = "ask"
+perm_approved = False
+
+def config_options():
+    return [
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": cur_mode,
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "acceptEdits", "name": "Accept Edits"},
+                {"value": "bypassPermissions", "name": "Bypass Permissions"},
+            ],
+        },
+        {
+            "id": "approval_policy",
+            "name": "Approval",
+            "category": "permissions",
+            "type": "select",
+            "currentValue": cur_approval,
+            "options": [
+                {"value": "ask", "name": "Ask"},
+                {"value": "yolo", "name": "YOLO"},
+            ],
+        },
+    ]
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}},
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"sessionId": "perm-s1", "configOptions": config_options()},
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "mode":
+            cur_mode = val
+        elif cid == "approval_policy":
+            cur_approval = val
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"configOptions": config_options()},
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        # Ask for permission; if bridge auto-approves, respond with APPROVED.
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": "perm-check-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "perm-s1",
+                "toolCall": {"toolCallId": "tc-1"},
+                "options": [{"optionId": "yes", "kind": "allow_once"}],
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        ans = json.loads(sys.stdin.readline())
+        outcome = (((ans.get("result") or {}).get("outcome") or {}).get("optionId")) or "none"
+        reply = f"PERM[{cur_mode}/{cur_approval}|outcome={outcome}]"
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "perm-s1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\n")
+        sys.stdout.flush()
+`
+	var launchedYolos []bool
+	origOverride := orchestratorAcpLaunchOverride
+	orchestratorAcpLaunchOverride = func(tool string, yolo bool, extraArgs []string, env map[string]string) (string, string, string, bool, error) {
+		launchedYolos = append(launchedYolos, yolo)
+		return "builtin:mock-" + tool, "Mock " + tool, "python3 -u -c " + shellQuote(mockProviderScript), true, nil
+	}
+	defer func() { orchestratorAcpLaunchOverride = origOverride }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	rootClient := newOrchestratorClient(socket, "orch-perm-inherit", "", "")
+
+	// 1. Create a parent native ACP window explicitly in YOLO mode.
+	parentOut := rootClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "parent-yolo",
+		"yolo": true
+	}`))
+	if parentOut.IsError {
+		t.Fatalf("create parent YOLO ACP window failed: %s", parentOut.Text)
+	}
+	var parentResp struct {
+		Window struct {
+			ID  string `json:"id"`
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	if err := json.Unmarshal([]byte(parentOut.Text), &parentResp); err != nil {
+		t.Fatalf("unmarshal parent: %v (%s)", err, parentOut.Text)
+	}
+	if parentResp.Window.Acp == nil || parentResp.Window.Acp.Mode != "bypassPermissions" {
+		t.Fatalf("parent YOLO window did not switch to bypassPermissions: %s", parentOut.Text)
+	}
+	parentStatus, err := acpBridgeStatusContext(ctx, parentResp.Window.Acp.BridgeID)
+	if err != nil || parentStatus.PermissionPolicy != acpPermissionPolicyYolo {
+		t.Fatalf("parent bridge PermissionPolicy = %q (err=%v), want yolo", parentStatus.PermissionPolicy, err)
+	}
+
+	// 2. Call create_window(kind="acp") from the YOLO parent omitting `yolo`:
+	//    child must inherit yolo=true, switch to bypassPermissions + approval_policy=yolo,
+	//    and auto-approve its permission request!
+	parentClient := newOrchestratorClient(socket, "orch-perm-inherit", parentResp.Window.ID, "")
+	parentClient.bridgeID = parentResp.Window.Acp.BridgeID
+
+	childOut := parentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "codex",
+		"name": "child-inherited-yolo",
+		"prompt": "test auto approve"
+	}`))
+	if childOut.IsError {
+		t.Fatalf("child create_window(kind=acp) failed: %s", childOut.Text)
+	}
+	var childResp struct {
+		Window struct {
+			ID  string `json:"id"`
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	if err := json.Unmarshal([]byte(childOut.Text), &childResp); err != nil {
+		t.Fatalf("unmarshal child: %v (%s)", err, childOut.Text)
+	}
+	if childResp.Window.Acp == nil || childResp.Window.Acp.Mode != "bypassPermissions" {
+		t.Fatalf("child did not inherit bypassPermissions: %s", childOut.Text)
+	}
+	if len(launchedYolos) < 2 || !launchedYolos[1] {
+		t.Fatalf("expected child ACP launch override to receive yolo=true, got %v", launchedYolos)
+	}
+	waitOut := parentClient.callTool(ctx, "wait_for_windows", json.RawMessage(fmt.Sprintf(`{"windows":[%q],"condition":"idle","timeout_seconds":5}`, childResp.Window.ID)))
+	if waitOut.IsError {
+		t.Fatalf("wait child failed: %s", waitOut.Text)
+	}
+	readOut := parentClient.callTool(ctx, "read_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"pattern":"PERM"}`, childResp.Window.ID)))
+	if readOut.IsError || !strings.Contains(readOut.Text, "PERM[bypassPermissions/yolo|outcome=yes]") {
+		t.Fatalf("expected inherited YOLO child to auto-approve in bypassPermissions/yolo, got %s", readOut.Text)
+	}
+
+	// 3. Explicit `yolo: false` from a YOLO parent overrides inheritance back to Ask.
+	childAskOut := parentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "child-explicit-ask",
+		"yolo": false
+	}`))
+	if childAskOut.IsError {
+		t.Fatalf("child yolo=false create_window failed: %s", childAskOut.Text)
+	}
+	var childAskResp struct {
+		Window struct {
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(childAskOut.Text), &childAskResp)
+	if childAskResp.Window.Acp == nil || childAskResp.Window.Acp.Mode != "default" {
+		t.Fatalf("explicit yolo=false child expected mode=default, got %s", childAskOut.Text)
+	}
+	childAskStatus, err := acpBridgeStatusContext(ctx, childAskResp.Window.Acp.BridgeID)
+	if err != nil || childAskStatus.PermissionPolicy != acpPermissionPolicyAsk {
+		t.Fatalf("explicit yolo=false child PermissionPolicy = %q (err=%v), want ask", childAskStatus.PermissionPolicy, err)
+	}
+
+	// 4. Parent with `autoAcceptEdits` passes `autoAcceptEdits` (mode=acceptEdits, no hostAutoApprove) to child.
+	askBridgeID := childAskResp.Window.Acp.BridgeID
+	// Configure askBridge to acceptEdits (via configure_window) so its effective policy is autoAcceptEdits.
+	cfgOut := rootClient.callTool(ctx, "configure_window", json.RawMessage(fmt.Sprintf(`{"window":"child-explicit-ask","mode":"acceptEdits"}`)))
+	if cfgOut.IsError {
+		t.Fatalf("configure_window acceptEdits failed: %s", cfgOut.Text)
+	}
+	editsParentClient := newOrchestratorClient(socket, "orch-perm-inherit", "", "")
+	editsParentClient.bridgeID = askBridgeID
+	editsChildOut := editsParentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "child-inherited-edits"
+	}`))
+	if editsChildOut.IsError {
+		t.Fatalf("edits child create_window failed: %s", editsChildOut.Text)
+	}
+	var editsChildResp struct {
+		Window struct {
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(editsChildOut.Text), &editsChildResp)
+	if editsChildResp.Window.Acp == nil || editsChildResp.Window.Acp.Mode != "acceptEdits" {
+		t.Fatalf("expected child to inherit acceptEdits mode, got %s", editsChildOut.Text)
+	}
+	editsStatus, err := acpBridgeStatusContext(ctx, editsChildResp.Window.Acp.BridgeID)
+	if err != nil || editsStatus.PermissionPolicy != acpPermissionPolicyAutoAcceptEdits {
+		t.Fatalf("edits child PermissionPolicy = %q (err=%v), want autoAcceptEdits", editsStatus.PermissionPolicy, err)
+	}
+
+	// 5. Terminal parent window launched with YOLO propagates yolo=true to child ACP window when `yolo` is omitted.
+	termYoloWin, err := server.createWindow(createWindowOptions{
+		name:      "claude-yolo-term",
+		agentTool: "claude",
+		agentYolo: true,
+		args:      []string{"/bin/sh", "-c", "sleep 30"},
+	})
+	if err != nil {
+		t.Fatalf("createWindow termYoloWin: %v", err)
+	}
+	termParentClient := newOrchestratorClient(socket, "orch-perm-inherit", termYoloWin.id, termYoloWin.envToken)
+	termChildOut := termParentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "codex",
+		"name": "child-from-term-yolo"
+	}`))
+	if termChildOut.IsError {
+		t.Fatalf("child from terminal YOLO window failed: %s", termChildOut.Text)
+	}
+	var termChildResp struct {
+		Window struct {
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(termChildOut.Text), &termChildResp)
+	if termChildResp.Window.Acp == nil || termChildResp.Window.Acp.Mode != "bypassPermissions" {
+		t.Fatalf("child from terminal YOLO window did not inherit bypassPermissions: %s", termChildOut.Text)
+	}
+}
+
+func TestOrchestratorReadOnlyPermissionLimit(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 required for mock ACP provider")
+	}
+	t.Setenv("SHELL", "/bin/sh")
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	server, socket := startOrchestratorTestServer(t, "orch-ro-perm")
+
+	mockProviderScript := `
+import json, sys
+
+mode = "default"
+approval = "ask"
+
+def write(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+def config_options():
+    return [
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": mode,
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "plan", "name": "Plan"},
+                {"value": "acceptEdits", "name": "Accept Edits"},
+                {"value": "bypassPermissions", "name": "Bypass Permissions"},
+            ],
+        },
+        {
+            "id": "approval_policy",
+            "name": "Approval",
+            "category": "permissions",
+            "type": "select",
+            "currentValue": approval,
+            "options": [
+                {"value": "ask", "name": "Ask"},
+                {"value": "yolo", "name": "YOLO"},
+            ],
+        },
+    ]
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        write({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        write({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-ro-1", "configOptions": config_options()}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "mode":
+            mode = val
+        elif cid == "approval_policy":
+            approval = val
+        write({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": config_options()}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "sess-ro-1")
+        # Request one read permission and one edit permission, reporting both outcomes.
+        write({
+            "jsonrpc": "2.0",
+            "id": "perm-read",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": sid,
+                "toolCall": {"toolCallId": "tc-r", "kind": "read", "title": "Read file"},
+                "options": [
+                    {"optionId": "yes", "kind": "allow_once"},
+                    {"optionId": "no", "kind": "reject_once"},
+                ],
+            },
+        })
+        write({
+            "jsonrpc": "2.0",
+            "id": "perm-edit",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": sid,
+                "toolCall": {"toolCallId": "tc-w", "kind": "edit", "title": "Edit file"},
+                "options": [
+                    {"optionId": "yes", "kind": "allow_once"},
+                    {"optionId": "no", "kind": "reject_once"},
+                ],
+            },
+        })
+        answers = {}
+        for reply_raw in sys.stdin:
+            reply_raw = reply_raw.strip()
+            if not reply_raw:
+                continue
+            reply = json.loads(reply_raw)
+            rid = reply.get("id")
+            if rid in ("perm-read", "perm-edit"):
+                outcome = ((reply.get("result") or {}).get("outcome") or {})
+                answers[rid] = outcome.get("optionId") or outcome.get("outcome") or ""
+                if len(answers) == 2:
+                    break
+        write({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"RO[{mode}/{approval}|read={answers.get('perm-read')}|edit={answers.get('perm-edit')}]"},
+                },
+            },
+        })
+        write({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+`
+	var launchedYolos []bool
+	origOverride := orchestratorAcpLaunchOverride
+	orchestratorAcpLaunchOverride = func(tool string, yolo bool, extraArgs []string, env map[string]string) (string, string, string, bool, error) {
+		launchedYolos = append(launchedYolos, yolo)
+		return "builtin:mock-" + tool, "Mock " + tool, "python3 -u -c " + shellQuote(mockProviderScript), true, nil
+	}
+	defer func() { orchestratorAcpLaunchOverride = origOverride }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	rootClient := newOrchestratorClient(socket, "orch-ro-perm", "", "")
+
+	// 1. Start a YOLO parent ACP window.
+	parentOut := rootClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "parent-yolo-ro-test",
+		"yolo": true
+	}`))
+	if parentOut.IsError {
+		t.Fatalf("create parent YOLO window failed: %s", parentOut.Text)
+	}
+	var parentResp struct {
+		Window struct {
+			ID  string `json:"id"`
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	if err := json.Unmarshal([]byte(parentOut.Text), &parentResp); err != nil {
+		t.Fatalf("unmarshal parent: %v", err)
+	}
+	parentClient := newOrchestratorClient(socket, "orch-ro-perm", parentResp.Window.ID, "")
+	parentClient.bridgeID = parentResp.Window.Acp.BridgeID
+
+	// 2. Conflicting read_only + yolo is rejected.
+	if out := parentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp", "agent": "claude", "read_only": true, "yolo": true
+	}`)); !out.IsError || !strings.Contains(out.Text, "cannot combine") {
+		t.Fatalf("expected conflict error, got %s (err=%v)", out.Text, out.IsError)
+	}
+
+	// 3. YOLO parent creates a read_only: true child ACP window.
+	roOut := parentClient.callTool(ctx, "create_window", json.RawMessage(`{
+		"kind": "acp",
+		"agent": "claude",
+		"name": "child-readonly",
+		"read_only": true,
+		"prompt": "check perms"
+	}`))
+	if roOut.IsError {
+		t.Fatalf("create read_only ACP window failed: %s", roOut.Text)
+	}
+	var roResp struct {
+		Window struct {
+			ID  string `json:"id"`
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	if err := json.Unmarshal([]byte(roOut.Text), &roResp); err != nil {
+		t.Fatalf("unmarshal ro child: %v", err)
+	}
+	if roResp.Window.Acp == nil || roResp.Window.Acp.Mode != "plan" {
+		t.Fatalf("read_only ACP window expected mode=plan, got %s", roOut.Text)
+	}
+	if len(launchedYolos) < 2 || launchedYolos[1] {
+		t.Fatalf("read_only child launch must pass yolo=false, got %v", launchedYolos)
+	}
+	roStatus, err := acpBridgeStatusContext(ctx, roResp.Window.Acp.BridgeID)
+	if err != nil || roStatus.PermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("read_only bridge PermissionPolicy = %q (err=%v), want readOnly", roStatus.PermissionPolicy, err)
+	}
+
+	// Wait for turn and confirm read was auto-approved (under YOLO parent) while edit was auto-denied.
+	if waitOut := parentClient.callTool(ctx, "wait_for_windows", json.RawMessage(fmt.Sprintf(`{"windows":[%q],"condition":"idle","timeout_seconds":5}`, roResp.Window.ID))); waitOut.IsError {
+		t.Fatalf("wait ro child failed: %s", waitOut.Text)
+	}
+	readOut := parentClient.callTool(ctx, "read_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"pattern":"RO\\["}`, roResp.Window.ID)))
+	if readOut.IsError || !strings.Contains(readOut.Text, "RO[plan/ask|read=yes|edit=no]") {
+		t.Fatalf("expected RO[plan/ask|read=yes|edit=no], got %s", readOut.Text)
+	}
+
+	// 4. configure_window refuses to escalate the readOnly window out of plan/read-only.
+	if cfgOut := rootClient.callTool(ctx, "configure_window", json.RawMessage(fmt.Sprintf(`{"window":%q,"mode":"bypassPermissions"}`, roResp.Window.ID))); !cfgOut.IsError || !strings.Contains(cfgOut.Text, "exceeds this window's permission policy") {
+		t.Fatalf("expected configure_window escalation rejection, got %s (err=%v)", cfgOut.Text, cfgOut.IsError)
+	}
+
+	// 5. A readOnly caller inherits readOnly into grandchildren and cannot escalate or open raw shells.
+	roClient := newOrchestratorClient(socket, "orch-ro-perm", roResp.Window.ID, "")
+	roClient.bridgeID = roResp.Window.Acp.BridgeID
+	if out := roClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"acp","agent":"claude","yolo":true}`)); !out.IsError || !strings.Contains(out.Text, "cannot enable `yolo`") {
+		t.Fatalf("expected readOnly caller yolo rejection, got %s", out.Text)
+	}
+	if out := roClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"acp","agent":"claude","read_only":false}`)); !out.IsError || !strings.Contains(out.Text, "cannot disable `read_only`") {
+		t.Fatalf("expected readOnly caller read_only:false rejection, got %s", out.Text)
+	}
+	if out := roClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"terminal","command":"echo hi"}`)); !out.IsError || !strings.Contains(out.Text, "read-only session") {
+		t.Fatalf("expected readOnly caller shell rejection, got %s", out.Text)
+	}
+	grandchildOut := roClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"acp","agent":"claude","name":"grandchild-ro"}`))
+	if grandchildOut.IsError {
+		t.Fatalf("grandchild create_window failed: %s", grandchildOut.Text)
+	}
+	var gcResp struct {
+		Window struct {
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(grandchildOut.Text), &gcResp)
+	if gcResp.Window.Acp == nil || gcResp.Window.Acp.Mode != "plan" {
+		t.Fatalf("grandchild did not inherit plan mode: %s", grandchildOut.Text)
+	}
+	gcStatus, err := acpBridgeStatusContext(ctx, gcResp.Window.Acp.BridgeID)
+	if err != nil || gcStatus.PermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("grandchild PermissionPolicy = %q (err=%v), want readOnly", gcStatus.PermissionPolicy, err)
+	}
+
+	// 6. Terminal launch builder injects --permission-mode plan / --sandbox read-only and rejects conflicts.
+	origLookPath := orchestratorLookPath
+	orchestratorLookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+	defer func() { orchestratorLookPath = origLookPath }()
+	claudeCmd, _, _, _, err := buildOrchestratorAgentLaunchWithReadOnly("claude", nil, false, true, "", false, nil)
+	if err != nil || !strings.Contains(claudeCmd, "'--permission-mode' 'plan'") {
+		t.Fatalf("claude read_only cmd = %q (err=%v), want '--permission-mode' 'plan'", claudeCmd, err)
+	}
+	codexCmd, _, _, _, err := buildOrchestratorAgentLaunchWithReadOnly("codex", nil, false, true, "", false, nil)
+	if err != nil || !strings.Contains(codexCmd, "'--sandbox' 'read-only'") {
+		t.Fatalf("codex read_only cmd = %q (err=%v), want '--sandbox' 'read-only'", codexCmd, err)
+	}
+	if _, _, _, _, err := buildOrchestratorAgentLaunchWithReadOnly("codex", []string{"--sandbox", "workspace-write"}, false, true, "", false, nil); err == nil {
+		t.Fatal("expected conflict error for codex --sandbox workspace-write with read_only=true")
+	}
+
+	// 7. Terminal window launched with agentReadOnly propagates readOnly to child ACP window.
+	termROWin, err := server.createWindow(createWindowOptions{
+		name:          "claude-ro-term",
+		agentTool:     "claude",
+		agentReadOnly: true,
+		args:          []string{"/bin/sh", "-c", "sleep 30"},
+	})
+	if err != nil {
+		t.Fatalf("createWindow termROWin: %v", err)
+	}
+	termROClient := newOrchestratorClient(socket, "orch-ro-perm", termROWin.id, termROWin.envToken)
+	termROChild := termROClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"acp","agent":"claude","name":"child-from-term-ro"}`))
+	if termROChild.IsError {
+		t.Fatalf("child from terminal RO window failed: %s", termROChild.Text)
+	}
+	var termROChildResp struct {
+		Window struct {
+			Acp *struct {
+				BridgeID string `json:"bridgeId"`
+				Mode     string `json:"mode"`
+			} `json:"acp"`
+		} `json:"window"`
+	}
+	_ = json.Unmarshal([]byte(termROChild.Text), &termROChildResp)
+	if termROChildResp.Window.Acp == nil || termROChildResp.Window.Acp.Mode != "plan" {
+		t.Fatalf("child from terminal RO window expected plan mode: %s", termROChild.Text)
+	}
+	termROStatus, err := acpBridgeStatusContext(ctx, termROChildResp.Window.Acp.BridgeID)
+	if err != nil || termROStatus.PermissionPolicy != acpPermissionPolicyReadOnly {
+		t.Fatalf("child from terminal RO window PermissionPolicy = %q (err=%v), want readOnly", termROStatus.PermissionPolicy, err)
+	}
+
+	// 8. Unknown or evicted ACP session scope fails closed instead of falling
+	//    back to the bridge's active YOLO session or Ask.
+	evictedScopeClient := newOrchestratorClient(socket, "orch-ro-perm", "", "")
+	evictedScopeClient.bridgeID = parentResp.Window.Acp.BridgeID
+	evictedScopeClient.sessionScope = "evicted-or-unknown-scope-token"
+	if out := evictedScopeClient.callTool(ctx, "create_window", json.RawMessage(`{"kind":"acp","agent":"claude","name":"should-fail-closed"}`)); !out.IsError || !strings.Contains(out.Text, "unknown or unbound ACP session scope") {
+		t.Fatalf("expected invalid sessionScope to fail closed on create_window, got %q (err=%v)", out.Text, out.IsError)
+	}
+}
+
+func TestOrchestratorMcpSetWorktree(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	setTestHomeDir(t, t.TempDir())
+	baseDir := t.TempDir()
+	repoDir := filepath.Join(baseDir, "repo")
+	wtA := filepath.Join(baseDir, "wt-a")
+	wtB := filepath.Join(baseDir, "wt-b")
+	for _, dir := range []string{repoDir, wtA, wtB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	server, sock := startOrchestratorTestServer(t, "orch-worktree")
+	if err := server.setOrchestratorMcpEnabled(true); err != nil {
+		t.Fatalf("enable orchestrator: %v", err)
+	}
+	initial, err := server.createWindow(createWindowOptions{
+		name: "primary",
+		cwd:  repoDir,
+		args: []string{"/bin/sh"},
+	})
+	if err != nil {
+		t.Fatalf("create initial window: %v", err)
+	}
+	other, err := server.createWindow(createWindowOptions{
+		name:                   "worker",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create second window: %v", err)
+	}
+
+	// Open a control watcher to verify live window_updated broadcasts and
+	// query_active_context responses.
+	watchConn, _, watchDec, _, err := dialControlClient("orch-worktree")
+	if err != nil {
+		t.Fatalf("dialControlClient: %v", err)
+	}
+	defer watchConn.Close()
+
+	// Drain initial window_list frame on the watch connection.
+	_ = watchConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var initialList controlResponse
+	if err := watchDec.Decode(&initialList); err != nil {
+		t.Fatalf("read initial window_list: %v", err)
+	}
+	if initialList.Type != "window_list" {
+		t.Fatalf("expected initial window_list, got %+v", initialList)
+	}
+	prevStateRev := initialList.StateRevision
+
+	readWindowUpdated := func(wantID, wantPath string) {
+		t.Helper()
+		_ = watchConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			var frame controlResponse
+			if err := watchDec.Decode(&frame); err != nil {
+				t.Fatalf("waiting for window_updated (%s -> %q): %v", wantID, wantPath, err)
+			}
+			if frame.Type != "window_updated" || frame.Window == nil || frame.Window.ID != wantID {
+				continue
+			}
+			// Initial process metadata refreshes can arrive before the
+			// set_worktree broadcast; keep reading until the target update lands.
+			if frame.Window.WorktreePath != wantPath {
+				if frame.StateRevision > prevStateRev {
+					prevStateRev = frame.StateRevision
+				}
+				continue
+			}
+			if frame.Window.CurrentPath != repoDir {
+				t.Fatalf("window_updated currentPath = %q, want %q", frame.Window.CurrentPath, repoDir)
+			}
+			if frame.StateRevision <= prevStateRev {
+				t.Fatalf("window_updated stateRevision = %d, want > %d", frame.StateRevision, prevStateRev)
+			}
+			prevStateRev = frame.StateRevision
+			return
+		}
+	}
+
+	client := newOrchestratorClient(sock, "orch-worktree", initial.id, initial.envToken)
+	ctx := context.Background()
+
+	// 1. Set worktree on caller's own window using a path relative to window cwd.
+	setRes := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"path": filepath.Join("..", "wt-a"),
+	})
+	if setRes["worktreePath"] != wtA {
+		t.Fatalf("set_worktree worktreePath = %v, want %q", setRes["worktreePath"], wtA)
+	}
+	winObj := setRes["window"].(map[string]any)
+	if winObj["id"] != initial.id || winObj["worktreePath"] != wtA || winObj["cwd"] != repoDir {
+		t.Fatalf("unexpected set_worktree window payload: %+v", winObj)
+	}
+	readWindowUpdated(initial.id, wtA)
+
+	// 2. query_active_context reports both currentPath and worktreePath.
+	ctxResp := sendControlRequestAndWait(t, sock, controlMessage{
+		ID:   "ctx-1",
+		Type: "query_active_context",
+	})
+	if ctxResp.CurrentPath != repoDir || ctxResp.WorktreePath != wtA {
+		t.Fatalf("active_context = (currentPath=%q, worktreePath=%q), want (%q, %q)",
+			ctxResp.CurrentPath, ctxResp.WorktreePath, repoDir, wtA)
+	}
+
+	// 3. list_windows and read_window include worktreePath.
+	listed := callOrchestratorToolJSON(t, client, "list_windows", map[string]any{})
+	var foundInitial bool
+	for _, raw := range listed["windows"].([]any) {
+		entry := raw.(map[string]any)
+		if entry["id"] == initial.id {
+			foundInitial = true
+			if entry["worktreePath"] != wtA || entry["cwd"] != repoDir {
+				t.Fatalf("list_windows entry = %+v, want worktreePath=%q cwd=%q", entry, wtA, repoDir)
+			}
+		}
+	}
+	if !foundInitial {
+		t.Fatalf("initial window %q not found in list_windows", initial.id)
+	}
+	readOut := callOrchestratorToolJSON(t, client, "read_window", map[string]any{"window": "self"})
+	if readOut["window"].(map[string]any)["worktreePath"] != wtA {
+		t.Fatalf("read_window missing worktreePath: %+v", readOut["window"])
+	}
+
+	// 4. Target a sibling window explicitly with an absolute path.
+	setOther := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"window": other.id,
+		"path":   wtB,
+	})
+	if setOther["worktreePath"] != wtB {
+		t.Fatalf("set_worktree on sibling = %v, want %q", setOther["worktreePath"], wtB)
+	}
+	readWindowUpdated(other.id, wtB)
+
+	// 5. Restore and recovery snapshots preserve worktreePaths.
+	server.mu.Lock()
+	restoredState := server.restoreWindowStateLocked(initial)
+	snaps := server.snapshotsLocked()
+	recov := windowRecovery{Windows: server.recoveryWindowsLocked()}
+	server.mu.Unlock()
+	if restoredState.WorktreePath != wtA || !slices.Equal(restoredState.WorktreePaths, []string{wtA}) {
+		t.Fatalf("restoreWindowStateLocked worktrees = (%q, %v), want %q", restoredState.WorktreePath, restoredState.WorktreePaths, wtA)
+	}
+	fromSnaps := restoreFromWindowSnapshots(snaps)
+	if len(fromSnaps.Windows) < 2 || fromSnaps.Windows[0].WorktreePath != wtA || fromSnaps.Windows[1].WorktreePath != wtB {
+		t.Fatalf("restoreFromWindowSnapshots did not preserve worktreePath: %+v", fromSnaps.Windows)
+	}
+	recovRestore := recov.restore()
+	if len(recovRestore.Windows) < 2 || recovRestore.Windows[0].WorktreePath != wtA || recovRestore.Windows[1].WorktreePath != wtB {
+		t.Fatalf("windowRecovery.restore did not preserve worktreePath: %+v", recovRestore.Windows)
+	}
+	opts := createWindowOptionsForRestore(restoredState, false)
+	if !slices.Equal(opts.worktreePaths, []string{wtA}) {
+		t.Fatalf("createWindowOptionsForRestore worktreePaths = %v, want [%q]", opts.worktreePaths, wtA)
+	}
+
+	// 5b. Multiple worktrees on one window: add promotes newest to primary,
+	// remove drops one (even if already deleted on disk), replace swaps list.
+	wtC := filepath.Join(baseDir, "wt-c")
+	if err := os.MkdirAll(wtC, 0o755); err != nil {
+		t.Fatalf("mkdir wtC: %v", err)
+	}
+	addSecond := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"path": wtC,
+	})
+	if addSecond["worktreePath"] != wtC {
+		t.Fatalf("add second worktreePath = %v, want %q", addSecond["worktreePath"], wtC)
+	}
+	gotPaths := addSecond["worktreePaths"].([]any)
+	if len(gotPaths) != 2 || gotPaths[0] != wtC || gotPaths[1] != wtA {
+		t.Fatalf("add second worktreePaths = %v, want [%q, %q]", gotPaths, wtC, wtA)
+	}
+	readWindowUpdated(initial.id, wtC)
+
+	ctxMulti := sendControlRequestAndWait(t, sock, controlMessage{
+		ID:   "ctx-multi",
+		Type: "query_active_context",
+	})
+	if ctxMulti.WorktreePath != wtC || !slices.Equal(ctxMulti.WorktreePaths, []string{wtC, wtA}) {
+		t.Fatalf("active_context multi = (%q, %v), want (%q, [%q %q])",
+			ctxMulti.WorktreePath, ctxMulti.WorktreePaths, wtC, wtC, wtA)
+	}
+
+	// Remove wtC even after removing it from disk; wtA becomes primary again.
+	if err := os.Remove(wtC); err != nil {
+		t.Fatalf("remove wtC: %v", err)
+	}
+	removed := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"path":   wtC,
+		"action": "remove",
+	})
+	if removed["worktreePath"] != wtA {
+		t.Fatalf("after remove worktreePath = %v, want %q", removed["worktreePath"], wtA)
+	}
+	readWindowUpdated(initial.id, wtA)
+
+	// Replace swaps the list to [wtB].
+	replaced := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"path":   wtB,
+		"action": "replace",
+	})
+	if replaced["worktreePath"] != wtB {
+		t.Fatalf("after replace worktreePath = %v, want %q", replaced["worktreePath"], wtB)
+	}
+	if rp := replaced["worktreePaths"].([]any); len(rp) != 1 || rp[0] != wtB {
+		t.Fatalf("after replace worktreePaths = %v, want [%q]", rp, wtB)
+	}
+	readWindowUpdated(initial.id, wtB)
+
+	// 6. Clear via clear: true.
+	cleared := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"clear": true,
+	})
+	if cleared["worktreePath"] != "" {
+		t.Fatalf("expected empty worktreePath after clear: true, got %+v", cleared)
+	}
+	readWindowUpdated(initial.id, "")
+
+	ctxAfterClear := sendControlRequestAndWait(t, sock, controlMessage{
+		ID:   "ctx-2",
+		Type: "query_active_context",
+	})
+	if ctxAfterClear.WorktreePath != "" || ctxAfterClear.CurrentPath != repoDir {
+		t.Fatalf("active_context after clear = (currentPath=%q, worktreePath=%q), want (%q, \"\")",
+			ctxAfterClear.CurrentPath, ctxAfterClear.WorktreePath, repoDir)
+	}
+
+	// 7. Clear sibling via path: "".
+	clearedSibling := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"window": other.id,
+		"path":   "",
+	})
+	if clearedSibling["worktreePath"] != "" {
+		t.Fatalf("expected empty worktreePath after path=\"\", got %+v", clearedSibling)
+	}
+	readWindowUpdated(other.id, "")
+
+	// 8. Validation errors.
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"missing_args", `{}`},
+		{"both_path_and_clear", fmt.Sprintf(`{"path":%q,"clear":true}`, wtA)},
+		{"nonexistent_dir", fmt.Sprintf(`{"path":%q}`, filepath.Join(baseDir, "does-not-exist"))},
+	} {
+		out := client.callTool(ctx, "set_worktree", json.RawMessage(tc.args))
+		if !out.IsError {
+			t.Fatalf("%s: expected error, got %s", tc.name, out.Text)
+		}
+	}
+}
+
+func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	setTestHomeDir(t, t.TempDir())
+
+	baseDir := t.TempDir()
+	repoDir := filepath.Join(baseDir, "repo")
+	wtA := filepath.Join(baseDir, "wt-a")
+	wtB := filepath.Join(baseDir, "wt-b")
+	for _, dir := range []string{repoDir, wtA, wtB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	server, sock := startOrchestratorTestServer(t, "orch-wt-resume")
+	if err := server.setOrchestratorMcpEnabled(true); err != nil {
+		t.Fatalf("enable orchestrator: %v", err)
+	}
+
+	// 1. Agent calls set_worktree BEFORE its terminal session ID binds.
+	win1, err := server.createWindow(createWindowOptions{
+		name:               "claude",
+		cwd:                repoDir,
+		args:               []string{"/bin/sh"},
+		agentTool:          "claude",
+		agentToolConfirmed: true,
+	})
+	if err != nil {
+		t.Fatalf("create win1: %v", err)
+	}
+	client1 := newOrchestratorClient(sock, "orch-wt-resume", win1.id, win1.envToken)
+	callOrchestratorToolJSON(t, client1, "set_worktree", map[string]any{"path": wtA})
+
+	// Simulate the agent binding session ID "sess-alpha" afterwards.
+	server.mu.Lock()
+	win1.agentSessionID = "sess-alpha"
+	win1.agentSessionIdentityExact = true
+	server.mu.Unlock()
+	server.syncWindowSessionWorktree(win1.id)
+
+	// 2. Resuming "sess-alpha" in a brand-new terminal window hydrates wtA immediately.
+	resumedTerm, err := server.createWindow(createWindowOptions{
+		name:                      "claude-resumed",
+		cwd:                       repoDir,
+		args:                      []string{"/bin/sh"},
+		agentTool:                 "claude",
+		agentToolConfirmed:        true,
+		agentSessionID:            "sess-alpha",
+		agentSessionIdentityExact: true,
+		activateOnlyIfNoActive:    true,
+	})
+	if err != nil {
+		t.Fatalf("create resumedTerm: %v", err)
+	}
+	server.mu.Lock()
+	gotTermWT := primaryWorktreePath(resumedTerm.worktreePaths)
+	server.mu.Unlock()
+	if gotTermWT != wtA {
+		t.Fatalf("resumed terminal worktreePath = %q, want %q", gotTermWT, wtA)
+	}
+
+	// 3. Resuming "sess-alpha" in a native ACP window hydrates wtA via setNativeAcpSessionID.
+	acpWin, err := server.createWindow(createWindowOptions{
+		name:                   "Claude chat",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		nativeAcpBridgeID:      "bridge-wt-1",
+		nativeAcpProviderID:    "claude-agent-acp",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create acpWin: %v", err)
+	}
+	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-alpha")
+	server.mu.Lock()
+	gotAcpWT := primaryWorktreePath(acpWin.worktreePaths)
+	server.mu.Unlock()
+	if gotAcpWT != wtA {
+		t.Fatalf("resumed native ACP worktreePath = %q, want %q", gotAcpWT, wtA)
+	}
+
+	// 4. Switching the native ACP window to another session with no worktree clears
+	// the window's worktree without erasing sess-alpha's persisted record.
+	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-beta")
+	server.mu.Lock()
+	gotBetaWT := primaryWorktreePath(acpWin.worktreePaths)
+	server.mu.Unlock()
+	if gotBetaWT != "" {
+		t.Fatalf("switched native ACP worktreePath = %q, want empty", gotBetaWT)
+	}
+
+	// Setting wtB and wtA on sess-beta persists both worktrees in recency order.
+	acpClient := newOrchestratorClient(sock, "orch-wt-resume", acpWin.id, "")
+	acpClient.bridgeID = "bridge-wt-1"
+	callOrchestratorToolJSON(t, acpClient, "set_worktree", map[string]any{"path": wtA})
+	callOrchestratorToolJSON(t, acpClient, "set_worktree", map[string]any{"path": wtB})
+
+	// Switching back to sess-alpha restores [wtA]; switching to sess-beta restores [wtB, wtA].
+	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-alpha")
+	server.mu.Lock()
+	gotBackAlpha := slices.Clone(acpWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotBackAlpha, []string{wtA}) {
+		t.Fatalf("switched back to sess-alpha: worktreePaths = %v, want [%q]", gotBackAlpha, wtA)
+	}
+	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-beta")
+	server.mu.Lock()
+	gotBackBeta := slices.Clone(acpWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotBackBeta, []string{wtB, wtA}) {
+		t.Fatalf("switched back to sess-beta: worktreePaths = %v, want [%q, %q]", gotBackBeta, wtB, wtA)
+	}
+
+	// 5. Clearing sess-beta via set_worktree(clear: true) prevents resurrection on next resume.
+	callOrchestratorToolJSON(t, acpClient, "set_worktree", map[string]any{"clear": true})
+	resumedBeta, err := server.createWindow(createWindowOptions{
+		name:                      "claude-beta",
+		cwd:                       repoDir,
+		args:                      []string{"/bin/sh"},
+		agentTool:                 "claude",
+		agentToolConfirmed:        true,
+		agentSessionID:            "sess-beta",
+		agentSessionIdentityExact: true,
+		activateOnlyIfNoActive:    true,
+	})
+	if err != nil {
+		t.Fatalf("create resumedBeta: %v", err)
+	}
+	server.mu.Lock()
+	gotResumedBeta := primaryWorktreePath(resumedBeta.worktreePaths)
+	server.mu.Unlock()
+	if gotResumedBeta != "" {
+		t.Fatalf("resumed cleared session worktreePath = %q, want empty", gotResumedBeta)
+	}
+
+	// 6. Pre-bind worktree additions on a new session seed the store once the
+	// session ID binds (both terminal and native ACP).
+	wtRoot := filepath.Dir(wtA)
+	wtC := filepath.Join(wtRoot, "wt-gamma-c")
+	wtD := filepath.Join(wtRoot, "wt-gamma-d")
+	for _, dir := range []string{wtC, wtD} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	deltaKey, _ := makeSessionMetadataKey("claude", "sess-delta")
+	deltaWin, err := server.createWindow(createWindowOptions{
+		name:                   "claude-delta",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create deltaWin: %v", err)
+	}
+	deltaClient := newOrchestratorClient(sock, "orch-wt-resume", deltaWin.id, deltaWin.envToken)
+	callOrchestratorToolJSON(t, deltaClient, "set_worktree", map[string]any{"action": "add", "path": wtB})
+	callOrchestratorToolJSON(t, deltaClient, "set_worktree", map[string]any{"action": "add", "path": wtC})
+
+	server.mu.Lock()
+	deltaWin.agentSessionID = "sess-delta"
+	deltaWin.agentSessionIdentityExact = true
+	server.mu.Unlock()
+	server.syncWindowSessionWorktree(deltaWin.id)
+
+	wantDelta := []string{wtC, wtB}
+	server.mu.Lock()
+	gotDelta := slices.Clone(deltaWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotDelta, wantDelta) {
+		t.Fatalf("bound terminal worktreePaths = %v, want %v", gotDelta, wantDelta)
+	}
+	if persisted := lookupSessionWorktrees(deltaKey); !slices.Equal(persisted, wantDelta) {
+		t.Fatalf("persisted delta worktreePaths = %v, want %v", persisted, wantDelta)
+	}
+
+	// 7. Incremental set_worktree immediately after an OSC session switch
+	// (before async syncWindowSessionWorktree runs) hydrates the new session
+	// instead of mutating the previous session's paths.
+	epsKey, _ := makeSessionMetadataKey("claude", "sess-epsilon")
+	if err := saveSessionWorktrees(epsKey, []string{wtB, wtC}); err != nil {
+		t.Fatalf("seed sess-epsilon: %v", err)
+	}
+	// deltaWin currently holds worktreeOwnerKey=sess-delta; switch
+	// agentSessionID directly to sess-epsilon without running sync yet.
+	server.mu.Lock()
+	deltaWin.worktreePaths = []string{wtA}
+	deltaWin.agentSessionID = "sess-epsilon"
+	deltaWin.agentSessionIdentityExact = true
+	server.mu.Unlock()
+
+	callOrchestratorToolJSON(t, deltaClient, "set_worktree", map[string]any{"action": "add", "path": wtD})
+	wantEps := []string{wtD, wtB, wtC}
+	server.mu.Lock()
+	gotEps := slices.Clone(deltaWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotEps, wantEps) {
+		t.Fatalf("post-switch incremental add = %v, want %v (must not leak wtA or drop wtB/wtC)", gotEps, wantEps)
+	}
+	if persisted := lookupSessionWorktrees(epsKey); !slices.Equal(persisted, wantEps) {
+		t.Fatalf("persisted post-switch worktrees = %v, want %v", persisted, wantEps)
+	}
+
+	// 8. Incremental updates preserve temporarily unmounted worktrees in
+	// persisted metadata while filtering them from live window metadata.
+	unmountedDir := filepath.Join(wtRoot, "wt-unmounted")
+	unmountedKey, _ := makeSessionMetadataKey("claude", "sess-unmounted")
+	if err := saveSessionWorktrees(unmountedKey, []string{unmountedDir, wtB}); err != nil {
+		t.Fatalf("seed sess-unmounted: %v", err)
+	}
+	unmountedWin, err := server.createWindow(createWindowOptions{
+		name:                   "claude-unmounted",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		agentSessionID:         "sess-unmounted",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create unmountedWin: %v", err)
+	}
+	unmountedClient := newOrchestratorClient(sock, "orch-wt-resume", unmountedWin.id, unmountedWin.envToken)
+	callOrchestratorToolJSON(t, unmountedClient, "set_worktree", map[string]any{"action": "remove", "path": wtD})
+	server.mu.Lock()
+	gotUnmountedLive := slices.Clone(unmountedWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotUnmountedLive, []string{wtB}) {
+		t.Fatalf("live unmounted window paths = %v, want [%s]", gotUnmountedLive, wtB)
+	}
+	if persisted := lookupSessionWorktrees(unmountedKey); !slices.Equal(persisted, []string{unmountedDir, wtB}) {
+		t.Fatalf("no-op remove dropped unmounted dir: %v", persisted)
+	}
+	callOrchestratorToolJSON(t, unmountedClient, "set_worktree", map[string]any{"action": "add", "path": wtC})
+	server.mu.Lock()
+	gotUnmountedLive = slices.Clone(unmountedWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotUnmountedLive, []string{wtC, wtB}) {
+		t.Fatalf("live window paths after add = %v, want [%s %s]", gotUnmountedLive, wtC, wtB)
+	}
+	if persisted := lookupSessionWorktrees(unmountedKey); !slices.Equal(persisted, []string{wtC, unmountedDir, wtB}) {
+		t.Fatalf("direct incremental add dropped unmounted dir: %v", persisted)
+	}
+
+	// 9. Forked ACP session calling set_worktree with its own sessionScope
+	// updates only its own persisted metadata without mutating the bridge
+	// window currently displaying a different session.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	bridge, err := startAcpBridgeInProcess(ctx, "builtin:claude-agent-acp", "Claude Code", "cat", repoDir, nil)
+	if err != nil {
+		t.Fatalf("startAcpBridgeInProcess: %v", err)
+	}
+	t.Cleanup(func() { bridge.stop() })
+	forkedWin, err := server.createWindow(createWindowOptions{
+		name:                   "acp-forked",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		nativeAcpBridgeID:      bridge.id,
+		nativeAcpProviderID:    "builtin:claude-agent-acp",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create forkedWin: %v", err)
+	}
+	bridge.setOrchestratorContext("orch-wt-resume", sock, forkedWin.id)
+	parentScope := bridge.registerOrchestratorScope("req-parent", "sess-parent")
+	forkScope := bridge.registerOrchestratorScope("req-fork", "sess-fork")
+	parentKey, _ := makeSessionMetadataKey("builtin:claude-agent-acp", "sess-parent")
+	forkKey, _ := makeSessionMetadataKey("builtin:claude-agent-acp", "sess-fork")
+	if err := saveSessionWorktrees(parentKey, []string{wtA}); err != nil {
+		t.Fatalf("seed parentKey: %v", err)
+	}
+	if err := saveSessionWorktrees(forkKey, []string{wtB}); err != nil {
+		t.Fatalf("seed forkKey: %v", err)
+	}
+	server.setNativeAcpSessionID(forkedWin.id, bridge.id, "sess-fork", false)
+
+	parentClient := newOrchestratorClient(sock, "orch-wt-resume", forkedWin.id, forkedWin.envToken)
+	parentClient.bridgeID = bridge.id
+	parentClient.sessionScope = parentScope
+	forkClient := newOrchestratorClient(sock, "orch-wt-resume", forkedWin.id, forkedWin.envToken)
+	forkClient.bridgeID = bridge.id
+	forkClient.sessionScope = forkScope
+
+	parentResp := callOrchestratorToolJSON(t, parentClient, "set_worktree", map[string]any{"action": "add", "path": wtC})
+	if got := parentResp["worktreePath"]; got != wtC {
+		t.Fatalf("parent scoped set_worktree returned worktreePath=%v, want %q", got, wtC)
+	}
+	server.mu.Lock()
+	gotForkWin := slices.Clone(forkedWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotForkWin, []string{wtB}) {
+		t.Fatalf("parent set_worktree mutated displayed fork window: got %v, want [%s]", gotForkWin, wtB)
+	}
+	if persisted := lookupSessionWorktrees(parentKey); !slices.Equal(persisted, []string{wtC, wtA}) {
+		t.Fatalf("parent persisted worktrees = %v, want [%s %s]", persisted, wtC, wtA)
+	}
+	if persisted := lookupSessionWorktrees(forkKey); !slices.Equal(persisted, []string{wtB}) {
+		t.Fatalf("fork persisted worktrees mutated by parent = %v, want [%s]", persisted, wtB)
+	}
+
+	callOrchestratorToolJSON(t, forkClient, "set_worktree", map[string]any{"action": "add", "path": wtD})
+	server.mu.Lock()
+	gotForkWin = slices.Clone(forkedWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotForkWin, []string{wtD, wtB}) {
+		t.Fatalf("fork set_worktree live paths = %v, want [%s %s]", gotForkWin, wtD, wtB)
+	}
+	if persisted := lookupSessionWorktrees(forkKey); !slices.Equal(persisted, []string{wtD, wtB}) {
+		t.Fatalf("fork persisted worktrees = %v, want [%s %s]", persisted, wtD, wtB)
+	}
+
+	// 10. Profile-scoped tools (Hermes/OpenClaw) preserve early worktrees on
+	// initial bind and clear stale worktrees on session switches, without
+	// persisting globally.
+	hermesAcpWin, err := server.createWindow(createWindowOptions{
+		name:                   "hermes-acp",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		nativeAcpBridgeID:      "bridge-hermes",
+		nativeAcpProviderID:    "builtin:hermes-acp",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create hermesAcpWin: %v", err)
+	}
+	hermesClient := newOrchestratorClient(sock, "orch-wt-resume", hermesAcpWin.id, hermesAcpWin.envToken)
+	callOrchestratorToolJSON(t, hermesClient, "set_worktree", map[string]any{"action": "add", "path": wtA})
+	server.setNativeAcpSessionID(hermesAcpWin.id, "bridge-hermes", "hermes-sess-a", false)
+	server.mu.Lock()
+	gotHermes := slices.Clone(hermesAcpWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotHermes, []string{wtA}) {
+		t.Fatalf("hermes ACP initial bind dropped pre-bind worktree: %v", gotHermes)
+	}
+	server.setNativeAcpSessionID(hermesAcpWin.id, "bridge-hermes", "hermes-sess-b", true)
+	server.mu.Lock()
+	gotHermes = slices.Clone(hermesAcpWin.worktreePaths)
+	server.mu.Unlock()
+	if len(gotHermes) != 0 {
+		t.Fatalf("hermes ACP switch leaked session A worktrees: %v", gotHermes)
+	}
+
+	openclawWin, err := server.createWindow(createWindowOptions{
+		name:                   "openclaw-term",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "openclaw",
+		agentToolConfirmed:     true,
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create openclawWin: %v", err)
+	}
+	openclawClient := newOrchestratorClient(sock, "orch-wt-resume", openclawWin.id, openclawWin.envToken)
+	callOrchestratorToolJSON(t, openclawClient, "set_worktree", map[string]any{"action": "add", "path": wtB})
+	server.mu.Lock()
+	openclawWin.agentSessionID = "oc-sess-a"
+	openclawWin.agentSessionIdentityExact = true
+	server.mu.Unlock()
+	server.syncWindowSessionWorktree(openclawWin.id)
+	server.mu.Lock()
+	gotOpenClaw := slices.Clone(openclawWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotOpenClaw, []string{wtB}) {
+		t.Fatalf("openclaw initial bind dropped pre-bind worktree: %v", gotOpenClaw)
+	}
+	server.mu.Lock()
+	openclawWin.agentSessionID = "oc-sess-b"
+	server.mu.Unlock()
+	server.syncWindowSessionWorktree(openclawWin.id)
+	server.mu.Lock()
+	gotOpenClaw = slices.Clone(openclawWin.worktreePaths)
+	server.mu.Unlock()
+	if len(gotOpenClaw) != 0 {
+		t.Fatalf("openclaw session switch leaked session A worktrees: %v", gotOpenClaw)
+	}
+
+	// 11. Two live windows sharing the same session key merge incremental
+	// updates against the shared session record and refresh both windows.
+	sharedKey, _ := makeSessionMetadataKey("claude", "sess-shared-pair")
+	if err := saveSessionWorktrees(sharedKey, []string{wtA}); err != nil {
+		t.Fatalf("seed sharedKey: %v", err)
+	}
+	sharedWin1, err := server.createWindow(createWindowOptions{
+		name:                   "claude-shared-1",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		agentSessionID:         "sess-shared-pair",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create sharedWin1: %v", err)
+	}
+	sharedWin2, err := server.createWindow(createWindowOptions{
+		name:                   "claude-shared-2",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		agentSessionID:         "sess-shared-pair",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create sharedWin2: %v", err)
+	}
+	sharedClient1 := newOrchestratorClient(sock, "orch-wt-resume", sharedWin1.id, sharedWin1.envToken)
+	sharedClient2 := newOrchestratorClient(sock, "orch-wt-resume", sharedWin2.id, sharedWin2.envToken)
+
+	callOrchestratorToolJSON(t, sharedClient1, "set_worktree", map[string]any{"action": "add", "path": wtB})
+	callOrchestratorToolJSON(t, sharedClient2, "set_worktree", map[string]any{"action": "add", "path": wtC})
+
+	wantShared := []string{wtC, wtB, wtA}
+	server.mu.Lock()
+	gotShared1 := slices.Clone(sharedWin1.worktreePaths)
+	gotShared2 := slices.Clone(sharedWin2.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotShared1, wantShared) || !slices.Equal(gotShared2, wantShared) {
+		t.Fatalf("shared windows out of sync: win1=%v win2=%v want=%v", gotShared1, gotShared2, wantShared)
+	}
+	if persisted := lookupSessionWorktrees(sharedKey); !slices.Equal(persisted, wantShared) {
+		t.Fatalf("shared persisted worktrees = %v, want %v", persisted, wantShared)
+	}
+
+	// 12. Restored terminal window carrying worktrees when its session record
+	// has disappeared seeds the session record instead of losing carried paths.
+	restoredSeedKey, _ := makeSessionMetadataKey("claude", "sess-restored-expired")
+	restoredSeedWin, err := server.createWindow(createWindowOptions{
+		name:                   "claude-restored-expired",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		agentSessionID:         "sess-restored-expired",
+		worktreePaths:          []string{wtA},
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create restoredSeedWin: %v", err)
+	}
+	restoredSeedClient := newOrchestratorClient(sock, "orch-wt-resume", restoredSeedWin.id, restoredSeedWin.envToken)
+	callOrchestratorToolJSON(t, restoredSeedClient, "set_worktree", map[string]any{"action": "add", "path": wtB})
+	wantRestoredSeed := []string{wtB, wtA}
+	server.mu.Lock()
+	gotRestoredSeed := slices.Clone(restoredSeedWin.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotRestoredSeed, wantRestoredSeed) {
+		t.Fatalf("restored carried worktrees lost on incremental add: got %v, want %v", gotRestoredSeed, wantRestoredSeed)
+	}
+	if persisted := lookupSessionWorktrees(restoredSeedKey); !slices.Equal(persisted, wantRestoredSeed) {
+		t.Fatalf("persisted restored carried worktrees = %v, want %v", persisted, wantRestoredSeed)
+	}
+
+	// 13. Concurrent binding sync and set_worktree preserve both worktrees.
+	raceKey, _ := makeSessionMetadataKey("claude", "sess-bind-race")
+	raceWin, err := server.createWindow(createWindowOptions{
+		name:                   "claude-bind-race",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		agentTool:              "claude",
+		agentToolConfirmed:     true,
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create raceWin: %v", err)
+	}
+	raceClient := newOrchestratorClient(sock, "orch-wt-resume", raceWin.id, raceWin.envToken)
+	callOrchestratorToolJSON(t, raceClient, "set_worktree", map[string]any{"action": "add", "path": wtA})
+	server.mu.Lock()
+	raceWin.agentSessionID = "sess-bind-race"
+	raceWin.agentSessionIdentityExact = true
+	server.mu.Unlock()
+
+	raceStart := make(chan struct{})
+	raceDone := make(chan struct{}, 2)
+	go func() {
+		<-raceStart
+		server.syncWindowSessionWorktree(raceWin.id)
+		raceDone <- struct{}{}
+	}()
+	go func() {
+		<-raceStart
+		callOrchestratorToolJSON(t, raceClient, "set_worktree", map[string]any{"action": "add", "path": wtB})
+		raceDone <- struct{}{}
+	}()
+	close(raceStart)
+	<-raceDone
+	<-raceDone
+
+	persistedRace := lookupSessionWorktrees(raceKey)
+	if !slices.Contains(persistedRace, wtA) || !slices.Contains(persistedRace, wtB) {
+		t.Fatalf("concurrent bind+add lost worktree: persisted=%v want both %q and %q", persistedRace, wtA, wtB)
+	}
+
+	// 14. Failed persistence returns an error from set_worktree without
+	// mutating live state, and switching sessions during a store failure clears
+	// the previous session's live worktrees instead of leaking them.
+	metaPath, err := sessionMetadataStatePath()
+	if err != nil {
+		t.Fatalf("sessionMetadataStatePath: %v", err)
+	}
+	if err := os.WriteFile(metaPath, []byte(`{"version":999,"entries":[]}`), 0o600); err != nil {
+		t.Fatalf("write newer schema version: %v", err)
+	}
+	failArgs, _ := json.Marshal(map[string]any{"clear": true})
+	failOutcome := sharedClient1.callTool(context.Background(), "set_worktree", failArgs)
+	if !failOutcome.IsError {
+		t.Fatalf("expected set_worktree to fail when persistence returns error, got: %+v", failOutcome)
+	}
+	server.mu.Lock()
+	gotAfterFail := slices.Clone(sharedWin1.worktreePaths)
+	server.mu.Unlock()
+	if !slices.Equal(gotAfterFail, wantShared) {
+		t.Fatalf("failed persistence mutated live window: got %v, want %v", gotAfterFail, wantShared)
+	}
+	server.setNativeAcpSessionID(forkedWin.id, bridge.id, "sess-after-store-err", true)
+	server.mu.Lock()
+	gotForkAfterErr := slices.Clone(forkedWin.worktreePaths)
+	server.mu.Unlock()
+	if len(gotForkAfterErr) != 0 {
+		t.Fatalf("ACP switch during metadata error leaked previous session worktrees: %v", gotForkAfterErr)
+	}
 }

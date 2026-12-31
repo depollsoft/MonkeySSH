@@ -2961,8 +2961,8 @@ class SshService {
       }
       cancellationToken?.throwIfCancelled();
 
-      /// A [timeout] shorter than the connection timeout also bounds opening
-      /// the tunnel through a jump host, which otherwise has no limit.
+      /// A [timeout] also bounds opening the tunnel through a jump host, which
+      /// otherwise has no limit.
       Future<SSHSocket> openSocket({Duration? timeout}) {
         final tunnelClient = jumpClient;
         if (tunnelClient != null) {
@@ -3014,7 +3014,10 @@ class SshService {
         if (pacer == null) return openSocket(timeout: timeout);
         return () async {
           await guard(pacer.beforeSocket('${config.hostname}:${config.port}'));
-          final opening = openSocket(timeout: timeout);
+          // Nobody watches these attempts, so none may wait without a limit.
+          final opening = openSocket(
+            timeout: timeout ?? config.connectionTimeout,
+          );
           final ready = pacer.beforeHandshake(opening);
           final socket = await opening;
           try {
@@ -3378,6 +3381,8 @@ class SshService {
             e is SocketException ||
             e is TimeoutException ||
             e is SSHSocketError ||
+            // The jump host could not connect to the server (RFC 4254, 5.1).
+            (e is SSHChannelOpenError && e.code == 2) ||
             (e is SSHAuthAbortError && _isDroppedConnection(e)),
       );
     } finally {
@@ -5060,11 +5065,17 @@ class SshSession {
   set remoteMuxSessionName(String? value) {
     if (value == _remoteMuxSessionName) return;
     _remoteMuxSessionName = value;
+    if (value != null) _hasOpenedMux = true;
     _notifyMetadataChanged();
     _notifyMuxAttachmentChanged();
   }
 
   String? _remoteMuxSessionName;
+  bool _hasOpenedMux = false;
+
+  /// Whether the terminal has left its multiplexer for a plain shell, rather
+  /// than having yet to attach to one.
+  bool get hasLeftMux => _hasOpenedMux && _remoteMuxSessionName == null;
 
   /// Multiplexer session that owned the foreground window the last time the
   /// terminal UI published its window list.

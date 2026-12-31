@@ -20,6 +20,13 @@ version 1 of `hardlink@openssh.com`, `hardLink` publishes a completed file
 without replacing a destination created by another client. Its request
 payload lives in `sftp_packet_ext.dart`.
 
+`SftpClient.withRequestTimeout` limits how long the requests of an operation
+wait for a silent server. The time starts again with each answer to a request
+in front, because a slow link can need minutes for the data sent before.
+`lib/src/utils/pending_requests.dart` tracks this order by registration, so
+the request counter can wrap without changing which deadlines advance.
+`requestWithTimeout` does the same and also covers test doubles.
+
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:
 
 - Input goes into a buffer that grows geometrically and is parsed at an
@@ -112,7 +119,10 @@ call it):
 - A server that fails, drops or answers such requests twice is asked again one
   request at a time, and `SftpServerTraits` remembers that for every SFTP
   client of the connection. A name that merely comes twice repeats only that
-  listing one by one, because a file may have been replaced meanwhile.
+  listing one by one, because a file may have been replaced meanwhile. So do
+  names behind the end of the folder.
+- Silence counts against the SFTP server only if the SSH server answers a ping
+  meanwhile. Otherwise the link was lost.
 - `listdirWithPageTimeout` stops once its `stillWanted` returns false, and
   gives up after the server was silent for `pageTimeout`.
 - `SftpName.identity` tells names apart that differ only in bytes that aren't

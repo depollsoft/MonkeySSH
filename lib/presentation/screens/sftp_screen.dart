@@ -302,6 +302,7 @@ class SftpScreen extends ConsumerStatefulWidget {
     this.selectionConstraints,
     this.openInEditor = false,
     this.createIfMissing = false,
+    this.preservePosixBackslashes = false,
     this.showCloseButton = false,
     this.shareId,
     super.key,
@@ -341,6 +342,10 @@ class SftpScreen extends ConsumerStatefulWidget {
   /// create missing parent directories on save) when [initialPath] does not
   /// exist yet.
   final bool createIfMissing;
+
+  /// Whether [initialPath] should preserve literal backslashes on POSIX hosts
+  /// instead of converting them into `/` path separators.
+  final bool preservePosixBackslashes;
 
   /// Whether to show an explicit close affordance in the app bar.
   final bool showCloseButton;
@@ -406,6 +411,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   bool _isBatchSelecting = false;
   List<RemoteFileSelection>? _movingFiles;
   SftpBatchProgress? _batchProgress;
+  int _batchWidth = sftpBatchWidth;
   final _markdownImageCache = _MarkdownImageCache();
   int _openEditorCount = 0;
   // Rendered documents and Markdown editor previews open right now; the
@@ -659,8 +665,20 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   /// that answer before it starts on the path, but later versions may hold it
   /// until the path is looked up, so a hung mount can fail the connection.
   /// Retry therefore asks one at a time, which names the path that hangs.
+  bool get _preservePosixBackslashesForSession {
+    if (!widget.preservePosixBackslashes) return false;
+    final connectionId = _connectionId ?? widget.connectionId;
+    final session = connectionId == null
+        ? null
+        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
+    return !(session?.remoteIsWindows ?? false);
+  }
+
   _EarlyStat? _statPendingAbsolutePath(SftpClient sftp) {
-    final path = normalizeSftpAbsolutePath(_pendingInitialPath);
+    final path = normalizeSftpAbsolutePath(
+      _pendingInitialPath,
+      preservePosixBackslashes: _preservePosixBackslashesForSession,
+    );
     if (path == null || path == '/') {
       return null;
     }
@@ -1096,6 +1114,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       requestedPath,
       workingDirectory: widget.initialWorkingDirectory,
       homeDirectory: homeDirectory,
+      preservePosixBackslashes: _preservePosixBackslashesForSession,
     );
     if (normalizedPath == null) {
       _closeRequestedPathWithError(
@@ -3440,11 +3459,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               ),
             )
             ? 1
-            : sftpBatchWidth,
+            : _batchWidth,
       );
     } finally {
       _endBatch(progress);
     }
+    _adjustBatchWidth(report);
     final uploadedFileCount = report.doneCount;
     final warning = report.warning;
     if (report.cancelled || report.firstError != null) {
@@ -3482,15 +3502,20 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         'upload_failed',
         fields: {'errorType': error.runtimeType},
       );
+      final failure = error is RemoteFileRefusedException
+          ? error.message
+          : uploadedFileCount == 0
+          ? 'Upload failed. Check the connection and try again.'
+          : 'Uploaded $uploadedFileCount of ${selectedFiles.length} files. '
+                'Upload failed. Check the connection and try again.';
       _showUploadFailure(
         report,
-        warning ??
-            (error is RemoteFileRefusedException
-                ? error.message
-                : uploadedFileCount == 0
-                ? 'Upload failed. Check the connection and try again.'
-                : 'Uploaded $uploadedFileCount of ${selectedFiles.length} files. '
-                      'Upload failed. Check the connection and try again.'),
+        warning == null
+            ? failure
+            // Trying again is not the advice for a file that may be there.
+            : report.unconfirmed
+            ? warning
+            : '$failure $warning',
       );
       return;
     }

@@ -18,6 +18,21 @@ const _kReaddirMaxStalePages = 100;
 /// What a connection has found out about its SFTP server, shared by all
 /// [SftpClient]s opened on it.
 class SftpServerTraits {
+  SftpServerTraits({this.ping});
+
+  /// Completes when the SSH server has answered, which it does without its SFTP
+  /// part.
+  final Future<void> Function()? ping;
+
+  /// How many pings were answered. A listing compares this number instead of
+  /// waiting for its ping, which would keep its names in memory if no answer
+  /// ever comes.
+  int _pongs = 0;
+
+  void _sendPing() {
+    ping?.call().then<void>((_) => _pongs++, onError: (Object _) {});
+  }
+
   /// Whether the server answers several READDIR requests for one handle at a
   /// time. Null until a listing has shown it.
   bool? parallelReaddir;
@@ -73,7 +88,8 @@ extension on SftpClient {
     try {
       _checkWanted(stillWanted);
       while (true) {
-        final names = await _readdir(dir, timeout: timeout);
+        final names =
+            await _readdir(dir, timeout: timeout, stillWanted: stillWanted);
         _checkWanted(stillWanted);
         if (names == null) return result;
         result.addAll(names);
@@ -145,9 +161,11 @@ class _ReadAhead {
   /// The first request that was answered with the end of the folder, and the
   /// first that failed.
   int? _end;
+  bool _endIsEmptyBatch = false;
   int? _failure;
 
   Timer? _silence;
+  int _pongsBefore = 0;
   final _probes = <int>{};
 
   /// Returns the names, or null if this server or this folder has to be read
@@ -161,6 +179,7 @@ class _ReadAhead {
       _silence?.cancel();
       for (final id in [..._waiting.values, ..._probes]) {
         _client._replyWaiters.cancel(id);
+        _client._movedUpAt.remove(id);
       }
     }
     return [for (final page in _pages) ...page];
@@ -176,8 +195,9 @@ class _ReadAhead {
       final request = SftpReadDirPacket(_client._requestId.next, _dir);
       final asked = _clock.elapsed;
       _waiting[page] = request.requestId;
+      _client._movedUpAt[request.requestId] = _client._clock.elapsed;
       _client._sendRequest(request).then<void>((reply) {
-        _waiting.remove(page);
+        _client._movedUpAt.remove(_waiting.remove(page));
         _answered(page, reply, _clock.elapsed - asked);
       }).catchError(_fail);
     }
@@ -209,7 +229,10 @@ class _ReadAhead {
         _window = min(_window + 1, _kReaddirWindowMax);
       }
     } else if (_endsFolder(reply)) {
-      _end = min(_end ?? page, page);
+      if (page <= (_end ?? page)) {
+        _end = page;
+        _endIsEmptyBatch = reply is SftpNamePacket;
+      }
     } else if (reply is SftpStatusPacket) {
       _failure = min(_failure ?? page, page);
     } else {
@@ -226,8 +249,17 @@ class _ReadAhead {
   }
 
   void _settle() {
-    serverAtFault = !_ended;
-    _done.complete(_ended);
+    // A refusal before EOF is evidence against read-ahead. A missing page
+    // before EOF can just be a lost link, so leave that decision to the probe.
+    serverAtFault = _failure != null && _failure! < (_end ?? _pages.length);
+    // Names behind the end mean that it wasn't the end. A batch without names is
+    // only the end if the requests behind it brought nothing either. Otherwise
+    // reading one by one finds the rest, or the error.
+    final behind = _pages.skip((_end ?? 0) + 1);
+    final sure = behind.every((names) => names.isEmpty) &&
+        (!_endIsEmptyBatch ||
+            behind.isNotEmpty && _failure == null && _waiting.isEmpty);
+    _done.complete(_ended && sure);
   }
 
   /// Whether every page before the end of the folder is in. A failure behind
@@ -240,7 +272,8 @@ class _ReadAhead {
   }
 
   /// Starts to wait for the next reply. The limit is on silence rather than on
-  /// each request: on a slow link the last of many waits for all the others.
+  /// each request: on a slow link the last of many waits for all the others,
+  /// and the first may wait for data that was sent before.
   void _awaitReply() {
     _silence?.cancel();
     final timeout = _timeout ?? _kReaddirDefaultTimeout;
@@ -248,17 +281,28 @@ class _ReadAhead {
     if (timeout ~/ 2 < probeAfter) probeAfter = timeout ~/ 2;
     _silence = Timer(probeAfter, () {
       if (_client._server.parallelReaddir == null) _askForSignOfLife();
-      _silence = Timer(timeout - probeAfter, () {
-        // A server that has listed folders this way before only lost its link.
-        _client._server.parallelReaddir ??= false;
-        // Requests behind the end or behind a failure may never be answered.
-        if (_end != null || _failure != null) return _settle();
-        if (_timeout == null) return;
-        _fail(
-          TimeoutException('SFTP operation timed out', timeout),
-          StackTrace.current,
-        );
-      });
+      _giveUpAfter(timeout - probeAfter, timeout);
+    });
+  }
+
+  void _giveUpAfter(Duration wait, Duration timeout) {
+    _silence = Timer(wait, () {
+      final movedUpAt = _client._movedUpAt[_waiting.values.firstOrNull];
+      if (movedUpAt != null) {
+        final left = timeout - (_client._clock.elapsed - movedUpAt);
+        if (left > Duration.zero) return _giveUpAfter(left, timeout);
+      }
+      // Silence is only the server's fault if the link works, and not if it
+      // has listed folders this way before.
+      final server = _client._server;
+      if (server._pongs > _pongsBefore) server.parallelReaddir ??= false;
+      // Requests behind the end or behind a failure may never be answered.
+      if (_end != null || _failure != null) return _settle();
+      if (_timeout == null) return;
+      _fail(
+        TimeoutException('SFTP operation timed out', timeout),
+        StackTrace.current,
+      );
     });
   }
 
@@ -266,6 +310,8 @@ class _ReadAhead {
   /// order, so if that comes back first, the folder requests were dropped. Even
   /// if they are only slow, reading one by one gives the same names.
   void _askForSignOfLife() {
+    _pongsBefore = _client._server._pongs;
+    _client._server._sendPing();
     final answers = _answers;
     final request = SftpRealpathPacket(_client._requestId.next, '.');
     _probes.add(request.requestId);

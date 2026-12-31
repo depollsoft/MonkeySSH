@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../../domain/models/window_linked_artifact.dart';
+import 'linked_artifact_icon.dart';
 import 'mux_window_status_badge.dart' show muxRoutineStatusWidth;
 
 /// Shared minimum for a normal row in both window lists. Long names and
@@ -84,6 +86,9 @@ class MuxWindowLabel extends StatelessWidget {
     this.progress,
     this.showPinIndicator = true,
     this.pinKey,
+    this.linkedArtifact,
+    this.showLinkedArtifactIndicator = true,
+    this.linkedArtifactKey,
     this.subtitleKey,
     super.key,
   });
@@ -117,6 +122,16 @@ class MuxWindowLabel extends StatelessWidget {
 
   /// The caller's identity for the pin indicator.
   final Key? pinKey;
+
+  /// Primary linked artifact (e.g. a PR) shown as a passive muted glyph beside
+  /// the pin indicator when space permits.
+  final WindowLinkedArtifact? linkedArtifact;
+
+  /// Reserve the artifact glyph's width consistently while in Arrange mode.
+  final bool showLinkedArtifactIndicator;
+
+  /// Optional test key for the passive linked-artifact glyph.
+  final Key? linkedArtifactKey;
 
   /// The caller's identity for the detail text.
   final Key? subtitleKey;
@@ -162,6 +177,19 @@ class MuxWindowLabel extends StatelessWidget {
                 : null,
           )
         : null;
+    final artifact = linkedArtifact == null
+        ? null
+        : SizedBox.square(
+            dimension: 14,
+            child: showLinkedArtifactIndicator
+                ? LinkedArtifactIcon(
+                    key: linkedArtifactKey,
+                    artifact: linkedArtifact,
+                    size: 14,
+                    color: secondary,
+                  )
+                : null,
+          );
     return LayoutBuilder(
       builder: (context, constraints) {
         final em = MediaQuery.textScalerOf(context).scale(11);
@@ -170,6 +198,7 @@ class MuxWindowLabel extends StatelessWidget {
         // width for the title. In that case let the status use its own line.
         final stacked = status != null && constraints.maxWidth < em * 16;
         final narrow = constraints.maxWidth < 210;
+        final showArtifactSlot = artifact != null && !narrow;
         final name = Text(
           title,
           maxLines: 2,
@@ -193,6 +222,7 @@ class MuxWindowLabel extends StatelessWidget {
         final line = Row(
           children: [
             Expanded(child: content),
+            if (showArtifactSlot) ...[const SizedBox(width: 4), artifact],
             if (pin != null) ...[const SizedBox(width: 4), pin],
             if (status != null && !stacked) ...[
               SizedBox(width: narrow ? 4 : 6),

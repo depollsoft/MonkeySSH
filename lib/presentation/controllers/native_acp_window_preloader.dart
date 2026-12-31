@@ -749,6 +749,12 @@ class NativeAcpWindowPreloader {
           acpSessionId: acpSessionId,
           cwd: cwd,
           autoApprovePermissions: _autoApprovePermissions(),
+          permissionPolicy:
+              tracked == null &&
+                  ((bridge.sessionId?.trim().isEmpty ?? true) ||
+                      bridge.sessionId?.trim() == acpSessionId)
+              ? bridge.permissionPolicy
+              : null,
           selectOnSuccess: false,
           restoredWindow:
               currentWindow?.nativeAcpSessionId == acpSessionId &&

@@ -107,6 +107,23 @@ final gitWorkingTreeServiceFactoryProvider =
       (ref) => GitWorkingTreeService.ssh,
     );
 
+/// Validates a user-chosen base ref before it enters a shell script, returning
+/// the ref when safe or null when blank or invalid.
+String? validateGitBaseRef(String? ref) {
+  if (ref == null) return null;
+  final trimmed = ref.trim();
+  if (trimmed.isEmpty ||
+      trimmed.length > 256 ||
+      trimmed.startsWith('-') ||
+      _gitBaseRefForbidden.hasMatch(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+final _gitBaseRefForbidden = RegExp(r'[\x00-\x20\x7f]');
+final _gitCommitOidPattern = RegExp(r'^[0-9a-fA-F]{40,64}$');
+
 /// Reads git status and per-file diffs through a [GitCommandRunner].
 class GitWorkingTreeService {
   /// Creates a service that runs commands through [run], and the untracked
@@ -142,11 +159,23 @@ class GitWorkingTreeService {
   final String Function() _markerFactory;
   final DateTime Function() _clock;
 
-  /// Reads the status of the work tree that contains [directory].
-  Future<GitWorkingTreeSnapshot> loadStatus(String directory) async {
+  /// Reads the status (and base-branch diff summary) of the work tree that
+  /// contains [directory].
+  ///
+  /// When [baseRef] is omitted, the host auto-detects the base branch from
+  /// git branch metadata, creation reflog, MonkeySSH worktree marker,
+  /// non-self upstream, or repository default branch.
+  Future<GitWorkingTreeSnapshot> loadStatus(
+    String directory, {
+    String? baseRef,
+  }) async {
     final marker = _markerFactory();
     final output = await _runOrTimeout(
-      buildGitWorkingTreeStatusScript(directory, marker: marker),
+      buildGitWorkingTreeStatusScript(
+        directory,
+        marker: marker,
+        baseRef: baseRef,
+      ),
       maxBytes: kGitStatusMaxBytes,
     );
     final snapshot = parseGitWorkingTreeOutput(
@@ -161,7 +190,10 @@ class GitWorkingTreeService {
       fields: {
         'state': snapshot.state.name,
         'fileCount': snapshot.files.length,
+        'baseFileCount': snapshot.baseFiles.length,
+        'hasBaseBranch': snapshot.hasBaseBranch,
         'truncated': snapshot.truncated,
+        'baseTruncated': snapshot.baseTruncated,
       },
     );
     return snapshot;
@@ -199,16 +231,31 @@ class GitWorkingTreeService {
   }
 
   /// Reads and parses the diff for [file] in [repositoryRoot].
+  ///
+  /// When [file] is in [GitChangeGroup.branch], [baseCommit] must be the
+  /// resolved hex commit OID of the merge-base.
   Future<GitFileDiff> loadDiff(
     String repositoryRoot,
-    GitChangedFile file,
-  ) async {
+    GitChangedFile file, {
+    String? baseCommit,
+  }) async {
+    if (file.group == GitChangeGroup.branch &&
+        (baseCommit == null || !_gitCommitOidPattern.hasMatch(baseCommit))) {
+      return GitFileDiff(
+        headerLines: const <String>[],
+        hunks: const <GitDiffHunk>[],
+        binary: false,
+        truncated: false,
+        failed: true,
+      );
+    }
     final marker = _markerFactory();
     final output = await _runOrTimeout(
       buildGitFileDiffScript(
         repositoryRoot: repositoryRoot,
         file: file,
         marker: marker,
+        baseCommit: baseCommit,
       ),
       maxBytes: kGitDiffMaxBytes,
     );
@@ -401,43 +448,165 @@ String _gitScript(String marker, List<String> lines) => [
 ].join('\n');
 
 /// Builds the read-only `/bin/sh` script that reports the work tree
-/// containing [directory]: its root, porcelain v2 status, then per-side
-/// numstat, each in a section introduced by `<marker>:<name>`. Status comes
-/// before numstat so the byte cap never drops it.
+/// containing [directory]: its root, porcelain v2 status, base-branch diff
+/// metadata and file list, then per-side numstat, each in a section introduced
+/// by `<marker>:<name>`. Status and file lists come before numstat so the byte
+/// cap never drops them.
 String buildGitWorkingTreeStatusScript(
   String directory, {
   required String marker,
-}) => _gitScript(marker, [
-  r'''command -v git >/dev/null 2>&1 || { printf '%s:no-git\n' "$m"; exit 0; }''',
-  'cd ${gitShellPathArgument(directory)} 2>/dev/null || $_reportNoDir',
-  r'if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != true ]; then',
-  // English messages, so the safe.directory refusal and "not a git
-  // repository" are recognisable. Any other failure (a git that cannot run,
-  // such as macOS's before the Xcode licence is accepted) is reported with
-  // its exit code instead of as a missing repository.
-  r'  probe=$(LC_ALL=C git rev-parse --git-dir 2>&1)',
-  r'  probe_exit=$?',
-  r'  case "$probe" in',
-  r"""  *dubious*) printf '%s:unsafe\n' "$m" ;;""",
-  r"""  *[Nn]'ot a git repository'*) printf '%s:not-repo\n' "$m" ;;""",
-  // `--git-dir` succeeds inside `.git` or a bare repository: no work tree.
-  r"""  *) if [ "$probe_exit" -eq 0 ]; then printf '%s:not-repo\n' "$m";""",
-  r"""     else printf '%s:git-failed:%s\n' "$m" "$probe_exit"; fi ;;""",
-  '  esac',
-  '  exit 0',
-  'fi',
-  r'top=$(git rev-parse --show-toplevel 2>/dev/null)',
-  'cd "\$top" 2>/dev/null || $_reportNoDir',
-  r"""printf '%s:root\n%s\n' "$m" "$top" """,
-  r"""printf '%s:status\n' "$m" """,
-  '$_gitStatusCommand 2>/dev/null',
-  r"""printf '\n%s:status-exit:%s\n' "$m" "$?" """,
-  r"""printf '%s:unstaged\n' "$m" """,
-  '$_gitDiff $_gitDiffFlags -M --numstat -z 2>/dev/null',
-  r"""printf '\n%s:staged\n' "$m" """,
-  '$_gitDiff --cached $_gitDiffFlags -M --numstat -z 2>/dev/null',
-  r"""printf '\n%s:end\n' "$m" """,
-]);
+  String? baseRef,
+}) {
+  final requestedBase = validateGitBaseRef(baseRef);
+  return _gitScript(marker, [
+    r'''command -v git >/dev/null 2>&1 || { printf '%s:no-git\n' "$m"; exit 0; }''',
+    'cd ${gitShellPathArgument(directory)} 2>/dev/null || $_reportNoDir',
+    r'if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != true ]; then',
+    // English messages, so the safe.directory refusal and "not a git
+    // repository" are recognisable. Any other failure (a git that cannot run,
+    // such as macOS's before the Xcode licence is accepted) is reported with
+    // its exit code instead of as a missing repository.
+    r'  probe=$(LC_ALL=C git rev-parse --git-dir 2>&1)',
+    r'  probe_exit=$?',
+    r'  case "$probe" in',
+    r"""  *dubious*) printf '%s:unsafe\n' "$m" ;;""",
+    r"""  *[Nn]'ot a git repository'*) printf '%s:not-repo\n' "$m" ;;""",
+    // `--git-dir` succeeds inside `.git` or a bare repository: no work tree.
+    r"""  *) if [ "$probe_exit" -eq 0 ]; then printf '%s:not-repo\n' "$m";""",
+    r"""     else printf '%s:git-failed:%s\n' "$m" "$probe_exit"; fi ;;""",
+    '  esac',
+    '  exit 0',
+    'fi',
+    r'top=$(git rev-parse --show-toplevel 2>/dev/null)',
+    'cd "\$top" 2>/dev/null || $_reportNoDir',
+    r"""printf '%s:root\n%s\n' "$m" "$top" """,
+    r"""printf '%s:status\n' "$m" """,
+    '$_gitStatusCommand 2>/dev/null',
+    r"""printf '\n%s:status-exit:%s\n' "$m" "$?" """,
+    // Resolve base branch (explicit override or 5-step auto-detection) and
+    // merge-base against HEAD.
+    r'''
+cur_branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+mssh_ok_base() {
+  case "$1" in ""|-*) return 1 ;; esac
+  if [ -n "$cur_branch" ] && { [ "$1" = "$cur_branch" ] || [ "$1" = "refs/heads/$cur_branch" ]; }; then return 1; fi
+  git rev-parse --verify --quiet "$1^{commit}" >/dev/null 2>&1
+}
+mssh_is_self_remote() {
+  [ -n "$cur_branch" ] || return 1
+  _mssh_ref=${1#refs/remotes/}
+  case "$_mssh_ref" in
+    */"$cur_branch")
+      git show-ref --verify --quiet "refs/remotes/$_mssh_ref" 2>/dev/null || return 1
+      _mssh_remote=${_mssh_ref%/"$cur_branch"}
+      case "$_mssh_remote" in
+        */*) git remote 2>/dev/null | grep -Fxq -- "$_mssh_remote" ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}''',
+    if (requestedBase != null)
+      'base_ref=${shellEscapePosix(requestedBase)}'
+    else
+      r'''
+base_ref=
+if [ -n "$cur_branch" ]; then
+  cand=$(git config --get "branch.$cur_branch.gh-merge-base" 2>/dev/null || true)
+  if mssh_ok_base "$cand"; then base_ref=$cand; fi
+fi
+if [ -z "$base_ref" ] && [ -n "$cur_branch" ]; then
+  created=$(git log -g --format=%gs "refs/heads/$cur_branch" 2>/dev/null | tail -n 1)
+  case "$created" in
+    'branch: Created from '*)
+      cand=${created#'branch: Created from '}
+      case "$cand" in
+        HEAD|"") ;;
+        refs/heads/*|refs/remotes/*|refs/tags/*)
+          if ! mssh_is_self_remote "$cand" &&
+             git show-ref --verify --quiet "$cand" 2>/dev/null &&
+             mssh_ok_base "$cand"; then
+            base_ref=$cand
+          fi
+          ;;
+        *)
+          if ! mssh_is_self_remote "$cand" && {
+             git show-ref --verify --quiet "refs/heads/$cand" 2>/dev/null ||
+             git show-ref --verify --quiet "refs/remotes/$cand" 2>/dev/null ||
+             git show-ref --verify --quiet "refs/tags/$cand" 2>/dev/null; } &&
+             mssh_ok_base "$cand"; then
+            base_ref=$cand
+          fi
+          ;;
+      esac
+      ;;
+  esac
+fi
+if [ -z "$base_ref" ]; then
+  git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null || true)
+  if [ -n "$git_dir" ] && [ -f "$git_dir/monkeyssh-base" ]; then
+    IFS= read -r cand < "$git_dir/monkeyssh-base" 2>/dev/null || cand=
+    if mssh_ok_base "$cand"; then base_ref=$cand; fi
+  fi
+fi
+if [ -z "$base_ref" ] && [ -n "$cur_branch" ]; then
+  up=$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)
+  if [ -n "$up" ]; then
+    up_remote=$(git config --get "branch.$cur_branch.remote" 2>/dev/null || true)
+    if ! mssh_is_self_remote "$up" && {
+       [ -z "$up_remote" ] || [ "$up" != "$up_remote/$cur_branch" ]; }; then
+      if mssh_ok_base "$up"; then base_ref=$up; fi
+    fi
+  fi
+fi
+if [ -z "$base_ref" ]; then
+  origin_head=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  for cand in "$origin_head" origin/main origin/master main master; do
+    if mssh_ok_base "$cand"; then base_ref=$cand; break; fi
+  done
+fi
+if [ -z "$base_ref" ]; then
+  for sym in $(git for-each-ref --format='%(refname)' 'refs/remotes/*/HEAD' 2>/dev/null); do
+    cand=$(git symbolic-ref --quiet --short "$sym" 2>/dev/null || true)
+    if mssh_ok_base "$cand"; then base_ref=$cand; break; fi
+  done
+fi''',
+    r'''
+merge_base=
+base_error=
+if [ -n "$base_ref" ]; then
+  base_commit=$(git rev-parse --verify --quiet "$base_ref^{commit}" 2>/dev/null || true)
+  if [ -z "$base_commit" ]; then
+    base_error=ref-not-found
+  else
+    merge_base=$(git merge-base -- "$base_commit" HEAD 2>/dev/null || true)
+    if [ -z "$merge_base" ]; then
+      base_error=no-common-history
+    fi
+  fi
+fi
+if [ -n "$base_ref" ]; then printf '%s:base-ref\n%s\n' "$m" "$base_ref"; fi
+if [ -n "$merge_base" ]; then printf '%s:base-oid\n%s\n' "$m" "$merge_base"; fi
+if [ -n "$base_error" ]; then printf '%s:base-error\n%s\n' "$m" "$base_error"; fi
+printf '%s:base-refs\n' "$m"
+git for-each-ref --count=100 --sort=-committerdate --format='%(refname:short)' refs/heads refs/remotes 2>/dev/null''',
+    r'if [ -n "$merge_base" ]; then',
+    r"""  printf '\n%s:base-raw\n' "$m" """,
+    '  $_gitDiff $_gitDiffFlags -M --raw -z "\$merge_base" -- 2>/dev/null',
+    r"""  printf '\n%s:base-raw-exit:%s\n' "$m" "$?" """,
+    'fi',
+    r"""printf '\n%s:unstaged\n' "$m" """,
+    '$_gitDiff $_gitDiffFlags -M --numstat -z 2>/dev/null',
+    r"""printf '\n%s:staged\n' "$m" """,
+    '$_gitDiff --cached $_gitDiffFlags -M --numstat -z 2>/dev/null',
+    r'if [ -n "$merge_base" ]; then',
+    r"""  printf '\n%s:base-numstat\n' "$m" """,
+    '  $_gitDiff $_gitDiffFlags -M --numstat -z "\$merge_base" -- 2>/dev/null',
+    'fi',
+    r"""printf '\n%s:end\n' "$m" """,
+  ]);
+}
 
 /// Builds the read-only `/bin/sh` script that prints [file]'s unified diff
 /// from [repositoryRoot], in a `<marker>:diff` section followed by the exit
@@ -446,6 +615,7 @@ String buildGitFileDiffScript({
   required String repositoryRoot,
   required GitChangedFile file,
   required String marker,
+  String? baseCommit,
 }) {
   final cd =
       'cd ${gitShellPathArgument(repositoryRoot)} 2>/dev/null || $_reportNoDir';
@@ -475,6 +645,8 @@ String buildGitFileDiffScript({
       ? path
       : '$path ${shellEscapePosix(original)}';
   final diff = switch (file.group) {
+    GitChangeGroup.branch =>
+      '$_gitDiff $_gitDiffFlags -M ${shellEscapePosix(baseCommit!)} -- $pathspec',
     GitChangeGroup.staged =>
       '$_gitDiff --cached $_gitDiffFlags -M -- $pathspec',
     GitChangeGroup.unstaged => '$_gitDiff $_gitDiffFlags -M -- $pathspec',
@@ -657,7 +829,8 @@ GitWorkingTreeSnapshot parseGitWorkingTreeOutput(
   );
   final staged = parseGitNumstatZ(
     sections['staged'] ?? '',
-    complete: sections.containsKey('end'),
+    complete:
+        sections.containsKey('base-numstat') || sections.containsKey('end'),
   );
   final files = [
     for (final file in parsed.files)
@@ -665,9 +838,88 @@ GitWorkingTreeSnapshot parseGitWorkingTreeOutput(
         GitChangeGroup.staged => staged[file.path],
         GitChangeGroup.unstaged ||
         GitChangeGroup.conflicted => unstaged[file.path],
-        GitChangeGroup.untracked => null,
+        GitChangeGroup.branch || GitChangeGroup.untracked => null,
       }),
   ];
+
+  final statusTruncated =
+      outputTruncated || !statusFinished || parsed.truncated;
+  final baseBranch = _nonEmptySection(sections['base-ref']);
+  final rawBaseOid = _nonEmptySection(sections['base-oid']);
+  final baseMergeBase =
+      rawBaseOid != null && _gitCommitOidPattern.hasMatch(rawBaseOid)
+      ? rawBaseOid
+      : null;
+  final baseCandidates = parseGitBaseBranchCandidates(
+    sections['base-refs'] ?? '',
+    currentBranch: parsed.branch,
+    activeBaseBranch: baseBranch,
+  );
+  final rawBaseError = _nonEmptySection(sections['base-error']);
+  GitBaseComparisonError? baseError;
+  int? baseExitCode;
+  final baseFiles = <GitChangedFile>[];
+  var baseTruncated = false;
+  if (baseBranch != null) {
+    if (rawBaseError == 'ref-not-found') {
+      baseError = GitBaseComparisonError.refNotFound;
+    } else if (rawBaseError == 'no-common-history') {
+      baseError = GitBaseComparisonError.noCommonHistory;
+    } else if (baseMergeBase == null) {
+      if (outputTruncated) {
+        baseTruncated = true;
+      } else {
+        baseError = GitBaseComparisonError.noCommonHistory;
+      }
+    } else {
+      final baseRaw = sections['base-raw'];
+      final baseRawExit = _sectionExitCode(sections, 'base-raw-exit');
+      final baseRawFinished = baseRawExit != null;
+      if (baseRawExit != null && baseRawExit != 0) {
+        baseError = GitBaseComparisonError.diffFailed;
+        baseExitCode = baseRawExit;
+      } else if (baseRaw == null) {
+        if (outputTruncated) {
+          baseTruncated = true;
+        } else {
+          baseError = GitBaseComparisonError.diffFailed;
+        }
+      } else {
+        final conflictedPaths = <String>{};
+        for (final file in files) {
+          if (file.group == GitChangeGroup.conflicted) {
+            conflictedPaths.add(file.path);
+            baseFiles.add(file);
+          } else if (file.group == GitChangeGroup.untracked) {
+            baseFiles.add(file);
+          }
+        }
+        final parsedBase = parseGitDiffRawZ(
+          baseRaw,
+          complete: baseRawFinished,
+          maxEntries: maxEntries,
+        );
+        final baseNumstat = parseGitNumstatZ(
+          sections['base-numstat'] ?? '',
+          complete: sections.containsKey('end'),
+        );
+        for (final file in parsedBase.files) {
+          if (conflictedPaths.contains(file.path)) {
+            continue;
+          }
+          baseFiles.add(file.withCounts(baseNumstat[file.path]));
+        }
+        baseTruncated =
+            statusTruncated || !baseRawFinished || parsedBase.truncated;
+        if (baseFiles.length > maxEntries) {
+          baseFiles.removeRange(maxEntries, baseFiles.length);
+          baseTruncated = true;
+        }
+        baseFiles.sort(_compareChangedFiles);
+      }
+    }
+  }
+
   return GitWorkingTreeSnapshot(
     state: GitWorkingTreeState.ready,
     refreshedAt: refreshedAt,
@@ -675,8 +927,128 @@ GitWorkingTreeSnapshot parseGitWorkingTreeOutput(
     repositoryRoot: sections['root'],
     branch: parsed.branch,
     detached: parsed.detached,
-    truncated: outputTruncated || !statusFinished || parsed.truncated,
+    truncated: statusTruncated,
+    baseBranch: baseBranch,
+    baseMergeBase: baseMergeBase,
+    baseBranchCandidates: baseCandidates,
+    baseFiles: baseFiles,
+    baseTruncated: baseTruncated,
+    baseError: baseError,
+    baseExitCode: baseExitCode,
   );
+}
+
+String? _nonEmptySection(String? value) {
+  if (value == null) return null;
+  final trimmed = value.trim();
+  return trimmed.isEmpty ? null : trimmed;
+}
+
+/// Parses newline-separated `git for-each-ref --format='%(refname:short)'`
+/// output into deduplicated candidate base branches, excluding `*/HEAD`
+/// symbolic aliases and [currentBranch], with [activeBaseBranch] first.
+List<String> parseGitBaseBranchCandidates(
+  String payload, {
+  String? currentBranch,
+  String? activeBaseBranch,
+}) {
+  final out = <String>[];
+  final seen = <String>{};
+  void add(String? raw) {
+    final ref = validateGitBaseRef(raw);
+    if (ref == null) return;
+    if (ref == 'HEAD' || ref.endsWith('/HEAD')) return;
+    if (currentBranch != null && ref == currentBranch) return;
+    if (seen.add(ref)) {
+      out.add(ref);
+    }
+  }
+
+  add(activeBaseBranch);
+  for (final line in payload.split('\n')) {
+    add(line);
+  }
+  return out;
+}
+
+/// Parses `git diff --raw -z -M` output into [GitChangeGroup.branch] entries.
+///
+/// When [complete] is false the payload was cut off, so its trailing partial
+/// field is dropped and [truncated] is true.
+({List<GitChangedFile> files, bool truncated}) parseGitDiffRawZ(
+  String payload, {
+  bool complete = true,
+  int maxEntries = kGitStatusMaxEntries,
+}) {
+  final tokens = payload.split('\u0000');
+  if (tokens.isNotEmpty) {
+    tokens.removeLast();
+  }
+  final files = <GitChangedFile>[];
+  var truncated = !complete;
+  var index = 0;
+  while (index < tokens.length) {
+    final header = tokens[index++];
+    if (!header.startsWith(':')) {
+      continue;
+    }
+    if (files.length >= maxEntries) {
+      truncated = true;
+      break;
+    }
+    final fields = header.substring(1).split(' ');
+    if (fields.length < 5 || fields[4].isEmpty) {
+      continue;
+    }
+    final oldMode = fields[0];
+    final newMode = fields[1];
+    final status = fields[4];
+    final kind = gitChangeKindForStatusLetter(status[0]);
+    if (kind == null) {
+      // Skip the path token(s) associated with an unrecognized record.
+      if (index < tokens.length) index++;
+      continue;
+    }
+    final isRenameOrCopy =
+        kind == GitChangeKind.renamed || kind == GitChangeKind.copied;
+    if (isRenameOrCopy) {
+      if (index + 1 >= tokens.length) {
+        truncated = true;
+        break;
+      }
+      final originalPath = tokens[index++];
+      final path = tokens[index++];
+      if (path.isEmpty) continue;
+      files.add(
+        GitChangedFile(
+          path: path,
+          originalPath: originalPath.isEmpty ? null : originalPath,
+          group: GitChangeGroup.branch,
+          kind: kind,
+          isSubmodule: oldMode == '160000' || newMode == '160000',
+        ),
+      );
+    } else {
+      if (index >= tokens.length) {
+        truncated = true;
+        break;
+      }
+      final path = tokens[index++];
+      if (path.isEmpty) continue;
+      if (kind == GitChangeKind.conflicted) {
+        continue;
+      }
+      files.add(
+        GitChangedFile(
+          path: path,
+          group: GitChangeGroup.branch,
+          kind: kind,
+          isSubmodule: oldMode == '160000' || newMode == '160000',
+        ),
+      );
+    }
+  }
+  return (files: files, truncated: truncated);
 }
 
 /// Parses `git diff --numstat -z` output into counts keyed by path (the new
@@ -1001,6 +1373,7 @@ int? gitUnchangedLinesBetween(GitDiffHunk? previous, GitDiffHunk next) {
 /// Short label for a change group, as used in prompts and headers.
 String gitChangeGroupLabel(GitChangeGroup group) => switch (group) {
   GitChangeGroup.conflicted => 'conflicts',
+  GitChangeGroup.branch => 'changed',
   GitChangeGroup.staged => 'staged',
   GitChangeGroup.unstaged => 'unstaged',
   GitChangeGroup.untracked => 'untracked',
@@ -1017,6 +1390,8 @@ String buildGitHunkPrompt({
   required GitChangedFile file,
   required GitDiffHunk hunk,
   bool cutOff = false,
+  String? repositoryRoot,
+  String? baseBranch,
 }) {
   final quoted = <String>[hunk.header];
   var chars = hunk.header.length;
@@ -1033,14 +1408,22 @@ String buildGitHunkPrompt({
   }
   final quotedText = quoted.join('\n');
   final fence = markdownFenceFor(quotedText);
+  final baseLabel = baseBranch?.trim();
   final where = switch (file.group) {
+    GitChangeGroup.branch =>
+      baseLabel != null && baseLabel.isNotEmpty
+          ? 'a change vs $baseLabel'
+          : 'a branch change',
     GitChangeGroup.staged => 'a staged change',
     GitChangeGroup.unstaged => 'an unstaged change',
     GitChangeGroup.untracked => 'an untracked file',
     GitChangeGroup.conflicted => 'a merge conflict',
   };
+  final location = repositoryRoot != null && repositoryRoot.trim().isNotEmpty
+      ? repositoryRoot
+      : 'the working tree';
   final buffer = StringBuffer()
-    ..writeln('About this hunk in ${file.path} ($where in the working tree):')
+    ..writeln('About this hunk in ${file.path} ($where in $location):')
     ..writeln()
     ..writeln('${fence}diff')
     ..writeln(quotedText)
@@ -1104,7 +1487,10 @@ class _AppReviewDemoGitWorkingTreeService extends GitWorkingTreeService {
   };
 
   @override
-  Future<GitWorkingTreeSnapshot> loadStatus(String directory) async {
+  Future<GitWorkingTreeSnapshot> loadStatus(
+    String directory, {
+    String? baseRef,
+  }) async {
     final path = directory.startsWith('~')
         ? '/home/reviewer${directory.substring(1)}'
         : directory;
@@ -1156,8 +1542,9 @@ class _AppReviewDemoGitWorkingTreeService extends GitWorkingTreeService {
   @override
   Future<GitFileDiff> loadDiff(
     String repositoryRoot,
-    GitChangedFile file,
-  ) async {
+    GitChangedFile file, {
+    String? baseCommit,
+  }) async {
     final diff = _diffs[file.path];
     if (diff == null) {
       return GitFileDiff(

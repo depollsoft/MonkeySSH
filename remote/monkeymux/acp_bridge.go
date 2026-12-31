@@ -51,11 +51,17 @@ const (
 	// drains the retained replay, which it reads from the bridge's own event
 	// slice rather than a copy.
 	acpClientLiveQueueCapacity = 1024 + 4
+	// A client this many bytes behind is detached too, however few frames they
+	// are. It resumes from its last ACK, so the limit stays well below what the
+	// replay retains.
+	acpClientLiveQueueMaxBytes = 16 * 1024 * 1024
 	// While a history load runs, the provider's output is read only as fast as
-	// the clients take it: past this many queued frames the reader waits. The
-	// rest of the queue is for frames that do not come from the provider.
-	acpLoadQueueHighWater = acpClientLiveQueueCapacity / 2
-	// A client that takes nothing from its full queue for this long, for
+	// the clients take it: past this many queued frames, or before a frame that
+	// would bring the queue past this many bytes, the reader waits. The rest of
+	// the queue is for frames that do not come from the provider.
+	acpLoadQueueHighWater      = acpClientLiveQueueCapacity / 2
+	acpLoadQueueHighWaterBytes = acpClientLiveQueueMaxBytes / 2
+	// A client that takes nothing of its full queue for this long, for
 	// instance because it still reads a long replay, is detached rather than
 	// waited for. Well below the time other devices give a request.
 	acpLoadClientStall = 10 * time.Second
@@ -101,13 +107,19 @@ var acpRequestTimeout = 500 * time.Millisecond
 var (
 	errAcpProviderInputClosed = errors.New("closed")
 	errAcpProviderInputFull   = errors.New("ACP provider input queue is full")
+	errAcpHostApproveAborted  = errors.New("host auto-approval aborted after permission downgrade")
 )
 
 // acpProviderInput is one frame queued for the provider's stdin; done, when
-// set, receives the result of writing it.
+// set, receives the result of writing it. Permission approvals carry permKey
+// and permMeta so writeProviderInput can recheck live readOnly/YOLO policy
+// immediately before writing to stdin if a downgrade happened while queued.
 type acpProviderInput struct {
-	data json.RawMessage
-	done chan<- error
+	data          json.RawMessage
+	done          chan<- error
+	permKey       string
+	permMeta      *acpPendingPermissionMeta
+	isHostApprove bool
 }
 
 // acpWireMessage is the versioned NDJSON protocol spoken over an SSH exec
@@ -201,21 +213,22 @@ type acpBridgeInfo struct {
 	// the one the bridge was started to load, until it is, and those its
 	// clients show. HandoffChild marks the bridge of an agent another agent
 	// handed a task to. See acp_session_claim.go.
-	RecoveryPending bool     `json:"recoveryPending,omitempty"`
-	OpenSessionIDs  []string `json:"openSessionIds,omitempty"`
-	HandoffChild    bool     `json:"handoffChild,omitempty"`
-	SessionTitle    string   `json:"sessionTitle,omitempty"`
-	Cwd             string   `json:"cwd,omitempty"`
-	Provider        string   `json:"provider,omitempty"`
-	CommandHash     string   `json:"commandHash,omitempty"`
-	State           string   `json:"state"`
-	ClientCount     int      `json:"clientCount"`
-	PendingRequest  int      `json:"pendingRequestCount"`
-	InFlightTurn    int      `json:"inFlightTurnCount"`
-	ActiveChildren  int      `json:"activeSubagentCount,omitempty"` // child sessions still working
-	LastActivity    int64    `json:"lastActivityUnix"`
-	StartedAt       int64    `json:"startedAtUnix"`
-	NextSequence    uint64   `json:"nextSequence"`
+	RecoveryPending  bool     `json:"recoveryPending,omitempty"`
+	OpenSessionIDs   []string `json:"openSessionIds,omitempty"`
+	HandoffChild     bool     `json:"handoffChild,omitempty"`
+	SessionTitle     string   `json:"sessionTitle,omitempty"`
+	Cwd              string   `json:"cwd,omitempty"`
+	Provider         string   `json:"provider,omitempty"`
+	PermissionPolicy string   `json:"permissionPolicy,omitempty"`
+	CommandHash      string   `json:"commandHash,omitempty"`
+	State            string   `json:"state"`
+	ClientCount      int      `json:"clientCount"`
+	PendingRequest   int      `json:"pendingRequestCount"`
+	InFlightTurn     int      `json:"inFlightTurnCount"`
+	ActiveChildren   int      `json:"activeSubagentCount,omitempty"` // child sessions still working
+	LastActivity     int64    `json:"lastActivityUnix"`
+	StartedAt        int64    `json:"startedAtUnix"`
+	NextSequence     uint64   `json:"nextSequence"`
 	// InFlightSessionRefs names, by acpPushSessionIDRef, the sessions that
 	// InFlightTurn counts a request or a turn for, so a client showing one
 	// chat is not kept busy by another on the same bridge. It is null when
@@ -283,9 +296,16 @@ type acpBridgeClient struct {
 	done     chan struct{}
 	doneOnce sync.Once
 	// room is signalled when a frame leaves send; see waitForLoadClients.
-	// lastTaken is when that last happened, in Unix nanoseconds.
+	// lastTaken is when that last happened, or when the client last took a
+	// part of such a frame, in Unix nanoseconds.
 	room      chan struct{}
 	lastTaken atomic.Int64
+	// sendsQueue is the writer's own: it is through with the replay and sends
+	// what is in send.
+	sendsQueue bool
+	// queuedBytes is the Data of the frames in send, and of a frame that is
+	// being put there; see tryEnqueueAcpClient.
+	queuedBytes atomic.Int64
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
 	// events snapshotted at attach, of which those after replayAfter are
@@ -333,6 +353,12 @@ func (c *acpBridgeClient) cancel() {
 		close(c.done)
 		_ = c.conn.Close()
 	})
+}
+
+// noteTaken records that the writer took message from send.
+func (c *acpBridgeClient) noteTaken(message acpWireMessage) {
+	c.queuedBytes.Add(-int64(len(message.Data)))
+	c.noteRoom()
 }
 
 func (c *acpBridgeClient) noteRoom() {
@@ -425,6 +451,10 @@ type acpBridge struct {
 	leaseLinger        time.Duration
 	clientWriteTimeout time.Duration
 	pendingRequests    map[string]struct{}
+	// pendingPermissions retains metadata for unanswered session/request_permission
+	// requests so policy downgrades and claimClientResponseFrom can deny newly
+	// prohibited approvals atomically under b.mu.
+	pendingPermissions map[string]acpPendingPermissionMeta
 	// pendingMcpRequests maps canonical keys of unanswered provider mcp/*
 	// requests to their original JSON-RPC id so the bridge can fail them fast
 	// with -33001 if the last serving client disappears.
@@ -487,12 +517,31 @@ type acpBridge struct {
 	mcpUi                *mcpUiBridgeState
 	handoff              *handoffBridgeState
 	// Requests the bridge sent to the provider itself; see acp_bridge_host.go.
-	hostNextID               uint64
-	hostWaiters              map[string]chan acpEnvelope
-	hostTurns                map[string]*acpHostTurn
-	hostPromptLocks          map[string]chan struct{}
-	hostAutoApprove          bool
-	hostAutoApproveBySession map[string]bool
+	hostNextID                    uint64
+	hostWaiters                   map[string]chan acpEnvelope
+	hostTurns                     map[string]*acpHostTurn
+	hostPromptLocks               map[string]chan struct{}
+	hostAutoApprove               bool
+	hostAutoApproveBySession      map[string]bool
+	hostPermissionPolicy          string
+	hostPermissionPolicyBySession map[string]string
+	hostSessionScopedPolicy       bool
+	// hostReadOnlyAutoApproveReads allows a readOnly bridge whose parent is in
+	// YOLO mode to auto-approve verified read/search/think permission requests
+	// while still denying all non-read requests.
+	hostReadOnlyAutoApproveReads          bool
+	hostReadOnlyAutoApproveReadsBySession map[string]bool
+	// hostToolCalls tracks bounded per-(session, toolCallId) tool kinds and
+	// mutation indicators for fail-closed readOnly permission evaluation.
+	// hostEvictedToolCalls retains evicted keys that carried non-read/mutation
+	// evidence; if that bounded set overflows, hostEvictedOverflowSessions (and
+	// hostEvictedToolCallsOverflow if session count exceeds its cap) fail closed.
+	hostToolCalls                map[string]acpHostTrackedToolCall
+	hostToolCallOrder            []string
+	hostEvictedToolCalls         map[string]struct{}
+	hostEvictedToolCallOrder     []string
+	hostEvictedOverflowSessions  map[string]bool
+	hostEvictedToolCallsOverflow bool
 	// hostRelay, on a bridge another bridge drives, is given each frame its
 	// provider wrote once this bridge has handled it.
 	hostRelay func(acpHostRelayFrame)
@@ -1696,7 +1745,9 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 // Only session/update frames wait. A request or a response the bridge has read
 // goes out at once, into the part of the queue kept free for it. A client that
 // takes nothing for acpLoadClientStall is detached, and resumes from its last
-// ACK. Outside a load the agent never waits for a client.
+// ACK. A device that already shows the conversation gets only the number of such
+// an update, see loadOwnerLocked, so the update's size doesn't count for it.
+// Outside a load the agent never waits for a client.
 func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 	stall := b.loadClientStall
 	if stall <= 0 {
@@ -1704,12 +1755,28 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 	}
 	started := time.Now()
 	checked := false
+	var update struct {
+		Method string `json:"method"`
+		Params struct {
+			SessionID string `json:"sessionId"`
+			Update    struct {
+				Kind string `json:"sessionUpdate"`
+			} `json:"update"`
+		} `json:"params"`
+	}
 	for {
 		var behind *acpBridgeClient
 		b.mu.Lock()
 		if len(b.loadingSessions) > 0 {
+			var route acpEventRoute
+			if checked && update.Params.Update.Kind != "state_update" {
+				route.only = b.loadOwnerLocked(update.Params.SessionID)
+			}
 			for _, client := range b.clients {
-				if len(client.send) >= acpLoadQueueHighWater {
+				queued := client.queuedBytes.Load()
+				if len(client.send) >= acpLoadQueueHighWater ||
+					queued > 0 && queued+int64(len(frame)) > acpLoadQueueHighWaterBytes &&
+						!b.passiveForLocked(client, route, "") {
 					behind = client
 					break
 				}
@@ -1720,13 +1787,13 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 			return
 		}
 		if !checked {
-			var update struct {
-				Method string `json:"method"`
-			}
-			if json.Unmarshal(frame, &update) != nil || update.Method != "session/update" {
+			_ = json.Unmarshal(frame, &update)
+			if update.Method != "session/update" {
 				return
 			}
+			// Look again, now that it is known whom the update goes to.
 			checked = true
+			continue
 		}
 		// Every client's time runs from the start of this wait, so that
 		// several stalled ones hold the agent no longer than one.
@@ -1734,13 +1801,18 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 		if taken := time.Unix(0, behind.lastTaken.Load()); taken.After(since) {
 			since = taken
 		}
-		timer := time.NewTimer(time.Until(since.Add(stall)))
+		left := time.Until(since.Add(stall))
+		if left <= 0 {
+			b.detachClient(behind.id)
+			continue
+		}
+		timer := time.NewTimer(left)
 		select {
 		case <-behind.room:
 		case <-behind.done:
 		case <-behind.displaced:
 		case <-timer.C:
-			b.detachClient(behind.id)
+			// Look again: it may have taken a part of a large frame.
 		}
 		timer.Stop()
 	}
@@ -1809,6 +1881,7 @@ func (b *acpBridge) waitForProvider() {
 		b.lastActivity = time.Now()
 	}
 	b.pendingRequests = map[string]struct{}{}
+	b.pendingPermissions = nil
 	b.pendingMcpRequests = nil
 	b.cancelledRequests = nil
 	b.cancelledOrder = nil
@@ -2248,7 +2321,7 @@ func parseAcpChildMonkeySSHMetaWithClear(raw json.RawMessage) (meta acpChildMonk
 		Model:            modelText,
 		DefaultModel:     parsed.MonkeySSH.DefaultModel,
 	}
-	if m.PermissionPolicy != "ask" {
+	if m.PermissionPolicy != acpPermissionPolicyAsk && m.PermissionPolicy != acpPermissionPolicyReadOnly {
 		m.PermissionPolicy = ""
 	}
 	clip := func(s string, max int) string {
@@ -2336,7 +2409,10 @@ func mergeAcpChildRetainedMeta(existing, incoming json.RawMessage) json.RawMessa
 		return marshalAcpChildMonkeySSHMeta(next)
 	}
 	if next.PermissionPolicy != "" {
-		prev.PermissionPolicy = next.PermissionPolicy
+		if prev.PermissionPolicy == "" ||
+			acpPermissionPolicyRank(next.PermissionPolicy) < acpPermissionPolicyRank(prev.PermissionPolicy) {
+			prev.PermissionPolicy = next.PermissionPolicy
+		}
 	}
 	if next.Agent != "" {
 		prev.Agent = next.Agent
@@ -2803,6 +2879,7 @@ func (b *acpBridge) observeClientMessage(envelope acpEnvelope) {
 	if len(envelope.Method) == 0 {
 		id := acpRequestKey(envelope.ID)
 		delete(b.pendingRequests, id)
+		delete(b.pendingPermissions, id)
 		delete(b.pendingMcpRequests, id)
 		delete(b.claimedRequests, id)
 		delete(b.directed, id)
@@ -2846,27 +2923,49 @@ func (b *acpBridge) claimClientResponseFrom(
 	}
 	key := acpRequestKey(envelope.ID)
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if _, cancelled := b.cancelledRequests[key]; cancelled {
+		b.mu.Unlock()
 		return acpClaimCancelled
 	}
 	// A request one device serves takes that device's answer only. Another
 	// that had it before answers late, with what it may never have done.
 	if request := b.directed[key]; request != nil && client != nil && client.shared &&
 		request.owner != client.identity() {
+		b.mu.Unlock()
 		return acpClaimDuplicate
 	}
 	// Only one answer per request reaches the provider. A second one comes
 	// from a client that saw the request before another client answered it,
 	// for example across a lease takeover.
 	if _, pending := b.pendingRequests[key]; !pending {
+		b.mu.Unlock()
 		return acpClaimDuplicate
+	}
+	if meta, isPerm := b.pendingPermissions[key]; isPerm &&
+		acpResponseApprovesPermission(envelope.Result, meta.params) &&
+		b.hostPermissionDecisionForSessionLocked(meta.sessionID, meta.params) == acpHostPermissionDeny {
+		// Revalidated live policy or tracked tool state now prohibits
+		// approving this request under readOnly. Atomically deny it instead
+		// of forwarding the late approval.
+		delete(b.pendingPermissions, key)
+		delete(b.pendingRequests, key)
+		delete(b.directed, key)
+		delete(b.push.attention, key)
+		b.releasePendingReplayLocked(key)
+		b.rememberCancelledRequestLocked(key)
+		denyResp := buildAcpHostDenyPermissionResponse(acpEnvelope{ID: meta.rawID, Params: meta.params})
+		b.mu.Unlock()
+		if denyResp != nil {
+			b.flushHostPermissionDenials([]json.RawMessage{denyResp}, []json.RawMessage{meta.rawID})
+		}
+		return acpClaimCancelled
 	}
 	delete(b.pendingRequests, key)
 	if b.claimedRequests == nil {
 		b.claimedRequests = map[string]bool{}
 	}
 	b.claimedRequests[key] = false
+	b.mu.Unlock()
 	return acpClaimForward
 }
 
@@ -2936,6 +3035,7 @@ func (b *acpBridge) cancelPendingRequestLocked(key string) json.RawMessage {
 		return nil
 	}
 	delete(b.pendingRequests, key)
+	delete(b.pendingPermissions, key)
 	delete(b.pendingMcpRequests, key)
 	delete(b.directed, key)
 	b.releasePendingReplayLocked(key)
@@ -3298,6 +3398,30 @@ func (b *acpBridge) publishRouted(
 		}
 		return true
 	}
+	if pendingID != "" && envelope.method == acpPermissionRequestMethod &&
+		b.hostPermissionDecisionForSessionLocked(acpSessionID(envelope.Params), envelope.Params) == acpHostPermissionDeny {
+		// Auto-deny synchronously before recording pending state or publishing
+		// to clients so no racing client can approve the request first and no
+		// phantom permission prompt or push notification is raised.
+		if len(b.subagents) > 0 {
+			if sessionID := acpSessionID(envelope.Params); !b.childInLoadLocked(sessionID) {
+				b.touchSubagentLocked(sessionID, b.clock())
+			}
+		}
+		delete(b.pendingRequests, pendingID)
+		delete(b.pendingPermissions, pendingID)
+		delete(b.claimedRequests, pendingID)
+		delete(b.directed, pendingID)
+		b.forgetCancelledRequestLocked(pendingID)
+		b.lastActivity = time.Now()
+		b.mu.Unlock()
+		if response := buildAcpHostDenyPermissionResponse(envelope); response != nil {
+			if errors.Is(b.queueProviderInput(response, nil), errAcpProviderInputFull) {
+				return false
+			}
+		}
+		return true
+	}
 	loadID := ""
 	if child != nil {
 		loadID = b.childLoadIDLocked(child.Parent)
@@ -3382,8 +3506,22 @@ func (b *acpBridge) publishRouted(
 				b.push.attention[pendingID] = request
 			}
 		}
-		hostApprove = b.hostAutoApproveForSessionLocked(acpSessionID(envelope.Params)) &&
-			envelope.method == acpPermissionRequestMethod
+		if envelope.method == acpPermissionRequestMethod {
+			if b.pendingPermissions == nil {
+				b.pendingPermissions = map[string]acpPendingPermissionMeta{}
+			}
+			b.pendingPermissions[pendingID] = acpPendingPermissionMeta{
+				rawID:     slices.Clone(envelope.ID),
+				sessionID: acpSessionID(envelope.Params),
+				params:    slices.Clone(envelope.Params),
+				rawData:   slices.Clone(data),
+			}
+			if b.hostPermissionDecisionForSessionLocked(acpSessionID(envelope.Params), envelope.Params) == acpHostPermissionApprove {
+				hostApprove = true
+			}
+		} else {
+			delete(b.pendingPermissions, pendingID)
+		}
 		// A reused id names a new request; only an older one was cancelled.
 		b.forgetCancelledRequestLocked(pendingID)
 		if acpBroadcastRequestMethod(envelope.method) {
@@ -3614,6 +3752,8 @@ func (b *acpBridge) publishRouted(
 		}
 	}
 	b.noteUnkeptOutputLocked(unkeptSession)
+	var toolUpdateDenials []json.RawMessage
+	var toolUpdateResolvedIDs []json.RawMessage
 	if transcriptKind != "" {
 		if (transcriptKind == "user_message" || transcriptKind == "user_message_chunk") &&
 			!b.childInLoadLocked(transcriptSession) {
@@ -3658,6 +3798,11 @@ func (b *acpBridge) publishRouted(
 			}
 		}
 		b.appendTranscriptLocked(transcriptKind, transcriptSession, message.Sequence, data)
+		if eventType == "output" && !notice &&
+			(transcriptKind == "tool_call" || transcriptKind == "tool_call_update" || transcriptKind == "tool_call_content_chunk") {
+			b.observeHostToolCallUpdateLocked(transcriptSession, transcriptKind, envelope.Params)
+			toolUpdateDenials, toolUpdateResolvedIDs = b.denyProhibitedPendingPermissionsLocked()
+		}
 		if turn := b.hostTurns[transcriptSession]; turn != nil {
 			turn.observe(transcriptKind, data)
 		}
@@ -3722,6 +3867,9 @@ func (b *acpBridge) publishRouted(
 			return false
 		}
 	}
+	if len(toolUpdateDenials) > 0 && !b.flushHostPermissionDenials(toolUpdateDenials, toolUpdateResolvedIDs) {
+		return false
+	}
 	if cancelResponse != nil {
 		// Never block the provider-output reader on provider stdin: a provider
 		// blocked writing output while its input pipe is full would deadlock.
@@ -3734,20 +3882,28 @@ func (b *acpBridge) publishRouted(
 	return true
 }
 
+// tryEnqueueAcpClient queues message for the client's writer. It reports false,
+// with nothing queued, when the client is gone or too far behind. The size of
+// one frame never counts against it: only what already waits does.
 func tryEnqueueAcpClient(client *acpBridgeClient, message acpWireMessage) bool {
 	select {
 	case <-client.done:
 		return false
 	default:
 	}
-	select {
-	case <-client.done:
-		return false
-	case client.send <- message:
-		return true
-	default:
-		return false
+	// Counted first: the writer may take the frame, and take its bytes off
+	// again, before the send below has returned.
+	size := int64(len(message.Data))
+	if client.queuedBytes.Add(size)-size < acpClientLiveQueueMaxBytes {
+		select {
+		case <-client.done:
+		case client.send <- message:
+			return true
+		default:
+		}
 	}
+	client.queuedBytes.Add(-size)
+	return false
 }
 
 func (b *acpBridge) failProviderProtocol() {
@@ -3927,6 +4083,10 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		b.handleOrchestratorInitSessionCommand(conn, message)
 	case acpOrchestratorWatchCommand:
 		b.handleOrchestratorWatchCommand(conn, message)
+	case acpOrchestratorSessionScopeCommand:
+		b.handleOrchestratorSessionScopeCommand(conn, message)
+	case acpOrchestratorResolveScopeCommand:
+		b.handleOrchestratorResolveScopeCommand(conn, message)
 	case orchestratorSetPolicyCommand, orchestratorReloadPolicyCommand:
 		b.handleOrchestratorSetPolicyCommand(conn, message)
 	case acpExpectClientCommand:
@@ -4419,10 +4579,23 @@ func (b *acpBridge) forwardInput(data json.RawMessage, envelope acpEnvelope) err
 	return b.forwardInputFromClient("", data, envelope)
 }
 
+func (b *acpBridge) forwardHostApproveInput(data json.RawMessage, envelope acpEnvelope) error {
+	return b.forwardInputInternal("", data, envelope, true)
+}
+
 func (b *acpBridge) forwardInputFromClient(
 	clientID string,
 	data json.RawMessage,
 	envelope acpEnvelope,
+) error {
+	return b.forwardInputInternal(clientID, data, envelope, false)
+}
+
+func (b *acpBridge) forwardInputInternal(
+	clientID string,
+	data json.RawMessage,
+	envelope acpEnvelope,
+	isHostApprove bool,
 ) error {
 	if route := b.takeHostRoute(envelope); route != nil {
 		// The answer belongs to another bridge's provider.
@@ -4464,7 +4637,27 @@ func (b *acpBridge) forwardInputFromClient(
 	} else if envelope.method == acpPromptMethod {
 		providerData = b.injectCustomInstructionsForPrompt(data, envelope, requestID)
 	}
-	if err := b.writeProvider(providerData); err != nil {
+	var permKey string
+	var permMeta *acpPendingPermissionMeta
+	if len(envelope.ID) > 0 && len(envelope.Method) == 0 {
+		key := acpRequestKey(envelope.ID)
+		b.mu.Lock()
+		if meta, ok := b.pendingPermissions[key]; ok && acpResponseApprovesPermission(envelope.Result, meta.params) {
+			copied := meta
+			permKey = key
+			permMeta = &copied
+		}
+		b.mu.Unlock()
+	}
+	if err := b.writeProviderEntry(acpProviderInput{
+		data:          providerData,
+		permKey:       permKey,
+		permMeta:      permMeta,
+		isHostApprove: isHostApprove,
+	}); err != nil {
+		if errors.Is(err, errAcpHostApproveAborted) {
+			return nil
+		}
 		if rollbackMcpServers != nil {
 			rollbackMcpServers()
 		}
@@ -4568,62 +4761,47 @@ func replayHasGap(replay []acpReplayEvent, after uint64, highWater uint64) bool 
 	return expected != highWater+1
 }
 
-// acpDeadlineWriter applies a per-chunk write deadline to each socket write
-// and clears it once the write returns, so a stalled peer cannot block a
-// bridge writer goroutine indefinitely while an idle connection has no active
-// deadline.
+// acpDeadlineWriter gives up once its peer stalls for timeout, so it cannot
+// block a bridge writer goroutine indefinitely; see writeWhileTaken. The
+// deadline is cleared once a write returns: an idle connection has none.
 type acpDeadlineWriter struct {
 	conn    net.Conn
 	timeout time.Duration
+	// client, when set, is told when a part of its queue got through.
+	client *acpBridgeClient
 }
 
 func (w acpDeadlineWriter) Write(p []byte) (int, error) {
 	total := 0
-	for len(p) > 0 {
-		chunk := p
-		if len(chunk) > attachWriteChunkBytes {
-			chunk = p[:attachWriteChunkBytes]
+	var err error
+	for total < len(p) && err == nil {
+		var written int
+		written, err = writeWhileTaken(w.conn, p[total:min(total+attachWriteChunkBytes, len(p))], w.timeout)
+		total += written
+		if written > 0 && w.client != nil && w.client.sendsQueue {
+			w.client.lastTaken.Store(time.Now().UnixNano())
 		}
-		if w.timeout > 0 {
-			_ = w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
-		}
-		n, err := w.conn.Write(chunk)
-		total += n
-		if err != nil {
-			if w.timeout > 0 {
-				_ = w.conn.SetWriteDeadline(time.Time{})
-			}
-			return total, err
-		}
-		if n <= 0 {
-			if w.timeout > 0 {
-				_ = w.conn.SetWriteDeadline(time.Time{})
-			}
-			return total, io.ErrUnexpectedEOF
-		}
-		p = p[n:]
 	}
-	if w.timeout > 0 {
-		_ = w.conn.SetWriteDeadline(time.Time{})
-	}
-	return total, nil
+	_ = w.conn.SetWriteDeadline(time.Time{})
+	return total, err
 }
 
 func (b *acpBridge) clientWriteTimeoutDuration() time.Duration {
 	if b.clientWriteTimeout > 0 {
 		return b.clientWriteTimeout
 	}
-	return socketTimeout
+	return clientStallTimeout
 }
 
 func (b *acpBridge) writeClient(client *acpBridgeClient) {
 	bw := bufio.NewWriterSize(
-		acpDeadlineWriter{conn: client.conn, timeout: b.clientWriteTimeoutDuration()},
+		acpDeadlineWriter{conn: client.conn, timeout: b.clientWriteTimeoutDuration(), client: client},
 		32*1024,
 	)
 	if !b.writeClientReplay(client, bw) {
 		return
 	}
+	client.sendsQueue = true
 	for {
 		// Prefer cancellation when both it and a queued message are ready. This
 		// avoids retaining a writer goroutine for a disconnected idle client.
@@ -4644,7 +4822,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 			writeLeaseNotice(client)
 			return
 		case message = <-client.send:
-			client.noteRoom()
+			client.noteTaken(message)
 		}
 		if err := writeAcpWireFrame(bw, message); err != nil {
 			b.detachClient(client.id)
@@ -4672,7 +4850,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 				case <-client.displaced:
 					displaced = true
 				case next := <-client.send:
-					client.noteRoom()
+					client.noteTaken(next)
 					if err := writeAcpWireFrame(bw, next); err != nil {
 						b.detachClient(client.id)
 						return
@@ -4908,8 +5086,13 @@ func (b *acpBridge) recordAck(clientID string, sequence uint64) {
 // writeProvider writes one frame to the provider's stdin, in order behind any
 // queued frame, and returns the result.
 func (b *acpBridge) writeProvider(data json.RawMessage) error {
+	return b.writeProviderEntry(acpProviderInput{data: data})
+}
+
+func (b *acpBridge) writeProviderEntry(entry acpProviderInput) error {
 	done := make(chan error, 1)
-	if err := b.queueProviderInput(data, done); err != nil {
+	entry.done = done
+	if err := b.queueProviderInputEntry(entry); err != nil {
 		return err
 	}
 	return <-done
@@ -4918,17 +5101,21 @@ func (b *acpBridge) writeProvider(data json.RawMessage) error {
 // queueProviderInput queues data for the provider's stdin and starts the
 // writer if it is idle. done, when set, receives the write's result.
 func (b *acpBridge) queueProviderInput(data json.RawMessage, done chan<- error) error {
+	return b.queueProviderInputEntry(acpProviderInput{data: data, done: done})
+}
+
+func (b *acpBridge) queueProviderInputEntry(entry acpProviderInput) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.stdin == nil {
 		return errAcpProviderInputClosed
 	}
 	if len(b.providerInput) >= acpProviderInputMaxFrames ||
-		b.providerInputBytes+len(data)+1 > acpProviderInputMaxBytes {
+		b.providerInputBytes+len(entry.data)+1 > acpProviderInputMaxBytes {
 		return errAcpProviderInputFull
 	}
-	b.providerInput = append(b.providerInput, acpProviderInput{data: data, done: done})
-	b.providerInputBytes += len(data) + 1
+	b.providerInput = append(b.providerInput, entry)
+	b.providerInputBytes += len(entry.data) + 1
 	if !b.providerInputWriting {
 		b.providerInputWriting = true
 		go b.writeProviderInput()
@@ -4951,9 +5138,69 @@ func (b *acpBridge) writeProviderInput() {
 		b.providerInput = b.providerInput[1:]
 		b.providerInputBytes -= len(frame.data) + 1
 		stdin := b.stdin
+		var resolvedNoticeID json.RawMessage
+		var reRelay func(acpHostRelayFrame)
+		var reRelayData json.RawMessage
+		abortedHostApprove := false
+		if frame.permMeta != nil {
+			decision := b.hostPermissionDecisionForSessionLocked(frame.permMeta.sessionID, frame.permMeta.params)
+			if decision == acpHostPermissionDeny {
+				// Policy downgraded to readOnly (or a tool_call_update marked
+				// the call unsafe) while this approval sat queued. Replace it
+				// with a host denial before writing to stdin.
+				delete(b.pendingPermissions, frame.permKey)
+				delete(b.claimedRequests, frame.permKey)
+				b.rememberCancelledRequestLocked(frame.permKey)
+				if denyResp := buildAcpHostDenyPermissionResponse(acpEnvelope{
+					ID:     frame.permMeta.rawID,
+					Params: frame.permMeta.params,
+				}); denyResp != nil {
+					frame.data = denyResp
+					resolvedNoticeID = frame.permMeta.rawID
+				} else {
+					frame.data = nil
+				}
+			} else if frame.isHostApprove && decision != acpHostPermissionApprove {
+				// Policy downgraded from YOLO while this host auto-approval sat
+				// queued. Restore the request to pending for the user and
+				// re-relay to any parent host relay that skipped it while
+				// approving was true.
+				delete(b.claimedRequests, frame.permKey)
+				if _, cancelled := b.cancelledRequests[frame.permKey]; !cancelled && b.state == "running" {
+					b.pendingRequests[frame.permKey] = struct{}{}
+					if b.pendingPermissions == nil {
+						b.pendingPermissions = map[string]acpPendingPermissionMeta{}
+					}
+					b.pendingPermissions[frame.permKey] = *frame.permMeta
+					reRelay = b.hostRelay
+					reRelayData = slices.Clone(frame.permMeta.rawData)
+				}
+				abortedHostApprove = true
+				frame.data = nil
+			}
+		}
 		b.mu.Unlock()
-		err := errAcpProviderInputClosed
-		if stdin != nil {
+		if resolvedNoticeID != nil {
+			b.publishNotice(acpRequestResolvedNotice(resolvedNoticeID), acpEventRoute{})
+		}
+		if reRelay != nil && len(reRelayData) > 0 {
+			// Dispatch asynchronously so relayRequest (which can call
+			// handoffRefuseRequest back into this bridge's providerInput
+			// queue) can never deadlock the sole stdin writer goroutine.
+			go reRelay(acpHostRelayFrame{
+				envelope: parseAcpEnvelope(reRelayData),
+				data:     reRelayData,
+			})
+		}
+		var err error
+		switch {
+		case abortedHostApprove:
+			err = errAcpHostApproveAborted
+		case len(frame.data) == 0:
+			err = nil
+		case stdin == nil:
+			err = errAcpProviderInputClosed
+		default:
 			if _, err = stdin.Write(frame.data); err == nil {
 				_, err = stdin.Write([]byte{'\n'})
 			}
@@ -4976,26 +5223,27 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	b.settleHeldTurnsLocked(now)
 	b.releaseStaleRewindsLocked()
 	info := acpBridgeInfo{
-		ID:              b.id,
-		ProviderID:      b.providerID,
-		SessionID:       b.sessionID,
-		OpenSessionIDs:  b.openSessionIDsLocked(),
-		RecoveryPending: b.recoveredChat && b.resumeSessionID != "" && b.sessionID == "",
-		HandoffChild:    b.handoffParent != "",
-		SessionTitle:    b.sessionTitleLocked(),
-		Cwd:             b.cwd,
-		Provider:        b.provider,
-		CommandHash:     b.commandHash,
-		State:           b.state,
-		DrainingExit:    b.exitDrain != nil,
-		ClientCount:     len(b.clients),
-		PendingRequest:  len(b.pendingRequests),
-		InFlightTurn:    len(b.inFlightTurns) + len(b.push.activeTurns),
-		LastActivity:    b.lastActivity.Unix(),
-		StartedAt:       b.startedAt.Unix(),
-		NextSequence:    b.nextSequence,
-		Writer:          b.writerInfoLocked(now),
-		ActiveChildren:  b.activeSubagentCountLocked(now),
+		ID:               b.id,
+		ProviderID:       b.providerID,
+		SessionID:        b.sessionID,
+		OpenSessionIDs:   b.openSessionIDsLocked(),
+		RecoveryPending:  b.recoveredChat && b.resumeSessionID != "" && b.sessionID == "",
+		HandoffChild:     b.handoffParent != "",
+		SessionTitle:     b.sessionTitleLocked(),
+		Cwd:              b.cwd,
+		Provider:         b.provider,
+		PermissionPolicy: b.hostPermissionPolicyForSessionLocked(b.sessionID),
+		CommandHash:      b.commandHash,
+		State:            b.state,
+		DrainingExit:     b.exitDrain != nil,
+		ClientCount:      len(b.clients),
+		PendingRequest:   len(b.pendingRequests),
+		InFlightTurn:     len(b.inFlightTurns) + len(b.push.activeTurns),
+		LastActivity:     b.lastActivity.Unix(),
+		StartedAt:        b.startedAt.Unix(),
+		NextSequence:     b.nextSequence,
+		Writer:           b.writerInfoLocked(now),
+		ActiveChildren:   b.activeSubagentCountLocked(now),
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
 

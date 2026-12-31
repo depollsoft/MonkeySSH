@@ -74,6 +74,7 @@ import '../support/fake_agent_worktree.dart';
 import '../support/settings_import_test_helpers.dart'
     show FakeAuthService, MockAuthStateNotifier;
 import '../helpers/tooltip_finder.dart';
+import 'home_screen_projects_cases.dart';
 
 MockMonkeyMuxService _homeMonkeyMuxService() {
   final service = MockMonkeyMuxService();
@@ -392,6 +393,7 @@ Host _buildHost({
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 Snippet _buildSnippet({
@@ -483,6 +485,8 @@ void main() {
     registerFallbackValue(MockSshSession());
     registerFallbackValue(MonetizationFeature.agentLaunchPresets);
   });
+
+  registerHomeProjectsCases();
 
   Widget buildMobileHomeScreen({
     required AppDatabase db,
@@ -4750,9 +4754,12 @@ void main() {
           extraFlags: any(named: 'extraFlags'),
         ),
       ).thenAnswer((_) async {});
-      when(
-        () => tmuxService.detectInstalledAgentTools(session),
-      ).thenAnswer((_) async => const <AgentLaunchTool>{AgentLaunchTool.codex});
+      when(() => tmuxService.detectInstalledAgentTools(session)).thenAnswer(
+        (_) async => const <AgentLaunchTool>{
+          AgentLaunchTool.codex,
+          AgentLaunchTool.pi,
+        },
+      );
       when(
         () => discoveryService.discoverSessionsStream(
           session,
@@ -4819,7 +4826,10 @@ void main() {
       expect(find.text('Claude Code'), findsNothing);
       await tester.drag(find.text('work · 1 window'), const Offset(0, -120));
       await tester.pump();
-      await tester.tap(find.text('Codex'));
+      await tester.tap(find.text('Pi'));
+      await tester.pumpAndSettle();
+      expect(find.text('Resume codex work'), findsNothing);
+      await tester.tap(find.widgetWithText(ChoiceChip, 'All agents'));
       await tester.pump();
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('Resume codex work'));

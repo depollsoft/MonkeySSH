@@ -1164,6 +1164,49 @@ void registerAcpConnectionSupportTests() {
       }
     });
 
+    test('RemoteAcpHandoffAgents passes OPENCODE_PERMISSION in YOLO mode and '
+        'keeps safeCommand non-YOLO', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            final channel = MockSSHSession();
+            when(() => channel.stdout).thenAnswer(
+              (_) => Stream<Uint8List>.value(
+                Uint8List.fromList(
+                  utf8.encode(
+                    'opencode\u001f/usr/local/bin/opencode\n'
+                    '$acpExecutableProbeCompleteMarker\n',
+                  ),
+                ),
+              ),
+            );
+            when(() => channel.stderr)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => channel.done).thenAnswer((_) async {});
+            when(() => channel.exitCode).thenReturn(0);
+            when(channel.close).thenReturn(null);
+            return channel;
+          });
+      final session = SshSession(
+        connectionId: 92,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'example.test',
+          port: 22,
+          username: 'dev',
+        ),
+      );
+      final discovery = RemoteAcpHandoffAgents(sessionFor: (_) => session);
+      final yoloAgents = await discovery.list(7, startInYoloMode: true);
+      final opencode = yoloAgents.singleWhere((a) => a.id == 'opencode');
+      expect(opencode.command, contains('OPENCODE_PERMISSION='));
+      expect(opencode.command, contains('allow'));
+      expect(opencode.safeCommand, isNotNull);
+      expect(opencode.safeCommand, isNot(contains('OPENCODE_PERMISSION')));
+    });
+
     test(
       'selects Cursor sign-in vs keychain unlock recovery by error kind',
       () async {
