@@ -13,7 +13,7 @@ func TestAcpWaitHoldsOneRequestUntilTheChatEnds(t *testing.T) {
 	bridge, stop := startTestAcpBridge(t, "read line")
 	defer stop()
 	requests := 0
-	status := acpWaitStatus()
+	status := acpWaitStatus(t.Context())
 	held := make(chan struct{})
 	done := make(chan error, 1)
 	ticks := make(chan time.Time)
@@ -49,7 +49,7 @@ func TestAcpWaitHoldsOneRequestUntilTheChatEnds(t *testing.T) {
 func TestAcpWaitReturnsWhenTheChatIsStopped(t *testing.T) {
 	bridge, stop := startTestAcpBridge(t, "trap '' TERM; while :; do sleep 1; done")
 	defer stop()
-	status := acpWaitStatus()
+	status := acpWaitStatus(t.Context())
 	if _, err := status(bridge.id); err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestAcpWaitDrainsFinalOutputBeforeWindowCleanup(t *testing.T) {
 			close(ticks)
 			done := make(chan error, 1)
 			go func() {
-				err := waitForAcpBridge(bridge.id, acpWaitStatus(), ticks, io.Discard)
+				err := waitForAcpBridge(bridge.id, acpWaitStatus(t.Context()), ticks, io.Discard)
 				bridge.beginStop()
 				done <- err
 			}()

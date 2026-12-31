@@ -45,7 +45,7 @@ func hostedAcpBridgeIDs() map[string]bool {
 
 // startSupersededCheck ends the parts of an outgoing server that an update left
 // without a purpose. The outgoing server stays because native chats run inside
-// it, but it also keeps a placeholder window, with its own `acp wait` process,
+// it, but it also keeps a placeholder window, waiting for the end of the chat,
 // for every chat that runs in a still older server. Without this check each
 // update during a long chat left one more idle server behind.
 func (s *muxServer) startSupersededCheck() {
@@ -195,7 +195,7 @@ func (s *muxServer) nextForeignNativeWindow(hosted func() map[string]bool) (stri
 		return "", s.beginIdleShutdownLocked()
 	}
 	// Closing a native window stops its chat. Without the bridge ID this is an
-	// ordinary window whose process happens to be `acp wait`.
+	// ordinary window that happens to run `acp wait`.
 	foreign.nativeAcpBridgeID = ""
 	// Closing a window also withdraws its notifications from the user's
 	// devices. The chat goes on, so they stay.

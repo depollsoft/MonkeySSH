@@ -707,11 +707,15 @@ func TestOverlappingRestartsPreserveWindowOrder(t *testing.T) {
 
 	origStop := stopNativeAcpBridgeForWindow
 	origStart := startAcpBridgeForReplace
+	origArgs := nativeAcpWindowArguments
 	t.Cleanup(func() {
 		stopNativeAcpBridgeForWindow = origStop
 		startAcpBridgeForReplace = origStart
+		nativeAcpWindowArguments = origArgs
 	})
 	stopNativeAcpBridgeForWindow = func(string) error { return nil }
+	// Nothing serves these bridges, which would close their windows.
+	nativeAcpWindowArguments = func(string) ([]string, error) { return []string{"/bin/sleep", "60"}, nil }
 
 	aRetired := make(chan struct{})
 	bRetired := make(chan struct{})
