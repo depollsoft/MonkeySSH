@@ -23,8 +23,9 @@ type attachReplayImages struct {
 	width      int
 	height     int
 	alternate  bool
-	// dataDeletes is the window's kittyDataDeletes as the replay was queued.
-	dataDeletes uint64
+	// dataDeletes is the window's kittyDataDeletes as the replay was queued,
+	// and seq is kittyImageStoreSeq.
+	dataDeletes, seq uint64
 	// tokens holds the token of the data sent for each image id.
 	tokens map[string]uint32
 }
@@ -62,11 +63,6 @@ func (s *muxServer) attachReplayImagesLocked(
 			if event.id == "" || event.delete || event.mappingOnly || event.animation {
 				continue
 			}
-			// One that makes a virtual placement with its data may since have
-			// been sent with another placement and the same data.
-			if kittyNonZero(event.control["U"]) {
-				continue
-			}
 			if token, ok := window.kittyImageToken[event.id]; ok && len(window.kittyImageAnimations[event.id]) == 0 {
 				tokens[event.id] = token
 			}
@@ -87,6 +83,7 @@ func (s *muxServer) attachReplayImagesLocked(
 		height:      s.publishedHeight,
 		alternate:   alternate,
 		dataDeletes: window.kittyDataDeletes,
+		seq:         kittyImageStoreSeq.Load(),
 		tokens:      tokens,
 	}
 }
@@ -113,8 +110,9 @@ func (s *muxServer) noteAttachReplayImages(window *muxWindow, images *attachRepl
 // attach's when the redraw was started again, the size or the screen changed
 // since, or the program deleted images: the client frees the data of one whose
 // last placement goes, and it lacks placements that the window has. An image
-// replaced under its id has another token. One that got an animation since is
-// sent anew, as the frame adds all its frames and the client may have had some
+// that the program has sent again since is sent anew, even with the same data,
+// as it may have another size or virtual placement. So is one that got an
+// animation, as the frame adds all its frames and the client may have had some
 // of them before the pause.
 func (s *muxServer) fallbackClientImagesLocked(window *muxWindow) map[string]uint32 {
 	if len(s.attachClients) > 1 ||
@@ -130,7 +128,7 @@ func (s *muxServer) fallbackClientImagesLocked(window *muxWindow) map[string]uin
 		images.dataDeletes == window.kittyDataDeletes &&
 		images.alternate == window.alternateScreenModeActiveLocked() {
 		for id := range images.tokens {
-			if len(window.kittyImageAnimations[id]) > 0 {
+			if window.kittyImageSeq[id] > images.seq {
 				delete(images.tokens, id)
 			}
 		}

@@ -160,6 +160,12 @@ func TestAttachFrameSendsImagesAgainWhenInDoubt(t *testing.T) {
 			},
 			again: []int{2},
 		},
+		"an image sent again in another size": {
+			during: func(_ *testing.T, server *muxServer, window *muxWindow, _ *recordingConn) {
+				server.handleWindowOutput(window.id, []byte("\x1b[2;10H\x1b_Ga=T,i=2,c=3,r=2,C=1,q=2,"+kittyPixelRoot+"\x1b\\"))
+			},
+			again: []int{2},
+		},
 		"an image got an animation": {
 			during: func(_ *testing.T, server *muxServer, window *muxWindow, _ *recordingConn) {
 				server.handleWindowOutput(window.id, []byte("\x1b_Ga=f,i=2,q=2,"+kittyPixelRoot+"\x1b\\"))
@@ -241,20 +247,16 @@ func TestAttachFrameSendsImagesAgainWhenInDoubt(t *testing.T) {
 // TestAttachReplayImagesLeaveOutWhatTheClientMayLack covers images that travel
 // in a replay and still have to be in the frame that follows it.
 func TestAttachReplayImagesLeaveOutWhatTheClientMayLack(t *testing.T) {
-	// Image 7 is on the main screen behind the program, image 8 is an animation
-	// and image 9 makes a virtual placement.
+	// Image 7 is on the main screen behind the program, and image 8 is an
+	// animation.
 	stream := "\x1b[5;1H\x1b_Ga=T,i=7,C=1,q=2," + kittyPixelRoot + "\x1b\\" + pictureProgramStream(2) +
-		"\x1b_Ga=t,i=8,q=2," + kittyPixelRoot + "\x1b\\\x1b_Ga=f,i=8,q=2," + kittyPixelRoot + "\x1b\\" +
-		"\x1b_Ga=T,U=1,i=9,c=2,r=1,q=2," + kittyPixelRoot + "\x1b\\"
+		"\x1b_Ga=t,i=8,q=2," + kittyPixelRoot + "\x1b\\\x1b_Ga=f,i=8,q=2," + kittyPixelRoot + "\x1b\\"
 	server, window, conn := attachHoldingRedraw(t, stream, testAppClientID)
 	waitForTestAttachWrites(t, server)
 	for _, id := range []int{1, 2, 7, 8} {
 		if countImageSends(conn.String(), id) == 0 {
 			t.Errorf("the replay does not carry image %d", id)
 		}
-	}
-	if !strings.Contains(conn.String(), ",i=9,c=2,") {
-		t.Error("the replay does not carry image 9")
 	}
 	server.mu.Lock()
 	images := window.redrawForwardingAttachImages
