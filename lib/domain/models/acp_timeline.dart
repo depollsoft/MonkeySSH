@@ -601,6 +601,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     AcpToolStatus? status,
     List<AcpToolContent> content = const <AcpToolContent>[],
     bool hasWholeContent = false,
+    bool contentTruncated = false,
     AcpToolImageResults? imageResults,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     Object? rawInput,
@@ -630,6 +631,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     status: status,
     content: content,
     hasWholeContent: hasWholeContent,
+    contentTruncated: contentTruncated,
     imageState: imageResults == null
         ? _toolImageStateFromContent(content)
         : _toolImageStateFromResults(imageResults),
@@ -665,6 +667,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.status,
     List<AcpToolContent> content = const <AcpToolContent>[],
     this.hasWholeContent = false,
+    this.contentTruncated = false,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     this.rawInput,
     this.rawOutput,
@@ -719,6 +722,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Whether [content] has been here since the call began or the agent last
   /// replaced it, so that nothing goes before it.
   final bool hasWholeContent;
+
+  /// True when retention discarded whole content blocks. A remaining
+  /// text block may then describe only part of an omitted edit.
+  final bool contentTruncated;
 
   final _AcpToolImageState _imageState;
 
@@ -912,6 +919,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       toolKind: update.toolKind ?? toolKind,
       status: nextStatus,
       content: nextContent,
+      contentTruncated: update.content == null && contentTruncated,
       hasWholeContent:
           hasWholeContent ||
           update.content != null ||
@@ -962,6 +970,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     status: status,
     content: [...content, item],
     hasWholeContent: hasWholeContent,
+    contentTruncated: contentTruncated,
     imageState: _appendToolImageState(_imageState, item),
     locations: locations,
     rawInput: rawInput,
@@ -1042,6 +1051,9 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       status: merged.status,
       content: merged.content,
       hasWholeContent: merged.hasWholeContent,
+      contentTruncated:
+          later.contentTruncated ||
+          (!later.hasWholeContent && contentTruncated),
       imageState: later.hasWholeContent
           ? later._imageState
           : merged._imageState,
@@ -1088,6 +1100,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         status: status,
         content: content,
         hasWholeContent: hasWholeContent,
+        contentTruncated: contentTruncated,
         locations: locations,
         imageState: _imageState,
         rawInput: rawInput,
@@ -1131,6 +1144,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     status: status ?? this.status,
     content: content,
     hasWholeContent: hasWholeContent,
+    contentTruncated: contentTruncated,
     locations: locations,
     imageState: _imageState,
     rawInput: rawInput ?? this.rawInput,
@@ -1188,6 +1202,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
             other.mcpUiAttachments,
           ) &&
           hasWholeContent == other.hasWholeContent &&
+          contentTruncated == other.contentTruncated &&
           const ListEquality<AcpToolContent>().equals(content, other.content) &&
           const ListEquality<AcpToolLocation>().equals(
             locations,
@@ -1224,6 +1239,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       const DeepCollectionEquality().hash(meta),
       const ListEquality<McpUiAttachment>().hash(mcpUiAttachments),
       hasWholeContent,
+      contentTruncated,
       const ListEquality<AcpToolContent>().hash(content),
       const ListEquality<AcpToolLocation>().hash(locations),
     ),
@@ -2038,13 +2054,24 @@ int _approximateToolContentBytes(AcpToolContent content) =>
             _utf8ByteLength(path) +
                 _utf8ByteLength(oldText ?? '') +
                 _utf8ByteLength(newText) +
-                (patch == null ? 0 : _utf8ByteLength(patch.text) + 16) +
+                (patch == null
+                    ? 0
+                    : _utf8ByteLength(patch.text) +
+                          _utf8ByteLength(patch.format) +
+                          _approximateJsonBytes(patch.meta) +
+                          _approximateJsonBytes(patch.extensions) +
+                          16) +
                 changes.fold<int>(
                   0,
                   (sum, c) =>
                       sum +
                       _utf8ByteLength(c.path) +
                       _utf8ByteLength(c.oldPath ?? '') +
+                      _utf8ByteLength(c.operation) +
+                      _utf8ByteLength(c.fileType ?? '') +
+                      _utf8ByteLength(c.mimeType ?? '') +
+                      _approximateJsonBytes(c.meta) +
+                      _approximateJsonBytes(c.extensions) +
                       32,
                 ),
           AcpToolTerminal(:final terminalId) => terminalId.length + 16,
@@ -4237,6 +4264,7 @@ class AcpTimelineBuilder {
       status: defaults?.status,
       content: defaults?.content ?? const [],
       hasWholeContent: defaults?.hasWholeContent ?? false,
+      contentTruncated: defaults?.contentTruncated ?? false,
       imageState: defaults?._imageState ?? _emptyToolImageState,
       locations: defaults?.locations ?? const [],
       rawInput: defaults?.rawInput,
@@ -5690,6 +5718,8 @@ class AcpTimelineBuilder {
       imageState: boundedImageState,
       content: [for (var i = 0; i < entry.content.length; i++) ?keptContent[i]],
       hasWholeContent: entry.hasWholeContent,
+      contentTruncated:
+          entry.contentTruncated || keptContent.length < entry.content.length,
       locations: locations,
       rawInput: rawInput,
       rawOutput: rawOutput,

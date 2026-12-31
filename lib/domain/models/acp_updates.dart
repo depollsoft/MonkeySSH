@@ -827,12 +827,22 @@ final class AcpToolDiff extends AcpToolContent {
 
   /// Stands for a diff of the file at [path], or of all in [changes], that is
   /// too large to keep.
-  const AcpToolDiff.leftOut(this.path, {this.changes = const <AcpDiffChange>[]})
-    : oldText = null,
-      newText = '',
-      patch = const AcpDiffPatch(format: kAcpLeftOutDiffFormat, text: ''),
-      meta = const <String, Object?>{},
-      extensions = const <String, Object?>{};
+  factory AcpToolDiff.leftOut(
+    String path, {
+    List<AcpDiffChange> changes = const [],
+  }) => AcpToolDiff(
+    path: path,
+    newText: '',
+    patch: const AcpDiffPatch(format: kAcpLeftOutDiffFormat, text: ''),
+    changes: List.unmodifiable([
+      for (final change in changes)
+        AcpDiffChange(
+          operation: change.operation,
+          path: change.path,
+          oldPath: change.oldPath,
+        ),
+    ]),
+  );
 
   /// Parses a tool diff.
   factory AcpToolDiff.fromJson(AcpJsonMap json) {

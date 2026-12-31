@@ -303,6 +303,98 @@ void main() {
     }
   });
 
+  test('an omission retains paths without descriptor or patch metadata', () {
+    final payload = 'sensitive-data' * 160000;
+    for (final patch in ['small', file * 9]) {
+      final chat = AcpTimelineBuilder();
+      _apply(chat, {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'edit',
+        'title': 'edit',
+        'kind': 'edit',
+        'status': 'completed',
+        'content': [
+          {
+            'type': 'diff',
+            'changes': [
+              {
+                'operation': 'move',
+                'path': _path,
+                'oldPath': '/work/before',
+                '_meta': {'data': payload},
+                'extra': payload,
+              },
+            ],
+            'patch': {'format': 'git_patch', 'text': patch},
+          },
+        ],
+      });
+      final record = jsonEncode(chat.record()!.toJson());
+      expect(record.length, lessThan(1024 * 1024));
+      expect(record.contains('sensitive-data'), isFalse);
+      final diff = _card(chat).diffs.single;
+      expect(diff.changes.single.oldPath, '/work/before');
+      expect(diff.unifiedDiff, endsWith(kAcpDiffLeftOutNotice));
+    }
+  });
+
+  test('a dropped output block keeps its warning after saving the chat', () {
+    final chat = AcpTimelineBuilder();
+    const patch = '--- a/$_path\n+++ b/$_path\n@@ -1 +1 @@\n-before\n+after';
+    _apply(chat, {
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'edit',
+      'title': 'edit',
+      'kind': 'edit',
+      'status': 'completed',
+      'content': [
+        {'type': 'diff', 'path': _path, 'newText': file * 9},
+        for (final text in ['$patch${file * 9}', patch])
+          {
+            'type': 'content',
+            'content': {'type': 'text', 'text': text},
+          },
+      ],
+    });
+    final record = jsonDecode(jsonEncode(chat.record()!.toJson()));
+    for (final view in [
+      chat,
+      acpTimelineBuilderFromRecord(AcpJson.object(record)!),
+    ]) {
+      final diffs = _card(view).diffs;
+      expect(diffs.first.unifiedDiff, contains('+after'));
+      expect(diffs.last.unifiedDiff, endsWith(kAcpDiffLeftOutNotice));
+    }
+  });
+
+  test('a skipped second section cannot prove a complete patch', () {
+    final huge = file * 9;
+    const header = '--- a/$_path\n+++ b/$_path';
+    const patch = '$header\n@@ -1 +1 @@\n-before\n+after';
+    for (final source in [
+      '$patch\n$header\n-old\n+new',
+      '$patch\n$header',
+      '$patch\ndiff --git a/$_path b/$_path',
+      '$patch\n$patch',
+    ]) {
+      for (final viaInput in [true, false]) {
+        final diffs = _card(
+          _chat(
+            [(huge, '$huge!')],
+            rawInput: viaInput ? {'patch': source} : null,
+            rawOutput: viaInput ? null : source,
+          ),
+        ).diffs;
+        expect(diffs.first.unifiedDiff, contains('+after'));
+        expect(
+          diffs.last.unifiedDiff.endsWith(kAcpDiffLeftOutNotice),
+          source != '$patch\n$patch',
+          reason: source,
+        );
+      }
+    }
+  });
+
   test('names every file of a patch that is too large to keep', () {
     List<p.AcpDiff> shown(List<AcpJsonMap> changes) {
       final chat = AcpTimelineBuilder(clock: () => DateTime(2026));
@@ -389,7 +481,11 @@ void main() {
       'patch': {'format': 'git_patch', 'text': file * 9},
     };
     var listed = 0;
-    for (var files = 9340; files < 9380; files++) {
+    // The 80-byte path, operation, two empty metadata maps and overhead
+    // now all count toward the descriptor's cost.
+    const bytesPerFile = 80 + 6 + 2 + 2 + 32;
+    const boundary = 1024 * 1024 ~/ bytesPerFile;
+    for (var files = boundary - 20; files < boundary + 20; files++) {
       final chat = AcpTimelineBuilder(clock: () => DateTime(2026));
       _apply(chat, {
         'sessionUpdate': 'tool_call',

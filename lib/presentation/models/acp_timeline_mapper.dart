@@ -2518,6 +2518,7 @@ AcpToolCallEntry _mapToolCall(
     // Image extraction can select a complete last text block from an
     // envelope that lost earlier changes to the same file.
     if (leftOutDiffs.isNotEmpty &&
+        !entry.contentTruncated &&
         outputMap?['_truncated'] != true &&
         rawOutputMap?['_truncated'] != true &&
         asToolJsonMap(entry.rawOutput)?['_truncated'] != true &&
@@ -2535,7 +2536,9 @@ AcpToolCallEntry _mapToolCall(
       buildUnifiedDiff: _buildUnifiedDiff,
     );
     diffs.addAll(synthesized);
-    if (leftOutDiffs.isNotEmpty && inputMap?['_truncated'] != true) {
+    if (leftOutDiffs.isNotEmpty &&
+        !entry.contentTruncated &&
+        inputMap?['_truncated'] != true) {
       final patch = acpRawInputPatch(inputMap);
       if (patch == null || _completeTextPatch(patch, synthesized)) {
         coveredPaths.addAll(synthesized.map((diff) => diff.path));
@@ -3924,9 +3927,27 @@ bool _completeTextPatch(String source, List<AcpDiff> diffs) {
   if (text.startsWith('…') || text.endsWith('…') || text.contains('\n…\n')) {
     return false;
   }
-  // The parser normalizes even a partial Codex patch into counted hunks.
-  if (hasAcpCodexPatchHeader(text)) return text.endsWith('\n*** End Patch');
-  return diffs.every((diff) => _hasCompleteHunks(diff.unifiedDiff));
+  // The display parser skips malformed sections. Count headers in the
+  // original source as well, including repeated edits of the same file.
+  int count(String pattern) =>
+      RegExp(pattern, multiLine: true).allMatches(text).length;
+  final oldFiles = count(r'^---[ \t]');
+  final newFiles = count(r'^\+\+\+[ \t]');
+  final gitFiles = count(r'^diff --git[ \t]');
+  if (hasAcpCodexPatchHeader(text)) {
+    // Codex uses a closing marker instead of counted hunks.
+    return oldFiles == 0 &&
+        newFiles == 0 &&
+        gitFiles == 0 &&
+        count(r'^\*\*\* Begin Patch\r?$') == 1 &&
+        count(r'^\*\*\* End Patch\r?$') == 1 &&
+        text.endsWith('\n*** End Patch') &&
+        count(r'^\*\*\* (?:Update|Add|Delete) File:') == diffs.length;
+  }
+  return oldFiles == diffs.length &&
+      newFiles == diffs.length &&
+      (gitFiles == 0 || gitFiles == diffs.length) &&
+      diffs.every((diff) => _hasCompleteHunks(diff.unifiedDiff));
 }
 
 bool _hasCompleteHunks(String patch) {
