@@ -180,8 +180,9 @@ func acpEditHunks(oldText, newText string) string {
 		oldAt, newAt = oldAt+start-at, newAt+start-at
 		hunk := steps[start:end]
 		oldCount, newCount := len(hunk)-strings.Count(hunk, "+"), len(hunk)-strings.Count(hunk, "-")
-		fmt.Fprintf(&hunks, "@@ -%d,%d +%d,%d @@\n",
-			oldAt+min(1, oldCount), oldCount, newAt+min(1, newCount), newCount)
+		// Neither count is 0, since a text has at least one line, which stands in
+		// the hunk as context if nothing else.
+		fmt.Fprintf(&hunks, "@@ -%d,%d +%d,%d @@\n", oldAt+1, oldCount, newAt+1, newCount)
 		for _, step := range []byte(hunk) {
 			line := ""
 			if step != '+' {
@@ -285,13 +286,13 @@ func applyAcpEditHunks(text, hunks string) (string, bool) {
 			return "", false
 		}
 		next++
-		start := oldStart - min(1, oldCount)
+		start := oldStart - 1
 		if start < at || start > len(oldLines) {
 			return "", false
 		}
 		made = append(made, oldLines[at:start]...)
 		at = start
-		if len(made) != newStart-min(1, newCount) {
+		if len(made) != newStart-1 {
 			return "", false
 		}
 		for ; oldCount > 0 || newCount > 0; next++ {

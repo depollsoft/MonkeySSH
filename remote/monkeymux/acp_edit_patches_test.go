@@ -309,6 +309,23 @@ func TestAcpEditPatchesGoToTheDevicesThatAsk(t *testing.T) {
 	}
 }
 
+// The bridge writes several messages at once to a client without writer_lease.
+func TestAcpEditPatchesGoToAClientWithoutLease(t *testing.T) {
+	t.Parallel()
+	bridge := newHistoryTestBridge(t)
+	conn, reader := attachTestClient(t, bridge, acpWireMessage{
+		Capabilities: []string{acpEditPatchesCapability}, LastAck: bridge.nextSequence,
+	})
+	readTestAcpFrame(t, reader, conn)
+	// The first is not read before the others wait in the queue.
+	for number := range 6 {
+		publishTranscriptTest(t, bridge, editTestUpdate(t, number))
+	}
+	for number := range 6 {
+		checkEditTestPatch(t, readTestAcpFrame(t, reader, conn).Data, number)
+	}
+}
+
 func TestAcpEditPatchesGoWithTheHistory(t *testing.T) {
 	t.Parallel()
 	bridge := newHistoryTestBridge(t)
