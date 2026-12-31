@@ -77,8 +77,13 @@ enum _StageState { pending, active, done, failed }
 
 enum _Phase { choose, working, verified, failed, finished }
 
-/// Sentinel for "generate a new key" in the key picker.
+/// Negative IDs distinguish generation choices from saved keys.
 const _generateNewKey = -1;
+const _generateHybridKey = -2;
+
+SshKeyType _generationType(int selectedId) => selectedId == _generateHybridKey
+    ? SshKeyType.mlDsa44Ed25519
+    : SshKeyType.ed25519;
 
 /// Height below which the footer actions scroll with the body so short
 /// landscape and propped-fold viewports keep room for the key list.
@@ -379,7 +384,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
           .read(keyServiceProvider)
           .generateKey(
             name: _generatedKeyName(liveHost.label),
-            keyType: SshKeyType.ed25519,
+            keyType: _generationType(effectiveSelectedId),
           );
       if (!mounted) return;
       if (generated == null) {
@@ -497,7 +502,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
             .read(keyServiceProvider)
             .generateKey(
               name: _generatedKeyName(liveHost.label),
-              keyType: SshKeyType.ed25519,
+              keyType: _generationType(effectiveSelectedId),
             );
         if (generated == null) {
           _fail(KeyInstallStage.generate, 'Couldn’t generate a key.');
@@ -841,9 +846,11 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
 
   int _resolveSelectedKeyId(List<SshKey> usableKeys, Host liveHost) {
     final current = _selectedKeyId;
-    if (current == _generateNewKey) return _generateNewKey;
     if (current != null &&
-        (usableKeys.any((key) => key.id == current) || _key?.id == current)) {
+        (current == _generateNewKey ||
+            current == _generateHybridKey ||
+            usableKeys.any((key) => key.id == current) ||
+            _key?.id == current)) {
       return current;
     }
     return _defaultSelectedKeyId(usableKeys, liveHost);
@@ -951,6 +958,16 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
                 subtitleIsMono: false,
                 selected: effectiveSelectedId == _generateNewKey,
                 onTap: () => setState(() => _selectedKeyId = _generateNewKey),
+              ),
+              Divider(height: 1, color: colorScheme.outlineVariant),
+              _KeyOptionRow(
+                icon: Icons.add_circle_outline_rounded,
+                title: 'Generate a post-quantum key',
+                subtitle: 'ML-DSA-44 + Ed25519 · OpenSSH 10.6+',
+                subtitleIsMono: false,
+                selected: effectiveSelectedId == _generateHybridKey,
+                onTap: () =>
+                    setState(() => _selectedKeyId = _generateHybridKey),
               ),
             ],
           ),
@@ -1271,13 +1288,16 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
             onPressed: isLiveSessionDisconnected
                 ? null
                 : () {
-                    setState(() => _selectedKeyId = _generateNewKey);
+                    final choice = key?.keyType == 'ssh-mldsa44-ed25519'
+                        ? _generateHybridKey
+                        : _generateNewKey;
+                    setState(() => _selectedKeyId = choice);
                     unawaited(
                       _start(
                         const [],
                         liveHost,
                         updateHost: _plannedUpdateHost,
-                        effectiveSelectedId: _generateNewKey,
+                        effectiveSelectedId: choice,
                       ),
                     );
                   },
@@ -1985,7 +2005,7 @@ class _StageRow extends StatelessWidget {
       _StageState.failed => 'failed',
     };
     final label = switch (stage) {
-      KeyInstallStage.generate => 'Generate an Ed25519 key',
+      KeyInstallStage.generate => 'Generate a new key',
       KeyInstallStage.connect => 'Connect with the saved login',
       KeyInstallStage.install => 'Add the key to authorized_keys',
       KeyInstallStage.verify => 'Reconnect with only the key',
