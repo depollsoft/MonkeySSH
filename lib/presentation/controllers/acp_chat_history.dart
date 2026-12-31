@@ -549,6 +549,9 @@ class AcpChatHistory extends ChangeNotifier {
     for (var i = 0; i < gone; i++) {
       _dropped.add((entry: previous[i], beforeJoin: i < start));
     }
+    // These rows are still part of the conversation the reader can see,
+    // but the loader can no longer find their pictures in the live timeline.
+    _onPage?.call(domain.AcpTimeline(entries: previous.sublist(0, gone)));
     if (start < gone) _liveFrom = first.order;
     _keepBounds(fromEnd: false);
     // A reader at the start of it all keeps their place, and the newest go.

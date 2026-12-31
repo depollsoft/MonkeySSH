@@ -497,6 +497,41 @@ void main() {
     expect(page.entries, hasLength(1));
   });
 
+  test(
+    'reattaching while an earlier replay fails still gets pictures',
+    () async {
+      final data = _data(1, 8000);
+      final picture = chat.add(data);
+      chat.timeline = _timeline([picture]);
+      final started = Completer<void>();
+      final previous = Completer<void>();
+      var calls = 0;
+      final loader = AcpLatePictureLoader(
+        request: chat._answer,
+        available: () => true,
+        settled: ({required forReuse}) async {
+          if (++calls == 1) {
+            started.complete();
+            await previous.future;
+          }
+        },
+        timeline: () => chat.timeline,
+        onLoaded: () {},
+        diagnostics: const NoopDiagnosticsLogger(),
+      );
+      addTearDown(loader.dispose);
+      show(picture);
+      loader.attached();
+      await started.future;
+      loader.attached();
+      previous.completeError(StateError('old replay interrupted'));
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, 2);
+      await _until(() => picture.data.isNotEmpty);
+      expect(picture.data, data);
+    },
+  );
+
   test('waits for the words', () async {
     final image = _late(_data(1, 60 * 1024));
     final settled = Completer<void>();

@@ -105,7 +105,7 @@ class AcpLatePictureLoader {
   final _engagement = UserEngagementMonitor.instance.level;
   var _away = UserEngagementMonitor.instance.level.value == UserEngagement.away;
 
-  final _pages = <WeakReference<AcpTimeline>>[];
+  final _pagePictures = <WeakReference<AcpImageContent>>[];
   var _held = const <AcpImageContent>[];
   var _coming = <AcpLatePicture>{};
   var _running = false;
@@ -141,14 +141,18 @@ class AcpLatePictureLoader {
     look();
   }
 
-  /// Gets the pictures of [page] too, for as long as somebody has it.
+  /// Gets the pictures of [page] for as long as the reader keeps them.
   void addPage(AcpTimeline page) {
-    // Even a page with only inline pictures can fill a saved placeholder.
-    if (acpTimelinePictures(page).isEmpty) return;
-    _pages
-      ..removeWhere((page) => page.target == null)
-      ..add(WeakReference(page));
-    look();
+    // The history can keep individual rows after the live timeline drops
+    // them. Follow the pictures themselves, not the temporary page wrapper.
+    // Even inline pictures can fill a saved placeholder.
+    final pictures = acpTimelinePictures(page);
+    if (pictures.isEmpty) return;
+    _pagePictures
+      ..removeWhere((picture) => picture.target == null)
+      ..addAll(pictures.map(WeakReference.new));
+    // The live rows can change while the chat is building.
+    scheduleMicrotask(look);
   }
 
   /// Takes the pictures of [timeline], which the chat is about to replace, for
@@ -161,7 +165,7 @@ class AcpLatePictureLoader {
   /// Goes on where [previous] is, whose chat this one replaces.
   void continueFrom(AcpLatePictureLoader previous) {
     keepPicturesOf(previous._timeline());
-    _pages.addAll(previous._pages);
+    _pagePictures.addAll(previous._pagePictures);
   }
 
   /// Stops.
@@ -183,10 +187,12 @@ class AcpLatePictureLoader {
   }
 
   /// All pictures of the chat, those of the live timeline first.
-  Iterable<AcpImageContent> get _pictures => [
-    _timeline(),
-    for (final page in _pages) ?page.target,
-  ].expand(acpTimelinePictures);
+  Iterable<AcpImageContent> get _pictures sync* {
+    yield* acpTimelinePictures(_timeline());
+    for (final reference in _pagePictures) {
+      if (reference.target case final image?) yield image;
+    }
+  }
 
   /// The pictures to get, in order.
   Iterable<AcpLatePicture> get _wanted sync* {
@@ -219,7 +225,14 @@ class AcpLatePictureLoader {
         _again = false;
         _announce();
         final held = _held;
-        await _settled(forReuse: held.isNotEmpty);
+        try {
+          await _settled(forReuse: held.isNotEmpty);
+        } on Object {
+          // A new attach can arrive before the old replay reports failure.
+          // Honor the pending request even when that replay never settled.
+          if (_again) continue;
+          rethrow;
+        }
         if (_disposed) return;
         if (!identical(held, _held)) continue;
         loaded += await _reuse();
