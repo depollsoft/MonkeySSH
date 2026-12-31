@@ -15,6 +15,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
+import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -22,6 +23,8 @@ import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/models/window_linked_artifact.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/agent_worktree_registry.dart';
+import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
@@ -34,11 +37,13 @@ import 'package:monkeyssh/presentation/providers/connection_attention_provider.d
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
 import 'package:monkeyssh/presentation/screens/home_screen.dart';
+import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
+import '../support/fake_agent_worktree.dart';
 
 Host projectHost(
   int id,
@@ -199,6 +204,7 @@ Widget projectsHome({
   void Function(String workspace)? onCloseWindow,
   Future<void>? closeAnswer,
   String? Function()? serverId,
+  AgentWorktreeRecord? worktree,
   ConnectionBridgeLister? listBridges,
   Duration? listDelay,
 }) {
@@ -335,6 +341,14 @@ Widget projectsHome({
       monkeyMuxServiceProvider.overrideWithValue(mux),
       tmuxServiceProvider.overrideWithValue(tmux),
       acpSessionManagerProvider.overrideWithValue(manager),
+      if (worktree != null) ...[
+        agentWorktreeRegistryProvider.overrideWithValue(
+          MemoryAgentWorktreeRegistry()..records.add(worktree),
+        ),
+        agentWorktreeServiceProvider.overrideWithValue(
+          FakeAgentWorktreeService(),
+        ),
+      ],
       if (listBridges != null)
         connectionBridgeListerProvider.overrideWithValue(listBridges),
     ],
@@ -575,6 +589,7 @@ void registerHomeProjectsCases() {
       void Function(String workspace)? onCloseWindow,
       Future<void>? closeAnswer,
       String? Function()? serverId,
+      AgentWorktreeRecord? worktree,
       ConnectionBridgeLister? listBridges,
       Duration? listDelay,
       bool byProject = true,
@@ -625,6 +640,7 @@ void registerHomeProjectsCases() {
           onCloseWindow: onCloseWindow,
           closeAnswer: closeAnswer,
           serverId: serverId,
+          worktree: worktree,
           listBridges: listBridges,
           listDelay: listDelay,
         ),
@@ -1705,6 +1721,51 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    testWidgets(
+      'window search retries only failed lists and keeps other hits',
+      (tester) async {
+        await pump(
+          tester,
+          live: [
+            LiveProject(1, 'app', [_window(0, 'Build logs')]),
+            LiveProject(
+              1,
+              'studio',
+              [_window(0, 'Cached logs')],
+              assigned: RemoteMuxBackend.tmux,
+              attached: RemoteMuxBackend.tmux,
+            ),
+          ],
+        );
+        final tmux = ProviderScope.containerOf(
+          tester.element(find.byType(HomeScreen)),
+          listen: false,
+        ).read(tmuxServiceProvider);
+        var available = false;
+        when(() => tmux.freshWindows(any(), 'studio')).thenAnswer((_) async {
+          if (!available) throw TimeoutException('offline');
+          return [_window(0, 'Server logs')];
+        });
+        await tester.tap(findTooltip('Search projects'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'server');
+        await tester.pumpAndSettle();
+        expect(find.text('No matching projects'), findsNothing);
+        expect(find.text('Retry'), findsOneWidget);
+        await tester.enterText(find.byType(TextField), 'logs');
+        await tester.pumpAndSettle();
+        expect(find.text('Build logs'), findsOneWidget);
+        expect(find.text('Cached logs'), findsNothing);
+        available = true;
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+        expect(find.text('Server logs'), findsOneWidget);
+        expect(find.text('Build logs'), findsOneWidget);
+        expect(find.text('Retry'), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
     testWidgets('window search includes default workspaces under no project', (
       tester,
     ) async {
@@ -1740,7 +1801,15 @@ void registerHomeProjectsCases() {
     testWidgets('window search follows renames even with no results', (
       tester,
     ) async {
-      await pump(tester, collapsed: ['app']);
+      final worktree = AgentWorktreeRecord(
+        hostId: 1,
+        repository: '/srv/app',
+        path: '/srv/app.worktrees/topic',
+        branch: 'topic',
+        baseCommit: 'abc',
+        createdAt: DateTime.utc(2026),
+      );
+      await pump(tester, collapsed: ['app'], worktree: worktree);
       final container = ProviderScope.containerOf(
         tester.element(find.byType(HomeScreen)),
         listen: false,
@@ -1760,7 +1829,21 @@ void registerHomeProjectsCases() {
 
       expect(viewers.contains(1), isTrue);
       final shell = _window(0, 'shell');
-      changes.add(TmuxWindowListEvent([shell, _window(1, 'Deployment logs')]));
+      changes.add(
+        TmuxWindowListEvent([
+          shell,
+          TmuxWindow(
+            id: '@1',
+            index: 1,
+            name: 'Deployment logs',
+            isActive: false,
+            currentPath: worktree.path,
+          ),
+        ]),
+      );
+      final close = Completer<void>();
+      when(() => mux.killWindow(any(), 'app', 1, windowId: '@1'))
+          .thenAnswer((_) => close.future);
       await tester.pumpAndSettle();
       expect(find.text('Deployment logs'), findsOneWidget);
       await tester.tap(findTooltip('Close window “Deployment logs”'));
@@ -1770,6 +1853,11 @@ void registerHomeProjectsCases() {
       changes.add(TmuxWindowListEvent([shell]));
       await tester.pumpAndSettle();
       expect(find.text('No matching projects'), findsOneWidget);
+      close.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Remove worktree?'), findsOneWidget);
+      await tester.tap(find.byKey(agentWorktreeKeepButtonKey));
+      await tester.pumpAndSettle();
       await tester.tap(findTooltip('Close search'));
       await tester.pumpAndSettle();
       expect(changes.hasListener, isFalse);
@@ -1788,6 +1876,7 @@ void registerHomeProjectsCases() {
               id: '@1',
               index: 1,
               name: 'agent',
+              agentSessionTitle: 'Original chat title',
               isActive: true,
               nativeAcpBridgeId: 'bridge',
               nativeAcpProviderId: 'builtin:claude-code',
@@ -1859,6 +1948,9 @@ void registerHomeProjectsCases() {
       await tester.enterText(find.byType(TextField), 'server title');
       await tester.pumpAndSettle();
       expect(find.text('Prepare release'), findsOneWidget);
+      expect(find.text('Other fork'), findsNothing);
+      await tester.enterText(find.byType(TextField), 'original chat');
+      await tester.pumpAndSettle();
       expect(find.text('Other fork'), findsNothing);
       await tester.enterText(find.byType(TextField), 'work');
       await tester.pumpAndSettle();

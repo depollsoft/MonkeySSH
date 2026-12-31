@@ -4067,7 +4067,9 @@ MuxBadgeController _createHomeBadge({
   required Future<String?> Function(SshSession, RemoteMuxBackend)
   resolveSessionName,
   required String? Function() extraFlags,
+  bool searchable = false,
 }) => MuxBadgeController(
+  searchable: searchable,
   getSession: () => sessions.getSession(connectionId()),
   resolveBackend: resolveBackend,
   resolveSessionName: resolveSessionName,
@@ -4586,6 +4588,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       });
     }
 
+    if (widget.windowQuery != null && _badge.windowLookupFailed) {
+      return _WindowSearchRetry(onRetry: () => unawaited(_badge.queryTmux()));
+    }
     if (!_badge.queried ||
         _badge.windows == null ||
         widget.windowQuery != null && _badge.isRestored) {
@@ -5203,6 +5208,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final closesLastMonkeyMuxWindow =
         owner.backend == RemoteMuxBackend.monkeyMux &&
         (_badge.windows?.length ?? 0) <= 1;
+    // A close event can remove the last search hit before the reply.
+    final cleanupOwner =
+        context.findAncestorStateOfType<_ProjectsViewState>()?.ref ?? ref;
     final releaseSessionEnd = _badge.holdSessionEnd(session.connectionId);
     // Ending the workspace can detach the terminal too, so look before that.
     if (closesLastMonkeyMuxWindow) _badge.keepsPlainShell = session.hasLeftMux;
@@ -5232,10 +5240,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         }
       }
       // What follows reads the list, which can show another workspace by now.
-      if (mounted && _shows(owner)) {
+      if (cleanupOwner.context.mounted && _shows(owner)) {
         await offerAgentWorktreeRemoval(
-          context: context,
-          ref: ref,
+          context: cleanupOwner.context,
+          ref: cleanupOwner,
           session: session,
           closedWindowDirectory: window.currentPath,
           remainingWindowDirectories: [

@@ -79,6 +79,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
     // the entry when it is reconstructed for a default workspace.
     final hits = <int, _ProjectRows>{};
     final searched = <int>{};
+    final failed = <_ProjectWindowList>[];
     final defaultOwners =
         <(int, String, RemoteMuxBackend, String, String?), int>{};
     var loading = false;
@@ -97,6 +98,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
               matches: snapshot.entries.any(
                 (entry) => _windowMatches(entry, query),
               ),
+              failed: snapshot.failed,
               serverId: snapshot.serverId,
             );
           }),
@@ -105,6 +107,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
           loading = true;
           continue;
         }
+        if (found.failed) failed.add(list);
         if (!found.matches) continue;
         lists.add(list);
         // Default workspaces have one row per connection. Among the lists
@@ -146,7 +149,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
         visible.hosts.isNotEmpty || visible.connections.isNotEmpty;
     Widget results(Widget child) =>
         _SearchTitleViewer(connectionIds: searched, child: child);
-    if (query.isNotEmpty && !hasProjects && !hasOthers) {
+    if (query.isNotEmpty && !hasProjects && !hasOthers && failed.isEmpty) {
       return results(
         loading
             ? const BrandListSkeleton()
@@ -199,6 +202,16 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
       ),
       slivers: [
         if (query.isEmpty) SliverToBoxAdapter(child: header),
+        if (failed.isNotEmpty)
+          SliverToBoxAdapter(
+            child: _WindowSearchRetry(
+              onRetry: () {
+                for (final list in failed) {
+                  ref.invalidate(_projectWindows(list));
+                }
+              },
+            ),
+          ),
         if (hasPinned) ...[
           const _ProjectsHeading('pinned'),
           for (final group in visible.pinned)
@@ -261,6 +274,18 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
     );
     return results(scrollView);
   }
+}
+
+class _WindowSearchRetry extends StatelessWidget {
+  const _WindowSearchRetry({required this.onRetry});
+
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) => ListTile(
+    title: const Text('Couldn’t search all windows'),
+    trailing: TextButton(onPressed: onRetry, child: const Text('Retry')),
+  );
 }
 
 // A rename can make a window match even when no result row exists yet.
@@ -573,6 +598,7 @@ final _projectWindows = Provider.autoDispose
         monkeyMux: ref.watch(monkeyMuxServiceProvider),
         holds: ref.watch(muxSessionEndHoldsProvider),
         connectionId: () => session.connectionId,
+        searchable: true,
         resolveBackend: (_) =>
             backend == RemoteMuxBackend.auto ? RemoteMuxBackend.tmux : backend,
         resolveSessionName: (_, _) async => workspace,
@@ -590,6 +616,7 @@ final _projectWindows = Provider.autoDispose
     });
 
 typedef _SearchableWindows = ({
+  bool failed,
   String? serverId,
   List<ConnectionWindowEntry> entries,
 });
@@ -602,11 +629,14 @@ final _searchableWindows = Provider.autoDispose
       ref.onDispose(() => controller.removeListener(ref.invalidateSelf));
       final windows = controller.windows;
       // A recreated workspace can reuse a remembered window's ID.
-      if (windows == null || controller.isRestored) {
-        return controller.queried && !controller.loadingWindows
-            ? (serverId: null, entries: const <ConnectionWindowEntry>[])
-            : null;
+      if (controller.windowLookupFailed) {
+        return (
+          failed: true,
+          serverId: null,
+          entries: const <ConnectionWindowEntry>[],
+        );
       }
+      if (windows == null || controller.isRestored) return null;
       final session = list.session;
       final native =
           controller.muxBackend == RemoteMuxBackend.monkeyMux &&
@@ -635,7 +665,7 @@ final _searchableWindows = Provider.autoDispose
             : const {},
         selectedChat: selectedChat,
       );
-      return (serverId: controller.serverId, entries: entries);
+      return (failed: false, serverId: controller.serverId, entries: entries);
     });
 
 bool _windowMatches(ConnectionWindowEntry entry, String query) {
@@ -646,7 +676,10 @@ bool _windowMatches(ConnectionWindowEntry entry, String query) {
   return [
     ?window?.name,
     ?window?.paneTitle,
-    ?window?.listTitle,
+    if (window?.nativeAcpSessionId?.isNotEmpty != true ||
+        entry.session == null ||
+        entry.session?.key.acpSessionId == window?.nativeAcpSessionId)
+      ?window?.listTitle,
     ?entry.session?.title,
     ?entry.session?.providerLabel,
     if (sessionId == null ||
