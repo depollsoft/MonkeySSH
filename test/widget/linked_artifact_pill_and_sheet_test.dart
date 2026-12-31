@@ -20,6 +20,7 @@ import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.d
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/widgets/linked_artifact_floating_bar.dart';
+import 'package:monkeyssh/presentation/widgets/linked_artifact_icon.dart';
 import 'package:monkeyssh/presentation/widgets/linked_artifacts_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
@@ -153,6 +154,165 @@ class _FakePresetService extends Fake implements AgentLaunchPresetService {
 }
 
 void main() {
+  group('LinkedArtifactIcon', () {
+    testWidgets(
+      'selects distinct glyph variants for PRs, issues, and file types',
+      (tester) async {
+        const artifacts = <(WindowLinkedArtifact, LinkedArtifactGlyphKind)>[
+          (_openPr, LinkedArtifactGlyphKind.prOpen),
+          (_draftPr, LinkedArtifactGlyphKind.prDraft),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.pullRequest,
+              url: 'https://github.com/depollsoft/MonkeySSH/pull/1',
+              status: LinkedArtifactStatus.merged,
+            ),
+            LinkedArtifactGlyphKind.prMerged,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.pullRequest,
+              url: 'https://github.com/depollsoft/MonkeySSH/pull/2',
+              status: LinkedArtifactStatus.closed,
+            ),
+            LinkedArtifactGlyphKind.prClosed,
+          ),
+          (_openIssue, LinkedArtifactGlyphKind.issueOpen),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.issue,
+              url: 'https://github.com/depollsoft/MonkeySSH/issues/2',
+              status: LinkedArtifactStatus.closed,
+            ),
+            LinkedArtifactGlyphKind.issueClosed,
+          ),
+          (_localSpecFile, LinkedArtifactGlyphKind.fileMarkdown),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/preview.png',
+            ),
+            LinkedArtifactGlyphKind.fileImage,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/demo.mp4',
+            ),
+            LinkedArtifactGlyphKind.fileVideo,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/report.html',
+            ),
+            LinkedArtifactGlyphKind.fileHtml,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/spec.pdf',
+            ),
+            LinkedArtifactGlyphKind.filePdf,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/clip.mp3',
+            ),
+            LinkedArtifactGlyphKind.fileAudio,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/main.dart',
+            ),
+            LinkedArtifactGlyphKind.fileCode,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/config.json',
+            ),
+            LinkedArtifactGlyphKind.fileData,
+          ),
+          (_localUntitledFile, LinkedArtifactGlyphKind.fileSpreadsheet),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/deploy.sh',
+            ),
+            LinkedArtifactGlyphKind.fileShell,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/fix.patch',
+            ),
+            LinkedArtifactGlyphKind.fileDiff,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/release.zip',
+            ),
+            LinkedArtifactGlyphKind.fileArchive,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/notes.txt',
+            ),
+            LinkedArtifactGlyphKind.fileText,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.file,
+              path: '/tmp/output.bin',
+            ),
+            LinkedArtifactGlyphKind.fileGeneric,
+          ),
+          (
+            WindowLinkedArtifact(
+              kind: LinkedArtifactKind.link,
+              url: 'https://example.com/preview.png',
+            ),
+            LinkedArtifactGlyphKind.link,
+          ),
+        ];
+
+        await tester.pumpWidget(
+          _wrap(
+            Wrap(
+              children: [
+                for (final (artifact, _) in artifacts)
+                  LinkedArtifactIcon(artifact: artifact, color: Colors.white),
+                const LinkedArtifactIcon(
+                  genericLink: true,
+                  color: Colors.white,
+                ),
+              ],
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+
+        final icons = tester
+            .widgetList<LinkedArtifactIcon>(find.byType(LinkedArtifactIcon))
+            .toList();
+        expect(icons, hasLength(artifacts.length + 1));
+        for (var i = 0; i < artifacts.length; i++) {
+          expect(
+            icons[i].resolvedGlyphKind,
+            artifacts[i].$2,
+            reason: 'Expected ${artifacts[i].$2} for ${artifacts[i].$1}',
+          );
+        }
+        expect(icons.last.resolvedGlyphKind, LinkedArtifactGlyphKind.link);
+      },
+    );
+  });
+
   group('LinkedArtifactFloatingBar', () {
     testWidgets('empty list renders nothing', (tester) async {
       await tester.pumpWidget(
@@ -190,6 +350,21 @@ void main() {
         expect(find.text('#482'), findsOneWidget);
         expect(find.text('#87'), findsOneWidget);
         expect(find.text('Reconnect spec'), findsOneWidget);
+
+        final specPillIcon = tester.widget<LinkedArtifactIcon>(
+          find.descendant(
+            of: find.byKey(const ValueKey('linked-artifact-floating-pill-2')),
+            matching: find.byType(LinkedArtifactIcon),
+          ),
+        );
+        expect(
+          specPillIcon.resolvedGlyphKind,
+          LinkedArtifactGlyphKind.fileMarkdown,
+        );
+        expect(
+          find.bySemanticsLabel(RegExp('^Markdown Reconnect spec, Ready')),
+          findsOneWidget,
+        );
 
         await tester.tap(
           find.byKey(const ValueKey('linked-artifact-floating-pill-0')),
@@ -624,6 +799,7 @@ void main() {
         );
         expect(find.text('#87'), findsOneWidget);
         expect(find.text('Reconnect spec'), findsOneWidget);
+        expect(find.text('Markdown'), findsOneWidget);
         expect(find.text('…/docs/reconnect-spec.md'), findsOneWidget);
 
         await tester.tap(

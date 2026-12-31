@@ -51,6 +51,22 @@ func (b customInstructionsBundle) HasInstructions() bool {
 	return strings.TrimSpace(b.Combined) != ""
 }
 
+// Many agents see the tool schema but never act on MCP initialize instructions.
+// Deliver this rule through their own instruction channel alongside any files.
+const taskStatusGuidance = "When your MonkeyMux workspace provides report_task_status, call it at the start of each assignment and whenever the task changes phase. " +
+	"Use in_progress before doing work, watching while waiting for a check or review, and needs_input immediately before asking the user to decide. " +
+	"If you verified that the whole assignment is complete and all changes actually merged, with no monitoring or action left for you or the user, " +
+	"make your final tool call report_task_status with status settled, complete true, merged true and no_follow_up true. " +
+	"An open PR, a queued merge, or an idle turn does not qualify. Only report your own work. " +
+	"If the tool is missing, unavailable or denied, continue the task normally."
+
+func (b customInstructionsBundle) withTaskStatus(env []string) customInstructionsBundle {
+	if !customInstructionsEnabled(env) || strings.Contains(b.Combined, taskStatusGuidance) {
+		return b
+	}
+	return b.withBuiltinInstruction("# MonkeyMux task status\n\n" + taskStatusGuidance)
+}
+
 // Many agents see an MCP tool schema without acting on initialize instructions.
 // Deliver this rule through their native instruction channel alongside any
 // custom instruction files when MonkeyMux MCP is enabled.
@@ -80,6 +96,16 @@ func (b customInstructionsBundle) withTerminalLinkedArtifacts(env []string) cust
 		return b
 	}
 	return b.withLinkedArtifacts(env)
+}
+
+// Only a terminal launched with a MonkeyMux window token can report task status
+// for its own window.
+func (b customInstructionsBundle) withTerminalTaskStatus(env []string) customInstructionsBundle {
+	token, _ := envLookupValue(env, orchestratorWindowTokenEnvVar)
+	if strings.TrimSpace(token) == "" {
+		return b
+	}
+	return b.withTaskStatus(env)
 }
 
 func (b customInstructionsBundle) userBody() string {

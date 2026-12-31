@@ -1004,6 +1004,36 @@ void main() {
       });
     });
 
+    test('Inbox view is not exported', () async {
+      await SettingsService(db).setBool(SettingKeys.muxInboxView, value: true);
+      final data = await transferService.createMigrationData();
+      expect(
+        data['settings']! as Map,
+        isNot(contains(SettingKeys.muxInboxView)),
+      );
+    });
+
+    for (final mode in [
+      MigrationImportMode.merge,
+      MigrationImportMode.replace,
+    ]) {
+      test(
+        'Inbox view survives $mode with and without a foreign choice',
+        () async {
+          const key = SettingKeys.muxInboxView;
+          await SettingsService(db).setBool(key, value: true);
+          final data = await transferService.createMigrationData();
+          final settings = (data['settings']! as Map)..remove(key);
+          await transferService.importMigrationData(data: data, mode: mode);
+          expect(await SettingsService(db).getBool(key), isTrue);
+
+          settings[key] = 'false';
+          await transferService.importMigrationData(data: data, mode: mode);
+          expect(await SettingsService(db).getBool(key), isTrue);
+        },
+      );
+    }
+
     test(
       'imports a public-only key payload without inventing a private key',
       () async {

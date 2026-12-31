@@ -478,7 +478,7 @@ func TestLinkedArtifactGuidanceDelivery(t *testing.T) {
 		},
 	}
 	req := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"` + filepath.ToSlash(tmp) + `"}}`)
-	rewritten := bridge.injectCustomInstructionsForSessionSetup(req, "session/new", "1")
+	rewritten := bridge.injectCustomInstructionsForSessionSetup(req, "session/new", "1", true)
 	if !strings.Contains(string(rewritten), "report_artifact") {
 		t.Fatalf("expected ACP session setup to inject linkedArtifactGuidance, got %s", string(rewritten))
 	}
