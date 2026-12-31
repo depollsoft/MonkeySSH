@@ -575,7 +575,10 @@ never contains the command, stderr, prompts, responses, or other ACP payload.
 lists the sessions it counts a request or a turn for, each as the hex SHA-256
 of its ID, so a client showing one chat can tell whether that chat is the busy
 one. It is `null` when more than 64 sessions are busy, and absent from older
-bridges; a client then falls back to the count.
+bridges; a client then falls back to the count. `workingSessionRefs` lists in
+the same way the sessions whose prompt the agent or its subagents work on.
+Unlike the other two it leaves out a prompt that has ended but whose request the
+agent has not answered yet.
 Explicit `stop` terminates the provider process tree. Bridges persist until
 explicitly stopped, like MonkeyMux terminal windows. `gc` performs deliberate
 idle cleanup and removes stale socket artifacts. ACP children use ordinary
