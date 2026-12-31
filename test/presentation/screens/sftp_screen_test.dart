@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/sftp/sftp_packet.dart' show SftpFStatPacket;
 import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/rendering.dart';
@@ -2466,6 +2467,32 @@ void main() {
       expect(SftpClient.isClientClosed(share.server.client), isTrue);
       await tester.pumpWidget(const SizedBox.shrink());
     });
+
+    testWidgets(
+      'a stalled permission check does not add a second share timeout',
+      (tester) async {
+        final host = _ShareHost();
+        final share = await _shareSlowly(tester, host, size: 1024);
+        share.server.forgets = (type) {
+          if (type != SftpFStatPacket.packetType) return false;
+          share.server.silent = true;
+          return true;
+        };
+        await _settleSlowly(tester);
+        expect(share.server.silent, isTrue);
+        await _untilSilent(tester, share.server, const Duration(seconds: 119));
+        expect(find.textContaining('Upload timed out'), findsNothing);
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump();
+        expect(find.textContaining('Upload timed out'), findsOneWidget);
+        expect(find.text('Upload here').hitTestable(), findsOneWidget);
+        expect(share.finished(), 0);
+        expect(host.files, isNot(contains('/home/demo/shot.png')));
+        await tester.pump(const Duration(minutes: 5));
+        expect(SftpClient.isClientClosed(share.server.client), isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
 
     testWidgets('a share ends two minutes after the host fell silent', (
       tester,

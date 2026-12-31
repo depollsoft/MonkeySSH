@@ -1808,7 +1808,7 @@ class RemoteFileService {
           );
         } on SftpStatusError {
           temporaryFileOpen = false;
-          await _cleanUpQuietly(temporaryFile.close());
+          await _batchCleanup(temporaryFile.close);
           return await writeInPlace();
         }
         if (requireStaging) {
@@ -1835,7 +1835,7 @@ class RemoteFileService {
         );
       } finally {
         if (temporaryFileOpen) {
-          await _cleanUpQuietly(temporaryFile.close());
+          await _batchCleanup(temporaryFile.close);
         }
       }
 
