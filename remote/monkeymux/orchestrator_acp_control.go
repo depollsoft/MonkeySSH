@@ -171,6 +171,28 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 	isV2 := b.isAcpV2Locked()
 	b.mu.Unlock()
 
+	// hostRequest delivers a reply only after the bridge has reconciled it
+	// with notifications. Do not apply a stale Antigravity mode a second time.
+	verifyAntigravityMode := func(targetID string, beforeSeq uint64) error {
+		// The wakeup is shared by all sessions and selectors. Bound the
+		// whole wait, even if unrelated changes keep arriving.
+		waitCtx, cancel := context.WithTimeout(ctx, handoffModelUpdateWait)
+		defer cancel()
+		for {
+			updated := b.waitOptionsUpdate(waitCtx, beforeSeq)
+			b.mu.Lock()
+			beforeSeq = b.optionsSeq
+			matched := b.sessionOptions[sessionID].modeSpec().current == targetID
+			b.mu.Unlock()
+			if matched {
+				return nil
+			}
+			if !updated || waitCtx.Err() != nil {
+				return errors.New("Antigravity did not confirm the requested mode.")
+			}
+		}
+	}
+
 	applySelectConfig := func(kindSingular string, spec handoffSelectSpec, targetID string, beforeSeq uint64) error {
 		params := map[string]any{
 			"sessionId": sessionID,
@@ -183,6 +205,9 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 		raw, err := b.hostRequest(ctx, "session/set_config_option", params)
 		if err != nil {
 			return errors.New(handoffOptionSwitchProblem(label, kindSingular, targetID, err))
+		}
+		if b.providerID == "builtin:antigravity-acp" && spec.optionID == "mode" {
+			return verifyAntigravityMode(targetID, beforeSeq)
 		}
 		var reported string
 		var answer struct {
@@ -320,7 +345,7 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 		if problem != "" {
 			return errors.New(problem)
 		}
-		exceedsReadOnly := handoffModeValueExceedsPolicy(spec, targetID, acpPermissionPolicyReadOnly)
+		exceedsReadOnly := handoffModeValueExceedsPolicy(b.providerID, spec, targetID, acpPermissionPolicyReadOnly)
 		if enforceLivePolicy && livePolicy == acpPermissionPolicyReadOnly && exceedsReadOnly {
 			return fmt.Errorf("mode %q exceeds the read-only permission limit", targetID)
 		}
@@ -340,25 +365,31 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 				if err != nil {
 					return errors.New(handoffOptionSwitchProblem(label, "mode", targetID, err))
 				}
-				reported := parseHandoffSetModeResult(raw)
-				if reported == "" {
-					b.waitOptionsUpdate(ctx, beforeSeq)
+				if b.providerID == "builtin:antigravity-acp" {
+					if err := verifyAntigravityMode(targetID, beforeSeq); err != nil {
+						return err
+					}
+				} else {
+					reported := parseHandoffSetModeResult(raw)
+					if reported == "" {
+						b.waitOptionsUpdate(ctx, beforeSeq)
+						b.mu.Lock()
+						reported = b.sessionOptions[sessionID].modeSpec().current
+						b.mu.Unlock()
+					}
+					if problem := verifyHandoffSelectApplied(label, "mode", targetID, reported, spec); problem != "" {
+						return errors.New(problem)
+					}
 					b.mu.Lock()
-					reported = b.sessionOptions[sessionID].modeSpec().current
+					if b.sessionOptions == nil {
+						b.sessionOptions = map[string]handoffSessionOptions{}
+					}
+					cur := b.sessionOptions[sessionID]
+					cur.hasLegacyModes = true
+					cur.legacyMode = cmp.Or(reported, targetID)
+					b.sessionOptions[sessionID] = cur
 					b.mu.Unlock()
 				}
-				if problem := verifyHandoffSelectApplied(label, "mode", targetID, reported, spec); problem != "" {
-					return errors.New(problem)
-				}
-				b.mu.Lock()
-				if b.sessionOptions == nil {
-					b.sessionOptions = map[string]handoffSessionOptions{}
-				}
-				cur := b.sessionOptions[sessionID]
-				cur.hasLegacyModes = true
-				cur.legacyMode = cmp.Or(reported, targetID)
-				b.sessionOptions[sessionID] = cur
-				b.mu.Unlock()
 			}
 			if err := reconcileIfDowngradedToReadOnly(exceedsReadOnly); err != nil {
 				return err
@@ -396,7 +427,7 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 				if !ok {
 					return fmt.Errorf("config option %q expects a boolean", opt.id)
 				}
-				exceedsReadOnly := handoffConfigOptionValueExceedsPolicy(*opt, boolVal, acpPermissionPolicyReadOnly)
+				exceedsReadOnly := handoffConfigOptionValueExceedsPolicy(b.providerID, *opt, boolVal, acpPermissionPolicyReadOnly)
 				if enforceLivePolicy && livePolicy == acpPermissionPolicyReadOnly && exceedsReadOnly {
 					return fmt.Errorf("config option %q=%t exceeds the read-only permission limit", opt.id, boolVal)
 				}
@@ -461,7 +492,7 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 				if problem != "" {
 					return errors.New(problem)
 				}
-				exceedsReadOnly := handoffConfigOptionValueExceedsPolicy(*opt, targetID, acpPermissionPolicyReadOnly)
+				exceedsReadOnly := handoffConfigOptionValueExceedsPolicy(b.providerID, *opt, targetID, acpPermissionPolicyReadOnly)
 				if enforceLivePolicy && livePolicy == acpPermissionPolicyReadOnly && exceedsReadOnly {
 					return fmt.Errorf("config option %q=%q exceeds the read-only permission limit", opt.id, targetID)
 				}
@@ -530,8 +561,8 @@ func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 		return false
 	}
 
-	afterDedicated, afterMode := inferOrchestratorSnapshotPolicies(afterSnap)
-	_, prevMode := inferOrchestratorSnapshotPolicies(prevSnap)
+	afterDedicated, afterMode := inferOrchestratorSnapshotPolicies(b.providerID, afterSnap)
+	_, prevMode := inferOrchestratorSnapshotPolicies(b.providerID, prevSnap)
 	reconciled := currentHostPolicy
 	if afterDedicated != "" {
 		reconciled = afterDedicated
@@ -550,13 +581,26 @@ func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 			}
 		}
 	}
-	if reconciled == "" || reconciled == currentHostPolicy {
+	scoped := b.hostSessionScopedPolicy || (b.sessionID != "" && sessionID != b.sessionID)
+	// A confirmed downgrade is visible to checkpoints before configure_window
+	// synchronizes the handoff policy. Check what the children received too.
+	syncDowngrade := false
+	if b.providerID == "builtin:antigravity-acp" && reconciled == acpPermissionPolicyAsk && currentHostPolicy == reconciled {
+		handoff.mu.Lock()
+		cfg := handoff.config
+		if scoped && handoff.sessionConfigs[sessionID] != nil {
+			cfg = handoff.sessionConfigs[sessionID]
+		}
+		syncDowngrade = acpPermissionPolicyRank(cfg.effectivePermissionPolicy()) > acpPermissionPolicyRank(reconciled) ||
+			acpPermissionPolicyRank(prevMode) > acpPermissionPolicyRank(afterMode)
+		handoff.mu.Unlock()
+	}
+	if reconciled == "" || (reconciled == currentHostPolicy && !syncDowngrade) {
 		b.mu.Unlock()
 		return false
 	}
 
 	isYolo := reconciled == acpPermissionPolicyYolo
-	scoped := b.hostSessionScopedPolicy || (b.sessionID != "" && sessionID != b.sessionID)
 	if scoped {
 		if b.hostPermissionPolicyBySession == nil {
 			b.hostPermissionPolicyBySession = map[string]string{}
@@ -997,7 +1041,7 @@ func (b *acpBridge) validateOrchestratorOptionsForPolicy(
 		if problem != "" {
 			return errors.New(problem)
 		}
-		if handoffModeValueExceedsPolicy(spec, targetID, allowedPolicy) {
+		if handoffModeValueExceedsPolicy(b.providerID, spec, targetID, allowedPolicy) {
 			return fmt.Errorf("cannot switch %s to mode %q because it exceeds this window's permission policy",
 				label, handoffClip(targetID, handoffMaxModelLabelClip))
 		}
@@ -1023,7 +1067,7 @@ func (b *acpBridge) validateOrchestratorOptionsForPolicy(
 			}
 			switch opt.kind {
 			case "boolean":
-				if bVal, ok := val.(bool); ok && handoffConfigOptionValueExceedsPolicy(*opt, bVal, allowedPolicy) {
+				if bVal, ok := val.(bool); ok && handoffConfigOptionValueExceedsPolicy(b.providerID, *opt, bVal, allowedPolicy) {
 					return fmt.Errorf("cannot set %s config option %q to %t because it exceeds this window's permission policy",
 						label, handoffClip(opt.id, handoffMaxModelLabelClip), bVal)
 				}
@@ -1034,7 +1078,7 @@ func (b *acpBridge) validateOrchestratorOptionsForPolicy(
 					if problem != "" {
 						return errors.New(problem)
 					}
-					if handoffConfigOptionValueExceedsPolicy(*opt, targetID, allowedPolicy) {
+					if handoffConfigOptionValueExceedsPolicy(b.providerID, *opt, targetID, allowedPolicy) {
 						return fmt.Errorf("cannot set %s config option %q to %q because it exceeds this window's permission policy",
 							label, handoffClip(opt.id, handoffMaxModelLabelClip), handoffClip(targetID, handoffMaxModelLabelClip))
 					}
@@ -1088,8 +1132,9 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 			if !found {
 				continue
 			}
-			currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
-			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
+			currentPolicy := inferHandoffPermissionPolicyFromOption(b.providerID, opt)
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank ||
+				antigravityOptionExceedsPolicy(b.providerID, opt, opt.currentStr, targetPolicy)
 			if pass > 0 && !isDowngrade {
 				continue
 			}
@@ -1127,8 +1172,9 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 		modeSpec := b.sessionOptions[sessionID].modeSpec()
 		b.mu.Unlock()
 		if modeSpec.optionID == "" && modeSpec.hasLegacy {
-			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
-			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
+			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(b.providerID, modeSpec)
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank ||
+				antigravityAutoExceedsPolicy(b.providerID, modeSpec.current, targetPolicy)
 			if (pass == 0 || isDowngrade) && (!explicitMode || isDowngrade) {
 				desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
 				if !ok {
@@ -1158,7 +1204,7 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 	b.mu.Lock()
 	finalOpts := b.sessionOptions[sessionID].clone()
 	b.mu.Unlock()
-	if problem := validateHandoffSessionOptionsForPolicy("", finalOpts, targetPolicy); problem != "" {
+	if problem := validateHandoffSessionOptionsForPolicy(b.providerID, "", finalOpts, targetPolicy); problem != "" {
 		return errors.New(strings.TrimSuffix(problem, "."))
 	}
 	return nil

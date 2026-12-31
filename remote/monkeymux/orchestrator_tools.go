@@ -1364,7 +1364,7 @@ func (c *orchestratorClient) callerParentPermissionPolicy(ctx context.Context) (
 			return "", false, fmt.Errorf("failed to resolve caller ACP session permissions: %w", err)
 		}
 		bridgePolicy := normalizeAcpPermissionPolicy(meta.Bridge.PermissionPolicy)
-		policy := effectiveOrchestratorPermissionPolicy(bridgePolicy, meta.Options)
+		policy := effectiveOrchestratorPermissionPolicy(meta.Bridge.ProviderID, bridgePolicy, meta.Options)
 		return policy, policy == acpPermissionPolicyYolo, nil
 	}
 	if c.windowID == "" && c.windowToken == "" {
@@ -1390,7 +1390,7 @@ func (c *orchestratorClient) callerParentPermissionPolicy(ctx context.Context) (
 				return "", false, fmt.Errorf("failed to resolve caller ACP session permissions: %w", err)
 			}
 			bridgePolicy := normalizeAcpPermissionPolicy(meta.Bridge.PermissionPolicy)
-			policy := effectiveOrchestratorPermissionPolicy(bridgePolicy, meta.Options)
+			policy := effectiveOrchestratorPermissionPolicy(meta.Bridge.ProviderID, bridgePolicy, meta.Options)
 			return policy, policy == acpPermissionPolicyYolo, nil
 		}
 		if w.AgentReadOnly {

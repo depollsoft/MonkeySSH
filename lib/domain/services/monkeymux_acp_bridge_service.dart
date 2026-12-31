@@ -5321,6 +5321,13 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
     openSessionIds: _readOpenSessionIds(map['openSessionIds']),
     recoveryPending: map['recoveryPending'] == true,
+    recoveryMode: switch (map['recoveryMode']) {
+      'auto' => 'auto',
+      'accept-edits' => 'accept-edits',
+      'plan' => 'plan',
+      'default' => 'default',
+      _ => null,
+    },
     drainingExit: map['drainingExit'] == true && stateValue == 'exited',
     activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(

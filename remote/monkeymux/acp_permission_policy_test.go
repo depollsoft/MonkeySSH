@@ -1,10 +1,362 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestAntigravityAutoDoesNotGrantOtherProvidersPermission(t *testing.T) {
+	snap := &orchestratorAcpOptionsSnapshot{Mode: "auto", AvailableModes: []orchestratorAcpOptionChoice{{ID: "auto"}, {ID: "accept-edits"}, {ID: "default"}}}
+	if got := effectiveOrchestratorPermissionPolicy("builtin:antigravity-acp", acpPermissionPolicyAsk, snap); got != acpPermissionPolicyAutoAcceptEdits {
+		t.Fatalf("Antigravity got policy %q", got)
+	}
+	if got := effectiveOrchestratorPermissionPolicy("custom:other", acpPermissionPolicyAsk, snap); got != acpPermissionPolicyAsk {
+		t.Fatalf("an unrelated provider got policy %q", got)
+	}
+}
+
+func TestAntigravityAutoPermissionMode(t *testing.T) {
+	mode := handoffConfigOption{
+		id: "mode", kind: "select", currentStr: "auto",
+		options: []handoffModelOption{{id: "default"}, {id: "accept-edits"}, {id: "auto"}, {id: "plan"}},
+	}
+	if got := inferHandoffPermissionPolicyFromOption("custom:other", mode); got != "" {
+		t.Fatalf("inferred %q from a different provider", got)
+	}
+	if got := inferHandoffPermissionPolicyFromOption("builtin:antigravity-acp", mode); got != acpPermissionPolicyAutoAcceptEdits {
+		t.Errorf("Auto config policy = %q, want autoAcceptEdits", got)
+	}
+	spec := handoffSelectSpec{current: mode.currentStr, options: mode.options}
+	if got := inferHandoffPermissionPolicyFromModeSpec("builtin:antigravity-acp", spec); got != acpPermissionPolicyAutoAcceptEdits {
+		t.Errorf("Auto legacy mode policy = %q, want autoAcceptEdits", got)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(mode, acpPermissionPolicyAutoAcceptEdits); !ok || got != "accept-edits" {
+		t.Errorf("inheriting edits only selected %v, want accept-edits", got)
+	}
+	if !handoffModeValueExceedsPolicy("builtin:antigravity-acp", spec, "auto", acpPermissionPolicyAsk) {
+		t.Error("an Ask handoff must not be able to select Auto")
+	}
+	const provider = "builtin:antigravity-acp"
+	const edits = acpPermissionPolicyAutoAcceptEdits
+	// An Auto child must stop when its parent drops from full approval
+	// to edits only, even though local Auto requests only get edit grants.
+	for _, requested := range []string{
+		classifyHandoffPermissionModeValue(provider, spec, "auto"),
+		classifyHandoffPermissionOptionValue(provider, mode, "auto"),
+	} {
+		task := handoffTask{maxAppliedPolicy: edits}
+		task.recordAppliedPermissionPolicyLocked(recordedHandoffAppliedPolicy(requested, acpPermissionPolicyYolo))
+		if task.maxAppliedPolicy != acpPermissionPolicyYolo {
+			t.Errorf("Auto child retained at %q, could survive parent downgrade", task.maxAppliedPolicy)
+		}
+	}
+	if !handoffModeValueExceedsPolicy(provider, spec, "auto", edits) ||
+		!handoffConfigOptionValueExceedsPolicy(provider, mode, "auto", edits) {
+		t.Error("an edits-only handoff must not be able to select Auto")
+	}
+	if handoffModeValueExceedsPolicy(provider, spec, "accept-edits", edits) ||
+		handoffConfigOptionValueExceedsPolicy(provider, mode, "accept-edits", edits) {
+		t.Error("an edits-only handoff must be able to select Accept edits")
+	}
+	for _, opts := range []handoffSessionOptions{
+		{configOptions: []handoffConfigOption{mode}},
+		{hasLegacyModes: true, legacyMode: "auto", legacyModes: mode.options},
+	} {
+		if problem := validateHandoffSessionOptionsForPolicy(provider, "", opts, edits); problem == "" {
+			t.Error("an edits-only handoff cannot remain in Auto")
+		}
+	}
+	mode.options = []handoffModelOption{{id: "auto"}, {id: "plan"}}
+	if got := inferHandoffPermissionPolicyFromOption("builtin:antigravity-acp", mode); got != "" {
+		t.Errorf("ambiguous Auto workflow policy = %q", got)
+	}
+}
+
+func TestAntigravityEmptyModeResponse(t *testing.T) {
+	const provider = "builtin:antigravity-acp"
+	b := &acpBridge{providerID: provider,
+		sessionOptions: map[string]handoffSessionOptions{"chat": {configOptions: []handoffConfigOption{
+			{id: "mode", kind: "select", currentStr: "default"},
+		}}},
+	}
+	for _, reply := range []string{"{}", `{"configOptions":[]}`} {
+		req := acpSessionOptionRequest{method: "session/set_config_option", sessionID: "chat", configID: "mode", value: json.RawMessage(`"auto"`)}
+		b.applySessionOptionResponseLocked(req, json.RawMessage(reply))
+		if got := b.sessionOptions["chat"].modeSpec().current; got != "default" {
+			t.Fatalf("empty response set mode to %q", got)
+		}
+	}
+}
+
+func TestAntigravityHandoffConfirmation(t *testing.T) {
+	const accepted = `{"configOptions":[{"type":"select","id":"mode","currentValue":"accept-edits","options":[{"value":"auto"},{"value":"accept-edits"}]}]}`
+	for _, tc := range []struct {
+		live, reply string
+		ok          bool
+	}{
+		{"", "{}", false},
+		{"accept-edits", "{}", true},
+		{"auto", accepted, false},
+		{"", `{"configOptions":[{"type":"boolean","id":"other","currentValue":true}]}`, false},
+		{"", accepted, true},
+	} {
+		child, lines, _ := newMcpUiTestBridge(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		s := &handoffBridgeState{}
+		task := &handoffTask{agent: handoffAgent{ProviderID: "builtin:antigravity-acp"}, observedModeSeq: 1, observedMode: "accept-edits"}
+		spec := handoffSelectSpec{optionID: "mode", current: "auto", options: []handoffModelOption{{id: "auto"}, {id: "accept-edits"}}}
+		task.sessionOpts.configOptions = []handoffConfigOption{{id: "mode", kind: "select", currentStr: "auto", options: spec.options}}
+		label := "mode"
+		if tc.live != "" {
+			label = "config option mode"
+		}
+		done := make(chan string, 1)
+		go func() {
+			done <- s.applyHandoffSelectConfigOption(ctx, task, child, "Antigravity", "chat", false, label, spec, "accept-edits", 0, 0)
+		}()
+		select {
+		case line := <-lines:
+			if tc.live != "" {
+				s.observeHandoffSessionUpdate(task, json.RawMessage(fmt.Sprintf(`{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":%q}}`, tc.live)))
+			}
+			req := parseAcpEnvelope(json.RawMessage(line))
+			child.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, tc.reply)), "", nil)
+		case <-ctx.Done():
+			t.Fatal("missing option request")
+		}
+		if problem := <-done; (problem == "") != tc.ok {
+			t.Errorf("live update %q, problem %q", tc.live, problem)
+		}
+		if current := task.sessionOpts.modeSpec().current; (!tc.ok && current != "auto") || (tc.ok && current != "accept-edits") {
+			t.Errorf("live update %q, retained mode %q", tc.live, current)
+		}
+	}
+}
+
+func TestAntigravityOrchestratorModeConfirmation(t *testing.T) {
+	for _, response := range []string{"conflict", "explicit", "delayed"} {
+		b, lines, _ := newMcpUiTestBridge(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		setup := json.RawMessage(`{"configOptions":[{"id":"mode","type":"select","name":"Mode","category":"mode","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"accept-edits","name":"Accept edits"}]}]}`)
+		b.mu.Lock()
+		b.providerID = "builtin:antigravity-acp"
+		b.observeSessionOptionsSetupLocked("chat", setup)
+		b.recordSessionSetupLocked("chat", setup)
+		b.mu.Unlock()
+		done := make(chan error, 1)
+		go func() {
+			done <- b.applyOrchestratorSessionOptions(ctx, "chat", handoffTurnOptions{mode: "accept-edits"})
+		}()
+		select {
+		case line := <-lines:
+			if response == "conflict" {
+				b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}`), "", nil)
+			}
+			req := parseAcpEnvelope(json.RawMessage(line))
+			reply := strings.Replace(string(setup), `"currentValue":"auto"`, `"currentValue":"accept-edits"`, 1)
+			if response == "delayed" {
+				b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}`), "", nil)
+				reply = "{}"
+			}
+			b.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, reply)), "", nil)
+			if response == "delayed" {
+				select {
+				case err := <-done:
+					t.Fatalf("unrelated session ended the wait: %v", err)
+				case <-time.After(5 * time.Millisecond):
+				}
+				b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"accept-edits"}}}`), "", nil)
+			}
+		case <-ctx.Done():
+			t.Fatal("missing option request")
+		}
+		if err := <-done; (err != nil) != (response == "conflict") {
+			t.Errorf("response %v, got %v", response, err)
+		}
+	}
+}
+
+func TestAntigravityConfigReplyAfterDowngrade(t *testing.T) {
+	b := &acpBridge{state: "running", clients: map[string]*acpBridgeClient{}, inFlightTurns: map[string]struct{}{}}
+	setup := json.RawMessage(`{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"default","name":"Default"}]},{"id":"effort","type":"select","currentValue":"high"}]}`)
+	b.mu.Lock()
+	b.providerID = "builtin:antigravity-acp"
+	initial := json.RawMessage(strings.Replace(string(setup), `"high"`, `"low"`, 1))
+	b.observeSessionOptionsSetupLocked("chat", initial)
+	b.recordSessionSetupLocked("chat", initial)
+	peer := &acpBridgeClient{id: "peer", shared: true, send: make(chan acpWireMessage, 10)}
+	b.clients[peer.id] = peer
+	b.clients["owner"] = &acpBridgeClient{id: "owner", shared: true, send: make(chan acpWireMessage, 10)}
+	b.mu.Unlock()
+	req := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":7,"method":"session/set_config_option","params":{"sessionId":"chat","configId":"effort","value":"high"}}`))
+	if _, _, err := b.trackClientRequestFromClient("owner", req); err != nil {
+		t.Fatal(err)
+	}
+	b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"default"}}}`), "", nil)
+	b.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"result":%s}`, setup)), "", nil)
+	owner := b.clients["owner"]
+	foundReply := false
+	for len(owner.send) > 0 {
+		msg := parseAcpEnvelope((<-owner.send).Data)
+		if string(msg.ID) == "7" {
+			foundReply = true
+			if !strings.Contains(string(msg.Result), `"currentValue":"default"`) {
+				t.Error("requester saw a stale mode")
+			}
+		}
+	}
+	if !foundReply {
+		t.Error("requester did not receive the reply with its original ID")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	found := false
+	for len(peer.send) > 0 {
+		frame := <-peer.send
+		if strings.Contains(string(frame.Data), `"config_option_update"`) {
+			found = true
+			if !strings.Contains(string(frame.Data), `"currentValue":"default"`) || !strings.Contains(string(frame.Data), `"currentValue":"high"`) {
+				t.Error("peer received a stale mode or lost the effort change")
+			}
+		}
+	}
+	if !found {
+		t.Error("missing peer update")
+	}
+	if current := b.sessionOptions["chat"].modeSpec().current; current != "default" {
+		t.Errorf("effort reply restored %q", current)
+	}
+	if raw := string(b.sessionSetups["chat"].fields["configOptions"]); !strings.Contains(raw, `"currentValue":"default"`) || !strings.Contains(raw, `"currentValue":"high"`) {
+		t.Error("retained setup lost the downgrade or effort change")
+	}
+}
+
+func TestAntigravityPartialReplyKeepsConfirmedMode(t *testing.T) {
+	b := &acpBridge{state: "running", providerID: "builtin:antigravity-acp", inFlightTurns: map[string]struct{}{}}
+	setup := json.RawMessage(`{"modes":{"currentModeId":"auto","availableModes":[{"id":"auto"},{"id":"default"}]},"configOptions":[{"id":"mode","type":"select","currentValue":"default","options":[{"value":"auto","name":"Auto"},{"value":"default","name":"Default"}]}]}`)
+	b.observeSessionOptionsSetupLocked("chat", setup)
+	b.recordSessionSetupLocked("chat", setup)
+	before := b.sessionSetups["chat"].modeObservedSeq
+	req := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":"e","method":"session/set_config_option","params":{"sessionId":"chat","configId":"effort","value":"high"}}`))
+	if _, _, err := b.trackClientRequestFromClient("", req); err != nil {
+		t.Fatal(err)
+	}
+	b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"e","result":{"configOptions":[{"id":"effort","type":"select","currentValue":"high"}]}}`), "", nil)
+	if b.sessionOptions["chat"].modeSpec().current != "default" || !strings.Contains(string(b.sessionSetups["chat"].fields["configOptions"]), `"currentValue":"default"`) {
+		t.Error("partial response dropped confirmed Default")
+	}
+	if b.sessionSetups["chat"].modeObservedSeq != before || b.sessionSetups["chat"].configObservedSeqs["mode"] != 0 {
+		t.Error("copying a mode counted as a new mode report")
+	}
+}
+
+func TestAntigravityInterruptedRecovery(t *testing.T) {
+	for _, requested := range []bool{false, true} {
+		b := &acpBridge{
+			providerID: "builtin:antigravity-acp", recoveredChat: true, resumeSessionID: "chat",
+			recoveryOwner: "first", hostPermissionPolicy: acpPermissionPolicyAutoAcceptEdits, recoveryMode: "auto",
+			clients:        map[string]*acpBridgeClient{"first": {}},
+			sessionOptions: map[string]handoffSessionOptions{"chat": {hasLegacyModes: true, legacyMode: "default"}},
+		}
+		params := `{"sessionId":"chat"}`
+		if requested {
+			params = `{"sessionId":"chat","_meta":{"monkeyssh":{"restoreMode":"auto"}}}`
+		}
+		b.trackRecoveryModeLocked("first", acpEnvelope{method: "session/load", Params: json.RawMessage(params)})
+		b.sessionID, b.resumeSessionID = "chat", ""
+		if b.interruptedRecoveryModeLocked() != "" {
+			t.Fatal("a second device must not replay a live owner's mode change")
+		}
+		b.trackRecoveryModeLocked("peer", acpEnvelope{method: "session/load", Params: json.RawMessage(`{"sessionId":"chat"}`)})
+		if requested {
+			b.id = "0123456789abcdef0123456789abcdef"
+			b.servedDone = make(chan struct{})
+			server := &muxServer{windows: []*muxWindow{{id: "@1", nativeAcpBridgeID: b.id, nativeAcpSessionID: "chat", nativeAcpProviderID: b.providerID, nativeAcpDefaultStore: true}}}
+			server.trackInProcessAcpBridge(b)
+			windows := server.recoveryWindowsLocked()
+			server.enrichRecoveryNativePolicies(windows)
+			if len(windows) != 1 || windows[0].NativeAcpMode != "auto" {
+				t.Error("checkpoint during first load lost Auto")
+			}
+		}
+		delete(b.clients, "first")
+		if got := b.interruptedRecoveryModeLocked(); (got == "auto") != requested {
+			t.Fatalf("requested %v, got retry %q", requested, got)
+		}
+		b.trackRecoveryModeLocked("next", acpEnvelope{method: "session/set_config_option", Params: json.RawMessage(`{"sessionId":"chat","configId":"mode","value":"default"}`)})
+		if b.interruptedRecoveryModeLocked() != "" {
+			t.Fatal("retained old grant after an explicit mode change")
+		}
+	}
+}
+
+func TestAntigravityRecoveryMode(t *testing.T) {
+	const provider = "builtin:antigravity-acp"
+	for _, mode := range []string{"auto", "accept-edits"} {
+		b := &acpBridge{
+			id: "0123456789abcdef0123456789abcdef", providerID: provider,
+			sessionID: "chat", servedDone: make(chan struct{}),
+			sessionOptions: map[string]handoffSessionOptions{"chat": {
+				hasLegacyModes: true, legacyMode: mode,
+				legacyModes: []handoffModelOption{{id: "auto"}, {id: "accept-edits"}, {id: "default"}},
+			}},
+		}
+		s := &muxServer{windows: []*muxWindow{{
+			id: "@1", name: "Antigravity", cwd: "/tmp", nativeAcpBridgeID: b.id,
+			nativeAcpProviderID: provider, nativeAcpSessionID: "chat", nativeAcpDefaultStore: true,
+		}}}
+		s.trackInProcessAcpBridge(b)
+		windows := s.recoveryWindowsLocked()
+		s.enrichRecoveryNativePolicies(windows)
+		data, err := json.Marshal(windowRecovery{Windows: windows})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved windowRecovery
+		if err := json.Unmarshal(data, &saved); err != nil {
+			t.Fatal(err)
+		}
+		restored := saved.restore().Windows[0]
+		b.hostPermissionPolicy = acpPermissionPolicyAutoAcceptEdits
+		handoff := b.ensureHandoffState()
+		handoff.config = &handoffConfig{PermissionPolicy: acpPermissionPolicyAutoAcceptEdits}
+		previous := b.snapshotOrchestratorOptionsLocked("chat")
+		b.applySessionOptionResponseLocked(acpSessionOptionRequest{method: "session/set_mode", sessionID: "chat", modeID: "default"}, json.RawMessage(`{"currentModeId":"default"}`))
+		s.enrichRecoveryNativePolicies(windows)
+		if windows[0].NativeAcpMode != "default" || windows[0].NativeAcpPermissionPolicy != acpPermissionPolicyAsk {
+			t.Error("checkpoint preserved the edit grant after a confirmed downgrade")
+		}
+		b.reconcileOrchestratorHostPermissionPolicy("chat", previous, handoffTurnOptions{mode: "default"})
+		if handoff.config.PermissionPolicy != acpPermissionPolicyAsk || handoff.policyGen == 0 {
+			t.Error("downgrade did not reach handoff children")
+		}
+		if restored.NativeAcpMode != mode || restored.NativeAcpPermissionPolicy != acpPermissionPolicyAutoAcceptEdits {
+			t.Fatalf("lost confirmed %q during window recovery", mode)
+		}
+		replacement := &acpBridge{
+			providerID: provider, recoveredChat: true, resumeSessionID: "chat",
+			hostPermissionPolicy: restored.NativeAcpPermissionPolicy, recoveryMode: restored.NativeAcpMode,
+		}
+		if info := replacement.snapshot(); !info.RecoveryPending || info.RecoveryMode != mode {
+			t.Errorf("missing %q before the first load", mode)
+		}
+		replacement.hostPermissionPolicy = acpPermissionPolicyAsk
+		if replacement.snapshot().RecoveryMode != "" {
+			t.Error("Ask must take precedence over a recovered edit grant")
+		}
+		replacement.hostPermissionPolicy = restored.NativeAcpPermissionPolicy
+		replacement.sessionID = "chat"
+		if replacement.snapshot().RecoveryMode != "" {
+			t.Error("recovered mode leaked after the first load")
+		}
+	}
+}
 
 func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if got := normalizeAcpPermissionPolicy(" autoAcceptEdits "); got != acpPermissionPolicyAutoAcceptEdits {
@@ -49,7 +401,7 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}
 	claudeBypass := claudeMode
 	claudeBypass.currentStr = "bypassPermissions"
-	if got := inferHandoffPermissionPolicyFromOption(claudeBypass); got != acpPermissionPolicyYolo {
+	if got := inferHandoffPermissionPolicyFromOption("", claudeBypass); got != acpPermissionPolicyYolo {
 		t.Fatalf("infer Claude bypassPermissions = %q, want yolo", got)
 	}
 	if got, ok := selectHandoffPermissionOptionValue(claudeBypass, acpPermissionPolicyAsk); !ok || got != "default" {
@@ -57,7 +409,7 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}
 	claudeDontAsk := claudeMode
 	claudeDontAsk.currentStr = "dontAsk"
-	if got := inferHandoffPermissionPolicyFromOption(claudeDontAsk); got != acpPermissionPolicyAsk {
+	if got := inferHandoffPermissionPolicyFromOption("", claudeDontAsk); got != acpPermissionPolicyAsk {
 		t.Fatalf("infer Claude dontAsk = %q, want ask", got)
 	}
 	dontAskOnly := handoffConfigOption{
@@ -201,7 +553,7 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}
 
 	invertedBool := handoffConfigOption{id: "require_approval", name: "Require approval", category: "permissions", kind: "boolean", currentBool: true, hasBool: true}
-	if got := inferHandoffPermissionPolicyFromOption(invertedBool); got != acpPermissionPolicyAsk {
+	if got := inferHandoffPermissionPolicyFromOption("", invertedBool); got != acpPermissionPolicyAsk {
 		t.Fatalf("inverted bool true = %q, want ask", got)
 	}
 	if got, ok := selectHandoffPermissionOptionValue(invertedBool, acpPermissionPolicyYolo); !ok || got != false {
@@ -243,19 +595,19 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if _, ok := selectHandoffPermissionOptionValue(sandboxSelect, acpPermissionPolicyYolo); ok {
 		t.Fatal("sandbox select should not be mutated on yolo")
 	}
-	if !handoffConfigOptionValueExceedsPolicy(sandboxSelect, "workspace-write", acpPermissionPolicyReadOnly) {
+	if !handoffConfigOptionValueExceedsPolicy("", sandboxSelect, "workspace-write", acpPermissionPolicyReadOnly) {
 		t.Fatal("workspace-write sandbox must exceed readOnly")
 	}
-	if handoffConfigOptionValueExceedsPolicy(sandboxSelect, "read-only", acpPermissionPolicyReadOnly) {
+	if handoffConfigOptionValueExceedsPolicy("", sandboxSelect, "read-only", acpPermissionPolicyReadOnly) {
 		t.Fatal("read-only sandbox must be allowed under readOnly")
 	}
-	if !handoffConfigOptionValueExceedsPolicy(workflowMode, "code", acpPermissionPolicyReadOnly) {
+	if !handoffConfigOptionValueExceedsPolicy("", workflowMode, "code", acpPermissionPolicyReadOnly) {
 		t.Fatal("code workflow mode must exceed readOnly when plan is available")
 	}
-	if handoffConfigOptionValueExceedsPolicy(workflowMode, "plan", acpPermissionPolicyReadOnly) {
+	if handoffConfigOptionValueExceedsPolicy("", workflowMode, "plan", acpPermissionPolicyReadOnly) {
 		t.Fatal("plan workflow mode must be allowed under readOnly")
 	}
-	if got := effectiveOrchestratorPermissionPolicy(acpPermissionPolicyReadOnly, &orchestratorAcpOptionsSnapshot{
+	if got := effectiveOrchestratorPermissionPolicy("", acpPermissionPolicyReadOnly, &orchestratorAcpOptionsSnapshot{
 		Mode: "default",
 		AvailableModes: []orchestratorAcpOptionChoice{
 			{ID: "default"},
@@ -266,7 +618,7 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}
 	// Multiple dedicated permission controls take the highest inferred tier
 	// rather than letting a select option shadow an enabled boolean YOLO toggle.
-	if got := effectiveOrchestratorPermissionPolicy(acpPermissionPolicyAsk, &orchestratorAcpOptionsSnapshot{
+	if got := effectiveOrchestratorPermissionPolicy("", acpPermissionPolicyAsk, &orchestratorAcpOptionsSnapshot{
 		ConfigOptions: []orchestratorAcpConfigOptionInfo{
 			{
 				ID:           "approval_policy",
@@ -330,13 +682,13 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if scopedResp.Options != nil {
 		t.Fatalf("scoped session without options leaked active options: %+v", scopedResp.Options)
 	}
-	if got := effectiveOrchestratorPermissionPolicy(scopedResp.Bridge.PermissionPolicy, scopedResp.Options); got != acpPermissionPolicyAsk {
+	if got := effectiveOrchestratorPermissionPolicy("", scopedResp.Bridge.PermissionPolicy, scopedResp.Options); got != acpPermissionPolicyAsk {
 		t.Fatalf("scoped fork effective policy = %q, want ask", got)
 	}
 
 	// Final session option reconciliation validation catches unreconciled
 	// permissive controls while allowing Codex auto mode under ask.
-	if msg := validateHandoffSessionOptionsForPolicy("Claude", handoffSessionOptions{
+	if msg := validateHandoffSessionOptionsForPolicy("", "Claude", handoffSessionOptions{
 		configOptions: []handoffConfigOption{{
 			id:          "yolo",
 			name:        "YOLO",
@@ -348,7 +700,7 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}, acpPermissionPolicyAsk); msg == "" {
 		t.Fatal("validateHandoffSessionOptionsForPolicy should fail when boolean yolo remains true under ask")
 	}
-	if msg := validateHandoffSessionOptionsForPolicy("Codex", handoffSessionOptions{
+	if msg := validateHandoffSessionOptionsForPolicy("", "Codex", handoffSessionOptions{
 		configOptions: []handoffConfigOption{codexMode},
 	}, acpPermissionPolicyAsk); msg != "" {
 		t.Fatalf("validateHandoffSessionOptionsForPolicy should allow Codex auto mode under ask, got %q", msg)

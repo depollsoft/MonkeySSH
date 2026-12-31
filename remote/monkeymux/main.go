@@ -997,6 +997,7 @@ type restoreWindowState struct {
 	NativeAcpDefaultStore      bool                      `json:"nativeAcpDefaultStore,omitempty"`
 	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
 	NativeAcpPermissionPolicy  string                    `json:"nativeAcpPermissionPolicy,omitempty"`
+	NativeAcpMode              string                    `json:"nativeAcpMode,omitempty"`
 	OrchestratorMcpDisabled    bool                      `json:"orchestratorMcpDisabled,omitempty"`
 	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
 	HistoryBase64              string                    `json:"historyBase64,omitempty"`
@@ -1231,6 +1232,7 @@ type muxWindow struct {
 	nativeAcpDefaultStore      bool
 	nativeAcpSessionID         string
 	nativeAcpPermissionPolicy  string
+	nativeAcpMode              string
 	orchestratorMcpDisabled    bool
 	linkedArtifacts            []windowLinkedArtifact
 	foregroundPid              int
@@ -5839,6 +5841,7 @@ func createWindowOptionsForRestore(
 			nativeAcpProviderID:        state.NativeAcpProviderID,
 			nativeAcpDefaultStore:      state.NativeAcpDefaultStore,
 			nativeAcpPermissionPolicy:  normalizeAcpPermissionPolicy(state.NativeAcpPermissionPolicy),
+			nativeAcpMode:              recoveryAcpMode(state.NativeAcpProviderID, state.NativeAcpPermissionPolicy, state.NativeAcpMode),
 			orchestratorMcp:            restoreOrchestratorMcp,
 			cursorVisible:              state.CursorVisible,
 			cursorVisibilityKnown:      state.CursorVisibilityKnown,
@@ -6047,6 +6050,7 @@ type createWindowOptions struct {
 	nativeAcpProviderID        string
 	nativeAcpDefaultStore      bool
 	nativeAcpPermissionPolicy  string
+	nativeAcpMode              string
 	orchestratorMcp            *bool
 	mcpUnverified              bool
 	cursorVisible              bool
@@ -6368,6 +6372,7 @@ func (s *muxServer) createWindowWithStarter(
 		nativeAcpProviderID:        options.nativeAcpProviderID,
 		nativeAcpDefaultStore:      options.nativeAcpDefaultStore,
 		nativeAcpPermissionPolicy:  normalizeAcpPermissionPolicy(options.nativeAcpPermissionPolicy),
+		nativeAcpMode:              options.nativeAcpMode,
 		orchestratorMcpDisabled:    orchestratorMcpDisabled,
 		linkedArtifacts:            copyWindowLinkedArtifacts(options.linkedArtifacts),
 		foregroundPid:              proc.Pid(),
@@ -11136,6 +11141,8 @@ func (w *muxWindow) setNativeAcpSessionIDLocked(sessionID string) bool {
 		return false
 	}
 	if w.nativeAcpSessionID != "" {
+		w.nativeAcpMode = ""
+		w.nativeAcpPermissionPolicy = ""
 		w.linkedArtifacts = nil
 	} else if len(w.linkedArtifacts) > 0 {
 		// Restored windows can carry session-stamped artifacts before the bridge
