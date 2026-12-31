@@ -5586,29 +5586,37 @@ class AcpTimelineBuilder {
         return rank != 0 ? rank : a - b;
       });
     final keptContent = <int, AcpToolContent>{};
-    // The user can be asked to allow a diff that does not fit, and has to be
-    // told, so there is always room for that.
-    for (final (index, item) in entry.content.indexed) {
-      if (item is! AcpToolDiff) continue;
-      var leftOut = AcpToolDiff.leftOut(item.path, changes: item.changes);
-      var bytes = _approximateToolContentBytes(leftOut);
-      if (bytes > remaining && item.changes.length > 1) {
-        leftOut = AcpToolDiff.leftOut('${item.changes.length} files changed');
-        bytes = _approximateToolContentBytes(leftOut);
-      }
-      if (bytes > remaining) continue;
-      keptContent[index] = leftOut;
-      remaining -= bytes;
-    }
-    for (final index in byCost) {
-      final item = entry.content[index];
-      final leftOut = keptContent[index];
+    void admitContent(int index, AcpToolContent item) {
+      final kept = keptContent[index];
       final bytes =
           _approximateToolContentBytes(item) -
-          (leftOut == null ? 0 : _approximateToolContentBytes(leftOut));
-      if (bytes > remaining) continue;
+          (kept == null ? 0 : _approximateToolContentBytes(kept));
+      if (bytes > remaining) return;
       keptContent[index] = item;
       remaining -= bytes;
+    }
+
+    // The user can be asked to allow a diff that does not fit, and has to be
+    // told, so there is always room for that: first for every diff, and then
+    // for the names of all files in those that have several.
+    final diffs = entry.content.indexed.where((item) => item.$2 is AcpToolDiff);
+    for (final (index, item as AcpToolDiff) in diffs) {
+      final AcpToolDiff(:path, :changes) = item;
+      admitContent(
+        index,
+        changes.length > 1
+            ? AcpToolDiff.leftOut('${changes.length} files changed')
+            : AcpToolDiff.leftOut(path, changes: changes),
+      );
+    }
+    for (final (index, item as AcpToolDiff) in diffs) {
+      final AcpToolDiff(:path, :changes) = item;
+      if (changes.length > 1) {
+        admitContent(index, AcpToolDiff.leftOut(path, changes: changes));
+      }
+    }
+    for (final index in byCost) {
+      admitContent(index, entry.content[index]);
     }
     final locations = <AcpToolLocation>[];
     for (final location in entry.locations) {

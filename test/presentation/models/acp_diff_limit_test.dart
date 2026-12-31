@@ -377,6 +377,51 @@ void main() {
     expect(full, inExclusiveRange(10, 40));
   });
 
+  test('names every file only when each change has its notice', () {
+    AcpJsonMap patch(int files) => {
+      'type': 'diff',
+      'changes': [
+        for (var index = 0; index < files; index++)
+          {'operation': 'modify', 'path': '/work/${'$index'.padLeft(74, 'a')}'},
+      ],
+      'patch': {'format': 'git_patch', 'text': file * 9},
+    };
+    var listed = 0;
+    for (var files = 9340; files < 9380; files++) {
+      final chat = AcpTimelineBuilder(clock: () => DateTime(2026));
+      _apply(chat, {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'edit',
+        'title': 'edit',
+        'kind': 'edit',
+        'status': 'pending',
+        'content': [
+          patch(files),
+          {
+            'type': 'diff',
+            'path': '/work/other.dart',
+            'oldText': file * 9,
+            'newText': '$file!',
+          },
+          patch(2),
+        ],
+      });
+      final diffs = _card(chat).diffs;
+      final names = [for (final diff in diffs) diff.path];
+      expect(names, contains('/work/other.dart'), reason: '$files');
+      if (names.first != '$files files changed') {
+        // The two files of the last patch may have to share a notice.
+        expect(names.length - files, inInclusiveRange(2, 3), reason: '$files');
+        listed++;
+      } else {
+        expect(names, hasLength(4), reason: '$files');
+      }
+      final entry = chat.snapshot().entries.single;
+      expect(approximateTimelineEntryBytes(entry), lessThan(1024 * 1024 + 1));
+    }
+    expect(listed, inExclusiveRange(0, 40));
+  });
+
   test('prefers what the agent was asked to do over that notice', () {
     const edits = [
       {'oldText': 'before', 'newText': 'after'},
