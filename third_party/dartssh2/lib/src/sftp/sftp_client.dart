@@ -522,7 +522,13 @@ class SftpClient {
       final answer = await (timeout == null
           ? reply
           : _replyWithin(timeout, id, reply));
-      window.answered(transfer);
+      // A read can bring less than it asked for, or only the end of the file.
+      final moved = identical(window, _uploads)
+          ? transfer.bytes
+          : answer is SftpDataPacket
+              ? answer.data.length
+              : 0;
+      window.answered(transfer, moved);
       return answer;
     } finally {
       window.remove(transfer);

@@ -170,12 +170,13 @@ class _TransferWindow {
     }
   }
 
-  /// Learns from the answer to [transfer].
-  void answered(_Transfer transfer) {
+  /// Learns from the answer to [transfer], with which [moved] bytes went over
+  /// the link.
+  void answered(_Transfer transfer, int moved) {
     final now = _clock.elapsed;
     final (:at, :delivered, before: _) = transfer._sent!;
     final took = now - at;
-    _delivered += transfer.bytes;
+    _delivered += moved;
     if (now - _rateSince > _rateAge) {
       _rateBefore = now - _rateSince > _rateAge * 2 ? 0 : _rate;
       _rate = 0;
