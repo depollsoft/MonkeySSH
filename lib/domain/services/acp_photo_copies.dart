@@ -4,7 +4,8 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show compute, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, compute, defaultTargetPlatform, visibleForTesting;
 import 'package:image/image.dart' as img;
 import 'package:mime/mime.dart';
 import 'package:path/path.dart' as path;
@@ -20,6 +21,7 @@ import 'serial_task_queue.dart';
 abstract final class AcpPhotoCopies {
   static final _work = Expando<Future<void>>('photoWork');
   static final _copies = Expando<AcpMemoryAttachmentCandidate>('photoCopy');
+  static final _failed = Expando<bool>('photoFailed');
 
   /// One at a time: a decoded photo takes tens of megabytes.
   static final _queue = SerialTaskQueue();
@@ -44,7 +46,9 @@ abstract final class AcpPhotoCopies {
               // After an error the original is sent.
               .then(
                 (copy) => _copies[photo] = copy,
-                onError: (Object _) => null,
+                onError: (Object _) {
+                  _failed[photo] = true;
+                },
               )
               .whenComplete(done.complete),
         );
@@ -52,6 +56,15 @@ abstract final class AcpPhotoCopies {
       }),
     );
     return done.future;
+  }
+
+  /// Tries [photo] again if the work on it ended with an error, as it does on
+  /// an iPhone while the app is in the background.
+  static void retryFailed(AcpAttachmentCandidate photo) {
+    if (_failed[photo] ?? false) {
+      _failed[photo] = null;
+      _work[photo] = _start(photo);
+    }
   }
 
   /// The work [make] started on [photo], or null if it was never asked to.
@@ -105,8 +118,13 @@ Future<AcpMemoryAttachmentCandidate?> _smallerCopy(
     'image/jpeg' || 'image/webp' => true,
     // Mostly screenshots, but one over the limit could not be sent at all.
     'image/png' => isTooLarge,
-    // Phones decode these at full size, which can take too much memory.
-    _ => isBitmap || isHeic && !isTooLarge,
+    // Phones decode these at full size, which can take too much memory. On
+    // Android, Flutter ends the app if the system cannot decode one.
+    _ =>
+      isBitmap ||
+          isHeic &&
+              !isTooLarge &&
+              defaultTargetPlatform != TargetPlatform.android,
   };
   if (!isPhoto) return null;
 

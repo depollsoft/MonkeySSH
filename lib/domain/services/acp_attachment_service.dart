@@ -526,8 +526,10 @@ final class AcpAttachmentPreparationService {
     AcpPromptCapabilities capabilities,
     AcpAttachmentCancellationToken cancellation,
   ) async {
+    if (!capabilities.image) return draft;
+    AcpPhotoCopies.retryFailed(draft.candidate);
     final work = AcpPhotoCopies.workOn(draft.candidate);
-    if (work == null || !capabilities.image) return draft;
+    if (work == null) return draft;
     await Future.any([work, cancellation._cancelled.future])
         .timeout(photoCopyWait, onTimeout: () {});
     cancellation._throwIfCancelled();

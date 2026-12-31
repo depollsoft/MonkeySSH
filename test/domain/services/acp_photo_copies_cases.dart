@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
@@ -202,6 +202,54 @@ void registerDomainServicesAcpPhotoCopiesTests() {
         final block = (await prepare(photo, wait: Duration.zero)).single;
         expect((block as AcpImageContent).data, '/9g=');
         end();
+      });
+
+      test('tries a photo again whose copy failed before', () async {
+        final folder = await Directory.systemTemp.createTemp('photo');
+        addTearDown(() => folder.delete(recursive: true));
+        final file = File('${folder.path}/a.jpg')..writeAsBytesSync(_photo);
+        var reads = 0;
+        final photo = AcpAttachmentCandidate.localFile(
+          name: 'a.jpg',
+          openRead: () => reads++ == 0
+              ? Stream.error(StateError('in the background'))
+              : file.openRead(),
+          sizeBytes: _photo.length,
+          localPath: file.path,
+        );
+        await AcpPhotoCopies.make(photo);
+        expect(AcpPhotoCopies.current(photo), same(photo));
+        final block = (await prepare(photo)).single as AcpImageContent;
+        expect(block.data.length, lessThan(_photo.length ~/ 2));
+      });
+
+      test('does not decode HEIC on Android, where that can end the '
+          'app', () async {
+        // This one is broken. A second try shows that it was decoded.
+        Future<int> triesOn(TargetPlatform platform) async {
+          debugDefaultTargetPlatformOverride = platform;
+          addTearDown(() => debugDefaultTargetPlatformOverride = null);
+          final heic = [0, 0, 0, 24, ...'ftypheic'.codeUnits, 0, 0, 0, 0];
+          var reads = 0;
+          final photo = AcpAttachmentCandidate.localFile(
+            name: 'a.heic',
+            openRead: () {
+              reads++;
+              return Stream.value(heic);
+            },
+            sizeBytes: heic.length,
+            localPath: 'missing.heic',
+            mimeType: 'image/heic',
+          );
+          await AcpPhotoCopies.make(photo);
+          AcpPhotoCopies.retryFailed(photo);
+          await AcpPhotoCopies.workOn(photo);
+          expect(AcpPhotoCopies.current(photo), same(photo));
+          return reads;
+        }
+
+        expect(await triesOn(TargetPlatform.android), 1);
+        expect(await triesOn(TargetPlatform.iOS), 2);
       });
 
       test('gets smaller photos after one that is never done', () async {
