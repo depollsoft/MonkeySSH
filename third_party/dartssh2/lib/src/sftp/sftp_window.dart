@@ -142,8 +142,6 @@ class _TransferWindow {
 
   /// Learns from the answer to a piece of a long transfer.
   void _answeredPiece(_Transfer piece, Duration now, Duration took) {
-    // Not while the next touch is likely, but some time after the last one.
-    _nextTry = now + _retry;
     final known = _roundTrip;
     if (piece._sent!.before == 0) {
       _roundTrip = took;
@@ -198,6 +196,8 @@ class _TransferWindow {
       _rate,
       (_delivered - delivered) / max(1, took.inMicroseconds),
     );
+    // A try for more would hold up the next touch.
+    if (_leavesRoom?.call() ?? false) _nextTry = now + _retry;
     if (transfer._isPiece) return _answeredPiece(transfer, now, took);
     final rate = _bestRate;
     var before = _before;

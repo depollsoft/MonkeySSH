@@ -814,6 +814,27 @@ void registerDomainServicesSftpTransferWindowTests() {
         }
       });
 
+      test('does not try for more behind many small files either', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 64 * _kib,
+            transfersLeaveRoom: () => isUsed,
+          )..answersWrite = _accept;
+          for (var i = 0; i < 40; i++) {
+            server.upload(512 * _kib, name: 'new$i').ignore();
+          }
+          async.elapse(const Duration(seconds: 20));
+          while (async.elapsed < const Duration(minutes: 2)) {
+            expect(
+              server.time(() => server.client.stat('/home/demo')),
+              lessThan(const Duration(seconds: 4)),
+              reason: 'at ${async.elapsed}',
+            );
+          }
+        });
+      });
+
       for (final (link, bytesPerSecond, delay, size) in [
         ('a slow link', 128 * _kib, 25, 8 * _mib),
         ('a distant server', _mib, 150, 32 * _mib),
@@ -933,30 +954,78 @@ void registerDomainServicesSftpTransferWindowTests() {
       }
 
       test('starts once its first MiB has arrived, not once asked for', () {
-        fakeAsync((async) {
+        const most = 30000;
+        List<int> lengths({required bool isTouched}) => fakeAsync((async) {
+          isUsed = isTouched;
           final server = _Server(
             async,
             bytesPerSecond: 256 * _kib,
             transfersLeaveRoom: () => isUsed,
           );
-          var arrived = 0;
-          final cut = <int>[];
-          server.answersRead = (request) {
-            final SftpReadPacket(:requestId, :length) = request;
-            final bytes = min(length, 5000);
-            // Whole reads ask for 64 KiB, for what is left of that after some
-            // answers, or for as much as an answer brings.
-            final isWhole = length == 5000 || (64 * _kib - length) % 5000 == 0;
-            if (arrived < _mib && !isWhole) cut.add(length);
-            arrived += bytes;
-            return SftpDataPacket(requestId, Uint8List(bytes));
-          };
-          server.download('big').ignore();
-          async.elapse(const Duration(seconds: 60));
-          expect(arrived, greaterThan(_mib));
-          expect(cut, isEmpty);
+          final asked = <int>[];
+          server
+            ..answersRead = (request) {
+              final SftpReadPacket(:requestId, :length) = request;
+              asked.add(length);
+              return SftpDataPacket(requestId, Uint8List(min(length, most)));
+            }
+            ..time(() => server.download('big'));
+          return asked;
         });
+
+        final untouched = lengths(isTouched: false);
+        final touched = lengths(isTouched: true);
+        var arrived = 0;
+        for (var i = 0; touched[i] == untouched[i]; i++) {
+          arrived += min(touched[i], most);
+        }
+        expect(arrived, inInclusiveRange(_mib, 1.3 * _mib));
       });
+
+      for (final (what, start) in [
+        ('upload', (_Server server) => server.upload(_mib)),
+        ('download', (_Server server) => server.download('big')),
+      ]) {
+        test('cuts nothing in the $what of a file of 1 MiB', () {
+          List<(int, int)> requests({required bool isTouched}) =>
+              fakeAsync((async) {
+                isUsed = isTouched;
+                final server = _Server(
+                  async,
+                  bytesPerSecond: 128 * _kib,
+                  size: _mib,
+                  transfersLeaveRoom: () => isUsed,
+                );
+                final contents = Uint8List(_mib);
+                final asked = <(int, int)>[];
+                server
+                  ..answersWrite = (request) {
+                    asked.add((request.offset, request.data.length));
+                    return null;
+                  }
+                  ..answersRead = (request) {
+                    final SftpReadPacket(:offset, :length) = request;
+                    asked.add((offset, length));
+                    return offset < _mib
+                        ? SftpDataPacket(
+                            request.requestId,
+                            Uint8List.sublistView(
+                              contents,
+                              offset,
+                              min(offset + length, _mib),
+                            ),
+                          )
+                        : _status(request.requestId, SftpStatusCode.eof);
+                  }
+                  ..time(() => start(server));
+                return asked;
+              });
+
+          final asked = requests(isTouched: true);
+          expect(asked.length, greaterThanOrEqualTo(16));
+          expect(asked, requests(isTouched: false));
+        });
+      }
 
       test('ends once the server has been silent for the limit', () {
         for (var moment = 0; moment < 10; moment++) {
