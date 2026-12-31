@@ -1078,6 +1078,16 @@ func (n *pushNotifier) forgetDevice(deviceID string) {
 	}
 }
 
+func (s *muxServer) pushSelectionsLocked() map[string]time.Time {
+	selected := make(map[string]time.Time)
+	for _, window := range s.windows {
+		if !window.selectedAt.IsZero() {
+			selected[window.id] = window.selectedAt
+		}
+	}
+	return selected
+}
+
 // pushView captures the state attendance depends on.
 func (s *muxServer) pushView(clientIDs []string) pushServerView {
 	s.mu.Lock()
@@ -1090,12 +1100,9 @@ func (s *muxServer) pushView(clientIDs []string) pushServerView {
 		titles:   map[string]string{},
 		blocked:  map[string]string{},
 		finished: map[string]bool{},
-		selected: map[string]time.Time{},
+		selected: s.pushSelectionsLocked(),
 	}
 	for _, window := range s.windows {
-		if !window.selectedAt.IsZero() {
-			view.selected[window.id] = window.selectedAt
-		}
 		switch summary := window.programStatusSummaryLocked(); summary.state {
 		case "blocked":
 			view.blocked[window.id] = programStatusPushKind(programStatusSummary{}, summary)
@@ -1125,6 +1132,39 @@ func (r *pushControlRequest) presenceHeartbeat() time.Duration {
 		return pushPresenceHeartbeat
 	}
 	return min(max(time.Duration(r.HeartbeatSeconds)*time.Second, pushPresenceHeartbeat), pushMaxPresenceHeartbeat)
+}
+
+// A device can visit a window and switch away between polls. Remember
+// those selections before a lock, chat switch or disconnect ends the visit.
+func (presence *pushPresence) rememberTerminalVisits(selected map[string]time.Time, now time.Time) {
+	if presence.chat.BridgeID != "" || presence.since.IsZero() {
+		return
+	}
+	for id, at := range selected {
+		if at.Before(presence.since) || now.Sub(at) > pushDeferWindow {
+			continue
+		}
+		target := pushViewedTarget{windowID: id}
+		if at.After(presence.turned[target]) {
+			presence.turned[target] = at
+		}
+		if at.After(presence.viewed[target]) {
+			presence.viewed[target] = at
+		}
+	}
+}
+
+// Losing the connection may leave no final presence report. The selection
+// times were captured while this client was still attached.
+func (n *pushNotifier) rememberDetachedVisits(clientID string, selected map[string]time.Time) {
+	now := n.now()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, presence := range n.presence {
+		if presence.clientID == clientID && presence.foreground && presence.freshAt(now) {
+			presence.rememberTerminalVisits(selected, now)
+		}
+	}
 }
 
 func (n *pushNotifier) recordPresence(
@@ -1160,21 +1200,8 @@ func (n *pushNotifier) recordPresence(
 	}
 	viewing := foreground && clientID != "" && view.attached[clientID]
 	wasViewing := presence.foreground && n.presentLocked(presence, view, now)
-	// A device can visit a window and switch away between polls. Remember
-	// those selections before a lock or a native chat ends the terminal view.
-	if wasViewing && presence.chat.BridgeID == "" {
-		for id, at := range view.selected {
-			if at.Before(presence.since) || now.Sub(at) > pushDeferWindow {
-				continue
-			}
-			target := pushViewedTarget{windowID: id}
-			if at.After(presence.turned[target]) {
-				presence.turned[target] = at
-			}
-			if at.After(presence.viewed[target]) {
-				presence.viewed[target] = at
-			}
-		}
+	if wasViewing {
+		presence.rememberTerminalVisits(view.selected, now)
 	}
 	if viewing {
 		turned := !wasViewing || chat != presence.chat
@@ -1281,8 +1308,12 @@ func (n *pushNotifier) requestRaisedLocked(deviceID string, kind string, bridgeI
 	return raised && requestID != ""
 }
 
+func (presence *pushPresence) freshAt(now time.Time) bool {
+	return now.Sub(presence.reportedAt) <= pushPresenceTTL+presence.slack
+}
+
 func (n *pushNotifier) presentLocked(presence *pushPresence, view pushServerView, now time.Time) bool {
-	return now.Sub(presence.reportedAt) <= pushPresenceTTL+presence.slack && view.attached[presence.clientID]
+	return presence.freshAt(now) && view.attached[presence.clientID]
 }
 
 // attendingLocked reports whether the device is looking at windowID or did so

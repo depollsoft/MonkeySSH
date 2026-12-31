@@ -9684,6 +9684,10 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		client.close()
 		return
 	}
+	var selected map[string]time.Time
+	if client.id != "" && s.pushNotifier().store.mayHaveDevices() {
+		selected = s.pushSelectionsLocked()
+	}
 	delete(s.attachClients, client.conn)
 	s.forgetClientVisibilityLocked(client.id)
 	s.refreshWindowVisibilityLocked()
@@ -9725,6 +9729,9 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		width != s.publishedWidth ||
 			height != s.publishedHeight
 	s.mu.Unlock()
+	if len(selected) > 0 {
+		s.pushNotifier().rememberDetachedVisits(client.id, selected)
+	}
 	client.close()
 	if sizeChanged {
 		s.resizeWithRedraw(width, height, false, false, "")

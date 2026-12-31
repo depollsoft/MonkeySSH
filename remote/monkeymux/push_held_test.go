@@ -410,6 +410,44 @@ func TestPushAfterLockIsForgottenOnceSomebodyLooks(t *testing.T) {
 	}
 }
 
+// A broken connection may leave no last presence report between polls.
+func TestPushAfterLockRemembersVisitsBeforeDisconnect(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		chat             pushNativeChat
+		beforeDisconnect bool
+		want             string
+	}{
+		{"terminal visit", pushNativeChat{}, true, ""},
+		{"behind a chat", pushHeldOtherChat, true, "input"},
+		{"after the disconnect", pushNativeChat{}, false, "input"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPushHeldTest(t, false)
+			tablet := newPushTestDevice(t, 2)
+			client := registerTestAttachClient(t, h.server, &recordingConn{}, tablet.id, 80, 24)
+			h.lock(h.phone)
+			h.after(5 * time.Second)
+			h.report("@1", pushHeldAsks)
+			h.after(5 * time.Second)
+			h.selectWindow("@2")
+			h.presenceReport(t, tablet, tablet.id, pushControlRequest{Foreground: true, pushNativeChat: test.chat})
+			h.clock.Advance(time.Second)
+			if !test.beforeDisconnect {
+				h.server.removeAttachClient(client)
+			}
+			h.selectWindow("@1")
+			h.clock.Advance(time.Second)
+			h.selectWindow("@2")
+			if test.beforeDisconnect {
+				h.server.removeAttachClient(client)
+			}
+			h.after(time.Minute)
+			h.expect("after the grace", test.want)
+		})
+	}
+}
+
 // The app switches windows without a report of its own.
 func TestPushAfterSwitchingWindows(t *testing.T) {
 	for _, back := range []bool{true, false} {
