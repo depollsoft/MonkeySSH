@@ -110,7 +110,8 @@ final class MonkeyMuxAcpBridgeMetadata {
   /// The helper restarted this adapter but has yet to load its saved chat.
   final bool recoveryPending;
 
-  /// Confirmed provider mode to apply on the first load of a recovered chat.
+  /// Provider mode to restore on the first load, or after that loader
+  /// disconnected before it could finish setting the mode.
   final String? recoveryMode;
 
   /// Most recent setup on the bridge. It can belong to a sibling fork.

@@ -210,6 +210,9 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 			}
 			b.mu.Unlock()
 		}
+		if b.providerID == "builtin:antigravity-acp" && spec.optionID == "mode" && reported == "" {
+			return errors.New("Antigravity did not confirm the requested mode.")
+		}
 		if problem := verifyHandoffSelectApplied(label, kindSingular, targetID, reported, spec); problem != "" {
 			return errors.New(problem)
 		}

@@ -1741,10 +1741,13 @@ class AcpSessionManager {
     // session claim before this device has seen its workspace snapshot.
     final recoveryBridge =
         remoteBridge != null &&
-            remoteBridge.recoveryPending &&
-            remoteBridge.sessionId == null &&
             remoteBridge.providerId == providerId &&
-            remoteBridge.reportsSession(acpSessionId)
+            remoteBridge.reportsSession(acpSessionId) &&
+            ((remoteBridge.recoveryPending && remoteBridge.sessionId == null) ||
+                (providerId == AcpBuiltinProviderIds.antigravity &&
+                    remoteBridge.recoveryMode != null &&
+                    remoteBridge.sessionId == acpSessionId &&
+                    remoteBridge.clientCount == 0))
         ? remoteBridge
         : null;
     if (recoveryBridge != null) recoveredWindow = true;
@@ -1940,6 +1943,8 @@ class AcpSessionManager {
           switch (restartMode) {
             _ when hostPolicy == AcpPermissionPolicy.readOnly =>
               AcpPermissionPolicy.readOnly,
+            null when hostPolicy == AcpPermissionPolicy.autoAcceptEdits =>
+              AcpPermissionPolicy.autoAcceptEdits,
             'auto' || 'accept-edits' => AcpPermissionPolicy.autoAcceptEdits,
             'default' || 'plan'
                 when previous?.permissionPolicy ==
@@ -9876,6 +9881,13 @@ class _SessionController {
 
   /// Whether the last session setup had nothing to ask the agent for.
   bool _setupSkipped = false;
+  bool _awaitingRecoveryMode = false;
+  String? _loadRecoveryMode;
+
+  AcpJsonMap get _recoveryMeta => {
+    if (_loadRecoveryMode != null)
+      'monkeyssh': {'restoreMode': _loadRecoveryMode},
+  };
 
   void _useWorkspace(_ResolvedWorkspace workspace) {
     if (!workspace.setsUpLike(_workspace)) _workspaceUnsent = true;
@@ -10488,7 +10500,12 @@ class _SessionController {
     AcpPermissionPolicy? policyOverride,
   }) async {
     final host = _manager.handoffHost;
-    if (host == null || _disposed || !_holdsAttachment) return;
+    if (host == null ||
+        _disposed ||
+        !_holdsAttachment ||
+        _awaitingRecoveryMode) {
+      return;
+    }
     if (!attachment.supportsAgentHandoff) {
       // On reconnect with retained initialization, ensureInitialized() returns
       // before the new transport receives the bridge hello that advertises
@@ -11641,6 +11658,14 @@ class _SessionController {
 
     final reattachingLiveBridge =
         existingSessionId != null && liveBridge != null;
+    var modeToRestore =
+        restartMode ??
+        (requestAntigravityEdits && existingSessionId != null
+            ? 'accept-edits'
+            : null);
+    // Do not publish the temporary local Ask to the bridge as a user
+    // override while a recovered mode is waiting for confirmation.
+    _awaitingRecoveryMode = reattachingLiveBridge && requestAntigravityEdits;
     // A fork may be busy while the parent is no longer loaded. In that
     // case require an exact load or resume, never a new conversation.
     final userInitiatedResume = background?.userInitiated == true;
@@ -11741,13 +11766,36 @@ class _SessionController {
       try {
         // A shared recovery attach waits for the first client to start
         // loading or disconnect. The pre-attach list cannot tell which won.
-        final recovering = reattachingLiveBridge && liveBridge.recoveryPending;
+        final recovering =
+            reattachingLiveBridge &&
+            (liveBridge.recoveryPending ||
+                (liveBridge.recoveryMode != null && modeToRestore != null));
         var setupBridge = liveBridge;
         if (recovering) {
           setupBridge = await _restoredBridgeForSetup(
             existingSessionId,
             cancelled,
           );
+          // Only the first loader may apply a saved mode. A second device
+          // can finish attaching after that loader has selected Ask.
+          final ownsLoad = liveBridge.recoveryPending
+              ? setupBridge.recoveryPending && setupBridge.sessionId == null
+              : setupBridge.sessionId == existingSessionId &&
+                    setupBridge.recoveryMode == modeToRestore;
+          if (!ownsLoad ||
+              !setupBridge.reportsSession(existingSessionId) ||
+              setupBridge.clientCount > 1 ||
+              setupBridge.recoveryMode != liveBridge.recoveryMode ||
+              setupBridge.permissionPolicy == AcpPermissionPolicy.readOnly ||
+              (requestAntigravityEdits &&
+                  setupBridge.permissionPolicy == AcpPermissionPolicy.ask)) {
+            modeToRestore = null;
+          } else if (modeToRestore != null &&
+              setupBridge.recoveryMode == modeToRestore &&
+              setupBridge.permissionPolicy ==
+                  AcpPermissionPolicy.autoAcceptEdits) {
+            _loadRecoveryMode = modeToRestore;
+          }
         }
         final exact = userInitiatedResume || recovering;
         final requireLoad =
@@ -11773,7 +11821,7 @@ class _SessionController {
                 existingSessionId,
                 init,
                 chooseAuthentication,
-                restartMode: restartMode,
+                restartMode: modeToRestore,
                 liveBridge: setupBridge,
                 cancelled: cancelled,
                 mustLoad: requireLoad || recovering,
@@ -11813,6 +11861,7 @@ class _SessionController {
           );
         }
       } finally {
+        _loadRecoveryMode = null;
         unawaited(earlySubscription?.cancel());
         if (holdHistoryReplay) _finishHistoryReplayPublication();
       }
@@ -11888,13 +11937,17 @@ class _SessionController {
       // history. Restore only this chat's choice, never a different chat's
       // saved default or a mode on an already running session.
       if (existingSessionId != null &&
-          restartMode != null &&
+          modeToRestore != null &&
           !reattachingActiveTurn &&
           !_detachedTurnInFlight &&
           !_fellBackToFreshSession &&
           cancelled?.call() != true) {
-        await _restoreAntigravityMode(restartMode: restartMode);
+        await _restoreAntigravityMode(restartMode: modeToRestore);
         _checkSetupAuthorization(cancelled);
+      }
+      if (_awaitingRecoveryMode) {
+        _awaitingRecoveryMode = false;
+        unawaited(_configureHandoff());
       }
       _setupStatus = null;
       _freshBridge = false;
@@ -13044,6 +13097,7 @@ class _SessionController {
       if (caps.session.resume) {
         final result = await attachment.client.resumeSession(
           sessionId: existingSessionId,
+          meta: _recoveryMeta,
           cwd: _cwd,
           mcpServers: workspace.mcpServers,
           instructions: workspace.instructions,
@@ -13486,6 +13540,7 @@ class _SessionController {
       _checkSetupAuthorization(cancelled);
       final loading = attachment.client.loadSession(
         sessionId: sessionId,
+        meta: _recoveryMeta,
         cwd: _cwd,
         mcpServers: workspace.mcpServers,
         instructions: workspace.instructions,
@@ -15816,6 +15871,9 @@ class _SessionController {
         isExplicitOrLiveChange:
             !_isActivelyLoadingSession && !notification.isReplay,
       );
+      if (!_isActivelyLoadingSession && !notification.isReplay) {
+        _confirmAntigravityRestriction();
+      }
     }
   }
 
@@ -18649,6 +18707,10 @@ class _SessionController {
   }) async {
     _sessionSetupChangeCount++;
     final configSeqBefore = _configOptionUpdateCount;
+    final antigravityMode =
+        configId == 'mode' &&
+        _key.providerId == AcpBuiltinProviderIds.antigravity;
+    if (antigravityMode) _pendingAntigravityRestriction = null;
     final previousTargetOption = _state.configOptions
         .where((o) => o.id == configId)
         .firstOrNull;
@@ -18687,7 +18749,7 @@ class _SessionController {
     } else {
       _flushPendingSessionUpdates();
       final hasAuthoritativeUpdate = _configOptionUpdateCount > configSeqBefore;
-      if (hasAuthoritativeUpdate) {
+      if (hasAuthoritativeUpdate || antigravityMode) {
         // Validate against the authoritative config_option_update so a refused
         // change is not remembered.
         validationOptions = _state.configOptions;
@@ -18739,9 +18801,13 @@ class _SessionController {
       fromUserAction: fromUserAction && changedPermissionControl,
     );
     final confirmedMode =
-        _key.providerId != AcpBuiltinProviderIds.antigravity ||
-        configId != 'mode' ||
-        _modeOption(_state)?.currentValue == value;
+        !antigravityMode || _modeOption(_state)?.currentValue == value;
+    if (!confirmedMode &&
+        remember &&
+        value is String &&
+        (value == 'default' || value == 'plan')) {
+      _pendingAntigravityRestriction = value;
+    }
     if (remember &&
         confirmedMode &&
         _shouldRememberConfigOption(configId, value, validationOptions)) {
@@ -18754,6 +18820,32 @@ class _SessionController {
         options: options.isNotEmpty ? options : _state.configOptions,
       );
     }
+  }
+
+  // Keep only a restrictive choice awaiting a later live confirmation.
+  // Never grant or remember a more permissive mode from a pending request.
+  String? _pendingAntigravityRestriction;
+
+  void _confirmAntigravityRestriction() {
+    final mode = _pendingAntigravityRestriction;
+    if (mode == null || _currentAntigravityMode != mode) return;
+    unawaited(
+      _permissionChanges.run(() async {
+        if (_disposed ||
+            !_holdsAttachment ||
+            _pendingAntigravityRestriction != mode ||
+            _currentAntigravityMode != mode) {
+          return;
+        }
+        _pendingAntigravityRestriction = null;
+        await _rememberAntigravityRestriction(mode);
+        await _rememberConfigOption(
+          configId: 'mode',
+          value: mode,
+          options: _state.configOptions,
+        );
+      }),
+    );
   }
 
   // A later Default or Plan pick supersedes an earlier local edit grant.
@@ -19260,7 +19352,9 @@ class _SessionController {
               _flushPendingSessionUpdates();
               final hasAuthoritativeUpdate =
                   _configOptionUpdateCount > configSeqBefore;
-              if (hasAuthoritativeUpdate) {
+              if (hasAuthoritativeUpdate ||
+                  (_key.providerId == AcpBuiltinProviderIds.antigravity &&
+                      option.id == 'mode')) {
                 validationOptions = _state.configOptions;
               } else {
                 // The agent acknowledged setConfigOption with an empty payload
@@ -19749,6 +19843,7 @@ class _SessionController {
     bool fromUserAction = true,
   }) async {
     _sessionSetupChangeCount++;
+    _pendingAntigravityRestriction = null;
     final modeSeqBefore = _currentModeUpdateCount;
     final previousModePolicy = inferAcpModePermissionPolicy(
       _state.configOptions,

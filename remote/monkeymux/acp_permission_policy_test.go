@@ -62,6 +62,50 @@ func TestAntigravityAutoPermissionMode(t *testing.T) {
 	}
 }
 
+func TestAntigravityEmptyModeResponse(t *testing.T) {
+	const provider = "builtin:antigravity-acp"
+	b := &acpBridge{providerID: provider,
+		sessionOptions: map[string]handoffSessionOptions{"chat": {configOptions: []handoffConfigOption{
+			{id: "mode", kind: "select", currentStr: "default"},
+		}}},
+	}
+	for _, reply := range []string{"{}", `{"configOptions":[]}`} {
+		req := acpSessionOptionRequest{method: "session/set_config_option", sessionID: "chat", configID: "mode", value: json.RawMessage(`"auto"`)}
+		b.applySessionOptionResponseLocked(req, json.RawMessage(reply))
+		if got := b.sessionOptions["chat"].modeSpec().current; got != "default" {
+			t.Fatalf("empty response set mode to %q", got)
+		}
+	}
+}
+
+func TestAntigravityInterruptedRecovery(t *testing.T) {
+	for _, requested := range []bool{false, true} {
+		b := &acpBridge{
+			providerID: "builtin:antigravity-acp", recoveredChat: true, resumeSessionID: "chat",
+			recoveryOwner: "first", hostPermissionPolicy: acpPermissionPolicyAutoAcceptEdits, recoveryMode: "auto",
+			clients:        map[string]*acpBridgeClient{"first": {}},
+			sessionOptions: map[string]handoffSessionOptions{"chat": {hasLegacyModes: true, legacyMode: "default"}},
+		}
+		params := `{"sessionId":"chat"}`
+		if requested {
+			params = `{"sessionId":"chat","_meta":{"monkeyssh":{"restoreMode":"auto"}}}`
+		}
+		b.trackRecoveryModeLocked("first", acpEnvelope{method: "session/load", Params: json.RawMessage(params)})
+		b.sessionID, b.resumeSessionID = "chat", ""
+		if b.interruptedRecoveryModeLocked() != "" {
+			t.Fatal("a second device must not replay a live owner's mode change")
+		}
+		delete(b.clients, "first")
+		if got := b.interruptedRecoveryModeLocked(); (got == "auto") != requested {
+			t.Fatalf("requested %v, got retry %q", requested, got)
+		}
+		b.trackRecoveryModeLocked("next", acpEnvelope{method: "session/set_config_option", Params: json.RawMessage(`{"sessionId":"chat","configId":"mode","value":"default"}`)})
+		if b.interruptedRecoveryModeLocked() != "" {
+			t.Fatal("retained old grant after an explicit mode change")
+		}
+	}
+}
+
 func TestAntigravityRecoveryMode(t *testing.T) {
 	const provider = "builtin:antigravity-acp"
 	for _, mode := range []string{"auto", "accept-edits"} {

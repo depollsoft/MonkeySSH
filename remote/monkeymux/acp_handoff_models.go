@@ -1269,6 +1269,9 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 			reported = val.(string)
 		}
 	}
+	if task.agent.ProviderID == "builtin:antigravity-acp" && spec.optionID == "mode" && reported == "" {
+		return "Antigravity did not confirm the requested mode."
+	}
 	if problem := verifyHandoffSelectApplied(label, kindSingular, targetID, reported, spec); problem != "" {
 		return problem
 	}

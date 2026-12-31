@@ -868,6 +868,19 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 	}
 	switch req.method {
 	case "session/set_config_option":
+		// An empty Antigravity reply only acknowledges the request. Keep
+		// the last reported mode until an authoritative update arrives.
+		if b.providerID == "builtin:antigravity-acp" && req.configID == "mode" {
+			var result struct {
+				ConfigOptions []json.RawMessage
+			}
+			if json.Unmarshal(rawResult, &result) != nil {
+				return acpWireMessage{}, false
+			}
+			if current, _, _, _ := findHandoffConfigOptionCurrent(result.ConfigOptions, "mode"); current == "" {
+				return acpWireMessage{}, false
+			}
+		}
 		var answer struct {
 			ConfigOptions json.RawMessage `json:"configOptions"`
 		}

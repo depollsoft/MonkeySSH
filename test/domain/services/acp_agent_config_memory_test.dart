@@ -2147,6 +2147,7 @@ void main() {
       FakeAcpBridgeConnector recoveryConnector({
         String? mode,
         AcpPermissionPolicy? policy,
+        bool Function()? loaded,
       }) => connector(
         metadataBuilder: (id) => id == 'replacement'
             ? MonkeyMuxAcpBridgeMetadata(
@@ -2156,7 +2157,8 @@ void main() {
                 commandHash: 'hash',
                 state: MonkeyMuxAcpProviderState.running,
                 openSessionIds: const {'agy'},
-                recoveryPending: true,
+                sessionId: loaded?.call() == true ? 'agy' : null,
+                recoveryPending: loaded?.call() != true,
                 recoveryMode: mode,
                 permissionPolicy: policy,
                 clientCount: 0,
@@ -2170,6 +2172,7 @@ void main() {
       );
 
       for (final (mode, requested, expected) in [
+        (null, null, 'accept-edits'),
         ('auto', null, 'auto'),
         ('accept-edits', AcpPermissionPolicy.autoAcceptEdits, 'accept-edits'),
         ('auto', AcpPermissionPolicy.ask, 'default'),
@@ -2208,32 +2211,150 @@ void main() {
         );
       }
 
-      test('rejects an edits-only handoff when the agent keeps Auto', () async {
+      test(
+        'finishes interrupted Auto recovery on a still-Default chat',
+        () async {
+          final bridge = recoveryConnector(
+            mode: 'auto',
+            policy: AcpPermissionPolicy.autoAcceptEdits,
+            loaded: () => true,
+          );
+          bridge.availableBridges.add('replacement');
+          final manager = buildManager(bridge);
+          final result = await manager.reconnectSession(
+            hostId: 1,
+            providerId: providerId,
+            bridgeId: 'replacement',
+            acpSessionId: 'agy',
+            cwd: '/repo',
+            restoredWindow: true,
+          );
+          expect(result, isA<AcpSessionLaunchStarted>());
+          final wire = bridge.transportList.last;
+          expect(
+            wire.paramsFor('session/load').single['_meta'],
+            containsPair('monkeyssh', {'restoreMode': 'auto'}),
+          );
+          expect(
+            wire.paramsFor('session/set_config_option').single['value'],
+            'auto',
+          );
+        },
+      );
+
+      test('joins a chat another device already recovered without changing its mode', () async {
+        late final FakeAcpBridgeConnector bridge;
+        bridge = recoveryConnector(
+          mode: 'auto',
+          policy: AcpPermissionPolicy.autoAcceptEdits,
+          loaded: () => bridge.statusCount > 0,
+        );
+        bridge.availableBridges.add('replacement');
+        final manager = buildManager(bridge);
+        final result = await manager.reconnectSession(
+          hostId: 1,
+          providerId: providerId,
+          bridgeId: 'replacement',
+          acpSessionId: 'agy',
+          cwd: '/repo',
+          restoredWindow: true,
+        );
+        expect(result, isA<AcpSessionLaunchStarted>());
+        expect(
+          bridge.transportList.last.paramsFor('session/set_config_option'),
+          isEmpty,
+        );
+        final key = (result as AcpSessionLaunchStarted).key;
+        expect(
+          manager.state.byKeyValue(key.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+      });
+
+      test('an empty config reply cannot grant edits', () async {
         final bridge = connector(
-          initialMode: 'auto',
-          onEdits: (wire, id) =>
+          onEdits: (wire, id) => wire.reply(id, const <String, Object?>{}),
+        );
+        final manager = buildManager(bridge);
+        final key = await startNew(manager, providerId: providerId);
+        await expectLater(
+          manager.setPermissionPolicy(key, AcpPermissionPolicy.autoAcceptEdits),
+          throwsStateError,
+        );
+        expect(
+          manager.state.byKeyValue(key.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+      });
+
+      test('remembers a delayed Default confirmation after Ask', () async {
+        final bridge = connector(
+          onDefault: (wire, id) =>
               wire.reply(id, {'configOptions': options('auto')}),
         );
         final manager = buildManager(bridge);
-        final key = await startNew(
-          manager,
-          permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
-        );
-        final result = await manager.handOffSession(
-          key,
-          providerId: providerId,
-          cwd: '/repo',
-          permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+        final key = await startNew(manager, providerId: providerId);
+        await manager.setConfigOption(key, configId: 'mode', value: 'auto');
+        await expectLater(
+          manager.setPermissionPolicy(key, AcpPermissionPolicy.ask),
+          throwsStateError,
         );
         expect(
-          bridge.transportList.last
-              .paramsFor('session/set_config_option')
-              .map((p) => p['value']),
-          contains('accept-edits'),
+          (await configStore.read(1, providerId)).configOptions['mode'],
+          'auto',
         );
-        expect(result, isA<AcpSessionLaunchFailed>());
+        bridge.transportList.single.notify('session/update', {
+          'sessionId': 'agy',
+          'update': {
+            'sessionUpdate': 'config_option_update',
+            'configOptions': options('default'),
+          },
+        });
+        await pumpEventQueue(times: 40);
+        expect(
+          manager.state.byKeyValue(key.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+        expect(
+          (await configStore.read(1, providerId)).configOptions['mode'],
+          'default',
+        );
       });
 
+      for (final empty in [false, true]) {
+        test(
+          'rejects an edits-only handoff when the agent keeps Auto (empty $empty)',
+          () async {
+            final bridge = connector(
+              initialMode: 'auto',
+              onEdits: (wire, id) => wire.reply(
+                id,
+                empty
+                    ? const <String, Object?>{}
+                    : {'configOptions': options('auto')},
+              ),
+            );
+            final manager = buildManager(bridge);
+            final key = await startNew(
+              manager,
+              permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+            );
+            final result = await manager.handOffSession(
+              key,
+              providerId: providerId,
+              cwd: '/repo',
+              permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+            );
+            expect(
+              bridge.transportList.last
+                  .paramsFor('session/set_config_option')
+                  .map((p) => p['value']),
+              contains('accept-edits'),
+            );
+            expect(result, isA<AcpSessionLaunchFailed>());
+          },
+        );
+      }
       for (final cold in [false, true]) {
         test(
           'fresh adapter uses explicit Ask or the saved predecessor (cold $cold)',

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -580,11 +581,12 @@ type acpBridge struct {
 	handoffParent   string
 	// resumeSessionID is the session this bridge was started to load, until
 	// a session is set up on it; see acp_session_claim.go.
-	resumeSessionID string
-	recoveredChat   bool
-	recoveryMode    string
-	recoverySetup   chan struct{} // guarded by mu, closed when the first load starts
-	recoveryOwner   string        // connection admitted to configure this adapter
+	resumeSessionID       string
+	recoveredChat         bool
+	recoveryMode          string
+	recoveryModeSessionID string        // opted-in restore interrupted between load and mode change
+	recoverySetup         chan struct{} // guarded by mu, closed when the first load starts
+	recoveryOwner         string        // connection admitted to configure this adapter
 	// handoffBusy holds the sessions with a handed-off task still running
 	// or a result still owed, which count as working like a subagent does.
 	handoffBusy map[string]bool
@@ -2736,6 +2738,61 @@ func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
 	return id, tracked
 }
 
+// The first client can disconnect after a successful history load, before
+// restoring the mode. Only retain an explicit request for the original mode
+// and chat. An older client or an explicit Ask leaves no retry behind.
+func (b *acpBridge) trackRecoveryModeLocked(clientID string, envelope acpEnvelope) {
+	if b.recoveryMode == "" {
+		return
+	}
+	session := acpSessionID(envelope.Params)
+	if session == "" || session != cmp.Or(b.recoveryModeSessionID, b.resumeSessionID) {
+		return
+	}
+	switch envelope.method {
+	case "session/load", "session/resume":
+		var params struct {
+			Meta struct {
+				MonkeySSH struct {
+					RestoreMode string
+				}
+			} `json:"_meta"`
+		}
+		if json.Unmarshal(envelope.Params, &params) == nil &&
+			params.Meta.MonkeySSH.RestoreMode == b.recoveryMode && clientID != "" &&
+			(clientID == b.recoveryOwner || (len(b.clients) == 1 && clientID == b.writerClientID)) {
+			b.recoveryModeSessionID = session
+			b.recoveryOwner = clientID
+			return
+		}
+	case "session/set_config_option":
+		req, ok := parseAcpSessionOptionRequest(envelope.method, envelope.Params)
+		if !ok || req.configID != "mode" {
+			return
+		}
+		var value string
+		if json.Unmarshal(req.value, &value) == nil && value == b.recoveryMode {
+			return
+		}
+	case "session/set_mode", "session/prompt":
+	default:
+		return
+	}
+	b.recoveryMode = ""
+	b.recoveryModeSessionID = ""
+}
+
+// A joining peer never takes over a live client's pending permission
+// change. Only an interrupted, still-Default chat can advertise a retry.
+func (b *acpBridge) interruptedRecoveryModeLocked() string {
+	if b.recoveryModeSessionID == "" || b.recoveryModeSessionID != b.sessionID ||
+		b.clients[b.recoveryOwner] != nil || len(b.clients) > 1 ||
+		b.sessionOptions[b.sessionID].modeSpec().current != "default" {
+		return ""
+	}
+	return recoveryAcpMode(b.providerID, b.hostPermissionPolicyForSessionLocked(b.sessionID), b.recoveryMode)
+}
+
 // A peer admitted during a load can still be here when that load fails.
 // Check ownership and reserve the request under one lock. Replies to
 // permission requests have no method and remain available to every peer.
@@ -2784,6 +2841,9 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	}
 	b.push.trackClientRequestAtLocked(envelope.method, id, envelope.Params, b.nextSequence)
 	b.noteConfigOptionRequestLocked(id, clientID, envelope)
+	if b.recoveryMode != "" {
+		b.trackRecoveryModeLocked(clientID, envelope)
+	}
 	if isAcpSessionSetupMethod(envelope.method) {
 		targetSessionID := acpSessionID(envelope.Params)
 		b.sessionSetupRequests[id] = targetSessionID
@@ -3679,6 +3739,11 @@ func (b *acpBridge) publishRouted(
 					b.sessionID = effectiveSessionID
 					b.noteSessionOpenLocked(providerResponseID, effectiveSessionID)
 					b.observeSessionOptionsSetupLocked(effectiveSessionID, envelope.Result)
+					if b.recoveryModeSessionID != "" && (b.recoveryModeSessionID != effectiveSessionID ||
+						b.sessionOptions[effectiveSessionID].modeSpec().current != "default") {
+						b.recoveryMode = ""
+						b.recoveryModeSessionID = ""
+					}
 					if frame, ok := b.recordSessionSetupLocked(effectiveSessionID, envelope.Result); ok && b.state == "running" {
 						sessionSetupFrame = frame
 						hasSessionSetup = true
@@ -3700,6 +3765,12 @@ func (b *acpBridge) publishRouted(
 			b.finishSessionSetupRequestLocked(providerResponseID)
 		}
 		if optReq, ok := b.sessionOptionRequests[providerResponseID]; ok {
+			if b.recoveryModeSessionID != "" && optReq.sessionID == b.recoveryModeSessionID &&
+				(optReq.configID == "mode" || optReq.method == "session/set_mode") {
+				// A refusal must not be retried as a new permission grant.
+				b.recoveryMode = ""
+				b.recoveryModeSessionID = ""
+			}
 			if len(envelope.Error) == 0 {
 				if frame, ok := b.applySessionOptionResponseLocked(optReq, envelope.Result); ok && b.state == "running" {
 					sessionSetupFrame = frame
@@ -3821,6 +3892,11 @@ func (b *acpBridge) publishRouted(
 			switch transcriptKind {
 			case "current_model_update", "current_mode_update", "config_option_update":
 				b.observeSessionOptionsUpdateLocked(transcriptSession, transcriptKind, envelope.Params)
+				if b.recoveryModeSessionID != "" && b.recoveryModeSessionID == transcriptSession &&
+					b.sessionOptions[transcriptSession].modeSpec().current == b.recoveryMode {
+					b.recoveryMode = ""
+					b.recoveryModeSessionID = ""
+				}
 				if frame, ok := b.observeSessionSetupUpdateLocked(transcriptSession, transcriptKind, envelope.Params); ok {
 					sessionSetupFrame = frame
 					hasSessionSetup = true
@@ -5298,6 +5374,8 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	info.PushDelivered = b.push.deliveredSnapshotLocked()
 	if info.RecoveryPending {
 		info.RecoveryMode = recoveryAcpMode(b.providerID, info.PermissionPolicy, b.recoveryMode)
+	} else {
+		info.RecoveryMode = b.interruptedRecoveryModeLocked()
 	}
 	return info
 }
