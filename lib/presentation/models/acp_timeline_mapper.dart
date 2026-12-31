@@ -3123,9 +3123,11 @@ List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
   final rawPatch = diff.patch;
   if (rawPatch != null &&
       rawPatch.format == d.kMonkeyMuxHunksFormat &&
+      rawPatch.text.length <= kAcpMapperMaxDiffSourceChars &&
       rawPatch.text.startsWith('@@ -')) {
     // Every field is as for the two whole files, in which MonkeyMux found the
-    // hunks as _buildUnifiedDiff does.
+    // hunks as _buildUnifiedDiff does. It sends no longer ones, so those are an
+    // agent's own and are cut below like any other patch.
     final hunks = rawPatch.text;
     return <AcpDiff>[
       AcpDiff(

@@ -490,12 +490,13 @@ with three lines of context, without headers. A line there is what stands
 between two line feeds, so it keeps a carriage return, and a file that ends
 with a line feed has an empty last line. The bridge makes the new file out of
 the old one and the hunks before it sends them. It sends the whole files when
-that fails, when more than 256 lines changed, when both have more than 100,000
-lines together or repeat themselves so much that the search would take long,
-when one is empty or not valid Unicode, and when the hunks are longer than half
-of both files or 128 KB, or keep a line of more than 16 KB. What it keeps, and
-the sizes that it counts, are those of the whole files, and a permission
-request always goes as the agent sent it.
+that fails, when more than 256 lines changed (unless lines were only added or
+only taken out, all in one place), when both have more than 100,000 lines
+together or repeat themselves so much that the search would take long, when one
+is empty or not valid Unicode, and when the hunks are longer than half of both
+files or 128 KB, or keep a line of more than 16 KB. What it keeps, and the sizes
+that it counts, are those of the whole files, and a permission request always
+goes as the agent sent it.
 
 The bridge also keeps each session's conversation, apart from the replay
 buffer. The newest 8 MB stay in memory. What is older goes to files in

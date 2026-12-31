@@ -60,6 +60,10 @@ func editTestCases() []editTestCase {
 		{Name: "markup and other scripts", Old: file, New: changed(file, "line 20 of", "<a href=\"x\">\u00fc\u4e2d\U0001f600\u2028\\n</a> &", "line 30 of", "\t\x00\x1b[31m\x7f")},
 		{Name: "a block is replaced", Old: file + editTestFile(5, " x\n") + file, New: file + "other\nlines\n" + file},
 		{Name: "one line is long", Old: file + long + "\n" + file + file, New: file + "short\n" + file + file},
+		// More lines than the search takes, but these need none.
+		{Name: "many lines are added", Old: file + file, New: file + strings.Repeat("a\n", acpEditMaxChanges+44) + file},
+		{Name: "many lines are gone", Old: file + strings.Repeat("a\n", acpEditMaxChanges+44) + file, New: file + file},
+		{Name: "many lines are replaced", Old: file + strings.Repeat("a\n", acpEditMaxChanges) + file, New: file + "b\n" + file},
 
 		{Name: "one huge line", Old: long + "a" + long, New: long + "b" + long},
 		{Name: "a new file", Old: "", New: file},
@@ -108,7 +112,7 @@ func TestAcpEditHunksMakeTheNewFile(t *testing.T) {
 			t.Errorf("%s: %q does not make the new file", test.Name, test.Hunks)
 		}
 	}
-	if whole > 8 {
+	if whole > 9 {
 		t.Errorf("%d of %d files go whole", whole, len(cases))
 	}
 	fixture, err := json.MarshalIndent(cases, "", " ")

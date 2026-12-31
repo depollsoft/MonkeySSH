@@ -145,6 +145,24 @@ void main() {
     expect(compared, greaterThan(35));
   });
 
+  test('only a patch as long as MonkeyMux makes them is taken as it is', () {
+    const most = 128 * 1024; // acpEditMaxHunks in remote/monkeymux
+    for (final (length, shown) in [
+      (most, most),
+      (most + 1, most + 1),
+      (900 * 1024, 2 * most),
+    ]) {
+      const start = '@@ -1,1 +1,99999 @@\n a\n';
+      final hunks = '$start${'+abcdef\n' * 200000}'.substring(0, length);
+      final diff = _card(_rows(_chat(_patched(hunks)))).diffs.single;
+      expect(diff.path, _path);
+      expect(diff.unifiedDiff, contains(start));
+      expect(diff.unifiedDiff.length, inInclusiveRange(shown, shown + 100));
+      // Nothing but the size tells the two apart.
+      expect(diff.patchFormat, length > most ? kMonkeyMuxHunksFormat : null);
+    }
+  });
+
   test('two edits with other lines are not equal', () {
     final (a, b) = (_cases[0]['hunks']!, _cases[8]['hunks']!);
     p.AcpDiff diff(String hunks) =>

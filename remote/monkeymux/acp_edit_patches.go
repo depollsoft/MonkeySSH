@@ -27,10 +27,11 @@ const (
 	// acpEditPatchFormat marks a patch made here, which has only hunks.
 	acpEditPatchFormat = "monkeymux_hunks"
 	acpEditMinBytes    = 4 * 1024
-	// acpEditMaxLines bounds the lines of both files. How many of them can have
-	// changed, and how many equal ones the search for them passes, is as in the
-	// app, which cuts a change of more than acpEditMaxHunks bytes and a line of
-	// more than acpEditMaxContext around it.
+	// acpEditMaxLines bounds the lines of both files. How many changed ones the
+	// search for them finds, and how many equal ones it passes, is as in the app,
+	// which cuts a change of more than acpEditMaxHunks bytes and a line of more
+	// than acpEditMaxContext around it. Lines that were only added or only taken
+	// out in one place need no search, and the app shows them all too.
 	acpEditMaxLines     = 100_000
 	acpEditMaxChanges   = 256
 	acpEditMaxEqual     = 500_000
@@ -215,6 +216,7 @@ func acpEditHunks(oldText, newText string) string {
 // line: '-' takes one out, '+' adds one and ' ' keeps one. It is Myers'
 // algorithm just as the app has it in _buildMyersDiff, since several answers can
 // be right, and says false for more than acpEditMaxChanges or acpEditMaxEqual.
+// Where one side has no lines there is nothing to search, here and there.
 func acpEditSteps(oldLines, newLines []string) (string, bool) {
 	limit := min(len(oldLines)+len(newLines), acpEditMaxChanges)
 	if len(oldLines) == 0 || len(newLines) == 0 {
