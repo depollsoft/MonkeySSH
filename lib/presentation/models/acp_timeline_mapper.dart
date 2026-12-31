@@ -2512,8 +2512,23 @@ AcpToolCallEntry _mapToolCall(
   final textualDiffs = diffs.isEmpty && selectedRawOutput != null
       ? extractAcpDiffsFromText(selectedRawOutput)
       : const <AcpDiff>[];
-  if (textualDiffs.isNotEmpty) diffs.addAll(textualDiffs);
-  final askedPaths = <String>{};
+  final coveredPaths = <String>{};
+  if (textualDiffs.isNotEmpty) {
+    diffs.addAll(textualDiffs);
+    final text = selectedRawOutput!.trim();
+    if (leftOutDiffs.isNotEmpty &&
+        outputMap?['_truncated'] != true &&
+        !text.startsWith('â€¦') &&
+        !text.endsWith('â€¦') &&
+        !text.contains('\nâ€¦\n')) {
+      // Codex patches use a closing marker instead of counted hunks.
+      final codex = text.startsWith('*** Begin Patch');
+      final complete = codex
+          ? text.endsWith('*** End Patch')
+          : textualDiffs.every((diff) => _hasCompleteHunks(diff.unifiedDiff));
+      if (complete) coveredPaths.addAll(textualDiffs.map((diff) => diff.path));
+    }
+  }
   if (diffs.isEmpty) {
     final synthesized = synthesizeAcpDiffsFromRawInput(
       rawInput: entry.rawInput,
@@ -2525,11 +2540,11 @@ AcpToolCallEntry _mapToolCall(
     );
     diffs.addAll(synthesized);
     if (inputMap?['_truncated'] != true) {
-      askedPaths.addAll(synthesized.map((diff) => diff.path));
+      coveredPaths.addAll(synthesized.map((diff) => diff.path));
     }
   }
-  // What the agent was asked for can still show a change that is left out.
-  diffs.addAll(leftOutDiffs.where((diff) => !askedPaths.contains(diff.path)));
+  // Keep the notice unless a fallback covers that file.
+  diffs.addAll(leftOutDiffs.where((diff) => !coveredPaths.contains(diff.path)));
   final textBeforeDiffs = textualDiffs.isEmpty
       ? ''
       : textBeforeAcpDiffs(selectedRawOutput!, textualDiffs);
@@ -3901,6 +3916,37 @@ int? _myersEditDistance(List<String> oldLines, List<String> newLines) {
     }
   }
   return null;
+}
+
+// The text parser also accepts partial patches for display. Only a complete
+// replacement can stand in for a structured change that did not fit.
+bool _hasCompleteHunks(String patch) {
+  final header = RegExp(r'^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@');
+  var found = false;
+  var oldLeft = 0;
+  var newLeft = 0;
+  for (final line in const LineSplitter().convert(patch)) {
+    if (line.startsWith('@@')) {
+      final match = header.firstMatch(line);
+      if (match == null || oldLeft != 0 || newLeft != 0) return false;
+      found = true;
+      oldLeft = int.tryParse(match[1] ?? '1') ?? -1;
+      newLeft = int.tryParse(match[2] ?? '1') ?? -1;
+    } else if (found) {
+      if (line.startsWith(r'\ No newline at end of file')) continue;
+      if (line.startsWith(' ')) {
+        oldLeft--;
+        newLeft--;
+      } else if (line.startsWith('-')) {
+        oldLeft--;
+      } else if (line.startsWith('+')) {
+        newLeft--;
+      } else {
+        return false;
+      }
+    }
+  }
+  return found && oldLeft == 0 && newLeft == 0;
 }
 
 String _leftOutUnifiedDiff(String path) =>

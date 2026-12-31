@@ -23,6 +23,7 @@ void _apply(AcpTimelineBuilder chat, AcpJsonMap update) =>
 AcpTimelineBuilder _chat(
   List<(String?, String)> edits, {
   AcpJsonMap? rawInput,
+  String? rawOutput,
 }) {
   final chat = AcpTimelineBuilder(clock: () => DateTime(2026));
   _apply(chat, {
@@ -32,6 +33,7 @@ AcpTimelineBuilder _chat(
     'kind': 'edit',
     'status': 'completed',
     'rawInput': ?rawInput,
+    'rawOutput': ?rawOutput,
     'content': [
       for (final (oldText, newText) in edits)
         {'type': 'diff', 'path': _path, 'oldText': oldText, 'newText': newText},
@@ -420,6 +422,40 @@ void main() {
       expect(approximateTimelineEntryBytes(entry), lessThan(1024 * 1024 + 1));
     }
     expect(listed, inExclusiveRange(0, 40));
+  });
+
+  test('only a complete text patch for the omitted file replaces its notice', () {
+    final huge = file * 9;
+    const patch = '--- a/$_path\n+++ b/$_path\n@@ -1 +1 @@\n-before\n+after';
+    for (final (name, output, notice) in [
+      ('complete', patch, false),
+      (
+        'Codex',
+        '*** Begin Patch\n*** Update File: $_path\n@@\n-before\n+after\n*** End Patch',
+        false,
+      ),
+      (
+        'partial Codex',
+        '*** Begin Patch\n*** Update File: $_path\n@@\n-before\n+after',
+        true,
+      ),
+      ('another file', patch.replaceAll(_path, 'other.dart'), true),
+      (
+        'clipped by the mapper',
+        '$patch${'a' * kAcpMapperMaxToolTextChars}',
+        true,
+      ),
+      ('missing a hunk line', patch.replaceFirst('+1 @@', '+1,2 @@'), true),
+      ('clipped by retention', 'â€¦\n$patch', true),
+    ]) {
+      final diffs = _card(_chat([(huge, '$huge!')], rawOutput: output)).diffs;
+      expect(diffs.first.unifiedDiff, contains('+after'), reason: name);
+      expect(
+        diffs.where((d) => d.unifiedDiff.endsWith(kAcpDiffLeftOutNotice)),
+        notice ? hasLength(1) : isEmpty,
+        reason: name,
+      );
+    }
   });
 
   test('prefers what the agent was asked to do over that notice', () {
