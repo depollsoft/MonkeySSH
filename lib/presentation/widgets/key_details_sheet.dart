@@ -31,9 +31,10 @@ IconData sshKeyIcon(String keyType) {
   return Icons.vpn_key;
 }
 
-/// Human-readable uppercase label for an SSH key's algorithm.
+/// Human-readable label for an SSH key's algorithm.
 String sshKeyTypeLabel(SshKey sshKey) {
   final type = sshKey.keyType.toLowerCase();
+  if (type == 'ssh-mldsa44-ed25519') return 'ML-DSA-44 + Ed25519';
   if (type == 'unknown') {
     final pubKey = sshKey.publicKey.trim();
     final firstSpace = pubKey.indexOf(' ');
