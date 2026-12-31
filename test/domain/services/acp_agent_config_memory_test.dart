@@ -1770,6 +1770,195 @@ void main() {
       },
     );
 
+    group('Antigravity permissions', () {
+      const providerId = AcpBuiltinProviderIds.antigravity;
+      const modes = ['default', 'accept-edits', 'auto', 'plan'];
+      List<Map<String, Object?>> options(String current) => [
+        {
+          'id': 'mode',
+          'name': 'Mode',
+          'category': 'mode',
+          'type': 'select',
+          'currentValue': current,
+          'options': [
+            for (final mode in modes) {'value': mode, 'name': mode},
+          ],
+        },
+      ];
+
+      FakeAcpBridgeConnector connector({
+        bool legacyOnly = false,
+      }) => FakeAcpBridgeConnector(
+        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
+            '/repo',
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          autoReplyPrompt: true,
+          onRequest: (wire, id, method, params) {
+            if (method == 'session/set_mode') {
+              wire.reply(id, const <String, Object?>{});
+              return true;
+            }
+            if (method == 'session/new' || method == 'session/load') {
+              // agy starts in Default even on a new process loading history.
+              wire.reply(id, {
+                'sessionId': 'agy',
+                if (!legacyOnly) 'configOptions': options('default'),
+                'modes': {
+                  'currentModeId': 'default',
+                  'availableModes': [
+                    for (final mode in modes) {'id': mode, 'name': mode},
+                  ],
+                },
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              wire.reply(id, {
+                'configOptions': options(params['value']! as String),
+              });
+              return true;
+            }
+            return false;
+          },
+        ),
+      );
+
+      test('Auto covers edits and can be turned off with Ask', () async {
+        final bridge = connector();
+        final manager = buildManager(bridge);
+        final key = await startNew(manager, providerId: providerId);
+        await manager.setConfigOption(key, configId: 'mode', value: 'auto');
+        expect(
+          manager.state.byKeyValue(key.value)!.permissionPolicy,
+          AcpPermissionPolicy.autoAcceptEdits,
+        );
+        await manager.setPermissionPolicy(key, AcpPermissionPolicy.ask);
+        expect(
+          bridge.transportList.single
+              .paramsFor('session/set_config_option')
+              .map((p) => p['value']),
+          ['auto', 'default'],
+        );
+        final next = await startNew(manager, providerId: providerId);
+        expect(
+          manager.state.byKeyValue(next.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+      });
+
+      test(
+        'Auto-accept edits enables edits without enabling Auto commands',
+        () async {
+          final bridge = connector();
+          final manager = buildManager(bridge);
+          final key = await startNew(manager, providerId: providerId);
+          await manager.setPermissionPolicy(
+            key,
+            AcpPermissionPolicy.autoAcceptEdits,
+          );
+          expect(
+            bridge.transportList.single
+                .paramsFor('session/set_config_option')
+                .map((p) => p['value']),
+            ['accept-edits'],
+          );
+        },
+      );
+
+      test(
+        'restores an edits-only preference saved without a provider mode',
+        () async {
+          await configStore.savePermissionPolicy(
+            1,
+            providerId,
+            AcpPermissionPolicy.autoAcceptEdits,
+          );
+          final bridge = connector();
+          await startNew(buildManager(bridge), providerId: providerId);
+          expect(
+            bridge.transportList.single
+                .paramsFor('session/set_config_option')
+                .map((p) => p['value']),
+            ['accept-edits'],
+          );
+        },
+      );
+
+      test(
+        'legacy mode changes also clear a previous local edit grant',
+        () async {
+          final bridge = connector(legacyOnly: true);
+          final manager = buildManager(bridge);
+          final key = await startNew(manager, providerId: providerId);
+          await manager.setPermissionPolicy(
+            key,
+            AcpPermissionPolicy.autoAcceptEdits,
+          );
+          await manager.setMode(key, 'default');
+          expect(
+            bridge.transportList.single
+                .paramsFor('session/set_mode')
+                .map((p) => p['modeId']),
+            ['accept-edits', 'default'],
+          );
+          final next = await startNew(manager, providerId: providerId);
+          expect(
+            manager.state.byKeyValue(next.value)!.permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+        },
+      );
+
+      test('Default supersedes a remembered local edit grant', () async {
+        final manager = buildManager(connector());
+        final key = await startNew(manager, providerId: providerId);
+        await manager.setPermissionPolicy(
+          key,
+          AcpPermissionPolicy.autoAcceptEdits,
+        );
+        await manager.setConfigOption(key, configId: 'mode', value: 'default');
+        final next = await startNew(manager, providerId: providerId);
+        expect(
+          manager.state.byKeyValue(next.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+      });
+
+      for (final mode in ['auto', 'accept-edits']) {
+        test(
+          'restart restores this chat’s $mode before the next turn',
+          () async {
+            final bridge = connector();
+            final manager = buildManager(bridge);
+            final key = await startNew(manager, providerId: providerId);
+            await manager.setConfigOption(key, configId: 'mode', value: mode);
+            await manager.prompt(key, const [AcpTextContent('Hello')]);
+            // Another chat’s preference cannot replace this chat’s mode.
+            await configStore.saveConfigOption(
+              1,
+              providerId,
+              configId: 'mode',
+              value: 'default',
+            );
+            final result = await manager.restartSession(key);
+            expect(result, isA<AcpSessionLaunchStarted>());
+            final wire = bridge.transportList.last;
+            expect(wire.methods, contains('session/load'));
+            expect(
+              wire
+                  .paramsFor('session/set_config_option')
+                  .map((p) => p['value']),
+              [mode],
+            );
+            expect(
+              (await configStore.read(1, providerId)).configOptions['mode'],
+              'default',
+            );
+          },
+        );
+      }
+    });
+
     test('classifies and selects provider permission options and permission modes', () {
       const claudeMode = AcpSelectConfigOption(
         id: 'mode',

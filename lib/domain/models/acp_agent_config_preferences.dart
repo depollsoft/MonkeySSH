@@ -601,6 +601,13 @@ AcpPermissionPolicy? inferAcpPermissionPolicyFromOption(
     case AcpSelectConfigOption(:final currentValue):
       final dedicated = isAcpPermissionConfigOption(option);
       if (!dedicated && !isAcpPermissionModeOption(option)) return null;
+      // Antigravity's Auto mode includes workspace edits. Leave command
+      // safety decisions to the provider, even though it offers no YOLO mode.
+      if (!dedicated &&
+          currentValue == 'auto' &&
+          option.offers('accept-edits')) {
+        return AcpPermissionPolicy.autoAcceptEdits;
+      }
       final values = _selectConfigValues(option);
       final hasExplicitYolo = values.any(
         (entry) => _choiceHasExplicitYoloToken(
@@ -633,6 +640,10 @@ AcpPermissionPolicy? inferAcpPermissionPolicyFromModeState(
   AcpSessionModeState? modeState,
 ) {
   if (modeState == null || !isAcpPermissionModeState(modeState)) return null;
+  if (modeState.currentModeId == 'auto' &&
+      modeState.availableModes.any((mode) => mode.id == 'accept-edits')) {
+    return AcpPermissionPolicy.autoAcceptEdits;
+  }
   final hasExplicitYolo = modeState.availableModes.any(
     (mode) => _choiceHasExplicitYoloToken(
       mode.id,

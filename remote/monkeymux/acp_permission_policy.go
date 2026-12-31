@@ -426,15 +426,7 @@ func inferHandoffPermissionPolicyFromOption(opt handoffConfigOption) string {
 		if !dedicated && !isHandoffPermissionModeOption(opt) {
 			return ""
 		}
-		hasExplicitYolo := choicesHaveExplicitYolo(opt.options, dedicated)
-		currentName := ""
-		for _, c := range opt.options {
-			if c.id == opt.currentStr {
-				currentName = c.name
-				break
-			}
-		}
-		return classifyHandoffPermissionChoice(opt.currentStr, currentName, dedicated, hasExplicitYolo)
+		return inferHandoffPermissionChoice(opt.currentStr, opt.options, dedicated)
 	default:
 		return ""
 	}
@@ -444,15 +436,22 @@ func inferHandoffPermissionPolicyFromModeSpec(spec handoffSelectSpec) string {
 	if !isHandoffPermissionModeSpec(spec) {
 		return ""
 	}
-	hasExplicitYolo := choicesHaveExplicitYolo(spec.options, false)
+	return inferHandoffPermissionChoice(spec.current, spec.options, false)
+}
+
+func inferHandoffPermissionChoice(current string, choices []handoffModelOption, dedicated bool) string {
 	currentName := ""
-	for _, c := range spec.options {
-		if c.id == spec.current {
+	for _, c := range choices {
+		// Antigravity offers Auto alongside Accept edits, without a YOLO
+		// choice. The agent itself decides which commands are safe.
+		if !dedicated && current == "auto" && c.id == "accept-edits" {
+			return acpPermissionPolicyAutoAcceptEdits
+		}
+		if c.id == current {
 			currentName = c.name
-			break
 		}
 	}
-	return classifyHandoffPermissionChoice(spec.current, currentName, false, hasExplicitYolo)
+	return classifyHandoffPermissionChoice(current, currentName, dedicated, choicesHaveExplicitYolo(choices, dedicated))
 }
 
 func classifyHandoffPermissionOptionValue(opt handoffConfigOption, value any) string {

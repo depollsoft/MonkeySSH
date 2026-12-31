@@ -6,6 +6,30 @@ import (
 	"time"
 )
 
+func TestAntigravityAutoPermissionMode(t *testing.T) {
+	mode := handoffConfigOption{
+		id: "mode", kind: "select", currentStr: "auto",
+		options: []handoffModelOption{{id: "default"}, {id: "accept-edits"}, {id: "auto"}, {id: "plan"}},
+	}
+	if got := inferHandoffPermissionPolicyFromOption(mode); got != acpPermissionPolicyAutoAcceptEdits {
+		t.Errorf("Auto config policy = %q, want autoAcceptEdits", got)
+	}
+	spec := handoffSelectSpec{current: mode.currentStr, options: mode.options}
+	if got := inferHandoffPermissionPolicyFromModeSpec(spec); got != acpPermissionPolicyAutoAcceptEdits {
+		t.Errorf("Auto legacy mode policy = %q, want autoAcceptEdits", got)
+	}
+	if got, ok := selectHandoffPermissionOptionValue(mode, acpPermissionPolicyAutoAcceptEdits); !ok || got != "accept-edits" {
+		t.Errorf("inheriting edits only selected %v, want accept-edits", got)
+	}
+	if !handoffModeValueExceedsPolicy(spec, "auto", acpPermissionPolicyAsk) {
+		t.Error("an Ask handoff must not be able to select Auto")
+	}
+	mode.options = []handoffModelOption{{id: "auto"}, {id: "plan"}}
+	if got := inferHandoffPermissionPolicyFromOption(mode); got != "" {
+		t.Errorf("ambiguous Auto workflow policy = %q", got)
+	}
+}
+
 func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if got := normalizeAcpPermissionPolicy(" autoAcceptEdits "); got != acpPermissionPolicyAutoAcceptEdits {
 		t.Fatalf("normalize autoAcceptEdits = %q", got)
