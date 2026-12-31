@@ -261,6 +261,7 @@ class SecureTransferService {
     ..._billingSettings,
     SettingKeys.desktopAutoUpdate,
     SettingKeys.desktopLastUpdateCheck,
+    SettingKeys.muxInboxView,
   };
 
   /// Settings that stay on this device and never travel. The MonkeyMux offer

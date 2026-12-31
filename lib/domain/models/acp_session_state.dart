@@ -781,6 +781,13 @@ final class AcpSessionState {
     AcpConnectionStatus.closed => false,
   };
 
+  /// Failures can still describe a server window. They never create a row
+  /// of their own once the server stops listing that window.
+  bool get isMuxWindowCandidate =>
+      isOpenMuxWindow ||
+      status == AcpConnectionStatus.failed ||
+      status == AcpConnectionStatus.providerExited;
+
   /// Returns a copy with the provided fields replaced.
   ///
   /// Nullable fields use dedicated `clear*` flags so an explicit `null` can be

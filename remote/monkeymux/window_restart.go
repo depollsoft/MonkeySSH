@@ -117,6 +117,11 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		ApplicationKeypadKnown:     window.applicationKeypadKnown,
 		Active:                     s.activeID == window.id,
 	}
+	if window.nativeAcpBridgeID != "" {
+		state.NativeTask = window.task
+		// A wake clears the visible report but still supersedes older calls.
+		state.NativeTask.Input = window.taskInput
+	}
 	s.snapshotAgentIdentityLocked(window, &state)
 	if isShellRestoreWindow(state) && len(window.history) > 0 {
 		tail, historyStart := window.historyTailWithParserLocked()

@@ -14,6 +14,9 @@ enum SshKeyType {
   /// Ed25519 key (recommended).
   ed25519,
 
+  /// Hybrid post-quantum key for OpenSSH 10.6 and later.
+  mlDsa44Ed25519,
+
   /// RSA 2048-bit key.
   rsa2048,
 
@@ -34,19 +37,14 @@ class KeyService {
     required String privateKeyPem,
     String? passphrase,
   }) async {
+    final List<SSHKeyPair> keyPairs;
     try {
-      // Parse the key to validate and extract public key
-      final keyPairs = await parseOpenSshPrivateKey(privateKeyPem, passphrase);
-
-      if (keyPairs.isEmpty) return null;
-
-      return await _insertKey(
-        name: name,
-        privateKeyPem: privateKeyPem,
-        publicKeyBlob: keyPairs.first.toPublicKey().encode(),
-        passphrase: passphrase,
-      );
+      keyPairs = await parseOpenSshPrivateKey(privateKeyPem, passphrase);
     } on FormatException {
+      return null;
+      // Unsupported formats include the incompatible experimental hybrid key.
+      // ignore: avoid_catching_errors
+    } on UnsupportedError {
       return null;
     } on SSHError {
       // Malformed OpenSSH structure, or an encrypted key with a missing or
@@ -55,6 +53,14 @@ class KeyService {
       // instead of surfacing an uncaught error (SSHError is not an Exception).
       return null;
     }
+    if (keyPairs.isEmpty) return null;
+
+    return _insertKey(
+      name: name,
+      privateKeyPem: privateKeyPem,
+      publicKeyBlob: keyPairs.first.toPublicKey().encode(),
+      passphrase: passphrase,
+    );
   }
 
   /// Generate an SSH key pair in-process and store it.
