@@ -215,6 +215,14 @@ void registerTerminalScreenSelectionTests() {
         );
       });
 
+      test('keeps a long internal gap and trims only ASCII spaces', () {
+        final line = 'left${' ' * 10000}right\t\u00a0';
+        expect(
+          trimTerminalSelectionText('$line  \n  \n$line'),
+          '$line\n\n$line',
+        );
+      });
+
       test('preserves interior spaces', () {
         expect(trimTerminalLinePadding('a  b   c   '), 'a  b   c');
       });

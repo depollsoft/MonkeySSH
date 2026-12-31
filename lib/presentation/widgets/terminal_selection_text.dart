@@ -1,8 +1,8 @@
-final _trailingTerminalPaddingPattern = RegExp(r' +$');
+import '../../domain/services/terminal_scrollback_text.dart'
+    show trimTerminalLinePadding;
 
-/// Trims terminal cell padding from the end of a rendered line.
-String trimTerminalLinePadding(String line) =>
-    line.replaceFirst(_trailingTerminalPaddingPattern, '');
+export '../../domain/services/terminal_scrollback_text.dart'
+    show trimTerminalLinePadding;
 
 /// Trims per-line terminal padding from copied or selected terminal text.
 String trimTerminalSelectionText(String text) =>
