@@ -107,6 +107,7 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
   }
 
   Host? verifiedHost;
+  Future<void> Function(Host)? duringVerification;
 
   @override
   Future<KeyLoginVerification> verifyKeyOnlyLogin(
@@ -116,6 +117,7 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
   }) async {
     verifiedKeyIds.add(key.id);
     verifiedHost = savedHost;
+    await duringVerification?.call(savedHost);
     return verification;
   }
 
@@ -126,15 +128,27 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
   ) async => sessions.firstOrNull;
 
   @override
-  Future<void> switchHostToKey(
-    int hostId,
-    int keyId, {
-    required bool removePassword,
-  }) async => switches.add((
-    hostId: hostId,
-    keyId: keyId,
-    removePassword: removePassword,
-  ));
+  Future<bool> switchHostToKey(
+    SshSession session,
+    Host verified,
+    SshKey key, {
+    bool removePassword = false,
+  }) async {
+    if (replacementSteps.isNotEmpty || duringVerification != null) {
+      return super.switchHostToKey(
+        session,
+        verified,
+        key,
+        removePassword: removePassword,
+      );
+    }
+    switches.add((
+      hostId: verified.id,
+      keyId: key.id,
+      removePassword: removePassword,
+    ));
+    return true;
+  }
 }
 
 class _CountingKeyService extends KeyService {
@@ -571,6 +585,37 @@ void registerWidgetKeyInstallSheetTests() {
           findsOneWidget,
         );
       });
+
+      for (final replace in [false, true]) {
+        testWidgets(
+          'a policy change during verification keeps the old login (replace $replace)',
+          (tester) async {
+            when(() => session.authenticatedPublicKey).thenReturn(_publicKey);
+            await pumpAuthorizedKeySheet(
+              tester,
+              host: _host(password: null, keyId: 9),
+            );
+            service.duringVerification = (host) async {
+              await hosts.updateFields(
+                host.id,
+                const HostsCompanion(requirePostQuantum: Value(true)),
+              );
+            };
+            await tapVisible(tester, find.text('Generate a new Ed25519 key'));
+            if (replace) await tapVisible(tester, replaceSwitch);
+            await tapVisible(
+              tester,
+              find.text(replace ? 'Replace & Use Key' : 'Install & Use Key'),
+            );
+            expect(service.verifiedKeyIds, [41]);
+            final saved = await tester.runAsync(() => hosts.getById(1));
+            expect(saved!.requirePostQuantum, isTrue);
+            expect(saved.keyId, 9);
+            expect(service.replacementSteps, replace ? ['stage'] : isEmpty);
+            expect(find.text('Try Again'), findsOneWidget);
+          },
+        );
+      }
 
       testWidgets('never removes the connection key when verification fails', (
         tester,

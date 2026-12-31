@@ -9,7 +9,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:drift/drift.dart' show Value;
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -692,43 +691,22 @@ class AuthorizedKeyInstallService {
     );
   }
 
-  /// Commit the verified login before retiring the connection key. An
-  /// intervening edit or sync leaves the current settings and old key intact.
-  Future<bool> switchHostForReplacement(
+  /// Commit only the login that was verified. An intervening edit or sync
+  /// must leave the current settings, password and remote key intact.
+  Future<bool> switchHostToKey(
     SshSession session,
     Host verified,
-    SshKey key,
-  ) async {
+    SshKey key, {
+    bool removePassword = false,
+  }) async {
     final saved = await _hostRepository.switchVerifiedLoginKey(
       verified,
       key,
       matchesSession: () => sessionMatchesSavedHost(session, verified),
+      removePassword: removePassword,
     );
-    if (saved) _logSwitch(verified.id, removePassword: false);
+    if (saved) _logSwitch(verified.id, removePassword: removePassword);
     return saved;
-  }
-
-  /// Points [hostId] at [keyId] and, when [removePassword] is set, deletes
-  /// its saved password.
-  Future<void> switchHostToKey(
-    int hostId,
-    int keyId, {
-    required bool removePassword,
-  }) async {
-    final saved = await _hostRepository.updateFields(
-      hostId,
-      HostsCompanion(keyId: Value(keyId), updatedAt: Value(DateTime.now())),
-    );
-    if (!saved) throw StateError('Couldn’t update the saved host.');
-    if (removePassword) {
-      final host = await _hostRepository.getById(hostId);
-      if (host != null && host.password != null) {
-        await _hostRepository.update(
-          host.copyWith(password: const Value(null)),
-        );
-      }
-    }
-    _logSwitch(hostId, removePassword: removePassword);
   }
 
   void _logSwitch(int hostId, {required bool removePassword}) {

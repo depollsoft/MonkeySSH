@@ -126,6 +126,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
   String? _error;
   String? _errorDetail;
   SshKey? _key;
+  ({SshSession session, Host host})? _verifiedLogin;
   AuthorizedKeyInstallOutcome? _outcome;
   var _plannedUpdateHost = true;
   var _hostUpdated = false;
@@ -471,6 +472,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       _plannedUpdateHost = updateHost;
       _replaceForKeyId = null;
       _hostUpdated = false;
+      _verifiedLogin = null;
       _passwordRemoved = false;
       _savedPasswordPresent = liveHost.password?.isNotEmpty ?? false;
       _previousHostKeyName = previousKeyName;
@@ -659,16 +661,14 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         );
         return;
       }
-      if (replace) {
-        if (!await service.switchHostForReplacement(session, targetHost, key)) {
-          _fail(
-            stage,
-            'The host or key changed. The previous key wasn’t removed.',
-          );
-          return;
-        }
-      } else {
-        await service.switchHostToKey(hostId, key.id, removePassword: false);
+      if (!await service.switchHostToKey(session, targetHost, key)) {
+        _fail(
+          stage,
+          replace
+              ? 'The host or key changed. The previous key wasn’t removed.'
+              : 'The host or key changed. Sign-in settings weren’t updated.',
+        );
+        return;
       }
       _setStage(KeyInstallStage.verify, _StageState.done);
       if (replace) {
@@ -689,6 +689,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       if (!mounted) return;
       setState(() {
         _hostUpdated = true;
+        _verifiedLogin = (session: session, host: targetHost);
         _savedPasswordPresent = hasSavedPassword;
         _phase = hasSavedPassword ? _Phase.verified : _Phase.finished;
       });
@@ -726,9 +727,22 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     setState(() => _busy = true);
     try {
       if (removePassword) {
-        await ref
+        final login = _verifiedLogin!;
+        final saved = await ref
             .read(authorizedKeyInstallServiceProvider)
-            .switchHostToKey(widget.host.id, key.id, removePassword: true);
+            .switchHostToKey(
+              login.session,
+              login.host,
+              key,
+              removePassword: true,
+            );
+        if (!saved) {
+          _fail(
+            KeyInstallStage.verify,
+            'The host or key changed. The password wasn’t removed.',
+          );
+          return;
+        }
       }
       if (!mounted) return;
       setState(() {

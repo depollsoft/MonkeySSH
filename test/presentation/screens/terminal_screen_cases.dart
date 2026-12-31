@@ -35949,13 +35949,17 @@ class _TerminalFakeAuthorizedKeyInstallService
   }) async => const KeyLoginVerification(success: true);
 
   @override
-  Future<void> switchHostToKey(
-    int hostId,
-    int keyId, {
-    required bool removePassword,
-  }) async => switches.add((
-    hostId: hostId,
-    keyId: keyId,
-    removePassword: removePassword,
-  ));
+  Future<bool> switchHostToKey(
+    SshSession session,
+    Host verified,
+    SshKey key, {
+    bool removePassword = false,
+  }) async {
+    switches.add((
+      hostId: verified.id,
+      keyId: key.id,
+      removePassword: removePassword,
+    ));
+    return true;
+  }
 }
