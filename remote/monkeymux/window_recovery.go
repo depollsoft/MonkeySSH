@@ -740,6 +740,8 @@ func (s *muxServer) startRecoveryWriter() {
 				// A detached agent can exit and print its final prompt inside
 				// the output refresh throttle. Recheck quiet agent panes and
 				// windows with unexamined activity, without scanning idle shells.
+				// Ask again for a program that the last look could not name, but
+				// not for ever: some hosts hide other users' processes.
 				var due []*muxWindow
 				s.mu.Lock()
 				if !s.closed && s.pendingWindowStartCount == 0 && writer.handoff == nil {
@@ -748,6 +750,7 @@ func (s *muxServer) startRecoveryWriter() {
 						if w.pty != nil && !w.closed && !w.closing && w.nativeAcpBridgeID == "" &&
 							time.Since(w.lastProcessMetadataRefresh) >= detachedProcessMetadataInterval &&
 							(w.lastActivity.After(w.lastProcessMetadataRefresh) || w.untold != nil ||
+								w.foregroundUnnamed > 0 && time.Since(w.lastActivity) < time.Minute ||
 								w.liveAgentToolForRestartLocked() != "") {
 							due = append(due, w)
 						}

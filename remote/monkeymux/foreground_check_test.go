@@ -341,6 +341,32 @@ func TestForegroundCheckGivesUpOnAProgramItCannotName(t *testing.T) {
 	})
 }
 
+// Listing the processes can fail just when a program starts. The recheck asks
+// again, but not for ever about a group that no list shows.
+func TestProgramIsNamedOnceProcessesCanBeListedAgain(t *testing.T) {
+	hiddenAppBubble(t, func(h *hiddenAppTest) {
+		h.server.mu.Lock()
+		delete(h.server.controls, h.hidden)
+		h.server.mu.Unlock()
+		processes := h.processes
+		h.withProcesses(func() { h.processes = nil })
+		h.changeQuietly(foregroundTestEditor)
+		h.wait(time.Second)
+		if got := h.command(); got != "zsh" {
+			t.Fatalf("command = %q without a process list", got)
+		}
+		h.withProcesses(func() { h.processes = processes })
+		h.wait(detachedProcessMetadataInterval + time.Second)
+		if got := h.command(); got != "vim" || knownProgram(h.control) != "vim" {
+			t.Fatalf("command = %q, the app knows %q, want vim", got, knownProgram(h.control))
+		}
+
+		h.changeQuietly(999) // no process list shows this group
+		h.wait(2 * time.Minute)
+		h.expectQuiet()
+	})
+}
+
 func TestForegroundCheckEndsWithItsWindowAndServer(t *testing.T) {
 	for _, test := range []struct {
 		name string
