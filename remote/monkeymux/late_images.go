@@ -281,7 +281,7 @@ func (w *muxWindow) imagesInRedrawLocked(redraw []byte) map[string]struct{} {
 		end, control, _ := kittyGraphicsControlAt(redraw, start)
 		redraw = redraw[max(end, start+1):]
 		keys := parseKittyControl(control)
-		id := cmp.Or(kittyIDValue(keys["i"]), w.kittyImageNumberToID[keys["I"]])
+		id := w.kittyPlacementImageIDLocked(keys)
 		switch cmp.Or(keys["a"], "t") {
 		case "d":
 			continue
