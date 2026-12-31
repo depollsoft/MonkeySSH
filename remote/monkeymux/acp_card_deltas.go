@@ -32,9 +32,10 @@ const (
 	// acpCardFieldBytes is the longest text compared as a whole: a title, an ID
 	// or a short command.
 	acpCardFieldBytes = 1024
-	// acpCardHeadingLines is how many short lines are taken for the beginning
-	// of a text. The agents known to cut a text put at most two in front of it.
-	// Without a limit, output that has only short lines would always go whole.
+	// acpCardHeadingLines is how many short lines at the beginning of a text are
+	// taken for a heading in front of a line that was cut. The agents known to
+	// cut a text put at most two there. Without a limit, output that has only
+	// short lines would always go whole.
 	acpCardHeadingLines = 16
 	// acpCardFirstLines is how many lines after the beginning are looked for in
 	// the last card, and acpCardSearches in how many places each.
@@ -263,7 +264,7 @@ func acpCardLineEnds(text []byte) []int {
 // that the agent cut, behind a short heading such as "...".
 func acpCardFirstLine(ends []int) int {
 	line := 1
-	for line < min(len(ends)-1, acpCardHeadingLines) && ends[line]-ends[line-1] < acpCardMatchBytes {
+	for line < min(len(ends)-1, acpCardHeadingLines+1) && ends[line]-ends[line-1] < acpCardMatchBytes {
 		line++
 	}
 	return line

@@ -413,7 +413,7 @@ func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
 		"the end of a line behind a heading": {headed("...\n\n", 60), func(guess string) string {
 			return before + guess + "\n" + after
 		}, false},
-		"the end of a line behind a long heading": {headed("...\n\n\n\ncut\n\n\n", 60), func(guess string) string {
+		"the end of a line behind the longest heading": {headed("..."+strings.Repeat("\n", acpCardHeadingLines), 60), func(guess string) string {
 			return before + guess + "\n" + after
 		}, false},
 		"the end of a line that was behind a heading": {headed("...\n\n", 60), func(guess string) string {
