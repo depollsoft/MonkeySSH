@@ -489,9 +489,10 @@ type pushWindowVisit struct {
 // pushServerView is the server state attendance depends on, captured under
 // the server mutex so the notifier never takes it.
 type pushServerView struct {
-	session  string
-	activeID string
-	attached map[string]bool
+	capturedAt time.Time // attendance and the active window share this instant
+	session    string
+	activeID   string
+	attached   map[string]bool
 	// agents names the agent each window runs (see pushAgentName), and
 	// titles each window's title (see pushWindowTitleLocked), for the
 	// encrypted payload.
@@ -1145,14 +1146,15 @@ func (s *muxServer) pushView(clientIDs []string) pushServerView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	view := pushServerView{
-		session:  s.session,
-		activeID: s.activeID,
-		attached: map[string]bool{},
-		agents:   map[string]string{},
-		titles:   map[string]string{},
-		blocked:  map[string]string{},
-		finished: map[string]bool{},
-		visits:   s.pushWindowVisitsLocked(),
+		capturedAt: s.pushNotifier().now(),
+		session:    s.session,
+		activeID:   s.activeID,
+		attached:   map[string]bool{},
+		agents:     map[string]string{},
+		titles:     map[string]string{},
+		blocked:    map[string]string{},
+		finished:   map[string]bool{},
+		visits:     s.pushWindowVisitsLocked(),
 	}
 	for _, window := range s.windows {
 		switch summary := window.programStatusSummaryLocked(); summary.state {
@@ -1255,10 +1257,14 @@ func (n *pushNotifier) recordPresence(
 	if !foreground || !validAcpBridgeID(chat.BridgeID) || !pushSessionRefPattern.MatchString(chat.SessionRef) {
 		chat = pushNativeChat{}
 	}
-	now := n.now()
+	now := view.capturedAt
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	presence := n.presence[deviceID]
+	if presence != nil && presence.reportedAt.After(now) {
+		// An older snapshot cannot supersede a newer report.
+		return
+	}
 	if presence == nil {
 		presence = &pushPresence{
 			viewed: map[pushViewedTarget]time.Time{}, turned: map[pushViewedTarget]time.Time{},

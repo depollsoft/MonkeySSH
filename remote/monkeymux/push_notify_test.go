@@ -444,6 +444,7 @@ func TestPushGraceOnlyFollowsTheChatLastShown(t *testing.T) {
 	a := pushNativeChat{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", acpPushSessionIDRef("one")}
 	b := pushNativeChat{a.BridgeID, acpPushSessionIDRef("two")}
 	report := func(chat pushNativeChat, foreground bool) {
+		view.capturedAt = h.notifier.now()
 		h.notifier.recordPresence(client, client, &pushControlRequest{Foreground: foreground, pushNativeChat: chat}, view)
 		h.clock.Advance(time.Second)
 	}

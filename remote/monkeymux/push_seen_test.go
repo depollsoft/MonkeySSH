@@ -119,6 +119,20 @@ func TestPushAfterOpeningAChatGoesByTheTimeOfTheEvent(t *testing.T) {
 	}
 }
 
+func TestPushPresenceSnapshotBeforeSwitchDoesNotCoverLaterBell(t *testing.T) {
+	h := newPushHeldTest(t, false)
+	view := h.server.pushView([]string{h.phone.id})
+	h.clock.Advance(50 * time.Millisecond)
+	h.selectWindow("@2")
+	h.clock.Advance(50 * time.Millisecond)
+	h.holdAlert("@1", pushAlertBell)
+	h.clock.Advance(50 * time.Millisecond)
+	h.notifier.recordPresence(h.phone.id, h.phone.id, &pushControlRequest{Foreground: true, pushNativeChat: pushHeldOtherChat}, view)
+	h.clock.Advance(pushAlertHold)
+	h.releaseHeld()
+	h.expect("unseen bell after the switch", "alert")
+}
+
 func TestPushHeldBellSeenOnTabletBeforeChatDoesNotReachLockedPhone(t *testing.T) {
 	h := newPushHeldTest(t, false)
 	h.lock(h.phone)
