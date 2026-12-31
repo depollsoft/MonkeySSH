@@ -172,6 +172,10 @@ void registerPresentationWidgetsHighlightNodesTests() {
         'go',
         'const (\n${[for (var i = 0; i < 80; i++) '\tName$i'].join('\n')}\n)\n',
       ),
+      'lines that end with a carriage return only': (
+        'java',
+        _repeat('return 1;\r', 30 * 1000),
+      ),
       'a script of 90 KB': (
         'bash',
         _repeat('if [ -f "\$a" ]; then\n  echo "one two"\nfi\n', 90 * 1000),
@@ -207,22 +211,30 @@ void registerPresentationWidgetsHighlightNodesTests() {
       expect(_classesOf('return', block, 'java'), 'keyword');
 
       // The words go on below the comment without a mark in between.
-      final line = '// ${_words(5000)}\n${_words(5000)}\nreturn "a";';
-      expect(_classesOf('epsilon', line, 'java'), isEmpty);
-      expect(_classesOf('return', line, 'java'), 'keyword');
-      expect(_classesOf('"a"', line, 'java'), 'string');
+      for (final lineEnd in ['\n', '\r\n', '\r']) {
+        final line =
+            '// ${_words(5000)}$lineEnd${_words(5000)}${lineEnd}return "a";';
+        expect(_classesOf('epsilon', line, 'java'), isEmpty);
+        expect(_classesOf('return', line, 'java'), 'keyword');
+        expect(_classesOf('"a"', line, 'java'), 'string');
+      }
     });
 
-    test('neither makes nor loses a comment', () {
-      // Without the middle, the slashes at its two ends would meet.
-      final path = '${'a/' * 2000}a;\nreturn 1; // two';
-      expect(_classesOf('return', path, 'java'), 'keyword');
-      expect(_classesOf('a;', path, 'java'), isEmpty);
-      expect(_classesOf('two', path, 'java'), 'comment');
+    test('reads every mark that closes something', () {
+      final perl = 's/${'a' * 900}/${'b' * 900}/;\nprint "one";\n';
+      expect(_classesOf('print', perl, 'perl'), 'keyword');
+      expect(_classesOf('"one"', perl, 'perl'), 'string');
 
-      final comment = '${_words(2000)}//${_words(2000)}"a";\nreturn 1;';
-      expect(_classesOf('"a"', comment, 'java'), 'comment');
-      expect(_classesOf('return', comment, 'java'), 'keyword');
+      final java = '${_words(2000)}//${_words(2000)}"a";\nreturn 1;';
+      expect(_classesOf('"a"', java, 'java'), 'comment');
+      expect(_classesOf('return', java, 'java'), 'keyword');
+    });
+
+    test('makes no YAML key out of the two ends of a long run', () {
+      final code = '${'a:' * 2000}b${' ' * 60}\nc: 1\n';
+
+      expect(_classesOf('a:a', code, 'yaml'), 'string');
+      expect(_classesOf('c:', code, 'yaml'), 'attr');
     });
 
     test('keeps a YAML block and a PHP heredoc in one color', () {

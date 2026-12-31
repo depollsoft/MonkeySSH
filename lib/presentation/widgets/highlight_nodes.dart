@@ -33,7 +33,10 @@ const _lineLimit = 20 * 1000;
 /// front of it, and what follows a very long line looks as if that line were
 /// empty.
 List<Node>? parseHighlightNodes(String code, {required String language}) {
-  final words = _middlesOfLongRuns(code);
+  final words = _middlesOfLongRuns(
+    code,
+    isYaml: const {'yaml', 'yml'}.contains(language.toLowerCase()),
+  );
   final short = _without(code, words);
   final lines = _longLines(short);
   final text = _without(short, lines);
@@ -61,28 +64,22 @@ bool _isWord(int unit) =>
     unit == 0x5f ||
     unit >= 0x80 && (unit < 0xd800 || unit > 0xdfff);
 
-/// The marks in paths, addresses, dates and names: `-`, `.`, `/` and `:`.
-bool _isJoint(int unit) => unit >= 0x2d && unit <= 0x2f || unit == 0x3a;
-
-/// Whether the mark at [i] neither opens nor closes anything in any language, as
-/// in `a/b:c`, `/a:/b` or at the end of a sentence, but not in `a: b`, `a//b` or
-/// `a -- b`.
-bool _joinsWords(String code, int i) {
+/// Whether YAML would read on over the mark at [i] in search of the colon that
+/// ends a key, as in `a/b-c:d. e: 1`.
+bool _isInYamlKey(String code, int i) {
   final unit = code.codeUnitAt(i);
-  if (!_isJoint(unit) || i == 0 || i + 1 == code.length) return false;
-  final before = code.codeUnitAt(i - 1);
-  final after = code.codeUnitAt(i + 1);
-  return before != unit &&
-      after != unit &&
-      (_isWord(before) || _isJoint(before)) &&
-      (_isWord(after) || _isJoint(after) || unit == 0x2e && _isSpace(after));
+  if (unit >= 0x2d && unit <= 0x2f) return true; // `-`, `.` and `/`
+  if (unit != 0x3a || i + 1 == code.length) return false;
+  final next = code.codeUnitAt(i + 1);
+  return !_isSpace(next) && !_isLineEnd(next);
 }
 
 /// What to leave out of runs of words that are too long.
 ///
 /// A run has no mark that could open or close a string or a comment, so leaving
-/// a part of it out changes nothing for what comes after it.
-_Parts _middlesOfLongRuns(String code) {
+/// a part of it out changes nothing for what comes after it. In YAML it can have
+/// the marks that YAML reads on over. They open and close nothing there.
+_Parts _middlesOfLongRuns(String code, {required bool isYaml}) {
   final parts = <({int start, int end})>[];
   var allowance = _runAllowance;
 
@@ -109,7 +106,7 @@ _Parts _middlesOfLongRuns(String code) {
         start = i;
         hasMark = false;
       }
-    } else if (_joinsWords(code, i)) {
+    } else if (isYaml && _isInYamlKey(code, i)) {
       hasMark = true;
     } else {
       endRun(start, i);
@@ -139,16 +136,18 @@ void _addMiddle(String code, int start, int end, _Parts parts) {
       break;
     }
   }
-  // Two marks must not meet: `a/` and `/b` would become a comment.
-  while (to < end && _isJoint(code.codeUnitAt(to))) {
-    to++;
+  // A colon in front of a space or the end of the line would end a YAML key.
+  while (from > start && code.codeUnitAt(from - 1) == 0x3a) {
+    from--;
   }
 
   // Keep one end of a line and the indentation after it: a comment in front of
   // the part must not go on behind it.
-  final lastLine = code.substring(from, to).lastIndexOf('\n');
-  if (lastLine >= 0) {
-    final lineEnd = from + lastLine;
+  var lineEnd = to - 1;
+  while (lineEnd >= from && !_isLineEnd(code.codeUnitAt(lineEnd))) {
+    lineEnd--;
+  }
+  if (lineEnd >= from) {
     if (lineEnd > from) parts.add((start: from, end: lineEnd));
     from = lineEnd + 1;
     while (from < to &&
@@ -161,17 +160,15 @@ void _addMiddle(String code, int start, int end, _Parts parts) {
 }
 
 bool _startsWord(String code, int i) =>
-    !_isWord(code.codeUnitAt(i - 1)) &&
-    !_isJoint(code.codeUnitAt(i - 1)) &&
-    _isWord(code.codeUnitAt(i));
+    !_isWord(code.codeUnitAt(i - 1)) && _isWord(code.codeUnitAt(i));
 
 _Parts _longLines(String code) {
   final parts = <({int start, int end})>[];
-  for (var start = 0; start < code.length;) {
-    final lineEnd = code.indexOf('\n', start);
-    final end = lineEnd < 0 ? code.length : lineEnd;
-    if (end - start > _lineLimit) parts.add((start: start, end: end));
-    start = end + 1;
+  var start = 0;
+  for (var i = 0; i <= code.length; i++) {
+    if (i < code.length && !_isLineEnd(code.codeUnitAt(i))) continue;
+    if (i - start > _lineLimit) parts.add((start: start, end: i));
+    start = i + 1;
   }
   return parts;
 }
