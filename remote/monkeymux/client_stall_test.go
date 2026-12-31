@@ -366,6 +366,45 @@ func TestAcpHistoryLoadLeavesRoomForItsAnswer(t *testing.T) {
 	}
 }
 
+// A single update can be larger than the entire live queue. Even when
+// the writer is busy with the previous frame, the load must still finish.
+func TestAcpHistoryLoadAnswerBehindOversizedUpdate(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.clientWriteTimeout = time.Minute
+	client, conn := newLoadBackpressureClient(t, bridge)
+	if !bridge.publish("output", stallTestUpdate(100), "", nil) {
+		t.Fatal("first update failed")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for client.lastTaken.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("writer never took the first frame")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// The pipe has no reader yet, so all three frames must fit behind it.
+	for _, frame := range []json.RawMessage{
+		stallTestUpdate(18 << 20),
+		json.RawMessage(`{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s1"}}`),
+		json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{}}`),
+	} {
+		bridge.waitForLoadClients(frame)
+		if !bridge.publish("output", frame, "", nil) {
+			t.Fatal("publish failed")
+		}
+	}
+	select {
+	case <-client.done:
+		t.Fatal("detached before the load response could be read")
+	default:
+	}
+	expectStallFrames(t, conn, 1, 4)
+	if got := client.queuedBytes.Load(); got != 0 {
+		t.Fatalf("drained queue still accounts for %d bytes", got)
+	}
+}
+
 // slowReadConn pauses before every read.
 type slowReadConn struct {
 	net.Conn
