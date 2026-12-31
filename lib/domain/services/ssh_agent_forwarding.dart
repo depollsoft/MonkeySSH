@@ -669,7 +669,7 @@ class SshAgentForwarding implements SSHAgentHandler {
     int flags,
   ) async {
     if (key.keyType != 'ssh-rsa') {
-      return key.identity.sign(data);
+      return key.identity.signForAuthentication(data);
     }
     final algorithm = _rsaAlgorithmForFlags(flags);
     final privateKey = _rsaPrivateKeyOf(key.identity);

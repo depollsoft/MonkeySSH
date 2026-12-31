@@ -216,6 +216,7 @@ func TestWheelGovernorUnrecognizedReports(t *testing.T) {
 		"\x1b[M" + string([]byte{32, 40, 50}),
 		"\x1b[M" + string([]byte{32 + 32, 40, 50}),
 		"\x1b[<999999999999999999999999;1;2M", "\x1b[<64;;2M",
+		"\x1b[<66;1;1M", "\x1b[<67;1;1M", "\x1b[96;1;1M",
 		"\x1b[A", "\x1bOP",
 	} {
 		g := wheelGovernor{profile: agentRegistry["antigravity"].wheelProfile}
@@ -673,6 +674,49 @@ func TestWheelGovernorCarryExpiresAsOrdinaryInput(t *testing.T) {
 	}
 }
 
+func TestTaskInputPrefixExpiry(t *testing.T) {
+	for _, mouse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accelerated=%t", mouse), func(t *testing.T) {
+			clock := installWheelTestClock(t)
+			server, window, pty := newWheelTestWindow("agy", mouse)
+			window.task = windowTask{Status: "settled"}
+			write := func(data string) {
+				t.Helper()
+				if err := server.writeWindowInput(window.id, []byte(data), false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			escape := func() wheelTestTimer {
+				t.Helper()
+				count := len(clock.timers)
+				write("\x1b")
+				if len(clock.timers) != count+1 || clock.timers[count].due != clock.now.Add(wheelCarryExpiry) {
+					t.Fatal("expected one timer for ambiguous Escape")
+				}
+				return clock.timers[count]
+			}
+			for _, tail := range []string{"[I", "[O", "[<64;12;34M", "[<66;1;1M", "[96;1;1M"} {
+				stale := escape()
+				write(tail)
+				stale.action()
+				if window.task.Status != "settled" {
+					t.Fatalf("split report resumed the task: %q", tail)
+				}
+			}
+			pty.Reset()
+			timer := escape()
+			if window.task.Status != "settled" {
+				t.Fatal("cleared task before the prefix expired")
+			}
+			clock.now = timer.due
+			timer.action()
+			if window.task.Status != "" || pty.String() != "\x1b" {
+				t.Fatalf("expired Escape: task=%q, pty=%q", window.task.Status, pty.String())
+			}
+		})
+	}
+}
+
 func TestWheelGovernorsArePerWindow(t *testing.T) {
 	clock := installWheelTestClock(t)
 	server, first, firstPty := newWheelTestWindow("agy", true)
@@ -850,5 +894,34 @@ func TestWriteWindowCopilotTouchWheelGating(t *testing.T) {
 				t.Fatalf("PTY = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTaskUTF8Mouse(t *testing.T) {
+	installWheelTestClock(t)
+	for _, accelerated := range []bool{false, true} {
+		for _, report := range []string{"\x1b[M\x60\xc2\x80!", "\x1b[Ma\xc3\x80\xc2\x80"} {
+			for split := 1; split <= len(report); split++ {
+				s, w, pty := newWheelTestWindow("agy", accelerated)
+				w.privateModes = map[string]bool{"1005": true, "1000": accelerated}
+				w.task = windowTask{Status: "settled"}
+				for _, chunk := range []string{report[:split], report[split:]} {
+					if chunk != "" {
+						if err := s.writeWindowInput(w.id, []byte(chunk), false); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if w.task.Status != "settled" || w.task.inputPrefix != "" || pty.String() != report {
+					t.Fatalf("split %d accelerated=%t: task=%q, carry=%q, delivered=%q", split, accelerated, w.task.Status, w.task.inputPrefix, pty.String())
+				}
+				if err := s.writeWindowInput(w.id, []byte("x"), false); err != nil {
+					t.Fatal(err)
+				}
+				if w.task.Status != "" {
+					t.Fatal("typing did not resume the task")
+				}
+			}
+		}
 	}
 }

@@ -1755,7 +1755,7 @@ class SSHClient {
       publicKey: publicKeyBlob,
     );
 
-    final signature = await identity.sign(challenge);
+    final signature = await identity.signForAuthentication(challenge);
 
     if (!_isAuthCurrent(generation)) {
       return;
@@ -2241,7 +2241,7 @@ class SSHClient {
       publicKey: publicKeyBlob,
     );
 
-    final signature = await identity.sign(challenge);
+    final signature = await identity.signForAuthentication(challenge);
 
     if (!_isAuthCurrent(generation)) {
       return;
@@ -2285,7 +2285,7 @@ class SSHClient {
       clientHostName: hostName!,
       clientUsername: userNameOnClientHost!,
     );
-    final signature = await identity.sign(challenge);
+    final signature = await identity.signForAuthentication(challenge);
 
     if (!_isAuthCurrent(generation)) {
       return;
