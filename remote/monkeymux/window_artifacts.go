@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,10 @@ const (
 	maxArtifactTitleBytes    = 256
 	maxArtifactRepoBytes     = 160
 	maxArtifactRefBytes      = 64
+
+	artifactPlacementFront = "front"
+	artifactPlacementBack  = "back"
+	artifactPlacementKeep  = "keep"
 )
 
 // windowLinkedArtifact is a durable artifact (pull request, issue, or remote
@@ -37,6 +42,8 @@ type windowLinkedArtifact struct {
 	Number    int    `json:"number,omitempty"`
 	Ref       string `json:"ref,omitempty"`
 	Status    string `json:"status,omitempty"`
+	Pinned    bool   `json:"pinned,omitempty"`
+	Order     int    `json:"order,omitempty"`
 	CreatedAt int64  `json:"createdAt,omitempty"`
 	UpdatedAt int64  `json:"updatedAt,omitempty"`
 	SessionID string `json:"sessionId,omitempty"`
@@ -417,6 +424,8 @@ func normalizeWindowLinkedArtifactParts(
 			Title:     cleanBoundedArtifactText(raw.Title, maxArtifactTitleBytes),
 			Ref:       cleanBoundedArtifactText(raw.Ref, maxArtifactRefBytes),
 			Status:    status,
+			Pinned:    raw.Pinned,
+			Order:     max(raw.Order, 0),
 			CreatedAt: raw.CreatedAt,
 			UpdatedAt: raw.UpdatedAt,
 			SessionID: strings.TrimSpace(raw.SessionID),
@@ -442,6 +451,8 @@ func normalizeWindowLinkedArtifactParts(
 		Number:    raw.Number,
 		Ref:       cleanBoundedArtifactText(raw.Ref, maxArtifactRefBytes),
 		Status:    status,
+		Pinned:    raw.Pinned,
+		Order:     max(raw.Order, 0),
 		CreatedAt: raw.CreatedAt,
 		UpdatedAt: raw.UpdatedAt,
 		SessionID: strings.TrimSpace(raw.SessionID),
@@ -462,13 +473,70 @@ func normalizeWindowLinkedArtifact(raw windowLinkedArtifact, cwd string) (window
 	return artifact, canonicalKey, nil
 }
 
+func normalizeArtifactPlacement(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case artifactPlacementFront:
+		return artifactPlacementFront, nil
+	case artifactPlacementBack:
+		return artifactPlacementBack, nil
+	case artifactPlacementKeep:
+		return artifactPlacementKeep, nil
+	default:
+		return "", fmt.Errorf("invalid placement %q (allowed: front, back, keep)", raw)
+	}
+}
+
+func isTerminalArtifactStatus(status string) bool {
+	return status == "merged" || status == "closed"
+}
+
+func reindexWindowLinkedArtifacts(artifacts []windowLinkedArtifact) {
+	for i := range artifacts {
+		artifacts[i].Order = i + 1
+	}
+}
+
+func partitionWindowLinkedArtifacts(artifacts []windowLinkedArtifact) []windowLinkedArtifact {
+	if len(artifacts) == 0 {
+		return nil
+	}
+	pinned := make([]windowLinkedArtifact, 0, len(artifacts))
+	unpinned := make([]windowLinkedArtifact, 0, len(artifacts))
+	for _, a := range artifacts {
+		if a.Pinned {
+			pinned = append(pinned, a)
+		} else {
+			unpinned = append(unpinned, a)
+		}
+	}
+	out := make([]windowLinkedArtifact, 0, len(artifacts))
+	out = append(out, pinned...)
+	out = append(out, unpinned...)
+	reindexWindowLinkedArtifacts(out)
+	return out
+}
+
+func artifactRecencyTimestamp(a windowLinkedArtifact) int64 {
+	if a.UpdatedAt > 0 {
+		return a.UpdatedAt
+	}
+	return a.CreatedAt
+}
+
 func sanitizeRestoredLinkedArtifacts(in []windowLinkedArtifact) []windowLinkedArtifact {
 	if len(in) == 0 {
 		return nil
 	}
+	type restoredEntry struct {
+		artifact windowLinkedArtifact
+		idx      int
+	}
 	seen := make(map[string]struct{}, len(in))
-	out := make([]windowLinkedArtifact, 0, min(len(in), maxWindowLinkedArtifacts))
-	for _, raw := range in {
+	entries := make([]restoredEntry, 0, min(len(in), maxWindowLinkedArtifacts))
+	hasExplicitOrder := false
+	for i, raw := range in {
 		normalized, key, err := normalizeWindowLinkedArtifact(raw, "")
 		if err != nil {
 			continue
@@ -477,15 +545,61 @@ func sanitizeRestoredLinkedArtifacts(in []windowLinkedArtifact) []windowLinkedAr
 			continue
 		}
 		seen[key] = struct{}{}
-		out = append(out, normalized)
-		if len(out) >= maxWindowLinkedArtifacts {
+		if normalized.Order > 0 {
+			hasExplicitOrder = true
+		}
+		entries = append(entries, restoredEntry{artifact: normalized, idx: i})
+		if len(entries) >= maxWindowLinkedArtifacts {
 			break
 		}
 	}
-	if len(out) == 0 {
+	if len(entries) == 0 {
 		return nil
 	}
-	return out
+	if hasExplicitOrder {
+		slices.SortStableFunc(entries, func(a, b restoredEntry) int {
+			if a.artifact.Order > 0 && b.artifact.Order > 0 {
+				if c := cmp.Compare(a.artifact.Order, b.artifact.Order); c != 0 {
+					return c
+				}
+			} else if a.artifact.Order > 0 {
+				return -1
+			} else if b.artifact.Order > 0 {
+				return 1
+			}
+			return cmp.Compare(a.idx, b.idx)
+		})
+	} else {
+		// Upgrade legacy checkpoints (which stored artifacts in oldest-first
+		// append order without order/pinned metadata) to active PRs pinned
+		// first and remaining artifacts newest-first.
+		for i := range entries {
+			if !entries[i].artifact.Pinned && isActivePullRequestArtifact(entries[i].artifact) {
+				entries[i].artifact.Pinned = true
+			}
+		}
+		slices.SortStableFunc(entries, func(a, b restoredEntry) int {
+			if a.artifact.Pinned != b.artifact.Pinned {
+				if a.artifact.Pinned {
+					return -1
+				}
+				return 1
+			}
+			if c := cmp.Compare(artifactRecencyTimestamp(b.artifact), artifactRecencyTimestamp(a.artifact)); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.artifact.CreatedAt, a.artifact.CreatedAt); c != 0 {
+				return c
+			}
+			// Legacy append order stored newer items at higher indices.
+			return cmp.Compare(b.idx, a.idx)
+		})
+	}
+	out := make([]windowLinkedArtifact, len(entries))
+	for i, entry := range entries {
+		out[i] = entry.artifact
+	}
+	return partitionWindowLinkedArtifacts(out)
 }
 
 func isActivePullRequestArtifact(a windowLinkedArtifact) bool {
@@ -499,25 +613,52 @@ func evictOneWindowArtifact(artifacts []windowLinkedArtifact) []windowLinkedArti
 	if len(artifacts) == 0 {
 		return artifacts
 	}
-	evictIdx := -1
-	// Prefer evicting the oldest non-active-PR artifact first.
-	for i, a := range artifacts {
-		if isActivePullRequestArtifact(a) {
-			continue
-		}
-		if evictIdx < 0 || a.UpdatedAt < artifacts[evictIdx].UpdatedAt {
-			evictIdx = i
-		}
-	}
-	if evictIdx < 0 {
-		evictIdx = 0
+	pickEvict := func(exclude func(windowLinkedArtifact) bool) int {
+		evictIdx := -1
 		for i, a := range artifacts {
-			if a.UpdatedAt < artifacts[evictIdx].UpdatedAt {
+			if exclude != nil && exclude(a) {
+				continue
+			}
+			if evictIdx < 0 {
+				evictIdx = i
+				continue
+			}
+			if a.Order > 0 || artifacts[evictIdx].Order > 0 {
+				if a.Order > artifacts[evictIdx].Order ||
+					(a.Order == artifacts[evictIdx].Order && i > evictIdx) {
+					evictIdx = i
+				}
+			} else if a.UpdatedAt < artifacts[evictIdx].UpdatedAt {
 				evictIdx = i
 			}
 		}
+		return evictIdx
 	}
-	return slices.Delete(artifacts, evictIdx, evictIdx+1)
+	// Prefer evicting unpinned non-active-PR artifacts first, then unpinned
+	// artifacts, then pinned items only if every slot is pinned.
+	evictIdx := pickEvict(func(a windowLinkedArtifact) bool {
+		return a.Pinned || isActivePullRequestArtifact(a)
+	})
+	if evictIdx < 0 {
+		evictIdx = pickEvict(func(a windowLinkedArtifact) bool {
+			return a.Pinned
+		})
+	}
+	if evictIdx < 0 {
+		evictIdx = pickEvict(nil)
+	}
+	hasOrder := false
+	for _, a := range artifacts {
+		if a.Order > 0 {
+			hasOrder = true
+			break
+		}
+	}
+	out := slices.Delete(artifacts, evictIdx, evictIdx+1)
+	if hasOrder {
+		reindexWindowLinkedArtifacts(out)
+	}
+	return out
 }
 
 func (s *muxServer) resolveArtifactTargetWindowLocked(
@@ -591,6 +732,10 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 	if request.Artifact == nil {
 		return windowSnapshot{}, windowLinkedArtifact{}, false, errors.New("artifact payload is required")
 	}
+	placement, err := normalizeArtifactPlacement(request.ArtifactPlacement)
+	if err != nil {
+		return windowSnapshot{}, windowLinkedArtifact{}, false, err
+	}
 	sessionID := strings.TrimSpace(request.AgentSessionID)
 	now := orchestratorNow().Unix()
 
@@ -626,6 +771,20 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		incoming.SessionID = ""
 	}
 
+	explicitPinned := false
+	requestedPinned := false
+	switch {
+	case request.ArtifactPinned != nil:
+		explicitPinned = true
+		requestedPinned = *request.ArtifactPinned
+	case !request.Orchestrator && request.Artifact.Order > 0:
+		explicitPinned = true
+		requestedPinned = request.Artifact.Pinned
+	case request.Artifact.Pinned:
+		explicitPinned = true
+		requestedPinned = true
+	}
+
 	changed := false
 	var result windowLinkedArtifact
 	matchedIdx := -1
@@ -637,60 +796,149 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 	}
 	if matchedIdx >= 0 {
 		merged := window.linkedArtifacts[matchedIdx]
+		wasPinned := merged.Pinned
+		fieldsChanged := false
 		if incoming.Kind != merged.Kind {
 			merged.Kind = incoming.Kind
 			if merged.Status != "" && !slices.Contains(validArtifactStatusesByKind[incoming.Kind], merged.Status) {
 				merged.Status = ""
 			}
-			changed = true
+			fieldsChanged = true
 		}
 		if incoming.URL != merged.URL {
 			merged.URL = incoming.URL
-			changed = true
+			fieldsChanged = true
 		}
 		if incoming.Path != merged.Path {
 			merged.Path = incoming.Path
-			changed = true
+			fieldsChanged = true
 		}
 		if incoming.Title != "" && incoming.Title != merged.Title {
 			merged.Title = incoming.Title
-			changed = true
+			fieldsChanged = true
 		}
 		if incoming.Repo != "" {
 			if incoming.Repo != merged.Repo {
 				merged.Repo = incoming.Repo
-				changed = true
+				fieldsChanged = true
 			}
 		} else if merged.Repo == "" && inferredRepo != "" {
 			merged.Repo = inferredRepo
-			changed = true
+			fieldsChanged = true
 		}
 		if incoming.Number > 0 {
 			if incoming.Number != merged.Number {
 				merged.Number = incoming.Number
-				changed = true
+				fieldsChanged = true
 			}
 		} else if merged.Number == 0 && inferredNumber > 0 {
 			merged.Number = inferredNumber
-			changed = true
+			fieldsChanged = true
 		}
 		if incoming.Ref != "" && incoming.Ref != merged.Ref {
 			merged.Ref = incoming.Ref
-			changed = true
+			fieldsChanged = true
 		}
 		if incoming.Status != "" && incoming.Status != merged.Status {
 			merged.Status = incoming.Status
-			changed = true
+			fieldsChanged = true
 		}
 		if incoming.SessionID != "" && incoming.SessionID != merged.SessionID {
 			merged.SessionID = incoming.SessionID
+			fieldsChanged = true
+		}
+
+		nextPinned := wasPinned
+		if explicitPinned {
+			nextPinned = requestedPinned
+		} else if isTerminalArtifactStatus(merged.Status) {
+			nextPinned = false
+		}
+		pinnedChanged := nextPinned != wasPinned
+		if pinnedChanged {
+			merged.Pinned = nextPinned
+			fieldsChanged = true
+		}
+
+		effectivePlacement := placement
+		if effectivePlacement == "" {
+			switch {
+			case pinnedChanged:
+				effectivePlacement = artifactPlacementFront
+			case fieldsChanged && !isTerminalArtifactStatus(merged.Status):
+				effectivePlacement = artifactPlacementFront
+			default:
+				effectivePlacement = artifactPlacementKeep
+			}
+		}
+
+		pinned := make([]windowLinkedArtifact, 0, len(window.linkedArtifacts))
+		unpinned := make([]windowLinkedArtifact, 0, len(window.linkedArtifacts))
+		keepRelIdx := 0
+		for i, existing := range window.linkedArtifacts {
+			if i == matchedIdx {
+				continue
+			}
+			if existing.Pinned {
+				if i < matchedIdx && merged.Pinned {
+					keepRelIdx++
+				}
+				pinned = append(pinned, existing)
+			} else {
+				if i < matchedIdx && !merged.Pinned {
+					keepRelIdx++
+				}
+				unpinned = append(unpinned, existing)
+			}
+		}
+
+		insertInto := func(group []windowLinkedArtifact) ([]windowLinkedArtifact, int) {
+			switch effectivePlacement {
+			case artifactPlacementBack:
+				return append(group, merged), len(group)
+			case artifactPlacementKeep:
+				if !pinnedChanged {
+					idx := min(max(keepRelIdx, 0), len(group))
+					return slices.Insert(group, idx, merged), idx
+				}
+				return slices.Insert(group, 0, merged), 0
+			default:
+				return slices.Insert(group, 0, merged), 0
+			}
+		}
+
+		var targetIdx int
+		if merged.Pinned {
+			pinned, targetIdx = insertInto(pinned)
+		} else {
+			var relIdx int
+			unpinned, relIdx = insertInto(unpinned)
+			targetIdx = len(pinned) + relIdx
+		}
+		next := make([]windowLinkedArtifact, 0, len(pinned)+len(unpinned))
+		next = append(next, pinned...)
+		next = append(next, unpinned...)
+		reindexWindowLinkedArtifacts(next)
+
+		orderChanged := len(next) != len(window.linkedArtifacts)
+		if !orderChanged {
+			for i := range next {
+				if canonicalArtifactKey(next[i], windowCwd) != canonicalArtifactKey(window.linkedArtifacts[i], windowCwd) ||
+					next[i].Pinned != window.linkedArtifacts[i].Pinned {
+					orderChanged = true
+					break
+				}
+			}
+		}
+
+		if fieldsChanged || orderChanged {
+			next[targetIdx].UpdatedAt = now
+			window.linkedArtifacts = next
+			result = next[targetIdx]
 			changed = true
+		} else {
+			result = window.linkedArtifacts[matchedIdx]
 		}
-		if changed {
-			merged.UpdatedAt = now
-			window.linkedArtifacts[matchedIdx] = merged
-		}
-		result = merged
 	} else {
 		if incoming.Repo == "" {
 			incoming.Repo = inferredRepo
@@ -704,11 +952,61 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		if incoming.UpdatedAt <= 0 {
 			incoming.UpdatedAt = now
 		}
+		if explicitPinned {
+			incoming.Pinned = requestedPinned
+		} else {
+			incoming.Pinned = isActivePullRequestArtifact(incoming)
+		}
 		if len(window.linkedArtifacts) >= maxWindowLinkedArtifacts {
 			window.linkedArtifacts = evictOneWindowArtifact(window.linkedArtifacts)
 		}
-		window.linkedArtifacts = append(window.linkedArtifacts, incoming)
-		result = incoming
+
+		pinned := make([]windowLinkedArtifact, 0, len(window.linkedArtifacts)+1)
+		unpinned := make([]windowLinkedArtifact, 0, len(window.linkedArtifacts)+1)
+		for _, existing := range window.linkedArtifacts {
+			if existing.Pinned {
+				pinned = append(pinned, existing)
+			} else {
+				unpinned = append(unpinned, existing)
+			}
+		}
+
+		var targetIdx int
+		if !request.Orchestrator && placement == "" && request.Artifact.Order > 0 {
+			desiredIdx := request.Artifact.Order - 1
+			if incoming.Pinned {
+				idx := min(max(desiredIdx, 0), len(pinned))
+				pinned = slices.Insert(pinned, idx, incoming)
+				targetIdx = idx
+			} else {
+				relIdx := min(max(desiredIdx-len(pinned), 0), len(unpinned))
+				unpinned = slices.Insert(unpinned, relIdx, incoming)
+				targetIdx = len(pinned) + relIdx
+			}
+		} else if placement == artifactPlacementBack {
+			if incoming.Pinned {
+				pinned = append(pinned, incoming)
+				targetIdx = len(pinned) - 1
+			} else {
+				unpinned = append(unpinned, incoming)
+				targetIdx = len(pinned) + len(unpinned) - 1
+			}
+		} else {
+			if incoming.Pinned {
+				pinned = slices.Insert(pinned, 0, incoming)
+				targetIdx = 0
+			} else {
+				unpinned = slices.Insert(unpinned, 0, incoming)
+				targetIdx = len(pinned)
+			}
+		}
+
+		next := make([]windowLinkedArtifact, 0, len(pinned)+len(unpinned))
+		next = append(next, pinned...)
+		next = append(next, unpinned...)
+		reindexWindowLinkedArtifacts(next)
+		window.linkedArtifacts = next
+		result = next[targetIdx]
 		changed = true
 	}
 
@@ -806,6 +1104,8 @@ func (s *muxServer) removeWindowArtifact(request controlMessage) (windowSnapshot
 	window.linkedArtifacts = slices.Delete(window.linkedArtifacts, removedIdx, removedIdx+1)
 	if len(window.linkedArtifacts) == 0 {
 		window.linkedArtifacts = nil
+	} else {
+		reindexWindowLinkedArtifacts(window.linkedArtifacts)
 	}
 	snapshot := s.snapshotLocked(window)
 	serverID := s.serverIDLocked()
@@ -920,17 +1220,23 @@ func (c *orchestratorClient) resolveCallerArtifactScope(ctx context.Context) (br
 
 func (c *orchestratorClient) toolReportArtifact(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Kind   string `json:"kind"`
-		URL    string `json:"url"`
-		Path   string `json:"path"`
-		Title  string `json:"title"`
-		Repo   string `json:"repo"`
-		Number int    `json:"number"`
-		Ref    string `json:"ref"`
-		Status string `json:"status"`
+		Kind      string `json:"kind"`
+		URL       string `json:"url"`
+		Path      string `json:"path"`
+		Title     string `json:"title"`
+		Repo      string `json:"repo"`
+		Number    int    `json:"number"`
+		Ref       string `json:"ref"`
+		Status    string `json:"status"`
+		Pinned    *bool  `json:"pinned"`
+		Placement string `json:"placement"`
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
+	}
+	placement, err := normalizeArtifactPlacement(args.Placement)
+	if err != nil {
+		return orchestratorErrorOutcome("%v", err)
 	}
 	// Pre-validate shape before round-tripping; keep raw file paths intact
 	// so the server normalizes relative paths with the owning window's cwd
@@ -983,11 +1289,13 @@ func (c *orchestratorClient) toolReportArtifact(ctx context.Context, rawArgs jso
 		return orchestratorErrorOutcome("%v", err)
 	}
 	resp, err := c.controlRoundTrip(ctx, "", controlMessage{
-		Type:           "report_artifact",
-		BridgeID:       bridgeID,
-		WindowToken:    windowToken,
-		AgentSessionID: sessionID,
-		Artifact:       &artifact,
+		Type:              "report_artifact",
+		BridgeID:          bridgeID,
+		WindowToken:       windowToken,
+		AgentSessionID:    sessionID,
+		Artifact:          &artifact,
+		ArtifactPinned:    args.Pinned,
+		ArtifactPlacement: placement,
 	})
 	if err != nil {
 		return orchestratorErrorOutcome("failed to report artifact: %v", err)

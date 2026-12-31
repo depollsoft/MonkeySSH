@@ -414,8 +414,14 @@ func TestWindowArtifactsUpsertRemoveEvictAndSessionScoping(t *testing.T) {
 
 func TestLinkedArtifactGuidanceDelivery(t *testing.T) {
 	if !strings.Contains(orchestratorMcpInstructions, "report_artifact") ||
-		!strings.Contains(orchestratorMcpInstructions, "remove_artifact") {
-		t.Fatal("orchestratorMcpInstructions must instruct agents on report_artifact and remove_artifact")
+		!strings.Contains(orchestratorMcpInstructions, "remove_artifact") ||
+		!strings.Contains(orchestratorMcpInstructions, "pinned") ||
+		!strings.Contains(orchestratorMcpInstructions, "placement") {
+		t.Fatal("orchestratorMcpInstructions must instruct agents on report_artifact, remove_artifact, pinned, and placement")
+	}
+	if !strings.Contains(linkedArtifactGuidance, "pinned") ||
+		!strings.Contains(linkedArtifactGuidance, "placement") {
+		t.Fatal("linkedArtifactGuidance must include ordering guidance for pinned and placement")
 	}
 
 	if runtime.GOOS != "windows" {
@@ -664,5 +670,352 @@ func TestTerminalArtifactMutationsRejectMismatchedSessionID(t *testing.T) {
 		Artifact:       &parentPR,
 	}); err != nil || !changed {
 		t.Fatalf("matching terminal restore failed: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestWindowArtifactsOrderingPinningPlacementAndRestore(t *testing.T) {
+	t.Parallel()
+
+	boolPtr := func(v bool) *bool { return &v }
+	keysOf := func(items []windowLinkedArtifact) []string {
+		out := make([]string, len(items))
+		for i, a := range items {
+			if a.Order != i+1 {
+				t.Fatalf("artifact %d has non-contiguous Order=%d (want %d): %+v", i, a.Order, i+1, a)
+			}
+			if a.Kind == "file" {
+				out[i] = a.Path
+			} else {
+				out[i] = a.URL
+			}
+		}
+		return out
+	}
+
+	s := &muxServer{
+		session: "order-ws",
+		windows: []*muxWindow{{
+			id:       "@1",
+			index:    0,
+			cwd:      "/Users/dev/MonkeySSH",
+			envToken: "tok-order",
+		}},
+	}
+
+	// 1. Newer unpinned items go first.
+	_, planArt, changed, err := s.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-order",
+		Artifact: &windowLinkedArtifact{
+			Kind:   "file",
+			Path:   "docs/plan.md",
+			Title:  "Plan",
+			Status: "draft",
+		},
+	})
+	if err != nil || !changed || planArt.Pinned || planArt.Order != 1 {
+		t.Fatalf("plan report failed: changed=%v err=%v art=%+v", changed, err, planArt)
+	}
+
+	// 2. New active PR defaults to pinned: true and sticks first.
+	snap, pr482, changed, err := s.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-order",
+		Artifact: &windowLinkedArtifact{
+			Kind:   "pull_request",
+			URL:    "https://github.com/depollsoft/MonkeySSH/pull/482",
+			Title:  "Primary PR",
+			Status: "open",
+		},
+	})
+	if err != nil || !changed || !pr482.Pinned || pr482.Order != 1 {
+		t.Fatalf("primary PR report failed: changed=%v err=%v art=%+v", changed, err, pr482)
+	}
+	if got := keysOf(snap.LinkedArtifacts); !strings.HasSuffix(got[0], "/pull/482") || got[1] != "/Users/dev/MonkeySSH/docs/plan.md" {
+		t.Fatalf("unexpected order after PR #482: %v", got)
+	}
+
+	// 3. Subsequent unpinned files appear newest-first behind the pinned PR.
+	snap, benchArt, changed, err := s.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-order",
+		Artifact: &windowLinkedArtifact{
+			Kind:  "file",
+			Path:  "reports/bench.md",
+			Title: "Benchmarks",
+		},
+	})
+	if err != nil || !changed || benchArt.Pinned || benchArt.Order != 2 {
+		t.Fatalf("bench report failed: changed=%v err=%v art=%+v", changed, err, benchArt)
+	}
+	if got := keysOf(snap.LinkedArtifacts); got[0] != pr482.URL || got[1] != "/Users/dev/MonkeySSH/reports/bench.md" || got[2] != "/Users/dev/MonkeySSH/docs/plan.md" {
+		t.Fatalf("pinned PR should stick first with newest file second: %v", got)
+	}
+
+	// 4. Secondary PR explicitly reported with pinned: false goes behind the pinned PR.
+	snap, pr485, changed, err := s.reportWindowArtifact(controlMessage{
+		Orchestrator:   true,
+		WindowToken:    "tok-order",
+		ArtifactPinned: boolPtr(false),
+		Artifact: &windowLinkedArtifact{
+			Kind:   "pull_request",
+			URL:    "https://github.com/depollsoft/MonkeySSH/pull/485",
+			Title:  "Secondary PR",
+			Status: "open",
+		},
+	})
+	if err != nil || !changed || pr485.Pinned || pr485.Order != 2 {
+		t.Fatalf("secondary PR failed: changed=%v err=%v art=%+v", changed, err, pr485)
+	}
+
+	// 5. Background issue with placement: "back" goes to the end.
+	snap, bgIssue, changed, err := s.reportWindowArtifact(controlMessage{
+		Orchestrator:      true,
+		WindowToken:       "tok-order",
+		ArtifactPlacement: "back",
+		Artifact: &windowLinkedArtifact{
+			Kind:   "issue",
+			URL:    "https://github.com/depollsoft/MonkeySSH/issues/12",
+			Title:  "Background context",
+			Status: "open",
+		},
+	})
+	if err != nil || !changed || bgIssue.Pinned || bgIssue.Order != 5 {
+		t.Fatalf("background issue failed: changed=%v err=%v art=%+v", changed, err, bgIssue)
+	}
+	if got := keysOf(snap.LinkedArtifacts); got[4] != bgIssue.URL {
+		t.Fatalf("background issue should be last: %v", got)
+	}
+
+	// 6. Active metadata update on plan.md bumps it to front of unpinned by default.
+	snap, planArt, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-order",
+		Artifact: &windowLinkedArtifact{
+			Kind:   "file",
+			Path:   "docs/plan.md",
+			Status: "ready",
+		},
+	})
+	if err != nil || !changed || planArt.Order != 2 {
+		t.Fatalf("plan update should bubble behind pinned PR: changed=%v err=%v art=%+v", changed, err, planArt)
+	}
+
+	// 7. Updating title with placement: "keep" preserves position.
+	snap, benchArt, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator:      true,
+		WindowToken:       "tok-order",
+		ArtifactPlacement: "keep",
+		Artifact: &windowLinkedArtifact{
+			Kind:  "file",
+			Path:  "reports/bench.md",
+			Title: "Benchmarks (revised)",
+		},
+	})
+	if err != nil || !changed || benchArt.Order != 4 {
+		t.Fatalf("placement=keep should preserve slot 4: changed=%v err=%v art=%+v order=%v", changed, err, benchArt, keysOf(snap.LinkedArtifacts))
+	}
+
+	// 8. Closing an already-unpinned background issue keeps its position at the back.
+	snap, bgIssue, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-order",
+		Artifact: &windowLinkedArtifact{
+			Kind:   "issue",
+			URL:    "https://github.com/depollsoft/MonkeySSH/issues/12",
+			Status: "closed",
+		},
+	})
+	if err != nil || !changed || bgIssue.Order != 5 {
+		t.Fatalf("closing unpinned issue should keep slot 5: changed=%v err=%v art=%+v", changed, err, bgIssue)
+	}
+
+	// 9. Promoting an existing item with placement: "front" moves it even with no field changes,
+	//    and repeating placement: "front" when already at front of its group is a no-op.
+	snap, benchArt, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator:      true,
+		WindowToken:       "tok-order",
+		ArtifactPlacement: "front",
+		Artifact: &windowLinkedArtifact{
+			Kind: "file",
+			Path: "reports/bench.md",
+		},
+	})
+	if err != nil || !changed || benchArt.Order != 2 {
+		t.Fatalf("explicit front promote failed: changed=%v err=%v art=%+v", changed, err, benchArt)
+	}
+	_, _, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator:      true,
+		WindowToken:       "tok-order",
+		ArtifactPlacement: "front",
+		Artifact: &windowLinkedArtifact{
+			Kind: "file",
+			Path: "reports/bench.md",
+		},
+	})
+	if err != nil || changed {
+		t.Fatalf("repeating placement=front when already front should be a no-op: changed=%v err=%v", changed, err)
+	}
+
+	// 10. Pinning a file with placement: "back" pins it behind the primary pinned PR,
+	//     while pinning without placement places it ahead of the pinned PR.
+	snap, planArt, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator:      true,
+		WindowToken:       "tok-order",
+		ArtifactPinned:    boolPtr(true),
+		ArtifactPlacement: "back",
+		Artifact: &windowLinkedArtifact{
+			Kind: "file",
+			Path: "docs/plan.md",
+		},
+	})
+	if err != nil || !changed || !planArt.Pinned || planArt.Order != 2 {
+		t.Fatalf("pinned+back failed: changed=%v err=%v art=%+v", changed, err, planArt)
+	}
+	if got := keysOf(snap.LinkedArtifacts); got[0] != pr482.URL || got[1] != "/Users/dev/MonkeySSH/docs/plan.md" {
+		t.Fatalf("expected PR #482 first and pinned plan.md second: %v", got)
+	}
+
+	// 11. Merging a pinned PR automatically unpins it and places it at front of unpinned.
+	snap, pr482, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-order",
+		Artifact: &windowLinkedArtifact{
+			Kind:   "pull_request",
+			URL:    "https://github.com/depollsoft/MonkeySSH/pull/482",
+			Status: "merged",
+		},
+	})
+	if err != nil || !changed || pr482.Pinned || pr482.Order != 2 {
+		t.Fatalf("merged PR should auto-unpin behind pinned plan.md: changed=%v err=%v art=%+v", changed, err, pr482)
+	}
+	if got := keysOf(snap.LinkedArtifacts); got[0] != "/Users/dev/MonkeySSH/docs/plan.md" || got[1] != pr482.URL {
+		t.Fatalf("unexpected order after PR #482 merged: %v", got)
+	}
+
+	// 12. Removing an artifact reindexes remaining orders contiguously, and non-orchestrator
+	//     Undo restores both exact unpinned state (even for an open PR!) and original slot.
+	unpinnedPrSnap := snap.LinkedArtifacts[3] // PR #485 (open, unpinned, order 4)
+	if unpinnedPrSnap.URL != pr485.URL || unpinnedPrSnap.Pinned || unpinnedPrSnap.Order != 4 {
+		t.Fatalf("unexpected PR #485 snapshot before hide: %+v", unpinnedPrSnap)
+	}
+	snap, removed, err := s.removeWindowArtifact(controlMessage{
+		WindowID:    "@1",
+		ArtifactURL: unpinnedPrSnap.URL,
+	})
+	if err != nil || !removed || len(snap.LinkedArtifacts) != 4 {
+		t.Fatalf("remove PR #485 failed: removed=%v err=%v len=%d", removed, err, len(snap.LinkedArtifacts))
+	}
+	_ = keysOf(snap.LinkedArtifacts) // verifies contiguous 1..4
+
+	snap, restoredPr, changed, err := s.reportWindowArtifact(controlMessage{
+		WindowID:       "@1",
+		ArtifactPinned: boolPtr(false),
+		Artifact:       &unpinnedPrSnap,
+	})
+	if err != nil || !changed || restoredPr.Pinned || restoredPr.Order != 4 {
+		t.Fatalf("Undo should restore unpinned PR #485 at slot 4: changed=%v err=%v art=%+v", changed, err, restoredPr)
+	}
+	if got := keysOf(snap.LinkedArtifacts); got[3] != pr485.URL {
+		t.Fatalf("Undo placed PR #485 at wrong slot: %v", got)
+	}
+
+	// 13. Invalid placement is rejected cleanly.
+	if _, _, _, err := s.reportWindowArtifact(controlMessage{
+		Orchestrator:      true,
+		WindowToken:       "tok-order",
+		ArtifactPlacement: "middle",
+		Artifact: &windowLinkedArtifact{
+			Kind: "file",
+			Path: "docs/plan.md",
+		},
+	}); err == nil {
+		t.Fatal("expected error for invalid placement")
+	}
+
+	// 14. Restoring legacy checkpoints (no order/pinned) upgrades active PRs to pinned first
+	//     and sorts remaining items newest-first; explicit order checkpoints stay intact.
+	legacyRestored := sanitizeRestoredLinkedArtifacts([]windowLinkedArtifact{
+		{
+			Kind:      "file",
+			Path:      "/repo/old-plan.md",
+			CreatedAt: 100,
+			UpdatedAt: 100,
+		},
+		{
+			Kind:      "pull_request",
+			URL:       "https://github.com/depollsoft/MonkeySSH/pull/482",
+			Status:    "open",
+			CreatedAt: 150,
+			UpdatedAt: 150,
+		},
+		{
+			Kind:      "file",
+			Path:      "/repo/new-report.md",
+			CreatedAt: 200,
+			UpdatedAt: 200,
+		},
+	})
+	if got := keysOf(legacyRestored); got[0] != "https://github.com/depollsoft/MonkeySSH/pull/482" ||
+		!legacyRestored[0].Pinned ||
+		got[1] != "/repo/new-report.md" ||
+		legacyRestored[1].Pinned ||
+		got[2] != "/repo/old-plan.md" {
+		t.Fatalf("legacy restore did not upgrade ordering properly: %+v", legacyRestored)
+	}
+
+	explicitRestored := sanitizeRestoredLinkedArtifacts([]windowLinkedArtifact{
+		{
+			Kind:      "pull_request",
+			URL:       "https://github.com/depollsoft/MonkeySSH/pull/482",
+			Status:    "open",
+			Pinned:    false,
+			Order:     2,
+			CreatedAt: 200,
+		},
+		{
+			Kind:      "file",
+			Path:      "/repo/pinned-spec.md",
+			Pinned:    true,
+			Order:     1,
+			CreatedAt: 100,
+		},
+	})
+	if got := keysOf(explicitRestored); got[0] != "/repo/pinned-spec.md" ||
+		!explicitRestored[0].Pinned ||
+		got[1] != "https://github.com/depollsoft/MonkeySSH/pull/482" ||
+		explicitRestored[1].Pinned {
+		t.Fatalf("explicit order restore altered pinned/order: %+v", explicitRestored)
+	}
+
+	// 15. Eviction protects pinned items and evicts the lowest-priority tail item first.
+	orderedFull := make([]windowLinkedArtifact, 0, maxWindowLinkedArtifacts)
+	orderedFull = append(orderedFull, windowLinkedArtifact{
+		Kind:      "file",
+		Path:      "/repo/pinned-spec.md",
+		Pinned:    true,
+		Order:     1,
+		CreatedAt: 10,
+		UpdatedAt: 10,
+	})
+	for i := 1; i < maxWindowLinkedArtifacts; i++ {
+		orderedFull = append(orderedFull, windowLinkedArtifact{
+			Kind:      "file",
+			Path:      "/repo/item-" + strings.Repeat("a", i) + ".md",
+			Pinned:    false,
+			Order:     i + 1,
+			CreatedAt: int64(1000 - i),
+			UpdatedAt: int64(1000 + i), // tail has newer timestamp but lowest display priority
+		})
+	}
+	evicted := evictOneWindowArtifact(orderedFull)
+	if len(evicted) != maxWindowLinkedArtifacts-1 {
+		t.Fatalf("evicted len = %d", len(evicted))
+	}
+	if evicted[0].Path != "/repo/pinned-spec.md" || !evicted[0].Pinned {
+		t.Fatalf("expected pinned file to survive eviction: %+v", evicted[0])
+	}
+	if evicted[len(evicted)-1].Path == orderedFull[len(orderedFull)-1].Path {
+		t.Fatalf("expected tail unpinned item to be evicted, got last=%+v", evicted[len(evicted)-1])
 	}
 }

@@ -1401,7 +1401,9 @@ const orchestratorMcpInstructions = "A MonkeyMux workspace holds terminal and na
 	"repository, number, and current status (`draft` or `open`). Report the same URL again when you observe a status " +
 	"change (`draft`, `open`, `merged`, or `closed`). Also call `report_artifact` with `kind: \"file\"` and `path` " +
 	"for durable local files you create specifically for the user to inspect (such as specs, plans, reports, or " +
-	"generated images), not routine source edits. Do not report incidental links, repeat unchanged reports, or poll " +
+	"generated images), not routine source edits. " +
+	linkedArtifactOrderingGuidance + " " +
+	"Do not report incidental links, repeat unchanged reports, or poll " +
 	"solely to refresh artifacts. Call `remove_artifact` if you reported an artifact in error."
 
 func orchestratorObjectSchema(required []string, properties map[string]any) map[string]any {
@@ -2094,11 +2096,14 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 	{
 		Name:  "report_artifact",
 		Title: "Link a PR, issue, or local file to this window",
-		Description: "Attach or update a pull request, issue, or durable local file on your own MonkeyMux " +
-			"window so MonkeySSH can surface a quick jump pill for the user (opening PRs/issues in the browser " +
+		Description: "Attach, update, or reorder a pull request, issue, or durable local file on your own MonkeyMux " +
+			"window so MonkeySSH can surface quick jump pills for the user (opening PRs/issues in the browser " +
 			"and local files over SFTP in MonkeySSH's viewer). Call immediately after creating a PR or issue, " +
 			"and call again with the same URL when its status changes. Upserts idempotently by canonical URL " +
-			"or path and preserves omitted fields.",
+			"or path and preserves omitted fields. Pinned items stick at the front ahead of unpinned items, and " +
+			"newer items go first within each group. Use `pinned` and `placement` with good judgment: keep the " +
+			"PR being worked on pinned first, let newer artifacts lead behind it, pass `pinned: false` for " +
+			"secondary PRs, and use `placement: \"back\"` for background references.",
 		InputSchema: orchestratorObjectSchema([]string{"kind"}, map[string]any{
 			"kind": map[string]any{
 				"type":        "string",
@@ -2133,6 +2138,21 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"status": map[string]any{
 				"type":        "string",
 				"description": "Optional status for the kind: pull_request (open, draft, merged, closed), issue (open, closed), file (draft, ready).",
+			},
+			"pinned": map[string]any{
+				"type": "boolean",
+				"description": "Stick this artifact in the pinned block at the front so newer unpinned artifacts " +
+					"appear behind it. Defaults to true for newly reported open or draft pull requests and false " +
+					"for other artifacts. On updates, omitting `pinned` keeps the current state, except marking " +
+					"an artifact `merged` or `closed` unpins it automatically unless `pinned: true` is passed.",
+			},
+			"placement": map[string]any{
+				"type": "string",
+				"enum": []string{"front", "back", "keep"},
+				"description": "Where to place this artifact within its group (pinned or unpinned): \"front\" " +
+					"(default for new artifacts and active updates, placing more recent work first), \"back\" " +
+					"(end of the group, e.g. background reference links or a secondary pinned PR), or \"keep\" " +
+					"(preserve current position on updates without reshuffling).",
 			},
 		}),
 	},
