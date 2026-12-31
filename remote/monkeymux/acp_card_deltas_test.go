@@ -87,10 +87,10 @@ func cardTestLine(t *testing.T, message acpWireMessage) string {
 
 func cardTestMessage(sequence uint64, data string) acpWireMessage {
 	envelope, _ := parseAcpProviderOutput(json.RawMessage(data))
-	_, kind, session := classifySessionUpdate(envelope)
+	_, kind, _ := classifySessionUpdate(envelope)
 	return acpWireMessage{
 		Version: 1, Type: "output", BridgeID: testAcpStreamBridgeID, Sequence: sequence,
-		card: parseAcpCardOf(kind, session, json.RawMessage(data)), Data: json.RawMessage(data),
+		card: parseAcpCardOf(kind, envelope.Params, json.RawMessage(data)), Data: json.RawMessage(data),
 	}
 }
 
@@ -366,16 +366,43 @@ func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
 		return historyTestUpdate("root", "tool_call_update", fmt.Sprintf(`"toolCallId":"build","content":[{"type":"content","content":{"type":"text","text":%s}}],"rawOutput":{"content":%s}`, encoded, encoded))
 	}
 	once := func(text string) string { return openCodeCard("root", "build", "in_progress", text) }
+	titled := func(text string) string {
+		title, _ := json.Marshal(strings.TrimSuffix(strings.TrimPrefix(text, before), after))
+		return strings.Replace(once(output), `"npm run build"`, string(title), 1)
+	}
+	unfinished := func(text string) string { return once(strings.TrimSuffix(text, "\n"+after)) }
+	lines := strings.SplitAfter(before, "\n")
+	last := strings.LastIndex(strings.TrimSuffix(after, "\n"), "\n") + 1
+	changed := after[:last] + "another line\n"
 	for name, test := range map[string]struct {
 		card  func(string) string
 		next  func(guess string) string
 		whole bool
 	}{
+		"the end of a line that the window cut": {twice, func(guess string) string {
+			return guess[len(guess)-20:] + "\n" + after
+		}, false},
+		"the end of a line and all after it, in new text": {twice, func(guess string) string {
+			return guess[len(guess)-20:] + "\n" + after + cardTestOutput(30)
+		}, false},
+		"the start of a line at the end": {twice, func(guess string) string {
+			return output[len(before):] + guess[:20]
+		}, false},
 		"added":              {once, func(guess string) string { return output + guess }, false},
 		"added to each copy": {twice, func(guess string) string { return output + guess }, false},
 		"after a longer gap": {twice, func(guess string) string { return output[len(before)/2:] + "\n" + guess + "\n" }, false},
 		"in other text":      {twice, func(guess string) string { return cardTestOutput(400)[8000:] + guess + "\n" + after }, true},
 		"in a changed text":  {once, func(guess string) string { return "again\n" + guess + "\n" + output }, false},
+		"at another place among lines that kept theirs": {once, func(guess string) string {
+			return strings.Join(lines[:20], "") + guess + "\n" + strings.Join(lines[21:], "") + secret + "\n" + changed
+		}, false},
+		"at its place, but as the first line": {once, func(guess string) string {
+			return guess + "\n" + changed
+		}, false},
+		"at its place, but unfinished": {unfinished, func(guess string) string {
+			return strings.Join(lines[:39], "") + "another line\n" + guess + "\n" + after
+		}, false},
+		"in a title that goes on": {titled, func(guess string) string { return before + guess + "\n!" + after }, false},
 		"a part of it at its place": {once, func(guess string) string {
 			return before + guess[:len(guess)-1] + "!\n" + after
 		}, false},
@@ -401,6 +428,70 @@ func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
 		}
 		if same, different := size(secret), size(other); same != different {
 			t.Errorf("%s: %d bytes for output that was there before, %d for other output", name, same, different)
+		}
+	}
+}
+
+// A change builds on a card of the same call, however the agent spells its ID,
+// and a card that does not name its call goes as it is.
+func TestAcpCardDeltasKeepCallsApart(t *testing.T) {
+	t.Parallel()
+	text, _ := json.Marshal(cardTestOutput(100))
+	card := func(fields string) string {
+		return historyTestUpdate("root", "tool_call_update", fmt.Sprintf(`%s,"content":[{"type":"content","content":{"type":"text","text":%s}}]`, fields, text))
+	}
+	const whole, change, unmarked = "whole", "a change", "unmarked"
+	for name, test := range map[string]struct {
+		first, second, want string
+	}{
+		"one call":                   {`"status":"in_progress","toolCallId":"a"`, `"status":"completed","toolCallId":"a"`, change},
+		"one call, spelled two ways": {`"toolCallId":"a"`, `"toolCallId" : "\u0061"`, change},
+		"two calls":                  {`"toolCallId":"a"`, `"toolCallId":"b"`, whole},
+		"two calls, with spaces":     {`"toolCallId": "a"`, `"toolCallId": "b"`, whole},
+		"two calls, one ID in both":  {`"rawInput":{"toolCallId":"a"},"toolCallId":"a"`, `"rawInput":{"toolCallId":"a"},"toolCallId":"b"`, whole},
+		"two calls, by the last ID":  {`"toolCallId":"a"`, `"toolCallId":"a","toolCallId":"b"`, whole},
+		"no ID":                      {`"title":"a"`, `"title":"a"`, unmarked},
+		"no ID but in other fields":  {`"rawInput":{"toolCallId":"a"}`, `"rawInput":{"toolCallId":"a"}`, unmarked},
+		"an ID by another name":      {`"toolcallid":"a"`, `"toolcallid":"a"`, unmarked},
+		"an ID that is no text":      {`"toolCallId":7`, `"toolCallId":7`, unmarked},
+		"an empty ID":                {`"toolCallId":""`, `"toolCallId":""`, unmarked},
+		"an ID that is not Unicode":  {`"toolCallId":"\ud800"`, `"toolCallId":"\ud801"`, unmarked},
+	} {
+		client := &acpBridgeClient{cards: new(acpCardLines)}
+		app := &cardTestApp{T: t}
+		var sent bytes.Buffer
+		for index, fields := range []string{test.first, test.second} {
+			sent.Reset()
+			message := cardTestMessage(uint64(index+1), card(fields))
+			if err := client.writeFrame(&sent, message); err != nil {
+				t.Fatal(err)
+			}
+			if app.restore(sent.String()) != cardTestLine(t, message) {
+				t.Fatalf("%s: frame %d changed", name, index)
+			}
+		}
+		got := whole
+		if app.deltas > 0 {
+			got = change
+		} else if !strings.HasPrefix(sent.String(), `{"card":`) {
+			got = unmarked
+		}
+		if got != test.want {
+			t.Errorf("%s: the second card was sent %s, want %s", name, got, test.want)
+		}
+	}
+
+	// One call more than there are slots takes a slot over, but not its card.
+	client := &acpBridgeClient{cards: new(acpCardLines)}
+	app := &cardTestApp{T: t}
+	for call := range acpCardSlots + 1 {
+		var sent bytes.Buffer
+		message := cardTestMessage(uint64(call+1), card(fmt.Sprintf(`"toolCallId":"%d"`, call)))
+		if err := client.writeFrame(&sent, message); err != nil {
+			t.Fatal(err)
+		}
+		if app.restore(sent.String()) != cardTestLine(t, message) || app.deltas > 0 {
+			t.Fatalf("the first card of call %d was sent as %.200s", call, sent.String())
 		}
 	}
 }
@@ -589,7 +680,7 @@ func TestAcpCardDeltasStartAgainWithEachConnection(t *testing.T) {
 func TestAcpCardDeltasBuildOnNoEmptiedCopy(t *testing.T) {
 	t.Parallel()
 	c := newCardReplayTest(t)
-	card := func(step int) string { return strings.Replace(c.card(step), " xx", `\nxx`, 1) }
+	card := func(step int) string { return strings.ReplaceAll(c.card(step), "xxxxxxxx", `xxxxxx\n`) }
 	c.publish(card(1), card(2), card(3), card(4))
 	c.want[1], c.want[2] = testCardID("root", "flow"), testCardID("root", "flow")
 	c.check()

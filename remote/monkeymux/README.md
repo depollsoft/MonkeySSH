@@ -561,10 +561,14 @@ all of a command's output so far for every new line. A client that lists
 A client that cannot make the frame drops the connection and attaches again
 from the last sequence it has, without `card_deltas`.
 
-The bridge takes over a text that the last card had at the same place, the end
-of it when it lost its beginning, or the lines that kept their place. It never
-looks for new output in older output: the size of a frame would otherwise tell
-somebody who watches the connection whether a command printed something twice.
+The bridge compares each text with the one at the same place in the last card
+of the same call, and takes over a short text whole and complete lines of a long
+one: those that are still there after more was added at the end or removed at
+the beginning, or those that kept their place. It does not look for new output
+in older output, because the size of a frame would then tell somebody who
+watches the connection whether a command printed something twice. What a size can
+still show is that a complete line was printed again exactly where the old one
+would have been. It never shows that for a part of a line.
 
 ### Output that nobody can see
 

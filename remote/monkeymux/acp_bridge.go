@@ -3340,6 +3340,7 @@ func (b *acpBridge) publishRouted(
 	}
 	stateUpdate, isStateUpdate := parseAcpStateUpdate(envelope)
 	card := parseAcpCardCopy(transcriptKind, envelope.Params, data)
+	cardOf := parseAcpCardOf(transcriptKind, envelope.Params, data)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
 	if providerResponseID != "" && len(envelope.Error) == 0 {
 		// A load is about to end: what it could not replay goes first.
@@ -3689,7 +3690,7 @@ func (b *acpBridge) publishRouted(
 		Sequence:          b.nextSequence,
 		HistoricalChild:   historicalChild,
 		childAnnouncement: retainedChild,
-		card:              parseAcpCardOf(transcriptKind, transcriptSession, data),
+		card:              cardOf,
 		Data:              data,
 		State:             state,
 		ExitCode:          exitCode,

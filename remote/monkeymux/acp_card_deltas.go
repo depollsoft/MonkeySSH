@@ -29,14 +29,22 @@ const (
 	acpCardMaxBytes         = 128 * 1024
 	// acpCardMatchBytes is the shortest text taken from the last card.
 	acpCardMatchBytes = 32
-	// acpCardSearches bounds how many places in a text are tried as the start
-	// of what is left of it.
-	acpCardSearches = 256
+	// acpCardFieldBytes is the longest text compared as a whole: a title, an ID
+	// or a short command.
+	acpCardFieldBytes = 1024
+	// acpCardFirstLines is how many lines of a text are looked for in the last
+	// card, and acpCardSearches in how many places each.
+	acpCardFirstLines = 4
+	acpCardSearches   = 256
 )
+
+// acpCardNewline ends a line in a JSON string.
+var acpCardNewline = []byte(`\n`)
 
 // acpCardOf says which call an event is the card of.
 type acpCardOf struct {
-	kind, session, call string
+	kind string
+	acpCardCall
 }
 
 // acpCardMark goes in front of a line. Without a base, the line is whole.
@@ -58,19 +66,19 @@ type acpCardLines [acpCardSlots]struct {
 }
 
 // parseAcpCardOf returns the call that a session update of kind is about, or
-// nil if the update is not a card, or not of a size worth comparing.
-func parseAcpCardOf(kind, session string, data json.RawMessage) *acpCardOf {
+// nil if the update is not a card, does not name its call, or is not of a size
+// worth comparing.
+func parseAcpCardOf(kind string, params, data json.RawMessage) *acpCardOf {
 	if kind != "tool_call" && kind != "tool_call_update" ||
 		len(data) < acpCardMinBytes || len(data) > acpCardMaxBytes {
 		return nil
 	}
-	card := &acpCardOf{kind: kind, session: session}
-	// A wrong ID only costs a worse comparison, so it is not parsed for.
-	if _, rest, found := bytes.Cut(data, []byte(`"toolCallId":"`)); found {
-		id, _, _ := bytes.Cut(rest, []byte{'"'})
-		card.call = string(id)
+	fields := acpFields(params)
+	call := parseAcpCardCall(fields, acpFields(fields["update"]))
+	if call == nil {
+		return nil
 	}
-	return card
+	return &acpCardOf{kind, *call}
 }
 
 // writeFrame writes message as writeAcpWireFrame does, or as what changed.
@@ -91,7 +99,7 @@ func (c *acpBridgeClient) writeFrame(writer io.Writer, message acpWireMessage) e
 	last := &c.cards[slot]
 	mark := acpCardMark{Slot: slot, Sequence: message.Sequence}
 	send := acpWireMessage{Card: &mark}
-	if last.line != nil && last.card.sameCall(*message.card) {
+	if last.line != nil && last.card.acpCardCall == message.card.acpCardCall {
 		if parts := acpCardParts(last.line, line); parts != nil {
 			mark.Base, mark.Sum, mark.Parts = last.sequence, acpCardSum(line), parts
 			send.Version, send.Type, send.BridgeID = message.Version, message.Type, message.BridgeID
@@ -119,17 +127,13 @@ func acpCardSum(line []byte) string {
 	return fmt.Sprintf("%08x", crc32.ChecksumIEEE(line))
 }
 
-func (c acpCardOf) sameCall(other acpCardOf) bool {
-	return c.session == other.session && c.call == other.call
-}
-
 // outline is an update that changes nothing. It tells the relay on the way to
 // the client what the line is about; see acp_stream_pace.go.
 func (c acpCardOf) outline() json.RawMessage {
 	data, _ := json.Marshal(map[string]any{
 		"method": "session/update",
 		"params": map[string]any{
-			"sessionId": c.session,
+			"sessionId": c.sessionID,
 			"update":    map[string]any{"sessionUpdate": c.kind},
 		},
 	})
@@ -140,7 +144,7 @@ func (c acpCardOf) outline() json.RawMessage {
 func (l *acpCardLines) slotFor(card acpCardOf) int {
 	oldest := 0
 	for i := range l {
-		if l[i].line != nil && l[i].card.sameCall(card) {
+		if l[i].line != nil && l[i].card.acpCardCall == card.acpCardCall {
 			return i
 		}
 		if l[i].sequence < l[oldest].sequence {
@@ -152,10 +156,15 @@ func (l *acpCardLines) slotFor(card acpCardOf) int {
 
 // acpCardParts returns the parts that make line out of base, or nil if they
 // would not save half of it. It compares each JSON string in line with the one
-// at the same place in base, and takes over all of it, or its end if a text lost
-// its beginning, or else the lines that kept their place. Nothing else is ever
-// compared: if what a tool prints were looked for in what it printed before, the
-// size of a packet would tell whether the two are alike.
+// at the same place in base, and takes over a short one whole and complete lines
+// of a long one.
+//
+// What a tool adds to its output is not looked for in what it printed before:
+// the size of a packet would tell whether the two are alike. The two cards alone
+// cannot show whether a line is still there or was printed again, so a size can
+// confirm a guess of a complete line. It says nothing about a part of a line,
+// from which a guess could be built up piece by piece: the first line, which can
+// be the rest of one, and an unfinished last line always go as text.
 func acpCardParts(base, line []byte) []any {
 	var parts []any
 	var same struct{ at, from, bytes int } // line[at:] is base[from:], not in parts yet
@@ -189,14 +198,12 @@ func acpCardParts(base, line []byte) []any {
 			take(at, was, oldStart-was)
 		}
 		old, now := base[oldStart:oldEnd], line[start:end]
-		if bytes.HasPrefix(now, old) {
-			take(start, oldStart, len(old))
-		} else if skip, from := acpCardOverlap(old, now); from < len(old) {
-			take(start+skip, oldStart+from, len(old)-from)
-		} else {
+		if len(now) > acpCardFieldBytes {
 			acpCardSameLines(old, now, func(at, from, bytes int) {
 				take(start+at, oldStart+from, bytes)
 			})
+		} else if bytes.Equal(old, now) {
+			take(start, oldStart, len(old))
 		}
 		was, at = oldEnd, end
 	}
@@ -231,54 +238,61 @@ func acpCardString(line []byte, at int) (start, end int) {
 	return start, end
 }
 
-// acpCardOverlap returns where the end of old is in now, and where it starts in
-// old. Before it now has only what both start with, such as dots.
-func acpCardOverlap(old, now []byte) (at, from int) {
-	for at < min(len(old), len(now), 2*acpCardMatchBytes) && old[at] == now[at] {
-		at++
+// acpCardKeptLines returns where the last complete lines of old start in now, if
+// that is at one of its first lines, and where they start and end in old.
+func acpCardKeptLines(old, now []byte) (at, from, to int) {
+	if to = bytes.LastIndex(old, acpCardNewline); to < 0 {
+		return 0, 0, 0
 	}
-	// The text around a part has to be whole characters.
-	for at > 0 && at < len(now) && !utf8.RuneStart(now[at]) {
-		at--
-	}
-	if at+acpCardMatchBytes > len(now) {
-		return 0, len(old)
-	}
-	from = at
-	for range acpCardSearches {
-		found := bytes.Index(old[from:], now[at:at+acpCardMatchBytes])
-		if found < 0 {
+	to += len(acpCardNewline)
+	for range acpCardFirstLines {
+		next := bytes.Index(now[at:], acpCardNewline)
+		at += next + len(acpCardNewline)
+		if next < 0 || at+acpCardMatchBytes > len(now) {
 			break
 		}
-		from += found
-		if bytes.HasPrefix(now[at:], old[from:]) {
-			return at, from
+		from = 0
+		for range acpCardSearches {
+			found := bytes.Index(old[from:to], now[at-len(acpCardNewline):at+acpCardMatchBytes])
+			if found < 0 {
+				break
+			}
+			from += found + len(acpCardNewline)
+			if bytes.HasPrefix(now[at:], old[from:to]) {
+				return at, from, to
+			}
 		}
-		from++
 	}
-	return 0, len(old)
+	return 0, 0, 0
 }
 
-// acpCardSameLines reports the lines of now that old has at the same place,
-// counted from the start, and from the first one of which that is true only
-// from the end, counted from there.
+// acpCardSameLines reports the complete lines of now that it has from old: those
+// that a text kept when more was added, and possibly its beginning removed. If
+// there are none, it reports the lines at the same place, counted from the
+// start, and from the first one of which that is true only from the end, counted
+// from there.
 func acpCardSameLines(old, now []byte, report func(at, from, bytes int)) {
-	newline := []byte(`\n`)
-	olds, nows := bytes.SplitAfter(old, newline), bytes.SplitAfter(now, newline)
+	if at, from, to := acpCardKeptLines(old, now); to > 0 {
+		report(at, from, to-from)
+		return
+	}
+	olds, nows := bytes.SplitAfter(old, acpCardNewline), bytes.SplitAfter(now, acpCardNewline)
 	at, from, next := 0, 0, 0 // olds[next] starts at from
 	same := func(line []byte, place int) bool {
-		return place >= next && place < len(olds) && bytes.Equal(line, olds[place])
+		return place > 0 && place >= next && place < len(olds) && bytes.Equal(line, olds[place])
 	}
-	for index, shift := 0, 0; index < len(nows); index++ {
+	for index, shift := 0, 0; index < len(nows)-1; index++ {
 		line, more := nows[index], len(olds)-len(nows)
-		if shift == 0 && !same(line, index) && same(line, index+more) {
-			shift = more
-		}
-		if place := index + shift; same(line, place) {
-			for ; next < place; next++ {
-				from += len(olds[next])
+		if index > 0 {
+			if shift == 0 && !same(line, index) && same(line, index+more) {
+				shift = more
 			}
-			report(at, from, len(line))
+			if place := index + shift; same(line, place) {
+				for ; next < place; next++ {
+					from += len(olds[next])
+				}
+				report(at, from, len(line))
+			}
 		}
 		at += len(line)
 	}
