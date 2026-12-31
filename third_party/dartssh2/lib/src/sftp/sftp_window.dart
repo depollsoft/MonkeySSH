@@ -127,7 +127,11 @@ class _TransferWindow {
 
   double get _bestRate => max(_rate, _rateBefore);
 
-  int get _piece => max(_smallestPiece, _roomForLong ~/ 16);
+  /// Some servers need their time for each request, however small it is. A
+  /// quarter of the room keeps the link busy if that is no more than 60 ms.
+  int get _piece => _roundTrip == null
+      ? _smallestPiece
+      : max(_smallestPiece, _roomForLong ~/ 4);
 
   /// Learns from the answer to a piece of a long download.
   void _answeredPiece(_Transfer piece, Duration now, Duration took) {
@@ -234,12 +238,17 @@ class _TransferWindow {
       final MapEntry(key: file, value: waiting) = _waiting.entries.first;
       final transfer = waiting.first;
       final isPiece = file._received >= _long && (_leavesRoom?.call() ?? false);
-      final bytes = isPiece ? min(transfer.bytes, _piece) : transfer.bytes;
+      // Equal parts, because a small rest can take as long as a whole piece.
+      final parts = isPiece ? (transfer.bytes / _piece).round() : 1;
+      final bytes = transfer.bytes ~/ max(1, parts);
       final before = isPiece ? _longUnderWay : 0;
+      // The more a piece brings, the less is under way after its answer. So
+      // large ones may exceed the room by up to a half of themselves.
       final hasRoom = isPiece
           ? before == 0 ||
               _roundTrip != null &&
-                  before + bytes <= max(2 * _piece, _roomForLong)
+                  before + (bytes + _smallestPiece) ~/ 2 <=
+                      max(2 * _piece, _roomForLong)
           : _underWay.isEmpty || _bytesUnderWay + bytes <= _limit;
       if (!hasRoom) return;
       waiting.removeFirst();

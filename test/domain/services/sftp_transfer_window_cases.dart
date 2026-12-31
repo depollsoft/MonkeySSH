@@ -101,6 +101,9 @@ void _readAtRandom(
   Timer.periodic(Duration(milliseconds: between(20, 2000)), (_) {
     isUsed = random.nextBool();
   });
+  Timer.periodic(Duration(milliseconds: between(500, 9000)), (_) {
+    server.worksFor = Duration(milliseconds: random.nextInt(3) * 40);
+  });
 
   late final SftpFile file;
   server.client.open('/home/demo/big').then((opened) => file = opened);
@@ -309,6 +312,43 @@ void registerDomainServicesSftpTransferWindowTests() {
         });
       }
 
+      test('keeps any link busy, but no more than that', () {
+        for (final kibPerSecond in [64, 128, 256, 500, 1024, 2048]) {
+          for (final delay in [5, 25, 42, 75, 150]) {
+            fakeAsync((async) {
+              final bytesPerSecond = kibPerSecond * _kib;
+              final (:stat, :rate) = during(
+                async,
+                _Server(
+                  async,
+                  downloadsLeaveRoom: () => isUsed,
+                  bytesPerSecond: bytesPerSecond,
+                  delay: Duration(milliseconds: delay),
+                  size: 60 * bytesPerSecond,
+                ),
+              );
+              final reason = '$kibPerSecond KiB/s, $delay ms each way';
+              // A slow link far away would need more than the room.
+              final isNear = kibPerSecond > 64 && delay < 150;
+              expect(
+                rate,
+                greaterThan(bytesPerSecond * (isNear ? 0.95 : 0.85)),
+                reason: reason,
+              );
+              // The room is what the link moves in a round trip and 60 ms, and
+              // half a piece may be over it.
+              final piece = 8000 / kibPerSecond;
+              final room = max(2 * piece, 2 * delay + piece + 60);
+              expect(
+                stat.inMilliseconds,
+                lessThan(2 * delay + room * 9 / 8 + 10),
+                reason: reason,
+              );
+            });
+          }
+        }
+      });
+
       test('is small again soon after the link stood still', () {
         fakeAsync((async) {
           final server = _Server(
@@ -359,7 +399,7 @@ void registerDomainServicesSftpTransferWindowTests() {
           expect(before, greaterThan(_mib));
           async.elapse(const Duration(seconds: 40));
           expect(got - before, greaterThan(_mib));
-          expect(files, greaterThan(60));
+          expect(files, greaterThan(50));
           // What was measured with other files in front doesn't stay.
           goesOn = false;
           async.elapse(const Duration(seconds: 25));
@@ -369,6 +409,36 @@ void registerDomainServicesSftpTransferWindowTests() {
           );
         });
       });
+
+      for (final (link, bytesPerSecond, stat) in [
+        ('a fast', 6 * _mib, 250),
+        ('a slow', 128 * _kib, 300),
+      ]) {
+        test('is enough on $link link for a server that needs 50 ms for each '
+            'request', () {
+          Duration time({required bool isTouched}) => fakeAsync((async) {
+            isUsed = isTouched;
+            final server = _Server(
+              async,
+              bytesPerSecond: bytesPerSecond,
+              downloadsLeaveRoom: () => isUsed,
+            )..worksFor = const Duration(milliseconds: 50);
+            if (isTouched) {
+              Timer(const Duration(seconds: 12), () async {
+                final start = async.elapsed;
+                await server.client.stat('/home/demo');
+                expect(
+                  async.elapsed - start,
+                  lessThan(Duration(milliseconds: stat)),
+                );
+              });
+            }
+            return server.time(() => server.download('big'));
+          });
+          final untouched = time(isTouched: false);
+          expect(time(isTouched: true), lessThan(untouched * 1.05));
+        });
+      }
 
       test('is as much as ever once nobody uses the app', () {
         fakeAsync((async) {

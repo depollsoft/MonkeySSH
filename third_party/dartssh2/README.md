@@ -40,8 +40,9 @@ change to their own limits.
 While `SSHClient.downloadsLeaveRoom` says so, a download leaves more room for
 everything else once it has got its first MiB. Its reads are cut into pieces of
 at least 8 KiB, and it keeps only as much under way as the link moves in a round
-trip and 60 ms. A single piece measures the round trip. The caller still gets
-each read as a whole.
+trip and 60 ms. A piece is a quarter of that, so a server that needs up to 60 ms
+for each request still keeps the link busy. A single small piece measures the
+round trip. The caller still gets each read as a whole.
 
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:
 

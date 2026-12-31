@@ -63,6 +63,9 @@ class SlowSftpServer {
   /// Answers a read in place of [disk].
   SftpPacket Function(SftpReadPacket request)? answersRead;
 
+  /// How long the server works on each read and write, one after the other.
+  Duration? worksFor;
+
   /// How long an answer is held back, for a server that mixes up their order.
   Duration Function()? holdsBack;
 
@@ -110,6 +113,10 @@ class SlowSftpServer {
     }
     final reader = SSHMessageReader(packet)..readUint8();
     final id = reader.readUint32();
+    if (packet[0]
+        case SftpReadPacket.packetType || SftpWritePacket.packetType) {
+      if (worksFor case final time?) await Future<void>.delayed(time);
+    }
     SftpPacket reply;
     try {
       reply =
