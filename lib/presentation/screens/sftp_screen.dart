@@ -686,8 +686,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (path == null || path == '/') {
       return null;
     }
-    // Nothing awaits this if the connection fails or the path changes.
-    return (path: path, attrs: sftp.stat(path)..ignore());
+    // Nothing awaits this if the connection fails or the path changes, so it
+    // needs a limit of its own.
+    final attrs = SftpClient.withRequestTimeout(
+      const Duration(seconds: 10),
+      () => sftp.stat(path),
+    );
+    return (path: path, attrs: attrs..ignore());
   }
 
   Future<SftpClient> _openSftpClient(SshSession session) async {

@@ -2046,14 +2046,20 @@ void main() {
     ) async {
       final sshClient = ClosableMockSshClient();
       final server = OneByOneSftpServer(pace: const Duration(milliseconds: 500))
-        ..forgetsHome = true;
+        ..forgetsHome = true
+        ..forgetsLookups = true;
       when(sshClient.sftp).thenAnswer((_) async => server.client);
       final session = _sftpSession(sshClient);
       addTearDown(session.close);
       await tester.pumpWidget(
         _buildSftpTestApp(
           session: session,
-          child: const SftpScreen(hostId: 1, connectionId: 7),
+          // Its path is looked up at the same time.
+          child: const SftpScreen(
+            hostId: 1,
+            connectionId: 7,
+            initialPath: '/srv/report.txt',
+          ),
         ),
       );
       // Keeps the server at work.
@@ -2072,6 +2078,7 @@ void main() {
       final failure = find.text(sftpTimeoutMessage('opening the SFTP browser'));
       expect(failure, findsOneWidget);
       expect(server.client.isGivenUp, isFalse);
+      expect(server.lookups, 1);
       await tester.pump(const Duration(seconds: 60));
       expect(upload, true);
 

@@ -651,8 +651,9 @@ class TerminalPathVerifier {
         scope == _currentTerminalPathCacheScope() &&
         identical(session, _activeSession());
     _othersGaveUpSftp = false;
+    SftpClient? used;
     try {
-      final sftp = await _resolveTerminalPathVerificationSftp(
+      final sftp = used = await _resolveTerminalPathVerificationSftp(
         session,
         allowBackoff: true,
       );
@@ -761,8 +762,13 @@ class TerminalPathVerifier {
       // enqueue these paths again, respecting channel backoff. A retry without
       // a new result causes no refresh, so it is the last one. Failures must
       // not be cached as nonexistent paths. The batch sent nothing more once
-      // others had given the client up, so the rest gets its one try later.
-      if (!_othersGaveUpSftp) _pendingTerminalPathVerifications.clear();
+      // others had given the client up, so the rest gets its one try later. A
+      // tap can have opened the next client since.
+      final current = _terminalPathVerificationSftp;
+      final hasNextSftp = current != null && !identical(current, used);
+      if (!_othersGaveUpSftp && !hasNextSftp) {
+        _pendingTerminalPathVerifications.clear();
+      }
       if (_isTerminalPathVerificationBackedOff()) {
         return null;
       }

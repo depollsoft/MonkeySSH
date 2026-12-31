@@ -251,6 +251,27 @@ void registerDomainServicesSessionSftpClientTests() {
       });
     });
 
+    test('keeps them also when a tap has opened a new client since', () {
+      withTerminal(const Duration(milliseconds: 500), (async, terminal) {
+        final stuck = terminal.shared;
+        async.elapse(const Duration(seconds: 1));
+        final first = terminal.servers.single..hang();
+        terminal.verifier.primeTerminalFilePathVerification('lib/main.dart');
+        async.elapse(const Duration(seconds: 1));
+        terminal.session.discardSftpClient(stuck);
+
+        terminal.verifier
+          ..primeTerminalFilePathVerification('lib/other.dart')
+          ..resolveVerifiedTerminalFilePath('lib/tapped.dart').ignore();
+        async.elapse(const Duration(seconds: 1));
+        expect(terminal.servers, hasLength(2));
+        expect(terminal.servers.last.lookups, 1);
+        async.elapse(const Duration(minutes: 1));
+        expect(first.lookups, 1);
+        expect(terminal.servers.last.lookups, 2);
+      });
+    });
+
     test('does not go to a client that has been closed meanwhile', () {
       withTerminal(const Duration(milliseconds: 500), (async, terminal) {
         terminal.showPath('lib/main.dart');
