@@ -1365,10 +1365,11 @@ func parseCtrlKey(rest string) ([]byte, error) {
 // --- Stdio MCP server for `monkeymux mcp` ---
 
 type orchestratorMcpTool struct {
-	Name        string         `json:"name"`
-	Title       string         `json:"title"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string          `json:"name"`
+	Title       string          `json:"title"`
+	Description string          `json:"description"`
+	InputSchema map[string]any  `json:"inputSchema"`
+	Annotations map[string]bool `json:"annotations,omitempty"`
 }
 
 type orchestratorToolOutcome struct {
@@ -1461,8 +1462,9 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "list_workspaces",
-		Title: "List MonkeyMux workspaces",
+		Name:        "list_workspaces",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "List MonkeyMux workspaces",
 		Description: "List all running MonkeyMux workspaces on this machine with their window counts, " +
 			"attached clients, active window, and which workspace is current.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
@@ -1575,16 +1577,18 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "list_available_agents",
-		Title: "List available coding agents",
+		Name:        "list_available_agents",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "List available coding agents",
 		Description: "List every coding agent MonkeyMux supports, whether its terminal CLI and native ACP " +
 			"provider are installed on PATH on this machine, its permission flags, whether terminal " +
 			"launches auto-inject orchestrator MCP tools, and whether session discovery/resume is supported.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{}),
 	},
 	{
-		Name:  "list_recent_sessions",
-		Title: "List recent agent sessions",
+		Name:        "list_recent_sessions",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "List recent agent sessions",
 		Description: "Discover recent coding agent sessions stored on this machine (Claude, Copilot, Codex, " +
 			"OpenCode, Antigravity, Cursor Agent, Muse, and Pi) so you can resume one with `create_window`.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
@@ -1605,8 +1609,9 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "list_windows",
-		Title: "List windows and agent progress",
+		Name:        "list_windows",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "List windows and agent progress",
 		Description: "List all windows in a MonkeyMux workspace with live progress status (working, " +
 			"blocked on permission/input/auth, done, error, idle, or exited), agent identity, live ACP " +
 			"model/mode/subagents and pending approval details, working directory, notifications, and " +
@@ -1860,8 +1865,9 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "read_window",
-		Title: "Read window output and status",
+		Name:        "read_window",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "Read window output and status",
 		Description: "Read a window's current plain-text terminal screen and scrollback (or a native " +
 			"ACP window's live bridge status, recent transcript, pending permission/input prompt details, " +
 			"available models/modes/config options, and active subagents). Returns a `cursor` that you " +
@@ -1986,8 +1992,9 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "wait_for_windows",
-		Title: "Wait for windows to reach a state",
+		Name:        "wait_for_windows",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "Wait for windows to reach a state",
 		Description: "Monitor one or more windows and return as soon as ANY (default) or ALL of them " +
 			"finish working, become idle, block on a permission/question prompt, match a regex pattern, " +
 			"produce new output/status changes, or close.",

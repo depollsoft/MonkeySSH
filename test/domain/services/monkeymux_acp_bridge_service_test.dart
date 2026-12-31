@@ -3292,6 +3292,7 @@ touch "$HOME/installed"
                     ..._metadata(),
                     'openSessionIds': ['parent', '', 'x' * 257, 12],
                     'recoveryPending': true,
+                    'recoveryMode': 'auto',
                     'providerId': 'any-agent',
                     'provider': 'Any agent',
                     'sessionTitle': 'Fix UI Alignment And Reconnect State',
@@ -3318,6 +3319,8 @@ touch "$HOME/installed"
     expect(bridges[0].sessionTitle, 'Fix UI Alignment And Reconnect State');
     expect(bridges[0].openSessionIds, {'parent'});
     expect(bridges[0].recoveryPending, isTrue);
+    expect(bridges[0].recoveryMode, 'auto');
+    expect(bridges[1].recoveryMode, isNull);
     expect(bridges[0].reportsSession('parent'), isTrue);
     expect(bridges[0].reportsSession('session-1'), isTrue);
     expect(bridges[0].reportsSession('unrelated'), isFalse);

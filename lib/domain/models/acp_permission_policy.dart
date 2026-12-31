@@ -150,7 +150,13 @@ abstract final class AcpPermissionPolicyEvaluator {
   static final _uriSchemePattern = RegExp('^[A-Za-z][A-Za-z0-9+.-]*:');
   static final _windowsDrivePathPattern = RegExp(r'^[A-Za-z]:[\\/]');
 
-  static const _rawInputPathKeys = <String>['path', 'filePath', 'file_path'];
+  // Antigravity uses a capital P. Check it even when locations also exist.
+  static const _rawInputPathKeys = <String>[
+    'path',
+    'Path',
+    'filePath',
+    'file_path',
+  ];
   static const _v2SinglePathOperations = <String>{
     'add',
     'delete',
@@ -212,8 +218,8 @@ abstract final class AcpPermissionPolicyEvaluator {
   ///   `operation`, missing `oldPath`/`path` on `move`, missing `path` on
   ///   `add`/`delete`/`modify`/`copy`, or a patch-only diff without a checkable
   ///   path
-  /// - `rawInput` carries a non-nullish `path`/`filePath`/`file_path` that is
-  ///   not a checkable string
+  /// - `rawInput` carries a non-nullish `path`/`Path`/`filePath`/`file_path` that is
+  ///   not a checkable string, or the aliases disagree
   /// - total distinct paths exceed [kAcpMaxChangedPaths] (256)
   static List<String>? extractChangedPaths(
     AcpToolCallUpdate toolCall, {
@@ -265,12 +271,17 @@ abstract final class AcpPermissionPolicyEvaluator {
     // 3. rawInput path keys
     final rawInput = toolCall.rawInput;
     if (rawInput is Map) {
+      String? rawPath;
       for (final key in _rawInputPathKeys) {
         if (!rawInput.containsKey(key)) continue;
         final value = rawInput[key];
         if (value == null) continue;
-        if (!addPath(value)) return null;
+        if (value is! String || (rawPath != null && value != rawPath)) {
+          return null;
+        }
+        rawPath = value;
       }
+      if (rawPath != null && !addPath(rawPath)) return null;
     }
 
     return List<String>.unmodifiable(result);
