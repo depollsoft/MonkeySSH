@@ -285,8 +285,8 @@ func TestAttachKeepsImagesAFrameHasNoRoomFor(t *testing.T) {
 
 // TestAttachKeepsImagesTheRedrawPushesOutOfTheFrame covers images that were on
 // the screen as the client came. The redraw takes image 1 off, but keeps its
-// data to place it again later, and adds one that leaves a frame no room for
-// all of them.
+// data to place it again later, and adds or replaces one, which leaves a frame
+// no room for all of them.
 func TestAttachKeepsImagesTheRedrawPushesOutOfTheFrame(t *testing.T) {
 	const size = 64 << 10
 	placed := func(id, bytes int) string {
@@ -297,13 +297,24 @@ func TestAttachKeepsImagesTheRedrawPushesOutOfTheFrame(t *testing.T) {
 	for id := 3; id <= last; id++ {
 		stream += placed(id, 8)
 	}
+	first := strings.Repeat("A", size)
+	second := strings.Repeat("B", 2*size)
+	replaced := "\x1b_Ga=t,i=1,q=2,f=32,s=1,v=1;" + second + "\x1b\\"
+	for id := 3; id <= last+1; id++ {
+		replaced += placed(id, 8)
+	}
 	for name, test := range map[string]struct {
 		redraw string
-		want   int
+		// data is that of image 1 in the end, "" when it has none.
+		data string
 	}{
-		"an update":         {"\x1b_Ga=d,d=i,i=1,q=2\x1b\\" + placed(last+1, size), 1},
-		"a large redraw":    {"\x1b_Ga=d,d=i,i=1,q=2\x1b\\" + placed(last+1, 2*foregroundRedrawBufferLimitBytes), 1},
-		"its data is freed": {"\x1b_Ga=d,d=I,i=1,q=2\x1b\\" + placed(last+1, size), 0},
+		"an update":         {"\x1b_Ga=d,d=i,i=1,q=2\x1b\\" + placed(last+1, size), first},
+		"a large redraw":    {"\x1b_Ga=d,d=i,i=1,q=2\x1b\\" + placed(last+1, 2*foregroundRedrawBufferLimitBytes), first},
+		"its data is freed": {"\x1b_Ga=d,d=I,i=1,q=2\x1b\\" + placed(last+1, size), ""},
+		"it is replaced": {
+			"\x1b_Ga=d,d=i,i=1,q=2\x1b\\" + replaced + strings.Repeat("\x1b[Hready", foregroundRedrawPauseHardLimitBytes/8),
+			second,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server, window, conn := attachDuringRedraw(t, stream)
@@ -311,12 +322,15 @@ func TestAttachKeepsImagesTheRedrawPushesOutOfTheFrame(t *testing.T) {
 			resumeHeldRedraw(t, server, window)
 			for id := 1; id <= last+1; id++ {
 				want := 1
-				if id == 1 {
-					want = test.want
+				if id == 1 && test.data == "" {
+					want = 0
 				}
 				if sent := imageSends(conn.String(), id); sent != want {
 					t.Errorf("image %d was sent %d times, want %d", id, sent, want)
 				}
+			}
+			if test.data != "" && !strings.Contains(conn.String(), ";"+test.data+"\x1b\\") {
+				t.Error("image 1 was not sent as it is now")
 			}
 		})
 	}
@@ -347,11 +361,14 @@ func TestRedrawWithoutImages(t *testing.T) {
 	}{
 		{"one" + remove + "two" + place + "three", "one" + remove + "twothree", true},
 		{"one" + sent + "\x1b_Gm=0;/w==\x1b\\two", "onetwo", true},
+		{"one" + sent + "\x1b_Gm=0,q=02;/w==\x1b\\two", "onetwo", true},
 		{redraw: "one" + sent},
 		{redraw: "one" + sent + place},
 		{redraw: "\x1b_Gm=0;/w==\x1b\\one"},
 		{redraw: "one\x1b_Ga=p,i=1"},
 		{redraw: "one\x1b_Ga=T,C=1,q=2;/w==\x1b\\"},
+		{redraw: "one\x1b_Ga=p,i=1,C=1,q=00\x1b\\"},
+		{redraw: "one" + sent + "\x1b_Gm=0,q=00;/w==\x1b\\"},
 		{redraw: "one\x1b_Ga=p,I=7,C=1,q=2\x1b\\"},
 		{redraw: "one\x1b_Ga=p,i=1,p=2,P=1,Q=1,C=1,q=2\x1b\\"},
 		{redraw: "one\x1b_Ga=p,i=2,C=1,q=2\x1b\\"},
