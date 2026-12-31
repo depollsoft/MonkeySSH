@@ -643,6 +643,10 @@ func classifyOrchestratorWindowWithMeta(
 				if acpInfo.ActiveChildren > 0 && acpInfo.InFlightTurn == 0 {
 					info.StatusDetail = "subagents"
 				}
+			case slices.Contains(acpInfo.WaitingSessionRefs,
+				acpPushSessionIDRef(firstNonEmptyString(w.nativeChatSessionID(), acpInfo.SessionID))):
+				info.Status = "working"
+				info.StatusDetail = "queued"
 			default:
 				info.Status = "idle"
 			}
@@ -3111,6 +3115,12 @@ func (c *orchestratorClient) injectTerminalPrompt(
 	return usePaste, nil
 }
 
+// nativeChatSessionID names the chat that a native window shows, which need not
+// be the one its bridge would pick. It is empty until the window has a chat.
+func (w windowSnapshot) nativeChatSessionID() string {
+	return firstNonEmptyString(w.NativeAcpSessionID, w.AgentSessionID)
+}
+
 func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
 		Workspace      string `json:"workspace"`
@@ -3145,7 +3155,7 @@ func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.Ra
 	}
 
 	if resolved.NativeAcpBridgeID != "" {
-		acpResp, err := acpBridgePrompt(ctx, resolved.NativeAcpBridgeID, resolved.AgentSessionID, args.Text, waitSeconds)
+		acpResp, err := acpBridgePrompt(ctx, resolved.NativeAcpBridgeID, resolved.nativeChatSessionID(), args.Text, waitSeconds)
 		if err != nil {
 			return orchestratorErrorOutcome("failed to prompt native ACP window %s: %v", resolved.ID, err)
 		}
@@ -3234,7 +3244,7 @@ func (c *orchestratorClient) toolSendKeys(ctx context.Context, rawArgs json.RawM
 		if !wantsCancel {
 			return orchestratorErrorOutcome("window %s is a native ACP chat; use send_prompt for text or send_keys with \"Ctrl+C\"/\"Escape\" to cancel a turn", resolved.ID)
 		}
-		cancelResp, err := acpBridgeCancel(ctx, resolved.NativeAcpBridgeID, resolved.AgentSessionID)
+		cancelResp, err := acpBridgeCancel(ctx, resolved.NativeAcpBridgeID, resolved.nativeChatSessionID())
 		if err != nil {
 			return orchestratorErrorOutcome("failed to cancel native ACP window %s: %v", resolved.ID, err)
 		}
@@ -3325,7 +3335,7 @@ func (c *orchestratorClient) toolBroadcastPrompt(ctx context.Context, rawArgs js
 			d := delivery{WindowID: w.ID, Name: w.Name, Kind: "terminal"}
 			if w.NativeAcpBridgeID != "" {
 				d.Kind = "native_acp"
-				if _, err := acpBridgePrompt(ctx, w.NativeAcpBridgeID, w.AgentSessionID, args.Text, 0); err != nil {
+				if _, err := acpBridgePrompt(ctx, w.NativeAcpBridgeID, w.nativeChatSessionID(), args.Text, 0); err != nil {
 					d.Error = err.Error()
 				} else {
 					d.OK = true

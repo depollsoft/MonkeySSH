@@ -238,6 +238,9 @@ type acpBridgeInfo struct {
 	// chat is not kept busy by another on the same bridge. It is null when
 	// there are too many to list, and from a bridge that predates it.
 	InFlightSessionRefs []string `json:"inFlightSessionRefs"`
+	// WaitingSessionRefs names, in the same way, the sessions that have a
+	// prompt of another agent waiting to be sent.
+	WaitingSessionRefs []string `json:"waitingPromptSessionRefs,omitempty"`
 	// WorkingSessionRefs names in the same way the sessions whose prompt the
 	// agent or its subagents work on. It leaves out a prompt that has ended but
 	// is not answered yet, which an ACP v2 agent may do late.
@@ -540,6 +543,7 @@ type acpBridge struct {
 	hostWaiters                   map[string]chan acpEnvelope
 	hostTurns                     map[string]*acpHostTurn
 	hostPromptLocks               map[string]chan struct{}
+	waitingPrompts                map[string]int // session ID to prompts of other agents
 	hostAutoApprove               bool
 	hostAutoApproveBySession      map[string]bool
 	hostPermissionPolicy          string
@@ -5281,6 +5285,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		ActiveChildren:   b.activeSubagentCountLocked(now),
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
+		WaitingSessionRefs:  b.waitingSessionRefsLocked(),
 		WorkingSessionRefs:  b.push.workingSessionRefsLocked(),
 
 		PermissionRequests: b.push.permissionRequests,
@@ -5337,6 +5342,9 @@ func (b *acpBridge) busyReasonLocked(now time.Time) string {
 		if queue != nil && len(queue.prompts) > 0 {
 			return "native ACP chat has queued messages waiting to send"
 		}
+	}
+	if len(b.waitingPrompts) > 0 {
+		return "native ACP chat has messages of other agents waiting to send"
 	}
 	pending := b.push.pendingAttentionLocked(b.pendingRequests)
 	if pending.permission > 0 || pending.input > 0 {

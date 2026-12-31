@@ -1371,7 +1371,10 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 	dispatchCtx, cancelDispatch := context.WithCancel(context.Background())
 	turnCtx, cancelTurn := context.WithCancel(context.Background())
 	done := make(chan promptOutcome, 1)
+	// Until the turn is counted as in flight.
+	sent := b.countWaitingPrompt(sessionID)
 	go func() {
+		defer sent()
 		defer cancelDispatch()
 		defer cancelTurn()
 		go func() {
@@ -1388,6 +1391,7 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 			return !peerCancelled.Load() && accessErr == nil
 		}
 		res, err := b.hostPromptWithDispatchContext(dispatchCtx, turnCtx, sessionID, req.Text, beforeSend, func() {
+			sent()
 			if dispatchedFlag.CompareAndSwap(false, true) {
 				close(dispatched)
 			}

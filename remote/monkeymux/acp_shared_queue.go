@@ -518,10 +518,7 @@ func (b *acpBridge) awaitQueuedPrompt(session string) (*acpQueuedPrompt, *acpHos
 			first.heldBy = ""
 			b.queueChangedLocked(session)
 		}
-		quiet := false
-		for _, client := range b.clients {
-			quiet = quiet || !client.sharedQueue
-		}
+		quiet := b.clientKeepsQueueLocked()
 		switch {
 		case first.heldBy != "" || b.hostTurns[session] != nil ||
 			b.queueSessionBusyLocked(session):

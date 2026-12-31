@@ -534,7 +534,10 @@ one. It is `null` when more than 64 sessions are busy, and absent from older
 bridges; a client then falls back to the count. `workingSessionRefs` lists in
 the same way the sessions whose prompt the agent or its subagents work on.
 Unlike the other two it leaves out a prompt that has ended but whose request the
-agent has not answered yet.
+agent has not answered yet. `waitingPromptSessionRefs` lists in the same way the
+sessions with a prompt that tools such as `send_prompt` handed over and that
+waits to be sent: behind a running turn, or behind the user's own queued prompt,
+which goes first. The tools report such a chat as `working`.
 Explicit `stop` terminates the provider process tree. Bridges persist until
 explicitly stopped, like MonkeyMux terminal windows. `gc` performs deliberate
 idle cleanup and removes stale socket artifacts. ACP children use ordinary
