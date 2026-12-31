@@ -523,6 +523,41 @@ rewind without starting over:
   that started before the page. The answer is `stale` when the bridge does not
   have the place that the rewind went back to.
 
+A bridge whose hello advertises `held_load` can keep the replay of a load on
+the host. The client asks for that with `"holdReplay":BYTES` beside `data` in
+the input frame that has the `session/load`, and says up to which size it still
+wants all of the replay. Until the provider answers, the client is sent only
+`{"type":"hold","held":BYTES}`, every 2 seconds that the replay goes on:
+
+- If the replay stayed within the limit, a `hold` frame with
+  `"state":"short"` comes next, then the replay and the answer as without
+  `holdReplay`. The same goes, without a wait for the answer, for a replay that
+  pauses for 250 ms before it passes the limit, or has not passed it 1.5
+  seconds after its first message (`slow`). What the provider sends from then on
+  comes as it does.
+- If it did not, the answer comes alone, with no `sequence` and with the size
+  of the replay as `held`. The client then attaches again with the `lastAck` it
+  has and `"replayMode":"held"`. If the hello says `"replayMode":"pending"`, it
+  gets the end of the conversation, as a new client does. Otherwise the end
+  would leave out something that came since, and the client gets all that came
+  after `lastAck`, with the replay and the answer. That is also the case when
+  it stays away for more than 2 minutes.
+- The bridge sends all of the replay as soon as the end of the conversation
+  would not make up for it: another request or other output comes in between
+  (`request`, `other_output`), the load fails (`failed`), or the bridge's
+  record of the conversation lacks a part (`left_out`). It also does so when
+  the replays held at the same time by all bridges of the server take more than
+  48 MB (`memory`). Each bridge holds up to 40 MB. If it has to send a longer
+  replay after all, it closes the connection. The client then resumes, and is
+  told what is missing by an `overflow`, as after any lost connection.
+
+Notifications that are not part of the conversation wait on the host, up to
+256 KB, and come with the next attach. So does the answer to an `auth/status` or
+`quota/status` that the same client sent, before the load or since: neither
+keeps a replay from being held, and the client attaches again without waiting
+for the answer. If that is an error, the client is sent all of the replay. Loads
+of other clients are not affected.
+
 The replay buffer is memory-only. Bridge metadata exposed by `list` and
 `status` contains bounded provider/session IDs, working directory, state,
 counts, timing, and a command hash so clients can rediscover native windows; it
@@ -531,7 +566,10 @@ never contains the command, stderr, prompts, responses, or other ACP payload.
 lists the sessions it counts a request or a turn for, each as the hex SHA-256
 of its ID, so a client showing one chat can tell whether that chat is the busy
 one. It is `null` when more than 64 sessions are busy, and absent from older
-bridges; a client then falls back to the count.
+bridges; a client then falls back to the count. `workingSessionRefs` lists in
+the same way the sessions whose prompt the agent or its subagents work on.
+Unlike the other two it leaves out a prompt that has ended but whose request the
+agent has not answered yet.
 Explicit `stop` terminates the provider process tree. Bridges persist until
 explicitly stopped, like MonkeyMux terminal windows. `gc` performs deliberate
 idle cleanup and removes stale socket artifacts. ACP children use ordinary
@@ -759,6 +797,15 @@ Tools exposed by `monkeymux mcp`:
   and native ACP windows (in-flight turns, active subagents with names/states,
   current model/mode/config options, and pending permission/elicitation prompt
   details), plus optional output previews.
+- `report_task_status` to share the assignment's status in the caller's own
+  window. `list_windows` returns it as `taskStatus` alongside live `status`.
+  Use `in_progress` while doing the work, `watching` while monitoring checks,
+  review or a merge, and `needs_input` when the user must act. A finished
+  turn alone never settles a conversation. As your last tool call, use
+  `{"status":"settled","complete":true,"merged":true,"no_follow_up":true}`
+  only after verifying the entire assignment is done, the merge has landed
+  and nobody needs to act. The agent makes these assertions. MonkeyMux
+  does not contact the Git host to verify them.
 - `create_window` to open a terminal window (`kind: "terminal"`, default) or
   initialized native ACP window (`kind: "acp"`), in the background by default,
   with optional `yolo`, `resume_session` / `continue_last`, `model`, `mode`,
@@ -792,6 +839,33 @@ Tools exposed by `monkeymux mcp`:
   canonical HTTPS URL or normalized remote path, persist across helper upgrades
   and terminal/native chat conversions, clear on ACP session switches, and
   surface in `list_windows` and MonkeySSH's top floating pills and sheet.
+
+When workspace controls are on, MonkeyMux asks agents in new native chats
+and wrapped terminal windows to report task changes automatically. No
+`.agents/monkeymux.md` file is needed. The instruction follows the same
+delivery paths as custom instructions and respects
+`MONKEYMUX_CUSTOM_INSTRUCTIONS=0`. Existing instructions and tool
+permissions still apply. Agents decide whether to call the tool.
+
+Copilot CLI can ask before reporting. To allow just this call for a
+trusted launch, pass `--allow-tool=monkeymux(report_task_status)` as one
+agent argument (quote it in a shell). MonkeyMux never adds this permission.
+
+The regular window list shows every open window in workspace order.
+Task reports change the badges without moving the rows. Use the inbox
+icon to turn on **Inbox view** for this device. It folds background work
+into **Working** and completed conversations into **Settled**, newest
+first. A request, error or new input brings a conversation back into
+view. Reading a chat leaves it settled. Arrange always shows the full
+window list.
+
+MonkeyMux checks hourly for windows settled for at least 72 hours. It
+closes eligible windows through the normal close path, leaving the agent's
+saved history alone. It skips visible terminals, busy chats and native
+chats with an attached or expected client. A terminal must still have
+a quiet, resumable agent in the original process group. A new native
+prompt, queued message, steering input, terminal typing or mouse click
+clears the report. A replacement agent starts with no report.
 
 MCP results identify workspaces with `workspace`, `workspaces`,
 `currentWorkspace` and `workspaceCreated`. The `sessionId` field and the

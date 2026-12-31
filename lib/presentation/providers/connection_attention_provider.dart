@@ -1095,7 +1095,7 @@ final class AcpSessionsDigest {
     required int? hostId,
   }) => AcpSessionsDigest([
     for (final session in sessions)
-      if (session.key.hostId == hostId && session.isOpenMuxWindow)
+      if (session.key.hostId == hostId && session.isMuxWindowCandidate)
         (
           coreFields(session),
           AcpActivitySnapshot.fromSession(session),
@@ -1154,6 +1154,7 @@ final class _WorkspaceAttention {
     this.blocked = const <TmuxWindow>[],
     this.working = 0,
     this.nativeBridges = const <(String, String)>{},
+    this.taskRequests = const [],
   });
 
   static const unconfirmed = _WorkspaceAttention();
@@ -1162,6 +1163,9 @@ final class _WorkspaceAttention {
   final List<TmuxWindow> blocked;
   final int working;
   final Set<(String, String)> nativeBridges;
+  // One entry per window, independent of title changes. A terminal without
+  // a bridge contributes one request unless OSC 7501 already counts it.
+  final List<(String?, String?, String?)> taskRequests;
 
   @override
   bool operator ==(Object other) =>
@@ -1170,6 +1174,7 @@ final class _WorkspaceAttention {
           confirmed == other.confirmed &&
           working == other.working &&
           listEquals(blocked, other.blocked) &&
+          listEquals(taskRequests, other.taskRequests) &&
           setEquals(nativeBridges, other.nativeBridges);
 
   @override
@@ -1177,6 +1182,7 @@ final class _WorkspaceAttention {
     confirmed,
     working,
     Object.hashAll(blocked),
+    Object.hashAll(taskRequests),
     Object.hashAllUnordered(nativeBridges),
   );
 }
@@ -1206,6 +1212,18 @@ final _workspaceAttention = StreamProvider.autoDispose
                 if (!window.isNativeAcp &&
                     window.programStatus?.state == TerminalProgramState.blocked)
                   window,
+            ],
+            taskRequests: [
+              for (final window in windows)
+                if (window.taskStatus == MuxTaskStatus.needsInput &&
+                    (window.isNativeAcp ||
+                        window.programStatus?.state !=
+                            TerminalProgramState.blocked))
+                  (
+                    window.nativeAcpBridgeId,
+                    window.nativeAcpProviderId,
+                    window.nativeAcpSessionId,
+                  ),
             ],
             nativeBridges: {
               for (final window in windows)
@@ -1591,6 +1609,89 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
     ],
   ], unavailable: unavailable.values);
 });
+
+/// Why agents wait in the workspaces open on [connectionIds], one reason for
+/// each window or chat, most urgent first.
+///
+/// Watching this starts [connectionBridgeMetadataProvider] polling.
+List<AttentionReason> watchWaitingWindows(
+  WidgetRef ref,
+  Iterable<int> connectionIds, {
+  bool includeTaskRequests = false,
+}) {
+  final ids = connectionIds.toSet();
+  final sessions = ref.read(activeSessionsProvider.notifier);
+  (int, String, String)? workspaceOf(int? id, String? name) {
+    final connection = id == null ? null : sessions.getActiveConnection(id);
+    final workspace = name?.trim() ?? '';
+    return connection == null || workspace.isEmpty
+        ? null
+        : (connection.hostId, connection.endpointKey, workspace);
+  }
+
+  // The list credits a workspace to its newest attachment, which can belong
+  // to another project, so match the workspace instead of the connection.
+  final secondary = ref.watch(secondaryMuxAttachmentsProvider);
+  final workspaces = <(int, String, String), (SshSession, String)>{};
+  for (final id in ids) {
+    final state = ref.watch(activeSessionsProvider.select((s) => s[id]));
+    if (state != SshConnectionState.connected) continue;
+    final session = sessions.getSession(id);
+    if (session == null || session.isClosing) continue;
+    final (backend, name, _) = ref.watch(_terminalSource(session));
+    final workspace = workspaceOf(id, name);
+    if (backend != RemoteMuxBackend.monkeyMux || workspace == null) continue;
+    if (!secondary.contains(id) || !workspaces.containsKey(workspace)) {
+      workspaces[workspace] = (session, name!);
+    }
+  }
+  final chats = <(int, String, String)>{};
+  final requests = <(int, String?, String?, String?)>[];
+  for (final source in workspaces.values) {
+    final snapshot = ref.watch(_workspaceAttention(source)).asData?.value;
+    if (snapshot == null) continue;
+    final host = source.$1.hostId;
+    for (final (bridge, provider) in snapshot.nativeBridges) {
+      chats.add((host, bridge, provider));
+    }
+    if (includeTaskRequests) {
+      for (final (bridge, provider, session) in snapshot.taskRequests) {
+        requests.add((host, bridge, provider, session));
+      }
+    }
+  }
+  final reasons = <Object, AttentionReason>{};
+  for (final item in ref.watch(waitingOnYouProvider).items) {
+    final (Object row, isHere) = switch (item) {
+      WaitingTerminal(:final target) => (
+        target,
+        target.tmuxSessionName == null
+            ? ids.contains(target.connectionId)
+            : workspaces.containsKey(
+                workspaceOf(target.connectionId, target.tmuxSessionName),
+              ),
+      ),
+      WaitingOnYouItem(:final key) => (
+        key,
+        chats.contains((key.hostId, key.bridgeId, key.providerId)),
+      ),
+    };
+    if (isHere) reasons.putIfAbsent(row, () => item.reason);
+  }
+  // Prefer a specific permission or question on this conversation over
+  // a second count for the agent's own needs_input report.
+  final waiting = <(int, String, String, String?)>{
+    for (final key in reasons.keys.whereType<AcpSessionKey>()) ...[
+      (key.hostId, key.bridgeId, key.providerId, key.acpSessionId),
+      (key.hostId, key.bridgeId, key.providerId, null),
+    ],
+  };
+  return [
+    ...reasons.values,
+    for (final request in requests)
+      if (!waiting.contains(request)) AttentionReason.input,
+  ];
+}
 
 /// Resolves where Open should land for [item].
 ///

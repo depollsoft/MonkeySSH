@@ -18,6 +18,7 @@ import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
+import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/terminal_chat_bridge.dart';
 import '../../domain/models/terminal_progress.dart';
@@ -46,6 +47,7 @@ import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
 import 'keyboard_list_navigation.dart';
 import 'linked_artifacts_sheet.dart';
+import 'mux_inbox.dart';
 import 'mux_window_label.dart';
 import 'mux_window_layout_controls.dart';
 import 'panel_header.dart';
@@ -1229,7 +1231,8 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
               (state.asData?.value ?? manager.state).sessions
                   .where(
                     (session) =>
-                        session.key.hostId == hostId && session.isOpenMuxWindow,
+                        session.key.hostId == hostId &&
+                        session.isMuxWindowCandidate,
                   )
                   .toList(growable: false),
             ),
@@ -1705,6 +1708,13 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
           : acpSessionsInWorkspace(sessions, windows),
       selectedChat: widget.activeNativeAcpSessionKey,
       liveOrphansOnly: true,
+      bridges: watchInboxBridges(
+        context,
+        ref,
+        widget.session.hostId,
+        windows,
+        sessions,
+      ),
     );
 
     final theme = Theme.of(context);
@@ -1715,6 +1725,17 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       _tmuxNavigatorMaxHeightCap,
     );
 
+    final groups = _projection.groupWindows(
+      windows,
+      inboxView:
+          widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
+          ref.watch(muxInboxViewProvider),
+      arranging: _arranging,
+      selectedChat: widget.activeNativeAcpSessionKey,
+      opening: widget.openingNativeChat,
+      windowRow: _buildWindowTile,
+      sessionRow: _buildNativeAcpSessionTile,
+    );
     final showArrangeAction =
         !_isLoadingWindows && (_arranging || _canArrangeWindows);
     final showShortcutButton =
@@ -1746,6 +1767,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                   PanelHeader(
                     title: 'windows',
                     actions: [
+                      if (showShortcutButton) const MuxInboxButton(),
                       if (showShortcutButton)
                         MergeSemantics(
                           child: Semantics(
@@ -1839,7 +1861,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                               ),
                             ...buildMuxServerWindowSlivers(
                               theme: theme,
-                              windows: windows,
+                              windows: groups.windows,
                               arranging: _arranging,
                               rowBuilder: _buildWindowTile,
                               onReorderStart:
@@ -1864,8 +1886,13 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                               RemoteMuxBackend.monkeyMux)
                             SliverToBoxAdapter(
                               key: const ValueKey('mux-navigator-native-rows'),
-                              child: _buildNativeAcpSessionSection(theme),
+                              child: _buildNativeAcpSessionSection(
+                                theme,
+                                groups.sessions,
+                              ),
                             ),
+                          if (!_isLoadingWindows && _error == null)
+                            ...groups.sections,
                           SliverToBoxAdapter(
                             key: const ValueKey('mux-navigator-footer'),
                             child: buildMuxWindowFooter(
@@ -1918,8 +1945,10 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     );
   }
 
-  Widget _buildNativeAcpSessionSection(ThemeData theme) {
-    final entries = _projection.orphanSessions;
+  Widget _buildNativeAcpSessionSection(
+    ThemeData theme,
+    List<AcpSessionState> entries,
+  ) {
     if (entries.isEmpty) {
       return const SizedBox.shrink();
     }
@@ -2045,6 +2074,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     final presentation = MuxWindowPresentation.window(
       window,
       session: nativeSession,
+      bridge: _projection.bridges[window.nativeAcpBridgeId],
       folder: _projection.folderLabels[nativeSession?.key],
       isActive: isActive,
       showProgress: widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux,
@@ -2563,8 +2593,10 @@ class MuxWindowProjection {
     List<AcpSessionState> sessions, {
     AcpSessionKey? selectedChat,
     bool liveOrphansOnly = false,
+    this.bridges = const {},
   }) : sessionsByBridge = acpWindowSessionsByBridge(
          sessions,
+         windows: windows,
          selectedChat: selectedChat,
        ) {
     final serverBridges = <String>{};
@@ -2586,6 +2618,7 @@ class MuxWindowProjection {
         sessions
             .where(
               (session) =>
+                  session.isOpenMuxWindow &&
                   !serverBridges.contains(session.key.bridgeId) &&
                   (!liveOrphansOnly || session.isLive),
             )
@@ -2602,6 +2635,61 @@ class MuxWindowProjection {
         if (nativeIndices.containsKey(session.key))
           (session, windowTitles[session.key]),
     ]);
+  }
+
+  /// Host turn and request counts for windows without a live local chat.
+  final Map<String, MonkeyMuxAcpBridgeMetadata> bridges;
+
+  /// Only filter after binding native sessions to their server windows.
+  /// Otherwise a folded chat can reappear as an unbound session.
+  ({
+    List<TmuxWindow> windows,
+    List<AcpSessionState> sessions,
+    List<Widget> sections,
+  })
+  groupWindows(
+    List<TmuxWindow> windows, {
+    required bool inboxView,
+    required bool arranging,
+    required AcpSessionKey? selectedChat,
+    required OpeningNativeChat? opening,
+    required Widget Function(TmuxWindow) windowRow,
+    required Widget Function(AcpSessionState) sessionRow,
+  }) {
+    if (arranging || !inboxView) {
+      return (
+        windows: windows,
+        sessions: orphanSessions,
+        sections: const <Widget>[],
+      );
+    }
+    final inbox = MuxInbox<Widget Function()>(enabled: inboxView);
+    final visible = [
+      for (final w in windows)
+        if (inbox.keep(
+          () => windowRow(w),
+          window: w,
+          session: sessionForWindow(w),
+          bridge: bridges[w.nativeAcpBridgeId],
+          selected: isMuxWindowSelectedHere(w, selectedChat, opening: opening),
+        ))
+          w,
+    ];
+    final sessions = [
+      for (final session in orphanSessions)
+        if (inbox.keep(
+          () => sessionRow(session),
+          session: session,
+          bridge: bridges[session.key.bridgeId],
+          selected: session.key == selectedChat,
+        ))
+          session,
+    ];
+    return (
+      windows: visible,
+      sessions: sessions,
+      sections: inbox.sections((build) => build(), slivers: true),
+    );
   }
 
   /// Carry the conversation the user saw even if sibling sessions reorder
@@ -2739,6 +2827,7 @@ class MuxWindowPresentation {
     TmuxWindow this.window, {
     required this.isActive,
     this.session,
+    this.bridge,
     this.folder,
     bool showProgress = true,
     String? displayTitle,
@@ -2771,6 +2860,7 @@ class MuxWindowPresentation {
     AcpSessionState this.session, {
     required this.index,
     required this.isActive,
+    this.bridge,
     this.folder,
     this.linkedArtifacts = const <WindowLinkedArtifact>[],
   }) : window = null,
@@ -2783,6 +2873,9 @@ class MuxWindowPresentation {
 
   /// Tracked native session, when available.
   final AcpSessionState? session;
+
+  /// Host state for a native window without a live local session.
+  final MonkeyMuxAcpBridgeMetadata? bridge;
 
   /// Displayed window number.
   final int index;
@@ -3002,6 +3095,9 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     if (position == null) {
       unawaited(HapticFeedback.mediumImpact());
     }
+    // While the menu is open, the host can give this row's ID to another
+    // window. These act on the window that the menu was opened for.
+    final MuxWindowRow(:onOpenLinkedArtifacts, :onTogglePin, :onClose) = widget;
     final action = await showMuxWindowContextMenu(
       context: menuContext,
       globalPosition: position,
@@ -3032,9 +3128,9 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     if (!mounted || action == null) return;
     switch (action) {
       case MuxWindowContextAction.linkedArtifacts:
-        widget.onOpenLinkedArtifacts?.call();
+        onOpenLinkedArtifacts?.call();
       case MuxWindowContextAction.togglePin:
-        widget.onTogglePin?.call();
+        onTogglePin?.call();
       case MuxWindowContextAction.arrange:
         widget.onEnterArrange?.call();
       case MuxWindowContextAction.openInNativeChat:
@@ -3042,7 +3138,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       case MuxWindowContextAction.dropToTerminal:
         widget.onDropToTerminal?.call();
       case MuxWindowContextAction.close:
-        widget.onClose();
+        onClose();
     }
   }
 
@@ -3139,7 +3235,10 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
                     widget.promoteEligibility.showAction ||
                     widget.demoteEligibility.showAction)));
 
-    final status = widget.connectionStatus ?? _windowStatus(p);
+    final status =
+        widget.connectionStatus ??
+        muxTaskBadge(context, p.window, p.session, bridge: p.bridge) ??
+        _windowStatus(p);
     // Only the controls change in Arrange. The number, title, status and
     // progress keep their original columns, including at large text sizes.
     final showPin = widget.arranging && !orphan;

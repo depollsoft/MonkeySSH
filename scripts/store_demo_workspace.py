@@ -307,16 +307,28 @@ class DemoChats:
                     raise
 
     def _open(self, chat: AgentChat) -> None:
+        # New windows inherit the launcher's default permission mode. Set
+        # auto on the live session before asking it to edit the demo project.
+        defer_prompt = chat.mode == 'auto' or chat.helper is not None
         with MonkeyMuxTools(self._executable, self._env) as tools:
             for attempt in range(4):
                 created = tools.call(
                     'create_window', workspace=self._workspace, kind='acp',
                     agent=chat.agent, name=chat.name, cwd=str(self._directory),
-                    mode=chat.mode, model=chat.model, orchestrator_mcp=False,
-                    prompt=None if chat.helper else chat.prompt,
+                    mode=None if defer_prompt else chat.mode, model=chat.model,
+                    orchestrator_mcp=False, prompt=None if defer_prompt else chat.prompt,
                 )
-                if chat.helper:
-                    self._start_with_helper(tools, chat, created['window'])
+                if defer_prompt:
+                    target = created['window']
+                    if chat.helper:
+                        self._configure_helper(chat, target)
+                    tools.call(
+                        'configure_window', workspace=self._workspace, window=target['id'],
+                        mode=chat.mode, model=chat.model,
+                    )
+                    tools.call(
+                        'send_prompt', workspace=self._workspace, window=target['id'], text=chat.prompt,
+                    )
                 window = self._wait_for(tools, chat)
                 problem = self._problem(tools, chat, window)
                 if problem is None:
@@ -327,8 +339,8 @@ class DemoChats:
                 # Now and then the agent wants to run the tests again first.
                 tools.call('close_window', workspace=self._workspace, window=window['id'])
 
-    def _start_with_helper(self, tools: MonkeyMuxTools, chat: AgentChat, window: dict) -> None:
-        """Asks an agent that can hand work to the chat's helper.
+    def _configure_helper(self, chat: AgentChat, window: dict) -> None:
+        """Starts a session that can hand work to the chat's helper.
 
         MonkeySSH gives chats those tools on a host with Agent handoff on. An
         agent gets its tools with a session, so this starts another one in place
@@ -351,13 +363,6 @@ class DemoChats:
                     'args': ['store-capture'], 'env': [],
                 }],
             })
-        tools.call(
-            'configure_window', workspace=self._workspace, window=window['id'],
-            mode=chat.mode, model=chat.model,
-        )
-        tools.call(
-            'send_prompt', workspace=self._workspace, window=window['id'], text=chat.prompt,
-        )
 
     def _problem(self, tools: MonkeyMuxTools, chat: AgentChat, window: dict) -> str | None:
         """Why a chat that stopped is not what the capture needs."""

@@ -295,6 +295,7 @@ class AcpSessionManager {
     Duration savedChatDelay = const Duration(seconds: 3),
     Duration catchUpStep = const Duration(seconds: 2),
     int maxDetachedTimelineBytes = defaultMaxDetachedTimelineBytes,
+    int heldReplayBytes = defaultHeldReplayBytes,
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
        _windowOrigin = windowOrigin,
@@ -322,6 +323,7 @@ class AcpSessionManager {
        _savedChatDelay = savedChatDelay,
        _catchUpStep = catchUpStep,
        _maxDetachedTimelineBytes = maxDetachedTimelineBytes,
+       _heldReplayBytes = heldReplayBytes,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
 
   /// Default frame-aligned coalescing window for routine streaming message
@@ -331,6 +333,11 @@ class AcpSessionManager {
   /// Default global cross-session memory budget (48 MiB) for timelines kept by
   /// detached/offscreen session controllers.
   static const defaultMaxDetachedTimelineBytes = 48 * 1024 * 1024;
+
+  /// How long a replay may be before the bridge keeps it on the host when a
+  /// chat opens on a fresh agent. 0 has every replay sent in full. From this
+  /// size on, the end alone was there sooner on every connection measured.
+  static const defaultHeldReplayBytes = 2 * 1024 * 1024;
 
   final AcpBridgeConnector _connector;
   final AcpWindowOrigin? Function(int connectionId)? _windowOrigin;
@@ -399,6 +406,7 @@ class AcpSessionManager {
   /// How long the bridge may send nothing before a history load that its chat
   /// detached from is given up.
   final Duration _abandonedLoadQuietLimit;
+  final int _heldReplayBytes;
   final Duration _authStatusRefreshWait;
   final Duration _handoffRetryBaseDelay;
   final Duration _streamCoalesceInterval;
@@ -987,6 +995,7 @@ class AcpSessionManager {
         onSessionPublished: onSessionPublished,
         reservation: reservation,
         hadConfirmedHistory: true,
+        opensSavedChat: true,
       );
     } on Object catch (error) {
       _diagnostics.error(
@@ -1177,6 +1186,7 @@ class AcpSessionManager {
             pendingHandoffContext: pendingHandoffContext,
             onSessionPublished: onSessionPublished,
             reservation: _reserveSlot(),
+            opensSavedChat: true,
           ),
         );
       },
@@ -1962,6 +1972,7 @@ class AcpSessionManager {
             workspace: reconnectWorkspace,
             onSessionPublished: onSessionPublished,
             reservation: reservation,
+            opensSavedChat: tracked == null,
             pendingHandoffContext:
                 prior?.state.pendingHandoffContext ??
                 tracked?.state.pendingHandoffContext,
@@ -5519,6 +5530,7 @@ class AcpSessionManager {
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     bool publishProvisional = false,
+    bool opensSavedChat = false,
     AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
     try {
@@ -5541,6 +5553,7 @@ class AcpSessionManager {
         fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
         hadConfirmedHistory: hadConfirmedHistory,
         publishProvisional: publishProvisional,
+        opensSavedChat: opensSavedChat,
         pendingHandoffContext: pendingHandoffContext,
       );
     } finally {
@@ -5567,6 +5580,7 @@ class AcpSessionManager {
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     bool publishProvisional = false,
+    bool opensSavedChat = false,
     AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
     final startedAt = _clock();
@@ -5693,6 +5707,7 @@ class AcpSessionManager {
           sessionId != null && fallbackToFreshSessionOnMissing,
       hadConfirmedHistory: sessionId != null && hadConfirmedHistory,
       publishProvisional: publishProvisional,
+      opensSavedChat: opensSavedChat,
       pendingHandoffContext: pendingHandoffContext,
     );
   }
@@ -5777,6 +5792,7 @@ class AcpSessionManager {
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     bool publishProvisional = false,
+    bool opensSavedChat = false,
     AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
     final bridgeKey = AcpBridgeKey(
@@ -5841,6 +5857,7 @@ class AcpSessionManager {
       unarchiveBeforeEstablish: unarchiveFirst,
       fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
       hadConfirmedHistory: inheritedConfirmedHistory,
+      opensSavedChat: opensSavedChat,
       detachedTurnPollInterval: _detachedTurnPollInterval,
       openedByUser: selectOnSuccess && cancelled == null,
       initialPendingHandoffContext: pendingHandoffContext,
@@ -7623,9 +7640,17 @@ class _BridgeAttachment {
       _session.supportsPrivateAuthUrlPolling;
   bool get isTransportConnected => _session.isTransportConnected;
   int get lastDeliveredSequence => _session.lastDeliveredSequence;
+
+  /// See [AcpBridgeSession.holdNextLoad].
+  void holdNextLoad(String sessionId, {required int limitBytes}) =>
+      _session.holdNextLoad(sessionId, limitBytes: limitBytes);
   bool reconnectNow({bool resetAttempts = false}) =>
       _session.reconnectNow(resetAttempts: resetAttempts);
-  Future<void> waitForReplay() => _session.waitForReplay();
+  Future<void> waitForReplay() async {
+    await _session.waitForReplay();
+    _capabilityService?.takeOverWaitingRequests();
+  }
+
   Completer<void>? _readingStatus;
 
   Future<MonkeyMuxAcpBridgeMetadata> readStatus({bool fresh = false}) async {
@@ -9056,6 +9081,7 @@ class _SessionController {
     bool unarchiveBeforeEstablish = false,
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
+    bool opensSavedChat = false,
     this.openedByUser = true,
     AcpPendingHandoffContext? initialPendingHandoffContext,
   }) : _manager = manager,
@@ -9075,6 +9101,7 @@ class _SessionController {
        _unarchiveBeforeEstablish = unarchiveBeforeEstablish,
        _fallbackToFreshSessionOnMissing = fallbackToFreshSessionOnMissing,
        _hadConfirmedHistory = hadConfirmedHistory,
+       _opensSavedChat = opensSavedChat,
        _detachedTurnPollInterval = detachedTurnPollInterval,
        _initialPendingHandoffContext = initialPendingHandoffContext,
        _lastViewedAt = clock();
@@ -9488,6 +9515,10 @@ class _SessionController {
         modeState: _state.modeState,
       );
   bool _freshBridge;
+
+  /// Whether this opens a saved chat that the device showed nothing of, so
+  /// that nobody has a place in it.
+  final bool _opensSavedChat;
   bool _unarchiveBeforeEstablish;
   bool _fallbackToFreshSessionOnMissing;
   final bool _hadConfirmedHistory;
@@ -13234,6 +13265,14 @@ class _SessionController {
     );
   }
 
+  /// Whether a load may bring only the end of a long conversation. That takes
+  /// a new attach, and on a fresh bridge no other chat uses the connection.
+  bool get _mayLeaveReplay =>
+      _manager._heldReplayBytes > 0 &&
+      _opensSavedChat &&
+      _freshBridge &&
+      _promptQueue.isEmpty;
+
   Future<AcpSessionSetupResult?> _runHistoryLoad(
     String sessionId,
     AcpSessionWorkspaceSetup workspace,
@@ -13251,6 +13290,7 @@ class _SessionController {
     AcpHistoryLoad? historyLoad;
     final replayedTail = _loadReplayedTail..clear();
     var historyLost = false;
+    var mayLeaveReplay = false;
     // The worker's timeline arrives before any output after the load. A
     // worker that died took the replay with it, and the transport has
     // failed: the load fails too, however the agent answered it.
@@ -13333,6 +13373,13 @@ class _SessionController {
       _deferredLoadLabelFields =
           <String, ({bool needsTitle, bool needsDescription})>{};
       _checkSetupAuthorization(cancelled);
+      mayLeaveReplay = _mayLeaveReplay;
+      if (mayLeaveReplay) {
+        attachment.holdNextLoad(
+          sessionId,
+          limitBytes: _manager._heldReplayBytes,
+        );
+      }
       final loading = attachment.client.loadSession(
         sessionId: sessionId,
         cwd: _cwd,
@@ -13586,10 +13633,11 @@ class _SessionController {
           // One that lost a part of a long conversation is not repeated
           // unless the user asks again.
           final incomplete =
+              (mayLeaveReplay && attachment.leftEarlierMessages(sessionId)) ||
               _loadMissedOutput &&
-              (_isLongConversation ||
-                  approximateTimelineBytes(replayed.snapshot()) >=
-                      _longConversationBytes);
+                  (_isLongConversation ||
+                      approximateTimelineBytes(replayed.snapshot()) >=
+                          _longConversationBytes);
           _state = _state.copyWith(
             earlierMessages: incomplete
                 ? AcpEarlierMessages.onHost

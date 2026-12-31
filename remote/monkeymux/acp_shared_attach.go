@@ -497,6 +497,7 @@ func (b *acpBridge) promotePrimaryLocked(now time.Time) {
 func (b *acpBridge) removeClientLocked(client *acpBridgeClient, now time.Time, keepPlace bool) {
 	b.rememberAcceptedInputsLocked(client)
 	delete(b.clients, client.id)
+	client.dropHoldLocked()
 	if b.writerClientID == client.id {
 		b.writerClientID = ""
 	}
@@ -916,6 +917,12 @@ func (b *acpBridge) inFlightSessionRefsLocked() []string {
 	for session := range b.push.activeTurns {
 		sessions[session] = struct{}{}
 	}
+	return acpStatusSessionRefs(sessions)
+}
+
+// acpStatusSessionRefs names sessions for a status, or nothing when they are
+// too many to list.
+func acpStatusSessionRefs(sessions map[string]struct{}) []string {
 	if len(sessions) > acpInFlightSessionRefsMax {
 		return nil
 	}

@@ -80,6 +80,7 @@ final class AcpBridgeSession {
     int Function(String sessionId)? replayedBytes,
     MonkeyMuxAcpBridgeMetadata? Function()? handshakeMetadata,
     int Function()? lastDeliveredSequence,
+    void Function(String sessionId, {required int limitBytes})? holdNextLoad,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     AcpInputDelivery Function(String sessionId, Object requestId)?
     promptDeliveryByRequestId,
@@ -111,6 +112,7 @@ final class AcpBridgeSession {
        _replayedBytes = replayedBytes,
        _handshakeMetadata = handshakeMetadata,
        _lastDeliveredSequence = lastDeliveredSequence,
+       _holdNextLoad = holdNextLoad,
        _promptDelivery = promptDelivery,
        _promptDeliveryByRequestId = promptDeliveryByRequestId,
        _waitForReplay = waitForReplay,
@@ -145,6 +147,8 @@ final class AcpBridgeSession {
   final int Function(String sessionId)? _replayedBytes;
   final MonkeyMuxAcpBridgeMetadata? Function()? _handshakeMetadata;
   final int Function()? _lastDeliveredSequence;
+  final void Function(String sessionId, {required int limitBytes})?
+  _holdNextLoad;
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
   final AcpInputDelivery Function(String sessionId, Object requestId)?
   _promptDeliveryByRequestId;
@@ -248,6 +252,13 @@ final class AcpBridgeSession {
 
   /// Latest bridge output sequence delivered by this logical attachment.
   int get lastDeliveredSequence => _lastDeliveredSequence?.call() ?? 0;
+
+  /// Asks the bridge to keep the replay on the host if the next load of
+  /// [sessionId] brings more than [limitBytes]. The load then brings the end
+  /// of the conversation, as a new attach would, and [leftEarlierMessages]
+  /// says whether there is more. Only while no other chat uses this session.
+  void holdNextLoad(String sessionId, {required int limitBytes}) =>
+      _holdNextLoad?.call(sessionId, limitBytes: limitBytes);
 
   /// Whether fresh transport attach established a remote high-water baseline
   /// instead of downloading historical bridge output.
@@ -976,6 +987,7 @@ final class MonkeyMuxAcpBridgeConnector
       replayedBytes: transport.replayedBytes,
       handshakeMetadata: () => transport.handshakeMetadata,
       lastDeliveredSequence: () => transport.lastDeliveredSequence,
+      holdNextLoad: transport.holdNextLoad,
       promptDelivery: transport.promptDelivery,
       promptDeliveryByRequestId: (sessionId, requestId) =>
           transport.promptDelivery(sessionId, requestId: requestId),

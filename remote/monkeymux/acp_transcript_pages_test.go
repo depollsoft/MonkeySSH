@@ -207,10 +207,16 @@ func TestAcpHistoryPagesBackToTheFirstMessage(t *testing.T) {
 	if !index.Complete || len(index.Prompts) != 120 || index.Prompts[7].Text != "prompt 7" {
 		t.Fatalf("complete = %v, %d prompts", index.Complete, len(index.Prompts))
 	}
+	assertHistorySaid(t, append(attach.saidBefore(t, index), said...), want)
+}
+
+// saidBefore pages back from the anchor of index to the first message.
+func (a historyTestAttach) saidBefore(t *testing.T, index acpHistoryReply) (said []string) {
+	t.Helper()
 	before := index.AnchorStart
 	for pages := 0; ; pages++ {
-		page := attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &before})
-		if page.Stale || page.To != before || len(page.Frames) == 0 || pages > 120 {
+		page := a.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &before})
+		if page.Stale || page.To != before || len(page.Frames) == 0 || pages > len(index.Prompts) {
 			t.Fatalf("page %d: stale = %v, %d to %d, %d frames", pages, page.Stale, page.From, page.To, len(page.Frames))
 		}
 		got := historyTestSaid(t, page.Frames)
@@ -220,10 +226,9 @@ func TestAcpHistoryPagesBackToTheFirstMessage(t *testing.T) {
 		said = append(got, said...)
 		before = page.From
 		if page.First {
-			break
+			return said
 		}
 	}
-	assertHistorySaid(t, said, want)
 }
 
 func TestAcpHistoryPagesForwardFromAnyPrompt(t *testing.T) {

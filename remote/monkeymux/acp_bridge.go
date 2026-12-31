@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -51,11 +52,17 @@ const (
 	// drains the retained replay, which it reads from the bridge's own event
 	// slice rather than a copy.
 	acpClientLiveQueueCapacity = 1024 + 4
+	// Detach a client that has exhausted its byte budget, however few
+	// frames it has queued. See queueCost for a single large history update.
+	// It resumes from its last ACK, so stay well below what replay retains.
+	acpClientLiveQueueMaxBytes = 16 * 1024 * 1024
 	// While a history load runs, the provider's output is read only as fast as
-	// the clients take it: past this many queued frames the reader waits. The
-	// rest of the queue is for frames that do not come from the provider.
-	acpLoadQueueHighWater = acpClientLiveQueueCapacity / 2
-	// A client that takes nothing from its full queue for this long, for
+	// the clients take it: past this many queued frames, or before a frame that
+	// would bring the queue past this many bytes, the reader waits. The rest of
+	// the queue is for frames that do not come from the provider.
+	acpLoadQueueHighWater      = acpClientLiveQueueCapacity / 2
+	acpLoadQueueHighWaterBytes = acpClientLiveQueueMaxBytes / 2
+	// A client that takes nothing of its full queue for this long, for
 	// instance because it still reads a long replay, is detached rather than
 	// waited for. Well below the time other devices give a request.
 	acpLoadClientStall = 10 * time.Second
@@ -138,6 +145,7 @@ type acpWireMessage struct {
 	Bridge            *acpBridgeInfo  `json:"bridge,omitempty"`
 	Bridges           []acpBridgeInfo `json:"bridges,omitempty"`
 	childAnnouncement bool            // marks a replay copy after its latest workspace snapshot is sent
+	loadUpdate        bool            // history update in a live send queue only
 	HistoricalChild   bool            `json:"historicalChild,omitempty"`
 	ProviderState     string          `json:"providerState,omitempty"`
 	ReplayMode        string          `json:"replayMode,omitempty"`
@@ -167,6 +175,13 @@ type acpWireMessage struct {
 	// sharing the chat that has nothing to do with the event; see
 	// acp_shared_attach.go.
 	Passive bool `json:"passive,omitempty"`
+	// HoldReplay asks, with a load in an input frame, that the bridge keep a
+	// replay longer than this many bytes on the host. Held is how much of it
+	// the bridge has kept so far, in a "hold" frame, or in the load's answer.
+	// See acp_held_load.go.
+	HoldReplay int               `json:"holdReplay,omitempty"`
+	Held       int               `json:"held,omitempty"`
+	backlog    *acpClientBacklog // sent in place of this queued frame
 	// Sessions lists the sessions a sharing client has open, in its hello
 	// and in each "sessions" frame it sends when that changes.
 	Sessions []string `json:"sessions,omitempty"`
@@ -197,6 +212,9 @@ type acpWireMessage struct {
 // acpBridgeInfo contains only bounded bridge/session metadata. It excludes the
 // launch command, stderr, prompts, responses, and all other ACP payloads.
 type acpBridgeInfo struct {
+	TaskTracked bool   `json:"taskTracked,omitempty"`
+	TaskInput   uint64 `json:"taskInput,omitempty"`
+
 	// DrainingExit keeps a new watcher or an expiring hold from retiring the
 	// window early without hiding the provider's actual state from clients.
 	DrainingExit bool   `json:"drainingExit,omitempty"`
@@ -228,6 +246,10 @@ type acpBridgeInfo struct {
 	// chat is not kept busy by another on the same bridge. It is null when
 	// there are too many to list, and from a bridge that predates it.
 	InFlightSessionRefs []string `json:"inFlightSessionRefs"`
+	// WorkingSessionRefs names in the same way the sessions whose prompt the
+	// agent or its subagents work on. It leaves out a prompt that has ended but
+	// is not answered yet, which an ACP v2 agent may do late.
+	WorkingSessionRefs []string `json:"workingSessionRefs"`
 	// Writer is the client holding the input lease, when one is attached.
 	Writer *acpWriterInfo `json:"writer,omitempty"`
 	// Push notification signals; see acp_bridge_push.go.
@@ -290,9 +312,16 @@ type acpBridgeClient struct {
 	done     chan struct{}
 	doneOnce sync.Once
 	// room is signalled when a frame leaves send; see waitForLoadClients.
-	// lastTaken is when that last happened, in Unix nanoseconds.
+	// lastTaken is when that last happened, or when the client last took a
+	// part of such a frame, in Unix nanoseconds.
 	room      chan struct{}
 	lastTaken atomic.Int64
+	// sendsQueue is the writer's own: it is through with the replay and sends
+	// what is in send.
+	sendsQueue bool
+	// queuedBytes is the sum of queueCost for frames in send and those
+	// being put there. See tryEnqueueAcpClient.
+	queuedBytes atomic.Int64
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
 	// events snapshotted at attach, of which those after replayAfter are
@@ -325,6 +354,14 @@ type acpBridgeClient struct {
 	lastSeen       time.Time
 	acceptedInputs uint64
 	ackedSequence  uint64
+	// hold is the load whose replay stays on the host, and holdLimit what the
+	// client asked for with the request being read; see acp_held_load.go.
+	// backlogs counts what the writer has yet to send of released holds, and
+	// writerDone is set once it has stopped. All guarded by the bridge's mu.
+	hold       *acpLoadHold
+	holdLimit  int
+	backlogs   int
+	writerDone bool
 	// inputRefused is set once the provider failed to take an input frame
 	// from this connection. Later frames are refused, so acceptedInputs
 	// stays the exact prefix of frames the provider took.
@@ -340,6 +377,23 @@ func (c *acpBridgeClient) cancel() {
 		close(c.done)
 		_ = c.conn.Close()
 	})
+}
+
+// A history update can fill its half of the queue in one frame (up to
+// acpMaxFrameBytes). Leave the other half for requests and the load reply.
+// waitForLoadClients waits for this update to drain before sending another.
+func (m *acpWireMessage) queueCost() int64 {
+	size := int64(len(m.Data))
+	if m.loadUpdate {
+		return min(size, acpLoadQueueHighWaterBytes)
+	}
+	return size
+}
+
+// noteTaken records that the writer took message from send.
+func (c *acpBridgeClient) noteTaken(message acpWireMessage) {
+	c.queuedBytes.Add(-message.queueCost())
+	c.noteRoom()
 }
 
 func (c *acpBridgeClient) noteRoom() {
@@ -446,6 +500,7 @@ type acpBridge struct {
 	cancelledRequests      map[string]struct{}
 	cancelledOrder         []string
 	inFlightTurns          map[string]struct{}
+	accountQuestions       map[string]string // auth/status or quota/status request ID to the identity of the client that asked
 	inFlightSessions       map[string]string // request ID to the session it names
 	inFlightPromptSessions map[string]string // session/prompt request ID to session ID
 	inFlightSteers         map[string]string // _session/steering request ID to session ID
@@ -456,6 +511,10 @@ type acpBridge struct {
 	loadingSessions        map[string]string // request ID to session/load root
 	loadClientStall        time.Duration     // acpLoadClientStall unless set
 	transcript             acpTranscriptState
+	asides                 map[string]*acpAside // by client identity, see acp_held_load.go
+	holdQuiet              time.Duration        // acpHoldQuiet unless set
+	asideLife              time.Duration        // acpAsideLife unless set
+	heldReplays            *atomic.Int64        // acpHeldReplays unless set
 	spillClosed            bool
 	sessionSetupRequests   map[string]string
 	openSessions           map[string]struct{}
@@ -568,6 +627,8 @@ type acpBridge struct {
 	boolOptionReports           map[acpSessionOptionID]acpBoolOptionReport
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
+	taskTracked                 bool
+	taskInput                   uint64
 	customInstructions          *acpCustomInstructionsBridgeState
 	onSessionChange             func(sessionID string)
 	beginStopOnce               sync.Once
@@ -896,6 +957,10 @@ type acpBridgeCommandError struct {
 func (e *acpBridgeCommandError) Error() string { return e.message }
 
 func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
+	return requestIdleStop(id, sessionID, nil)
+}
+
+func requestIdleStop(id string, sessionID string, taskInput *uint64) error {
 	conn, err := dialAcpBridge(id)
 	if err != nil {
 		return err
@@ -904,12 +969,17 @@ func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
 	if err := conn.SetDeadline(time.Now().Add(acpRequestTimeout)); err != nil {
 		return err
 	}
-	if err := writeAcpWireFrame(conn, acpWireMessage{
+	msg := acpWireMessage{
 		Version:   acpBridgeProtocolVersion,
 		Type:      "command",
 		Command:   "stop-if-idle",
 		SessionID: strings.TrimSpace(sessionID),
-	}); err != nil {
+	}
+	if taskInput != nil {
+		// Older bridges must refuse rather than ignore the extra condition.
+		msg.Command, msg.Sequence = "stop-settled", *taskInput
+	}
+	if err := writeAcpWireFrame(conn, msg); err != nil {
 		return err
 	}
 	reply, err := readAcpWireFrame(bufio.NewReader(conn))
@@ -1726,7 +1796,9 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 // Only session/update frames wait. A request or a response the bridge has read
 // goes out at once, into the part of the queue kept free for it. A client that
 // takes nothing for acpLoadClientStall is detached, and resumes from its last
-// ACK. Outside a load the agent never waits for a client.
+// ACK. A device that already shows the conversation gets only the number of such
+// an update, see loadOwnerLocked, so the update's size doesn't count for it.
+// Outside a load the agent never waits for a client.
 func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 	stall := b.loadClientStall
 	if stall <= 0 {
@@ -1734,12 +1806,28 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 	}
 	started := time.Now()
 	checked := false
+	var update struct {
+		Method string `json:"method"`
+		Params struct {
+			SessionID string `json:"sessionId"`
+			Update    struct {
+				Kind string `json:"sessionUpdate"`
+			} `json:"update"`
+		} `json:"params"`
+	}
 	for {
 		var behind *acpBridgeClient
 		b.mu.Lock()
 		if len(b.loadingSessions) > 0 {
+			var route acpEventRoute
+			if checked && update.Params.Update.Kind != "state_update" {
+				route.only = b.loadOwnerLocked(update.Params.SessionID)
+			}
 			for _, client := range b.clients {
-				if len(client.send) >= acpLoadQueueHighWater {
+				queued := client.queuedBytes.Load()
+				if len(client.send) >= acpLoadQueueHighWater ||
+					queued > 0 && queued+int64(len(frame)) > acpLoadQueueHighWaterBytes &&
+						!b.passiveForLocked(client, route, "") {
 					behind = client
 					break
 				}
@@ -1750,13 +1838,13 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 			return
 		}
 		if !checked {
-			var update struct {
-				Method string `json:"method"`
-			}
-			if json.Unmarshal(frame, &update) != nil || update.Method != "session/update" {
+			_ = json.Unmarshal(frame, &update)
+			if update.Method != "session/update" {
 				return
 			}
+			// Look again, now that it is known whom the update goes to.
 			checked = true
+			continue
 		}
 		// Every client's time runs from the start of this wait, so that
 		// several stalled ones hold the agent no longer than one.
@@ -1764,13 +1852,18 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 		if taken := time.Unix(0, behind.lastTaken.Load()); taken.After(since) {
 			since = taken
 		}
-		timer := time.NewTimer(time.Until(since.Add(stall)))
+		left := time.Until(since.Add(stall))
+		if left <= 0 {
+			b.detachClient(behind.id)
+			continue
+		}
+		timer := time.NewTimer(left)
 		select {
 		case <-behind.room:
 		case <-behind.done:
 		case <-behind.displaced:
 		case <-timer.C:
-			b.detachClient(behind.id)
+			// Look again: it may have taken a part of a large frame.
 		}
 		timer.Stop()
 	}
@@ -1844,6 +1937,7 @@ func (b *acpBridge) waitForProvider() {
 	b.cancelledRequests = nil
 	b.cancelledOrder = nil
 	b.inFlightTurns = map[string]struct{}{}
+	b.accountQuestions = nil
 	b.inFlightSessions = nil
 	b.inFlightPromptSessions = nil
 	b.inFlightSteers = nil
@@ -2689,6 +2783,13 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		}
 	}
 	b.inFlightTurns[id] = struct{}{}
+	delete(b.accountQuestions, id)
+	if client := b.clients[clientID]; client != nil && isAcpAccountQuestion(envelope.method) {
+		if b.accountQuestions == nil {
+			b.accountQuestions = make(map[string]string)
+		}
+		b.accountQuestions[id] = client.identity()
+	}
 	if session := acpSessionID(envelope.Params); session != "" {
 		if b.inFlightSessions == nil {
 			b.inFlightSessions = make(map[string]string)
@@ -2760,12 +2861,14 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		}
 	}
 	if envelope.method == acpPromptMethod || envelope.method == acpSteeringMethod {
+		b.resumeTaskLocked()
 		// The device that sent it must not miss the reply for another's
 		// load.
 		b.shareLoadsLocked(acpSessionID(envelope.Params))
 	}
 	if replayingLoad || envelope.method == "session/new" {
 		b.startTranscriptLoadLocked(id, envelope.method, envelope.Params)
+		b.holdLoadLocked(b.clients[clientID], id)
 	}
 	if acpEndsSession(envelope.method) {
 		b.noteSessionEndRequestedLocked(id, acpSessionID(envelope.Params))
@@ -2786,6 +2889,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 func (b *acpBridge) untrackClientRequest(id string) {
 	b.mu.Lock()
 	delete(b.inFlightTurns, id)
+	delete(b.accountQuestions, id)
 	delete(b.inFlightSessions, id)
 	delete(b.inFlightPromptSessions, id)
 	delete(b.inFlightSteers, id)
@@ -3459,6 +3563,7 @@ func (b *acpBridge) publishRouted(
 		// A subagent asks in its parent's chat, which is the chat a client
 		// shows and the one a notification is about.
 		if request, waits := b.push.attention[pendingID]; waits {
+			b.resumeTaskLocked()
 			if session := acpSessionID(envelope.Params); b.childSessionLocked(session) {
 				request.sessionRef = acpPushSessionIDRef(b.rootSessionIDLocked(session))
 				b.push.attention[pendingID] = request
@@ -3533,11 +3638,13 @@ func (b *acpBridge) publishRouted(
 	var onSessionChange func(string)
 	var changedSessionID string
 	privateClientID, isPrivateResponse := "", false
+	accountOf := b.accountQuestions[providerResponseID]
 	if providerResponseID != "" {
 		if hostWaiter = b.hostWaiters[providerResponseID]; hostWaiter != nil {
 			delete(b.hostWaiters, providerResponseID)
 		}
 		delete(b.inFlightTurns, providerResponseID)
+		delete(b.accountQuestions, providerResponseID)
 		delete(b.inFlightSessions, providerResponseID)
 		delete(b.inFlightPromptSessions, providerResponseID)
 		delete(b.inFlightSteers, providerResponseID)
@@ -3596,6 +3703,7 @@ func (b *acpBridge) publishRouted(
 						b.recordStoppingSessionLocked(effectiveSessionID)
 					}
 					if effectiveSessionID != b.sessionID {
+						b.resumeTaskLocked()
 						onSessionChange = b.onSessionChange
 						changedSessionID = effectiveSessionID
 					}
@@ -3769,13 +3877,22 @@ func (b *acpBridge) publishRouted(
 	if b.beforePublishVisible != nil {
 		b.beforePublishVisible(message)
 	}
+	message.loadUpdate = len(b.loadingSessions) > 0 && envelope.method == "session/update"
 	detached := make([]*acpBridgeClient, 0)
+	published := acpPublished{
+		kept:       transcriptKind != "" || child != nil,
+		said:       acpKindSays(transcriptKind),
+		responseID: providerResponseID,
+		failed:     len(envelope.Error) > 0,
+		accountOf:  accountOf,
+	}
+	b.putAsideLocked(message, route, published)
 	for _, client := range b.clients {
 		frame := message
 		if b.passiveForLocked(client, route, pendingID) {
 			frame = passiveAcpFrame(message)
 		}
-		if !tryEnqueueAcpClient(client, frame) ||
+		if !b.sendEventLocked(client, frame, route, published) ||
 			(hasBgSnapshot && client.backgroundWork && !tryEnqueueAcpClient(client, bgSnapshotFrame)) ||
 			(hasSessionSetup && client.sessionSetup && !tryEnqueueAcpClient(client, sessionSetupFrame)) {
 			detached = append(detached, client)
@@ -3840,20 +3957,28 @@ func (b *acpBridge) publishRouted(
 	return true
 }
 
+// tryEnqueueAcpClient queues message for the client's writer. It reports false,
+// with nothing queued, when the client is gone or too far behind. The size of
+// one frame never counts against it: only what already waits does.
 func tryEnqueueAcpClient(client *acpBridgeClient, message acpWireMessage) bool {
 	select {
 	case <-client.done:
 		return false
 	default:
 	}
-	select {
-	case <-client.done:
-		return false
-	case client.send <- message:
-		return true
-	default:
-		return false
+	// Counted first: the writer may take the frame, and take its bytes off
+	// again, before the send below has returned.
+	size := message.queueCost()
+	if client.queuedBytes.Add(size)-size < acpClientLiveQueueMaxBytes {
+		select {
+		case <-client.done:
+		case client.send <- message:
+			return true
+		default:
+		}
 	}
+	client.queuedBytes.Add(-size)
+	return false
 }
 
 func (b *acpBridge) failProviderProtocol() {
@@ -4070,8 +4195,12 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		})
 		_ = conn.Close()
 		b.stop()
+	case "task-context":
+		b.handleTaskContext(conn, message)
+	case "stop-settled":
+		b.handleIdleStop(conn, message.SessionID, &message.Sequence)
 	case "stop-if-idle":
-		b.handleStopIfIdleCommand(conn, message.SessionID)
+		b.handleIdleStop(conn, message.SessionID, nil)
 	default:
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
@@ -4250,6 +4379,9 @@ func (b *acpBridge) handleAttach(
 		replayIncomplete,
 		replayContainsClientRequest(replay),
 	)
+	if hello.ReplayMode == acpReplayModeHeld && b.bringsHeldEndLocked(client, hello.LastAck, replayIncomplete) {
+		replayMode = "pending"
+	}
 	pendingOnly := replayMode == "pending"
 	takesTranscript := pendingOnly && slices.Contains(hello.Capabilities, "transcript_tail")
 	primed := []acpWireMessage{{
@@ -4313,6 +4445,7 @@ func (b *acpBridge) handleAttach(
 		if b.state == "running" && client.sessionSetup {
 			primed = b.appendPrimedSessionSetupsLocked(primed)
 		}
+		primed = append(primed, b.primedAsideLocked(client, takesTranscript)...)
 		// Preserve unresolved provider requests independently of the tail budget.
 		for _, event := range replay {
 			if event.pendingID == "" || event.message.Type != "output" {
@@ -4347,6 +4480,7 @@ func (b *acpBridge) handleAttach(
 			EarlierSessions: earlierSessions,
 		})
 	} else {
+		b.primedAsideLocked(client, false)
 		if replayIncomplete {
 			primed = append(primed, acpWireMessage{
 				Version:      acpBridgeProtocolVersion,
@@ -4478,6 +4612,7 @@ func (b *acpBridge) handleAttach(
 				b.refuseClientRequest(client, envelope.ID, err)
 				continue
 			}
+			b.beginClientRequest(client, envelope, message.HoldReplay)
 			broadcastAnswer := b.observeSharedInput(client, envelope)
 			if err := b.forwardInputFromClient(clientID, message.Data, envelope); err != nil {
 				b.withdrawPeerPrompt(client, envelope)
@@ -4571,16 +4706,11 @@ func (b *acpBridge) forwardInputInternal(
 		return nil
 	}
 	if isAcpSessionSetupMethod(envelope.method) {
-		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
-			b.injectOrchestratorMcpServerForRequest(
-				b.rewriteHandoffMcpServers(data, requestID),
-				envelope.method,
-				requestID,
-			),
-			envelope.method,
-			requestID,
+		setup, addedOrchestrator := b.injectOrchestratorMcpServerForRequest(
+			b.rewriteHandoffMcpServers(data, requestID), envelope.method, requestID,
 		)
-		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID)
+		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(setup, envelope.method, requestID)
+		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID, addedOrchestrator)
 		if b.claudeLaunch.chromeEnabled() {
 			providerData = withClaudeChrome(providerData)
 		}
@@ -4711,62 +4841,48 @@ func replayHasGap(replay []acpReplayEvent, after uint64, highWater uint64) bool 
 	return expected != highWater+1
 }
 
-// acpDeadlineWriter applies a per-chunk write deadline to each socket write
-// and clears it once the write returns, so a stalled peer cannot block a
-// bridge writer goroutine indefinitely while an idle connection has no active
-// deadline.
+// acpDeadlineWriter gives up once its peer stalls for timeout, so it cannot
+// block a bridge writer goroutine indefinitely; see writeWhileTaken. The
+// deadline is cleared once a write returns: an idle connection has none.
 type acpDeadlineWriter struct {
 	conn    net.Conn
 	timeout time.Duration
+	// client, when set, is told when a part of its queue got through.
+	client *acpBridgeClient
 }
 
 func (w acpDeadlineWriter) Write(p []byte) (int, error) {
 	total := 0
-	for len(p) > 0 {
-		chunk := p
-		if len(chunk) > attachWriteChunkBytes {
-			chunk = p[:attachWriteChunkBytes]
+	var err error
+	for total < len(p) && err == nil {
+		var written int
+		written, err = writeWhileTaken(w.conn, p[total:min(total+attachWriteChunkBytes, len(p))], w.timeout)
+		total += written
+		if written > 0 && w.client != nil && w.client.sendsQueue {
+			w.client.lastTaken.Store(time.Now().UnixNano())
 		}
-		if w.timeout > 0 {
-			_ = w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
-		}
-		n, err := w.conn.Write(chunk)
-		total += n
-		if err != nil {
-			if w.timeout > 0 {
-				_ = w.conn.SetWriteDeadline(time.Time{})
-			}
-			return total, err
-		}
-		if n <= 0 {
-			if w.timeout > 0 {
-				_ = w.conn.SetWriteDeadline(time.Time{})
-			}
-			return total, io.ErrUnexpectedEOF
-		}
-		p = p[n:]
 	}
-	if w.timeout > 0 {
-		_ = w.conn.SetWriteDeadline(time.Time{})
-	}
-	return total, nil
+	_ = w.conn.SetWriteDeadline(time.Time{})
+	return total, err
 }
 
 func (b *acpBridge) clientWriteTimeoutDuration() time.Duration {
 	if b.clientWriteTimeout > 0 {
 		return b.clientWriteTimeout
 	}
-	return socketTimeout
+	return clientStallTimeout
 }
 
 func (b *acpBridge) writeClient(client *acpBridgeClient) {
 	bw := bufio.NewWriterSize(
-		acpDeadlineWriter{conn: client.conn, timeout: b.clientWriteTimeoutDuration()},
+		acpDeadlineWriter{conn: client.conn, timeout: b.clientWriteTimeoutDuration(), client: client},
 		32*1024,
 	)
+	defer b.endClientWriter(client)
 	if !b.writeClientReplay(client, bw) {
 		return
 	}
+	client.sendsQueue = true
 	for {
 		// Prefer cancellation when both it and a queued message are ready. This
 		// avoids retaining a writer goroutine for a disconnected idle client.
@@ -4787,15 +4903,20 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 			writeLeaseNotice(client)
 			return
 		case message = <-client.send:
-			client.noteRoom()
+			client.noteTaken(message)
 		}
-		if err := writeAcpWireFrame(bw, message); err != nil {
+		if message.backlog != nil {
+			if !b.writeBacklog(client, bw, message.backlog) {
+				return
+			}
+		} else if err := writeAcpWireFrame(bw, message); err != nil {
 			b.detachClient(client.id)
 			return
 		}
 		// Coalesce immediately available streaming frames for non-lease clients;
 		// lease-aware writers flush per frame so a takeover immediately preempts
-		// queued frames instead of delivering frames already buffered in bw.
+		// queued frames instead of delivering frames already buffered in bw. The
+		// others get no backlog: only a shared view's load is held.
 		displaced := false
 		if !client.leaseAware {
 			for bw.Buffered() < 32*1024 {
@@ -4815,7 +4936,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 				case <-client.displaced:
 					displaced = true
 				case next := <-client.send:
-					client.noteRoom()
+					client.noteTaken(next)
 					if err := writeAcpWireFrame(bw, next); err != nil {
 						b.detachClient(client.id)
 						return
@@ -5037,6 +5158,7 @@ func (b *acpBridge) recordAck(clientID string, sequence uint64) {
 		b.lastActivity = time.Now()
 		if sequence > client.ackedSequence {
 			client.ackedSequence = sequence
+			loadHeld := b.dropAsideLocked(client)
 			if d := b.exitDrain; d != nil && d.sequence != 0 && sequence >= d.sequence {
 				select {
 				case d.wake <- struct{}{}:
@@ -5044,6 +5166,11 @@ func (b *acpBridge) recordAck(clientID string, sequence uint64) {
 				}
 			}
 			b.trimAckedReplayLocked()
+			if loadHeld {
+				// The bridge had the whole replay. By itself the runtime
+				// gives that memory back only after some minutes.
+				go debug.FreeOSMemory()
+			}
 		}
 	}
 }
@@ -5188,6 +5315,8 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	b.settleHeldTurnsLocked(now)
 	b.releaseStaleRewindsLocked()
 	info := acpBridgeInfo{
+		TaskTracked:      b.taskTracked,
+		TaskInput:        b.taskInput,
 		ID:               b.id,
 		ProviderID:       b.providerID,
 		SessionID:        b.sessionID,
@@ -5211,6 +5340,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		ActiveChildren:   b.activeSubagentCountLocked(now),
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
+		WorkingSessionRefs:  b.push.workingSessionRefsLocked(),
 
 		PermissionRequests: b.push.permissionRequests,
 		InputRequests:      b.push.inputRequests,
@@ -5286,8 +5416,18 @@ func (b *acpBridge) busyReasonLocked(now time.Time) string {
 	return ""
 }
 
-func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID string) {
+func (b *acpBridge) handleIdleStop(conn net.Conn, requestedSessionID string, taskInput *uint64) {
 	b.mu.Lock()
+	// Native chats can be visible while the shared terminal is hidden.
+	// Check attachment under the same lock as the stop decision.
+	if taskInput != nil && (!b.taskTracked || b.taskInput != *taskInput || requestedSessionID != b.sessionID ||
+		b.hasOrExpectsClientLocked() || len(b.openSessions) > 1 || b.taskPendingLocked()) {
+		b.mu.Unlock()
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion, Type: "error", Error: "conversation is no longer settled",
+		})
+		return
+	}
 	if b.state != "running" {
 		b.mu.Unlock()
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -5335,6 +5475,10 @@ func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID st
 	b.stop()
 }
 
+func (b *acpBridge) hasOrExpectsClientLocked() bool {
+	return len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil)
+}
+
 // claimUnattachedStop reports whether no client is attached or about to be,
 // and if so marks the bridge stopped at once: a client that attaches before
 // stop has run finds a bridge that is stopping, not an agent about to be
@@ -5342,7 +5486,7 @@ func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID st
 func (b *acpBridge) claimUnattachedStop() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil) {
+	if b.hasOrExpectsClientLocked() {
 		return false
 	}
 	b.snapshotStoppingSessionsLocked()
@@ -5377,6 +5521,7 @@ func (b *acpBridge) beginStop() {
 		for _, client := range b.clients {
 			clients = append(clients, client)
 		}
+		b.dropHoldsLocked()
 		b.clients = map[string]*acpBridgeClient{}
 		b.mu.Unlock()
 		b.closeProviderInput()
