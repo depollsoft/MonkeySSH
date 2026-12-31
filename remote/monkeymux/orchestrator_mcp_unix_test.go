@@ -508,10 +508,15 @@ func TestOrchestratorEndToEndNativeAcpWindow(t *testing.T) {
 	}
 
 	// Native ACP artifact reporting is scoped to the bridge's active session.
+	// The bridge owns the report even though the shell is selected. A later
+	// prompt, including one sent from another agent, takes it back out.
 	server.seedNativeAcpSessionID(acpWindow.id, bridge.id, newParsed.SessionID)
 	native := newOrchestratorClient(sock, "orch-acp", "", "")
 	native.bridgeID = bridge.id
 	native.sessionScope = bridge.registerOrchestratorScope("", "other-session")
+	if result := native.callTool(t.Context(), "report_task_status", json.RawMessage(`{"status":"watching"}`)); !result.IsError {
+		t.Fatal("accepted a different conversation on this bridge")
+	}
 	if res := native.callTool(t.Context(), "report_artifact", json.RawMessage(`{"kind":"pull_request","url":"https://github.com/depollsoft/MonkeySSH/pull/999"}`)); !res.IsError {
 		t.Fatal("accepted artifact report from a different conversation on this bridge")
 	}
@@ -532,6 +537,22 @@ func TestOrchestratorEndToEndNativeAcpWindow(t *testing.T) {
 	if remaining := server.snapshot(acpWindow).LinkedArtifacts; len(remaining) != 0 {
 		t.Fatalf("expected artifact removed, got %+v", remaining)
 	}
+	server.mu.Lock()
+	beforeReport := server.restoreWindowStateLocked(acpWindow)
+	server.mu.Unlock()
+	report := map[string]any{"status": "settled", "complete": true, "merged": true, "no_follow_up": true}
+	callOrchestratorToolJSON(t, native, "report_task_status", report)
+	settled := server.snapshot(acpWindow)
+	if settled.TaskStatus != "settled" || settled.SettledAt <= 0 || server.snapshot(primary).TaskStatus != "" {
+		t.Fatalf("unexpected settlement: %+v", settled)
+	}
+	server.mu.Lock()
+	saved := server.restoreWindowStateLocked(acpWindow)
+	server.mu.Unlock()
+	if task := saved.restoredNativeTask(ctx); task.Status != "settled" {
+		t.Fatal("upgrade lost an unchanged report")
+	}
+	server.expireSettledTasks(time.Unix(settled.SettledAt, 0).Add(settledRetention - time.Second))
 
 	// 2. send_prompt sends a real ACP prompt and returns the assistant's reply.
 	promptResp := callOrchestratorToolJSON(t, client, "send_prompt", map[string]any{
@@ -541,6 +562,43 @@ func TestOrchestratorEndToEndNativeAcpWindow(t *testing.T) {
 	})
 	if promptResp["status"] != "completed" || promptResp["message"] != "ECHO:check deployment status" {
 		t.Fatalf("unexpected native ACP send_prompt response: %+v", promptResp)
+	}
+
+	for until := time.Now().Add(3 * time.Second); server.snapshot(acpWindow).TaskStatus != ""; {
+		if time.Now().After(until) {
+			t.Fatal("new prompt did not wake settled window")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The old server acknowledged the prompt after the snapshot, before
+	// the replacement took ownership of the socket.
+	if task := saved.restoredNativeTask(ctx); task.Status != "" || task.Input <= saved.NativeTask.Input {
+		t.Fatal("upgrade ignored input after the snapshot")
+	}
+	server.mu.Lock()
+	afterWake := server.restoreWindowStateLocked(acpWindow)
+	server.mu.Unlock()
+	if afterWake.NativeTask.Status != "" || afterWake.NativeTask.Input <= saved.NativeTask.Input {
+		t.Error("snapshot dropped the acknowledged wake")
+	}
+	for _, state := range []restoreWindowState{beforeReport, afterWake} {
+		task := state.restoredNativeTask(ctx)
+		if task.Status != "" || task.Input <= saved.NativeTask.Input {
+			t.Errorf("upgrade restored obsolete generation for empty report: %+v", task)
+		}
+		replacement := newMuxServer("upgrade")
+		w := &muxWindow{id: "@1", nativeAcpBridgeID: bridge.id, task: task, taskInput: task.Input}
+		replacement.windows = []*muxWindow{w}
+		replacement.handleTaskStatus(&controlClient{}, controlMessage{
+			Type: "report_task_status", Orchestrator: true, BridgeID: bridge.id, AgentSessionID: newParsed.SessionID,
+			TaskReport: &taskReport{Status: "settled", Complete: true, Merged: true, NoFollowUp: true},
+		})
+		if w.task.Status != "" {
+			t.Error("delayed report resurrected settlement")
+		}
+	}
+	if _, _, err := stopSettledChat(bridge.id, windowTask{SessionID: newParsed.SessionID}); err == nil {
+		t.Fatal("stale expiry stopped a resumed bridge")
 	}
 
 	// 3. read_window reads the live native ACP transcript.
@@ -583,6 +641,12 @@ func TestOrchestratorEndToEndNativeAcpWindow(t *testing.T) {
 	})
 	if waitIdle["timedOut"].(bool) {
 		t.Fatalf("native ACP window did not return to idle after cancel: %+v", waitIdle)
+	}
+	callOrchestratorToolJSON(t, native, "report_task_status", report)
+	now := time.Unix(server.snapshot(acpWindow).SettledAt, 0)
+	server.expireSettledTasks(now.Add(settledRetention))
+	if windows := server.snapshots(); len(windows) != 1 || windows[0].ID != primary.id {
+		t.Fatalf("expected only the shell after expiry, got %+v", windows)
 	}
 }
 

@@ -83,6 +83,7 @@ class SSHAlgorithms {
       SSHKexType.dh14Sha256,
     ],
     this.hostkey = const [
+      SSHHostkeyType.mlDsa44Ed25519,
       SSHHostkeyType.ed25519,
       SSHHostkeyType.rsaSha512,
       SSHHostkeyType.rsaSha256,

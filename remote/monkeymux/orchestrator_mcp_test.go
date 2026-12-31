@@ -133,7 +133,7 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 		descriptions[tool.Name] = tool.Description
 		props := tool.InputSchema["properties"].(map[string]any)
 		switch tool.Name {
-		case "report_artifact", "remove_artifact":
+		case "report_task_status", "report_artifact", "remove_artifact":
 			if props["workspace"] != nil || props["window"] != nil {
 				t.Errorf("%s must only address the calling conversation", tool.Name)
 			}
@@ -157,7 +157,7 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Fatalf("tool %q missing object inputSchema", tool.Name)
 		}
 	}
-	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions", "set_worktree", "report_artifact", "remove_artifact"} {
+	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions", "report_task_status", "set_worktree", "report_artifact", "remove_artifact"} {
 		if descriptions[name] == "" {
 			t.Errorf("missing tool %s", name)
 		}
@@ -1103,5 +1103,37 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 		!strings.Contains(decoded, `& 'C:\Program Files\Agent\agent.exe' '--flag' 'a&b | c''d';`) ||
 		!strings.Contains(decoded, "$LASTEXITCODE") {
 		t.Fatalf("unexpected decoded Windows PowerShell script: %q", decoded)
+	}
+}
+
+func TestTaskInputAcrossWrites(t *testing.T) {
+	for input, resumes := range map[string]bool{
+		"\x1b[I":                    false,
+		"\x1b[O":                    false,
+		"\x1b[<64;1;1M":             false,
+		"\x1b[<66;1;1M":             false,
+		"\x1b[<67;11;22M":           false,
+		"\x1b[M\142!!":              false,
+		"\x1b[96;1;1M":              false,
+		"\x1b[99;1;1M":              false,
+		"\x1b[100;1;1M":             false,
+		"\x1b[32;1;1M":              true,
+		"\x1b[96;1;1Mx":             true,
+		"\x1b[1;2A":                 true,
+		"\x1b[M\140!!":              false,
+		"\x1b[O\x1b[<65;1;1M\x1b[I": false,
+		"\x1b[<0;1;1M":              true,
+		"\x1b[M !!":                 true,
+		"\x1b[<64;1;1Mhello":        true,
+	} {
+		for i := 0; i <= len(input); i++ {
+			var task windowTask
+			if got := task.inputResumes([]byte(input[:i]), false) || task.inputResumes([]byte(input[i:]), false); got != resumes {
+				t.Fatalf("input %q split at %d resumed=%t, want %t", input, i, got, resumes)
+			}
+			if !resumes && task.inputPrefix != "" {
+				t.Fatalf("left input buffered for %q", input)
+			}
+		}
 	}
 }
