@@ -29275,7 +29275,7 @@ void registerTerminalScreenTests({
               (_) async => const MonkeyMuxInstallation(
                 executablePath: '/tmp/monkeymux',
                 platform: 'darwin-arm64',
-                version: '0.1.385',
+                version: '0.1.394',
               ),
             );
             when(

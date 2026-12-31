@@ -341,13 +341,13 @@ exit 17
               helperVersion: version,
             );
 
-        final plain = command('0.1.385', const []);
+        final plain = command('0.1.394', const []);
         expect(plain, isNot(contains('held')));
-        for (final version in ['0.1.384', '0.1.99', 'unknown', null]) {
+        for (final version in ['0.1.393', '0.1.99', 'unknown', null]) {
           expect(command(version, ['0a1b', '2c3d']), plain);
         }
         expect(
-          command('0.1.385', ['0a1b', '2c3d']),
+          command('0.1.394', ['0a1b', '2c3d']),
           "'/home/me/.monkeyssh/bin/monkeymux' attach --quiet --existing "
           "--held-images '0a1b,2c3d' 'work'",
         );
