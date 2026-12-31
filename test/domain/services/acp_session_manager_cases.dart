@@ -4645,6 +4645,12 @@ void registerDomainServicesAcpSessionManagerTests() {
           RegExp(r'\+….*b\n'),
         ),
         (
+          'a new file of one long line',
+          null,
+          'a' * 200000,
+          '\n+${'a' * 100000}',
+        ),
+        (
           'a file too large to keep',
           file * 9,
           edited * 9,

@@ -2498,11 +2498,11 @@ AcpToolCallEntry _mapToolCall(
       : rawOutputDecoded;
   final outputMap = asToolJsonMap(outputDecoded);
 
-  if (diffs.isNotEmpty) diffs.addAll(leftOutDiffs);
   final textualDiffs = diffs.isEmpty && selectedRawOutput != null
       ? extractAcpDiffsFromText(selectedRawOutput)
       : const <AcpDiff>[];
   if (textualDiffs.isNotEmpty) diffs.addAll(textualDiffs);
+  final askedPaths = <String>{};
   if (diffs.isEmpty) {
     final synthesized = synthesizeAcpDiffsFromRawInput(
       rawInput: entry.rawInput,
@@ -2512,9 +2512,13 @@ AcpToolCallEntry _mapToolCall(
       locations: mappedLocations,
       buildUnifiedDiff: _buildUnifiedDiff,
     );
-    // What the agent was asked for can still show the change.
-    diffs.addAll(synthesized.isNotEmpty ? synthesized : leftOutDiffs);
+    diffs.addAll(synthesized);
+    if (inputMap?['_truncated'] != true) {
+      askedPaths.addAll(synthesized.map((diff) => diff.path));
+    }
   }
+  // What the agent was asked for can still show a change that is left out.
+  diffs.addAll(leftOutDiffs.where((diff) => !askedPaths.contains(diff.path)));
   final textBeforeDiffs = textualDiffs.isEmpty
       ? ''
       : textBeforeAcpDiffs(selectedRawOutput!, textualDiffs);
@@ -3898,9 +3902,9 @@ String _buildUnifiedDiff({
   var oldSource = oldText ?? '';
   var newSource = newText;
   if (oldSource.isEmpty || newSource.isEmpty) {
-    // Nothing to compare, so the rest need not even be split.
-    oldSource = _bound(oldSource, kAcpMapperMaxDiffSourceChars);
-    newSource = _bound(newSource, kAcpMapperMaxDiffSourceChars);
+    // Nothing to compare, so what is certain to be cut need not even be split.
+    oldSource = _bound(oldSource, kAcpMapperMaxDiffSourceChars + 1);
+    newSource = _bound(newSource, kAcpMapperMaxDiffSourceChars + 1);
   }
   final oldLines = oldSource.isEmpty ? const <String>[] : oldSource.split('\n');
   final newLines = newSource.isEmpty ? const <String>[] : newSource.split('\n');
@@ -4020,55 +4024,82 @@ List<_DiffLine> _buildDiffLines(List<String> oldLines, List<String> newLines) {
 /// Leaves out what is too much to show of a change that was found in the whole
 /// texts, and whatever comes after that.
 (List<_DiffLine>, {bool isCut}) _cutDiffLines(List<_DiffLine> lines) {
-  var deletions = kAcpMapperMaxDiffSourceChars;
-  var additions = kAcpMapperMaxDiffSourceChars;
-  String first(_DiffLineKind kind) =>
-      lines.where((line) => line.kind == kind).firstOrNull?.text ?? '';
-
+  // For each kind of line. A text has one line feed less than it has lines.
+  final room = List.filled(
+    _DiffLineKind.values.length,
+    kAcpMapperMaxDiffSourceChars + 1,
+  );
   final shown = <_DiffLine>[];
   var isCut = false;
-  var isFull = false;
-  for (var line in lines) {
+  for (final (index, line) in lines.indexed) {
     if (line.kind == _DiffLineKind.context) {
-      if (isFull) break;
-      shown.add(line);
+      if (isCut && room.any((left) => left <= 1)) break;
+      // It must not take the room of what changed.
+      const most = kAcpMapperMaxDiffSourceChars ~/ 8;
+      shown.add(
+        line.text.length <= most
+            ? line
+            : _DiffLine(line.kind, _partOfLine(line.text, '', most)),
+      );
       continue;
     }
-    final isDeletion = line.kind == _DiffLineKind.deletion;
-    if (line.text.length > kAcpMapperMaxDiffSourceChars) {
+    final left = room[line.kind.index];
+    var text = line.text;
+    if (text.length >= left) {
       isCut = true;
-      line = _DiffLine(
-        line.kind,
-        _excerptOfLine(
-          line.text,
-          first(isDeletion ? _DiffLineKind.addition : _DiffLineKind.deletion),
-        ),
-      );
+      if (left <= 1) continue;
+      text = _partOfLine(text, _replacedBy(lines, index), left - 1);
     }
-    final size = line.text.length + 1;
-    if ((isDeletion ? deletions -= size : additions -= size) < 0) {
-      isCut = isFull = true;
-    } else {
-      shown.add(line);
-    }
+    shown.add(_DiffLine(line.kind, text));
+    room[line.kind.index] = left - text.length - 1;
   }
   return (shown, isCut: isCut);
 }
 
-/// The part of a line too long to show that starts to differ from [other].
-String _excerptOfLine(String line, String other) {
+/// The line that stands where the changed line at [index] stood, or which stood
+/// there before, or nothing.
+String _replacedBy(List<_DiffLine> lines, int index) {
+  var start = index;
+  while (start > 0 && lines[start - 1].kind != _DiffLineKind.context) {
+    start--;
+  }
+  final kind = lines[index].kind;
+  var before = 0;
+  for (var at = start; at < index; at++) {
+    if (lines[at].kind == kind) before++;
+  }
+  for (var at = start; at < lines.length; at++) {
+    final line = lines[at];
+    if (line.kind == _DiffLineKind.context) break;
+    if (line.kind != kind && before-- == 0) return line.text;
+  }
+  return '';
+}
+
+/// Up to [room] characters of a line that is too long to show: what is not as
+/// in [other], and a little around it.
+String _partOfLine(String line, String other, int room) {
   final shorter = math.min(line.length, other.length);
+  var start = 0;
+  while (start < shorter && line.codeUnitAt(start) == other.codeUnitAt(start)) {
+    start++;
+  }
   var same = 0;
-  while (same < shorter && line.codeUnitAt(same) == other.codeUnitAt(same)) {
+  while (same < shorter - start &&
+      line.codeUnitAt(line.length - 1 - same) ==
+          other.codeUnitAt(other.length - 1 - same)) {
     same++;
   }
+  final around = math.min(200, room ~/ 2);
   // Never between the two halves of one character.
   int whole(int at) =>
       at < line.length && (line.codeUnitAt(at) & 0xFC00) == 0xDC00
-      ? at + 1
+      ? at - 1
       : at;
-  final start = whole(math.max(0, same - 200));
-  final end = whole(math.min(line.length, same + 1000));
+  start = whole(math.max(0, start - around));
+  final end = whole(
+    math.min(start + room, math.min(line.length, line.length - same + around)),
+  );
   return '${start > 0 ? '…' : ''}${line.substring(start, end)}'
       '${end < line.length ? '…' : ''}';
 }

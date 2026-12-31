@@ -117,6 +117,88 @@ void main() {
     }
   });
 
+  test('shows a line as far as there is room for it', () {
+    const limit = kAcpMapperMaxDiffSourceChars;
+    final long = 'b' * 200000;
+    for (final (name, old, now, shown) in [
+      ('a new file of one line', null, long, ['+${'b' * limit}…']),
+      ('an empty file', '', long, ['+${'b' * limit}…']),
+      ('a deleted file', long, '', ['-${'b' * limit}…']),
+      (
+        'a short line first',
+        null,
+        'a\n$long',
+        ['+a', '+${'b' * (limit - 2)}…'],
+      ),
+      (
+        'in the middle of a file',
+        'begin\nend',
+        'begin\na\n$long\nz\nend',
+        ['+a', '+${'b' * (limit - 2)}…'],
+      ),
+      (
+        'nothing of a later change',
+        'begin\n$file\nend',
+        'begin\n$long\n$file\nother',
+        ['+${'b' * limit}…'],
+      ),
+      ('a line that just fits', null, 'b' * limit, ['+${'b' * limit}']),
+      (
+        'lines that just fit',
+        null,
+        '${'b' * (limit - 2)}\na',
+        ['+${'b' * (limit - 2)}', '+a'],
+      ),
+    ]) {
+      final diff = _diff(old, now);
+      final lines = [..._starting(diff, '-'), ..._starting(diff, '+')];
+      expect(lines.length, shown.length, reason: name);
+      for (final (index, line) in lines.indexed) {
+        expect(line == shown[index], isTrue, reason: '$name, line $index');
+      }
+      expect(
+        diff.unifiedDiff.endsWith(kAcpDiffCutNotice),
+        !name.endsWith('fit') && !name.endsWith('fits'),
+        reason: name,
+      );
+    }
+  });
+
+  test('a long line beside a change leaves room for it', () {
+    final long = 'a' * 300000;
+    final diff = _diff('$long\nold', '$long\nnew');
+    expect(diff.unifiedDiff.split('\n').sublist(2), [
+      '@@ -1,2 +1,2 @@',
+      ' ${'a' * (kAcpMapperMaxDiffSourceChars ~/ 8)}…',
+      '-old',
+      '+new',
+    ]);
+  });
+
+  test('shows a change after one in a line that is too long', () {
+    String text(String word, String last) => [
+      '${'a' * 90000} $word ${'b' * 90000}',
+      ...lines.take(20),
+      last,
+    ].join('\n');
+    final diff = _diff(text('old', 'was'), text('new', 'is'));
+    expect(_starting(diff, '+'), ['+…${'a' * 199} new ${'b' * 199}…', '+is']);
+    expect(diff.unifiedDiff, contains('@@ -19,4 +19,4 @@'));
+    expect(diff.unifiedDiff, endsWith(kAcpDiffCutNotice));
+  });
+
+  test('looks for what changed in a long line in the line it replaced', () {
+    final long = 'a' * 150000;
+    for (final between in ['', '${lines.take(20).join('\n')}\n']) {
+      final diff = _diff(
+        'before\n$between$long OLD',
+        'after\n$between$long NEW',
+      );
+      expect(_starting(diff, '-'), ['-before', '-…${'a' * 199} OLD']);
+      expect(_starting(diff, '+'), ['+after', '+…${'a' * 199} NEW']);
+    }
+  });
+
   test('cuts a change that is too large itself, and says so', () {
     const limit = kAcpMapperMaxDiffSourceChars;
     for (final (name, old, now, added, removed) in [
@@ -176,19 +258,28 @@ void main() {
   });
 
   test('prefers what the agent was asked to do over that notice', () {
+    const edits = [
+      {'oldText': 'before', 'newText': 'after'},
+    ];
     final huge = file * 9;
-    final card = _card(
-      _chat(
-        [(huge, '$huge!')],
-        rawInput: {
-          'path': _path,
-          'edits': [
-            {'oldText': 'before', 'newText': 'after'},
-          ],
-        },
+    for (final (name, input, path, count) in [
+      ('the whole edit', {'path': _path, 'edits': edits}, _path, 1),
+      ('that of another file', {'path': '/a', 'edits': edits}, '/a', 2),
+      (
+        'only a part of it',
+        {'path': _path, 'edits': edits, 'more': huge * 9},
+        _path,
+        2,
       ),
-    );
-    expect(card.diffs.single.unifiedDiff, contains('+after'));
+    ]) {
+      final diffs = _card(_chat([(huge, '$huge!')], rawInput: input)).diffs;
+      expect(diffs, hasLength(count), reason: name);
+      expect(diffs.first.path, path, reason: name);
+      expect(diffs.first.unifiedDiff, contains('+after'), reason: name);
+      if (count == 1) continue;
+      expect(diffs.last.path, _path, reason: name);
+      expect(diffs.last.unifiedDiff, endsWith(kAcpDiffLeftOutNotice));
+    }
   });
 
   test('gives up on many changes in a long file that repeats itself', () {
