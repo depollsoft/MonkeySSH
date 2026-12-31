@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' show max, min;
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, listEquals;
 import 'package:xterm/src/base/observable.dart';
 import 'package:xterm/src/core/buffer/buffer.dart';
 import 'package:xterm/src/core/buffer/cell_offset.dart';
@@ -279,6 +279,43 @@ class Terminal
       ..addAll(_altBuffer.graphics.heldImageSignatures());
     return result;
   }
+
+  /// The image data that programs sent last, newest last, for a terminal that
+  /// takes over from this one ([heldImages]).
+  Iterable<Uint8List> get receivedImages =>
+      _receivedImages.map((image) => image.data);
+
+  final _receivedImages = <({int signature, Uint8List data})>[];
+  int _receivedImageBytes = 0;
+
+  /// How much image data [receivedImages] keeps. MonkeyMux sends no more than
+  /// this for a window that is shown again.
+  static const receivedImagesLimitBytes = 8 * 1024 * 1024;
+
+  void _keepReceivedImage(Uint8List data) {
+    // A small one is sent again as fast as its name.
+    if (data.length < 4096 || data.length > receivedImagesLimitBytes) return;
+    // The signature samples the data, so different images can share it.
+    final signature = terminalGraphicsSourceSignature(data);
+    final same = _receivedImages.indexWhere(
+      (image) => image.signature == signature && listEquals(image.data, data),
+    );
+    if (same >= 0) _forgetReceivedImage(same);
+    _receivedImages.add((signature: signature, data: data));
+    _receivedImageBytes += data.length;
+    while (_receivedImageBytes > receivedImagesLimitBytes) {
+      _forgetReceivedImage(0);
+    }
+  }
+
+  void _forgetReceivedImage(int index) {
+    _receivedImageBytes -= _receivedImages.removeAt(index).data.length;
+  }
+
+  /// Image data from before a reconnect, by the name that MonkeyMux has been
+  /// given for it and may send in its place (`t=h`) as long as the connection
+  /// lasts.
+  final heldImages = <String, Uint8List>{};
 
   /// Deletes every physical Kitty placement on both screens, scrollback
   /// included, keeping the image data, as `a=d,d=a` does on one screen. For a
@@ -2038,8 +2075,15 @@ class Terminal
     // caller passes the same map again.
     final args = Map.of(_graphicsArgs);
     _graphicsCommandGeneration[args] = _programGeneration;
-    final data = Uint8List.fromList(_graphicsData);
+    var data = Uint8List.fromList(_graphicsData);
     _graphicsData.clear();
+    if (args['t'] == 'h') {
+      final held = heldImages[String.fromCharCodes(data)];
+      if (held != null) {
+        args.remove('t');
+        data = held;
+      }
+    }
 
     if (!kittyGraphicsEnabled) {
       _respondToGraphics(args, 'ENOTSUP: graphics disabled');
@@ -2094,6 +2138,7 @@ class Terminal
         });
         return;
       }
+      if (!_graphicsAllowsEncodedFormat) _keepReceivedImage(data);
     }
 
     final imageNumber = int.tryParse(args['I'] ?? '');

@@ -4905,6 +4905,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ..clipboardAccessSuspended = false;
       }
       _terminal.removeListener(_onTerminalStateChanged);
+      if (!reuseShell && !identical(terminal, _terminal)) {
+        holdReceivedTerminalImages(from: _terminal, to: terminal);
+      }
       _terminal = terminal;
       _terminalVisibility.show(_terminal, session);
       _terminalHyperlinkTracker = session.terminalHyperlinkTracker;
@@ -6886,6 +6889,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         reconnectSessionName,
         preferredBackend: RemoteMuxBackend.monkeyMux,
         existingOnly: true,
+        heldImages: session.terminal?.heldImages.keys ?? const [],
       );
       if (attachCommand == null) {
         throw const _MonkeyMuxReconnectException();
@@ -7367,6 +7371,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String sessionName, {
     RemoteMuxBackend? preferredBackend,
     bool existingOnly = false,
+    Iterable<String> heldImages = const [],
   }) async {
     final attachCommand = await _buildRemoteMuxAttachCommand(
       session,
@@ -7374,6 +7379,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       sessionName,
       preferredBackend: preferredBackend,
       existingOnly: existingOnly,
+      heldImages: heldImages,
     );
     if (attachCommand == null) {
       return null;
@@ -7617,6 +7623,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String sessionName, {
     RemoteMuxBackend? preferredBackend,
     bool existingOnly = false,
+    Iterable<String> heldImages = const [],
   }) async {
     final configuredBackend =
         preferredBackend ??
@@ -7671,6 +7678,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           clientId: session.monkeyMuxClientId,
           clipViewport: true,
           existingOnly: existingOnly && prepared.recovery == null,
+          heldImages: heldImages,
           recovery: prepared.recovery,
           terminalColumns: viewportCellSize.columns,
           terminalRows: viewportCellSize.rows,

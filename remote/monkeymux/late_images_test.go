@@ -32,16 +32,17 @@ func placedImage(id, row, col int) string {
 
 // attachDuringRedraw attaches a client to a window that has printed stream, an
 // agent's unless it is on the alternate screen, and keeps the redraw pause that
-// the attach begins until the test resumes it.
-func attachDuringRedraw(t *testing.T, stream string) (*muxServer, *muxWindow, *recordingConn) {
+// the attach begins until the test resumes it. The client says that it still has
+// the image data named held.
+func attachDuringRedraw(t *testing.T, stream string, held ...string) (*muxServer, *muxWindow, *recordingConn) {
 	t.Helper()
-	return attachDuringRedrawFrom(t, 80, 40, stream)
+	return attachDuringRedrawFrom(t, 80, 40, stream, held...)
 }
 
 // attachDuringRedrawFrom is attachDuringRedraw to a window that has had another
 // size until the redraw was asked for, as after a switch to one that was last
 // shown at that size.
-func attachDuringRedrawFrom(t *testing.T, width, height int, stream string) (*muxServer, *muxWindow, *recordingConn) {
+func attachDuringRedrawFrom(t *testing.T, width, height int, stream string, held ...string) (*muxServer, *muxWindow, *recordingConn) {
 	t.Helper()
 	server := newMuxServerWithSize("test", width, height)
 	window := &muxWindow{id: "@1", index: 0, lastActivity: time.Now()}
@@ -61,7 +62,7 @@ func attachDuringRedrawFrom(t *testing.T, width, height int, stream string) (*mu
 	detached := make(chan struct{})
 	go func() {
 		defer close(detached)
-		server.handleAttach(conn, bufio.NewReader(input), controlMessage{ClientID: "monkeyssh-1-0", Width: 80, Height: 40})
+		server.handleAttach(conn, bufio.NewReader(input), controlMessage{ClientID: "monkeyssh-1-0", Width: 80, Height: 40, HeldImages: held})
 	}()
 	t.Cleanup(func() {
 		_ = hangUp.Close()

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ import (
 
 func TestAttachCLI(t *testing.T) {
 	if os.Getenv("MONKEYMUX_ATTACH_TEST") == "1" {
-		attachCommand([]string{"--quiet", "--existing", "--width", "120", "--height", "40", "audit"})
+		attachCommand([]string{"--quiet", "--existing", "--held-images", "0a,1b", "--width", "120", "--height", "40", "audit"})
 		os.Exit(0)
 	}
 	for _, test := range []struct {
@@ -153,6 +154,9 @@ func TestAttachCLI(t *testing.T) {
 					sawAttach = true
 					if message.Width != 120 || message.Height != 40 {
 						t.Fatalf("attach dimensions: %+v", message)
+					}
+					if !slices.Equal(message.HeldImages, []string{"0a", "1b"}) {
+						t.Fatalf("attach held images: %+v", message)
 					}
 				}
 			}

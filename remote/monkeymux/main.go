@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.395"
+	monkeyMuxVersion                  = "0.1.396"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -705,6 +705,9 @@ type controlMessage struct {
 	// holds. Sent with select_window so the replay can skip re-transmitting
 	// images the client can render from its own cache.
 	HaveImageSignatures map[string]uint32 `json:"haveImageSignatures,omitempty"`
+	// HeldImages names the image data that a client which attaches again still
+	// has (heldImageName).
+	HeldImages []string `json:"heldImages,omitempty"`
 	// Cached lets list_windows answer at once with the process metadata the
 	// server already has (foreground command, agent, session, version). The
 	// refresh runs after the reply and reports what changed as window_updated,
@@ -1641,6 +1644,9 @@ type attachClient struct {
 	cellHeight   int
 	cellToken    string
 	clipViewport bool
+	// heldImages names the image data this client still has from before it
+	// reconnected, and does not get again.
+	heldImages []string
 	// capabilityHint holds this client's replies to static terminal capability
 	// queries. It is per client because the answer describes *this* terminal:
 	// a client that sends no hint (an older helper, or a plain terminal running
@@ -1854,6 +1860,7 @@ func attachCommand(args []string) {
 	updatePolicy := fs.String("update-policy", serverUpdatePolicyPrompt, "running server update policy: prompt, never, always, or force")
 	clientID := fs.String("client-id", "", "stable foreground client identifier")
 	clipViewport := fs.Bool("clip-viewport", false, "clip a shared terminal grid to this client's viewport")
+	heldImages := fs.String("held-images", "", "comma-separated names of the image data this client still has")
 	existingOnly := fs.Bool("existing", false, "fail instead of creating a missing workspace")
 	recovery := fs.String("recovery", "", "restore- or fresh- followed by the recovery-info token")
 	widthFlag := fs.Int("width", 0, "terminal columns when stdout has no PTY")
@@ -1985,6 +1992,7 @@ func attachCommand(args []string) {
 		CapabilityHint:  string(capabilityHint),
 		NoPrefix:        *noPrefix,
 		ClipViewport:    *clipViewport,
+		HeldImages:      strings.FieldsFunc(*heldImages, func(r rune) bool { return r == ',' }),
 		AttachToken:     attachToken,
 		OrchestratorMcp: orchestratorMcpOverride,
 		McpUnverified:   strings.EqualFold(strings.TrimSpace(*orchestratorMcpFlag), "unverified"),
@@ -7757,6 +7765,7 @@ func newAttachClient(conn net.Conn, hello controlMessage) *attachClient {
 		width:           hello.Width,
 		height:          hello.Height,
 		clipViewport:    hello.ClipViewport,
+		heldImages:      hello.HeldImages,
 		prefixEnabled:   !hello.NoPrefix,
 		capabilityHint:  hintDataFromString(hello.CapabilityHint, capabilityHintLimitBytes),
 		deliveryToken:   strings.TrimSpace(hello.AttachToken),
@@ -7792,6 +7801,7 @@ func (c *attachClient) writeLoop() {
 				return
 			}
 		}
+		write.data = nameHeldImages(write.data, c.heldImages)
 		if write.responseWindowID != "" && write.responseCount > 0 {
 			c.expectTerminalResponsesUntilDelivered(
 				write.responseWindowID,

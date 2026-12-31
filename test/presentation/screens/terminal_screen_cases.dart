@@ -29275,7 +29275,7 @@ void registerTerminalScreenTests({
               (_) async => const MonkeyMuxInstallation(
                 executablePath: '/tmp/monkeymux',
                 platform: 'darwin-arm64',
-                version: '0.1.10',
+                version: '0.1.396',
               ),
             );
             when(
@@ -29390,6 +29390,12 @@ void registerTerminalScreenTests({
             ),
           );
 
+          expect(startupCommand, isNot(contains('--held-images')));
+          final picture = Uint8List(5000);
+          session.terminal!.write(
+            '\x1b_Ga=t,i=1,f=100,q=2;${base64.encode(picture)}\x1b\\',
+          );
+
           await activeSessions.disconnect(session.connectionId);
           await tester.pump();
           await tester.pump();
@@ -29419,6 +29425,13 @@ void registerTerminalScreenTests({
           expect(reconnectCommand, contains('/tmp/monkeymux'));
           expect(reconnectCommand, contains('--existing'));
           expect(reconnectCommand, contains('--update-policy never'));
+          // The new terminal has every image that the attach names.
+          final held = reconnectSession.terminal!.heldImages;
+          expect(held.values, [picture]);
+          expect(
+            reconnectCommand,
+            stringContainsInOrder(['--held-images', held.keys.single]),
+          );
           expect(reconnectCommand, contains('agents'));
           expect(reconnectCommand, isNot(contains('--command')));
           expect(reconnectCommand, isNot(contains('--name')));

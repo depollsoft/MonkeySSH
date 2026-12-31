@@ -5,10 +5,12 @@ import 'dart:math' show min;
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:xterm/xterm.dart' show Terminal;
 
 import '../models/agent_catalog.dart';
 import '../models/agent_launch_preset.dart';
@@ -107,6 +109,42 @@ bool monkeyMuxVersionSupportsOrchestratorMcp(String? version) {
   if (parsed == null) return false;
   return _compareMonkeyMuxSemver(parsed, _monkeyMuxMinOrchestratorMcpVersion) >=
       0;
+}
+
+/// First MonkeyMux helper version that accepts `--held-images`.
+const _monkeyMuxMinHeldImagesVersion = (0, 1, 396);
+
+const _maxHeldTerminalImages = 64;
+
+/// Hands the image data that [from], the terminal of a lost connection, has
+/// received to [to], the terminal of the next one, so that a reconnect need
+/// not load it again.
+///
+/// Each image goes by a hash of its data, so a server can only find the very
+/// same bytes there, whatever happened to its windows and image ids meanwhile.
+void holdReceivedTerminalImages({
+  required Terminal from,
+  required Terminal to,
+}) {
+  final names = {
+    for (final MapEntry(key: name, value: data) in from.heldImages.entries)
+      data: name,
+  };
+  var bytes = 0;
+  // An image that was held and then used is in both.
+  for (final data in {
+    ...from.receivedImages.toList().reversed,
+    ...from.heldImages.values,
+  }) {
+    final name = names[data] ?? '${sha256.convert(data)}'.substring(0, 24);
+    if (to.heldImages.containsKey(name)) continue;
+    bytes += data.length;
+    if (bytes > Terminal.receivedImagesLimitBytes ||
+        to.heldImages.length == _maxHeldTerminalImages) {
+      return;
+    }
+    to.heldImages[name] = data;
+  }
 }
 
 /// The boolean remains false for older peers when a preference read fails.
@@ -725,9 +763,11 @@ String buildMonkeyMuxAttachCommand({
   String? helperVersion,
   bool clipViewport = false,
   bool existingOnly = false,
+  Iterable<String> heldImages = const [],
   MonkeyMuxRecoveryChoice? recovery,
   bool windows = false,
 }) {
+  final version = _parseMonkeyMuxSemver(helperVersion);
   if (recovery != null &&
       (existingOnly || !_recoveryToken.hasMatch(recovery.token))) {
     throw const FormatException('Invalid MonkeyMux recovery choice');
@@ -743,6 +783,13 @@ String buildMonkeyMuxAttachCommand({
     ],
     if (clipViewport) '--clip-viewport',
     if (existingOnly) '--existing',
+    if (heldImages.isNotEmpty &&
+        version != null &&
+        _compareMonkeyMuxSemver(version, _monkeyMuxMinHeldImagesVersion) >=
+            0) ...[
+      '--held-images',
+      _monkeyMuxQuoteArg(heldImages.join(','), windows: windows),
+    ],
     if (recovery != null) ...[
       '--recovery',
       "${recovery.restore ? 'restore' : 'fresh'}-${recovery.token}",
