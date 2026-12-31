@@ -596,6 +596,24 @@ class SSHClient {
       : null;
 
   SSHAuthMethod? _currentAuthMethod;
+  String? _signedAlgorithm;
+  final _acceptedFactors = <String>[];
+  List<String>? _authenticationMethods;
+
+  /// Methods accepted by the server, in order, available only after login.
+  /// For signed requests use the signature name, never the key or comment.
+  List<String>? get authenticationMethods => _authenticationMethods;
+
+  /// The most recently completed exchange, including any subsequent rekey.
+  SSHNegotiatedAlgorithms? get negotiatedAlgorithms =>
+      _transport.negotiatedAlgorithms;
+
+  void _recordAcceptedFactor() {
+    final method = _currentAuthMethod;
+    if (method != null) {
+      _acceptedFactors.add(_signedAlgorithm ?? method.name);
+    }
+  }
 
   SSHIdentity? _currentProbedIdentity;
 
@@ -1633,6 +1651,8 @@ class SSHClient {
     printDebug?.call('SSHClient._handleUserauthSuccess');
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = null;
+    _recordAcceptedFactor();
+    _authenticationMethods = List.unmodifiable(_acceptedFactors);
     _authenticated.complete();
     onAuthenticated?.call();
     _keepAlive?.start();
@@ -1698,6 +1718,7 @@ class SSHClient {
     _currentProbedIdentity = null;
 
     if (message.partialSuccess) {
+      _recordAcceptedFactor();
       printDebug?.call(
         'Authentication partially succeeded with '
         '${_currentAuthMethod?.name}',
@@ -1761,6 +1782,7 @@ class SSHClient {
       return;
     }
 
+    _signedAlgorithm = identity.type;
     _sendMessage(
       SSH_Message_Userauth_Request.publicKey(
         username: username,
@@ -2158,6 +2180,7 @@ class SSHClient {
       );
     }
 
+    _signedAlgorithm = null;
     _currentAuthMethod = _authMethodsLeft.removeFirst();
     printDebug?.call('_currentAuthMethod = $_currentAuthMethod');
 
@@ -2247,6 +2270,7 @@ class SSHClient {
       return;
     }
 
+    _signedAlgorithm = identity.type;
     _sendMessage(
       SSH_Message_Userauth_Request.publicKey(
         username: username,
@@ -2291,6 +2315,7 @@ class SSHClient {
       return;
     }
 
+    _signedAlgorithm = identity.type;
     _sendMessage(
       SSH_Message_Userauth_Request.hostbased(
         username: username,

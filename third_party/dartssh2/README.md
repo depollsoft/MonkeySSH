@@ -13,6 +13,11 @@ upstream; replace this directory with the released package once it does.
 
 ## Patch
 
+`SSHClient.negotiatedAlgorithms` publishes names after NEWKEYS, including
+rekeys. `SSHClient.authenticationMethods` records successful factors (including
+partial successes) and exposes them only after login. Neither includes key
+material, usernames, or failed attempts.
+
 `ssh-mldsa44-ed25519` follows [OpenSSH 10.6](https://github.com/openssh/openssh-portable/blob/V_10_6_P1/ssh-mldsa-eddsa.c)
 and [the SSH composite signatures draft](https://datatracker.ietf.org/doc/draft-ietf-sshm-composite-sigs/).
 The library combines `pqcrypto` ML-DSA-44 with PineNaCl Ed25519 and requires
