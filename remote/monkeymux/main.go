@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.389"
+	monkeyMuxVersion                  = "0.1.393"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1172,6 +1172,9 @@ type muxServer struct {
 	// clientPaces holds the output pace set for attach clients by id
 	// (attach_pace.go). Guarded by mu.
 	clientPaces map[string]clientPaceState
+	// keepsAwayOutput is set by awayOutputDisableEnv, and once shortening
+	// output failed.
+	keepsAwayOutput bool
 }
 
 type muxWindow struct {
@@ -5343,6 +5346,7 @@ func newMuxServerWithSize(session string, width int, height int) *muxServer {
 		publishedWidth:  width,
 		publishedHeight: height,
 		serverID:        newServerInstanceID(),
+		keepsAwayOutput: os.Getenv(awayOutputDisableEnv) == "0",
 		orderRevision:   1,
 		stateRevision:   1,
 		attachClients:   map[net.Conn]*attachClient{},
@@ -7382,6 +7386,9 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	window = s.windowByIDLocked(windowID)
 	if window == expectedWindow && window != nil && !window.closed {
 		window.terminalOutputForwarding = false
+		if shouldWrite && len(forwarded) > 0 {
+			s.shortenAwayOutputLocked(window, len(forwarded))
+		}
 		refreshPendingFocus =
 			s.pendingFocusRefreshConn != nil &&
 				s.pendingFocusRefreshConn == s.attachConn &&
@@ -8077,7 +8084,7 @@ func (c *attachClient) enqueueWrite(
 	}
 	c.queuedBytes += write.reservedBytes
 	queueWasEmpty := len(c.queue) == 0
-	if attachWritesCanCoalesce(write) && len(c.queue) > 0 {
+	if attachWritesCanCoalesce(write) && len(c.queue) > c.pace.stretch.from {
 		last := &c.queue[len(c.queue)-1]
 		if attachWritesCanCoalesce(*last) &&
 			len(last.data)+len(write.data) <= attachWriteChunkBytes {

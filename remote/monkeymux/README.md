@@ -558,6 +558,16 @@ capability sends output in batches to a client that asks:
   notifications, clipboard writes and queries a program sends its terminal end
   the wait at once. Without `paceMs` output is sent as it arrives, which is what
   the app asks for whenever the terminal is on screen.
+  From a pace of a minute on, which the app asks for in the background, output
+  that only draws is shortened once more than 32 KB wait: the server replaces
+  the redraws by the lines that scrolled off and the rows that changed. The
+  terminal ends up with the same screen, scrollback, cursor and title, which
+  the server checks each time on a copy of the screen. Everything that does more
+  than draw is sent as it was, in its place. After a sequence that the app's
+  terminal may read in another way than the server, nothing is shortened until
+  the program resets the terminal. Set
+  `MONKEYMUX_SHORTEN_AWAY_OUTPUT=0` in the server's environment to send every
+  redraw.
 - `"away":true` in the same message says that nothing on screen shows the
   workspace: another page covers it, or the app is in the background.
   The control connection then skips window updates that only change a title or

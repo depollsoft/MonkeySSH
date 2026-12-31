@@ -13,6 +13,7 @@ import 'app_link_service_cases.dart';
 import 'host_agent_forwarding_service_cases.dart';
 import 'key_service_cases.dart';
 import 'local_notification_service_cases.dart';
+import 'monkeymux_catch_up_cases.dart';
 import 'pi_model_scope_metadata_service_cases.dart';
 import 'ssh_agent_forwarding_cases.dart';
 import 'ssh_exec_queue_cases.dart';
@@ -36,6 +37,7 @@ void main() {
   registerDomainServicesHostAgentForwardingServiceTests();
   registerDomainServicesKeyServiceTests();
   registerDomainServicesLocalNotificationServiceTests();
+  registerDomainServicesMonkeyMuxCatchUpTests();
   registerDomainServicesPiModelScopeMetadataServiceTests();
   registerDomainServicesSshAgentForwardingTests();
   registerDomainServicesSshExecQueueTests();

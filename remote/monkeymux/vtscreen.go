@@ -137,6 +137,11 @@ type terminalScreen struct {
 	semAlt  vtSemanticState
 	shell   vtShellState
 
+	// trail is what a catch-up needs to know about the output read so far;
+	// see vtscreen_catchup.go.
+	trail vtTrail
+	links vtLinks
+
 	parser vtParser
 }
 
@@ -222,6 +227,7 @@ type vtScrollback struct {
 	n         int
 	bytes     int
 	byteLimit int // overrides vtScrollbackByteLimit when positive (used by tests)
+	lineLimit int // overrides vtScrollbackLimit when positive (used by tests)
 	slab      []byte
 	slabOff   int
 }
@@ -231,6 +237,13 @@ func (b *vtScrollback) maxBytes() int {
 		return b.byteLimit
 	}
 	return vtScrollbackByteLimit
+}
+
+func (b *vtScrollback) maxLines() int {
+	if b.lineLimit > 0 {
+		return b.lineLimit
+	}
+	return vtScrollbackLimit
 }
 
 // copyBytes returns an immutable copy of src, carving from a shared slab for
@@ -320,7 +333,7 @@ func (b *vtScrollback) clear() {
 
 // clone copies the ring; the rendered lines are never mutated and are shared.
 func (b *vtScrollback) clone() vtScrollback {
-	c := vtScrollback{lines: make([]vtScrollbackLine, b.n), n: b.n, bytes: b.bytes, byteLimit: b.byteLimit}
+	c := vtScrollback{lines: make([]vtScrollbackLine, b.n), n: b.n, bytes: b.bytes, byteLimit: b.byteLimit, lineLimit: b.lineLimit}
 	for i := range c.lines {
 		c.lines[i] = *b.at(i)
 	}
@@ -371,7 +384,10 @@ func (c vtSavedCursor) untouched() bool {
 // vtCell holds one grid cell. r == 0 means blank. width is 1 or 2 for a cell
 // that starts a glyph and 0 for the continuation cell of a wide glyph.
 type vtCell struct {
-	r     rune
+	r rune
+	// link is the hyperlink the cell was written in (vtLinks), or 0. It takes no
+	// room here.
+	link  uint32
 	comb  []rune
 	width uint8
 	// sem is what the cell was written as (vtSemOutput, ...).
@@ -479,6 +495,7 @@ func (s *terminalScreen) Reset() {
 	s.kittyLast = vtKittyPlaceholder{}
 	// Nothing is left for REP to repeat, as in the client.
 	s.lastPrinted = 0
+	s.links.open = false
 	// The client clears both screens' placements but keeps the images, with
 	// their virtual placements, and a transmission still open (fullReset).
 	s.kittyDirect = nil
@@ -579,7 +596,7 @@ func csiKeepsCursor(p *vtParser, final byte) bool {
 // terminal may have run as a mode change or a resize: the cursor is unknown,
 // and stays so through CUPs until a reset and a real resize.
 func (s *terminalScreen) distrustCursor() {
-	s.cursorKnown = false
+	s.stray()
 	s.absoluteUntrusted = true
 	s.sizeUnsynced = true
 }
@@ -632,6 +649,7 @@ func (s *terminalScreen) Clone() *terminalScreen {
 	c.scrollback = s.scrollback.clone()
 	c.tabs = append([]bool(nil), s.tabs...)
 	c.parser = s.parser.clone()
+	c.links.kept = slices.Clone(s.links.kept)
 	c.kittyPlaceholderOrder = append([]string(nil), s.kittyPlaceholderOrder...)
 	c.kittyDirect = append([]vtKittyPlacement(nil), s.kittyDirect...)
 	c.kittyCommands = append([]vtKittyCommand(nil), s.kittyCommands...)
@@ -686,8 +704,13 @@ func (s *terminalScreen) Resize(width, height int) {
 	// step again.
 	s.cursorKnown = false
 	s.sizeUnsynced = false
+	s.trail.barriers++
 	s.resizeMain(width, height)
 	s.resizeAlt(width, height)
+	s.links.resized(s.width, width, height)
+	if s.links.open {
+		s.stray()
+	}
 	if width != s.width {
 		tabs := make([]bool, width)
 		for i := range tabs {
@@ -1073,12 +1096,19 @@ func (s *terminalScreen) pushScrollback(row []vtCell, wrapped bool, prompt uint8
 }
 
 func (s *terminalScreen) appendScrollback(row []vtCell, wrapped bool, prompt uint8) {
+	s.trail.pushed++
+	sem, linked := vtScrollbackSem(row)
+	s.links.above = max(s.links.above-1, 0)
+	if linked {
+		s.links.above = max(s.links.above, s.links.reach(row))
+		s.trail.barriers++
+	}
 	s.scrollbackScratch = renderVTCells(s.scrollbackScratch[:0], row)
 	s.scrollback.push(vtScrollbackLine{
 		text:    s.scrollback.copyBytes(s.scrollbackScratch),
 		wrapped: wrapped,
 		prompt:  prompt,
-		sem:     vtScrollbackSem(row),
+		sem:     sem,
 	})
 }
 
@@ -1088,7 +1118,7 @@ func (s *terminalScreen) appendScrollback(row []vtCell, wrapped bool, prompt uin
 func (s *terminalScreen) trimScrollback() {
 	b := &s.scrollback
 	trimmed := false
-	for b.len() > vtScrollbackLimit || (b.len() > 0 && b.bytes > b.maxBytes()) {
+	for b.len() > b.maxLines() || (b.len() > 0 && b.bytes > b.maxBytes()) {
 		s.noteEvictedKittyPlaceholders(b.at(0))
 		b.popFront()
 		trimmed = true
@@ -1296,6 +1326,7 @@ func (s *terminalScreen) Written() int64 {
 // returns how many bytes it consumed.
 func (s *terminalScreen) printASCIIRun(data []byte) int {
 	s.cursorKnown = false
+	s.trail.afterGlyph = true
 	s.lastByteESC = false
 	if s.kittyPending.valid {
 		// Printable ASCII is never a placeholder diacritic, so the placeholder
@@ -1369,7 +1400,11 @@ func (s *terminalScreen) step(b byte) {
 				p.utf8[p.utf8Len] = b
 				p.utf8Len++
 				if p.utf8Len == p.utf8Need {
-					r, _ := utf8.DecodeRune(p.utf8[:p.utf8Len])
+					r, size := utf8.DecodeRune(p.utf8[:p.utf8Len])
+					if size != p.utf8Len {
+						// The app's terminal may print several replacements.
+						s.stray()
+					}
 					p.utf8Need = 0
 					p.utf8Len = 0
 					s.print(r)
@@ -1379,6 +1414,7 @@ func (s *terminalScreen) step(b byte) {
 			// Invalid continuation: emit a replacement and reprocess b.
 			p.utf8Need = 0
 			p.utf8Len = 0
+			s.stray()
 			s.print(utf8.RuneError)
 		}
 		switch {
@@ -1395,18 +1431,18 @@ func (s *terminalScreen) step(b byte) {
 			p.state = vtCSIEntry
 			p.clear()
 			p.c1 = true
-			s.cursorKnown = false
+			s.stray()
 		case b == 0x9d:
 			p.state = vtOSCString
 			p.stringUtf8 = 0
 			p.oscHead = p.oscHead[:0]
-			s.cursorKnown = false
+			s.stray()
 		case b == 0x90:
 			p.beginString('P')
-			s.cursorKnown = false
+			s.stray()
 		case b == 0x9c:
 			// A stray string terminator.
-			s.cursorKnown = false
+			s.stray()
 		case b&0xE0 == 0xC0:
 			p.utf8[0] = b
 			p.utf8Len = 1
@@ -1420,12 +1456,13 @@ func (s *terminalScreen) step(b byte) {
 			p.utf8Len = 1
 			p.utf8Need = 4
 		default:
+			s.stray()
 			s.print(utf8.RuneError)
 		}
 	case vtEscape:
 		switch {
 		case b == 0x1b:
-			s.cursorKnown = false
+			s.stray()
 			s.afterAbandon = true
 			p.clear()
 		case b == '[':
@@ -1438,6 +1475,7 @@ func (s *terminalScreen) step(b byte) {
 			p.oscHead = p.oscHead[:0]
 		case b == 'P' || b == 'X' || b == '^' || b == '_':
 			p.beginString(b)
+			s.trail.barriers++
 			// Another ESC would have begun the sequence again, so the last
 			// one began this one.
 			s.kittyAPCStart = s.escAt
@@ -1453,7 +1491,7 @@ func (s *terminalScreen) step(b byte) {
 	case vtEscapeIntermediate:
 		switch {
 		case b == 0x1b:
-			s.cursorKnown = false
+			s.stray()
 			s.afterAbandon = true
 			p.state = vtEscape
 			p.clear()
@@ -1461,7 +1499,7 @@ func (s *terminalScreen) step(b byte) {
 			if len(p.intermediates) < vtIntermediateLimit {
 				p.intermediates = append(p.intermediates, b)
 			} else {
-				s.cursorKnown = false
+				s.stray()
 				p.state = vtCSIIgnore
 			}
 		case b < 0x20:
@@ -1475,6 +1513,9 @@ func (s *terminalScreen) step(b byte) {
 	case vtOSCString:
 		switch {
 		case p.inStringRune(b):
+			if keepsOSC(p.oscHead) {
+				p.oscHead = append(p.oscHead, b)
+			}
 		case b == 0x07:
 			p.state = vtGround
 			s.endOSC()
@@ -1487,7 +1528,7 @@ func (s *terminalScreen) step(b byte) {
 			p.state = vtGround
 			s.endStringEarly()
 		default:
-			if len(p.oscHead) < vtOSCHeadLimit ||
+			if len(p.oscHead) < vtOSCHeadLimit || keepsOSC(p.oscHead) ||
 				(len(p.oscHead) < vtSemanticOSCLimit && isSemanticPromptOSC(p.oscHead)) {
 				p.oscHead = append(p.oscHead, b)
 			}
@@ -1530,7 +1571,7 @@ func (s *terminalScreen) step(b byte) {
 			// what follows, which the model keeps skipping. It skips SOS
 			// and PM up to ST, as the model does, but this state does not
 			// tell those apart.
-			s.cursorKnown = false
+			s.stray()
 		default:
 			if p.apcCapture {
 				switch {
@@ -1565,7 +1606,7 @@ func (s *terminalScreen) step(b byte) {
 const vtAPCHeadLimit = 256
 
 // vtOSCHeadLimit bounds how much of an OSC payload the parser keeps.
-const vtOSCHeadLimit = 16
+const vtOSCHeadLimit = 32
 
 // endOSC finishes an OSC string. The app places an iTerm2 inline image
 // (OSC 1337 ; File=...) like a Kitty one, moving the cursor past it.
@@ -1576,6 +1617,7 @@ func (s *terminalScreen) endOSC() {
 	if isSemanticPromptOSC(s.parser.oscHead) {
 		s.applySemanticPromptOSC(s.parser.oscHead)
 	}
+	s.noteOSC(s.parser.oscHead)
 	s.parser.oscHead = s.parser.oscHead[:0]
 }
 
@@ -1589,7 +1631,7 @@ func (s *terminalScreen) AtGround() bool {
 // decoder did not: at an 8-bit ST, a CAN or SUB, or an ESC that starts a new
 // sequence. The decoder holds everything after it until a BEL or ESC \.
 func (s *terminalScreen) endStringEarly() {
-	s.cursorKnown = false
+	s.stray()
 	s.decoderInString = true
 }
 
@@ -1626,7 +1668,7 @@ func (s *terminalScreen) endString() {
 	if truncated {
 		// Keys past the limit were not read; assume the command places an
 		// image, whether now or with a later chunk.
-		s.cursorKnown = false
+		s.stray()
 		s.kittyPlacementPending = true
 		return
 	}
@@ -1656,10 +1698,10 @@ func (s *terminalScreen) endString() {
 	// the last one (m=0).
 	switch {
 	case (action == 'T' || action == 'p') && !noMove && !virtual:
-		s.cursorKnown = false
+		s.stray()
 		s.kittyPlacementPending = more
 	case !hasAction && s.kittyPlacementPending && !more:
-		s.cursorKnown = false
+		s.stray()
 		s.kittyPlacementPending = false
 	}
 }
@@ -1790,6 +1832,7 @@ func (s *terminalScreen) execute(b byte) {
 	if b != 0x07 || s.parser.state != vtGround {
 		s.cursorKnown = false
 	}
+	s.trail.noteControl(b, s.parser.state == vtGround)
 	g := s.grid()
 	switch b {
 	case 0x08: // BS
@@ -1818,6 +1861,7 @@ func (s *terminalScreen) escapeDispatch(final byte) {
 	if !escapeKeepsCursor(p.intermediates, final) {
 		s.cursorKnown = false
 	}
+	s.noteEscape(p.intermediates, final)
 	if len(p.intermediates) > 0 {
 		switch p.intermediates[0] {
 		case '(':
@@ -1979,6 +2023,15 @@ func (s *terminalScreen) scrollRegionUp(top, bottom, n int) {
 			s.pushScrollback(g.rows[top+i], g.wrapped[top+i], g.prompt[top+i])
 		}
 	}
+	if top != 0 || bottom != s.height-1 {
+		s.links.rowsMoved(n, s.height)
+	}
+	if s.links.open {
+		s.links.row -= n
+		if top != 0 || bottom != s.height-1 || s.altActive && s.links.row < 0 {
+			s.stray()
+		}
+	}
 	// Recycle the rows leaving the region as the fresh rows entering it, so
 	// scrolling output allocates nothing per line.
 	recycled := s.recycleRows(g.rows[top : top+n])
@@ -2026,6 +2079,7 @@ func (s *terminalScreen) scrollRegionDown(top, bottom, n int) {
 	if n > size {
 		n = size
 	}
+	s.links.rowsMoved(n, s.height)
 	recycled := s.recycleRows(g.rows[bottom+1-n : bottom+1])
 	copy(g.rows[top+n:bottom+1], g.rows[top:bottom+1-n])
 	copy(g.wrapped[top+n:bottom+1], g.wrapped[top:bottom+1-n])
@@ -2078,11 +2132,12 @@ var decGraphicsMap = map[rune]rune{
 	'`': '◆', 'a': '▒', 'b': '␉', 'c': '␌', 'd': '␍', 'e': '␊', 'f': '°', 'g': '±',
 	'h': '␤', 'i': '␋', 'j': '┘', 'k': '┐', 'l': '┌', 'm': '└', 'n': '┼', 'o': '⎺',
 	'p': '⎻', 'q': '─', 'r': '⎼', 's': '⎽', 't': '├', 'u': '┤', 'v': '┴', 'w': '┬',
-	'x': '│', 'y': '≤', 'z': '≥', '{': 'π', '|': '≠', '}': '£', '~': '·',
+	'x': '│', 'y': '≤', 'z': '≥', '{': 'π', '|': '≠', '}': '£', '~': '·', '_': '\u00a0',
 }
 
 func (s *terminalScreen) print(r rune) {
 	s.cursorKnown = false
+	s.trail.afterGlyph = true
 	graphics := s.g0Graphics
 	if s.shiftOut {
 		graphics = s.g1Graphics
@@ -2234,6 +2289,9 @@ func (s *terminalScreen) trackKittyPlaceholder(r rune) {
 	if r != kittyPlaceholderRune {
 		return
 	}
+	// Which part of the image a cell shows depends on the cell that the program
+	// printed before it.
+	s.stray()
 	pending := vtKittyPlaceholder{valid: true, fg: s.attrs.fg, ul: s.attrs.ul}
 	// A run of placeholder cells with the same colours belongs to the same
 	// image, so the high byte carries over from the previous cell.
@@ -2326,13 +2384,14 @@ func (s *terminalScreen) csiDispatch(final byte) {
 		s.cursorKnown = false
 	}
 	s.noteUnsyncedCursorState(final)
+	groups := p.csiParams()
+	s.noteCSI(groups, final)
 	if len(p.intermediates) > 0 {
 		if string(p.intermediates) == "!" && final == 'p' {
 			s.softReset()
 		}
 		return
 	}
-	groups := p.csiParams()
 	g := s.grid()
 	if p.private != 0 {
 		if p.private == '?' && (final == 'h' || final == 'l') {
@@ -2559,6 +2618,10 @@ func (s *terminalScreen) switchScreen(toAlt bool, savedCursor bool) {
 	if toAlt == s.altActive {
 		return
 	}
+	// The client keeps the scroll region and the character sets per screen.
+	if s.top != 0 || s.bottom != s.height-1 || s.g0Graphics || s.g1Graphics || s.shiftOut || s.links.open {
+		s.trail.strayed = true
+	}
 	from := s.grid()
 	s.altActive = toAlt
 	if toAlt {
@@ -2606,7 +2669,9 @@ func (s *terminalScreen) eraseDisplay(mode int) {
 		// Only the main screen has a scrollback; on the alternate screen
 		// this erases nothing, as in the client's Buffer.clearScrollback.
 		if !s.altActive {
-			s.scrollback = vtScrollback{}
+			s.scrollback = vtScrollback{byteLimit: s.scrollback.byteLimit, lineLimit: s.scrollback.lineLimit}
+			s.trail.clears++
+			s.trail.clearedAt = s.trail.pushed
 			// The top row continues nothing now, as in the client.
 			g.wrapped[0] = false
 			// The client empties its own, however long.
@@ -2760,6 +2825,7 @@ func (s *terminalScreen) deleteLines(n int) {
 	if n > s.bottom-g.cursorRow+1 {
 		n = s.bottom - g.cursorRow + 1
 	}
+	s.links.rowsMoved(n, s.height)
 	recycled := s.recycleRows(g.rows[g.cursorRow : g.cursorRow+n])
 	copy(g.rows[g.cursorRow:s.bottom+1], g.rows[g.cursorRow+n:s.bottom+1])
 	copy(g.wrapped[g.cursorRow:s.bottom+1], g.wrapped[g.cursorRow+n:s.bottom+1])
@@ -2804,6 +2870,8 @@ func (s *terminalScreen) applySGR(groups [][]int) {
 			s.attrs.ulStyle = uint8(style)
 		case code == 5 || code == 6:
 			s.attrs.flags |= vtAttrBlink
+			// The client does not blink fast.
+			s.trail.strayed = s.trail.strayed || code == 6
 		case code == 7:
 			s.attrs.flags |= vtAttrInverse
 		case code == 8:
@@ -2831,6 +2899,11 @@ func (s *terminalScreen) applySGR(groups [][]int) {
 		case code == 38 || code == 48 || code == 58:
 			color, consumed := parseExtendedColor(groups, i)
 			i += consumed
+			// The client reads one that is incomplete or out of range in its
+			// own way.
+			if color.kind == vtColorDefault || len(group) > 6 || slices.Max(s.parser.values) > 255 {
+				s.trail.strayed = true
+			}
 			switch code {
 			case 38:
 				s.attrs.fg = color
@@ -2851,6 +2924,8 @@ func (s *terminalScreen) applySGR(groups [][]int) {
 			s.attrs.fg = vtColor{kind: vtColorIndexed, index: uint8(code - 90 + 8)}
 		case code >= 100 && code <= 107:
 			s.attrs.bg = vtColor{kind: vtColorIndexed, index: uint8(code - 100 + 8)}
+		default:
+			s.trail.strayed = true
 		}
 	}
 }
