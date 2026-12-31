@@ -46,10 +46,12 @@ class _ActivityNotifications extends LocalNotificationService {
   List<DeliveredNotification> delivered = [];
   final removed = <DeliveredNotification>[];
   int listings = 0;
+  Completer<void>? listingGate;
 
   @override
   Future<List<DeliveredNotification>> deliveredNotifications() async {
     listings++;
+    if (listingGate case final gate?) await gate.future;
     return [...delivered];
   }
 
@@ -134,6 +136,7 @@ class _Gateway implements PushMessagingGateway {
 
 class _Controller extends PushNotificationController {
   PushNavigationTarget? target;
+  Completer<void>? resolveGate;
 
   /// What each delivered push names, by its payload.
   final delivered = <String, PushNavigationTarget>{};
@@ -148,8 +151,10 @@ class _Controller extends PushNotificationController {
       const PushNotificationState(available: true, loaded: true);
 
   @override
-  Future<PushNavigationTarget?> resolve(PushRemoteMessage message) async =>
-      delivered[message.encryptedPayload] ?? target;
+  Future<PushNavigationTarget?> resolve(PushRemoteMessage message) async {
+    if (resolveGate case final gate?) await gate.future;
+    return delivered[message.encryptedPayload] ?? target;
+  }
 
   @override
   bool shouldSuppressInForeground(PushNavigationTarget target) =>
@@ -383,6 +388,51 @@ void registerAppPushNotificationBridgeTests() {
         expect(find.text('home connections'), findsOneWidget);
         expect(router.state.extra, WaitingNavigation.openSingle);
         expect(gateway.messages.hasListener, isFalse);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
+    testWidgets('unlock waits for the newest Live Activity lookup', (
+      tester,
+    ) async {
+      final auth = _LockedAuth();
+      final gate = Completer<void>();
+      final notifications = _ActivityNotifications()..listingGate = gate;
+      final (_, _, router) = await _pump(
+        tester,
+        lockedAuth: auth,
+        notifications: notifications,
+      );
+      await tapActivity(tester, 'waiting');
+      await tapActivity(tester, 'waiting/$sealedDigest');
+      auth.unlockForTest();
+      await tester.pumpAndSettle();
+      expect(router.state.uri.toString(), '/');
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(router.state.extra, WaitingNavigation.showList);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    testWidgets(
+      'a cancelled Live Activity lookup leaves the same alert tappable',
+      (tester) async {
+        final notifications = _ActivityNotifications()
+          ..delivered = [
+            const DeliveredNotification.remote('collapse', 'sealed'),
+          ];
+        final (_, controller, router) = await _pump(
+          tester,
+          target: target,
+          notifications: notifications,
+        );
+        final gate = controller.resolveGate = Completer<void>();
+        await tapActivity(tester, sealedDigest);
+        await tapActivity(tester, 'waiting');
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(router.state.extra, WaitingNavigation.openSingle);
+        await tapActivity(tester, sealedDigest);
+        expect(router.state.uri.queryParameters['tmuxWindowId'], '@3');
       },
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );

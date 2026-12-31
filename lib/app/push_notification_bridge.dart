@@ -190,10 +190,16 @@ bool pushClosedStateMatchesLocalNotification(
 
 @immutable
 class _PushTap {
-  const _PushTap(this.target, {this.sourcePage, this.waiting});
+  const _PushTap(
+    this.target, {
+    this.sourcePage,
+    this.waiting,
+    this.activityGeneration,
+  });
 
   final PushNavigationTarget? target;
   final WaitingNavigation? waiting;
+  final int? activityGeneration;
 
   /// Only the in-app Open button can reuse the terminal it was tapped on.
   final LocalKey? sourcePage;
@@ -297,6 +303,11 @@ class _PushNotificationBridgeState
       return mounted && auth != AuthState.unknown && auth != AuthState.locked;
     },
     open: (tap) {
+      // Unlocking can flush a queued tap during a newer activity lookup.
+      if (tap.activityGeneration != null &&
+          tap.activityGeneration != _activityTapGeneration) {
+        return;
+      }
       if (tap.waiting case final waiting?) {
         ref
             .read(routerProvider)
@@ -746,21 +757,44 @@ class _PushNotificationBridgeState
     final generation = ++_activityTapGeneration;
     if (digest == null) {
       _navigation.add(
-        const _PushTap(null, waiting: WaitingNavigation.openSingle),
+        _PushTap(
+          null,
+          waiting: WaitingNavigation.openSingle,
+          activityGeneration: generation,
+        ),
       );
       return;
     }
+
+    // Each activity link is a new user action, independent of the duplicate
+    // FCM callbacks tracked in _openedPayloads. A cancelled tap can be retried.
     final payload = await _deliveredActivityPayload(digest);
     if (!mounted || generation != _activityTapGeneration) return;
-    if (payload != null) {
-      await _handleOpenedMessage(
-        _localPushMessage(payload),
-        waiting: waiting,
-        activityGeneration: generation,
-      );
-    } else if (waiting) {
-      _showWaitingList();
+    if (payload == null && !waiting) return;
+    final target = payload == null
+        ? null
+        : await ref
+              .read(pushNotificationControllerProvider.notifier)
+              .resolve(_localPushMessage(payload));
+    if (!mounted ||
+        generation != _activityTapGeneration ||
+        target?.kind == PushEventKind.clear) {
+      return;
     }
+    // A bridge can serve multiple forks. Without the reference, following
+    // the bridge would pick whichever conversation happened to load first.
+    final exact =
+        target != null &&
+        (target.bridgeId == null
+            ? target.hasWindow
+            : target.acpSessionRef != null);
+    _navigation.add(
+      _PushTap(
+        target,
+        waiting: waiting && !exact ? WaitingNavigation.showList : null,
+        activityGeneration: generation,
+      ),
+    );
   }
 
   Future<String?> _deliveredActivityPayload(String digest) async {
@@ -782,10 +816,6 @@ class _PushNotificationBridgeState
     }
     return null;
   }
-
-  void _showWaitingList() => _navigation.add(
-    const _PushTap(null, waiting: WaitingNavigation.showList),
-  );
 
   Future<void> _handleInitialMessage(PushMessagingGateway gateway) async {
     final PushRemoteMessage? message;
@@ -810,14 +840,9 @@ class _PushNotificationBridgeState
   static PushRemoteMessage _localPushMessage(String payload) =>
       PushRemoteMessage(data: {'v': '1', 'p': payload});
 
-  Future<void> _handleOpenedMessage(
-    PushRemoteMessage message, {
-    bool waiting = false,
-    int? activityGeneration,
-  }) async {
+  Future<void> _handleOpenedMessage(PushRemoteMessage message) async {
     final payload = message.encryptedPayload;
-    // A fresh tap on a waiting activity can revisit the same alert.
-    if (payload == null || (!_openedPayloads.add(payload) && !waiting)) return;
+    if (payload == null || !_openedPayloads.add(payload)) return;
     if (_openedPayloads.length > 32) {
       _openedPayloads.remove(_openedPayloads.first);
     }
@@ -825,20 +850,6 @@ class _PushNotificationBridgeState
         .read(pushNotificationControllerProvider.notifier)
         .resolve(message);
     if (!mounted || target?.kind == PushEventKind.clear) return;
-    if (activityGeneration != null &&
-        activityGeneration != _activityTapGeneration) {
-      return;
-    }
-    // A bridge can serve multiple forks. Without the reference, following
-    // the bridge would pick whichever conversation happened to load first.
-    if (waiting &&
-        (target == null ||
-            (target.bridgeId == null
-                ? !target.hasWindow
-                : target.acpSessionRef == null))) {
-      _showWaitingList();
-      return;
-    }
     _navigation.add(_PushTap(target));
   }
 
