@@ -749,6 +749,63 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('filtering follows sort changes and replacement listings', (
+    tester,
+  ) async {
+    final sftp = _HostSftp(
+      files: {
+        '$_home/b.log': 2,
+        '$_home/a.log': 2,
+        '$_home/c.log': 1,
+        '$_home/.hidden.log': 1,
+        '$_home/other.txt': 3,
+      },
+      directories: {'$_home/logs'},
+    );
+    final store = MemorySftpBrowserViewStore()
+      ..saved[1] = const SftpBrowserViewSettings(
+        sortField: SftpSortField.size,
+        showHidden: false,
+      );
+    await _pumpBrowser(tester, _container(sftp, store: store));
+    await _openFilter(tester);
+    final field = find.byKey(const ValueKey('sftpFilterField'));
+    const names = [
+      'a.log',
+      'b.log',
+      'c.log',
+      'd.log',
+      '.hidden.log',
+      'logs',
+      'other.txt',
+    ];
+    await tester.enterText(field, ' LOG ');
+    await tester.pumpAndSettle();
+    expect(_listedNames(tester, names), ['logs', 'c.log', 'a.log', 'b.log']);
+    final bar = tester.widget<SftpBrowserToolbar>(
+      find.byType(SftpBrowserToolbar),
+    );
+    expect(bar.totalCount, 5);
+    expect(bar.matchCount, 4);
+
+    await tester.longPress(find.byKey(const ValueKey('sftpSortViewButton')));
+    await tester.pumpAndSettle();
+    expect(_listedNames(tester, names), ['logs', 'b.log', 'a.log', 'c.log']);
+
+    sftp.files
+      ..remove('$_home/b.log')
+      ..['$_home/d.log'] = 4;
+    await tester.tap(findTooltip('Refresh'));
+    await tester.pumpAndSettle();
+    expect(_listedNames(tester, names), ['logs', 'd.log', 'a.log', 'c.log']);
+    await tester.enterText(field, '');
+    await tester.pumpAndSettle();
+    await tester.enterText(field, '.log');
+    await tester.pumpAndSettle();
+    expect(_listedNames(tester, names), ['d.log', 'a.log', 'c.log']);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('a filter with no matches offers to clear it', (tester) async {
     final sftp = _HostSftp(files: {'$_home/notes.txt': 1});
     await _pumpBrowser(
