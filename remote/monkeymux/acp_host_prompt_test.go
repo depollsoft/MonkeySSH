@@ -357,6 +357,17 @@ func TestOrchestratorWaitCountsAPromptThatIsQueued(t *testing.T) {
 			if done := wait(10); done.TimedOut || status() != "idle" {
 				t.Fatalf("waiting for a chat that is done = %+v, status %q", done, status())
 			}
+
+			// A window that shows a fork sends its prompts there.
+			server.mu.Lock()
+			server.windows[0].nativeAcpSessionID = "fork"
+			server.mu.Unlock()
+			for tool, target := range map[string]string{"send_prompt": `"window":"@1"`, "broadcast_prompt": `"windows":["@1"]`} {
+				if out := client.callTool(t.Context(), tool, json.RawMessage(`{`+target+`,"text":"fork work"}`)); out.IsError {
+					t.Fatalf("%s: %+v", tool, out)
+				}
+				endTestTurn(t, bridge, nextQueuedSend(t, lines, "fork", "fork work"))
+			}
 		})
 	}
 }
