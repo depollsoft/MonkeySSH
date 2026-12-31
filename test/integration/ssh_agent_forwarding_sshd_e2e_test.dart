@@ -39,6 +39,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 // also needs MONKEYSSH_AGENT_FORWARDING_E2E_REAL_SSH_DIR=1 there.
 const _sshd = '/usr/sbin/sshd';
 const _sshKeygen = 'ssh-keygen';
+const _hybrid = 'ssh-mldsa44-ed25519';
 
 final _enabled = Platform.environment['MONKEYSSH_AGENT_FORWARDING_E2E'] == '1';
 final _allowsRealSshDir =
@@ -48,7 +49,7 @@ final _allowsRealSshDir =
 /// ~/.ssh/agent (10.1 and later). An unknown version counts as yes.
 bool _agentSocketsInRealSshDir() {
   try {
-    final result = Process.runSync('ssh', ['-V']);
+    final result = Process.runSync(_sshd, ['-V']);
     final match = RegExp(r'OpenSSH_(\d+)\.(\d+)')
         .firstMatch('${result.stderr}${result.stdout}');
     if (match == null) {
@@ -72,6 +73,32 @@ String? _skipReason() {
         'MONKEYSSH_AGENT_FORWARDING_E2E_REAL_SSH_DIR=1 to allow that.';
   }
   return null;
+}
+
+bool _daemonAllowsHybrid(String config) {
+  final lines = const LineSplitter().convert(config);
+  bool allows(String option) => lines.any((line) {
+    final fields = line.trim().split(RegExp(r'\s+'));
+    return fields.length == 2 &&
+        fields.first.toLowerCase() == option &&
+        fields.last.split(',').contains(_hybrid);
+  });
+
+  return allows('hostkeyalgorithms') && allows('pubkeyacceptedalgorithms');
+}
+
+Future<bool> _supportsHybrid() async {
+  final types = await Process.run('ssh', ['-Q', 'key']);
+  if (types.exitCode != 0 ||
+      !const LineSplitter().convert(types.stdout as String).contains(_hybrid)) {
+    return false;
+  }
+
+  // The client on PATH may be newer than the daemon. Our isolated config
+  // inherits sshd's algorithm defaults, without the system configuration.
+  // Older daemons that lack -G also predate the hybrid algorithm.
+  final config = await Process.run(_sshd, ['-G', '-f', '/dev/null']);
+  return config.exitCode == 0 && _daemonAllowsHybrid(config.stdout as String);
 }
 
 Future<void> _keygen(String path, String type) async {
@@ -114,6 +141,22 @@ Future<void> _waitForPort(int port) async {
 }
 
 void main() {
+  test('hybrid forwarding requires both daemon algorithm lists', () {
+    const host = 'HostKeyAlgorithms ssh-ed25519,$_hybrid';
+    const user = 'PubkeyAcceptedAlgorithms $_hybrid,ssh-ed25519';
+    expect(_daemonAllowsHybrid('$host\n$user'), isTrue);
+    expect(
+      _daemonAllowsHybrid('HostKeyAlgorithms ssh-ed25519\n$user'),
+      isFalse,
+    );
+    expect(
+      _daemonAllowsHybrid('$host\nPubkeyAcceptedAlgorithms ssh-ed25519'),
+      isFalse,
+    );
+    expect(_daemonAllowsHybrid('$host-cert\n$user'), isFalse);
+    expect(_daemonAllowsHybrid(''), isFalse);
+  });
+
   test(
     'a host authenticates onward with forwarded phone keys',
     () async {
@@ -124,12 +167,8 @@ void main() {
 
       // On OpenSSH 10.6+ exercise both signature directions and an onward
       // login. Older OpenSSH still runs the original Ed25519/RSA scenario.
-      const hybrid = 'ssh-mldsa44-ed25519';
-      final types = await Process.run('ssh', ['-Q', 'key']);
-      final supportsHybrid = const LineSplitter()
-          .convert(types.stdout as String)
-          .contains(hybrid);
-      final algorithm = supportsHybrid ? hybrid : 'ed25519';
+      final supportsHybrid = await _supportsHybrid();
+      final algorithm = supportsHybrid ? _hybrid : 'ed25519';
       await _keygen(path('host_key'), algorithm);
       await _keygen(path('login'), algorithm);
       await _keygen(path('onward_ed25519'), 'ed25519');
@@ -152,7 +191,7 @@ void main() {
       Future<int> storeKey(String name, String file) async => keys.insert(
         SshKeysCompanion.insert(
           name: name,
-          keyType: file == 'login' && supportsHybrid ? hybrid : 'ed25519',
+          keyType: file == 'login' && supportsHybrid ? _hybrid : 'ed25519',
           publicKey: await File(path('$file.pub')).readAsString(),
           privateKey: await File(path(file)).readAsString(),
         ),
@@ -251,7 +290,7 @@ AllowAgentForwarding yes
 
       final result = await service.connectToHost(hostId);
       expect(result.success, isTrue, reason: result.error);
-      expect(presentedType, supportsHybrid ? hybrid : 'ssh-ed25519');
+      expect(presentedType, supportsHybrid ? _hybrid : 'ssh-ed25519');
       final client = result.client!;
       final forwarding = service
           .getSession(result.connectionId!)!
