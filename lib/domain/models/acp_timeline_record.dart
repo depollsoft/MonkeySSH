@@ -352,6 +352,7 @@ AcpJsonMap _entryToJson(AcpTimelineEntry entry) => switch (entry) {
       'content': [for (final item in entry.content) _toolContentToJson(item)],
     if (entry.hasWholeContent) 'whole': true,
     if (entry.contentTruncated) 'contentTruncated': true,
+    if (entry.hasUnlistedDiffs) 'hasUnlistedDiffs': true,
     'images': [
       entry._imageState.embedded,
       entry._imageState.links,
@@ -437,6 +438,7 @@ AcpTimelineEntry _entryFromJson(AcpJsonMap json) {
         content: AcpJson.objectList(json['content'], AcpToolContent.fromJson),
         hasWholeContent: json['whole'] == true,
         contentTruncated: json['contentTruncated'] == true,
+        hasUnlistedDiffs: json['hasUnlistedDiffs'] == true,
         imageState: (embedded: embedded, links: links, restricted: restricted),
         locations: AcpJson.objectList(
           json['locations'],

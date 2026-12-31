@@ -602,6 +602,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     List<AcpToolContent> content = const <AcpToolContent>[],
     bool hasWholeContent = false,
     bool contentTruncated = false,
+    bool hasUnlistedDiffs = false,
     AcpToolImageResults? imageResults,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     Object? rawInput,
@@ -632,6 +633,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     content: content,
     hasWholeContent: hasWholeContent,
     contentTruncated: contentTruncated,
+    hasUnlistedDiffs: hasUnlistedDiffs,
     imageState: imageResults == null
         ? _toolImageStateFromContent(content)
         : _toolImageStateFromResults(imageResults),
@@ -668,6 +670,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     List<AcpToolContent> content = const <AcpToolContent>[],
     this.hasWholeContent = false,
     this.contentTruncated = false,
+    this.hasUnlistedDiffs = false,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     this.rawInput,
     this.rawOutput,
@@ -726,6 +729,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// True when retention discarded whole content blocks. A remaining
   /// text block may then describe only part of an omitted edit.
   final bool contentTruncated;
+
+  /// True if even the path or summary of an edit did not fit. Keep this
+  /// independent of the byte budget so the card can still warn the user.
+  final bool hasUnlistedDiffs;
 
   final _AcpToolImageState _imageState;
 
@@ -920,6 +927,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       status: nextStatus,
       content: nextContent,
       contentTruncated: update.content == null && contentTruncated,
+      hasUnlistedDiffs: update.content == null && hasUnlistedDiffs,
       hasWholeContent:
           hasWholeContent ||
           update.content != null ||
@@ -971,6 +979,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     content: [...content, item],
     hasWholeContent: hasWholeContent,
     contentTruncated: contentTruncated,
+    hasUnlistedDiffs: hasUnlistedDiffs,
     imageState: _appendToolImageState(_imageState, item),
     locations: locations,
     rawInput: rawInput,
@@ -1054,6 +1063,9 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       contentTruncated:
           later.contentTruncated ||
           (!later.hasWholeContent && contentTruncated),
+      hasUnlistedDiffs:
+          later.hasUnlistedDiffs ||
+          (!later.hasWholeContent && hasUnlistedDiffs),
       imageState: later.hasWholeContent
           ? later._imageState
           : merged._imageState,
@@ -1101,6 +1113,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         content: content,
         hasWholeContent: hasWholeContent,
         contentTruncated: contentTruncated,
+        hasUnlistedDiffs: hasUnlistedDiffs,
         locations: locations,
         imageState: _imageState,
         rawInput: rawInput,
@@ -1145,6 +1158,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     content: content,
     hasWholeContent: hasWholeContent,
     contentTruncated: contentTruncated,
+    hasUnlistedDiffs: hasUnlistedDiffs,
     locations: locations,
     imageState: _imageState,
     rawInput: rawInput ?? this.rawInput,
@@ -1203,6 +1217,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
           ) &&
           hasWholeContent == other.hasWholeContent &&
           contentTruncated == other.contentTruncated &&
+          hasUnlistedDiffs == other.hasUnlistedDiffs &&
           const ListEquality<AcpToolContent>().equals(content, other.content) &&
           const ListEquality<AcpToolLocation>().equals(
             locations,
@@ -1240,6 +1255,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       const ListEquality<McpUiAttachment>().hash(mcpUiAttachments),
       hasWholeContent,
       contentTruncated,
+      hasUnlistedDiffs,
       const ListEquality<AcpToolContent>().hash(content),
       const ListEquality<AcpToolLocation>().hash(locations),
     ),
@@ -4268,6 +4284,7 @@ class AcpTimelineBuilder {
       content: defaults?.content ?? const [],
       hasWholeContent: defaults?.hasWholeContent ?? false,
       contentTruncated: defaults?.contentTruncated ?? false,
+      hasUnlistedDiffs: defaults?.hasUnlistedDiffs ?? false,
       imageState: defaults?._imageState ?? _emptyToolImageState,
       locations: defaults?.locations ?? const [],
       rawInput: defaults?.rawInput,
@@ -5634,9 +5651,8 @@ class AcpTimelineBuilder {
       remaining -= bytes;
     }
 
-    // The user can be asked to allow a diff that does not fit, and has to be
-    // told, so there is always room for that: first for every diff, and then
-    // for the names of all files in those that have several.
+    // Reserve a notice per diff before expanding file lists or comparing
+    // text. If even these notices overflow, remember that for the card.
     final diffs = entry.content.indexed.where((item) => item.$2 is AcpToolDiff);
     for (final (index, item as AcpToolDiff) in diffs) {
       final AcpToolDiff(:path, :changes) = item;
@@ -5723,6 +5739,9 @@ class AcpTimelineBuilder {
       hasWholeContent: entry.hasWholeContent,
       contentTruncated:
           entry.contentTruncated || keptContent.length < entry.content.length,
+      hasUnlistedDiffs:
+          entry.hasUnlistedDiffs ||
+          diffs.any((diff) => !keptContent.containsKey(diff.$1)),
       locations: locations,
       rawInput: rawInput,
       rawOutput: rawOutput,

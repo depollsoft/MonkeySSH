@@ -471,6 +471,41 @@ void main() {
     expect(full, inExclusiveRange(10, 40));
   });
 
+  test('warns when even a file name cannot fit on a permission card', () {
+    for (final keepOne in [true, false]) {
+      final chat = AcpTimelineBuilder(
+        limits: const AcpTimelineLimits(maxEntryBytes: 256),
+      );
+      _apply(chat, {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'edit',
+        'title': 'edit',
+        'kind': 'edit',
+        'status': 'pending',
+        'content': [
+          if (keepOne) {'type': 'diff', 'path': _path, 'newText': 'visible'},
+          {'type': 'diff', 'path': 'x' * 300, 'newText': 'hidden'},
+        ],
+      });
+      final record = jsonDecode(jsonEncode(chat.record()!.toJson()));
+      for (final view in [
+        chat,
+        acpTimelineBuilderFromRecord(AcpJson.object(record)!),
+      ]) {
+        final diffs = _card(view).diffs;
+        expect(diffs.map((diff) => diff.path), [
+          if (keepOne) _path,
+          'Unlisted changes',
+        ]);
+        expect(diffs.last.unifiedDiff, endsWith(kAcpDiffLeftOutNotice));
+        expect(
+          approximateTimelineEntryBytes(view.snapshot().entries.single),
+          lessThanOrEqualTo(256),
+        );
+      }
+    }
+  });
+
   test('names every file only when each change has its notice', () {
     AcpJsonMap patch(int files) => {
       'type': 'diff',

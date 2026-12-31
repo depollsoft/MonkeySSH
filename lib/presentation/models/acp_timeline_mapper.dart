@@ -2547,6 +2547,10 @@ AcpToolCallEntry _mapToolCall(
   }
   // Keep the notice unless a fallback covers that file.
   diffs.addAll(leftOutDiffs.where((diff) => !coveredPaths.contains(diff.path)));
+  if (entry.hasUnlistedDiffs) {
+    const label = 'Unlisted changes';
+    diffs.add(AcpDiff(path: label, unifiedDiff: _leftOutUnifiedDiff(label)));
+  }
   final textBeforeDiffs = textualDiffs.isEmpty
       ? ''
       : textBeforeAcpDiffs(selectedRawOutput!, textualDiffs);
