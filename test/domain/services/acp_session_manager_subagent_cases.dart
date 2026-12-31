@@ -8,6 +8,7 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_json.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -845,6 +846,291 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         expect(updated.childStates['handoff-12345678-t1']?.status, 'idle');
         expect(updated.liveTools.containsKey(handoffToolId), isFalse);
         expect(updated.liveTools.containsKey(otherToolId), isTrue);
+      },
+    );
+
+    test(
+      'unannounced subagent on a single-session bridge follows live parent '
+      'permission policy toggles and provider permission mode updates',
+      () async {
+        const modeOptions = <Map<String, Object?>>[
+          {
+            'id': 'mode',
+            'name': 'Mode',
+            'category': 'mode',
+            'type': 'select',
+            'currentValue': 'default',
+            'options': [
+              {'value': 'default', 'name': 'Default'},
+              {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+            ],
+          },
+        ];
+        final (:manager, connector: _, :wire) = build(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'root',
+                'configOptions': modeOptions,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final val = params['value']! as String;
+              transport.reply(id, {
+                'configOptions': [
+                  {...modeOptions.single, 'currentValue': val},
+                ],
+              });
+              return true;
+            }
+            return false;
+          },
+        );
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+
+        // Toggle parent from Ask -> YOLO via provider permission mode; an
+        // unannounced subagent permission request must auto-approve instead of
+        // inheriting the stale constructor Ask policy.
+        await manager.setConfigOption(
+          key,
+          configId: 'mode',
+          value: 'bypassPermissions',
+        );
+        await _pump();
+
+        final yoloReqId = transport.sendServerRequest(
+          'session/request_permission',
+          {
+            'sessionId': 'unannounced-child-1',
+            'toolCall': {
+              'toolCallId': 'tc-yolo',
+              'title': 'Run command',
+              'kind': 'execute',
+            },
+            'options': [
+              {'optionId': 'allow', 'kind': 'allow_once', 'name': 'Allow'},
+              {'optionId': 'reject', 'kind': 'reject_once', 'name': 'Reject'},
+            ],
+          },
+        );
+        await _pump();
+        expect(
+          ((transport.responses[yoloReqId]?['result'] as Map?)?['outcome']
+              as Map?)?['optionId'],
+          'allow',
+        );
+        expect(
+          manager.state.byKeyValue(key.value)!.pendingPermissions,
+          isEmpty,
+        );
+
+        // Downgrade parent back to default (Ask); the next unannounced child
+        // permission request must NOT auto-approve, and surfaces once admitted.
+        await manager.setConfigOption(key, configId: 'mode', value: 'default');
+        await _pump();
+
+        final askReqId = transport.sendServerRequest(
+          'session/request_permission',
+          {
+            'sessionId': 'unannounced-child-2',
+            'toolCall': {
+              'toolCallId': 'tc-ask',
+              'title': 'Run command',
+              'kind': 'execute',
+            },
+            'options': [
+              {'optionId': 'allow', 'kind': 'allow_once', 'name': 'Allow'},
+              {'optionId': 'reject', 'kind': 'reject_once', 'name': 'Reject'},
+            ],
+          },
+        );
+        await _pump();
+        expect(transport.responses[askReqId], isNull);
+
+        announce(transport, 'root', 'unannounced-child-2', {
+          'title': 'Subagent 2',
+          'state': {'state': 'running'},
+        });
+        await _pump();
+        final pending = manager.state.byKeyValue(key.value)!.pendingPermissions;
+        expect(pending, hasLength(1));
+        expect(pending.single.sessionId, 'unannounced-child-2');
+      },
+    );
+
+    test(
+      'reconciles max(dedicated, mode) policy for subagents and enforces '
+      'readOnly subagent overrides by denying writes and allowing read prompts',
+      () async {
+        const dualOptions = <Map<String, Object?>>[
+          {
+            'id': 'approval_policy',
+            'name': 'Approval',
+            'category': 'permissions',
+            'type': 'select',
+            'currentValue': 'ask',
+            'options': [
+              {'value': 'ask', 'name': 'Ask'},
+              {'value': 'yolo', 'name': 'YOLO'},
+            ],
+          },
+          {
+            'id': 'mode',
+            'name': 'Mode',
+            'category': 'mode',
+            'type': 'select',
+            'currentValue': 'default',
+            'options': [
+              {'value': 'default', 'name': 'Default'},
+              {'value': 'bypassPermissions', 'name': 'Bypass Permissions'},
+            ],
+          },
+        ];
+        final currentOptions = [
+          for (final opt in dualOptions) Map<String, Object?>.of(opt),
+        ];
+        final (:manager, connector: _, :wire) = build(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'root',
+                'configOptions': currentOptions,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              final cid = params['configId']! as String;
+              final val = params['value']! as String;
+              for (final opt in currentOptions) {
+                if (opt['id'] == cid) opt['currentValue'] = val;
+              }
+              transport.reply(id, {'configOptions': currentOptions});
+              return true;
+            }
+            return false;
+          },
+        );
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+
+        // Switching mode=bypassPermissions while approval_policy stays ask
+        // reconciles to YOLO so subagents inherit YOLO.
+        await manager.setConfigOption(
+          key,
+          configId: 'mode',
+          value: 'bypassPermissions',
+        );
+        await _pump();
+        expect(
+          manager.state.byKeyValue(key.value)!.permissionPolicy,
+          AcpPermissionPolicy.yolo,
+        );
+
+        final yoloChildReq = transport.sendServerRequest(
+          'session/request_permission',
+          {
+            'sessionId': 'normal-subagent',
+            'toolCall': {
+              'toolCallId': 'tc-sub-yolo',
+              'title': 'Edit file',
+              'kind': 'edit',
+            },
+            'options': [
+              {'optionId': 'allow', 'kind': 'allow_once', 'name': 'Allow'},
+              {'optionId': 'reject', 'kind': 'reject_once', 'name': 'Reject'},
+            ],
+          },
+        );
+        await _pump();
+        expect(
+          ((transport.responses[yoloChildReq]?['result'] as Map?)?['outcome']
+              as Map?)?['optionId'],
+          'allow',
+        );
+
+        // Announce a readOnly subagent under the YOLO parent.
+        announce(transport, 'root', 'ro-subagent', {
+          'title': 'Read-only reviewer',
+          'state': {'state': 'running'},
+          '_meta': {
+            'monkeyssh': {'permissionPolicy': 'readOnly'},
+          },
+        });
+        await _pump();
+
+        // 1. Edit permission request on the readOnly subagent is auto-denied.
+        final editReq = transport.sendServerRequest(
+          'session/request_permission',
+          {
+            'sessionId': 'ro-subagent',
+            'toolCall': {
+              'toolCallId': 'tc-ro-edit',
+              'title': 'Edit file',
+              'kind': 'edit',
+            },
+            'options': [
+              {'optionId': 'allow', 'kind': 'allow_once', 'name': 'Allow'},
+              {'optionId': 'reject', 'kind': 'reject_once', 'name': 'Reject'},
+            ],
+          },
+        );
+        await _pump();
+        expect(
+          ((transport.responses[editReq]?['result'] as Map?)?['outcome']
+              as Map?)?['optionId'],
+          'reject',
+        );
+
+        // 2. Command subject on the readOnly subagent without reject_once is cancelled.
+        final cmdReq = transport.sendServerRequest(
+          'session/request_permission',
+          {
+            'sessionId': 'ro-subagent',
+            'subject': {
+              'type': 'command',
+              'toolCallId': 'tc-ro-cmd',
+              'command': 'rm -rf /tmp/x',
+            },
+            'options': [
+              {'optionId': 'allow', 'kind': 'allow_once', 'name': 'Allow'},
+            ],
+          },
+        );
+        await _pump();
+        expect(
+          ((transport.responses[cmdReq]?['result'] as Map?)?['outcome']
+              as Map?)?['outcome'],
+          'cancelled',
+        );
+
+        // 3. Clean read permission request on the readOnly subagent surfaces to the user
+        //    (never auto-approved or auto-denied on client side).
+        final readReq = transport.sendServerRequest(
+          'session/request_permission',
+          {
+            'sessionId': 'ro-subagent',
+            'toolCall': {
+              'toolCallId': 'tc-ro-read',
+              'title': 'Read file',
+              'kind': 'read',
+            },
+            'options': [
+              {'optionId': 'allow', 'kind': 'allow_once', 'name': 'Allow'},
+              {'optionId': 'reject', 'kind': 'reject_once', 'name': 'Reject'},
+            ],
+          },
+        );
+        await _pump();
+        expect(transport.responses[readReq], isNull);
+        expect(
+          manager.state
+              .byKeyValue(key.value)!
+              .pendingPermissions
+              .map((p) => p.sessionId),
+          ['ro-subagent'],
+        );
       },
     );
   });

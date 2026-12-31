@@ -360,8 +360,8 @@ Future<SftpBatchReport> runSftpBatch<T>({
     progress.start(index, name);
     try {
       progress.throwIfCancelled();
-      // A long transfer may make progress for hours. Give even the last
-      // pipelined packet time on a slow link, but never wait indefinitely.
+      // A long transfer may make progress for hours, but never wait
+      // indefinitely for a server that has gone silent.
       await SftpClient.withRequestTimeout(
         const Duration(minutes: 2),
         () => run(items[index], index),
@@ -773,7 +773,7 @@ Future<SftpBatchReport> uploadSftpFiles({
   Object? setupFailure;
   if (width > 1 && files.length > 1 && !progress.cancelRequested) {
     try {
-      if (await withSftpOperationTimeout(sftp.supportsHardLink)) {
+      if (await withUploadReplyLimit(sftp, () => sftp.supportsHardLink)) {
         stagingOwner = await RemoteFileService.batchStagingOwner(
           sftp,
           destination,
@@ -798,7 +798,7 @@ Future<SftpBatchReport> uploadSftpFiles({
     final remotePath = joinRemotePath(destination, file.name);
     final found =
         replacing[index] ??
-        await withSftpOperationTimeout(_statOrNull(sftp, remotePath));
+        await withUploadReplyLimit(sftp, () => _statOrNull(sftp, remotePath));
     progress.throwIfCancelled();
     if (found != null) {
       if (createOnly.contains(index)) {
@@ -846,9 +846,10 @@ Future<SftpBatchReport> uploadSftpFiles({
           if (!wroteBytes) progress.throwIfCancelled();
           publishing = true;
           try {
-            await sftp
-                .hardLink(stagedPath, remotePath)
-                .timeout(const Duration(seconds: 12));
+            await withUploadReplyLimit(
+              sftp,
+              () => sftp.hardLink(stagedPath, remotePath),
+            );
           } on SftpStatusError catch (error) {
             if (error.code == SftpStatusCode.eof ||
                 error.code == SftpStatusCode.connectionLost ||
@@ -860,8 +861,9 @@ Future<SftpBatchReport> uploadSftpFiles({
             throw const RemoteUploadUnconfirmed();
           }
         } on SftpStatusError catch (error) {
-          if (await withSftpOperationTimeout(
-            RemoteFileService.exists(sftp, remotePath),
+          if (await withUploadReplyLimit(
+            sftp,
+            () => RemoteFileService.exists(sftp, remotePath),
           )) {
             throw const SftpBatchItemFailure(_nameTaken);
           }
@@ -876,7 +878,7 @@ Future<SftpBatchReport> uploadSftpFiles({
           rethrow;
         } finally {
           try {
-            await withSftpOperationTimeout(sftp.remove(stagedPath));
+            await withUploadReplyLimit(sftp, () => sftp.remove(stagedPath));
           } on Object catch (error) {
             cleanupFailure(error);
           }

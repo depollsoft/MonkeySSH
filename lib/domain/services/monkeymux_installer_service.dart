@@ -331,7 +331,12 @@ class MonkeyMuxInstallerService {
   final AssetBundle? _assetBundle;
   static final _installCache = <int, MonkeyMuxInstallation>{};
   static final _installRequests = <int, _MonkeyMuxInstallInFlight>{};
-  static final _passiveInstallFailures = <int, (Object, StackTrace)>{};
+  static final _passiveInstallFailures =
+      <int, ({int hostId, Object error, StackTrace stackTrace})>{};
+
+  /// How many times a helper was installed or found on each host, so a check
+  /// that started earlier cannot record a failure from before it was there.
+  static final _hostHelperGenerations = <int, int>{};
   static final _uploadProgress =
       ValueNotifier<Map<int, MonkeyMuxInstallProgress>>(const {});
 
@@ -385,7 +390,7 @@ class MonkeyMuxInstallerService {
     if (confirmInstall == null) {
       final failure = _passiveInstallFailures[connectionId];
       if (failure != null) {
-        Error.throwWithStackTrace(failure.$1, failure.$2);
+        Error.throwWithStackTrace(failure.error, failure.stackTrace);
       }
     } else {
       _passiveInstallFailures.remove(connectionId);
@@ -398,6 +403,7 @@ class MonkeyMuxInstallerService {
       );
     }
 
+    final helperGeneration = _hostHelperGenerations[session.hostId];
     final request = _MonkeyMuxInstallInFlight(
       canPrompt: confirmInstall != null,
     );
@@ -418,7 +424,16 @@ class MonkeyMuxInstallerService {
           (installation) {
             if (identical(_installRequests[connectionId], request)) {
               _installCache[connectionId] = installation;
-              _passiveInstallFailures.remove(connectionId);
+              // The host has a helper now, so its other connections can find it
+              // instead of failing on what they saw before.
+              _hostHelperGenerations.update(
+                session.hostId,
+                (generation) => generation + 1,
+                ifAbsent: () => 1,
+              );
+              _passiveInstallFailures.removeWhere(
+                (_, failure) => failure.hostId == session.hostId,
+              );
             }
           },
           onError: (Object error, StackTrace stackTrace) {
@@ -427,10 +442,15 @@ class MonkeyMuxInstallerService {
             // Keep transient probe/channel failures retryable when no install
             // was attempted, so an existing helper can recover automatically.
             if (identical(_installRequests[connectionId], request) &&
+                _hostHelperGenerations[session.hostId] == helperGeneration &&
                 (request.canPrompt ||
                     error is MonkeyMuxInstallConfirmationRequiredException ||
                     error is MonkeyMuxInstallDeclinedException)) {
-              _passiveInstallFailures[connectionId] = (error, stackTrace);
+              _passiveInstallFailures[connectionId] = (
+                hostId: session.hostId,
+                error: error,
+                stackTrace: stackTrace,
+              );
             }
           },
         )
@@ -442,6 +462,15 @@ class MonkeyMuxInstallerService {
     }).ignore();
     return request.future;
   }
+
+  /// Whether [connectionId] has a verified helper (`true`), fails until the
+  /// user approves an install (`false`), or has not settled either way.
+  static bool? helperReady(int connectionId) =>
+      _installCache.containsKey(connectionId)
+      ? true
+      : _passiveInstallFailures.containsKey(connectionId)
+      ? false
+      : null;
 
   /// Clears cached install state for a disconnected SSH connection.
   void clearCache(int connectionId) {

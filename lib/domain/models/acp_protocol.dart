@@ -1568,6 +1568,17 @@ final class AcpBooleanConfigOption extends AcpSessionConfigOption {
   @override
   String get type => 'boolean';
 
+  /// Returns a copy with [currentValue] replaced by [value].
+  AcpBooleanConfigOption withCurrentValue(bool value) => AcpBooleanConfigOption(
+    id: id,
+    name: name,
+    currentValue: value,
+    description: description,
+    category: category,
+    meta: meta,
+    extensions: extensions,
+  );
+
   @override
   final AcpJsonMap meta;
 

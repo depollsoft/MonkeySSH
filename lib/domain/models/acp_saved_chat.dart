@@ -31,6 +31,7 @@ final class AcpSavedChat {
     this.childCwds = const <String, String>{},
     this.childDirectories = const <String, List<String>>{},
     this.askingChildren = const <String>[],
+    this.childPermissionPolicies = const <String, AcpPermissionPolicy>{},
     this.rewoundChildren = const <String>[],
     this.localUserMessageIds = const <String, String>{},
   });
@@ -58,6 +59,10 @@ final class AcpSavedChat {
   /// own.
   final List<String> askingChildren;
 
+  /// Explicit per-child permission policy overrides (for example `ask` or
+  /// `readOnly`) retained across restarts.
+  final Map<String, AcpPermissionPolicy> childPermissionPolicies;
+
   /// Subagents that a rewind removed.
   final List<String> rewoundChildren;
 
@@ -84,6 +89,11 @@ final class AcpSavedChat {
     if (childCwds.isNotEmpty) 'childCwds': childCwds,
     if (childDirectories.isNotEmpty) 'childDirectories': childDirectories,
     if (askingChildren.isNotEmpty) 'askingChildren': askingChildren,
+    if (childPermissionPolicies.isNotEmpty)
+      'childPermissionPolicies': {
+        for (final MapEntry(:key, :value) in childPermissionPolicies.entries)
+          key: value.name,
+      },
     if (rewoundChildren.isNotEmpty) 'rewoundChildren': rewoundChildren,
     if (localUserMessageIds.isNotEmpty) 'localIds': localUserMessageIds,
     'timeline': timeline.toJson(),
@@ -126,6 +136,9 @@ final class AcpSavedChat {
         },
         askingChildren: (json['askingChildren'] as List? ?? const <Object?>[])
             .cast<String>(),
+        childPermissionPolicies: _childPolicies(
+          json['childPermissionPolicies'],
+        ),
         rewoundChildren: (json['rewoundChildren'] as List? ?? const <Object?>[])
             .cast<String>(),
         localUserMessageIds: _strings(json['localIds']),
@@ -147,6 +160,22 @@ final class AcpSavedChat {
 
   static Map<String, String> _strings(Object? json) =>
       (json as AcpJsonMap? ?? const <String, Object?>{}).cast<String, String>();
+
+  static Map<String, AcpPermissionPolicy> _childPolicies(Object? json) {
+    final map = json as AcpJsonMap?;
+    if (map == null || map.isEmpty) {
+      return const <String, AcpPermissionPolicy>{};
+    }
+    final result = <String, AcpPermissionPolicy>{};
+    for (final MapEntry(:key, :value) in map.entries) {
+      if (value is! String) continue;
+      final policy = AcpPermissionPolicy.values
+          .where((candidate) => candidate.name == value)
+          .firstOrNull;
+      if (policy != null) result[key] = policy;
+    }
+    return result;
+  }
 }
 
 /// A saved chat and its conversation, ready to go on from, with about how much

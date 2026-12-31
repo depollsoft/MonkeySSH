@@ -7,12 +7,18 @@ class SSHHostkeyType extends SSHAlgorithm {
   static const ecdsa256 = SSHHostkeyType._('ecdsa-sha2-nistp256');
   static const ecdsa384 = SSHHostkeyType._('ecdsa-sha2-nistp384');
   static const ecdsa521 = SSHHostkeyType._('ecdsa-sha2-nistp521');
+
+  /// Hybrid ML-DSA-44 and Ed25519 host signature.
+  static const mlDsa44Ed25519 = SSHHostkeyType._('ssh-mldsa44-ed25519');
   static const ed25519 = SSHHostkeyType._('ssh-ed25519');
 
   // OpenSSH host certificates. Not in the defaults of [SSHAlgorithms]: a
   // server then presents a certificate only to clients that know which
   // certificate authority to trust, which SSHKnownHosts.hostKeyAlgorithms
   // asks for when a `@cert-authority` line names the host.
+  /// OpenSSH certificate for a hybrid host key.
+  static const mlDsa44Ed25519Cert =
+      SSHHostkeyType._('ssh-mldsa44-ed25519-cert');
   static const ed25519Cert =
       SSHHostkeyType._('ssh-ed25519-cert-v01@openssh.com');
   static const rsaSha512Cert =

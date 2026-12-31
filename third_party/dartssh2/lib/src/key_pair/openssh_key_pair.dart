@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/src/algorithm/ssh_cipher_type.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/ssh_hostkey.dart';
@@ -191,6 +192,13 @@ class OpenSSHKeyPairs {
       switch (type) {
         case 'ssh-rsa':
           keypairs.add(OpenSSHRsaKeyPair.readFrom(reader));
+          break;
+        case SSHMlDsa44Ed25519PublicKey.type:
+          final pair = OpenSSHMlDsa44Ed25519KeyPair.readFrom(reader);
+          if (!pair.toPublicKey().encode().equals(publicKeys[i])) {
+            throw const FormatException('Mismatched composite public key');
+          }
+          keypairs.add(pair);
           break;
         case 'ssh-ed25519':
           keypairs.add(OpenSSHEd25519KeyPair.readFrom(reader));
@@ -446,6 +454,55 @@ class OpenSSHRsaKeyPair with OpenSSHKeyPair {
   @override
   String toString() {
     return '$runtimeType(comment: "$comment")';
+  }
+}
+
+/// OpenSSH stores the ML-DSA-44 and Ed25519 seeds, not expanded secrets.
+class OpenSSHMlDsa44Ed25519KeyPair with OpenSSHKeyPair {
+  OpenSSHMlDsa44Ed25519KeyPair._(this._seeds, this.comment)
+      : _publicKey = SSHMlDsa44Ed25519PublicKey.derive(_seeds);
+
+  /// Generates a new composite identity from 64 cryptographically random bytes.
+  OpenSSHMlDsa44Ed25519KeyPair.generate(String comment)
+      : this._(randomBytes(64), comment);
+
+  /// Reject inconsistent private fields before using either component.
+  factory OpenSSHMlDsa44Ed25519KeyPair.readFrom(SSHMessageReader reader) {
+    final publicKey = SSHMlDsa44Ed25519PublicKey(reader.readString());
+    // Keep only the seeds, independently of the decrypted container.
+    final seeds = Uint8List.fromList(reader.readString());
+    final pair = OpenSSHMlDsa44Ed25519KeyPair._(seeds, reader.readUtf8());
+    if (!pair._publicKey.encode().equals(publicKey.encode())) {
+      throw const FormatException('Mismatched composite seeds');
+    }
+    return pair;
+  }
+
+  final Uint8List _seeds;
+  final SSHMlDsa44Ed25519PublicKey _publicKey;
+
+  @override
+  final String comment;
+
+  @override
+  String get name => SSHMlDsa44Ed25519PublicKey.type;
+
+  @override
+  String get type => name;
+
+  @override
+  SSHHostKey toPublicKey() => _publicKey;
+
+  @override
+  SSHSignature sign(Uint8List data) =>
+      SSHMlDsa44Ed25519PublicKey.sign(_seeds, data);
+
+  @override
+  void writeTo(SSHMessageWriter writer) {
+    _publicKey.writeTo(writer);
+    writer
+      ..writeString(_seeds)
+      ..writeUtf8(comment);
   }
 }
 
