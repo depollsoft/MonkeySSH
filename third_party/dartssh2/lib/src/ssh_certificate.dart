@@ -74,7 +74,7 @@ class SSHCertificateIdentity implements SSHIdentity {
 
   /// The certificate algorithm for [key]'s signature algorithm.
   @override
-  String get type => '${key.type}$_certSuffix';
+  String get type => OpenSSHCertificate.typeFor(key.type);
 
   @override
   bool get shouldProbe => key.shouldProbe;
@@ -83,9 +83,8 @@ class SSHCertificateIdentity implements SSHIdentity {
   SSHHostKey toPublicKey() => SSHRawHostKey(certificate);
 
   @override
-  FutureOr<SSHSignature> sign(Uint8List data) => key.sign(data);
-
-  static const _certSuffix = '-cert-v01@openssh.com';
+  FutureOr<SSHSignature> sign(Uint8List data) =>
+      key.signForAuthentication(data);
 
   /// The SSH user certificate type (`SSH2_CERT_TYPE_USER`).
   static const _userCertificate = 1;
@@ -105,7 +104,7 @@ class SSHCertificateIdentity implements SSHIdentity {
       final keyReader = SSHMessageReader(publicKey);
       final keyType = keyReader.readUtf8();
       final parsed = OpenSSHCertificate.parse(certificate);
-      if (parsed.type != '$keyType$_certSuffix') {
+      if (parsed.type != OpenSSHCertificate.typeFor(keyType)) {
         throw SSHKeyDecodeError(
           'Certificate is a ${parsed.type}, '
           'not a certificate for a $keyType key',

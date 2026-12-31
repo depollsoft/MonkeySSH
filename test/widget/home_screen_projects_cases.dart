@@ -1814,6 +1814,142 @@ void registerHomeProjectsCases() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    testWidgets(
+      'Inbox groups every project window before the regular five-row cutoff',
+      (tester) async {
+        TmuxWindow item(int index, String name, MuxTaskStatus status) =>
+            TmuxWindow(
+              id: '@$index',
+              index: index,
+              name: name,
+              isActive: false,
+              taskStatus: status,
+            );
+        final home = await pump(
+          tester,
+          live: [
+            LiveProject(1, 'app', [
+              _window(0, 'Selected'),
+              for (var i = 1; i <= 5; i++)
+                item(i, 'Check $i', MuxTaskStatus.watching),
+              item(6, 'Merged change', MuxTaskStatus.settled),
+              item(7, 'Review release', MuxTaskStatus.needsInput),
+            ]),
+            LiveProject(1, 'docs', [
+              item(0, 'Publish guide', MuxTaskStatus.watching),
+            ]),
+          ],
+        );
+        expect(find.text('3 more windows'), findsOneWidget);
+        expect(find.text('Review release'), findsNothing);
+        await tester.tap(findTooltip('Inbox view'));
+        await tester.pumpAndSettle();
+        expect(find.text('3 more windows'), findsNothing);
+        expect(find.text('Review release'), findsOneWidget);
+        expect(find.text('Selected'), findsOneWidget);
+        expect(find.text('Working'), findsNWidgets(2));
+        expect(find.text('Settled'), findsOneWidget);
+        expect(find.text('Check 1'), findsNothing);
+        expect(find.text('Merged change'), findsNothing);
+        expect(find.text('Publish guide'), findsNothing);
+        await tester.tap(find.text('Working').first);
+        await tester.pumpAndSettle();
+        expect(find.text('Check 5'), findsOneWidget);
+        expect(find.text('Publish guide'), findsNothing);
+        await tester.tap(find.text('Working').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Settled'));
+        await tester.pumpAndSettle();
+        expect(find.text('Merged change'), findsOneWidget);
+        expect(
+          await SettingsService(home.db).getBool(SettingKeys.muxInboxView),
+          isTrue,
+        );
+        await tester.tap(findTooltip('Inbox view'));
+        await tester.pumpAndSettle();
+        expect(find.text('3 more windows'), findsOneWidget);
+        expect(find.text('Working'), findsNothing);
+        expect(find.text('Settled'), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
+      'collapsed project Inbox counts agent requests without duplicating live alerts',
+      (tester) async {
+        await pump(
+          tester,
+          collapsed: ['app'],
+          live: [
+            const LiveProject(1, 'app', [
+              TmuxWindow(
+                id: '@1',
+                index: 1,
+                name: 'Release',
+                isActive: false,
+                taskStatus: MuxTaskStatus.needsInput,
+              ),
+              TmuxWindow(
+                id: '@2',
+                index: 2,
+                name: 'Approval',
+                isActive: false,
+                taskStatus: MuxTaskStatus.needsInput,
+                programStatus: TerminalProgramStatus(
+                  state: TerminalProgramState.blocked,
+                  kind: TerminalProgramBlockedKind.permission,
+                ),
+              ),
+              TmuxWindow(
+                id: '@3',
+                index: 3,
+                name: 'Deploy',
+                isActive: false,
+                taskStatus: MuxTaskStatus.needsInput,
+                nativeAcpBridgeId: 'bridge',
+                nativeAcpProviderId: 'builtin:claude-code',
+                nativeAcpSessionId: 'main',
+              ),
+              TmuxWindow(
+                id: '@4',
+                index: 4,
+                name: 'Plan',
+                isActive: false,
+                taskStatus: MuxTaskStatus.needsInput,
+                nativeAcpBridgeId: 'other',
+                nativeAcpProviderId: 'builtin:claude-code',
+              ),
+            ]),
+          ],
+          chats: [
+            fakeAcpSession(
+              key: AcpSessionKey.of(
+                hostId: 1,
+                providerId: 'builtin:claude-code',
+                bridgeId: 'bridge',
+                acpSessionId: 'main',
+              ),
+              pendingPermissions: [
+                AcpPendingPermission(
+                  requestKey: 'deploy',
+                  sessionId: 'main',
+                  toolCallId: 'deploy',
+                  options: const [],
+                  requestedAt: DateTime(2026),
+                ),
+              ],
+            ),
+          ],
+        );
+        expect(find.bySemanticsLabel(RegExp('2 windows need')), findsOne);
+        await tester.tap(findTooltip('Inbox view'));
+        await tester.pumpAndSettle();
+        expect(find.bySemanticsLabel(RegExp('4 windows need')), findsOne);
+        expect(find.text('Release'), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
     testWidgets('folds a long window list', (tester) async {
       await pump(tester, windows: 8);
       expect(find.text('window 4'), findsOneWidget);
