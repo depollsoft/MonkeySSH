@@ -1422,9 +1422,7 @@ exit 17
             when(() => control.stderr).thenAnswer(
               (_) => Stream.value(
                 utf8.encode(
-                  missing
-                      ? 'monkeymux: monkeymux session "work" is not running; attach before opening control'
-                      : 'transport dropped',
+                  missing ? _missingWorkspaceMessage() : 'transport dropped',
                 ),
               ),
             );
@@ -1442,6 +1440,7 @@ exit 17
                       ),
               ),
             );
+            expect(await service.isWorkspaceMissing(session, 'work'), missing);
           },
         );
       }
@@ -5765,6 +5764,15 @@ class _MockByteSink extends Mock implements StreamSink<Uint8List> {}
 
 class _MockMonkeyMuxInstaller extends Mock
     implements MonkeyMuxInstallerService {}
+
+/// What the bundled helper prints when no server runs workspace "work".
+String _missingWorkspaceMessage() {
+  final helper = File('remote/monkeymux/main.go').readAsStringSync();
+  final message = RegExp(
+    r'Errorf\("([^"]*%q is not running; attach before opening control)"',
+  ).firstMatch(helper)!.group(1)!;
+  return 'monkeymux: ${message.replaceAll('%q', '"work"')}\n';
+}
 
 const _fakeInstallation = MonkeyMuxInstallation(
   executablePath: '/home/tester/.monkeyssh/bin/monkeymux',

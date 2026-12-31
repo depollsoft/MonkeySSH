@@ -105,6 +105,7 @@ void registerAppTests() {
               .thenAnswer((_) async => null);
           when(notifications.consumeLaunchAcpNotification)
               .thenAnswer((_) async => null);
+          when(hosts.getConnectOnLaunchHosts).thenAnswer((_) async => []);
           when(hosts.watchHostMetadata).thenAnswer((_) {
             calls.add('listen:shortcuts');
             return const Stream.empty();

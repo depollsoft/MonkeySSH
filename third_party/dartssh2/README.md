@@ -13,12 +13,28 @@ upstream; replace this directory with the released package once it does.
 
 ## Patch
 
+`ssh-mldsa44-ed25519` follows [OpenSSH 10.6](https://github.com/openssh/openssh-portable/blob/V_10_6_P1/ssh-mldsa-eddsa.c)
+and [the SSH composite signatures draft](https://datatracker.ietf.org/doc/draft-ietf-sshm-composite-sigs/).
+The library combines `pqcrypto` ML-DSA-44 with PineNaCl Ed25519 and requires
+both signatures. OpenSSH key files store two 32-byte seeds. Parsing derives
+the public key and checks it against both copies in the file. Client and
+forwarded-agent signing use `signForAuthentication` to keep ML-DSA work off
+the calling isolate. The plain host key is preferred when available. As for
+other host certificates, `ssh-mldsa44-ed25519-cert` requires explicit opt-in.
+
 The SFTP batch uploader uses two additions in `lib/src/sftp/sftp_client.dart`.
 `createPrivateFile` requests owner-only permissions at exclusive creation.
 The caller verifies them on the handle before writing. On servers advertising
 version 1 of `hardlink@openssh.com`, `hardLink` publishes a completed file
 without replacing a destination created by another client. Its request
 payload lives in `sftp_packet_ext.dart`.
+
+`SftpClient.withRequestTimeout` limits how long the requests of an operation
+wait for a silent server. The time starts again with each answer to a request
+in front, because a slow link can need minutes for the data sent before.
+`lib/src/utils/pending_requests.dart` tracks this order by registration, so
+the request counter can wrap without changing which deadlines advance.
+`requestWithTimeout` does the same and also covers test doubles.
 
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:
 

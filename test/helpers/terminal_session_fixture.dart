@@ -63,6 +63,7 @@ Host buildSelectionTestHost({required int id}) => Host(
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 class TerminalSessionFixture {

@@ -741,6 +741,7 @@ void main() {
           agentHandoff: const Value(true),
           agentOrchestrator: const Value(true),
           autoForwardPorts: const Value(true),
+          connectOnLaunch: const Value(true),
         ),
       );
       await a.db
@@ -777,7 +778,8 @@ void main() {
       expect(
         imported.agentHandoff ||
             imported.agentOrchestrator ||
-            imported.autoForwardPorts,
+            imported.autoForwardPorts ||
+            imported.connectOnLaunch,
         isFalse,
       );
       expect(imported.password, 'saved value');
@@ -1963,6 +1965,51 @@ void main() {
     final changed = (await b.hosts.getAll()).single;
     expect(changed.autoConnectCommand, isNull);
     expect(changed.autoConnectRequiresConfirmation, isTrue);
+  });
+
+  test('connect on launch survives a rename but not a changed route', () async {
+    final entry = await a.add('entry');
+    final bastion = await a.add('bastion');
+    final server = await a.add('server');
+    await a.hosts.updateFields(
+      bastion,
+      HostsCompanion(jumpHostId: Value(entry)),
+    );
+    await a.hosts.updateFields(
+      server,
+      HostsCompanion(jumpHostId: Value(bastion)),
+    );
+    await _exchange(a, b);
+    final id = (await b.hosts.getAll())
+        .singleWhere((host) => host.label == 'server')
+        .id;
+    Future<bool> afterSync(int changed, HostsCompanion change) async {
+      await b.hosts.updateFields(
+        id,
+        const HostsCompanion(connectOnLaunch: Value(true)),
+      );
+      await a.hosts.updateFields(changed, change);
+      await _exchange(a, b);
+      return (await b.hosts.getById(id))!.connectOnLaunch;
+    }
+
+    expect(
+      await afterSync(server, const HostsCompanion(label: Value('renamed'))),
+      isTrue,
+    );
+    expect((await b.hosts.getById(id))!.label, 'renamed');
+    expect(
+      await afterSync(server, const HostsCompanion(hostname: Value('a.test'))),
+      isFalse,
+    );
+    expect(
+      await afterSync(bastion, const HostsCompanion(hostname: Value('b.test'))),
+      isFalse,
+    );
+    expect(
+      await afterSync(entry, const HostsCompanion(hostname: Value('c.test'))),
+      isFalse,
+    );
   });
 
   test('an active dependent session defers the entire route change until disconnect', () async {

@@ -2481,6 +2481,10 @@ class SSHTransportTestHooks {
 /// The key type each plain host key algorithm takes, and the signature
 /// algorithm the key signs with.
 const _plainHostKeyAlgorithms = {
+  SSHHostkeyType.mlDsa44Ed25519: (
+    type: 'ssh-mldsa44-ed25519',
+    signature: 'ssh-mldsa44-ed25519',
+  ),
   SSHHostkeyType.ed25519: (type: 'ssh-ed25519', signature: 'ssh-ed25519'),
   SSHHostkeyType.rsaSha1: (type: 'ssh-rsa', signature: 'ssh-rsa'),
   SSHHostkeyType.rsaSha256: (type: 'ssh-rsa', signature: 'rsa-sha2-256'),

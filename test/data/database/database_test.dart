@@ -772,6 +772,31 @@ void main() {
       },
     );
 
+    test('v15 adds connect on launch, off for existing hosts', () async {
+      final file = await createTestDbFile('connect-on-launch-v14');
+      final old = AppDatabase.forTesting(NativeDatabase(file));
+      await old
+          .into(old.hosts)
+          .insert(
+            HostsCompanion.insert(
+              label: 'one',
+              hostname: 'one.example',
+              username: 'ops',
+            ),
+          );
+      await old.customStatement(
+        'ALTER TABLE hosts DROP COLUMN connect_on_launch',
+      );
+      await old.customStatement('PRAGMA user_version = 14');
+      await old.close();
+
+      final migrated = AppDatabase.forTesting(NativeDatabase(file));
+      addTearDown(migrated.close);
+      final host = await migrated.select(migrated.hosts).getSingle();
+      expect(host.label, 'one');
+      expect(host.connectOnLaunch, isFalse);
+    });
+
     test(
       'v13 preserves existing switches and mute survives reopening',
       () async {
