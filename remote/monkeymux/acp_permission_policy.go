@@ -690,8 +690,23 @@ func selectHandoffPermissionModeValue(spec handoffSelectSpec, targetPolicy strin
 	return pickHandoffPermissionChoice(spec.options, spec.current, false, targetPolicy)
 }
 
+// Auto can authorize commands inside Antigravity. Its local edit policy
+// describes what MonkeyMux may approve, not what a child may select.
+func antigravityAutoExceedsPolicy(providerID, mode, allowedPolicy string) bool {
+	return providerID == "builtin:antigravity-acp" && mode == "auto" &&
+		allowedPolicy != "" && allowedPolicy != acpPermissionPolicyYolo
+}
+
+func antigravityOptionExceedsPolicy(providerID string, opt handoffConfigOption, value any, allowedPolicy string) bool {
+	mode, ok := value.(string)
+	return ok && isHandoffModeSelectOption(opt) && antigravityAutoExceedsPolicy(providerID, mode, allowedPolicy)
+}
+
 func handoffModeValueExceedsPolicy(providerID string, spec handoffSelectSpec, targetID string, allowedPolicy string) bool {
 	allowedPolicy = normalizeAcpPermissionPolicy(allowedPolicy)
+	if antigravityAutoExceedsPolicy(providerID, targetID, allowedPolicy) {
+		return true
+	}
 	if allowedPolicy == "" {
 		return false
 	}
@@ -725,6 +740,9 @@ func handoffModeValueExceedsPolicy(providerID string, spec handoffSelectSpec, ta
 
 func handoffConfigOptionValueExceedsPolicy(providerID string, opt handoffConfigOption, value any, allowedPolicy string) bool {
 	allowedPolicy = normalizeAcpPermissionPolicy(allowedPolicy)
+	if antigravityOptionExceedsPolicy(providerID, opt, value, allowedPolicy) {
+		return true
+	}
 	if allowedPolicy == "" {
 		return false
 	}
@@ -909,6 +927,9 @@ func validateHandoffSessionOptionsForPolicy(providerID, label string, opts hando
 	}
 	targetRank := acpPermissionPolicyRank(targetPolicy)
 	for _, opt := range opts.configOptions {
+		if antigravityOptionExceedsPolicy(providerID, opt, opt.currentStr, targetPolicy) {
+			return prefix + "Antigravity Auto exceeds the inherited permission policy."
+		}
 		currentPolicy := inferHandoffPermissionPolicyFromOption(providerID, opt)
 		desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
 		if !ok {
@@ -926,6 +947,9 @@ func validateHandoffSessionOptionsForPolicy(providerID, label string, opts hando
 	}
 	modeSpec := opts.modeSpec()
 	if modeSpec.optionID == "" && modeSpec.hasLegacy {
+		if antigravityAutoExceedsPolicy(providerID, modeSpec.current, targetPolicy) {
+			return prefix + "Antigravity Auto exceeds the inherited permission policy."
+		}
 		currentPolicy := inferHandoffPermissionPolicyFromModeSpec(providerID, modeSpec)
 		desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
 		if !ok {

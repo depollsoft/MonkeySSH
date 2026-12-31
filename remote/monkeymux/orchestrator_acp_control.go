@@ -1089,7 +1089,8 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 				continue
 			}
 			currentPolicy := inferHandoffPermissionPolicyFromOption(b.providerID, opt)
-			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank ||
+				antigravityOptionExceedsPolicy(b.providerID, opt, opt.currentStr, targetPolicy)
 			if pass > 0 && !isDowngrade {
 				continue
 			}
@@ -1128,7 +1129,8 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 		b.mu.Unlock()
 		if modeSpec.optionID == "" && modeSpec.hasLegacy {
 			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(b.providerID, modeSpec)
-			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank ||
+				antigravityAutoExceedsPolicy(b.providerID, modeSpec.current, targetPolicy)
 			if (pass == 0 || isDowngrade) && (!explicitMode || isDowngrade) {
 				desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
 				if !ok {

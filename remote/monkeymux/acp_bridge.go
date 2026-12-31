@@ -218,6 +218,7 @@ type acpBridgeInfo struct {
 	// clients show. HandoffChild marks the bridge of an agent another agent
 	// handed a task to. See acp_session_claim.go.
 	RecoveryPending  bool     `json:"recoveryPending,omitempty"`
+	RecoveryMode     string   `json:"recoveryMode,omitempty"`
 	OpenSessionIDs   []string `json:"openSessionIds,omitempty"`
 	HandoffChild     bool     `json:"handoffChild,omitempty"`
 	SessionTitle     string   `json:"sessionTitle,omitempty"`
@@ -581,6 +582,7 @@ type acpBridge struct {
 	// a session is set up on it; see acp_session_claim.go.
 	resumeSessionID string
 	recoveredChat   bool
+	recoveryMode    string
 	recoverySetup   chan struct{} // guarded by mu, closed when the first load starts
 	recoveryOwner   string        // connection admitted to configure this adapter
 	// handoffBusy holds the sessions with a handed-off task still running
@@ -5294,6 +5296,9 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	info.PermissionSessionRef, info.InputSessionRef = pending.oldestPermission.sessionRef, pending.oldestInput.sessionRef
 	info.CompletedSessionRef, info.CompletedSessionSince = b.push.completedSessionRef, b.push.completedSessionSince
 	info.PushDelivered = b.push.deliveredSnapshotLocked()
+	if info.RecoveryPending {
+		info.RecoveryMode = recoveryAcpMode(b.providerID, info.PermissionPolicy, b.recoveryMode)
+	}
 	return info
 }
 

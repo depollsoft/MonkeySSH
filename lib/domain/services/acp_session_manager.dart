@@ -1739,12 +1739,15 @@ class AcpSessionManager {
 
     // Opening Recents can join a helper-restored adapter through the
     // session claim before this device has seen its workspace snapshot.
-    if (remoteBridge != null &&
-        remoteBridge.recoveryPending &&
-        remoteBridge.providerId == providerId &&
-        remoteBridge.reportsSession(acpSessionId)) {
-      recoveredWindow = true;
-    }
+    final recoveryBridge =
+        remoteBridge != null &&
+            remoteBridge.recoveryPending &&
+            remoteBridge.sessionId == null &&
+            remoteBridge.providerId == providerId &&
+            remoteBridge.reportsSession(acpSessionId)
+        ? remoteBridge
+        : null;
+    if (recoveryBridge != null) recoveredWindow = true;
 
     final foregroundCancelled =
         selectOnSuccess && (stillWanted != null || recoveredWindow)
@@ -1817,13 +1820,7 @@ class AcpSessionManager {
         ? read
         : await _readSavedChat(key);
     final predecessor =
-        saved == null &&
-            snapshot == null &&
-            !takeOver &&
-            remoteBridge?.recoveryPending == true &&
-            remoteBridge?.sessionId == null &&
-            remoteBridge?.providerId == providerId &&
-            remoteBridge!.reportsSession(acpSessionId)
+        saved == null && snapshot == null && !takeOver && recoveryBridge != null
         ? await _readRecoveryPredecessor(key)
         : null;
 
@@ -1922,14 +1919,27 @@ class AcpSessionManager {
               : saved?.chat.key == key
               ? saved?.chat.state
               : predecessor);
+      // A recovered bridge can be newer than the copy on this device.
+      // Older helpers only supply the policy, so keep the exact local mode
+      // when it is consistent with that policy.
+      final recovery = providerId == AcpBuiltinProviderIds.antigravity
+          ? recoveryBridge
+          : null;
+      final hostPolicy = recovery?.permissionPolicy;
       final restartMode =
           permissionPolicy == null ||
               permissionPolicy == AcpPermissionPolicy.autoAcceptEdits
-          ? _SessionController._restartModeFor(previous)
+          ? _SessionController._confirmedRestartMode(
+              recovery?.recoveryMode ??
+                  _SessionController._restartModeFor(previous),
+              hostPolicy ?? previous?.permissionPolicy,
+            )
           : null;
       final restartPolicy =
           permissionPolicy ??
           switch (restartMode) {
+            _ when hostPolicy == AcpPermissionPolicy.readOnly =>
+              AcpPermissionPolicy.readOnly,
             'auto' || 'accept-edits' => AcpPermissionPolicy.autoAcceptEdits,
             'default' || 'plan'
                 when previous?.permissionPolicy ==
@@ -2173,12 +2183,7 @@ class AcpSessionManager {
       // A disconnect can interrupt setup after initialize but before the
       // settings reach the adapter. Until the first successful session/load,
       // reapply the saved settings when the unclaimed adapter is opened.
-      final freshAdapter =
-          recoveredWindow &&
-          liveBridge.providerId == providerId &&
-          liveBridge.sessionId == null &&
-          liveBridge.reportsSession(acpSessionId) &&
-          liveBridge.recoveryPending;
+      final freshAdapter = recoveryBridge != null;
       return _Continue(
         _attachAndOpen(
           hostId: hostId,
@@ -2191,7 +2196,9 @@ class AcpSessionManager {
           permissionPolicy:
               freshAdapter &&
                   providerId == AcpBuiltinProviderIds.antigravity &&
-                  (permissionPolicy != null || restartMode != null)
+                  (permissionPolicy != null ||
+                      restartMode != null ||
+                      hostPolicy != null)
               ? restartPolicy
               : restored
               ? existing._permissionPolicy
@@ -5859,6 +5866,17 @@ class AcpSessionManager {
       host: AcpHostKey(hostId),
       bridgeId: bridgeId,
     );
+    // A remembered grant is a request to select a provider mode. Keep both
+    // the capability service and the published chat on Ask until the new
+    // process reports Auto or Accept edits. A handoff has its own checks.
+    final requestAntigravityEdits =
+        launch.providerId == AcpBuiltinProviderIds.antigravity &&
+        permissionPolicy == AcpPermissionPolicy.autoAcceptEdits &&
+        !inheritPermissionPolicy &&
+        (startedBridge || freshHelperAdapter || existingSessionId == null);
+    final initialPolicy = requestAntigravityEdits
+        ? AcpPermissionPolicy.ask
+        : permissionPolicy;
     final sharedAttachment = _liveAttachment(bridgeKey);
     final attachment =
         sharedAttachment ??
@@ -5874,7 +5892,7 @@ class AcpSessionManager {
           capabilityServiceFactory: _capabilityServiceFactory(
             hostId: hostId,
             cwd: cwd,
-            permissionPolicy: permissionPolicy,
+            permissionPolicy: initialPolicy,
           ),
           clock: _clock,
           diagnostics: _diagnostics,
@@ -5908,7 +5926,7 @@ class AcpSessionManager {
       workspace: workspace,
       clock: _clock,
       diagnostics: _diagnostics,
-      permissionPolicy: permissionPolicy,
+      permissionPolicy: initialPolicy,
       preserveHostYoloPermissions: preserveHostYoloPermissions,
       inheritPermissionPolicy: inheritPermissionPolicy,
       // A stored session the running agent does not own yet needs the same
@@ -6049,6 +6067,7 @@ class AcpSessionManager {
     // has loaded its history and still owns the destination.
     if (cancelled != null) controller._dispatchHolds++;
     final openFuture = controller.open(
+      requestAntigravityEdits: requestAntigravityEdits,
       restartMode: restartMode,
       fallbackTranscript: restoring ? replacing._timelineBuilder : null,
       cancelled: cancelled,
@@ -11575,6 +11594,7 @@ class _SessionController {
   /// Opens the session: initializes the connection and creates/loads/resumes
   /// the ACP session capability-adaptively.
   Future<AcpSessionKey> open({
+    required bool requestAntigravityEdits,
     required _BackgroundAttach? background,
     required bool Function()? cancelled,
     required int hostId,
@@ -11836,8 +11856,7 @@ class _SessionController {
         // Explicit launch picks and saved provider modes take precedence.
         final saved = _savedConfigForNewSession;
         final applyEdits =
-            providerId == AcpBuiltinProviderIds.antigravity &&
-            _permissionPolicy == AcpPermissionPolicy.autoAcceptEdits &&
+            requestAntigravityEdits &&
             !_skipSavedPermissionOptions &&
             !_workspace.initialConfigOptions.containsKey('mode') &&
             saved?.configOptions['mode'] == null &&
@@ -18272,10 +18291,18 @@ class _SessionController {
         state.key.providerId != AcpBuiltinProviderIds.antigravity) {
       return null;
     }
-    final mode =
-        _modeOption(state)?.currentValue ?? state.modeState?.currentModeId;
+    return _confirmedRestartMode(
+      _modeOption(state)?.currentValue ?? state.modeState?.currentModeId,
+      state.permissionPolicy,
+    );
+  }
+
+  static String? _confirmedRestartMode(
+    String? mode,
+    AcpPermissionPolicy? policy,
+  ) {
     if (mode == 'default' || mode == 'plan') return mode;
-    return state.permissionPolicy == AcpPermissionPolicy.autoAcceptEdits &&
+    return policy == AcpPermissionPolicy.autoAcceptEdits &&
             (mode == 'auto' || mode == 'accept-edits')
         ? mode
         : null;
@@ -18297,8 +18324,7 @@ class _SessionController {
 
   Future<void> _restoreAntigravityMode({String? restartMode}) async {
     if (_permissionPolicy != AcpPermissionPolicy.autoAcceptEdits &&
-        !(_permissionPolicy == AcpPermissionPolicy.ask &&
-            (restartMode == 'plan' || restartMode == 'default'))) {
+        _permissionPolicy != AcpPermissionPolicy.ask) {
       return;
     }
     try {
@@ -18830,6 +18856,14 @@ class _SessionController {
       for (final MapEntry(:key, :value) in picks.entries)
         if (!ignored.contains(key)) key: value,
     };
+    // A restrictive launch override is scoped to this chat. Persisting it
+    // here would silently disable the saved edit grant on the next launch.
+    final saved = _savedConfigForNewSession;
+    if (_key.providerId == AcpBuiltinProviderIds.antigravity &&
+        (confirmed['mode'] == 'default' || confirmed['mode'] == 'plan') &&
+        saved?.permissionPolicy == AcpPermissionPolicy.autoAcceptEdits) {
+      confirmed.remove('mode');
+    }
     if (confirmed.isEmpty) return;
     final permissionIds = <String>{};
     final nonPermissionIds = <String>{};
@@ -19048,7 +19082,12 @@ class _SessionController {
       }
     }
 
-    final savedModeId = saved.legacyModeId;
+    final pickedMode = explicitPicks['mode'];
+    final savedModeId =
+        _key.providerId == AcpBuiltinProviderIds.antigravity &&
+            pickedMode is String
+        ? pickedMode
+        : saved.legacyModeId;
     final modeState = _state.modeState;
     final legacyModeIsEffort =
         modeState != null && isAcpLegacyModeEffort(modeState);
@@ -19514,6 +19553,20 @@ class _SessionController {
             );
           }
         }
+      }
+      // Auto can also approve commands. The local edits tier alone cannot
+      // confirm an edits-only handoff if Antigravity ignored the downgrade.
+      if (_key.providerId == AcpBuiltinProviderIds.antigravity &&
+          targetPolicy != AcpPermissionPolicy.yolo &&
+          _currentAntigravityMode == 'auto') {
+        throw _LaunchException(
+          _key,
+          const AcpSessionError(
+            kind: AcpSessionErrorKind.protocol,
+            message: 'Antigravity did not apply the inherited permission restriction.',
+            retryable: true,
+          ),
+        );
       }
     } finally {
       _applyInheritedPermissions = false;

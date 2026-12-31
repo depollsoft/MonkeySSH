@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -37,9 +38,76 @@ func TestAntigravityAutoPermissionMode(t *testing.T) {
 	if !handoffModeValueExceedsPolicy("builtin:antigravity-acp", spec, "auto", acpPermissionPolicyAsk) {
 		t.Error("an Ask handoff must not be able to select Auto")
 	}
+	const provider = "builtin:antigravity-acp"
+	const edits = acpPermissionPolicyAutoAcceptEdits
+	if !handoffModeValueExceedsPolicy(provider, spec, "auto", edits) ||
+		!handoffConfigOptionValueExceedsPolicy(provider, mode, "auto", edits) {
+		t.Error("an edits-only handoff must not be able to select Auto")
+	}
+	if handoffModeValueExceedsPolicy(provider, spec, "accept-edits", edits) ||
+		handoffConfigOptionValueExceedsPolicy(provider, mode, "accept-edits", edits) {
+		t.Error("an edits-only handoff must be able to select Accept edits")
+	}
+	for _, opts := range []handoffSessionOptions{
+		{configOptions: []handoffConfigOption{mode}},
+		{hasLegacyModes: true, legacyMode: "auto", legacyModes: mode.options},
+	} {
+		if problem := validateHandoffSessionOptionsForPolicy(provider, "", opts, edits); problem == "" {
+			t.Error("an edits-only handoff cannot remain in Auto")
+		}
+	}
 	mode.options = []handoffModelOption{{id: "auto"}, {id: "plan"}}
 	if got := inferHandoffPermissionPolicyFromOption("builtin:antigravity-acp", mode); got != "" {
 		t.Errorf("ambiguous Auto workflow policy = %q", got)
+	}
+}
+
+func TestAntigravityRecoveryMode(t *testing.T) {
+	const provider = "builtin:antigravity-acp"
+	for _, mode := range []string{"auto", "accept-edits"} {
+		b := &acpBridge{
+			id: "0123456789abcdef0123456789abcdef", providerID: provider,
+			sessionID: "chat", servedDone: make(chan struct{}),
+			sessionOptions: map[string]handoffSessionOptions{"chat": {
+				hasLegacyModes: true, legacyMode: mode,
+				legacyModes: []handoffModelOption{{id: "auto"}, {id: "accept-edits"}, {id: "default"}},
+			}},
+		}
+		s := &muxServer{windows: []*muxWindow{{
+			id: "@1", name: "Antigravity", cwd: "/tmp", nativeAcpBridgeID: b.id,
+			nativeAcpProviderID: provider, nativeAcpSessionID: "chat", nativeAcpDefaultStore: true,
+		}}}
+		s.trackInProcessAcpBridge(b)
+		windows := s.recoveryWindowsLocked()
+		s.enrichRecoveryNativePolicies(windows)
+		data, err := json.Marshal(windowRecovery{Windows: windows})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved windowRecovery
+		if err := json.Unmarshal(data, &saved); err != nil {
+			t.Fatal(err)
+		}
+		restored := saved.restore().Windows[0]
+		if restored.NativeAcpMode != mode || restored.NativeAcpPermissionPolicy != acpPermissionPolicyAutoAcceptEdits {
+			t.Fatalf("lost confirmed %q during window recovery", mode)
+		}
+		replacement := &acpBridge{
+			providerID: provider, recoveredChat: true, resumeSessionID: "chat",
+			hostPermissionPolicy: restored.NativeAcpPermissionPolicy, recoveryMode: restored.NativeAcpMode,
+		}
+		if info := replacement.snapshot(); !info.RecoveryPending || info.RecoveryMode != mode {
+			t.Errorf("missing %q before the first load", mode)
+		}
+		replacement.hostPermissionPolicy = acpPermissionPolicyAsk
+		if replacement.snapshot().RecoveryMode != "" {
+			t.Error("Ask must take precedence over a recovered edit grant")
+		}
+		replacement.hostPermissionPolicy = restored.NativeAcpPermissionPolicy
+		replacement.sessionID = "chat"
+		if replacement.snapshot().RecoveryMode != "" {
+			t.Error("recovered mode leaked after the first load")
+		}
 	}
 }
 

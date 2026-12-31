@@ -1598,7 +1598,8 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 				return "Permission settings changed while configuring the agent."
 			}
 			currentPolicy := inferHandoffPermissionPolicyFromOption(task.agent.ProviderID, opt)
-			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank ||
+				antigravityOptionExceedsPolicy(task.agent.ProviderID, opt, opt.currentStr, targetPolicy)
 			if pass > 0 && !isDowngrade {
 				continue
 			}
@@ -1689,7 +1690,8 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 		}
 		if modeSpec.optionID == "" && modeSpec.hasLegacy {
 			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(task.agent.ProviderID, modeSpec)
-			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank ||
+				antigravityAutoExceedsPolicy(task.agent.ProviderID, modeSpec.current, targetPolicy)
 			if (pass == 0 || isDowngrade) && (!explicitMode || isDowngrade) {
 				desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
 				if !ok {

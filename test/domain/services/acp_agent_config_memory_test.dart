@@ -1814,6 +1814,7 @@ void main() {
       ];
 
       FakeAcpBridgeConnector connector({
+        String initialMode = 'default',
         bool legacyOnly = false,
         void Function(FakeAcpTransport, Object)? onEdits,
         void Function(FakeAcpTransport, Object)? onDefault,
@@ -1845,7 +1846,7 @@ void main() {
                           .where((p) => p['configId'] == 'mode')
                           .firstOrNull?['value']
                       as String? ??
-                  'default';
+                  initialMode;
               wire.reply(id, {
                 'sessionId': 'agy',
                 if (!legacyOnly) 'configOptions': options(current),
@@ -2143,29 +2144,101 @@ void main() {
         },
       );
 
+      FakeAcpBridgeConnector recoveryConnector({
+        String? mode,
+        AcpPermissionPolicy? policy,
+      }) => connector(
+        metadataBuilder: (id) => id == 'replacement'
+            ? MonkeyMuxAcpBridgeMetadata(
+                id: id,
+                provider: 'Antigravity',
+                providerId: providerId,
+                commandHash: 'hash',
+                state: MonkeyMuxAcpProviderState.running,
+                openSessionIds: const {'agy'},
+                recoveryPending: true,
+                recoveryMode: mode,
+                permissionPolicy: policy,
+                clientCount: 0,
+                pendingRequestCount: 0,
+                inFlightTurnCount: 0,
+                lastActivity: DateTime(2026),
+                startedAt: DateTime(2026),
+                nextSequence: 1,
+              )
+            : fakeAcpBridgeMetadata(id),
+      );
+
+      for (final (mode, requested, expected) in [
+        ('auto', null, 'auto'),
+        ('accept-edits', AcpPermissionPolicy.autoAcceptEdits, 'accept-edits'),
+        ('auto', AcpPermissionPolicy.ask, 'default'),
+      ]) {
+        test(
+          'recovers $mode with $requested on a device without history',
+          () async {
+            final bridge = recoveryConnector(
+              mode: mode,
+              policy: AcpPermissionPolicy.autoAcceptEdits,
+            );
+            bridge.availableBridges.add('replacement');
+            final manager = buildManager(bridge);
+            final result = await manager.reconnectSession(
+              hostId: 1,
+              providerId: providerId,
+              bridgeId: 'replacement',
+              acpSessionId: 'agy',
+              cwd: '/repo',
+              restoredWindow: true,
+              permissionPolicy: requested,
+            );
+            expect(result, isA<AcpSessionLaunchStarted>());
+            final key = (result as AcpSessionLaunchStarted).key;
+            final state = manager.state.byKeyValue(key.value)!;
+            expect(
+              (state.configOptions.single as AcpSelectConfigOption)
+                  .currentValue,
+              expected,
+            );
+            expect(
+              state.permissionPolicy,
+              requested ?? AcpPermissionPolicy.autoAcceptEdits,
+            );
+          },
+        );
+      }
+
+      test('rejects an edits-only handoff when the agent keeps Auto', () async {
+        final bridge = connector(
+          initialMode: 'auto',
+          onEdits: (wire, id) =>
+              wire.reply(id, {'configOptions': options('auto')}),
+        );
+        final manager = buildManager(bridge);
+        final key = await startNew(
+          manager,
+          permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+        );
+        final result = await manager.handOffSession(
+          key,
+          providerId: providerId,
+          cwd: '/repo',
+          permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+        );
+        expect(
+          bridge.transportList.last
+              .paramsFor('session/set_config_option')
+              .map((p) => p['value']),
+          contains('accept-edits'),
+        );
+        expect(result, isA<AcpSessionLaunchFailed>());
+      });
+
       for (final cold in [false, true]) {
         test(
           'fresh adapter uses explicit Ask or the saved predecessor (cold $cold)',
           () async {
-            final bridge = connector(
-              metadataBuilder: (id) => id == 'replacement'
-                  ? MonkeyMuxAcpBridgeMetadata(
-                      id: id,
-                      provider: 'Antigravity',
-                      providerId: providerId,
-                      commandHash: 'hash',
-                      state: MonkeyMuxAcpProviderState.running,
-                      openSessionIds: const {'agy'},
-                      recoveryPending: true,
-                      clientCount: 0,
-                      pendingRequestCount: 0,
-                      inFlightTurnCount: 0,
-                      lastActivity: DateTime(2026),
-                      startedAt: DateTime(2026),
-                      nextSequence: 1,
-                    )
-                  : fakeAcpBridgeMetadata(id),
-            );
+            final bridge = recoveryConnector();
             final first = buildManager(bridge);
             final old = await startNew(first, providerId: providerId);
             await first.setConfigOption(old, configId: 'mode', value: 'auto');
@@ -2241,6 +2314,72 @@ void main() {
         },
       );
 
+      for (final pick in ['default', 'plan']) {
+        test(
+          'launching in $pick overrides the edit grant for this chat only',
+          () async {
+            await configStore.savePermissionPolicy(
+              1,
+              providerId,
+              AcpPermissionPolicy.autoAcceptEdits,
+            );
+            final bridge = connector(initialOptions: true);
+            final manager = buildManager(bridge);
+            final key = await startNew(
+              manager,
+              providerId: providerId,
+              workspace: AcpSessionWorkspaceOptions(
+                initialConfigOptions: {'mode': pick},
+              ),
+            );
+            final state = manager.state.byKeyValue(key.value)!;
+            expect(
+              (state.configOptions.single as AcpSelectConfigOption)
+                  .currentValue,
+              pick,
+            );
+            expect(state.permissionPolicy, AcpPermissionPolicy.ask);
+            expect(
+              (await configStore.read(1, providerId)).permissionPolicy,
+              AcpPermissionPolicy.autoAcceptEdits,
+            );
+            final next = await startNew(manager, providerId: providerId);
+            expect(
+              manager.state.byKeyValue(next.value)!.permissionPolicy,
+              AcpPermissionPolicy.autoAcceptEdits,
+            );
+          },
+        );
+      }
+
+      test('a refused edit grant never becomes active during setup', () async {
+        await configStore.savePermissionPolicy(
+          1,
+          providerId,
+          AcpPermissionPolicy.autoAcceptEdits,
+        );
+        final pending = Completer<void Function()>();
+        final bridge = connector(
+          onEdits: (wire, id) =>
+              pending.complete(() => wire.replyError(id, -32602, 'Refused')),
+        );
+        final manager = buildManager(bridge);
+        final opening = startNew(
+          manager,
+          providerId: providerId,
+          onSessionPublished: (_) {},
+        );
+        final refuse = await pending.future;
+        final beforeReply = manager.state.sessions.single.permissionPolicy;
+        refuse();
+        final key = await opening;
+        expect(beforeReply, AcpPermissionPolicy.ask);
+        expect(
+          manager.state.byKeyValue(key.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
+      });
+
       test('mode restore timeout leaves the loaded chat available', () async {
         var attempted = false;
         final bridge = connector(
@@ -2276,6 +2415,11 @@ void main() {
         );
         expect(attempted, isTrue);
         expect(result, isA<AcpSessionLaunchStarted>());
+        final next = (result as AcpSessionLaunchStarted).key;
+        expect(
+          manager.state.byKeyValue(next.value)!.permissionPolicy,
+          AcpPermissionPolicy.ask,
+        );
       });
 
       for (final explicitAsk in [false, true]) {
