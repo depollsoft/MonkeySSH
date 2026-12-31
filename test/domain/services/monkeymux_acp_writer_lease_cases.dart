@@ -1517,6 +1517,21 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         expect(bridge.got, isEmpty);
       });
 
+      test('an overflow invalidates a pending steer and rewind even without lost sends', () async {
+        final bridge = await connected();
+        bridge.gap = true;
+        final outcomes = <Future<Object?>>[];
+        await bridge.breakLink(() {
+          outcomes
+            ..add(bridge.steer())
+            ..add(bridge.steer(method: 'session/rewind'))
+            ..add(bridge.prompt(2));
+        });
+        expect(bridge.got, [2]);
+        expect(_fate(await outcomes[0]), _neverArrived);
+        expect(_fate(await outcomes[1]), _neverArrived);
+      });
+
       test(
         'a prompt does not go out when part of the replay is gone',
         () async {

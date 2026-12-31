@@ -237,8 +237,8 @@ final class MonkeyMuxAcpInputLog {
   /// Records that the bridge no longer has all that happened since. Another
   /// turn may have begun, so no prompt goes out into it. A stop still does: a
   /// turn that says that much is most likely the one it was meant for.
-  void missedEvents() {
-    for (final frame in _untaken) {
+  void missedEvents(Iterable<MonkeyMuxAcpInputFrame> waiting) {
+    for (final frame in _untaken.followedBy(waiting)) {
       if (frame.dependsOnTurn && !frame.isCancel) frame.outdated = true;
     }
   }

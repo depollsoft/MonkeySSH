@@ -4451,7 +4451,7 @@ final class MonkeyMuxAcpTransport
     if (highWater > _lastDeliveredSequence) {
       _replayWindowRetainedFrom = retainedFrom;
       _replayWindowHighWaterSequence = highWater;
-      _inputLog.missedEvents();
+      _inputLog.missedEvents(_pendingInputFrames);
     }
     const error = MonkeyMuxAcpBridgeException(
       MonkeyMuxAcpBridgeErrorKind.replayOverflow,
@@ -4585,10 +4585,13 @@ final class MonkeyMuxAcpTransport
   set openRequests(AcpOpenRequests requests) => _openRequests = requests;
 
   /// Whether input has to wait after a reconnect until all the chat missed is
-  /// here: some was lost and goes first, or it stops a turn that may be over.
+  /// here. Lost input goes first. A Stop, steer or rewind can belong to
+  /// an earlier turn even when no input was lost.
   bool get _mayHoldInput =>
       !_inputLog.isEmpty ||
-      _pendingInputFrames.any((frame) => frame.isCancel) ||
+      _pendingInputFrames.any(
+        (frame) => frame.dependsOnTurn && frame.prompt == null,
+      ) ||
       _hasPromptOfUnknownFate;
 
   bool get _hasPromptOfUnknownFate => _sentPrompts.values.any(
