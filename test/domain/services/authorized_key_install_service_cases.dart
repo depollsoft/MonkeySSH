@@ -393,41 +393,71 @@ ${buildAuthorizedKeyReplacementScript(_otherEd25519, keyLine, verified: false)}
           },
         );
 
-        test(
-          'all writers leave another install’s lock and entries intact',
-          () async {
-            file.writeAsStringSync('$_otherEd25519 old\n$keyLine\n');
-            final lock = Directory(
-              '${file.parent.path}/.monkeyssh-authorized-keys.lock',
-            )..createSync();
+        test('SIGKILL releases the lock while an active writer excludes manual installs', () async {
+          file.writeAsStringSync('$_otherEd25519 old\n');
+          const unrelated = 'ssh-rsa OTHER unrelated';
+          // Stop the append after its write, before the shell can run any
+          // exit trap. A manual install must fail here and succeed afterwards.
+          final manual = buildManualAuthorizedKeyCommand(unrelated);
+          final script =
+              '''
+chmod() {
+  /bin/sh -s <<'MANUAL'
+$manual
+MANUAL
+  echo "manual-status=\$?"
+  kill -KILL "\$\$"
+}
+${buildAuthorizedKeyInstallScript(keyLine)}
+''';
+          final result = await _runAsLoginShell(
+            shells.first,
+            keyLine,
+            home: home,
+            script: script,
+          );
+          expect(result.stdout, contains(RegExp('manual-status=[1-9]')));
+          expect(file.readAsLinesSync(), ['$_otherEd25519 old', keyLine]);
+          final retry = await Process.run(
+            shells.first,
+            ['-c', manual],
+            environment: {'PATH': '/usr/bin:/bin', 'HOME': home.path},
+            includeParentEnvironment: false,
+          );
+          expect(retry.exitCode, 0);
+          expect(
+            await replace(verified: true),
+            AuthorizedKeyInstallOutcome.replaced,
+          );
+          expect(file.readAsLinesSync().where((line) => line.isNotEmpty), [
+            keyLine,
+            unrelated,
+          ]);
+        });
+
+        test('missing lock tools never permit an unlocked write', () async {
+          file.writeAsStringSync('$_otherEd25519 old\n');
+          for (final script in [
+            buildAuthorizedKeyInstallScript(keyLine),
+            buildAuthorizedKeyReplacementScript(
+              _otherEd25519,
+              keyLine,
+              verified: false,
+            ),
+          ]) {
             final result = await _runAsLoginShell(
               shells.first,
               keyLine,
               home: home,
-              script: buildAuthorizedKeyReplacementScript(
-                _otherEd25519,
-                keyLine,
-                verified: true,
-              ),
+              script: 'PATH=/nonexistent\n$script',
             );
             expect(
               parseAuthorizedKeyInstallOutput(result.stdout),
-              AuthorizedKeyInstallOutcome.busy,
+              AuthorizedKeyInstallOutcome.lockUnavailable,
             );
-            final manual = await Process.run(
-              shells.first,
-              [
-                '-c',
-                buildManualAuthorizedKeyCommand('ssh-rsa OTHER unrelated'),
-              ],
-              environment: {'PATH': '/usr/bin:/bin', 'HOME': home.path},
-              includeParentEnvironment: false,
-            );
-            expect(manual.exitCode, isNot(0));
-            expect(lock.existsSync(), isTrue);
-            expect(file.readAsStringSync(), '$_otherEd25519 old\n$keyLine\n');
-          },
-        );
+            expect(file.readAsStringSync(), '$_otherEd25519 old\n');
+          }
+        });
 
         test('refuses to replace a symlink', () async {
           final target = File('${home.path}/target')

@@ -117,26 +117,15 @@ String buildAuthorizedKeyLine(String publicKey, {String? comment}) {
 /// key) goes to `/bin/sh` on the channel's stdin.
 const authorizedKeyInstallCommand = 'exec /bin/sh -s';
 
-// Lock a stable name beside the file: rename replaces the file's inode.
-// mkdir works on both Linux and macOS. A competing writer must retry, never
-// remove another writer's lock or continue after a failed acquisition.
-const _writerLockName = '.monkeyssh-authorized-keys.lock';
+// Linux flock and BSD lockf both lock the open file description. Use the
+// directory because a replacement changes the file's inode. Keep descriptor
+// 9 open through publication. Even SIGKILL releases it without a stale file.
+// Also embedded inside the manual command's single-quoted /bin/sh script.
 const _lockAuthorizedKeys =
-    'lock="\$d/$_writerLockName"\n'
-    r"""
-src=
-dst=
-cleanup() {
-  if [ -f "$src" ]; then rm "$src"; fi
-  if [ -f "$dst" ]; then rm "$dst"; fi
-  rmdir "$lock"
-}
-if ! mkdir "$lock" 2>/dev/null; then
-  if [ -d "$lock" ]; then result busy; else result write_failed; fi
-fi
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
-""";
+    r'exec 9<"$d"; '
+    'if command -v flock >/dev/null 2>&1; then flock -n 9; '
+    'elif command -v lockf >/dev/null 2>&1; then lockf -s -t 0 9; '
+    'else result no_lock; fi || result busy;';
 
 /// The POSIX script body that appends the key line held in `$key`.
 ///
@@ -161,7 +150,7 @@ if [ ! -d "$d" ]; then
   mkdir -p "$d" && chmod 700 "$d" || result mkdir_failed
 fi
 '''
-    '$_lockAuthorizedKeys'
+    '$_lockAuthorizedKeys\n'
     r"""
 t=${key%% *}
 b=${key#* }
@@ -236,11 +225,19 @@ f="$d/authorized_keys"
 [ -d "$d" ] || result cannot_replace
 umask 077
 '''
-      '$_lockAuthorizedKeys'
+      '$_lockAuthorizedKeys\n'
       r"""
 [ -f "$f" ] && [ -s "$f" ] && [ ! -L "$f" ] || result cannot_replace
 [ -w "$f" ] || result write_failed
 export LC_ALL=C
+src=
+dst=
+cleanup() {
+  if [ -f "$src" ]; then rm "$src"; fi
+  if [ -f "$dst" ]; then rm "$dst"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 src=$(mktemp "$d/.authorized_keys.src.XXXXXXXX") || result write_failed
 dst=$(mktemp "$d/.authorized_keys.new.XXXXXXXX") || result write_failed
 # Some awk implementations truncate records with embedded NULs. The cmp
@@ -299,7 +296,7 @@ if [ "$verified" = 1 ]; then result replaced; else result added; fi
 /// A short command a person can paste into a terminal on the server to
 /// authorize [keyLine] by hand.
 ///
-/// Run the lock and its exit trap in /bin/sh even from fish or csh.
+/// Acquire the same directory lock in /bin/sh even from fish or csh.
 /// It appends only when no line starts with the key
 /// type and blob (comment lines start with `#`, so they don't count), and the
 /// leading newline keeps the key off a last line that lacks one.
@@ -307,8 +304,8 @@ if [ "$verified" = 1 ]; then result replaced; else result added; fi
 String buildManualAuthorizedKeyCommand(String keyLine) {
   final parts = keyLine.split(' ');
   return "/bin/sh -c 'umask 077; mkdir -p ~/.ssh && cd ~/.ssh && chmod 700 . || exit 1; "
-      'mkdir $_writerLockName || exit 1; trap "rmdir $_writerLockName" EXIT; '
-      'trap "exit 1" HUP INT TERM; '
+      r'result() { echo "Key install failed ($1)" >&2; exit 1; }; d=.; '
+      '$_lockAuthorizedKeys '
       'touch authorized_keys && chmod 600 authorized_keys || exit 1; '
       'grep -q "^${parts[0]} ${parts[1]}" authorized_keys || '
       "printf \"\\n%s\\n\" \"$keyLine\" >> authorized_keys'";
@@ -327,6 +324,9 @@ enum AuthorizedKeyInstallOutcome {
 
   /// Another writer holds the remote authorized_keys lock.
   busy,
+
+  /// No supported lock utility is available on the host.
+  lockUnavailable,
 
   /// The key was already authorized; nothing was written.
   alreadyPresent,
@@ -361,6 +361,7 @@ AuthorizedKeyInstallOutcome parseAuthorizedKeyInstallOutput(String output) {
     'added' => AuthorizedKeyInstallOutcome.added,
     'present' => AuthorizedKeyInstallOutcome.alreadyPresent,
     'busy' => AuthorizedKeyInstallOutcome.busy,
+    'no_lock' => AuthorizedKeyInstallOutcome.lockUnavailable,
     'replaced' => AuthorizedKeyInstallOutcome.replaced,
     'cannot_replace' => AuthorizedKeyInstallOutcome.cannotReplace,
     'restricted' => AuthorizedKeyInstallOutcome.restrictedCopy,
@@ -384,6 +385,8 @@ String describeAuthorizedKeyInstallOutcome(
         'entry in ~/.ssh/authorized_keys or install without replacing it.',
   AuthorizedKeyInstallOutcome.busy =>
     'Another key install may be running. Try again when it finishes.',
+  AuthorizedKeyInstallOutcome.lockUnavailable =>
+    'The host needs flock or lockf to update authorized_keys safely.',
   AuthorizedKeyInstallOutcome.alreadyPresent =>
     'The key was already in ~/.ssh/authorized_keys.',
   AuthorizedKeyInstallOutcome.restrictedCopy =>
