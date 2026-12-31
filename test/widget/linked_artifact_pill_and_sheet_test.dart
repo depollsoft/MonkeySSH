@@ -288,6 +288,56 @@ void main() {
     });
 
     testWidgets(
+      'renders pills in explicit MonkeyMux order even when a file leads an open PR',
+      (tester) async {
+        const pinnedFile = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.file,
+          path: '/Users/dev/MonkeySSH/docs/reconnect-spec.md',
+          title: 'Reconnect spec',
+          pinned: true,
+          order: 1,
+          createdAtEpochSeconds: 100,
+        );
+        const secondaryPr = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.pullRequest,
+          url: 'https://github.com/depollsoft/MonkeySSH/pull/482',
+          number: 482,
+          status: LinkedArtifactStatus.open,
+          pinned: false,
+          order: 2,
+          createdAtEpochSeconds: 200,
+        );
+
+        await tester.pumpWidget(
+          _wrap(
+            SizedBox(
+              width: 600,
+              child: LinkedArtifactFloatingBar(
+                artifacts: const [secondaryPr, pinnedFile],
+                onOpenSheet: () {},
+              ),
+            ),
+          ),
+        );
+
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('linked-artifact-floating-pill-0')),
+            matching: find.text('Reconnect spec'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('linked-artifact-floating-pill-1')),
+            matching: find.text('#482'),
+          ),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
       'collapsible mode toggles between expanded row and corner chip',
       (tester) async {
         var collapsed = false;
