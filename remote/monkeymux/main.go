@@ -800,11 +800,14 @@ type controlMessage struct {
 	AgentTool      string `json:"agentTool,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
 
-	// Artifact, ArtifactURL, and ArtifactPath configure report_artifact and
-	// remove_artifact (window-artifacts-v1).
-	Artifact     *windowLinkedArtifact `json:"artifact,omitempty"`
-	ArtifactURL  string                `json:"artifactUrl,omitempty"`
-	ArtifactPath string                `json:"artifactPath,omitempty"`
+	// Artifact, ArtifactURL, ArtifactPath, ArtifactPinned, and
+	// ArtifactPlacement configure report_artifact and remove_artifact
+	// (window-artifacts-v1).
+	Artifact          *windowLinkedArtifact `json:"artifact,omitempty"`
+	ArtifactURL       string                `json:"artifactUrl,omitempty"`
+	ArtifactPath      string                `json:"artifactPath,omitempty"`
+	ArtifactPinned    *bool                 `json:"artifactPinned,omitempty"`
+	ArtifactPlacement string                `json:"artifactPlacement,omitempty"`
 
 	// WorktreePath, WorktreeAction, and SessionScope report, update, remove,
 	// or clear active git worktrees for a window via set_window_worktree.
@@ -11162,6 +11165,7 @@ func (w *muxWindow) setNativeAcpSessionIDLocked(sessionID string) bool {
 		if len(filtered) == 0 {
 			w.linkedArtifacts = nil
 		} else {
+			reindexWindowLinkedArtifacts(filtered)
 			w.linkedArtifacts = filtered
 		}
 	}
