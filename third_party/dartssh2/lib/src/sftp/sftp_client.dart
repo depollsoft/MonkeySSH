@@ -716,21 +716,20 @@ class SftpClient {
         data: Uint8List.sublistView(data, at - offset, at - offset + length),
       ),
     );
+    final replies = <SftpResponsePacket>[];
     // None may be under way any more when an error is reported.
     for (var i = 0; i < pieces.length; i++) {
-      await pieces.values.elementAt(i).then<void>((_) {}, onError: (_) {});
+      await pieces.values.elementAt(i).then<void>(replies.add, onError: (_) {});
     }
-    late SftpResponsePacket reply;
-    // In the order of the file, so that a refusal is reported and not that the
-    // rest ran out of time after it.
-    for (final at in pieces.keys.toList()..sort()) {
-      reply = await pieces[at]!;
+    for (final reply in replies) {
       if (reply is! SftpStatusPacket || reply.code != SftpStatusCode.ok) {
         return reply;
       }
     }
+    // A refusal says more than that another piece got no answer.
+    await Future.wait(pieces.values);
     file._moved += data.length;
-    return reply;
+    return replies.last;
   }
 
   Future<SftpResponsePacket> _sendLStat(String path) async {

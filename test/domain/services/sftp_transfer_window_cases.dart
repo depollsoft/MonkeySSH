@@ -916,31 +916,48 @@ void registerDomainServicesSftpTransferWindowTests() {
         }
       });
 
-      test('reports the refusal of a piece, not the silence after it', () {
-        fakeAsync((async) {
-          late final _Server server;
-          server =
-              _Server(
-                  async,
-                  bytesPerSecond: 128 * _kib,
-                  transfersLeaveRoom: () => isUsed,
-                )
-                ..answersWrite = (request) {
-                  if (request.offset < _mib) return null;
-                  server.silent = true;
-                  return _status(request.requestId, SftpStatusCode.failure);
-                };
-          Object? result;
-          SftpClient.withRequestTimeout(const Duration(seconds: 10), () async {
-            final file = await server.client.createPrivateFile('/home/demo/a');
-            await file.writeBytes(Uint8List(_mib));
-            await file.writeBytes(Uint8List(_chunk), offset: _mib);
-          }).then<void>((_) {}, onError: (Object error) => result = error);
-          async.elapse(const Duration(minutes: 1));
-          expect(server.silent, isTrue);
-          expect(result, isA<SftpStatusError>());
+      for (final (which, isFirst) in [('first', true), ('last', false)]) {
+        test('reports the refusal of the $which piece, not that another got no '
+            'answer', () {
+          fakeAsync((async) {
+            const start = 2 * _mib;
+            var pieces = 0;
+            late final _Server server;
+            server =
+                _Server(
+                    async,
+                    bytesPerSecond: 128 * _kib,
+                    transfersLeaveRoom: () => isUsed,
+                  )
+                  ..answersWrite = (request) {
+                    final SftpWritePacket(:requestId, :offset, :data) = request;
+                    if (offset < start) return null;
+                    pieces++;
+                    final isRefused = isFirst
+                        ? offset == start
+                        : offset + data.length == start + _chunk;
+                    server.forgets = (_) => isFirst != (offset == start);
+                    return isRefused
+                        ? _status(requestId, SftpStatusCode.failure)
+                        : null;
+                  };
+            Object? result;
+            SftpClient.withRequestTimeout(
+              const Duration(seconds: 10),
+              () async {
+                final file = await server.client.createPrivateFile(
+                  '/home/demo/a',
+                );
+                await file.writeBytes(Uint8List(start));
+                await file.writeBytes(Uint8List(_chunk), offset: start);
+              },
+            ).then<void>((_) {}, onError: (Object error) => result = error);
+            async.elapse(const Duration(minutes: 1));
+            expect(pieces, greaterThan(1));
+            expect(result, isA<SftpStatusError>());
+          });
         });
-      });
+      }
 
       test('arrives right whatever server and user do', () {
         for (var seed = 0; seed < 40; seed++) {
