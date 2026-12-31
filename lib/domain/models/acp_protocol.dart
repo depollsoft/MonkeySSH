@@ -1701,6 +1701,7 @@ final class AcpSessionSetupResult implements AcpExtensible {
   /// Creates a session setup result.
   const AcpSessionSetupResult({
     this.sessionId,
+    this.isReplay = false,
     this.modes,
     this.models,
     this.configOptions = const <AcpSessionConfigOption>[],
@@ -1711,7 +1712,10 @@ final class AcpSessionSetupResult implements AcpExtensible {
   });
 
   /// Parses a session setup result.
-  factory AcpSessionSetupResult.fromJson(AcpJsonMap json) {
+  factory AcpSessionSetupResult.fromJson(
+    AcpJsonMap json, {
+    bool isReplay = false,
+  }) {
     final modes = AcpJson.objectField(json, 'modes');
     final meta = AcpJson.meta(json);
     final models =
@@ -1719,6 +1723,7 @@ final class AcpSessionSetupResult implements AcpExtensible {
         AcpJson.objectField(json, 'modelState') ??
         (AcpJson.listField(json, 'models') == null ? null : json);
     return AcpSessionSetupResult(
+      isReplay: isReplay,
       sessionId: AcpJson.identifier(json, 'sessionId'),
       modes: modes == null
           ? _modeStateFromProviderMeta(meta)
@@ -1749,6 +1754,9 @@ final class AcpSessionSetupResult implements AcpExtensible {
 
   /// New session identifier, when the operation creates one.
   final String? sessionId;
+
+  /// Whether this setup was replayed from the bridge's history.
+  final bool isReplay;
 
   /// Legacy mode state.
   final AcpSessionModeState? modes;

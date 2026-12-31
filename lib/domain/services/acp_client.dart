@@ -1364,7 +1364,10 @@ final class AcpClient {
       case kAcpBridgeSessionSetupMethod:
         final params = AcpJson.object(notification.params);
         if (params != null) {
-          final setup = AcpSessionSetupResult.fromJson(params);
+          final setup = AcpSessionSetupResult.fromJson(
+            params,
+            isReplay: notification.isReplay,
+          );
           final sessionId = setup.sessionId;
           if (sessionId != null && sessionId.isNotEmpty) {
             _latestSessionSetups

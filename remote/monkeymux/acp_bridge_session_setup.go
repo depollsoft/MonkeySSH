@@ -43,13 +43,14 @@ type acpStoredSessionSetup struct {
 }
 
 type acpSessionOptionRequest struct {
-	sessionID   string
-	method      string
-	configID    string
-	value       json.RawMessage
-	modelID     string
-	modeID      string
-	observedSeq uint64
+	sessionID       string
+	method          string
+	configID        string
+	value           json.RawMessage
+	modelID         string
+	modeID          string
+	observedSeq     uint64
+	observedModeSeq uint64
 }
 
 func isAcpSessionOptionMethod(method string) bool {
@@ -856,6 +857,44 @@ func handoffSelectSpecAllowsValue(spec handoffSelectSpec, value string, isMode b
 	return !isMode || !acpIsPermissionLikeModeID(spec.optionID)
 }
 
+// A reply to any selector can include an older mode. Reconcile once, before
+// sharing it with peers, retaining it for reattach or waking a host request.
+func (b *acpBridge) reconcileConfigModeLocked(req acpSessionOptionRequest, result json.RawMessage) json.RawMessage {
+	if b.providerID != "builtin:antigravity-acp" || req.method != acpSetConfigOptionMethod ||
+		b.sessionSetupObservedSeqLocked(req.sessionID, "session/set_mode", "") == req.observedModeSeq {
+		return result
+	}
+	var answer map[string]json.RawMessage
+	if json.Unmarshal(result, &answer) != nil {
+		return result
+	}
+	mode := b.sessionOptions[req.sessionID].modeSpec().current
+	value, _ := json.Marshal(mode)
+	options, changed := patchAcpConfigOptionValue(answer["configOptions"], "mode", value)
+	if !changed {
+		return result
+	}
+	answer["configOptions"] = options
+	patched, _ := json.Marshal(answer)
+	return patched
+}
+
+// A recovery checkpoint can run before the app sends its updated policy.
+// Drop the session grant atomically with a confirmed downgrade, without
+// changing an older client's local edit grant on an initial Default setup.
+func (b *acpBridge) noteAntigravityDowngradeLocked(sessionID, previous string) {
+	if (previous != "auto" && previous != "accept-edits") || b.providerID != "builtin:antigravity-acp" {
+		return
+	}
+	mode := b.sessionOptions[sessionID].modeSpec().current
+	if (mode == "default" || mode == "plan") && b.hostPermissionPolicyForSessionLocked(sessionID) == acpPermissionPolicyAutoAcceptEdits {
+		if b.hostPermissionPolicyBySession == nil {
+			b.hostPermissionPolicyBySession = make(map[string]string)
+		}
+		b.hostPermissionPolicyBySession[sessionID] = acpPermissionPolicyAsk
+	}
+}
+
 // applySessionOptionResponseLocked updates both the orchestrator options view
 // and the retained client setup snapshot after a session/set_config_option,
 // session/set_model, or session/set_mode call succeeds.
@@ -866,12 +905,11 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 	if !validAcpSessionID(req.sessionID) {
 		return acpWireMessage{}, false
 	}
-	// The live mode takes precedence even over an explicit reply. Keep the
-	// retained selector consistent with the clients and handoff tasks.
-	if b.providerID == "builtin:antigravity-acp" &&
-		(req.method == "session/set_mode" || (req.method == "session/set_config_option" && req.configID == "mode")) &&
-		b.sessionSetupObservedSeqLocked(req.sessionID, req.method, req.configID) != req.observedSeq {
-		return acpWireMessage{}, false
+	if b.providerID == "builtin:antigravity-acp" {
+		if req.method == "session/set_mode" && b.sessionSetupObservedSeqLocked(req.sessionID, req.method, "") != req.observedSeq {
+			return acpWireMessage{}, false
+		}
+		defer b.noteAntigravityDowngradeLocked(req.sessionID, b.sessionOptions[req.sessionID].modeSpec().current)
 	}
 	switch req.method {
 	case "session/set_config_option":
@@ -986,7 +1024,9 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 				return acpWireMessage{}, false
 			}
 			reported = strings.TrimSpace(req.modeID)
-		} else if entry := b.ensureSessionSetupLocked(req.sessionID); entry != nil {
+		}
+		if reported != "" && (explicit != "" || b.providerID == "builtin:antigravity-acp") {
+			entry := b.ensureSessionSetupLocked(req.sessionID)
 			entry.modeObservedSeq++
 			if raw, ok := entry.fields["configOptions"]; ok {
 				if id := acpMatchingSelectConfigOptionID(raw, "mode", "mode", reported); id != "" {

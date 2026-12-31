@@ -2874,6 +2874,9 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 				b.sessionOptionRequests = make(map[string]acpSessionOptionRequest)
 			}
 			req.observedSeq = b.sessionSetupObservedSeqLocked(req.sessionID, req.method, req.configID)
+			if b.providerID == "builtin:antigravity-acp" && req.method == acpSetConfigOptionMethod {
+				req.observedModeSeq = b.sessionSetupObservedSeqLocked(req.sessionID, "session/set_mode", "")
+			}
 			b.sessionOptionRequests[id] = req
 		}
 	}
@@ -3691,6 +3694,9 @@ func (b *acpBridge) publishRouted(
 		delete(b.inFlightSteers, providerResponseID)
 		delete(b.rewindRequests, providerResponseID)
 		b.settleAnnouncedSteerLocked(providerResponseID, envelope)
+		if req, ok := b.sessionOptionRequests[providerResponseID]; ok && len(envelope.Error) == 0 {
+			envelope.Result = b.reconcileConfigModeLocked(req, envelope.Result)
+		}
 		b.settleConfigOptionRequestLocked(providerResponseID, envelope)
 		delete(b.inFlightAuthRequests, providerResponseID)
 		privateClientID, isPrivateResponse = b.privateResponseClients[providerResponseID]

@@ -776,6 +776,9 @@ func (b *acpBridge) observeSessionOptionsUpdateLocked(sessionID, kind string, pa
 		b.sessionOptions = map[string]handoffSessionOptions{}
 	}
 	opts := b.sessionOptions[sessionID]
+	if b.providerID == "builtin:antigravity-acp" {
+		defer b.noteAntigravityDowngradeLocked(sessionID, opts.modeSpec().current)
+	}
 	changed := false
 	switch kind {
 	case "current_model_update":

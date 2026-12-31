@@ -174,13 +174,23 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 	// hostRequest delivers a reply only after the bridge has reconciled it
 	// with notifications. Do not apply a stale Antigravity mode a second time.
 	verifyAntigravityMode := func(targetID string, beforeSeq uint64) error {
-		b.waitOptionsUpdate(ctx, beforeSeq)
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.sessionOptions[sessionID].modeSpec().current != targetID {
-			return errors.New("Antigravity did not confirm the requested mode.")
+		// The wakeup is shared by all sessions and selectors. Bound the
+		// whole wait, even if unrelated changes keep arriving.
+		waitCtx, cancel := context.WithTimeout(ctx, handoffModelUpdateWait)
+		defer cancel()
+		for {
+			updated := b.waitOptionsUpdate(waitCtx, beforeSeq)
+			b.mu.Lock()
+			beforeSeq = b.optionsSeq
+			matched := b.sessionOptions[sessionID].modeSpec().current == targetID
+			b.mu.Unlock()
+			if matched {
+				return nil
+			}
+			if !updated || waitCtx.Err() != nil {
+				return errors.New("Antigravity did not confirm the requested mode.")
+			}
 		}
-		return nil
 	}
 
 	applySelectConfig := func(kindSingular string, spec handoffSelectSpec, targetID string, beforeSeq uint64) error {

@@ -139,7 +139,7 @@ func TestAntigravityHandoffConfirmation(t *testing.T) {
 }
 
 func TestAntigravityOrchestratorModeConfirmation(t *testing.T) {
-	for _, live := range []bool{true, false} {
+	for _, response := range []string{"conflict", "explicit", "delayed"} {
 		b, lines, _ := newMcpUiTestBridge(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -155,18 +155,71 @@ func TestAntigravityOrchestratorModeConfirmation(t *testing.T) {
 		}()
 		select {
 		case line := <-lines:
-			if live {
+			if response == "conflict" {
 				b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}`), "", nil)
 			}
 			req := parseAcpEnvelope(json.RawMessage(line))
 			reply := strings.Replace(string(setup), `"currentValue":"auto"`, `"currentValue":"accept-edits"`, 1)
+			if response == "delayed" {
+				b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}`), "", nil)
+				reply = "{}"
+			}
 			b.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, reply)), "", nil)
+			if response == "delayed" {
+				select {
+				case err := <-done:
+					t.Fatalf("unrelated session ended the wait: %v", err)
+				case <-time.After(5 * time.Millisecond):
+				}
+				b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"accept-edits"}}}`), "", nil)
+			}
 		case <-ctx.Done():
 			t.Fatal("missing option request")
 		}
-		if err := <-done; (err != nil) != live {
-			t.Errorf("conflicting update %v, got %v", live, err)
+		if err := <-done; (err != nil) != (response == "conflict") {
+			t.Errorf("response %v, got %v", response, err)
 		}
+	}
+}
+
+func TestAntigravityConfigReplyAfterDowngrade(t *testing.T) {
+	b := &acpBridge{state: "running", clients: map[string]*acpBridgeClient{}, inFlightTurns: map[string]struct{}{}}
+	setup := json.RawMessage(`{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"default","name":"Default"}]},{"id":"effort","type":"select","currentValue":"high"}]}`)
+	b.mu.Lock()
+	b.providerID = "builtin:antigravity-acp"
+	initial := json.RawMessage(strings.Replace(string(setup), `"high"`, `"low"`, 1))
+	b.observeSessionOptionsSetupLocked("chat", initial)
+	b.recordSessionSetupLocked("chat", initial)
+	peer := &acpBridgeClient{id: "peer", shared: true, send: make(chan acpWireMessage, 10)}
+	b.clients[peer.id] = peer
+	b.clients["owner"] = &acpBridgeClient{id: "owner", shared: true, send: make(chan acpWireMessage, 10)}
+	b.mu.Unlock()
+	req := parseAcpEnvelope(json.RawMessage(`{"jsonrpc":"2.0","id":7,"method":"session/set_config_option","params":{"sessionId":"chat","configId":"effort","value":"high"}}`))
+	if _, _, err := b.trackClientRequestFromClient("owner", req); err != nil {
+		t.Fatal(err)
+	}
+	b.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"default"}}}`), "", nil)
+	b.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"result":%s}`, setup)), "", nil)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	found := false
+	for len(peer.send) > 0 {
+		frame := <-peer.send
+		if strings.Contains(string(frame.Data), `"config_option_update"`) {
+			found = true
+			if !strings.Contains(string(frame.Data), `"currentValue":"default"`) || !strings.Contains(string(frame.Data), `"currentValue":"high"`) {
+				t.Error("peer received a stale mode or lost the effort change")
+			}
+		}
+	}
+	if !found {
+		t.Error("missing peer update")
+	}
+	if current := b.sessionOptions["chat"].modeSpec().current; current != "default" {
+		t.Errorf("effort reply restored %q", current)
+	}
+	if raw := string(b.sessionSetups["chat"].fields["configOptions"]); !strings.Contains(raw, `"currentValue":"default"`) || !strings.Contains(raw, `"currentValue":"high"`) {
+		t.Error("retained setup lost the downgrade or effort change")
 	}
 }
 
@@ -237,6 +290,12 @@ func TestAntigravityRecoveryMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		restored := saved.restore().Windows[0]
+		b.hostPermissionPolicy = acpPermissionPolicyAutoAcceptEdits
+		b.applySessionOptionResponseLocked(acpSessionOptionRequest{method: "session/set_mode", sessionID: "chat", modeID: "default"}, json.RawMessage(`{"currentModeId":"default"}`))
+		s.enrichRecoveryNativePolicies(windows)
+		if windows[0].NativeAcpMode != "default" || windows[0].NativeAcpPermissionPolicy != acpPermissionPolicyAsk {
+			t.Error("checkpoint preserved the edit grant after a confirmed downgrade")
+		}
 		if restored.NativeAcpMode != mode || restored.NativeAcpPermissionPolicy != acpPermissionPolicyAutoAcceptEdits {
 			t.Fatalf("lost confirmed %q during window recovery", mode)
 		}

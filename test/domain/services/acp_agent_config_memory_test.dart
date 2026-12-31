@@ -1822,6 +1822,7 @@ void main() {
         bool Function()? failLoad,
         void Function(FakeAcpTransport, Object)? onEdits,
         void Function(FakeAcpTransport, Object)? onDefault,
+        void Function(FakeAcpTransport, Object)? onEffort,
         Completer<void Function()>? pendingPrompt,
         bool initialOptions = false,
         MonkeyMuxAcpBridgeMetadata Function(String)? metadataBuilder,
@@ -1892,6 +1893,10 @@ void main() {
               return true;
             }
             if (method == 'session/set_config_option') {
+              if (params['configId'] == 'effort' && onEffort != null) {
+                onEffort(wire, id);
+                return true;
+              }
               if (params['value'] == 'default' && onDefault != null) {
                 onDefault(wire, id);
                 return true;
@@ -2763,6 +2768,100 @@ void main() {
           },
         );
       }
+
+      test(
+        'reopening a read-only chat ignores an unusable saved Auto mode',
+        () async {
+          final first = buildManager(connector(initialMode: 'auto'));
+          final old = await startNew(first, providerId: providerId);
+          final saved = _SavedChat(
+            first.state
+                .byKeyValue(old.value)!
+                .copyWith(permissionPolicy: AcpPermissionPolicy.readOnly),
+          );
+          final manager = buildManager(connector(), savedChats: saved);
+          final result = await manager.reconnectSession(
+            hostId: 1,
+            providerId: providerId,
+            bridgeId: old.bridgeId,
+            acpSessionId: old.acpSessionId,
+            cwd: '/repo',
+          );
+          final key = (result as AcpSessionLaunchStarted).key;
+          expect(
+            manager.state.byKeyValue(key.value)!.permissionPolicy,
+            AcpPermissionPolicy.readOnly,
+          );
+        },
+      );
+
+      test(
+        'a peer switching legacy Auto to Default drops the edit grant',
+        () async {
+          final bridge = connector(initialMode: 'auto', legacyOnly: true);
+          final manager = buildManager(bridge);
+          final key = await startNew(manager, providerId: providerId);
+          expect(
+            manager.state.byKeyValue(key.value)!.permissionPolicy,
+            AcpPermissionPolicy.autoAcceptEdits,
+          );
+          bridge.transportList.single.notify('monkeyssh/session/setup', {
+            'sessionId': 'agy',
+            'modes': {
+              'currentModeId': 'default',
+              'availableModes': [
+                for (final mode in modes) {'id': mode, 'name': mode},
+              ],
+            },
+          });
+          await pumpEventQueue();
+          expect(
+            manager.state.byKeyValue(key.value)!.permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+        },
+      );
+
+      test('an effort reply preserves the newer live Default mode', () async {
+        final bridge = connector(
+          initialMode: 'auto',
+          onEffort: (wire, id) {
+            wire
+              ..notify('session/update', {
+                'sessionId': 'agy',
+                'update': {
+                  'sessionUpdate': 'current_mode_update',
+                  'currentModeId': 'default',
+                },
+              })
+              ..reply(id, {
+                'configOptions': [
+                  ...options('auto'),
+                  {
+                    'id': 'effort',
+                    'name': 'Effort',
+                    'type': 'select',
+                    'currentValue': 'high',
+                    'options': [
+                      {'value': 'high', 'name': 'High'},
+                    ],
+                  },
+                ],
+              });
+          },
+        );
+        final manager = buildManager(bridge);
+        final key = await startNew(manager, providerId: providerId);
+        await manager.setConfigOption(key, configId: 'effort', value: 'high');
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(
+          state.configOptions.whereType<AcpSelectConfigOption>().map(
+            (o) => o.currentValue,
+          ),
+          ['default', 'high'],
+        );
+        expect(state.permissionPolicy, AcpPermissionPolicy.ask);
+      });
 
       test(
         'live Default wins over a stale Accept edits config reply',

@@ -1952,15 +1952,16 @@ class AcpSessionManager {
       final restartPolicy =
           permissionPolicy ??
           switch (restartMode) {
-            _ when hostPolicy == AcpPermissionPolicy.readOnly =>
+            _
+                when hostPolicy == AcpPermissionPolicy.readOnly ||
+                    (providerId == AcpBuiltinProviderIds.antigravity &&
+                        hostPolicy == null &&
+                        previous?.permissionPolicy ==
+                            AcpPermissionPolicy.readOnly) =>
               AcpPermissionPolicy.readOnly,
             null when hostPolicy == AcpPermissionPolicy.autoAcceptEdits =>
               AcpPermissionPolicy.autoAcceptEdits,
             'auto' || 'accept-edits' => AcpPermissionPolicy.autoAcceptEdits,
-            'default' || 'plan'
-                when previous?.permissionPolicy ==
-                    AcpPermissionPolicy.readOnly =>
-              AcpPermissionPolicy.readOnly,
             _ => AcpPermissionPolicy.ask,
           };
       if (!bridgeCanResume()) {
@@ -10011,9 +10012,9 @@ class _SessionController {
   _BridgeAttachment? _liveActivityAttachment;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
       Queue<AcpSessionNotification>();
-  final Queue<({int afterEnqueued, AcpSessionSetupResult setup})>
+  final Queue<({int afterEnqueued, AcpSessionSetupResult setup, bool live})>
   _pendingBridgeSessionSetups =
-      Queue<({int afterEnqueued, AcpSessionSetupResult setup})>();
+      Queue<({int afterEnqueued, AcpSessionSetupResult setup, bool live})>();
   // Notifications that were history when they arrived: bridge replay or a
   // session/load in flight. They get no live time.
   final _historicalNotifications = Expando<bool>('historical ACP update');
@@ -13915,7 +13916,8 @@ class _SessionController {
     );
   }
 
-  void _applySetupResult(AcpSessionSetupResult result) {
+  void _applySetupResult(AcpSessionSetupResult result, {bool live = false}) {
+    final previousMode = live ? _currentAntigravityMode : null;
     final previousModePolicy = inferAcpModePermissionPolicy(
       _state.configOptions,
       _state.modeState,
@@ -13947,12 +13949,20 @@ class _SessionController {
       ),
       fromRemoteBaseline: true,
     );
+    // A peer's set_mode reply may only reach us as a refreshed setup.
+    // An initial snapshot, a cached setup or a replay is never a live choice.
+    final changedMode =
+        live &&
+        _currentAntigravityMode != null &&
+        _currentAntigravityMode != previousMode;
+    if (changedMode) _currentModeUpdateCount++;
     _reconcileProviderPermissionPolicy(
       configOptions: _state.configOptions,
       modeState: _state.modeState,
       previousModePolicy: previousModePolicy,
-      isExplicitOrLiveChange: false,
+      isExplicitOrLiveChange: changedMode,
     );
+    if (changedMode) _confirmAntigravityRestriction();
   }
 
   /// Reconciles local [_permissionPolicy] with the provider's active
@@ -14113,26 +14123,36 @@ class _SessionController {
       final cachedSetup = attachment.client.latestSessionSetupFor(
         _key.acpSessionId,
       );
-      if (cachedSetup != null) _onBridgeSessionSetup(cachedSetup);
+      if (cachedSetup != null) _onBridgeSessionSetup(cachedSetup, cached: true);
     }
   }
 
-  void _onBridgeSessionSetup(AcpSessionSetupResult result) {
+  void _onBridgeSessionSetup(
+    AcpSessionSetupResult result, {
+    bool cached = false,
+  }) {
     if (_disposed ||
         _key.acpSessionId.isEmpty ||
         result.sessionId != _key.acpSessionId) {
       return;
     }
+    final live =
+        _key.providerId == AcpBuiltinProviderIds.antigravity &&
+        !cached &&
+        !result.isReplay &&
+        _setupStatus == null &&
+        !_isActivelyLoadingSession;
     if (_pendingSessionUpdates.isNotEmpty ||
         _pendingBridgeSessionSetups.isNotEmpty) {
       _pendingBridgeSessionSetups.addLast((
+        live: live,
         afterEnqueued: _sessionUpdatesEnqueued,
         setup: result,
       ));
       _scheduleSessionUpdatePump();
       return;
     }
-    _applySetupResult(result);
+    _applySetupResult(result, live: live);
   }
 
   void _drainDueBridgeSessionSetups() {
@@ -14140,7 +14160,8 @@ class _SessionController {
         _pendingBridgeSessionSetups.isNotEmpty &&
         _pendingBridgeSessionSetups.first.afterEnqueued <=
             _sessionUpdatesApplied) {
-      _applySetupResult(_pendingBridgeSessionSetups.removeFirst().setup);
+      final pending = _pendingBridgeSessionSetups.removeFirst();
+      _applySetupResult(pending.setup, live: pending.live);
     }
   }
 
@@ -18734,22 +18755,43 @@ class _SessionController {
     }
   }
 
-  // Other selectors in a partial reply tell us nothing about a requested
-  // mode change. Keep the last reported mode and flush live updates instead.
-  bool _hasConfigReply(
+  // Replies for any selector can carry a full snapshot. A live mode report
+  // received during the request wins, even when the user changed only effort.
+  Future<List<AcpSessionConfigOption>> _requestConfigOption(
     String id,
-    List<AcpSessionConfigOption> options,
-    int beforeModeUpdate,
-  ) {
-    if (options.isEmpty) return false;
-    if (id != 'mode' || _key.providerId != AcpBuiltinProviderIds.antigravity) {
-      return true;
+    Object value, {
+    Duration? timeout,
+  }) async {
+    final before = _currentModeUpdateCount;
+    final options = await attachment.client.setConfigOption(
+      sessionId: _key.acpSessionId,
+      configId: id,
+      value: value,
+      timeout: timeout,
+    );
+    if (_key.providerId != AcpBuiltinProviderIds.antigravity ||
+        options.isEmpty ||
+        _disposed ||
+        !_holdsAttachment) {
+      return options;
     }
     _flushPendingSessionUpdates();
-    if (_currentModeUpdateCount != beforeModeUpdate) return false;
-    return options.whereType<AcpSelectConfigOption>().any(
-      (option) => option.id == 'mode' && option.currentValue.isNotEmpty,
-    );
+    if (_currentModeUpdateCount != before) {
+      final mode = _modeOption(_state);
+      return [
+        for (final option in options)
+          if (option.id == 'mode') ?mode else option,
+        if (!options.any((option) => option.id == 'mode')) ?mode,
+      ];
+    }
+    // A partial answer without a mode cannot confirm a mode request.
+    if (id == 'mode' &&
+        !options.whereType<AcpSelectConfigOption>().any(
+          (option) => option.id == 'mode' && option.currentValue.isNotEmpty,
+        )) {
+      return const [];
+    }
+    return options;
   }
 
   Future<void> setConfigOption({
@@ -18778,14 +18820,9 @@ class _SessionController {
             _state.promptStatus != AcpPromptStatus.idle
         ? _resolveReportedModel(_state)
         : null;
-    final beforeModeUpdate = _currentModeUpdateCount;
-    final options = await attachment.client.setConfigOption(
-      sessionId: _key.acpSessionId,
-      configId: configId,
-      value: value,
-    );
+    final options = await _requestConfigOption(configId, value);
     final List<AcpSessionConfigOption> validationOptions;
-    if (_hasConfigReply(configId, options, beforeModeUpdate)) {
+    if (options.isNotEmpty) {
       _noteConfigChoice(
         configId,
         value,
@@ -19194,16 +19231,14 @@ class _SessionController {
         }
         if (nextOption == null || nextValue == null) break;
         try {
-          final beforeModeUpdate = _currentModeUpdateCount;
-          final updated = await attachment.client.setConfigOption(
-            sessionId: _key.acpSessionId,
-            configId: nextOption.id,
-            value: nextValue,
+          final updated = await _requestConfigOption(
+            nextOption.id,
+            nextValue,
             timeout: timeout,
           );
           applied++;
           if (_disposed || !_holdsAttachment) return;
-          if (_hasConfigReply(nextOption.id, updated, beforeModeUpdate)) {
+          if (updated.isNotEmpty) {
             _update(
               (s) => s.copyWith(
                 configOptions: _configOptionsToShow(
@@ -19369,16 +19404,14 @@ class _SessionController {
           _sessionSetupChangeCount++;
           final configSeqBefore = _configOptionUpdateCount;
           try {
-            final beforeModeUpdate = _currentModeUpdateCount;
-            final updated = await attachment.client.setConfigOption(
-              sessionId: _key.acpSessionId,
-              configId: option.id,
-              value: desired,
+            final updated = await _requestConfigOption(
+              option.id,
+              desired,
               timeout: timeout,
             );
             if (_disposed || !_holdsAttachment) return;
             final List<AcpSessionConfigOption> validationOptions;
-            if (_hasConfigReply(option.id, updated, beforeModeUpdate)) {
+            if (updated.isNotEmpty) {
               final shown = _configOptionsToShow(
                 _bounded(updated, _maxSessionListEntries),
               );
