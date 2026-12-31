@@ -3,6 +3,7 @@ package main
 import (
 	"net"
 	"strings"
+	"time"
 )
 
 // monkeySSHClientIDPrefix starts the id that every version of the app attaches
@@ -26,6 +27,9 @@ type attachReplayImages struct {
 	// dataDeletes is the window's kittyDataDeletes as the replay was queued,
 	// and seq is kittyImageStoreSeq.
 	dataDeletes, seq uint64
+	// left is when the user had last left the window by then. Another one may
+	// have images of the same ids.
+	left time.Time
 	// tokens holds the token of the data sent for each image id.
 	tokens map[string]uint32
 }
@@ -84,6 +88,7 @@ func (s *muxServer) attachReplayImagesLocked(
 		alternate:   alternate,
 		dataDeletes: window.kittyDataDeletes,
 		seq:         kittyImageStoreSeq.Load(),
+		left:        window.pushVisit.left,
 		tokens:      tokens,
 	}
 }
@@ -108,7 +113,8 @@ func (s *muxServer) noteAttachReplayImages(window *muxWindow, images *attachRepl
 // selection, or those the replay of its attach carried. It names none once
 // another client gets the frame too or has taken over, and forgets the
 // attach's when the redraw was started again, the size or the screen changed
-// since, or the program deleted images: the client frees the data of one whose
+// since, the user left the window meanwhile, which a slow replay leaves time
+// for, or the program deleted images: the client frees the data of one whose
 // last placement goes, and it lacks placements that the window has. An image
 // that the program has sent again since is sent anew, even with the same data,
 // as it may have another size or virtual placement. So is one that got an
@@ -126,6 +132,7 @@ func (s *muxServer) fallbackClientImagesLocked(window *muxWindow) map[string]uin
 		images.width == s.publishedWidth &&
 		images.height == s.publishedHeight &&
 		images.dataDeletes == window.kittyDataDeletes &&
+		images.left.Equal(window.pushVisit.left) &&
 		images.alternate == window.alternateScreenModeActiveLocked() {
 		for id := range images.tokens {
 			if window.kittyImageSeq[id] > images.seq {

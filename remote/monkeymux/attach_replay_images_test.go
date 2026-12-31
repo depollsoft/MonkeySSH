@@ -202,6 +202,17 @@ func TestAttachFrameSendsImagesAgainWhenInDoubt(t *testing.T) {
 			},
 			again: []int{1, 2, 3},
 		},
+		"the user looked at another window": {
+			during: func(_ *testing.T, server *muxServer, window *muxWindow, _ *recordingConn) {
+				other := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
+				server.mu.Lock()
+				server.windows = append(server.windows, other)
+				server.switchActiveWindowLocked(other, time.Now())
+				server.switchActiveWindowLocked(window, time.Now())
+				server.mu.Unlock()
+			},
+			again: []int{1, 2, 3},
+		},
 		"the client was resized": {
 			during: func(_ *testing.T, server *muxServer, _ *muxWindow, _ *recordingConn) {
 				server.mu.Lock()
