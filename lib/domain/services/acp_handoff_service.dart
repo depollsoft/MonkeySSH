@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../models/acp_handoff.dart';
+import '../models/acp_permission_policy.dart';
 import '../models/agent_catalog.dart';
 import 'acp_session_manager.dart';
 import 'diagnostics_log_service.dart';
@@ -91,12 +92,18 @@ class AcpHandoffService implements AcpHandoffHost {
   Future<AcpHandoffConfig> configFor(
     int hostId, {
     required bool autoApprove,
+    AcpPermissionPolicy? permissionPolicy,
   }) async {
-    final key = (hostId, autoApprove);
+    final resolvedPolicy =
+        permissionPolicy ??
+        (autoApprove ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask);
+    final effectiveAutoApprove =
+        autoApprove || resolvedPolicy == AcpPermissionPolicy.yolo;
+    final key = (hostId, effectiveAutoApprove);
     final cached = _cache[key];
     final listing = cached != null && cached.expires.isAfter(_clock())
         ? cached.agents
-        : _agents.list(hostId, startInYoloMode: autoApprove);
+        : _agents.list(hostId, startInYoloMode: effectiveAutoApprove);
     if (!identical(listing, cached?.agents)) {
       _cache[key] = _CachedAgents(listing, _clock().add(cacheFor));
     }
@@ -149,7 +156,8 @@ class AcpHandoffService implements AcpHandoffHost {
     }
     return AcpHandoffConfig(
       enabled: true,
-      autoApprove: autoApprove,
+      autoApprove: effectiveAutoApprove,
+      permissionPolicy: resolvedPolicy,
       agents: agents,
       discoveryFailed: discoveryFailed,
     );

@@ -182,6 +182,7 @@ Host testHost({
   bool pushWhenClosed = true,
   bool agentHandoff = false,
   bool agentOrchestrator = false,
+  bool connectOnLaunch = false,
 }) {
   final timestamp = createdAt ?? DateTime(2026);
   return Host(
@@ -222,5 +223,6 @@ Host testHost({
     pushWhenClosed: pushWhenClosed,
     agentHandoff: agentHandoff,
     agentOrchestrator: agentOrchestrator,
+    connectOnLaunch: connectOnLaunch,
   );
 }

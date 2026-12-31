@@ -461,6 +461,67 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
         });
         expect(transport.responseFor('form'), isNull);
       });
+
+      test('a question from before the connection was lost is answered on the '
+          'next one', () async {
+        transport
+          ..sendRequest('form', 'elicitation/create', _formParams)
+          ..sendRequest('url', 'elicitation/create', _urlParams)
+          ..sendRequest('no', 'elicitation/create', _formParams)
+          ..sendRequest('later', 'elicitation/create', _formParams);
+        await _settle();
+        await service.detach();
+        await client.close();
+        for (final answer in [
+          () => service.acceptElicitation(
+            's:form',
+            content: const {'strategy': 'safe'},
+          ),
+          () => service.acceptElicitation('s:url'),
+          () => service.declineElicitation('s:no'),
+          () => service.cancelElicitation('s:later'),
+        ]) {
+          await expectLater(
+            answer(),
+            throwsA(isA<AcpConnectionClosedException>()),
+          );
+        }
+        expect(registry.requests, hasLength(4));
+        expect(registry.awaitingElicitations, isEmpty);
+
+        final nextTransport = _Transport();
+        final nextClient = AcpClient(
+          AcpJsonRpcConnection(transport: nextTransport),
+        );
+        addTearDown(nextClient.close);
+        service
+          ..attach(nextClient)
+          ..takeOverWaitingRequests();
+        await service.acceptElicitation(
+          's:form',
+          content: const {'strategy': 'safe'},
+        );
+        await service.acceptElicitation('s:url');
+        await service.declineElicitation('s:no');
+        await service.cancelElicitation('s:later');
+        expect(
+          [
+            for (final id in ['form', 'url', 'no', 'later'])
+              nextTransport.responseFor(id)!['result'],
+          ],
+          [
+            {
+              'action': 'accept',
+              'content': {'strategy': 'safe'},
+            },
+            {'action': 'accept'},
+            {'action': 'decline'},
+            {'action': 'cancel'},
+          ],
+        );
+        expect(registry.requests, isEmpty);
+        expect(registry.awaitingElicitations, hasLength(1));
+      });
     });
 
     group('request-scoped elicitation', () {
@@ -485,6 +546,37 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
           });
           unawaited(service.close());
           unawaited(client.close());
+          async.flushMicrotasks();
+        });
+      });
+
+      test('cancels as well when the next connection took it over', () async {
+        transport.sendRequest(
+          'scoped',
+          'elicitation/create',
+          {..._urlParams, 'requestId': 3}..remove('sessionId'),
+        );
+        await _settle();
+        await service.detach();
+        await client.close();
+        fakeAsync((async) {
+          final nextTransport = _Transport();
+          final nextClient = AcpClient(
+            AcpJsonRpcConnection(transport: nextTransport),
+          );
+          service
+            ..attach(nextClient)
+            ..takeOverWaitingRequests();
+          async.elapse(const Duration(seconds: 9));
+          expect(registry.requests, hasLength(1));
+          // The chat asks for what it missed more than once.
+          service.takeOverWaitingRequests();
+          async.elapse(const Duration(seconds: 2));
+          expect(registry.requests, isEmpty);
+          expect(nextTransport.responseFor('scoped')!['result'], {
+            'action': 'cancel',
+          });
+          unawaited(nextClient.close());
           async.flushMicrotasks();
         });
       });

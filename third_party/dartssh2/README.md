@@ -23,6 +23,8 @@ payload lives in `sftp_packet_ext.dart`.
 `SftpClient.withRequestTimeout` limits how long the requests of an operation
 wait for a silent server. The time starts again with each answer to a request
 in front, because a slow link can need minutes for the data sent before.
+The client notes the order in which requests are sent, so the request counter
+can wrap without changing which deadlines advance.
 `requestWithTimeout` does the same and also covers test doubles.
 
 `lib/src/sftp/sftp_window.dart` limits the file data under way on a client, to
