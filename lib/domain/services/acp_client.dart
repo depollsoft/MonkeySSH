@@ -928,6 +928,9 @@ final class AcpClient {
   /// relative to subsequent `session/update` notifications and responses in the
   /// same transport read.
   ///
+  /// [maySendAgain] is asked before a prompt that a break in the network took
+  /// goes out again; see [AcpJsonRpcConnection.request].
+  ///
   /// In ACP v2, returns an immediate asynchronous insertion acknowledgement
   /// (`isAsyncAck == true`, optional `messageId`), while turn completion
   /// arrives on `session/update` (`state_update` with `state: "idle"`).
@@ -941,6 +944,7 @@ final class AcpClient {
     void Function()? onSent,
     void Function(AcpPromptResult result)? onResponseReceived,
     void Function(Object error)? onErrorReceived,
+    bool Function()? maySendAgain,
   }) async {
     final result = await connection.request(
       'session/prompt',
@@ -975,15 +979,19 @@ final class AcpClient {
               }
             },
       onError: onErrorReceived,
+      maySendAgain: maySendAgain,
     );
     return AcpPromptResult.fromJson(_requireObject(result), isV2: isV2);
   }
 
   /// Offers input to the running turn, leaving idle fallback to the local queue.
+  ///
+  /// [maySendAgain] is asked as in [prompt].
   Future<AcpSteeringResult> steer({
     required String sessionId,
     required List<AcpContentBlock> content,
     required void Function() onSent,
+    bool Function()? maySendAgain,
   }) async {
     _requireCapability(
       '_session/steering',
@@ -999,6 +1007,7 @@ final class AcpClient {
         },
       },
       onWriteStarted: onSent,
+      maySendAgain: maySendAgain,
     );
     final object = _requireObject(result);
     final reason = AcpJson.string(object, 'reason');

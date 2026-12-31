@@ -12,15 +12,21 @@ import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_activity.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
+import 'package:monkeyssh/domain/models/connection_attention.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
 
 import '../../helpers/acp_test_fakes.dart';
 
@@ -29,7 +35,7 @@ Future<void> _pump() => pumpAcpEventLoop();
 const _endTurn = {'stopReason': 'end_turn'};
 
 /// The first session update came from a saved bridge frame, the rest are live.
-class _ReplayedPrefix extends FakeAcpTransport implements AcpDecodedTransport {
+class _ReplayedPrefix extends _BreakingLink {
   _ReplayedPrefix({super.onRequest});
 
   bool _replayed = false;
@@ -48,9 +54,54 @@ class _ReplayedPrefix extends FakeAcpTransport implements AcpDecodedTransport {
   });
 }
 
+/// Counts the turns that are announced as finished.
+class _Notices extends LocalNotificationService {
+  int finished = 0;
+
+  @override
+  Future<void> showAcpNotification({
+    required int notificationId,
+    required String title,
+    required String body,
+    required AcpNotificationPayload payload,
+    String? subtitle,
+    List<String> requestIds = const [],
+  }) async {
+    if (payload.kind == AcpNotificationKind.completion) finished++;
+  }
+}
+
+/// A link that can break under a request.
+class _BreakingLink extends FakeAcpTransport
+    implements AcpResendingTransport, AcpDecodedTransport {
+  _BreakingLink({super.onRequest});
+
+  @override
+  late AcpOpenRequests openRequests;
+
+  /// Whether what arrives now is what the chat missed.
+  bool replays = false;
+
+  @override
+  Stream<AcpDecodedFrame> get incomingFrames => incoming.map((bytes) {
+    final message = AcpJson.immutableObject(
+      (jsonDecode(utf8.decode(bytes)) as Map).cast<String, Object?>(),
+    );
+    return AcpDecodedFrame(
+      message: message,
+      byteLength: bytes.length,
+      isReplay: replays && message['method'] == 'session/update',
+    );
+  });
+}
+
 /// A connector whose status answers can be held back, as by a slow network.
 class _Connector extends FakeAcpBridgeConnector {
-  _Connector({super.metadataBuilder, super.transportFactory});
+  _Connector({
+    super.metadataBuilder,
+    super.transportFactory,
+    super.promptDeliveryByRequestId,
+  });
 
   Completer<void>? answerGate;
   bool shareStatus = false;
@@ -79,10 +130,14 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
     late _Connector connector;
     late AcpSessionManager manager;
     late List<Object> promptIds;
+    // Those of the input for a running turn, which the agent takes if set.
+    List<Object>? steerIds;
     var turnsInFlight = 0;
     var statusReadsFail = false;
     var protocolVersion = 1;
     var replayPrefix = false;
+    // Whether the agent had the last prompt when the connection was lost.
+    var delivery = AcpInputDelivery.unknown;
     // Runs during the setup of a connection, once the chat listens to it.
     void Function(FakeAcpTransport wire)? duringSetup;
     // Runs as the agent is asked for the conversation.
@@ -108,10 +163,14 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       statusReadsFail = false;
       protocolVersion = 1;
       replayPrefix = false;
+      delivery = AcpInputDelivery.unknown;
       duringSetup = null;
       onLoad = null;
       promptIds = [];
+      steerIds = null;
       connector = _Connector(
+        promptDeliveryByRequestId: (_, id) =>
+            id == promptIds.last ? delivery : AcpInputDelivery.unknown,
         metadataBuilder: (bridgeId) {
           if (statusReadsFail) throw StateError('connection lost');
           return fakeAcpBridgeMetadata(
@@ -120,9 +179,7 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
           );
         },
         transportFactory: (_, _, _, {required takeOver}) {
-          final make = replayPrefix
-              ? _ReplayedPrefix.new
-              : FakeAcpTransport.new;
+          final make = replayPrefix ? _ReplayedPrefix.new : _BreakingLink.new;
           final wire = make(
             onRequest: (wire, id, method, _) {
               if (method == 'initialize' && protocolVersion == 2) {
@@ -134,6 +191,22 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
                   },
                 });
                 return true;
+              }
+              if (steerIds case final ids?) {
+                if (method == 'initialize') {
+                  wire.reply(id, const {
+                    'protocolVersion': 1,
+                    'agentCapabilities': {'loadSession': true},
+                    '_meta': {
+                      'steering': {'supported': true},
+                    },
+                  });
+                  return true;
+                }
+                if (method == '_session/steering') {
+                  ids.add(id);
+                  return true;
+                }
               }
               if (method == 'session/load') onLoad?.call(wire);
               if (method != 'session/prompt') return false;
@@ -148,10 +221,12 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       build();
     });
 
-    Future<AcpSessionKey> start() async {
+    Future<AcpSessionKey> start({
+      String providerId = AcpBuiltinProviderIds.copilotCli,
+    }) async {
       final result = await manager.startNewSession(
         hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
+        providerId: providerId,
         cwd: '/repo',
       );
       await _pump();
@@ -612,6 +687,165 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       expect(connector.statusCount, 0);
     });
 
+    // Copilot takes a message during a turn, the other one takes one at a time.
+    for (final providerId in [
+      AcpBuiltinProviderIds.copilotCli,
+      AcpBuiltinProviderIds.claudeAgent,
+    ]) {
+      group('a message a break in the network took ($providerId)', () {
+        late AcpSessionKey key;
+        AcpOpenRequests link() => (wireOf(key) as _BreakingLink).openRequests;
+        AcpSessionState chat() => manager.state.byKeyValue(key.value)!;
+
+        test('comes back when it never arrived, and is no turn', () async {
+          key = await start(providerId: providerId);
+          final notices = _Notices();
+          final lifecycle = AcpLifecycleService(
+            sessionManager: manager,
+            hasActiveSshSession: (_) => true,
+            notificationService: notices,
+            diagnostics: const NoopDiagnosticsLogger(),
+          )..start();
+          addTearDown(notices.dispose);
+          addTearDown(lifecycle.dispose);
+          await lifecycle.handleBackground();
+          final sent = manager.prompt(key, const [AcpTextContent('one')]);
+          final ended = expectLater(
+            sent,
+            throwsA(isA<AcpPromptNotSentException>()),
+          );
+          await _pump();
+          expect(textsOf(key), ['one']);
+          // As Home and the window list have it.
+          expect(nativeTurnState(session: chat()), NativeTurnState.running);
+          expect(link().maySendAgain(promptIds.single), isTrue);
+          link().lost(promptIds.single, maybeDelivered: false);
+          await ended;
+          await _pump();
+          expect(statusOf(key), AcpPromptStatus.idle);
+          expect(nativeTurnState(session: chat()), NativeTurnState.idle);
+          expect(notices.finished, 0);
+          expect(chat().error?.message, contains('before your message'));
+          expect(textsOf(key), isEmpty);
+          expect(link().maySendAgain(promptIds.single), isFalse);
+
+          final next = manager.prompt(key, const [AcpTextContent('two')]);
+          await _pump();
+          wireOf(key).reply(promptIds.last, _endTurn);
+          expect((await next).stopReason, AcpStopReason.endTurn);
+          expect(textsOf(key), ['two']);
+          expect(chat().error, isNull);
+          await _pump();
+          expect(notices.finished, 1);
+        });
+
+        test('makes room for the one that waits behind it', () async {
+          key = await start(providerId: providerId);
+          final ended = expectLater(
+            manager.prompt(key, const [AcpTextContent('one')]),
+            throwsA(isA<AcpPromptNotSentException>()),
+          );
+          await _pump();
+          final next = manager.prompt(key, const [AcpTextContent('two')]);
+          await _pump();
+          expect(link().maySendAgain(promptIds.single), isTrue);
+          link().lost(promptIds.single, maybeDelivered: false);
+          await ended;
+          await _pump();
+          expect(promptIds, hasLength(2));
+          expect(statusOf(key), AcpPromptStatus.streaming);
+          wireOf(key).reply(promptIds.last, _endTurn);
+          await next;
+        });
+
+        test('does not go out once the user stopped it', () async {
+          key = await start(providerId: providerId);
+          final ended = expectLater(
+            manager.prompt(key, const [AcpTextContent('one')]),
+            throwsA(isA<AcpPromptNotSentException>()),
+          );
+          await _pump();
+          await manager.cancelPrompt(key);
+          expect(link().maySendAgain(promptIds.single), isFalse);
+          link().lost(promptIds.single, maybeDelivered: false);
+          await ended;
+          await _pump();
+          expect(statusOf(key), AcpPromptStatus.idle);
+          expect(chat().error, isNull);
+        });
+
+        test('does not go out besides the same one typed again', () async {
+          key = await start(providerId: providerId);
+          final ended = expectLater(
+            manager.prompt(key, const [AcpTextContent('one')]),
+            throwsA(isA<AcpQueuedPromptCancelledException>()),
+          );
+          await _pump();
+          final again = manager.prompt(key, const [AcpTextContent('one')]);
+          await _pump();
+          expect(link().maySendAgain(promptIds.single), isFalse);
+          link().lost(promptIds.single, maybeDelivered: false);
+          await ended;
+          await _pump();
+          expect(promptIds, hasLength(2));
+          expect(textsOf(key), ['one']);
+          expect(chat().error, isNull);
+          wireOf(key).reply(promptIds.last, _endTurn);
+          await again;
+        });
+
+        test('is offered again when it may have arrived', () async {
+          key = await start(providerId: providerId);
+          final ended = expectLater(
+            manager.prompt(key, const [AcpTextContent('one')]),
+            throwsA(
+              predicate<Object>(
+                (error) =>
+                    classifyAcpPromptFailure(error) == AcpPromptFailure.lost,
+              ),
+            ),
+          );
+          await _pump();
+          link().lost(promptIds.single, maybeDelivered: true);
+          await ended;
+          await _pump();
+          expect(statusOf(key), AcpPromptStatus.idle);
+        });
+      });
+    }
+
+    test('input for a running turn that a break in the network took does not '
+        'go out once the user stopped the turn', () async {
+      final steers = steerIds = [];
+      final key = await start(providerId: AcpBuiltinProviderIds.codex);
+      final turn = manager.prompt(key, const [AcpTextContent('one')]);
+      final queued = manager.prompt(key, const [AcpTextContent('two')]);
+      await _pump();
+      final steering = manager.steerQueuedPrompt(
+        key,
+        manager.state
+            .byKeyValue(key.value)!
+            .timeline
+            .queuedPrompts
+            .single
+            .messageId!,
+      );
+      await _pump();
+      final link = (wireOf(key) as _BreakingLink).openRequests;
+      expect(link.maySendAgain(steers.single), isTrue);
+      await manager.cancelPrompt(key);
+      expect(link.maySendAgain(steers.single), isFalse);
+      link.lost(steers.single, maybeDelivered: false);
+      // It waits for its own turn again.
+      expect(await steering, AcpSteeringOutcome.declined);
+      wireOf(key).reply(promptIds.single, const {'stopReason': 'cancelled'});
+      await turn;
+      await _pump();
+      wireOf(key).reply(promptIds.last, _endTurn);
+      expect((await queued).stopReason, AcpStopReason.endTurn);
+      expect(promptIds, hasLength(2));
+    });
+
     test('a turn that ends while a reattach sets up ends as soon as that is '
         'done', () async {
       final key = await start();
@@ -913,6 +1147,161 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       done(key.acpSessionId);
       await untilIdle(key);
       expect(connector.statusCount, 1);
+    });
+
+    group('an ACP v2 turn that ends during a break in the network', () {
+      late AcpSessionKey key;
+      _BreakingLink link() => wireOf(key) as _BreakingLink;
+      AcpSessionState chat() => manager.state.byKeyValue(key.value)!;
+      void state(String state) => link().notify('session/update', {
+        'sessionId': key.acpSessionId,
+        'update': {
+          'sessionUpdate': 'state_update',
+          'state': state,
+          if (state == 'idle') 'stopReason': 'end_turn',
+        },
+      });
+      void taken() =>
+          link().reply(promptIds.last, {'messageId': 'm${promptIds.length}'});
+
+      setUp(() async {
+        protocolVersion = 2;
+        key = await start();
+      });
+
+      Future<void> nextTurnEnds() async {
+        link().replays = false;
+        final next = manager.prompt(key, const [AcpTextContent('next')]);
+        await _pump();
+        taken();
+        state('running');
+        await _pump();
+        expect(statusOf(key), AcpPromptStatus.streaming);
+        state('idle');
+        expect((await next).stopReason, AcpStopReason.endTurn);
+        await _pump();
+        expect(statusOf(key), AcpPromptStatus.idle);
+      }
+
+      for (final missed in ['the end', 'all of it']) {
+        test('ends, with $missed missed', () async {
+          final sent = manager.prompt(key, const [AcpTextContent('one')]);
+          await _pump();
+          link().replays = missed == 'all of it';
+          taken();
+          state('running');
+          await _pump();
+          expect(statusOf(key), AcpPromptStatus.streaming);
+          link().replays = true;
+          state('idle');
+          expect((await sent).stopReason, AcpStopReason.endTurn);
+          await _pump();
+          expect(statusOf(key), AcpPromptStatus.idle);
+          await nextTurnEnds();
+        });
+      }
+
+      for (final steers in [false, true]) {
+        final what = steers ? 'input for a running turn' : 'a prompt';
+
+        /// Sends it, and returns its end.
+        Future<Future<AcpPromptResult>> send() async {
+          if (!steers) {
+            final sent = manager.prompt(key, const [AcpTextContent('one')]);
+            await _pump();
+            return sent;
+          }
+          key = await start(providerId: AcpBuiltinProviderIds.claudeAgent);
+          final first = manager.prompt(key, const [AcpTextContent('one')]);
+          await _pump();
+          taken();
+          state('running');
+          await _pump();
+          late String queued;
+          final sent = manager.prompt(key, const [
+            AcpTextContent('two'),
+          ], onQueued: (id) => queued = id);
+          await _pump();
+          unawaited(manager.steerQueuedPrompt(key, queued));
+          await _pump();
+          link().replays = true;
+          state('idle');
+          expect((await first).stopReason, AcpStopReason.endTurn);
+          expect(promptIds, hasLength(2));
+          return sent;
+        }
+
+        test(
+          'a fresh running state supersedes an earlier replayed idle for $what',
+          () async {
+            delivery = AcpInputDelivery.delivered;
+            final sent = await send();
+            link().replays = true;
+            state('idle');
+            state('running');
+            taken();
+            await _pump();
+            expect(statusOf(key), AcpPromptStatus.streaming);
+            state('idle');
+            expect((await sent).stopReason, AcpStopReason.endTurn);
+            await _pump();
+            expect(statusOf(key), AcpPromptStatus.idle);
+          },
+        );
+
+        test('ends, with the answer to $what after the end', () async {
+          delivery = AcpInputDelivery.delivered;
+          final sent = await send();
+          link().replays = true;
+          state('running');
+          state('idle');
+          taken();
+          expect((await sent).stopReason, AcpStopReason.endTurn);
+          await _pump();
+          expect(statusOf(key), AcpPromptStatus.idle);
+          await nextTurnEnds();
+        });
+
+        for (final replayed in [true, false]) {
+          test(
+            'does not end $what that waits for the chat to catch up (replay: $replayed)',
+            () async {
+              delivery = AcpInputDelivery.notSent;
+              final sent = await send();
+              link().replays = replayed;
+              state('running');
+              state('idle');
+              await _pump();
+              link().replays = false;
+              taken();
+              await _pump();
+              expect(statusOf(key), AcpPromptStatus.streaming);
+              state('running');
+              state('idle');
+              expect((await sent).stopReason, AcpStopReason.endTurn);
+            },
+          );
+        }
+      }
+
+      test('ends too when it was not sent from here', () async {
+        state('running');
+        await _pump();
+        expect(chat().hasActiveWork, isTrue);
+        link().replays = true;
+        state('idle');
+        await _pump();
+        expect(chat().hasActiveWork, isFalse);
+        await nextTurnEnds();
+      });
+
+      test('is history before the agent said anything here', () async {
+        link().replays = true;
+        state('running');
+        await _pump();
+        expect(chat().hasActiveWork, isFalse);
+        await nextTurnEnds();
+      });
     });
 
     test('an ACP v2 agent that reports idle ends the turn', () async {

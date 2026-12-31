@@ -352,7 +352,7 @@ func TestPushHeldAlertGivesWayToAStatusStillOnItsWay(t *testing.T) {
 func TestPushQueuedAlertIsSentBeforeTheServerCloses(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.registerEvents(t, newPushTestDevice(t, 1), nil)
-	h.server.notePushAlert("@4", pushAlertBell)
+	h.server.notePushAlert("@4", pushAlertBell, h.clock.Now())
 	h.server.close()
 	if got := h.kinds(); got != "alert" {
 		t.Fatalf("pushes when close returned = %q, want the queued alert", got)

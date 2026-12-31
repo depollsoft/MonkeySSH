@@ -487,6 +487,55 @@ class HostRepository {
     return updatedRows > 0;
   }
 
+  /// Switch only the login that was verified. Resolve the jump chain in
+  /// the same transaction, then compare the target in the write itself.
+  /// [matchesSession] must only consult local state, never contact the server.
+  Future<bool> switchVerifiedLoginKey(
+    Host verified,
+    SshKey key, {
+    required Future<bool> Function() matchesSession,
+  }) => _db.transaction(() async {
+    if (!await matchesSession()) return false;
+    // Sync can change just the private key or passphrase. Check the
+    // persisted credentials in this transaction before retiring the old key.
+    final savedKey = await (_db.select(
+      _db.sshKeys,
+    )..where((k) => k.id.equals(key.id))).getSingleOrNull();
+    if (savedKey == null ||
+        savedKey.publicKey != key.publicKey ||
+        key.privateKey.isEmpty) {
+      return false;
+    }
+    try {
+      if (await _secretEncryptionService.decryptNullable(savedKey.privateKey) !=
+              key.privateKey ||
+          await _secretEncryptionService.decryptNullable(savedKey.passphrase) !=
+              key.passphrase) {
+        return false;
+      }
+    } on FormatException {
+      return false;
+    }
+    final updated =
+        await (_db.update(_db.hosts)..where(
+              (h) =>
+                  h.id.equals(verified.id) &
+                  h.createdAt.equals(verified.createdAt) &
+                  h.hostname.equals(verified.hostname) &
+                  h.port.equals(verified.port) &
+                  h.username.equals(verified.username) &
+                  h.jumpHostId.equalsNullable(verified.jumpHostId) &
+                  h.keyId.equalsNullable(verified.keyId),
+            ))
+            .write(
+              HostsCompanion(
+                keyId: Value(key.id),
+                updatedAt: Value(DateTime.now()),
+              ),
+            );
+    return updated == 1;
+  });
+
   /// Change just the project list on the latest row. A host edit or sync may
   /// have arrived while the folder or terminal theme picker was open.
   Future<bool> _editProjects(

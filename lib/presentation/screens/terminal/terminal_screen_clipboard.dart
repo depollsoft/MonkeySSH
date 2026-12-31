@@ -1116,7 +1116,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       );
       return await action(sftp, remoteFileService, uploadTarget);
     } on TimeoutException {
-      session.discardSftpClient(sftp);
+      session.discardSftpClient(sftp, timedOut: true);
       rethrow;
     } on SSHError {
       session.discardSftpClient(sftp);

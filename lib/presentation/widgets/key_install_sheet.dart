@@ -71,6 +71,9 @@ enum KeyInstallStage {
 
   /// Reconnecting with only the key.
   verify,
+
+  /// Removing the previous entry once the new login works.
+  replace,
 }
 
 enum _StageState { pending, active, done, failed }
@@ -117,6 +120,7 @@ class KeyInstallSheet extends ConsumerStatefulWidget {
 class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
   int? _selectedKeyId;
   var _updateHostPreference = true;
+  int? _replaceForKeyId;
   var _phase = _Phase.choose;
   final _stages = <KeyInstallStage, _StageState>{};
   String? _error;
@@ -290,8 +294,13 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
 
   int _defaultSelectedKeyId(List<SshKey> usableKeys, Host liveHost) {
     if (usableKeys.isEmpty) return _generateNewKey;
-    if (widget.mode == KeyInstallMode.authorizedKey && liveHost.keyId != null) {
-      final others = usableKeys.where((key) => key.id != liveHost.keyId);
+    if (widget.mode == KeyInstallMode.authorizedKey) {
+      final current = widget.session?.authenticatedPublicKey;
+      final others = usableKeys.where(
+        (key) => current == null
+            ? key.id != liveHost.keyId
+            : !_matchesKey(key, current),
+      );
       if (others.isNotEmpty) {
         return others
             .reduce((a, b) => b.createdAt.isAfter(a.createdAt) ? b : a)
@@ -302,6 +311,13 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     return usableKeys
         .reduce((a, b) => b.createdAt.isAfter(a.createdAt) ? b : a)
         .id;
+  }
+
+  void _selectKey(int id) {
+    setState(() {
+      _selectedKeyId = id;
+      _replaceForKeyId = null;
+    });
   }
 
   void _setStage(KeyInstallStage stage, _StageState state) {
@@ -355,6 +371,9 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         KeyInstallStage.connect => 'Couldn’t connect with the saved login.',
         KeyInstallStage.install =>
           'Couldn’t run the install command on the server.',
+        KeyInstallStage.replace =>
+          'The new key works and is saved. Couldn’t confirm removal of the '
+              'previous key. Check ~/.ssh/authorized_keys on the host.',
         KeyInstallStage.verify =>
           host.keyId != null
               ? 'Couldn’t finish checking the key, so ${host.label} still '
@@ -435,6 +454,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     Host liveHost, {
     required bool updateHost,
     required int effectiveSelectedId,
+    bool replace = false,
   }) async {
     final chosenKey = _chosenKey(usableKeys, selectedId: effectiveSelectedId);
     final generate = chosenKey == null;
@@ -449,6 +469,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       _errorDetail = null;
       _outcome = null;
       _plannedUpdateHost = updateHost;
+      _replaceForKeyId = null;
       _hostUpdated = false;
       _passwordRemoved = false;
       _savedPasswordPresent = liveHost.password?.isNotEmpty ?? false;
@@ -460,11 +481,13 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
           if (liveSession == null) KeyInstallStage.connect: _StageState.pending,
           KeyInstallStage.install: _StageState.pending,
           if (updateHost) KeyInstallStage.verify: _StageState.pending,
+          if (replace) KeyInstallStage.replace: _StageState.pending,
         });
     });
 
     final hostId = liveHost.id;
     final service = ref.read(authorizedKeyInstallServiceProvider);
+    final hosts = ref.read(hostRepositoryProvider);
     final sshService = ref.read(sshServiceProvider);
     final tmuxService = ref.read(tmuxServiceProvider);
     final monkeyMuxService = ref.read(monkeyMuxServiceProvider);
@@ -530,7 +553,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         session = liveSession;
         if (updateHost) {
           stage = KeyInstallStage.install;
-          savedHost = await ref.read(hostRepositoryProvider).getById(hostId);
+          savedHost = await hosts.getById(hostId);
           if (savedHost == null) {
             _fail(KeyInstallStage.install, 'This saved host no longer exists.');
             return;
@@ -557,7 +580,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         // session from before the host was edited may be logged in to another
         // account or through other jump hosts, so only a matching one is
         // reused.
-        savedHost = await ref.read(hostRepositoryProvider).getById(hostId);
+        savedHost = await hosts.getById(hostId);
         if (savedHost == null) {
           _fail(KeyInstallStage.connect, 'This saved host no longer exists.');
           return;
@@ -595,7 +618,9 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
 
       stage = KeyInstallStage.install;
       _setStage(KeyInstallStage.install, _StageState.active);
-      final outcome = await service.installKey(session, key);
+      final outcome = replace
+          ? await service.replaceConnectionKey(session, key, verified: false)
+          : await service.installKey(session, key);
       _outcome = outcome;
       if (!authorizedKeyInstallSucceeded(outcome)) {
         _fail(
@@ -626,13 +651,40 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       if (!verification.success) {
         _fail(
           KeyInstallStage.verify,
-          _verifyFailureMessage(targetHost),
+          replace
+              ? 'Couldn’t verify the new key. Both keys remain in '
+                    '~/.ssh/authorized_keys.'
+              : _verifyFailureMessage(targetHost),
           detail: verification.error,
         );
         return;
       }
-      await service.switchHostToKey(hostId, key.id, removePassword: false);
+      if (replace) {
+        if (!await service.switchHostForReplacement(session, targetHost, key)) {
+          _fail(
+            stage,
+            'The host or key changed. The previous key wasn’t removed.',
+          );
+          return;
+        }
+      } else {
+        await service.switchHostToKey(hostId, key.id, removePassword: false);
+      }
       _setStage(KeyInstallStage.verify, _StageState.done);
+      if (replace) {
+        stage = KeyInstallStage.replace;
+        _setStage(stage, _StageState.active);
+        _outcome = await service.replaceConnectionKey(
+          session,
+          key,
+          verified: true,
+        );
+        if (_outcome != AuthorizedKeyInstallOutcome.replaced) {
+          _fail(stage, _unexpectedFailure(stage, targetHost));
+          return;
+        }
+        _setStage(stage, _StageState.done);
+      }
       final hasSavedPassword = targetHost.password?.isNotEmpty ?? false;
       if (!mounted) return;
       setState(() {
@@ -877,6 +929,23 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     final colorScheme = theme.colorScheme;
     final usesSavedPassword = liveHost.password?.isNotEmpty ?? false;
     final displayKeys = keys.reversed.toList(growable: false);
+    final connectionKey = widget.session?.authenticatedPublicKey;
+    final canReplace =
+        widget.mode == KeyInstallMode.authorizedKey &&
+        connectionKey != null &&
+        !keysLoading &&
+        !isRemoteWindows &&
+        !isLiveSessionDisconnected &&
+        _sessionMatchesSavedHost &&
+        (effectiveUpdateHost || isAlreadyHostKey) &&
+        (selectedKey == null || !_matchesKey(selectedKey, connectionKey));
+    final replace = canReplace && _replaceForKeyId == effectiveSelectedId;
+    final previousName = canReplace
+        ? keys
+                  .firstWhereOrNull((key) => _matchesKey(key, connectionKey))
+                  ?.name ??
+              computeOpenSshPublicKeyFingerprint(connectionKey)
+        : null;
 
     final body = <Widget>[
       if (isLiveSessionDisconnected) ...[
@@ -899,7 +968,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         ),
         const SizedBox(height: FluttyTheme.spacingMd),
       ] else ...[
-        _buildIntroCopy(context),
+        _buildIntroCopy(context, replace: replace),
         const SizedBox(height: FluttyTheme.spacingMd),
       ],
       const _SectionLabel('public key'),
@@ -932,8 +1001,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
                       ? 'current'
                       : null,
                   selected: effectiveSelectedId == displayKeys[index].id,
-                  onTap: () =>
-                      setState(() => _selectedKeyId = displayKeys[index].id),
+                  onTap: () => _selectKey(displayKeys[index].id),
                 ),
                 Divider(
                   height: 1,
@@ -960,7 +1028,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
                 subtitle: 'Stored on this device only.',
                 subtitleIsMono: false,
                 selected: effectiveSelectedId == _generateNewKey,
-                onTap: () => setState(() => _selectedKeyId = _generateNewKey),
+                onTap: () => _selectKey(_generateNewKey),
               ),
               Divider(height: 1, color: colorScheme.outlineVariant),
               _KeyOptionRow(
@@ -969,8 +1037,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
                 subtitle: 'ML-DSA-44 + Ed25519 · OpenSSH 10.6+',
                 subtitleIsMono: false,
                 selected: effectiveSelectedId == _generateHybridKey,
-                onTap: () =>
-                    setState(() => _selectedKeyId = _generateHybridKey),
+                onTap: () => _selectKey(_generateHybridKey),
               ),
             ],
           ),
@@ -988,6 +1055,21 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
           usesSavedPassword: usesSavedPassword,
           isLiveSessionDisconnected: isLiveSessionDisconnected,
         ),
+        if (canReplace) ...[
+          const SizedBox(height: FluttyTheme.spacingSm),
+          _buildSignInSwitch(
+            context,
+            key: const Key('key-install-replace-switch'),
+            title: 'Replace connection key',
+            subtitle:
+                'After verification, remove $previousName from this account. '
+                'Other devices using it may lose access.',
+            value: replace,
+            onChanged: (value) => setState(() {
+              _replaceForKeyId = value ? effectiveSelectedId : null;
+            }),
+          ),
+        ],
       ],
     ];
 
@@ -1010,7 +1092,9 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         ),
       );
     } else {
-      final actionLabel = widget.mode == KeyInstallMode.hostKeyLogin
+      final actionLabel = replace
+          ? 'Replace & Use Key'
+          : widget.mode == KeyInstallMode.hostKeyLogin
           ? 'Install Key'
           : (effectiveUpdateHost ? 'Install & Use Key' : 'Install Key');
       footer = FilledButton.icon(
@@ -1020,7 +1104,8 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
                 _start(
                   keys,
                   liveHost,
-                  updateHost: effectiveUpdateHost,
+                  updateHost: effectiveUpdateHost || replace,
+                  replace: replace,
                   effectiveSelectedId: effectiveSelectedId,
                 ),
               ),
@@ -1032,7 +1117,10 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     return (body, footer);
   }
 
-  Widget _buildIntroCopy(BuildContext context) {
+  static bool _matchesKey(SshKey key, String publicKey) =>
+      key.publicKey.trim().split(RegExp(r'\s+')).take(2).join(' ') == publicKey;
+
+  Widget _buildIntroCopy(BuildContext context, {required bool replace}) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final monoSpan = TextSpan(
@@ -1046,9 +1134,17 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       TextSpan(
         children: widget.mode == KeyInstallMode.authorizedKey
             ? [
-                const TextSpan(text: 'Appends a public key to '),
-                monoSpan,
-                const TextSpan(text: ' without changing existing entries.'),
+                if (replace) ...[
+                  const TextSpan(
+                    text: 'Replaces the key used for this connection in ',
+                  ),
+                  monoSpan,
+                  const TextSpan(text: ' after testing the new key.'),
+                ] else ...[
+                  const TextSpan(text: 'Appends a public key to '),
+                  monoSpan,
+                  const TextSpan(text: ' without changing existing entries.'),
+                ],
               ]
             : [
                 const TextSpan(text: 'MonkeySSH adds a public key to '),
@@ -1171,12 +1267,37 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       }
     }
 
+    return _buildSignInSwitch(
+      context,
+      key: const Key('key-install-update-host-switch'),
+      title: 'Use this key for ${liveHost.label}',
+      subtitle: subtitle,
+      value: _updateHostPreference,
+      onChanged: isLiveSessionDisconnected
+          ? null
+          : (value) => setState(() {
+              _updateHostPreference = value;
+              _replaceForKeyId = null;
+            }),
+    );
+  }
+
+  Widget _buildSignInSwitch(
+    BuildContext context, {
+    required Key key,
+    required String title,
+    required String subtitle,
+    required bool value,
+    required ValueChanged<bool>? onChanged,
+  }) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
     return _GroupedSurface(
       child: SwitchListTile.adaptive(
-        key: const Key('key-install-update-host-switch'),
+        key: key,
         contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
         title: Text(
-          'Use this key for ${liveHost.label}',
+          title,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: FluttyTheme.itemTitle(
@@ -1195,10 +1316,8 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
             ),
           ),
         ),
-        value: _updateHostPreference,
-        onChanged: isLiveSessionDisconnected
-            ? null
-            : (value) => setState(() => _updateHostPreference = value),
+        value: value,
+        onChanged: onChanged,
       ),
     );
   }
@@ -1284,9 +1403,14 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // sshd keeps using the first, restricted line for this key, so
-        // adding the same key by hand can't help; a fresh key can.
-        if (_outcome == AuthorizedKeyInstallOutcome.restrictedCopy) ...[
+        if (_stages.containsKey(KeyInstallStage.replace)) ...[
+          OutlinedButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Close'),
+          ),
+          const SizedBox(height: FluttyTheme.spacingSm),
+        ] else if (_outcome == AuthorizedKeyInstallOutcome.restrictedCopy) ...[
+          // Adding the same restricted key by hand can't help; a fresh key can.
           OutlinedButton.icon(
             onPressed: isLiveSessionDisconnected
                 ? null
@@ -1483,7 +1607,9 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
                     ),
                     const SizedBox(height: FluttyTheme.spacingSm),
                     Text(
-                      alreadyPresent
+                      _outcome == AuthorizedKeyInstallOutcome.replaced
+                          ? 'replaced key in ~/.ssh/authorized_keys'
+                          : alreadyPresent
                           ? 'already in ~/.ssh/authorized_keys'
                           : 'added to ~/.ssh/authorized_keys',
                       style: FluttyTheme.monoStyle.copyWith(
@@ -2012,6 +2138,7 @@ class _StageRow extends StatelessWidget {
       KeyInstallStage.connect => 'Connect with the saved login',
       KeyInstallStage.install => 'Add the key to authorized_keys',
       KeyInstallStage.verify => 'Reconnect with only the key',
+      KeyInstallStage.replace => 'Remove the previous key',
     };
 
     final leading = switch (state) {

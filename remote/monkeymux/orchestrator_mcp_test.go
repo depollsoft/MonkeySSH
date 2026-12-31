@@ -176,6 +176,10 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 	if setWorktreeProps["path"] == nil || setWorktreeProps["action"] == nil || setWorktreeProps["clear"] == nil || setWorktreeProps["window"] == nil {
 		t.Fatalf("unexpected set_worktree properties: %v", setWorktreeProps)
 	}
+	reportArtifactProps := orchestratorToolProperties("report_artifact")
+	if reportArtifactProps["pinned"] == nil || reportArtifactProps["placement"] == nil {
+		t.Fatalf("unexpected report_artifact ordering properties: %v", reportArtifactProps)
+	}
 	for source, guidance := range map[string]string{
 		"initialize":       initResult.Instructions,
 		"create_window":    descriptions["create_window"],

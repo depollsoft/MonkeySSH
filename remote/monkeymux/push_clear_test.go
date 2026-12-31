@@ -114,7 +114,7 @@ func TestPushWindowCloseDropsPendingAlertsAndDeferredEvents(t *testing.T) {
 	h.addPushStatusWindow("@3", "")
 
 	// Queue a bell, hold another, and defer one while locally covered.
-	h.server.notePushAlert("@2", pushAlertBell)
+	h.server.notePushAlert("@2", pushAlertBell, h.clock.Now())
 	h.holdAlert("@2", pushAlertNotice)
 	h.notifier.mu.Lock()
 	h.notifier.deferred = append(h.notifier.deferred, pushDeferred{

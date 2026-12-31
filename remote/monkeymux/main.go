@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.398"
+	monkeyMuxVersion                  = "0.1.407"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -800,11 +800,14 @@ type controlMessage struct {
 	AgentTool      string `json:"agentTool,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
 
-	// Artifact, ArtifactURL, and ArtifactPath configure report_artifact and
-	// remove_artifact (window-artifacts-v1).
-	Artifact     *windowLinkedArtifact `json:"artifact,omitempty"`
-	ArtifactURL  string                `json:"artifactUrl,omitempty"`
-	ArtifactPath string                `json:"artifactPath,omitempty"`
+	// Artifact, ArtifactURL, ArtifactPath, ArtifactPinned, and
+	// ArtifactPlacement configure report_artifact and remove_artifact
+	// (window-artifacts-v1).
+	Artifact          *windowLinkedArtifact `json:"artifact,omitempty"`
+	ArtifactURL       string                `json:"artifactUrl,omitempty"`
+	ArtifactPath      string                `json:"artifactPath,omitempty"`
+	ArtifactPinned    *bool                 `json:"artifactPinned,omitempty"`
+	ArtifactPlacement string                `json:"artifactPlacement,omitempty"`
 
 	// WorktreePath, WorktreeAction, and SessionScope report, update, remove,
 	// or clear active git worktrees for a window via set_window_worktree.
@@ -1374,6 +1377,7 @@ type muxWindow struct {
 	bellSeq                              uint64
 	closed                               bool
 	closing                              bool
+	selectReplacementOnClose             bool // explicit close racing the native bridge watcher
 	restarting                           bool
 	exitedDuringRestart                  bool
 	createdAt                            time.Time
@@ -7209,12 +7213,17 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	after := window.broadcastIdentityLocked()
 	// A native agent window's turns and requests are pushed from its bridge.
 	var statusPushes []string
+	var pushAt time.Time
 	if !validAcpBridgeID(window.nativeAcpBridgeID) {
 		statusPushes = programStatusPushKinds(
 			before.programStatus,
 			window.programStatusSteps,
 			after.programStatus,
 		)
+	}
+	if pushAlert != 0 || len(statusPushes) > 0 {
+		// Before the lock is released and another window can be shown.
+		pushAt = s.pushNotifier().now()
 	}
 	sinceBroadcast := now.Sub(window.lastBroadcast)
 	switch {
@@ -7361,10 +7370,10 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	}
 	s.mu.Unlock()
 	if pushAlert != 0 {
-		s.notePushAlert(windowID, pushAlert)
+		s.notePushAlert(windowID, pushAlert, pushAt)
 	}
 	for _, kind := range statusPushes {
-		s.notePushProgramStatus(windowID, kind)
+		s.notePushProgramStatus(windowID, kind, pushAt)
 	}
 
 	if shouldWrite {
@@ -7621,6 +7630,9 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 		s.pendingFocusRefreshConn = nil
 		if candidate := s.replacementWindowForClosedLocked(nil); candidate != nil {
 			s.activeID = candidate.id
+			if window.selectReplacementOnClose {
+				candidate.pushVisit.selected = s.pushNotifier().now()
+			}
 			s.clearVisibleTerminalAlertsLocked(candidate)
 			s.pendingResizeWidth = 0
 			s.pendingResizeHeight = 0
@@ -9708,11 +9720,10 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		return
 	}
 	delete(s.attachClients, client.conn)
-	var detachedAt time.Time
-	var view pushServerView
 	if client.id != "" && s.pushNotifier().store.mayHaveDevices() && s.attachClientByIDLocked(client.id) == nil {
-		detachedAt = s.pushNotifier().now()
-		view = pushServerView{activeID: s.activeID, visits: s.pushWindowVisitsLocked()}
+		// Under s.mu, so that no pushView sees the device gone before this.
+		view := pushServerView{activeID: s.activeID, visits: s.pushWindowVisitsLocked()}
+		s.pushNotifier().rememberDetachedVisits(client.id, view, s.pushNotifier().now())
 	}
 	s.forgetClientVisibilityLocked(client.id)
 	s.refreshWindowVisibilityLocked()
@@ -9754,9 +9765,6 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		width != s.publishedWidth ||
 			height != s.publishedHeight
 	s.mu.Unlock()
-	if !detachedAt.IsZero() {
-		s.pushNotifier().rememberDetachedVisits(client.id, view, detachedAt)
-	}
 	client.close()
 	if sizeChanged {
 		s.resizeWithRedraw(width, height, false, false, "")
@@ -11144,19 +11152,21 @@ func (w *muxWindow) setNativeAcpSessionIDLocked(sessionID string) bool {
 		w.nativeAcpPermissionPolicy = ""
 		w.linkedArtifacts = nil
 	} else if len(w.linkedArtifacts) > 0 {
-		// Restored windows can carry session-stamped artifacts before the bridge
-		// reports its first session ID. Retain unstamped or matching artifacts
-		// and discard ones stamped for a different conversation.
+		// Bind unstamped links (including handoffs) to the first session.
+		// A restored window can also carry links stamped for another chat,
+		// which must be discarded.
 		filtered := w.linkedArtifacts[:0]
 		for _, artifact := range w.linkedArtifacts {
 			stamped := strings.TrimSpace(artifact.SessionID)
 			if stamped == "" || stamped == sessionID {
+				artifact.SessionID = sessionID
 				filtered = append(filtered, artifact)
 			}
 		}
 		if len(filtered) == 0 {
 			w.linkedArtifacts = nil
 		} else {
+			reindexWindowLinkedArtifacts(filtered)
 			w.linkedArtifacts = filtered
 		}
 	}
@@ -12153,6 +12163,7 @@ func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *
 	nativeAcpBridgeID = initialWindow.nativeAcpBridgeID
 	if nativeAcpBridgeID != "" {
 		initialWindow.closing = true
+		initialWindow.selectReplacementOnClose = expiry == nil
 	}
 	s.mu.Unlock()
 
@@ -12167,6 +12178,7 @@ func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *
 			s.mu.Lock()
 			if current := s.windowByIDLocked(windowID); current != nil && !current.closed {
 				current.closing = false
+				current.selectReplacementOnClose = false
 			}
 			s.mu.Unlock()
 			return false, fmt.Errorf("stop native ACP bridge: %w", err)
@@ -12232,6 +12244,11 @@ func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *
 		replacement := s.replacementWindowForClosedLocked(window)
 		if replacement != nil {
 			s.activeID = replacement.id
+			// An explicit close chooses the next window. When a task
+			// expires automatically, nobody need be there.
+			if expiry == nil {
+				replacement.pushVisit.selected = s.pushNotifier().now()
+			}
 			s.pendingFocusRefreshConn = nil
 			s.clearVisibleTerminalAlertsLocked(replacement)
 			s.pendingResizeWidth = 0

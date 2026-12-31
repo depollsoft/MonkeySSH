@@ -4854,6 +4854,14 @@ String _sshEndpointKey(SshConnectionConfig config) {
 /// the window it paints (`remote/monkeymux` `monkeyMuxReplayWindowOSC`).
 const monkeyMuxReplayWindowOsc = '7502';
 
+final _givenUpSftpClients = Expando<bool>();
+
+/// Tells holders of a shared client when to ask [SshSession.sftp] again.
+extension SharedSftpClient on SftpClient {
+  /// Whether it is closed, or only there for transfers that already use it.
+  bool get isGivenUp => isClosed || (_givenUpSftpClients[this] ?? false);
+}
+
 /// An active SSH session.
 class SshSession {
   /// Creates a new [SshSession].
@@ -4892,6 +4900,13 @@ class SshSession {
     Duration(milliseconds: 250),
     Duration(milliseconds: 750),
   ];
+
+  /// A server that answered this recently is at work and not stuck.
+  static const _sftpRecentAnswer = Duration(seconds: 2);
+
+  /// How long a server may be silent before its transfers are given up.
+  static const _sftpSilenceLimit = Duration(seconds: 30);
+
   static const _previewLineCount = 17;
   static const _previewMaxChars = 1700;
   static final _monkeyMuxClientIdRandom = math.Random.secure();
@@ -4994,6 +5009,15 @@ class SshSession {
 
   /// The SSH client.
   final SSHClient client;
+
+  /// OpenSSH public key that completed login, independent of saved host edits
+  /// and the other identities tried during automatic authentication.
+  String? get authenticatedPublicKey {
+    final blob = client.authenticatedPublicKey;
+    return blob == null
+        ? null
+        : '${SSHHostKey.getType(blob)} ${base64Encode(blob)}';
+  }
 
   /// The SSH server identification string reported during the handshake, e.g.
   /// `SSH-2.0-OpenSSH_for_Windows_9.5`. Null until the handshake completes.
@@ -5297,6 +5321,9 @@ class SshSession {
   bool _muxProgramStatusReporter = false;
   SftpClient? _sftpClient;
   Future<SftpClient>? _sftpClientFuture;
+
+  /// Discarded clients that a transfer may still use, until they close.
+  final _retiredSftpClients = <SftpClient, Timer>{};
 
   /// The persistent terminal for this session. Created on first shell open.
   Terminal? get terminal => _runtime.terminal;
@@ -7590,7 +7617,7 @@ class SshSession {
     }
     // Also release a client that finished opening just before timeout cleanup.
     // Superseded opens close their own late client and reject this callback.
-    open.then(discardSftpClient).ignore();
+    open.then((client) => discardSftpClient(client, timedOut: true)).ignore();
   }
 
   /// Discard only the supplied SFTP client. A null client is a no-op.
@@ -7599,22 +7626,48 @@ class SshSession {
   /// have left pending requests behind. For an open that timed out before
   /// returning a client, use [discardSftpOpen]. Normal consumers should leave
   /// the session-owned client open so future SFTP work can reuse the channel.
-  void discardSftpClient(SftpClient? sftpClient) {
-    if (sftpClient == null) {
+  ///
+  /// The next [sftp] opens a new client. Someone else's transfer may be under
+  /// way on this one, so it closes only once the server has been silent for
+  /// [_sftpSilenceLimit]. After an operation that [timedOut], the client even
+  /// stays if the server has just answered something else: it was only slow.
+  void discardSftpClient(SftpClient? sftpClient, {bool timedOut = false}) {
+    if (sftpClient == null || _retiredSftpClients.containsKey(sftpClient)) {
       return;
     }
-    final cachedSftp = _sftpClient;
-    if (!identical(sftpClient, cachedSftp)) {
+    if (!identical(sftpClient, _sftpClient)) {
       // A late timeout callback must release its client without invalidating
       // a newer cached client or an in-flight replacement.
       _closeSftpClientBestEffort(sftpClient);
       return;
     }
+    final silence = _isClosing || sftpClient.isClosed
+        ? null
+        : SftpClient.silenceOf(sftpClient);
+    if (timedOut && silence != null && silence < _sftpRecentAnswer) return;
     _sftpClient = null;
     _sftpClientFuture = null;
-    if (cachedSftp != null) {
-      _closeSftpClientBestEffort(cachedSftp);
+    if (silence == null) {
+      _closeSftpClientBestEffort(sftpClient);
+    } else {
+      _givenUpSftpClients[sftpClient] = true;
+      _closeOnceSilent(sftpClient, silence);
     }
+  }
+
+  void _closeOnceSilent(SftpClient sftpClient, Duration silence) {
+    if (silence >= _sftpSilenceLimit) {
+      _retiredSftpClients.remove(sftpClient);
+      _closeSftpClientBestEffort(sftpClient);
+      return;
+    }
+    _retiredSftpClients[sftpClient] = Timer(
+      _sftpSilenceLimit - silence,
+      () => _closeOnceSilent(
+        sftpClient,
+        SftpClient.silenceOf(sftpClient) ?? _sftpSilenceLimit,
+      ),
+    );
   }
 
   void _closeSftpClientBestEffort(SftpClient sftpClient) {
@@ -8530,6 +8583,12 @@ class SshSession {
       kittyClipboard.dispose();
       _sftpClientFuture = null;
       discardSftpClient(_sftpClient);
+      _retiredSftpClients
+        ..forEach((sftpClient, timer) {
+          timer.cancel();
+          _closeSftpClientBestEffort(sftpClient);
+        })
+        ..clear();
       await _portForwardChanges.close();
       await _connectionHealthFailures.close();
       await _terminalNotifications.close();

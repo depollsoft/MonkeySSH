@@ -18,6 +18,8 @@ rekeys. `SSHClient.authenticationMethods` records successful factors (including
 partial successes) and exposes them only after login. Neither includes key
 material, usernames, or failed attempts.
 
+`SftpClient.silenceOf` tells a slow server from one that is stuck.
+
 `ssh-mldsa44-ed25519` follows [OpenSSH 10.6](https://github.com/openssh/openssh-portable/blob/V_10_6_P1/ssh-mldsa-eddsa.c)
 and [the SSH composite signatures draft](https://datatracker.ietf.org/doc/draft-ietf-sshm-composite-sigs/).
 The library combines `pqcrypto` ML-DSA-44 with PineNaCl Ed25519 and requires
@@ -90,6 +92,9 @@ patch; that would need backpressure on the transport's socket writes.
 
 `lib/src/ssh_client.dart`:
 
+- `authenticatedPublicKey` exposes the public key blob from the signed request
+  that completed login. MonkeySSH uses it to replace the right authorized key
+  even when several identities were tried or a password was available.
 - `_setUpSession` and `subsystem` call `destroy()` instead of `close()` when a
   required setup request fails (`env`, `pty-req`, `exec`, `shell`,
   `subsystem`). `close()` only sends `SSH_MSG_CHANNEL_EOF` when the remote side

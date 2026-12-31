@@ -117,6 +117,20 @@ String buildAuthorizedKeyLine(String publicKey, {String? comment}) {
 /// key) goes to `/bin/sh` on the channel's stdin.
 const authorizedKeyInstallCommand = 'exec /bin/sh -s';
 
+// Linux flock and BSD lockf both lock the open file description. Use the
+// same regular file across renames and leave it in place. Network filesystems
+// may require write access for exclusive locks. Descriptor 9 stays open
+// through publication, and the OS releases the lock even after SIGKILL.
+// Also embedded inside the manual command's single-quoted /bin/sh script.
+const _lockAuthorizedKeys =
+    r'lock="$d/.monkeyssh-authorized-keys.lock"; '
+    r'if [ -L "$lock" ]; then result write_failed; fi; '
+    r'if [ -e "$lock" ]; then [ -f "$lock" ] && [ -w "$lock" ] || result write_failed; fi; '
+    r'exec 9>>"$lock"; '
+    'if command -v flock >/dev/null 2>&1; then flock -n 9; '
+    'elif command -v lockf >/dev/null 2>&1; then lockf -s -t 0 9; '
+    'else result no_lock; fi || result busy;';
+
 /// The POSIX script body that appends the key line held in `$key`.
 ///
 /// It only appends: an existing file is never rewritten. `~/.ssh` is created
@@ -130,14 +144,18 @@ const authorizedKeyInstallCommand = 'exec /bin/sh -s';
 /// script.
 const authorizedKeyInstallScriptBody =
     'm=$authorizedKeyInstallMarker\n'
-    r"""
-if [ -z "$HOME" ] || [ ! -d "$HOME" ]; then echo "$m=no_home"; exit 0; fi
+    r'''
+result() { echo "$m=$1"; exit 0; }
+[ -n "$HOME" ] && [ -d "$HOME" ] || result no_home
 umask 077
 d="$HOME/.ssh"
 f="$d/authorized_keys"
 if [ ! -d "$d" ]; then
-  mkdir -p "$d" && chmod 700 "$d" || { echo "$m=mkdir_failed"; exit 0; }
+  mkdir -p "$d" && chmod 700 "$d" || result mkdir_failed
 fi
+'''
+    '$_lockAuthorizedKeys\n'
+    r"""
 t=${key%% *}
 b=${key#* }
 b=${b%% *}
@@ -181,26 +199,138 @@ exit 0
 String buildAuthorizedKeyInstallScript(String keyLine) =>
     'key=${shellEscapePosix(keyLine)}\n$authorizedKeyInstallScriptBody';
 
+/// [keyLine] must come from [buildAuthorizedKeyLine].
+/// Stages a replacement alongside the old key, then retires the old entry
+/// only on a second call after verified login. Both passes require a plain
+/// old entry. Never turn a restricted login into an unrestricted one.
+///
+/// Read a snapshot twice: first check both identities, then copy complete
+/// records, including comments and whitespace. Publish the private file by
+/// rename only if the source still matches the snapshot.
+String buildAuthorizedKeyReplacementScript(
+  String currentPublicKey,
+  String keyLine, {
+  required bool verified,
+}) {
+  final old = buildAuthorizedKeyLine(currentPublicKey).split(' ');
+  final next = keyLine.split(' ');
+  if (listEquals(base64Decode(old[1]), base64Decode(next[1]))) {
+    throw const FormatException('The keys are the same');
+  }
+  return 'm=$authorizedKeyInstallMarker\n'
+      'old=${shellEscapePosix("${old[0]} ${old[1]}")}\n'
+      'key=${shellEscapePosix(keyLine)}\n'
+      'verified=${verified ? 1 : 0}\n'
+      r'''
+result() { echo "$m=$1"; exit 0; }
+[ -n "$HOME" ] && [ -d "$HOME" ] || result no_home
+d="$HOME/.ssh"
+f="$d/authorized_keys"
+[ -d "$d" ] || result cannot_replace
+umask 077
+'''
+      '$_lockAuthorizedKeys\n'
+      r"""
+[ -f "$f" ] && [ -s "$f" ] && [ ! -L "$f" ] || result cannot_replace
+[ -w "$f" ] || result write_failed
+export LC_ALL=C
+src=
+dst=
+cleanup() {
+  if [ -f "$src" ]; then rm "$src"; fi
+  if [ -f "$dst" ]; then rm "$dst"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+src=$(mktemp "$d/.authorized_keys.src.XXXXXXXX") || result write_failed
+dst=$(mktemp "$d/.authorized_keys.new.XXXXXXXX") || result write_failed
+# Some awk implementations truncate records with embedded NULs. The cmp
+# before publication also rejects such a file, rather than rewriting it.
+tr -d '\000' < "$f" > "$src" || result read_failed
+last=$(tail -c 1 "$src") || result read_failed
+awk -v old="$old" -v key="$key" -v verified="$verified" -v last="${#last}" '
+  BEGIN { split(old, a); split(key, b) }
+  {
+    blob = $2
+    sub(/\r$/, "", blob)
+    current = ($1 == a[1] && blob == a[2])
+    target = ($1 == b[1] && blob == b[2])
+  }
+  NR == FNR {
+    lines = NR
+    if ($1 ~ /^#/) next
+    if (current) found = 1
+    if (target) present = 1
+    # Ignore comments on plain keys. Refuse to bypass options on either key.
+    if ($1 !~ /^(ssh-|ecdsa-|sk-)/) {
+      sub(/\r$/, "")
+      for (i = 3; i <= NF; i++) {
+        if ($i == b[2]) exit 21
+        if ($i == a[2]) exit 22
+      }
+    }
+    next
+  }
+  FNR == 1 {
+    if (!found || (verified && !present)) exit 22
+    if (!verified && present) exit 23
+  }
+  current {
+    if (verified) next
+    if (!inserted++) printf "%s%s\n", key, ($0 ~ /\r$/ ? "\r" : "")
+  }
+  { printf "%s%s", $0, (FNR == lines && last ? "" : "\n") }
+' "$src" "$src" > "$dst"
+case $? in
+  0) ;;
+  21) result restricted ;;
+  22) result cannot_replace ;;
+  23) result present ;;
+  *) result write_failed ;;
+esac
+[ -s "$dst" ] && [ ! -L "$f" ] && cmp -s "$src" "$f" || result cannot_replace
+chmod go-w "$d" && chmod 600 "$dst" && mv -f "$dst" "$f" || result write_failed
+if command -v restorecon >/dev/null 2>&1; then
+  restorecon -F "$d" "$f" >/dev/null 2>&1
+fi
+if [ "$verified" = 1 ]; then result replaced; else result added; fi
+""";
+}
+
 /// A short command a person can paste into a terminal on the server to
 /// authorize [keyLine] by hand.
 ///
-/// It sticks to `&&`, `||`, `~`, single quotes and `printf` so bash, zsh,
-/// fish and csh all run it. It appends only when no line starts with the key
+/// Acquire the same directory lock in /bin/sh even from fish or csh.
+/// It appends only when no line starts with the key
 /// type and blob (comment lines start with `#`, so they don't count), and the
 /// leading newline keeps the key off a last line that lacks one.
 /// [keyLine] must come from [buildAuthorizedKeyLine].
 String buildManualAuthorizedKeyCommand(String keyLine) {
   final parts = keyLine.split(' ');
-  return 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && '
-      'touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && '
-      "grep -q '^${parts[0]} ${parts[1]}' ~/.ssh/authorized_keys || "
-      "printf '\\n%s\\n' '$keyLine' >> ~/.ssh/authorized_keys";
+  return "/bin/sh -c 'umask 077; mkdir -p ~/.ssh && cd ~/.ssh && chmod 700 . || exit 1; "
+      r'result() { echo "Key install failed ($1)" >&2; exit 1; }; d=.; '
+      '$_lockAuthorizedKeys '
+      'touch authorized_keys && chmod 600 authorized_keys || exit 1; '
+      'grep -q "^${parts[0]} ${parts[1]}" authorized_keys || '
+      "printf \"\\n%s\\n\" \"$keyLine\" >> authorized_keys'";
 }
 
 /// What happened to `authorized_keys`.
 enum AuthorizedKeyInstallOutcome {
-  /// The key line was appended.
+  /// The key line was added.
   added,
+
+  /// A verified replacement has taken the old key’s place.
+  replaced,
+
+  /// No safely replaceable matching entry, or the file changed.
+  cannotReplace,
+
+  /// Another writer holds the remote authorized_keys lock.
+  busy,
+
+  /// No supported lock utility is available on the host.
+  lockUnavailable,
 
   /// The key was already authorized; nothing was written.
   alreadyPresent,
@@ -215,7 +345,7 @@ enum AuthorizedKeyInstallOutcome {
   /// `~/.ssh` could not be created.
   directoryNotWritable,
 
-  /// `authorized_keys` could not be appended to.
+  /// `authorized_keys` could not be updated.
   fileNotWritable,
 
   /// The host is Windows; its authorized keys live elsewhere.
@@ -234,6 +364,10 @@ AuthorizedKeyInstallOutcome parseAuthorizedKeyInstallOutput(String output) {
   return switch (match?.group(1)) {
     'added' => AuthorizedKeyInstallOutcome.added,
     'present' => AuthorizedKeyInstallOutcome.alreadyPresent,
+    'busy' => AuthorizedKeyInstallOutcome.busy,
+    'no_lock' => AuthorizedKeyInstallOutcome.lockUnavailable,
+    'replaced' => AuthorizedKeyInstallOutcome.replaced,
+    'cannot_replace' => AuthorizedKeyInstallOutcome.cannotReplace,
     'restricted' => AuthorizedKeyInstallOutcome.restrictedCopy,
     'no_home' => AuthorizedKeyInstallOutcome.noHomeDirectory,
     'mkdir_failed' => AuthorizedKeyInstallOutcome.directoryNotWritable,
@@ -248,6 +382,15 @@ String describeAuthorizedKeyInstallOutcome(
   AuthorizedKeyInstallOutcome outcome,
 ) => switch (outcome) {
   AuthorizedKeyInstallOutcome.added => 'Key added to ~/.ssh/authorized_keys.',
+  AuthorizedKeyInstallOutcome.replaced =>
+    'Replaced the connection key in ~/.ssh/authorized_keys.',
+  AuthorizedKeyInstallOutcome.cannotReplace =>
+    'Couldn’t safely replace the connection key. Check for an unrestricted '
+        'entry in ~/.ssh/authorized_keys or install without replacing it.',
+  AuthorizedKeyInstallOutcome.busy =>
+    'Another key install may be running. Try again when it finishes.',
+  AuthorizedKeyInstallOutcome.lockUnavailable =>
+    'The host needs flock or lockf to update authorized_keys safely.',
   AuthorizedKeyInstallOutcome.alreadyPresent =>
     'The key was already in ~/.ssh/authorized_keys.',
   AuthorizedKeyInstallOutcome.restrictedCopy =>
@@ -271,6 +414,7 @@ String describeAuthorizedKeyInstallOutcome(
 /// Whether [outcome] means the key is now authorized.
 bool authorizedKeyInstallSucceeded(AuthorizedKeyInstallOutcome outcome) =>
     outcome == AuthorizedKeyInstallOutcome.added ||
+    outcome == AuthorizedKeyInstallOutcome.replaced ||
     outcome == AuthorizedKeyInstallOutcome.alreadyPresent;
 
 /// Result of reconnecting with only the key.
@@ -309,14 +453,40 @@ class AuthorizedKeyInstallService {
   Future<AuthorizedKeyInstallOutcome> installKey(
     SshSession session,
     SshKey key,
+  ) => _runScript(
+    session,
+    buildAuthorizedKeyInstallScript(
+      buildAuthorizedKeyLine(key.publicKey, comment: key.name),
+    ),
+  );
+
+  /// Stage the new key without removing access, or finish the replacement
+  /// after a successful key-only login and saved host update.
+  Future<AuthorizedKeyInstallOutcome> replaceConnectionKey(
+    SshSession session,
+    SshKey key, {
+    required bool verified,
+  }) async {
+    final current = session.authenticatedPublicKey;
+    if (current == null) return AuthorizedKeyInstallOutcome.cannotReplace;
+    return _runScript(
+      session,
+      buildAuthorizedKeyReplacementScript(
+        current,
+        buildAuthorizedKeyLine(key.publicKey, comment: key.name),
+        verified: verified,
+      ),
+    );
+  }
+
+  Future<AuthorizedKeyInstallOutcome> _runScript(
+    SshSession session,
+    String script,
   ) async {
     if (session.remoteIsWindows) {
       _logOutcome(session, AuthorizedKeyInstallOutcome.unsupportedPlatform);
       return AuthorizedKeyInstallOutcome.unsupportedPlatform;
     }
-    final script = buildAuthorizedKeyInstallScript(
-      buildAuthorizedKeyLine(key.publicKey, comment: key.name),
-    );
     final output = await session.runQueuedExec(() async {
       final exec = await openSshExec(
         session.execute(authorizedKeyInstallCommand),
@@ -432,6 +602,9 @@ class AuthorizedKeyInstallService {
     SshKey key, {
     required Host savedHost,
   }) async {
+    final expectedKey = base64Decode(
+      buildAuthorizedKeyLine(key.publicKey).split(' ')[1],
+    );
     final base = session.config;
     final config = SshConnectionConfig(
       hostname: savedHost.hostname,
@@ -459,7 +632,12 @@ class AuthorizedKeyInstallService {
       );
     }
     final client = result.client;
-    final authenticated = result.success && client != null;
+    // A successful transport alone could also be a passwordless server
+    // or another identity in an imported private key file.
+    final authenticated =
+        result.success &&
+        client != null &&
+        listEquals(client.authenticatedPublicKey, expectedKey);
     var shellWorks = false;
     if (authenticated) {
       try {
@@ -514,6 +692,22 @@ class AuthorizedKeyInstallService {
     );
   }
 
+  /// Commit the verified login before retiring the connection key. An
+  /// intervening edit or sync leaves the current settings and old key intact.
+  Future<bool> switchHostForReplacement(
+    SshSession session,
+    Host verified,
+    SshKey key,
+  ) async {
+    final saved = await _hostRepository.switchVerifiedLoginKey(
+      verified,
+      key,
+      matchesSession: () => sessionMatchesSavedHost(session, verified),
+    );
+    if (saved) _logSwitch(verified.id, removePassword: false);
+    return saved;
+  }
+
   /// Points [hostId] at [keyId] and, when [removePassword] is set, deletes
   /// its saved password.
   Future<void> switchHostToKey(
@@ -521,10 +715,11 @@ class AuthorizedKeyInstallService {
     int keyId, {
     required bool removePassword,
   }) async {
-    await _hostRepository.updateFields(
+    final saved = await _hostRepository.updateFields(
       hostId,
       HostsCompanion(keyId: Value(keyId), updatedAt: Value(DateTime.now())),
     );
+    if (!saved) throw StateError('Couldn’t update the saved host.');
     if (removePassword) {
       final host = await _hostRepository.getById(hostId);
       if (host != null && host.password != null) {
@@ -533,6 +728,10 @@ class AuthorizedKeyInstallService {
         );
       }
     }
+    _logSwitch(hostId, removePassword: removePassword);
+  }
+
+  void _logSwitch(int hostId, {required bool removePassword}) {
     _diagnostics.info(
       'onboarding.key',
       'host_switched',
