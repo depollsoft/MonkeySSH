@@ -608,6 +608,27 @@ foreground report supersedes previous chat views. A 30-second grace period
 covers the last view after leaving the foreground and recently viewed
 terminals after switching terminals.
 
+From 0.1.387, the grace only delays the push of a request or a finished turn
+that came after the device's last look, for example when the user sends a prompt
+and locks the phone. The helper holds the event and pushes it once the grace is
+over, with the time at which it happened, unless by then:
+
+- the device shows that window or chat again, or somebody has turned to it on
+  another device, by opening the app or the chat or by choosing the window. One
+  that shows it all along does not count, as for later events, and neither does
+  one that only followed the shared active window before the event. Choosing a
+  window counts only where the terminal was on screen, because an agent can
+  choose one while nobody looks;
+- the request was answered, or the window's program no longer reports the
+  finished turn, or another turn has begun in that chat;
+- the window closed, or the device no longer wants the event.
+
+What came while the window was on screen is not pushed, and neither is what a
+native chat finished between the last poll before the lock and the first one
+after it (2 seconds), because the helper cannot tell on which side it was. Bells
+and desktop notifications within the grace are dropped as before. Held events
+live in the server's memory: one that is replaced meanwhile forgets them.
+
 While a native chat pauses terminal parsing, the app includes
 `parsingPaused: true` in its `client_visibility` report. The helper retains
 bells and desktop notifications for the window bar when all terminals are
@@ -798,8 +819,10 @@ published status before and after each chunk:
 The push carries only its kind and window, never the report's `msg`, `title` or
 `app`. Unlike a native request, a terminal one is raised once, when the status
 changes: if a device was watching that window or the event was coalesced, it is
-not raised again while the program stays blocked. Native agent windows are
-skipped here because their bridge raises the same events.
+not raised again while the program stays blocked. One that came within the
+30-second grace after the device's last look waits for the end of the grace (see
+"Attendance"). Native agent windows are skipped here because their bridge raises
+the same events.
 
 The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
 `MONKEYMUX_PUSH_ENDPOINT` in the server's environment overrides it for testing.

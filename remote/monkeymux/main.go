@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.373"
+	monkeyMuxVersion                  = "0.1.387"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1287,6 +1287,7 @@ type muxWindow struct {
 	terminalOutputForwarding   bool
 	kittyClipboard             kittyClipboardWindowState
 	lastActivity               time.Time
+	pushVisit                  pushWindowVisit
 	outputGeneration           uint64
 	lastProcessMetadataRefresh time.Time
 	metadataRefreshInFlight    bool
@@ -6416,12 +6417,10 @@ func (s *muxServer) createWindowWithStarter(
 	}
 	shouldActivate := !(options.background || options.activateOnlyIfNoActive) || s.activeID == ""
 	if shouldActivate {
-		if s.activeID != "" && s.activeID != window.id {
-			s.lastActiveID = s.activeID
-		}
-		s.activeID = window.id
+		s.switchActiveWindowLocked(window, time.Now())
+	} else {
+		s.refreshWindowVisibilityLocked()
 	}
-	s.refreshWindowVisibilityLocked()
 	// Seed the Kitty image cache from any restored history so an image shown
 	// before a server restart can still be replayed on the next reattach.
 	if window.observeKittyGraphicsLocked(window.history) {
@@ -9684,6 +9683,12 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		return
 	}
 	delete(s.attachClients, client.conn)
+	var detachedAt time.Time
+	var view pushServerView
+	if client.id != "" && s.pushNotifier().store.mayHaveDevices() && s.attachClientByIDLocked(client.id) == nil {
+		detachedAt = s.pushNotifier().now()
+		view = pushServerView{activeID: s.activeID, visits: s.pushWindowVisitsLocked()}
+	}
 	s.forgetClientVisibilityLocked(client.id)
 	s.refreshWindowVisibilityLocked()
 	// Its read loop has ended, so the replies it holds can only go down; its
@@ -9724,6 +9729,9 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		width != s.publishedWidth ||
 			height != s.publishedHeight
 	s.mu.Unlock()
+	if !detachedAt.IsZero() {
+		s.pushNotifier().rememberDetachedVisits(client.id, view, detachedAt)
+	}
 	client.close()
 	if sizeChanged {
 		s.resizeWithRedraw(width, height, false, false, "")
@@ -11837,6 +11845,23 @@ func (s *muxServer) acknowledgeWindowAlertsLocked(window *muxWindow) {
 	}
 }
 
+// Record both sides of the switch at the same instant. A status from
+// the previous window may still be waiting in the push queue.
+func (s *muxServer) switchActiveWindowLocked(window *muxWindow, now time.Time) {
+	if s.activeID == window.id {
+		return
+	}
+	if s.activeID != "" {
+		if previous := s.windowByIDLocked(s.activeID); previous != nil {
+			previous.pushVisit.left = now
+		}
+		s.lastActiveID = s.activeID
+	}
+	s.activeID = window.id
+	window.pushVisit.selected = now
+	s.refreshWindowVisibilityLocked()
+}
+
 func (s *muxServer) selectWindow(windowID string) error {
 	return s.selectWindowWithSkip(windowID, nil)
 }
@@ -11854,11 +11879,7 @@ func (s *muxServer) selectWindowWithoutReplay(windowID string) error {
 		s.attachMu.Unlock()
 		return fmt.Errorf("window %q not found", windowID)
 	}
-	if s.activeID != windowID {
-		s.lastActiveID = s.activeID
-		s.activeID = windowID
-		s.refreshWindowVisibilityLocked()
-	}
+	s.switchActiveWindowLocked(window, time.Now())
 	window.alert = false
 	window.notificationOscs = nil
 	s.bumpStateRevisionLocked()
@@ -11955,11 +11976,7 @@ func (s *muxServer) selectWindowWithSkip(
 	resetViewportParser :=
 		s.pendingFocusRefreshConn != nil ||
 			(s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0)
-	if s.activeID != windowID {
-		s.lastActiveID = s.activeID
-		s.activeID = windowID
-		s.refreshWindowVisibilityLocked()
-	}
+	s.switchActiveWindowLocked(window, time.Now())
 	if replayOnly {
 		s.clearVisibleTerminalAlertsLocked(window)
 	} else {

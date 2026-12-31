@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -142,6 +143,8 @@ func TestAcpBridgeHoldsTurnUntilLastSubagentIsIdle(t *testing.T) {
 	subagentPromptResponse(t, bridge, 1)
 	if info := turns(0); info.InFlightTurn != 0 {
 		t.Fatalf("returned prompt still in flight: %d", info.InFlightTurn)
+	} else if !slices.Equal(info.WorkingSessionRefs, []string{acpPushSessionIDRef("root")}) {
+		t.Fatalf("working sessions = %v while a child works, want root", info.WorkingSessionRefs)
 	}
 
 	// A nested child still works for the root session.
@@ -151,6 +154,8 @@ func TestAcpBridgeHoldsTurnUntilLastSubagentIsIdle(t *testing.T) {
 	info := turns(1)
 	if info.CompletedSessionRef != acpPushSessionIDRef("root") || info.CompletedSessionSince != 1 {
 		t.Fatalf("released turn lost its session: %+v", info)
+	} else if len(info.WorkingSessionRefs) != 0 {
+		t.Fatalf("working sessions = %v after the turn, want none", info.WorkingSessionRefs)
 	}
 	// Reporting idle again counts nothing more.
 	subagentPublish(t, bridge, subagentUpdate("root", "child-a", `{"state":"idle"}`))

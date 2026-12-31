@@ -51,9 +51,9 @@ const (
 	// drains the retained replay, which it reads from the bridge's own event
 	// slice rather than a copy.
 	acpClientLiveQueueCapacity = 1024 + 4
-	// A client this many bytes behind is detached too, however few frames they
-	// are. It resumes from its last ACK, so the limit stays well below what the
-	// replay retains.
+	// Detach a client that has exhausted its byte budget, however few
+	// frames it has queued. See queueCost for a single large history update.
+	// It resumes from its last ACK, so stay well below what replay retains.
 	acpClientLiveQueueMaxBytes = 16 * 1024 * 1024
 	// While a history load runs, the provider's output is read only as fast as
 	// the clients take it: past this many queued frames, or before a frame that
@@ -144,6 +144,7 @@ type acpWireMessage struct {
 	Bridge            *acpBridgeInfo  `json:"bridge,omitempty"`
 	Bridges           []acpBridgeInfo `json:"bridges,omitempty"`
 	childAnnouncement bool            // marks a replay copy after its latest workspace snapshot is sent
+	loadUpdate        bool            // history update in a live send queue only
 	HistoricalChild   bool            `json:"historicalChild,omitempty"`
 	ProviderState     string          `json:"providerState,omitempty"`
 	ReplayMode        string          `json:"replayMode,omitempty"`
@@ -234,6 +235,10 @@ type acpBridgeInfo struct {
 	// chat is not kept busy by another on the same bridge. It is null when
 	// there are too many to list, and from a bridge that predates it.
 	InFlightSessionRefs []string `json:"inFlightSessionRefs"`
+	// WorkingSessionRefs names in the same way the sessions whose prompt the
+	// agent or its subagents work on. It leaves out a prompt that has ended but
+	// is not answered yet, which an ACP v2 agent may do late.
+	WorkingSessionRefs []string `json:"workingSessionRefs"`
 	// Writer is the client holding the input lease, when one is attached.
 	Writer *acpWriterInfo `json:"writer,omitempty"`
 	// Push notification signals; see acp_bridge_push.go.
@@ -303,8 +308,8 @@ type acpBridgeClient struct {
 	// sendsQueue is the writer's own: it is through with the replay and sends
 	// what is in send.
 	sendsQueue bool
-	// queuedBytes is the Data of the frames in send, and of a frame that is
-	// being put there; see tryEnqueueAcpClient.
+	// queuedBytes is the sum of queueCost for frames in send and those
+	// being put there. See tryEnqueueAcpClient.
 	queuedBytes atomic.Int64
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
@@ -355,9 +360,20 @@ func (c *acpBridgeClient) cancel() {
 	})
 }
 
+// A history update can fill its half of the queue in one frame (up to
+// acpMaxFrameBytes). Leave the other half for requests and the load reply.
+// waitForLoadClients waits for this update to drain before sending another.
+func (m *acpWireMessage) queueCost() int64 {
+	size := int64(len(m.Data))
+	if m.loadUpdate {
+		return min(size, acpLoadQueueHighWaterBytes)
+	}
+	return size
+}
+
 // noteTaken records that the writer took message from send.
 func (c *acpBridgeClient) noteTaken(message acpWireMessage) {
-	c.queuedBytes.Add(-int64(len(message.Data)))
+	c.queuedBytes.Add(-message.queueCost())
 	c.noteRoom()
 }
 
@@ -3811,6 +3827,7 @@ func (b *acpBridge) publishRouted(
 	if b.beforePublishVisible != nil {
 		b.beforePublishVisible(message)
 	}
+	message.loadUpdate = len(b.loadingSessions) > 0 && envelope.method == "session/update"
 	detached := make([]*acpBridgeClient, 0)
 	for _, client := range b.clients {
 		frame := message
@@ -3893,7 +3910,7 @@ func tryEnqueueAcpClient(client *acpBridgeClient, message acpWireMessage) bool {
 	}
 	// Counted first: the writer may take the frame, and take its bytes off
 	// again, before the send below has returned.
-	size := int64(len(message.Data))
+	size := message.queueCost()
 	if client.queuedBytes.Add(size)-size < acpClientLiveQueueMaxBytes {
 		select {
 		case <-client.done:
@@ -5246,6 +5263,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		ActiveChildren:   b.activeSubagentCountLocked(now),
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
+		WorkingSessionRefs:  b.push.workingSessionRefsLocked(),
 
 		PermissionRequests: b.push.permissionRequests,
 		InputRequests:      b.push.inputRequests,
