@@ -851,8 +851,9 @@ func TestFrameRestoresVirtualPlacementItDeletes(t *testing.T) {
 		server.mu.Unlock()
 		server.handleWindowOutput(window.id, []byte(screen+stream))
 		server.mu.Lock()
-		frame := string(server.foregroundHistoryFallbackReplayForClientLocked(window, window.screenLocked(), maps.Clone(window.kittyImageToken)))
+		painted := server.foregroundHistoryFallbackReplayForClientLocked(window, window.screenLocked(), maps.Clone(window.kittyImageToken))
 		server.mu.Unlock()
+		frame := string(painted.output(nil, nil))
 		for id := 1; id <= 4; id++ {
 			want := 0
 			if slices.Contains(sends, id) {

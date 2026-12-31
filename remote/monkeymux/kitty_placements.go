@@ -958,9 +958,6 @@ func (w *muxWindow) applyKittyImageDeleteLocked(
 	screen *terminalScreen,
 ) bool {
 	changed := w.observeKittyPlacementDeleteLocked(event.control, alt, screen)
-	if selector := event.control["d"]; selector != strings.ToLower(selector) {
-		w.kittyDataDeletes++
-	}
 	switch event.control["d"] {
 	case "I", "N":
 		if kittyIDValue(event.control["p"]) != "" {

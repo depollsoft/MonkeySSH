@@ -708,6 +708,9 @@ func (s *terminalScreen) scrollKittyPlacementsUp(top, bottom, n int) {
 	}
 	for i := range s.kittyDirect {
 		if p := &s.kittyDirect[i]; !p.alt && p.row <= bottom {
+			if p.row >= 0 && p.row < n {
+				s.kittyScrolledOff++
+			}
 			p.row -= n
 		}
 	}
@@ -729,6 +732,7 @@ func (s *terminalScreen) scrollKittyPlacementRegion(top, bottom, delta int) {
 	}
 	margins := top != 0 || bottom != s.height-1
 	alt := s.altActive
+	before := len(s.kittyDirect)
 	s.dropKittyPlacements(func(p *vtKittyPlacement) bool {
 		if p.alt != alt || p.row < top || p.row > bottom {
 			return false
@@ -745,6 +749,7 @@ func (s *terminalScreen) scrollKittyPlacementRegion(top, bottom, delta int) {
 		last += delta
 		return p.row < top || p.row > bottom || (margins && last > bottom)
 	})
+	s.kittyScrolledOff += before - len(s.kittyDirect)
 }
 
 // shiftKittyPlacementCells moves the placements on the cursor's row from
@@ -974,6 +979,50 @@ func (s *terminalScreen) appendKittyPlacements(
 		out = append(out, p.command...)
 	}
 	return out
+}
+
+// takesLateImages reports whether appendLateImages can put the cursor back
+// after a frame of the screen: a deferred wrap takes a glyph printed again,
+// and origin mode keeps CUP inside the scroll region.
+func (s *terminalScreen) takesLateImages() bool {
+	return !s.originMode && !s.grid().pendingWrap
+}
+
+// appendLateImages appends images to send after a frame that left out their
+// direct placements, each followed by its placements at their cells, in the
+// order appendKittyPlacements has them. The cursor returns to where the frame
+// left it before the next image, and the client shows none of its moves. The
+// images without a placement on the screen come last.
+func (s *terminalScreen) appendLateImages(out []byte, images []replayImage) []byte {
+	if len(images) == 0 {
+		return out
+	}
+	waiting := append([]replayImage(nil), images...)
+	var moves []byte
+	flush := func() {
+		if len(moves) > 0 {
+			g := s.grid()
+			moves = appendVTCursorPosition(moves, g.cursorRow, g.cursorCol)
+			out = append(out, wrapSynchronizedTerminalOutput(nil, moves)...)
+			moves = moves[:0]
+		}
+	}
+	for i := range s.kittyDirect {
+		p := &s.kittyDirect[i]
+		if !s.kittyPlacementOnScreen(p, s.altActive) ||
+			!slices.ContainsFunc(images, func(image replayImage) bool { return image.id == p.imageID }) {
+			continue
+		}
+		if next := slices.IndexFunc(waiting, func(image replayImage) bool { return image.id == p.imageID }); next >= 0 {
+			flush()
+			out = waiting[next].appendTo(out)
+			waiting = slices.Delete(waiting, next, next+1)
+		}
+		moves = appendVTCursorPosition(moves, p.row, p.col)
+		moves = append(moves, p.command...)
+	}
+	flush()
+	return appendReplayImages(out, waiting)
 }
 
 // KittyPlacementImageIDs returns the images the direct placements on the

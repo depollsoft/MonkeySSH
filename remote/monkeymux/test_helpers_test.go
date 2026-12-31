@@ -456,7 +456,8 @@ func (s *muxServer) foregroundHistoryFallbackReplayLocked(
 	window *muxWindow,
 	screen *terminalScreen,
 ) []byte {
-	return s.foregroundHistoryFallbackReplayForClientLocked(window, screen, nil)
+	frame := s.foregroundHistoryFallbackReplayForClientLocked(window, screen, nil)
+	return append(frame.text, frame.images...)
 }
 
 // lastPublishedExitCode is the exit code carried by the most recent state
