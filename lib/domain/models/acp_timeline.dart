@@ -5590,8 +5590,12 @@ class AcpTimelineBuilder {
     // told, so there is always room for that.
     for (final (index, item) in entry.content.indexed) {
       if (item is! AcpToolDiff) continue;
-      final leftOut = AcpToolDiff.leftOut(item.path);
-      final bytes = _approximateToolContentBytes(leftOut);
+      var leftOut = AcpToolDiff.leftOut(item.path, changes: item.changes);
+      var bytes = _approximateToolContentBytes(leftOut);
+      if (bytes > remaining && item.changes.length > 1) {
+        leftOut = AcpToolDiff.leftOut('${item.changes.length} files changed');
+        bytes = _approximateToolContentBytes(leftOut);
+      }
       if (bytes > remaining) continue;
       keptContent[index] = leftOut;
       remaining -= bytes;

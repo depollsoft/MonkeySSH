@@ -202,6 +202,27 @@ void main() {
     expect(_starting(diff, '+'), ['+one more', '+…${'a' * 199} NEW']);
   });
 
+  test('stops looking through many long lines that are alike', () {
+    String text(String end) =>
+        [for (var line = 10; line < 52; line++) '${'a' * 11998}$line$end']
+            .join('\n');
+    debugAcpPairComparisons = 0;
+    final diff = _diff(text('x'), text('y'));
+    expect(diff.unifiedDiff, endsWith(kAcpDiffCutNotice));
+    for (final (mark, end) in [('-', 'x'), ('+', 'y')]) {
+      // Each is shown from where it differs from the one in its place.
+      final shown = _starting(diff, mark).toList();
+      expect(shown, hasLength(42));
+      expect(shown.first, '$mark${'a' * 11998}10$end');
+      final cut = shown.indexWhere((line) => line.contains('…'));
+      expect(shown.skip(cut), [
+        for (var line = 10 + cut; line < 52; line++)
+          '$mark…${'a' * 198}$line$end',
+      ]);
+    }
+    expect(debugAcpPairComparisons, lessThan(6 * 1000 * 1000));
+  });
+
   test('cuts so much that the view need not cut the rest', () {
     const limit = kAcpMapperMaxDiffSourceChars;
     // Both sides are just as long as they may be, without what is around them.
@@ -278,6 +299,60 @@ void main() {
       ]);
       expect(diffs.first.unifiedDiff, contains('+c'));
     }
+  });
+
+  test('names every file of a patch that is too large to keep', () {
+    List<p.AcpDiff> shown(List<AcpJsonMap> changes) {
+      final chat = AcpTimelineBuilder(clock: () => DateTime(2026));
+      _apply(chat, {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'edit',
+        'title': 'edit',
+        'kind': 'edit',
+        'status': 'completed',
+        'content': [
+          {
+            'type': 'diff',
+            'changes': changes,
+            'patch': {'format': 'git_patch', 'text': file * 9},
+          },
+        ],
+      });
+      final record = jsonDecode(jsonEncode(chat.record()!.toJson()));
+      final diffs = _card(chat).diffs;
+      expect(
+        _card(acpTimelineBuilderFromRecord(AcpJson.object(record)!)).diffs,
+        diffs,
+      );
+      return diffs;
+    }
+
+    final three = shown([
+      {'operation': 'modify', 'path': '/work/a.dart'},
+      {'operation': 'delete', 'path': '/work/b.dart'},
+      {'operation': 'move', 'path': '/work/c.dart', 'oldPath': '/work/d.dart'},
+    ]);
+    expect(three.map((diff) => diff.path), [
+      '/work/a.dart',
+      '/work/b.dart',
+      '/work/c.dart',
+    ]);
+    expect(three.map((diff) => diff.changes.single.operation), [
+      'modify',
+      'delete',
+      'move',
+    ]);
+    expect(three.last.changes.single.oldPath, '/work/d.dart');
+    for (final diff in three) {
+      expect(diff.unifiedDiff, endsWith(kAcpDiffLeftOutNotice));
+    }
+
+    final many = shown([
+      for (var index = 0; index < 9000; index++)
+        {'operation': 'modify', 'path': '/work/${'a' * 90}/$index.dart'},
+    ]);
+    expect(many.single.path, '9000 files changed');
+    expect(many.single.unifiedDiff, endsWith(kAcpDiffLeftOutNotice));
   });
 
   test('says so for every file, also when nothing else fits', () {

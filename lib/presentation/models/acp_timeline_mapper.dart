@@ -50,6 +50,10 @@ const int kAcpMapperMaxDiffSourceChars = 128 * 1024;
 @visibleForTesting
 int debugAcpDiffComparisons = 0;
 
+/// How many characters were compared to find which long line replaced another.
+@visibleForTesting
+int debugAcpPairComparisons = 0;
+
 /// What a diff says in place of a change that was too large to compare or keep.
 const String kAcpDiffLeftOutNotice = 'This change is too large to show here.';
 
@@ -2260,10 +2264,17 @@ AcpToolCallEntry _mapToolCall(
   final sessionLinks = <String, AcpSessionLink>{};
   for (final content in entry.content) {
     switch (content) {
-      case d.AcpToolDiff(isLeftOut: true, :final path):
-        leftOutDiffs.add(
-          AcpDiff(path: path, unifiedDiff: _leftOutUnifiedDiff(path)),
-        );
+      case d.AcpToolDiff(isLeftOut: true, :final path, :final changes):
+        leftOutDiffs.addAll([
+          if (changes.isEmpty)
+            AcpDiff(path: path, unifiedDiff: _leftOutUnifiedDiff(path)),
+          for (final change in changes)
+            AcpDiff(
+              path: change.path,
+              unifiedDiff: _leftOutUnifiedDiff(change.path),
+              changes: List.unmodifiable([_mapDiffChange(change)]),
+            ),
+        ]);
       case d.AcpToolDiff():
         if (content.isV2) {
           diffs.addAll(_mapV2ToolDiff(content));
@@ -3130,17 +3141,18 @@ AcpPlan? _mapFilePlan(Map<String, Object?> fields) {
   return AcpPlan(path: path, uri: uri);
 }
 
+AcpDiffChange _mapDiffChange(d.AcpDiffChange change) => AcpDiffChange(
+  operation: change.operation,
+  path: change.path,
+  oldPath: change.oldPath,
+  fileType: change.fileType,
+  mimeType: change.mimeType,
+);
+
 List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
-  final changes = List<AcpDiffChange>.unmodifiable(<AcpDiffChange>[
-    for (final change in diff.changes)
-      AcpDiffChange(
-        operation: change.operation,
-        path: change.path,
-        oldPath: change.oldPath,
-        fileType: change.fileType,
-        mimeType: change.mimeType,
-      ),
-  ]);
+  final changes = List<AcpDiffChange>.unmodifiable(
+    diff.changes.map(_mapDiffChange),
+  );
   final fallbackPath = diff.path.isNotEmpty
       ? diff.path
       : (changes.isNotEmpty ? changes.first.path : 'changes');
@@ -3949,6 +3961,9 @@ const int _maxComparedLines = 256 * 1024;
 /// whose lines fit in many places.
 const int _maxLineComparisons = 500 * 1000;
 
+/// Ends the search for the long line that a long one replaced, in characters.
+const int _maxPairComparisons = 2 * 1000 * 1000;
+
 enum _DiffLineKind {
   context(' '),
   deletion('-'),
@@ -4034,6 +4049,13 @@ List<_DiffLine> _buildDiffLines(List<String> oldLines, List<String> newLines) {
   final room = List.filled(_DiffLineKind.values.length, most + 1);
   final shown = <_DiffLine>[];
   var isCut = false;
+  // The long lines of the change that ends before changeEnd, by their kind, and
+  // how many of them the loop has passed.
+  final long = [for (final _ in _DiffLineKind.values) <String>[]];
+  final done = List.filled(_DiffLineKind.values.length, 0);
+  var changeEnd = 0;
+  // What it took to look through them, for _mostLike.
+  var compared = 0;
   for (final (index, line) in lines.indexed) {
     if (line.kind == _DiffLineKind.context) {
       if (isCut && room.any((left) => left <= 1)) break;
@@ -4045,12 +4067,42 @@ List<_DiffLine> _buildDiffLines(List<String> oldLines, List<String> newLines) {
       );
       continue;
     }
+    if (index >= changeEnd) {
+      for (final kind in _DiffLineKind.values) {
+        long[kind.index].clear();
+        done[kind.index] = 0;
+      }
+      for (
+        changeEnd = index;
+        changeEnd < lines.length &&
+            lines[changeEnd].kind != _DiffLineKind.context;
+        changeEnd++
+      ) {
+        final _DiffLine(:kind, :text) = lines[changeEnd];
+        if (text.length >= _longLine) long[kind.index].add(text);
+      }
+    }
     final left = room[line.kind.index];
     var text = line.text;
+    final place = done[line.kind.index];
+    if (text.length >= _longLine) done[line.kind.index]++;
     if (text.length >= left) {
       isCut = true;
       if (left <= 1) continue;
-      text = _partOfLine(text, _replacedBy(lines, index), left - 1);
+      // A short line can be shown from its start.
+      var other = '';
+      if (text.length >= 2 * _longLine) {
+        final others = line.kind == _DiffLineKind.deletion
+            ? _DiffLineKind.addition
+            : _DiffLineKind.deletion;
+        (other, compared) = _mostLike(
+          text,
+          long[others.index],
+          place,
+          compared,
+        );
+      }
+      text = _partOfLine(text, other, left - 1);
     }
     shown.add(_DiffLine(line.kind, text));
     room[line.kind.index] = left - text.length - 1;
@@ -4058,29 +4110,35 @@ List<_DiffLine> _buildDiffLines(List<String> oldLines, List<String> newLines) {
   return (shown, isCut: isCut);
 }
 
-/// The line that the changed line at [index] replaced, or which replaced it:
-/// the one most like it in the same place, or nothing. Only looks for it if the
-/// line is long, since a short one can be shown from its start.
-String _replacedBy(List<_DiffLine> lines, int index) {
-  final line = lines[index];
-  if (line.text.length < 1000) return '';
-  var start = index;
-  while (start > 0 && lines[start - 1].kind != _DiffLineKind.context) {
-    start--;
-  }
+/// A line that is not half as long as another is not taken for its counterpart.
+const int _longLine = 500;
+
+/// The one of [others] that has the most in common with [line], or nothing. It
+/// looks from [place] outwards, and once it has [compared] too many characters
+/// only there. Returns that number too.
+(String, int) _mostLike(
+  String line,
+  List<String> others,
+  int place,
+  int compared,
+) {
   var found = '';
   var most = 0;
-  for (var at = start; at < lines.length; at++) {
-    final other = lines[at];
-    if (other.kind == _DiffLineKind.context) break;
-    if (other.kind == line.kind) continue;
-    final (before, after) = _sameEnds(line.text, other.text);
+  var total = compared;
+  final middle = math.min(place, others.length - 1);
+  for (var step = 0; step < 2 * others.length; step++) {
+    if (step > 0 && total > _maxPairComparisons) break;
+    final at = middle + (step.isEven ? step ~/ 2 : -(step + 1) ~/ 2);
+    if (at < 0 || at >= others.length) continue;
+    final (before, after) = _sameEnds(line, others[at]);
+    total += before + after + 1;
+    debugAcpPairComparisons += before + after + 1;
     if (before + after > most) {
       most = before + after;
-      found = other.text;
+      found = others[at];
     }
   }
-  return found;
+  return (found, total);
 }
 
 /// How many characters are the same at the beginning and at the end.

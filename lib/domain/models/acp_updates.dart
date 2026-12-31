@@ -825,11 +825,11 @@ final class AcpToolDiff extends AcpToolContent {
     this.extensions = const <String, Object?>{},
   });
 
-  /// Stands for a diff of the file at [path] that is too large to keep.
-  const AcpToolDiff.leftOut(this.path)
+  /// Stands for a diff of the file at [path], or of all in [changes], that is
+  /// too large to keep.
+  const AcpToolDiff.leftOut(this.path, {this.changes = const <AcpDiffChange>[]})
     : oldText = null,
       newText = '',
-      changes = const <AcpDiffChange>[],
       patch = const AcpDiffPatch(format: kAcpLeftOutDiffFormat, text: ''),
       meta = const <String, Object?>{},
       extensions = const <String, Object?>{};
