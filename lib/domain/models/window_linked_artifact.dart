@@ -445,6 +445,8 @@ class WindowLinkedArtifact {
     this.ref,
     this.status,
     this.rawStatus,
+    this.pinned,
+    this.order,
     this.createdAtEpochSeconds,
     this.updatedAtEpochSeconds,
     this.sessionId,
@@ -461,6 +463,14 @@ class WindowLinkedArtifact {
     final number = rawNumber is num && rawNumber.toInt() > 0
         ? rawNumber.toInt()
         : null;
+    final rawOrder = value['order'];
+    final order = rawOrder is num && rawOrder.toInt() > 0
+        ? rawOrder.toInt()
+        : null;
+    final rawPinned = value['pinned'];
+    final pinned = rawPinned is bool
+        ? rawPinned
+        : (order != null ? false : null);
     final rawCreatedAt = value['createdAt'];
     final createdAt = rawCreatedAt is num && rawCreatedAt.toInt() > 0
         ? rawCreatedAt.toInt()
@@ -484,6 +494,8 @@ class WindowLinkedArtifact {
         ref: _trimmedOrNull(value['ref']),
         status: LinkedArtifactStatus.tryParse(rawStatus),
         rawStatus: rawStatus,
+        pinned: pinned,
+        order: order,
         createdAtEpochSeconds: createdAt,
         updatedAtEpochSeconds: updatedAt,
         sessionId: sessionId,
@@ -504,6 +516,8 @@ class WindowLinkedArtifact {
       ref: _trimmedOrNull(value['ref']),
       status: LinkedArtifactStatus.tryParse(rawStatus),
       rawStatus: rawStatus,
+      pinned: pinned,
+      order: order,
       createdAtEpochSeconds: createdAt,
       updatedAtEpochSeconds: updatedAt,
       sessionId: sessionId,
@@ -560,6 +574,13 @@ class WindowLinkedArtifact {
 
   /// Original lowercased wire status string.
   final String? rawStatus;
+
+  /// Whether MonkeyMux has pinned this artifact ahead of unpinned items, or
+  /// `null` when reported by an older helper that does not track pin state.
+  final bool? pinned;
+
+  /// 1-based display position supplied by MonkeyMux, or `null` when absent.
+  final int? order;
 
   /// Unix epoch seconds when the artifact was first reported.
   final int? createdAtEpochSeconds;
@@ -799,6 +820,8 @@ class WindowLinkedArtifact {
       if (number != null && number! > 0) 'number': number,
       if (ref != null && ref!.isNotEmpty) 'ref': ref,
       if (wireStatus != null && wireStatus.isNotEmpty) 'status': wireStatus,
+      if (pinned != null) 'pinned': pinned,
+      if (order != null && order! > 0) 'order': order,
       if (createdAtEpochSeconds != null && createdAtEpochSeconds! > 0)
         'createdAt': createdAtEpochSeconds,
       if (updatedAtEpochSeconds != null && updatedAtEpochSeconds! > 0)
@@ -821,6 +844,8 @@ class WindowLinkedArtifact {
           ref == other.ref &&
           status == other.status &&
           rawStatus == other.rawStatus &&
+          pinned == other.pinned &&
+          order == other.order &&
           createdAtEpochSeconds == other.createdAtEpochSeconds &&
           updatedAtEpochSeconds == other.updatedAtEpochSeconds &&
           sessionId == other.sessionId;
@@ -837,6 +862,8 @@ class WindowLinkedArtifact {
     ref,
     status,
     rawStatus,
+    pinned,
+    order,
     createdAtEpochSeconds,
     updatedAtEpochSeconds,
     sessionId,
@@ -944,20 +971,28 @@ String? normalizeSafeHttpsArtifactUrl(String raw) {
       '${rawNormalized.substring(pathEnd)}';
 }
 
-int _artifactPriorityGroup(WindowLinkedArtifact artifact) {
-  if (artifact.isActivePullRequest) return 0;
-  if (artifact.isOpenIssue) return 1;
-  if (artifact.isLocalFile) return 2;
-  if (artifact.kind == LinkedArtifactKind.pullRequest ||
-      artifact.kind == LinkedArtifactKind.issue) {
-    return 3;
-  }
-  return 4;
+int _compareFallbackArtifactOrder(
+  WindowLinkedArtifact a,
+  WindowLinkedArtifact b,
+) {
+  final aSticky = a.pinned ?? a.isActivePullRequest;
+  final bSticky = b.pinned ?? b.isActivePullRequest;
+  if (aSticky != bSticky) return aSticky ? -1 : 1;
+  final aRecent = a.updatedAtEpochSeconds ?? a.createdAtEpochSeconds ?? 0;
+  final bRecent = b.updatedAtEpochSeconds ?? b.createdAtEpochSeconds ?? 0;
+  if (aRecent != bRecent) return bRecent.compareTo(aRecent);
+  final aCreated = a.createdAtEpochSeconds ?? 0;
+  final bCreated = b.createdAtEpochSeconds ?? 0;
+  if (aCreated != bCreated) return bCreated.compareTo(aCreated);
+  return a.canonicalKey.compareTo(b.canonicalKey);
 }
 
-/// Sorts [artifacts] with active PRs first, then open issues, then local files,
-/// then merged/closed PRs and issues. Within each group, the most recently
-/// created artifact leads so status updates never reshuffle equivalent items.
+/// Sorts [artifacts] for display.
+///
+/// Honors MonkeyMux's explicit 1-based [WindowLinkedArtifact.order] when
+/// present so agent ordering decisions (`pinned` and `placement`) stay intact.
+/// For older helpers without explicit order, keeps pinned items and active pull
+/// requests first and orders the rest most-recent-first.
 List<WindowLinkedArtifact> sortWindowLinkedArtifacts(
   Iterable<WindowLinkedArtifact> artifacts,
 ) {
@@ -965,13 +1000,13 @@ List<WindowLinkedArtifact> sortWindowLinkedArtifacts(
   if (list.length <= 1) return list;
   final sorted = List<WindowLinkedArtifact>.of(list)
     ..sort((a, b) {
-      final groupDiff = _artifactPriorityGroup(a)
-          .compareTo(_artifactPriorityGroup(b));
-      if (groupDiff != 0) return groupDiff;
-      final aCreated = a.createdAtEpochSeconds ?? 0;
-      final bCreated = b.createdAtEpochSeconds ?? 0;
-      if (aCreated != bCreated) return bCreated.compareTo(aCreated);
-      return a.canonicalKey.compareTo(b.canonicalKey);
+      if (a.order != null || b.order != null) {
+        if (a.order == null) return 1;
+        if (b.order == null) return -1;
+        final orderDiff = a.order!.compareTo(b.order!);
+        if (orderDiff != 0) return orderDiff;
+      }
+      return _compareFallbackArtifactOrder(a, b);
     });
   return List<WindowLinkedArtifact>.unmodifiable(sorted);
 }
