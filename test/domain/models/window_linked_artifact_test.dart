@@ -145,6 +145,8 @@ void main() {
         ('/Users/dev/.unknown', LinkedArtifactFileType.generic),
         ('/Users/dev/trailing.', LinkedArtifactFileType.generic),
         (r'/tmp/reports/report\2026.md', LinkedArtifactFileType.markdown),
+        (r'/tmp/C:\README', LinkedArtifactFileType.generic),
+        ('/tmp/ README', LinkedArtifactFileType.generic),
       ];
 
       for (final (rawPath, expected) in cases) {
@@ -158,13 +160,31 @@ void main() {
           reason: 'Expected $expected for $rawPath',
         );
         expect(
-          LinkedArtifactFileType.fromFileName(rawPath),
+          LinkedArtifactFileType.fromPath(rawPath),
           expected,
-          reason: 'Expected fromFileName($rawPath) == $expected',
+          reason: 'Expected fromPath($rawPath) == $expected',
+        );
+        expect(
+          LinkedArtifactFileType.fromFileName(artifact.fileName),
+          expected,
+          reason: 'Expected fromFileName(${artifact.fileName}) == $expected',
         );
         expect(artifact.categoryDisplayLabel, expected.displayLabel);
         expect(artifact.referenceLabel, expected.displayLabel);
       }
+
+      expect(
+        LinkedArtifactFileType.fromFileName(r'C:\README'),
+        LinkedArtifactFileType.generic,
+      );
+      expect(
+        LinkedArtifactFileType.fromFileName(' README'),
+        LinkedArtifactFileType.generic,
+      );
+      expect(
+        LinkedArtifactFileType.fromFileName('README'),
+        LinkedArtifactFileType.text,
+      );
 
       const pr = WindowLinkedArtifact(
         kind: LinkedArtifactKind.pullRequest,

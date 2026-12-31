@@ -101,12 +101,20 @@ enum LinkedArtifactFileType {
   /// and screen-reader announcements.
   final String displayLabel;
 
-  /// Classifies [fileName] (basename or full path) into a
+  /// Classifies a remote [path] (POSIX or Windows) into a
+  /// [LinkedArtifactFileType] by extracting its basename once, falling back
+  /// to [generic] when unrecognized.
+  static LinkedArtifactFileType fromPath(String path) =>
+      fromFileName(_extractArtifactFileName(path));
+
+  /// Classifies an already-extracted [fileName] basename into a
   /// [LinkedArtifactFileType], falling back to [generic] when unrecognized.
+  ///
+  /// Does not re-parse path separators or strip meaningful basename
+  /// whitespace; pass full paths to [fromPath] instead.
   static LinkedArtifactFileType fromFileName(String fileName) {
-    final baseName = _extractArtifactFileName(fileName);
-    if (baseName.isEmpty) return LinkedArtifactFileType.generic;
-    final lowerName = baseName.toLowerCase();
+    if (fileName.isEmpty) return LinkedArtifactFileType.generic;
+    final lowerName = fileName.toLowerCase();
 
     final exactMatch = _exactFileNames[lowerName];
     if (exactMatch != null) return exactMatch;
@@ -600,10 +608,10 @@ class WindowLinkedArtifact {
   /// Basename of [path] for local file artifacts.
   String get fileName => _extractArtifactFileName(path ?? '');
 
-  /// Semantic file type inferred from [fileName] for local file artifacts, or
+  /// Semantic file type inferred from [path] for local file artifacts, or
   /// `null` for non-file artifacts (PRs, issues, links).
   LinkedArtifactFileType? get fileType =>
-      isLocalFile ? LinkedArtifactFileType.fromFileName(fileName) : null;
+      isLocalFile ? LinkedArtifactFileType.fromPath(path!) : null;
 
   /// Human-readable category label reflecting the specific [fileType] for
   /// local files (e.g. `Markdown`, `Image`, `Video`, `HTML`) or the artifact
