@@ -212,6 +212,9 @@ type acpWireMessage struct {
 // acpBridgeInfo contains only bounded bridge/session metadata. It excludes the
 // launch command, stderr, prompts, responses, and all other ACP payloads.
 type acpBridgeInfo struct {
+	TaskTracked bool   `json:"taskTracked,omitempty"`
+	TaskInput   uint64 `json:"taskInput,omitempty"`
+
 	// DrainingExit keeps a new watcher or an expiring hold from retiring the
 	// window early without hiding the provider's actual state from clients.
 	DrainingExit bool   `json:"drainingExit,omitempty"`
@@ -624,6 +627,8 @@ type acpBridge struct {
 	boolOptionReports           map[acpSessionOptionID]acpBoolOptionReport
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
+	taskTracked                 bool
+	taskInput                   uint64
 	customInstructions          *acpCustomInstructionsBridgeState
 	onSessionChange             func(sessionID string)
 	beginStopOnce               sync.Once
@@ -952,6 +957,10 @@ type acpBridgeCommandError struct {
 func (e *acpBridgeCommandError) Error() string { return e.message }
 
 func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
+	return requestIdleStop(id, sessionID, nil)
+}
+
+func requestIdleStop(id string, sessionID string, taskInput *uint64) error {
 	conn, err := dialAcpBridge(id)
 	if err != nil {
 		return err
@@ -960,12 +969,17 @@ func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
 	if err := conn.SetDeadline(time.Now().Add(acpRequestTimeout)); err != nil {
 		return err
 	}
-	if err := writeAcpWireFrame(conn, acpWireMessage{
+	msg := acpWireMessage{
 		Version:   acpBridgeProtocolVersion,
 		Type:      "command",
 		Command:   "stop-if-idle",
 		SessionID: strings.TrimSpace(sessionID),
-	}); err != nil {
+	}
+	if taskInput != nil {
+		// Older bridges must refuse rather than ignore the extra condition.
+		msg.Command, msg.Sequence = "stop-settled", *taskInput
+	}
+	if err := writeAcpWireFrame(conn, msg); err != nil {
 		return err
 	}
 	reply, err := readAcpWireFrame(bufio.NewReader(conn))
@@ -2847,6 +2861,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		}
 	}
 	if envelope.method == acpPromptMethod || envelope.method == acpSteeringMethod {
+		b.resumeTaskLocked()
 		// The device that sent it must not miss the reply for another's
 		// load.
 		b.shareLoadsLocked(acpSessionID(envelope.Params))
@@ -3548,6 +3563,7 @@ func (b *acpBridge) publishRouted(
 		// A subagent asks in its parent's chat, which is the chat a client
 		// shows and the one a notification is about.
 		if request, waits := b.push.attention[pendingID]; waits {
+			b.resumeTaskLocked()
 			if session := acpSessionID(envelope.Params); b.childSessionLocked(session) {
 				request.sessionRef = acpPushSessionIDRef(b.rootSessionIDLocked(session))
 				b.push.attention[pendingID] = request
@@ -3687,6 +3703,7 @@ func (b *acpBridge) publishRouted(
 						b.recordStoppingSessionLocked(effectiveSessionID)
 					}
 					if effectiveSessionID != b.sessionID {
+						b.resumeTaskLocked()
 						onSessionChange = b.onSessionChange
 						changedSessionID = effectiveSessionID
 					}
@@ -4178,8 +4195,12 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		})
 		_ = conn.Close()
 		b.stop()
+	case "task-context":
+		b.handleTaskContext(conn, message)
+	case "stop-settled":
+		b.handleIdleStop(conn, message.SessionID, &message.Sequence)
 	case "stop-if-idle":
-		b.handleStopIfIdleCommand(conn, message.SessionID)
+		b.handleIdleStop(conn, message.SessionID, nil)
 	default:
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
@@ -4685,16 +4706,11 @@ func (b *acpBridge) forwardInputInternal(
 		return nil
 	}
 	if isAcpSessionSetupMethod(envelope.method) {
-		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
-			b.injectOrchestratorMcpServerForRequest(
-				b.rewriteHandoffMcpServers(data, requestID),
-				envelope.method,
-				requestID,
-			),
-			envelope.method,
-			requestID,
+		setup, addedOrchestrator := b.injectOrchestratorMcpServerForRequest(
+			b.rewriteHandoffMcpServers(data, requestID), envelope.method, requestID,
 		)
-		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID)
+		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(setup, envelope.method, requestID)
+		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID, addedOrchestrator)
 		if b.claudeLaunch.chromeEnabled() {
 			providerData = withClaudeChrome(providerData)
 		}
@@ -5298,6 +5314,8 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	b.settleHeldTurnsLocked(now)
 	b.releaseStaleRewindsLocked()
 	info := acpBridgeInfo{
+		TaskTracked:      b.taskTracked,
+		TaskInput:        b.taskInput,
 		ID:               b.id,
 		ProviderID:       b.providerID,
 		SessionID:        b.sessionID,
@@ -5397,8 +5415,18 @@ func (b *acpBridge) busyReasonLocked(now time.Time) string {
 	return ""
 }
 
-func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID string) {
+func (b *acpBridge) handleIdleStop(conn net.Conn, requestedSessionID string, taskInput *uint64) {
 	b.mu.Lock()
+	// Native chats can be visible while the shared terminal is hidden.
+	// Check attachment under the same lock as the stop decision.
+	if taskInput != nil && (!b.taskTracked || b.taskInput != *taskInput || requestedSessionID != b.sessionID ||
+		b.hasOrExpectsClientLocked() || len(b.openSessions) > 1 || b.taskPendingLocked()) {
+		b.mu.Unlock()
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion, Type: "error", Error: "conversation is no longer settled",
+		})
+		return
+	}
 	if b.state != "running" {
 		b.mu.Unlock()
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -5446,6 +5474,10 @@ func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID st
 	b.stop()
 }
 
+func (b *acpBridge) hasOrExpectsClientLocked() bool {
+	return len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil)
+}
+
 // claimUnattachedStop reports whether no client is attached or about to be,
 // and if so marks the bridge stopped at once: a client that attaches before
 // stop has run finds a bridge that is stopping, not an agent about to be
@@ -5453,7 +5485,7 @@ func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID st
 func (b *acpBridge) claimUnattachedStop() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil) {
+	if b.hasOrExpectsClientLocked() {
 		return false
 	}
 	b.snapshotStoppingSessionsLocked()
