@@ -839,8 +839,10 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 			merged.Ref = incoming.Ref
 			fieldsChanged = true
 		}
+		statusChanged := false
 		if incoming.Status != "" && incoming.Status != merged.Status {
 			merged.Status = incoming.Status
+			statusChanged = true
 			fieldsChanged = true
 		}
 		if incoming.SessionID != "" && incoming.SessionID != merged.SessionID {
@@ -851,7 +853,7 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 		nextPinned := wasPinned
 		if explicitPinned {
 			nextPinned = requestedPinned
-		} else if isTerminalArtifactStatus(merged.Status) {
+		} else if statusChanged && isTerminalArtifactStatus(merged.Status) {
 			nextPinned = false
 		}
 		pinnedChanged := nextPinned != wasPinned

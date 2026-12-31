@@ -893,6 +893,59 @@ func TestWindowArtifactsOrderingPinningPlacementAndRestore(t *testing.T) {
 		t.Fatalf("unexpected order after PR #482 merged: %v", got)
 	}
 
+	// 11b. Explicitly pinning a merged PR survives later title-only, placement-only,
+	//      and same-status updates that omit `pinned`.
+	snap, pr482, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator:   true,
+		WindowToken:    "tok-order",
+		ArtifactPinned: boolPtr(true),
+		Artifact: &windowLinkedArtifact{
+			Kind: "pull_request",
+			URL:  "https://github.com/depollsoft/MonkeySSH/pull/482",
+		},
+	})
+	if err != nil || !changed || !pr482.Pinned || pr482.Order != 1 {
+		t.Fatalf("re-pinning merged PR failed: changed=%v err=%v art=%+v", changed, err, pr482)
+	}
+	snap, pr482, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator:      true,
+		WindowToken:       "tok-order",
+		ArtifactPlacement: "keep",
+		Artifact: &windowLinkedArtifact{
+			Kind:  "pull_request",
+			URL:   "https://github.com/depollsoft/MonkeySSH/pull/482",
+			Title: "Primary PR (merged)",
+		},
+	})
+	if err != nil || !changed || !pr482.Pinned || pr482.Order != 1 {
+		t.Fatalf("title-only update on pinned merged PR dropped pin: changed=%v err=%v art=%+v", changed, err, pr482)
+	}
+	_, pr482, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator: true,
+		WindowToken:  "tok-order",
+		Artifact: &windowLinkedArtifact{
+			Kind:   "pull_request",
+			URL:    "https://github.com/depollsoft/MonkeySSH/pull/482",
+			Status: "merged",
+		},
+	})
+	if err != nil || changed || !pr482.Pinned || pr482.Order != 1 {
+		t.Fatalf("repeat merged status on pinned merged PR should be idempotent: changed=%v err=%v art=%+v", changed, err, pr482)
+	}
+	// Restore PR #482 to unpinned so subsequent checks exercise the expected layout.
+	snap, pr482, changed, err = s.reportWindowArtifact(controlMessage{
+		Orchestrator:   true,
+		WindowToken:    "tok-order",
+		ArtifactPinned: boolPtr(false),
+		Artifact: &windowLinkedArtifact{
+			Kind: "pull_request",
+			URL:  "https://github.com/depollsoft/MonkeySSH/pull/482",
+		},
+	})
+	if err != nil || !changed || pr482.Pinned || pr482.Order != 2 {
+		t.Fatalf("unpinning merged PR failed: changed=%v err=%v art=%+v", changed, err, pr482)
+	}
+
 	// 12. Removing an artifact reindexes remaining orders contiguously, and non-orchestrator
 	//     Undo restores both exact unpinned state (even for an open PR!) and original slot.
 	unpinnedPrSnap := snap.LinkedArtifacts[3] // PR #485 (open, unpinned, order 4)
@@ -1008,6 +1061,8 @@ func TestWindowArtifactsOrderingPinningPlacementAndRestore(t *testing.T) {
 			UpdatedAt: int64(1000 + i), // tail has newer timestamp but lowest display priority
 		})
 	}
+	tailPath := orderedFull[len(orderedFull)-1].Path
+	prevTailPath := orderedFull[len(orderedFull)-2].Path
 	evicted := evictOneWindowArtifact(orderedFull)
 	if len(evicted) != maxWindowLinkedArtifacts-1 {
 		t.Fatalf("evicted len = %d", len(evicted))
@@ -1015,7 +1070,12 @@ func TestWindowArtifactsOrderingPinningPlacementAndRestore(t *testing.T) {
 	if evicted[0].Path != "/repo/pinned-spec.md" || !evicted[0].Pinned {
 		t.Fatalf("expected pinned file to survive eviction: %+v", evicted[0])
 	}
-	if evicted[len(evicted)-1].Path == orderedFull[len(orderedFull)-1].Path {
-		t.Fatalf("expected tail unpinned item to be evicted, got last=%+v", evicted[len(evicted)-1])
+	if evicted[len(evicted)-1].Path != prevTailPath {
+		t.Fatalf("expected penultimate item %q to become tail, got %+v", prevTailPath, evicted[len(evicted)-1])
+	}
+	for _, a := range evicted {
+		if a.Path == tailPath {
+			t.Fatalf("expected tail unpinned item %q to be evicted, still present in %+v", tailPath, evicted)
+		}
 	}
 }
