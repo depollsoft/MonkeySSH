@@ -496,15 +496,26 @@ class HostRepository {
     required Future<bool> Function() matchesSession,
   }) => _db.transaction(() async {
     if (!await matchesSession()) return false;
-    // Verification used an in-memory key. It may have been deleted or
-    // replaced by sync before the host started referencing it.
-    final savedKey = _db.select(_db.sshKeys)
-      ..where(
-        (k) =>
-            k.id.equals(key.id) &
-            k.publicKey.equals(key.publicKey) &
-            k.privateKey.equals('').not(),
-      );
+    // Sync can change just the private key or passphrase. Check the
+    // persisted credentials in this transaction before retiring the old key.
+    final savedKey = await (_db.select(
+      _db.sshKeys,
+    )..where((k) => k.id.equals(key.id))).getSingleOrNull();
+    if (savedKey == null ||
+        savedKey.publicKey != key.publicKey ||
+        key.privateKey.isEmpty) {
+      return false;
+    }
+    try {
+      if (await _secretEncryptionService.decryptNullable(savedKey.privateKey) !=
+              key.privateKey ||
+          await _secretEncryptionService.decryptNullable(savedKey.passphrase) !=
+              key.passphrase) {
+        return false;
+      }
+    } on FormatException {
+      return false;
+    }
     final updated =
         await (_db.update(_db.hosts)..where(
               (h) =>
@@ -514,8 +525,7 @@ class HostRepository {
                   h.port.equals(verified.port) &
                   h.username.equals(verified.username) &
                   h.jumpHostId.equalsNullable(verified.jumpHostId) &
-                  h.keyId.equalsNullable(verified.keyId) &
-                  existsQuery(savedKey),
+                  h.keyId.equalsNullable(verified.keyId),
             ))
             .write(
               HostsCompanion(

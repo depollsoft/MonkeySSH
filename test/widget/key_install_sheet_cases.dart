@@ -221,14 +221,13 @@ void registerWidgetKeyInstallSheetTests() {
 
     setUp(() {
       db = AppDatabase.forTesting(NativeDatabase.memory());
-      hosts = HostRepository(db, SecretEncryptionService.forTesting());
+      final secrets = SecretEncryptionService.forTesting();
+      hosts = HostRepository(db, secrets);
       service = _FakeInstallService(hosts);
       session = MockSshSession();
       when(() => session.connectionId).thenReturn(1);
       when(() => session.hostId).thenReturn(5);
-      keyService = _CountingKeyService(
-        KeyRepository(db, SecretEncryptionService.forTesting()),
-      );
+      keyService = _CountingKeyService(KeyRepository(db, secrets));
     });
 
     tearDown(() => db.close());
@@ -464,18 +463,7 @@ void registerWidgetKeyInstallSheetTests() {
             ];
         await tester.runAsync(() async {
           for (final key in storedKeys) {
-            await db
-                .into(db.sshKeys)
-                .insert(
-                  SshKeysCompanion.insert(
-                    id: Value(key.id),
-                    name: key.name,
-                    keyType: key.keyType,
-                    publicKey: key.publicKey,
-                    privateKey: key.privateKey,
-                    createdAt: Value(key.createdAt),
-                  ),
-                );
+            await keyService.keys.insert(key.toCompanion(false));
           }
           await hosts.insert(
             HostsCompanion.insert(
@@ -502,9 +490,7 @@ void registerWidgetKeyInstallSheetTests() {
             overrides: [
               databaseProvider.overrideWithValue(db),
               hostRepositoryProvider.overrideWithValue(hosts),
-              keyRepositoryProvider.overrideWithValue(
-                KeyRepository(db, SecretEncryptionService.forTesting()),
-              ),
+              keyRepositoryProvider.overrideWithValue(keyService.keys),
               allKeysProvider.overrideWith((ref) => Stream.value(storedKeys)),
               keyServiceProvider.overrideWithValue(keyService),
               authorizedKeyInstallServiceProvider.overrideWithValue(service),
@@ -652,10 +638,7 @@ void registerWidgetKeyInstallSheetTests() {
         var checks = 0;
         service.sessionMatchesOverride = (_, _) async {
           if (++checks == 2) {
-            await KeyRepository(
-              db,
-              SecretEncryptionService.forTesting(),
-            ).delete(9);
+            await keyService.keys.delete(9);
           }
           return true;
         };

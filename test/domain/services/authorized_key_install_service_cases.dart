@@ -13,6 +13,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/repositories/known_hosts_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/services/authorized_key_install_service.dart';
@@ -728,6 +729,7 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
     group('AuthorizedKeyInstallService', () {
       late AppDatabase db;
       late HostRepository hosts;
+      late KeyRepository keys;
       late RecordingDiagnosticsLogger diagnostics;
       late MockSshSession session;
       SshConnectionConfig? capturedConfig;
@@ -740,7 +742,9 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
 
       setUp(() {
         db = AppDatabase.forTesting(NativeDatabase.memory());
-        hosts = HostRepository(db, SecretEncryptionService.forTesting());
+        final secrets = SecretEncryptionService.forTesting();
+        hosts = HostRepository(db, secrets);
+        keys = KeyRepository(db, secrets);
         diagnostics = RecordingDiagnosticsLogger();
         session = MockSshSession();
         capturedConfig = null;
@@ -1074,6 +1078,50 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
       });
 
       test(
+        'only the credentials verified before sync can replace a key',
+        () async {
+          final hostId = await hosts.insert(
+            HostsCompanion.insert(
+              label: 'test',
+              hostname: 'host',
+              username: 'user',
+            ),
+          );
+          final original = (await hosts.getById(hostId))!;
+          when(() => session.config)
+              .thenReturn(SshConnectionConfig.fromHost(original));
+          final key = _key(passphrase: 'original');
+          await keys.insert(key.toCompanion(false));
+          for (final changed in [
+            key.copyWith(privateKey: 'changed'),
+            key.copyWith(passphrase: const Value('changed')),
+            key.copyWith(passphrase: const Value(null)),
+          ]) {
+            await keys.update(changed);
+            expect(
+              await service.switchHostForReplacement(session, original, key),
+              isFalse,
+            );
+            expect((await hosts.getById(hostId))!.keyId, isNull);
+          }
+          // An unreadable passphrase must not be treated as a missing one.
+          await (db.update(db.sshKeys)..where((k) => k.id.equals(key.id)))
+              .write(const SshKeysCompanion(passphrase: Value('ENCv1:broken')));
+          expect(
+            await service.switchHostForReplacement(session, original, _key()),
+            isFalse,
+          );
+          expect((await hosts.getById(hostId))!.keyId, isNull);
+          await keys.update(key);
+          expect(
+            await service.switchHostForReplacement(session, original, key),
+            isTrue,
+          );
+          expect((await hosts.getById(hostId))!.keyId, key.id);
+        },
+      );
+
+      test(
         'an intervening key selection wins over a verified replacement',
         () async {
           final hostId = await hosts.insert(
@@ -1086,16 +1134,14 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
           final original = (await hosts.getById(hostId))!;
           when(() => session.config)
               .thenReturn(SshConnectionConfig.fromHost(original));
-          Future<int> insertKey(String name, String publicKey) => db
-              .into(db.sshKeys)
-              .insert(
-                SshKeysCompanion.insert(
-                  name: name,
-                  keyType: 'ssh-ed25519',
-                  publicKey: publicKey,
-                  privateKey: 'test',
-                ),
-              );
+          Future<int> insertKey(String name, String publicKey) => keys.insert(
+            SshKeysCompanion.insert(
+              name: name,
+              keyType: 'ssh-ed25519',
+              publicKey: publicKey,
+              privateKey: _key().privateKey,
+            ),
+          );
           final chosen = await insertKey('chosen', _otherEd25519);
           final verified = await insertKey('verified', _ed25519);
           await hosts.updateFields(
