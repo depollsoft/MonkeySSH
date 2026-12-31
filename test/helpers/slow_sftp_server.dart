@@ -74,6 +74,12 @@ class SlowSftpServer {
   /// Whether the reply to a request that was carried out gets lost.
   bool Function(int packetType)? forgets;
 
+  /// The link carries only [bytesPerSecond] each way from now on.
+  void slowDown(int bytesPerSecond) {
+    _up.bytesPerSecond = bytesPerSecond;
+    _down.bytesPerSecond = bytesPerSecond;
+  }
+
   /// What the server sends from now on waits for [time] longer.
   void standStill(Duration time) => _down.standStill(time);
 
@@ -267,7 +273,7 @@ class SlowSftpServer {
 class _SlowLink {
   _SlowLink(this.bytesPerSecond);
 
-  final int bytesPerSecond;
+  int bytesPerSecond;
   DateTime _free = DateTime(0);
 
   void standStill(Duration time) {

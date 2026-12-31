@@ -390,6 +390,29 @@ void registerDomainServicesSftpTransferWindowTests() {
         });
       });
 
+      test('is small when the link became slower after the last file', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 8 * _mib,
+            downloadsLeaveRoom: () => isUsed,
+          );
+          server
+            ..time(() => server.download('big'))
+            ..slowDown(128 * _kib);
+          async.elapse(const Duration(seconds: 10));
+          server.download('big').ignore();
+          async.elapse(const Duration(seconds: 12));
+          for (var i = 0; i < 10; i++) {
+            expect(
+              server.time(() => server.client.stat('/home/demo')),
+              lessThan(const Duration(milliseconds: 500)),
+            );
+            async.elapse(const Duration(milliseconds: 500));
+          }
+        });
+      });
+
       test('goes on beside one small file after the other', () {
         fakeAsync((async) {
           final server = _Server(
