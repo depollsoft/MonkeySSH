@@ -23,6 +23,7 @@ import '../models/command_names.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import '../models/terminal_chat_bridge.dart';
 import 'acp_auth_browser_service.dart';
+import 'acp_card_deltas.dart';
 import 'acp_device_label.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_transport.dart';
@@ -2291,6 +2292,9 @@ final class MonkeyMuxAcpTransport
   );
   final _authBrowserUrls = StreamController<Uri>.broadcast(sync: true);
   final _wireFrame = BytesBuilder(copy: false);
+  // The tool cards that the bridge may send changes to on this channel, or null
+  // once a change did not fit: then no frame is taken for one.
+  AcpCardLines? _cards = AcpCardLines();
   // `counted` bytes hold flow credit that is returned as they are scanned.
   final _wireInputChunks =
       Queue<({int generation, Uint8List bytes, bool counted})>();
@@ -3037,6 +3041,7 @@ final class MonkeyMuxAcpTransport
           monkeyMuxAcpSessionSetupCapability,
           monkeyMuxAcpHistoryPagesCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
+          if (_cards != null) monkeyMuxAcpCardDeltasCapability,
         ],
         'deviceLabel': _deviceLabel,
         'clientToken': _clientToken,
@@ -3285,6 +3290,7 @@ final class MonkeyMuxAcpTransport
   }
 
   void _discardWireInput() {
+    if (_cards != null) _cards = AcpCardLines();
     _wireFrame.clear();
     _wireInputChunks.clear();
     _wireInputQueuedBytes = 0;
@@ -3343,6 +3349,7 @@ final class MonkeyMuxAcpTransport
       maxFrameBytes: math.min(maxFrameBytes, monkeyMuxAcpBridgeMaxFrameBytes),
       connected: true,
       handshakeHighWater: _handshakeHighWaterSequence ?? 0,
+      cards: _cards,
       onBatch: (batch) => _handleHistoryBatch(load, batch),
       onLost: () => _finishHistoryLoad(load),
     );
@@ -3602,6 +3609,7 @@ final class MonkeyMuxAcpTransport
     }
     load.onTimeline(result.timeline, result.absorbedCount);
     if (!stopped) {
+      if (result.carryGeneration == load.channel) _cards = result.cards;
       // Everything the worker did not read comes back to this transport, in
       // the order it arrived.
       final generation = _generation;
@@ -3647,7 +3655,32 @@ final class MonkeyMuxAcpTransport
     load.done.complete();
   }
 
-  Future<void> _handleWireFrame(Uint8List bytes) async {
+  /// Ends an attachment on which a change to a tool card did not fit what this
+  /// side has. The next one takes no changes, and gets all output from the last
+  /// good sequence on again.
+  void _refuseCardDeltas(AcpCardLines cards) {
+    _diagnostics.warning(
+      'acp.transport',
+      'card_delta_refused',
+      fields: {
+        'providerHash': _providerHash,
+        'bridgeId': _bridgeId,
+        'sequence': _lastDeliveredSequence,
+        'restoredCount': cards.restoredCount,
+      },
+    );
+    _cards = null;
+    _retryImmediatelyOnFailure = true;
+    _handleChannelLoss(_generation, null);
+  }
+
+  Future<void> _handleWireFrame(Uint8List line) async {
+    final cards = _cards;
+    final bytes = cards == null ? line : cards.restore(line);
+    if (bytes == null) {
+      _refuseCardDeltas(cards!);
+      return;
+    }
     final generation = _generation;
     final channel = _channel;
     late final _PreparedWireFrame prepared;
