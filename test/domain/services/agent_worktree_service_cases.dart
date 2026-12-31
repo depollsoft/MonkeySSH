@@ -724,6 +724,50 @@ void registerAgentWorktreeShellTests(String shellPath) {
       expect(await git(record.path, ['rev-parse', 'HEAD']), firstCommit);
     });
 
+    test('records monkeyssh-base in the worktree git admin dir', () async {
+      await git(repository, ['branch', 'release-2.0']);
+      final fromBranch = await create(baseRef: 'release-2.0');
+      final branchGitDir = await git(fromBranch.path, [
+        'rev-parse',
+        '--absolute-git-dir',
+      ]);
+      expect(
+        File('$branchGitDir/monkeyssh-base').readAsStringSync().trim(),
+        'release-2.0',
+      );
+
+      final fromHead = await create(
+        options: const AgentWorktreeLaunchOptions(
+          branchTemplate: 'agent/{tool}-{id}-head',
+          pathTemplate: '{repo}.worktrees/{tool}-head',
+        ),
+      );
+      final headGitDir = await git(fromHead.path, [
+        'rev-parse',
+        '--absolute-git-dir',
+      ]);
+      expect(
+        File('$headGitDir/monkeyssh-base').readAsStringSync().trim(),
+        'main',
+      );
+
+      final fromQualified = await create(
+        baseRef: 'refs/heads/release-2.0',
+        options: const AgentWorktreeLaunchOptions(
+          branchTemplate: 'agent/{tool}-{id}-qual',
+          pathTemplate: '{repo}.worktrees/{tool}-qual',
+        ),
+      );
+      final qualGitDir = await git(fromQualified.path, [
+        'rev-parse',
+        '--absolute-git-dir',
+      ]);
+      expect(
+        File('$qualGitDir/monkeyssh-base').readAsStringSync().trim(),
+        'refs/heads/release-2.0',
+      );
+    });
+
     test('reports bad inputs without creating anything', () async {
       await expectLater(
         create(baseRef: 'no-such-ref'),

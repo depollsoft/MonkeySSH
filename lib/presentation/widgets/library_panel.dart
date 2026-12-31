@@ -17,6 +17,7 @@ class LibraryPanel extends StatefulWidget {
     this.add,
     this.secondary,
     this.canArrange = false,
+    this.views,
     super.key,
   });
 
@@ -34,6 +35,9 @@ class LibraryPanel extends StatefulWidget {
 
   /// Whether the collection supports manual ordering.
   final bool canArrange;
+
+  /// Ways to view the collection, shown in place of [title].
+  final PanelViews? views;
 
   /// Builds the list with a normalized query and the active editing mode.
   final Widget Function(String query, bool arranging) builder;
@@ -123,7 +127,14 @@ class _LibraryPanelState extends State<LibraryPanel> {
     }
     final width =
         bounds.maxWidth * 14 / MediaQuery.textScalerOf(context).scale(14);
-    final compact = width < 600;
+    // A second title takes the room of the labels on narrow panels.
+    final views = widget.views;
+    final compact = width < (views == null ? 600 : 660);
+    final addLabelWidth = views != null
+        ? 440
+        : widget.title == 'snippets'
+        ? 390
+        : 350;
     final actions = <LibraryAction>[
       ?widget.secondary,
       if (widget.canArrange && widget.count > 1)
@@ -135,6 +146,7 @@ class _LibraryPanelState extends State<LibraryPanel> {
     ];
     return PanelHeader(
       title: widget.title,
+      views: views,
       actions: [
         if (widget.count > 0)
           IconButton(
@@ -182,7 +194,7 @@ class _LibraryPanelState extends State<LibraryPanel> {
                 onPressed: action.run,
               ),
         if (widget.add case final add?)
-          if (width < (widget.title == 'snippets' ? 390 : 350))
+          if (width < addLabelWidth)
             IconButton.filled(
               tooltip: add.label,
               icon: Icon(

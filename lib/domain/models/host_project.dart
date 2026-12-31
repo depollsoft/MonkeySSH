@@ -225,6 +225,11 @@ extension HostProjects on Host {
     ];
   }
 
+  /// Projects besides the default workspace, which the host itself opens. A
+  /// plain host has no such workspace, so all its projects count.
+  List<HostProject> get additionalProjects =>
+      projectBackend == null ? projects : [...projects.skip(1)];
+
   /// Returns the selected project's directory, or the normal host default.
   String? directoryForWorkspace(String? name) {
     if (name != null && name != tmuxSessionName) {
