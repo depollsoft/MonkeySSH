@@ -1,6 +1,9 @@
 package main
 
-import "time"
+import (
+	"reflect"
+	"time"
+)
 
 // Attach pacing lets a client whose terminal nobody can see receive it in
 // batches. A coding agent redraws its spinner 10 to 30 times a second for as
@@ -242,20 +245,101 @@ func (s *muxServer) setClientPaceLocked(id string, interval time.Duration, owner
 
 // setClientRefreshesLocked says which updates that only refresh a window the
 // client's app shows: none while it is away, and with titlesHidden only those
-// of the active window. Callers hold s.mu.
-func (s *muxServer) setClientRefreshesLocked(client *controlClient, away, titlesHidden bool) {
+// of the active window. Those of titleHiddenID come now and then (titleHold).
+// Callers hold s.mu.
+func (s *muxServer) setClientRefreshesLocked(client *controlClient, away, titlesHidden bool, titleHiddenID string) {
 	if client == nil {
 		return
 	}
 	client.away = away
 	client.titlesHidden = titlesHidden
+	if client.titleHold.windowID != titleHiddenID {
+		client.titleHold.windowID = titleHiddenID
+		client.titleHold.sent = nil
+	}
 	s.sendSkippedRefreshesLocked(client)
+}
+
+// titleHold thins out the updates of a window whose title the client's app
+// does not show, although the window is active. Agents change their title up
+// to ten times a second. One that differs from what the client has only in its
+// title and activity waits while the activity that the client knows is less
+// than windowActivityUpdateInterval ago. The latest is always sent then, or the
+// app would take a working agent for idle.
+type titleHold struct {
+	windowID string
+	// sent is the window as the client last got it.
+	sent *windowSnapshot
+	// due is when the activity in sent gets too old, and timer sends the latest
+	// update then.
+	due   time.Time
+	timer *time.Timer
+}
+
+// noteSentLocked records a response that was sent to the client.
+func (s *muxServer) noteSentLocked(client *controlClient, response controlResponse) {
+	hold := &client.titleHold
+	if len(response.Windows) > 0 {
+		// The client may now have something of the window that sent lacks, so
+		// the next update does not wait.
+		hold.sent = nil
+	}
+	if response.Type != "window_updated" || response.Window == nil || response.Window.ID != hold.windowID {
+		return
+	}
+	if window := s.windowByIDLocked(hold.windowID); window != nil {
+		// The activity can be older than the update. It is never newer, but a
+		// clock that was set back makes it look so.
+		age := max(0, time.Since(window.lastActivity))
+		hold.sent, hold.due = response.Window, time.Now().Add(windowActivityUpdateInterval-age)
+		delete(client.skippedRefreshes, hold.windowID)
+	}
+}
+
+// holdsTitleLocked is whether a new title of window has to wait for the
+// client's titleHold. Callers note it as skipped, and the hold sends the latest
+// one when it is due.
+func (s *muxServer) holdsTitleLocked(client *controlClient, window *muxWindow) bool {
+	hold := &client.titleHold
+	if hold.windowID != window.id || hold.sent == nil {
+		return false
+	}
+	wait := time.Until(hold.due)
+	if wait <= 0 {
+		return false
+	}
+	next := s.snapshotLocked(window)
+	next.PaneTitle = hold.sent.PaneTitle
+	next.LastActivityEpochSeconds = hold.sent.LastActivityEpochSeconds
+	if !reflect.DeepEqual(next, *hold.sent) {
+		return false
+	}
+	if hold.timer != nil {
+		hold.timer.Reset(wait)
+		return true
+	}
+	hold.timer = time.AfterFunc(wait, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, connected := s.controls[client]; connected && !s.closed {
+			s.sendSkippedRefreshesLocked(client)
+		}
+	})
+	return true
 }
 
 // skipsRefreshLocked is whether the client's app would not show a refresh of
 // the window with id.
 func (s *muxServer) skipsRefreshLocked(client *controlClient, id string) bool {
 	return client.away || client.titlesHidden && id != s.activeID
+}
+
+// skipRefreshLocked notes that the client lacks the latest update of a window.
+func (c *controlClient) skipRefreshLocked(id string) {
+	if c.skippedRefreshes == nil {
+		c.skippedRefreshes = map[string]struct{}{}
+	}
+	c.skippedRefreshes[id] = struct{}{}
 }
 
 // releaseClientPacesLocked restores live output for the clients control paced.
@@ -271,32 +355,46 @@ func (s *muxServer) releaseClientPacesLocked(control *controlClient) {
 // a new title or newer activity. A client whose app does not show the window
 // gets the latest one when it does.
 func (s *muxServer) broadcastWindowRefreshLocked(window *muxWindow) {
-	recipients := false
+	var recipients []*controlClient
 	for client := range s.controls {
 		if client.conn == nil || client.deliveryOnly.Load() {
 			continue
 		}
-		if s.skipsRefreshLocked(client, window.id) {
-			if client.skippedRefreshes == nil {
-				client.skippedRefreshes = map[string]struct{}{}
-			}
-			client.skippedRefreshes[window.id] = struct{}{}
+		if s.skipsRefreshLocked(client, window.id) || s.holdsTitleLocked(client, window) {
+			client.skipRefreshLocked(window.id)
 			continue
 		}
-		recipients = true
+		recipients = append(recipients, client)
 	}
-	if !recipients {
+	if len(recipients) == 0 {
 		return
 	}
-	frame, ok := encodeControlFrame(s.windowUpdatedLocked(window))
+	update := s.windowUpdatedLocked(window)
+	frame, ok := encodeControlFrame(update)
 	if !ok {
 		return
 	}
-	for client := range s.controls {
-		if client.conn != nil && !client.deliveryOnly.Load() && !s.skipsRefreshLocked(client, window.id) {
-			client.enqueue(frame)
-		}
+	for _, client := range recipients {
+		client.enqueue(frame)
+		s.noteSentLocked(client, update)
 	}
+}
+
+// broadcastChangeSinceLocked sends window if it changed since before was read.
+// An agent's title often changes meanwhile. That alone still waits for a
+// client's titleHold.
+func (s *muxServer) broadcastChangeSinceLocked(window *muxWindow, before windowBroadcastIdentity) {
+	after := window.broadcastIdentityLocked()
+	if after == before {
+		return
+	}
+	window.lastBroadcast = time.Now()
+	update := s.windowUpdatedLocked(window)
+	before.paneTitle = after.paneTitle
+	if after == before {
+		update.titleOnlyWindow = window
+	}
+	s.broadcastLocked(update)
 }
 
 func (s *muxServer) sendSkippedRefreshesLocked(client *controlClient) {
@@ -304,13 +402,18 @@ func (s *muxServer) sendSkippedRefreshesLocked(client *controlClient) {
 		if s.skipsRefreshLocked(client, id) {
 			continue
 		}
-		delete(client.skippedRefreshes, id)
 		window := s.windowByIDLocked(id)
+		if window != nil && !window.closed && s.holdsTitleLocked(client, window) {
+			continue
+		}
+		delete(client.skippedRefreshes, id)
 		if window == nil || window.closed {
 			continue
 		}
-		if frame, ok := encodeControlFrame(s.windowUpdatedLocked(window)); ok {
+		update := s.windowUpdatedLocked(window)
+		if frame, ok := encodeControlFrame(update); ok {
 			client.enqueue(frame)
+			s.noteSentLocked(client, update)
 		}
 	}
 }

@@ -256,6 +256,66 @@ void registerDomainModelsTmuxStateTests() {
         },
       );
 
+      test('a bar that ignores the pane title says the same for any', () {
+        const titles = [
+          null,
+          '',
+          'codex',
+          'Claude Code: fix the lock',
+          '\u280b store',
+          '✨ Editing main.dart',
+          'main.dart',
+        ];
+        var ignoring = 0;
+        for (final command in [null, 'codex', 'node', 'zsh']) {
+          for (final name in ['codex', 'node', 'work', '__ Claude Code']) {
+            for (final tool in [null, AgentLaunchTool.codex]) {
+              for (final sessionTitle in [null, ' ', 'Refactor the store']) {
+                for (final unsupported in [false, true]) {
+                  final windows = [
+                    for (final title in titles)
+                      TmuxWindow(
+                        index: 1,
+                        name: name,
+                        isActive: true,
+                        currentCommand: command,
+                        currentPath: '/src/store',
+                        paneTitle: title,
+                        agentTool: tool,
+                        agentSessionTitle: sessionTitle,
+                        hasUnsupportedAgentTool: unsupported,
+                      ),
+                  ];
+                  final ignores = windows.first.handleIgnoresPaneTitle;
+                  if (!ignores) continue;
+                  ignoring++;
+                  for (final window in windows) {
+                    expect(window.handleIgnoresPaneTitle, isTrue);
+                    expect(window.handleTitle, 'Refactor the store');
+                    expect(
+                      window.foregroundAgentTool,
+                      windows.first.foregroundAgentTool,
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
+        expect(ignoring, greaterThan(0));
+
+        // Without a session title, the bar follows the program's.
+        const window = TmuxWindow(
+          index: 1,
+          name: 'codex',
+          isActive: true,
+          currentCommand: 'codex',
+          paneTitle: 'Fix the lock',
+        );
+        expect(window.handleTitle, 'Fix the lock');
+        expect(window.handleIgnoresPaneTitle, isFalse);
+      });
+
       test(
         'prefers decorated window name when pane title is the plain version',
         () {

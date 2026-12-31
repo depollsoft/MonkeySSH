@@ -11,6 +11,7 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
+import 'package:monkeyssh/domain/models/agent_outdated_restart.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
@@ -2541,6 +2542,302 @@ exit 17
           expect(server.away.last, isFalse);
         });
       }
+
+      group('the title of the active window', () {
+        int epoch({int behind = 0}) =>
+            DateTime.now().millisecondsSinceEpoch ~/ 1000 - behind;
+        Map<String, Object?> codex({
+          String title = '\u280b store',
+          String? sessionTitle = 'Refactor the store',
+          bool active = true,
+          int behind = 0,
+        }) => {
+          'id': '@1',
+          'index': 0,
+          'name': 'codex',
+          'active': active,
+          'currentCommand': 'codex',
+          'paneTitle': title,
+          'agentTool': 'codex',
+          'agentSessionTitle': ?sessionTitle,
+          'lastActivityEpochSeconds': epoch(behind: behind),
+        };
+        Map<String, Object?> claude({
+          bool active = false,
+          String? sessionTitle,
+        }) => {
+          'id': '@2',
+          'index': 1,
+          'name': 'claude',
+          'active': active,
+          'currentCommand': 'claude',
+          'paneTitle': 'Move the lock',
+          'agentTool': 'claude',
+          'agentSessionTitle': ?sessionTitle,
+          'lastActivityEpochSeconds': epoch(),
+        };
+
+        for (final supported in [false, true]) {
+          test('is reported as hidden while nothing shows it '
+              '(output-pace-v1: $supported)', () async {
+            final level = UserEngagementMonitor.instance.level;
+            addTearDown(() => level.value = UserEngagement.interacting);
+            final viewers = ConnectionViewers();
+            addTearDown(viewers.dispose);
+            final (:service, :session, :server) = await start(
+              capabilities: [
+                'client-visibility',
+                if (supported) 'output-pace-v1',
+              ],
+              connectionId: 961,
+              titleViewers: viewers,
+            );
+            viewers.addListener(service.syncWhatIsShown);
+            expect(server.titleHidden, [null]);
+
+            // Each step says what the server is told, once, or nothing.
+            var told = 1;
+            Future<void> expectTold(List<String?> next) async {
+              await pumpEventQueue();
+              expect(server.titleHidden.skip(told), supported ? next : isEmpty);
+              told = server.titleHidden.length;
+            }
+
+            server.sendWindows([codex(), claude()]);
+            await expectTold(['@1']);
+            for (var frame = 0; frame < 5; frame++) {
+              server.sendWindow(codex(title: '\u2819 store $frame'));
+            }
+            await expectTold([]);
+
+            // The bar shows the program's title until it knows the session's.
+            server.sendWindow(codex(sessionTitle: null));
+            await expectTold([null]);
+            server.sendWindow(codex());
+            await expectTold(['@1']);
+            server.sendWindows([codex(active: false), claude(active: true)]);
+            await expectTold([null]);
+            server.sendWindow(claude(active: true, sessionTitle: 'Move it'));
+            await expectTold(['@2']);
+            server.sendWindows([codex(), claude()]);
+            await expectTold(['@1']);
+
+            // Its icon follows the program's title if nothing else names the
+            // agent.
+            server.sendWindow(
+              codex(title: 'Codex')
+                ..['currentCommand'] = 'node'
+                ..remove('agentTool'),
+            );
+            await expectTold([null]);
+            server.sendWindow(codex());
+            await expectTold(['@1']);
+
+            session.previewed.value = true;
+            await expectTold([null]);
+            session.previewed.value = false;
+            await expectTold(['@1']);
+
+            // Nothing is worth a packet while the app is away.
+            level.value = UserEngagement.away;
+            service.syncWhatIsShown();
+            await pumpEventQueue();
+            told = server.titleHidden.length;
+            server
+              ..sendWindow(codex(sessionTitle: null))
+              ..sendWindow(codex());
+            await expectTold([]);
+            level.value = UserEngagement.watching;
+            service.syncWhatIsShown();
+            await expectTold(['@1']);
+
+            if (!supported) return;
+            final release = viewers.add(961);
+            await expectTold([null]);
+            release();
+            await expectTold(['@1']);
+          });
+        }
+
+        test('is hidden after a reconnection only once the host reports '
+            'recent activity again', () async {
+          final viewers = ConnectionViewers();
+          addTearDown(viewers.dispose);
+          final (:service, session: _, :server) = await start(
+            capabilities: ['client-visibility', 'output-pace-v1'],
+            connectionId: 963,
+            titleViewers: viewers,
+          );
+          viewers.addListener(service.syncWhatIsShown);
+          server.sendWindows([codex()]);
+          await pumpEventQueue();
+          expect(server.titleHidden, [null, '@1']);
+
+          // The host's clock went back meanwhile. The windows from before still
+          // look recent.
+          server.dropConnection();
+          final deadline = DateTime.now().add(const Duration(seconds: 5));
+          while (server.requests.length < 3 &&
+              DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+          await pumpEventQueue();
+          expect(server.requests.last, (1, false));
+          expect(server.titleHidden, [null, '@1', null]);
+          server
+            ..sendWindows([codex(behind: 12)])
+            ..sendWindow(codex(title: 'store', behind: 12));
+          await pumpEventQueue();
+          expect(server.titleHidden, hasLength(3));
+
+          server.sendWindow(codex());
+          await pumpEventQueue();
+          expect(server.titleHidden, [null, '@1', null, '@1']);
+        });
+
+        /// Fails if an agent that keeps working could count as idle after an
+        /// update that read as [secondsOld]. While its title is hidden, the next
+        /// one can take five seconds, and one more on the way.
+        void expectNeverIdle(_FakeVisibilityServer server, int secondsOld) {
+          final wait = server.titleHidden.last == null ? 0 : 6;
+          expect(
+            isTerminalWindowIdleForRestart(
+              TmuxWindow(
+                index: 0,
+                id: '@1',
+                name: 'codex',
+                isActive: true,
+                currentCommand: 'codex',
+                agentSessionTitle: 'Refactor the store',
+                lastActivityEpochSeconds: epoch(behind: secondsOld + wait),
+              ),
+            ),
+            isFalse,
+            reason: 'activity read as $secondsOld s old',
+          );
+        }
+
+        test('is shown again once the host clock goes back', () async {
+          final viewers = ConnectionViewers();
+          addTearDown(viewers.dispose);
+          final (:service, session: _, :server) = await start(
+            capabilities: ['client-visibility', 'output-pace-v1'],
+            connectionId: 964,
+            titleViewers: viewers,
+          );
+          viewers.addListener(service.syncWhatIsShown);
+          for (var back = 1; back <= 14; back++) {
+            server.sendWindows([codex(), claude()]);
+            await pumpEventQueue();
+            expect(server.titleHidden.last, '@1');
+            // Another agent's window says nothing about this one.
+            server
+              ..sendWindow(codex(title: 'store', behind: back))
+              ..sendWindow(claude());
+            await pumpEventQueue();
+            expectNeverIdle(server, back);
+          }
+          expect(server.titleHidden.last, isNull);
+          final told = server.titleHidden.length;
+          server.sendWindow(codex(behind: 14));
+          await pumpEventQueue();
+          expect(server.titleHidden, hasLength(told));
+        });
+
+        test('is shown again if a reconnection first lists activity from '
+            'before the host clock went back', () async {
+          final viewers = ConnectionViewers();
+          addTearDown(viewers.dispose);
+          final (:service, session: _, :server) = await start(
+            capabilities: ['client-visibility', 'output-pace-v1'],
+            connectionId: 965,
+            titleViewers: viewers,
+          );
+          viewers.addListener(service.syncWhatIsShown);
+          server
+            ..sendWindows([codex()])
+            ..dropConnection();
+          final deadline = DateTime.now().add(const Duration(seconds: 5));
+          while (server.connections.length < 2 &&
+              DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+          await pumpEventQueue();
+          expect(server.requests.last, (1, false));
+          server.sendWindows([codex(behind: 2)]);
+          await pumpEventQueue();
+          server.sendWindow(codex(title: 'store', behind: 14));
+          await pumpEventQueue();
+          expect(server.titleHidden.last, isNull);
+          expectNeverIdle(server, 14);
+        });
+
+        test('costs one message when an idle window changes', () async {
+          final viewers = ConnectionViewers();
+          addTearDown(viewers.dispose);
+          final (:service, session: _, :server) = await start(
+            capabilities: ['client-visibility', 'output-pace-v1'],
+            connectionId: 966,
+            titleViewers: viewers,
+          );
+          viewers.addListener(service.syncWhatIsShown);
+          server.sendWindows([codex(), claude()]);
+          await pumpEventQueue();
+          expect(server.titleHidden, [null, '@1']);
+          for (var i = 0; i < 5; i++) {
+            final idle = codex(sessionTitle: 'Name $i', behind: 600);
+            server.sendWindow(idle);
+            await pumpEventQueue();
+            // The other agent works.
+            server.sendWindows([idle, claude()]);
+            await pumpEventQueue();
+          }
+          expect(server.titleHidden, [null, '@1', null]);
+          server
+            ..sendWindow(codex())
+            ..sendWindow(codex(title: 'store'));
+          await pumpEventQueue();
+          expect(server.titleHidden, [null, '@1', null, '@1']);
+        });
+
+        // The server sends a hidden title, and the window's activity with it,
+        // only every five seconds. A host whose clock is behind makes that
+        // activity look older still.
+        for (final behind in [0, 4, 10, 14]) {
+          test('never makes a working agent idle for a restart, with a host '
+              'clock $behind s behind', () async {
+            final viewers = ConnectionViewers();
+            addTearDown(viewers.dispose);
+            final (:service, session: _, :server) = await start(
+              capabilities: ['client-visibility', 'output-pace-v1'],
+              connectionId: 962,
+              titleViewers: viewers,
+            );
+            viewers.addListener(service.syncWhatIsShown);
+            server.sendWindows([codex(behind: behind)]);
+            await pumpEventQueue();
+            final hidden = server.titleHidden.last == '@1';
+            expect(hidden, behind < 5);
+
+            TmuxWindow agent({required int secondsOld}) => TmuxWindow(
+              index: 0,
+              id: '@1',
+              name: 'codex',
+              isActive: true,
+              currentCommand: 'codex',
+              agentSessionTitle: 'Refactor the store',
+              lastActivityEpochSeconds: epoch(behind: secondsOld),
+            );
+            const interval = 5;
+            expect(
+              isTerminalWindowIdleForRestart(
+                agent(secondsOld: behind + (hidden ? interval + 1 : 0)),
+              ),
+              isFalse,
+            );
+          });
+        }
+      });
 
       test(
         'resends a failed change, and the state on every reconnection',
@@ -5678,6 +5975,7 @@ class _FakeVisibilityServer {
   final paces = <Object?>[];
   final away = <bool>[];
   final titlesHidden = <bool>[];
+  final titleHidden = <Object?>[];
   final presence = <Object?>[];
 
   final List<String> capabilities;
@@ -5725,6 +6023,7 @@ class _FakeVisibilityServer {
         paces.add(request['paceMs']);
         away.add(request['away'] == true);
         titlesHidden.add(request['titlesHidden'] == true);
+        titleHidden.add(request['titleHiddenWindowId']);
         requests.add((connection, request['hidden'] == true));
         if (failNextVisibility > 0) failNextVisibility--;
         if (!fails) {
@@ -5767,6 +6066,16 @@ class _FakeVisibilityServer {
       ),
     ),
   );
+
+  void _broadcast(Object message) => outputs.last.add(
+    Uint8List.fromList(utf8.encode('${jsonEncode(message)}\n')),
+  );
+
+  void sendWindows(List<Object> windows) =>
+      _broadcast({'type': 'window_list', 'windows': windows});
+
+  void sendWindow(Object window) =>
+      _broadcast({'type': 'window_updated', 'window': window});
 
   /// Drops the current control connection, as a network blip does.
   void dropConnection() => connections.last.complete();

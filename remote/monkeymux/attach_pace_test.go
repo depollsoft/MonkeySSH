@@ -192,7 +192,7 @@ func TestWindowRefreshesWaitUntilTheAppShowsTheWindow(t *testing.T) {
 	control, reads := refreshReader(t, server)
 	report := func(away, titlesHidden bool) {
 		server.mu.Lock()
-		server.setClientRefreshesLocked(control, away, titlesHidden)
+		server.setClientRefreshesLocked(control, away, titlesHidden, "")
 		server.mu.Unlock()
 	}
 	refresh := func(index int) {

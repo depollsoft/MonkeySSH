@@ -770,6 +770,14 @@ class TmuxWindow {
     return normalizedName ?? displayTitle;
   }
 
+  /// Whether [handleTitle] and [foregroundAgentTool] stay the same whatever
+  /// title the program sets, which the collapsed window bar relies on.
+  bool get handleIgnoresPaneTitle =>
+      agentSessionDisplayTitle != null &&
+      (agentTool != null ||
+          hasUnsupportedAgentTool ||
+          agentLaunchToolForCommandName(currentCommand) != null);
+
   /// Secondary context for the window title when both pane and window names
   /// are useful and distinct.
   String? get secondaryTitle {

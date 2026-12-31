@@ -8975,7 +8975,8 @@ final previewedConnectionsProvider = Provider((_) => ConnectionViewers());
 
 /// The lists on screen that show the titles of a workspace's windows, such as
 /// the open window bar. Agents animate their titles, so MonkeyMux sends those
-/// of windows other than the active one only while a list shows them.
+/// of windows other than the active one only while a list shows them, and that
+/// of the active one less often if the collapsed bar does not show it either.
 final windowTitleViewersProvider = Provider((_) => ConnectionViewers());
 
 /// The connections of open terminal screens, on screen or covered. Such a

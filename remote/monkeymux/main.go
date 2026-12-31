@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.389"
+	monkeyMuxVersion                  = "0.1.409"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -730,6 +730,9 @@ type controlMessage struct {
 	// TitlesHidden that it shows no window's title but the active one's.
 	Away         bool `json:"away,omitempty"`
 	TitlesHidden bool `json:"titlesHidden,omitempty"`
+	// TitleHiddenWindowID, in client_visibility, names the active window whose
+	// title the app does not show either (titleHold in attach_pace.go).
+	TitleHiddenWindowID string `json:"titleHiddenWindowId,omitempty"`
 	// AttachToken names one attach connection, in its hello and in the
 	// attach_delivered reports its client sends over a control connection of
 	// its own; Delivered is how many bytes of that attach's output the
@@ -862,6 +865,10 @@ type controlResponse struct {
 	// results (window-artifacts-v1).
 	Artifact        *windowLinkedArtifact `json:"artifact,omitempty"`
 	ArtifactRemoved bool                  `json:"artifactRemoved,omitempty"`
+
+	// titleOnlyWindow is set, on this side only, when a window_updated has
+	// nothing new but the title and activity of that window.
+	titleOnlyWindow *muxWindow
 }
 
 type windowSnapshot struct {
@@ -1558,6 +1565,7 @@ type controlClient struct {
 	away             bool
 	titlesHidden     bool
 	skippedRefreshes map[string]struct{}
+	titleHold        titleHold
 }
 
 // controlFrame is one encoded control message. windowID marks a replaceable
@@ -6986,21 +6994,8 @@ func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow) {
 	s.refreshProcessMetadata(window.id)
 	s.mu.Lock()
 	window.metadataRefreshInFlight = false
-	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
-		window.broadcastIdentityLocked() != before {
-		snap := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
-		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snap,
-		})
+	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed {
+		s.broadcastChangeSinceLocked(window, before)
 	}
 	s.mu.Unlock()
 }
@@ -10152,7 +10147,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			serverID := s.serverIDLocked()
 			rev := s.orderRevisionLocked()
 			stateRev := s.stateRevisionLocked()
-			client.send(controlResponse{
+			list := controlResponse{
 				ID:             request.ID,
 				Type:           "window_list",
 				Status:         "ok",
@@ -10162,7 +10157,9 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				StateRevision:  stateRev,
 				Windows:        windows,
 				CallerWindowID: callerID,
-			})
+			}
+			client.send(list)
+			s.noteSentLocked(client, list)
 			if cached && !s.closed {
 				s.triggerBackgroundMetadataRefreshLocked()
 			}
@@ -10629,7 +10626,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		}
 		s.mu.Lock()
 		s.setClientPaceLocked(request.ClientID, paceFromRequest(request.PaceMs), client)
-		s.setClientRefreshesLocked(client, request.Away, request.TitlesHidden)
+		s.setClientRefreshesLocked(client, request.Away, request.TitlesHidden, request.TitleHiddenWindowID)
 		s.mu.Unlock()
 		s.setClientVisibility(request, client)
 		client.send(controlResponse{ID: request.ID, Type: "client_visibility", Status: "ok"})
@@ -11370,9 +11367,15 @@ func (s *muxServer) broadcastLocked(response controlResponse) {
 		return
 	}
 	for client := range s.controls {
-		if client.conn != nil && !client.deliveryOnly.Load() {
-			client.enqueue(frame)
+		if client.conn == nil || client.deliveryOnly.Load() {
+			continue
 		}
+		if window := response.titleOnlyWindow; window != nil && s.holdsTitleLocked(client, window) {
+			client.skipRefreshLocked(window.id)
+			continue
+		}
+		client.enqueue(frame)
+		s.noteSentLocked(client, response)
 	}
 }
 
@@ -11458,21 +11461,8 @@ func (s *muxServer) refreshWindowProcessMetadataAndBroadcast(window *muxWindow) 
 	s.refreshProcessMetadata(window.id)
 
 	s.mu.Lock()
-	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
-		window.broadcastIdentityLocked() != before {
-		snap := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
-		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snap,
-		})
+	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed {
+		s.broadcastChangeSinceLocked(window, before)
 	}
 	s.mu.Unlock()
 }
