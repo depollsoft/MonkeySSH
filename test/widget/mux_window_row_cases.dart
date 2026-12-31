@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/connection_attention.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_chat_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
@@ -25,6 +26,7 @@ TmuxWindow _win({
   String? flags,
   TerminalProgress? progress,
   TerminalProgramStatus? status,
+  MuxTaskStatus? task,
   int? lastActivity,
   List<WindowLinkedArtifact> artifacts = const [],
 }) => TmuxWindow(
@@ -38,6 +40,7 @@ TmuxWindow _win({
   paneTitle: title,
   terminalProgress: progress,
   programStatus: status,
+  taskStatus: task,
   lastActivityEpochSeconds: lastActivity,
   linkedArtifacts: artifacts,
 );
@@ -137,10 +140,28 @@ MuxWindowRow _row({
   onOpenLinkedArtifacts: canOpenArtifacts ? () => log?.call('artifacts') : null,
 );
 
-ConnectionWindowEntry _entry({AttentionReason? reason}) =>
+MuxWindowPresentation _onHost({int requests = 0}) =>
+    MuxWindowPresentation.window(
+      _nativeWindow,
+      isActive: false,
+      bridge: MonkeyMuxAcpBridgeMetadata(
+        id: 'bridge',
+        provider: 'copilot',
+        commandHash: '',
+        state: MonkeyMuxAcpProviderState.running,
+        clientCount: 0,
+        pendingRequestCount: requests,
+        inFlightTurnCount: 1,
+        lastActivity: DateTime(2026),
+        startedAt: DateTime(2026),
+        nextSequence: 1,
+      ),
+    );
+
+ConnectionWindowEntry _entry({AttentionReason? reason, MuxTaskStatus? task}) =>
     ConnectionWindowEntry(
       index: 3,
-      window: _win(),
+      window: _win(task: task),
       sortKey: AttentionSortKey(index: 3, reason: reason),
     );
 
@@ -326,6 +347,18 @@ void registerWidgetMuxWindowRowTests() {
             ),
           ),
         ),
+      ),
+      'task': (
+        _row(shows: _shows(_win(task: MuxTaskStatus.inProgress))),
+        _row(shows: _shows(_win(task: MuxTaskStatus.settled))),
+      ),
+      'task in the connection list': (
+        _row(connectionEntry: _entry()),
+        _row(connectionEntry: _entry(task: MuxTaskStatus.watching)),
+      ),
+      'request on the host': (
+        _row(shows: _onHost()),
+        _row(shows: _onHost(requests: 1)),
       ),
       // Later than now, so still recent when the tests before it have run.
       'last output': (

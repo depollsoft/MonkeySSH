@@ -156,6 +156,7 @@ List<ConnectionWindowEntry> buildConnectionWindowEntries({
   };
   final boundByBridge = acpWindowSessionsByBridge(
     sessions,
+    windows: windows,
     selectedChat: selectedChat,
   );
   final serverBridges = <String>{};
@@ -171,12 +172,17 @@ List<ConnectionWindowEntry> buildConnectionWindowEntries({
   }
   final unbound = [
     ...sessions
-        .where((session) => !serverBridges.contains(session.key.bridgeId))
+        .where(
+          (session) =>
+              session.isOpenMuxWindow &&
+              !serverBridges.contains(session.key.bridgeId),
+        )
         .toList()
       ..sort(_byCreation),
     ...sessions
         .where(
           (session) =>
+              session.isOpenMuxWindow &&
               serverBridges.contains(session.key.bridgeId) &&
               !bound.contains(session.key),
         )

@@ -320,6 +320,14 @@ void registerWidgetHomeScreenAttentionTests() {
             extraFlags: any(named: 'extraFlags'),
           ),
         ).thenAnswer((_) async => windows[session.connectionId]!);
+        // A list that was scrolled away does not join an older request.
+        when(
+          () => monkeyMux.refreshWindows(
+            session,
+            workspace,
+            extraFlags: any(named: 'extraFlags'),
+          ),
+        ).thenAnswer((_) async => windows[session.connectionId]!);
         when(
           () => monkeyMux.killWindow(
             session,

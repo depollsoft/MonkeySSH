@@ -45,11 +45,12 @@ String? readSshHostKeyType(Uint8List? blob) {
   }
 }
 
-/// Returns whether [blob] starts with an RSA, Ed25519, or ECDSA key type.
+/// Returns whether [blob] starts with a supported plain key type.
 bool looksLikeSshHostKeyBlob(Uint8List blob) {
   final type = readSshHostKeyType(blob);
   return type != null &&
       (type == 'ssh-rsa' ||
           type == 'ssh-ed25519' ||
+          type == 'ssh-mldsa44-ed25519' ||
           type.startsWith('ecdsa-sha2-'));
 }

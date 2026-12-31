@@ -1208,6 +1208,27 @@ class MonkeyMuxService
     return (version: state.confirmedWindowListVersion, windows: confirmed);
   }
 
+  /// Whether the helper finds no server for [sessionName]. Asks over a new
+  /// channel, because the shared one only closes when its server ends. Any
+  /// other failure says nothing about the workspace.
+  Future<bool> isWorkspaceMissing(
+    SshSession session,
+    String sessionName,
+  ) async {
+    if (isAppReviewDemoSession(session)) return false;
+    try {
+      await _runControlCommand(session, sessionName, {
+        'type': 'list_windows',
+        'cached': true,
+      }, forceOneShot: true);
+      return false;
+    } on MonkeyMuxSessionMissingException {
+      return true;
+    } on Object {
+      return false;
+    }
+  }
+
   /// Fetches a new window snapshot without reusing an older in-flight request.
   ///
   /// If another list request is running, this waits for it to finish and then
@@ -4626,8 +4647,12 @@ Future<bool> _reportsMissingWorkspace(SSHSession exec) async {
       prefix.addAll(chunk.take(1024 - prefix.length));
     }
     final message = utf8.decode(prefix, allowMalformed: true).trim();
-    return message.startsWith('monkeymux: monkeymux session "') &&
-        message.endsWith('" is not running; attach before opening control');
+    // Helpers before 0.1.313 said "session".
+    return RegExp(
+      '^monkeymux: monkeymux (workspace|session) ".*" is not running; '
+      r'attach before opening control$',
+      dotAll: true,
+    ).hasMatch(message);
   } on Object {
     return false;
   }
@@ -6263,6 +6288,8 @@ TmuxWindow? _windowFromJson(Object? value) {
     terminalProgress: _terminalProgressFromJson(value['terminalProgress']),
     programStatus: TerminalProgramStatus.fromJson(value['programStatus']),
     programStatusReporter: value['programStatusReporter'] == true,
+    taskStatus: MuxTaskStatus.fromWire(value['taskStatus']),
+    settledAtEpochSeconds: value['settledAtEpochSeconds'] as int?,
     lastActivityEpochSeconds: value['lastActivityEpochSeconds'] as int?,
     pendingNotifications: _muxWindowNotificationsFromJson(
       value['notifications'],

@@ -170,6 +170,32 @@ final connectionProjectProvider = Provider.autoDispose
       );
     });
 
+/// The project or workspace a connection has open, or null while unknown or
+/// once it has left its multiplexer.
+///
+/// A terminal can switch between saved workspaces, so the one it is attached
+/// to wins over the project it was opened for, even in another multiplexer.
+/// Plain shells keep their project whatever the user starts inside them.
+final connectionWorkspaceProvider = Provider.autoDispose.family<String?, int>((
+  ref,
+  id,
+) {
+  final assignment = ref.watch(connectionProjectProvider(id));
+  final attached = ref.watch(
+    activeConnectionProvider(id)
+        .select((c) => (c?.remoteMuxBackend, c?.remoteMuxSessionName?.trim())),
+  );
+  final name = attached.$2 == null || attached.$2!.isEmpty ? null : attached.$2;
+  if (assignment == null) return name;
+  if (assignment.backend == null) return assignment.project.name;
+  // Leaving a multiplexer clears the attachment watched above.
+  final session = ref.read(activeSessionsProvider.notifier).getSession(id);
+  if (session?.hasLeftMux ?? false) return null;
+  return attached.$1 == null
+      ? assignment.project.name
+      : name ?? assignment.project.name;
+});
+
 /// Attachments whose workspace is already visible on a newer connection.
 /// The window list and waiting queue must share the owner. A configured
 /// default cannot tell us which workspace is actually open.
