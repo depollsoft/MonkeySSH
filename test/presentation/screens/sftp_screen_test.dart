@@ -1907,33 +1907,43 @@ void main() {
       await tester.pump(const Duration(seconds: 30));
     });
 
-    testWidgets('Refresh tells that the connection is gone', (tester) async {
-      final sshClient = ClosableMockSshClient();
-      final server = OneByOneSftpServer();
-      when(sshClient.sftp).thenAnswer((_) async => server.client);
-      final session = _sftpSession(sshClient);
-      addTearDown(session.close);
-      final active = _ReconnectingSessions(session);
-      await tester.pumpWidget(
-        _buildSftpTestApp(
-          session: session,
-          active: active,
-          child: const SftpScreen(hostId: 1, connectionId: 7),
-        ),
-      );
-      await tester.pumpAndSettle();
+    for (final closes in [true, false]) {
+      testWidgets('Refresh tells that the connection is gone, its client '
+          '${closes ? 'closed' : 'given up'}', (tester) async {
+        final sshClient = ClosableMockSshClient();
+        final server = OneByOneSftpServer();
+        when(sshClient.sftp).thenAnswer((_) async => server.client);
+        final session = _sftpSession(sshClient);
+        addTearDown(session.close);
+        final active = _ReconnectingSessions(session);
+        await tester.pumpWidget(
+          _buildSftpTestApp(
+            session: session,
+            active: active,
+            child: const SftpScreen(hostId: 1, connectionId: 7),
+          ),
+        );
+        await tester.pumpAndSettle();
 
-      active.lost = true;
-      server.client.close().ignore();
-      await tester.tap(findTooltip('Refresh'));
-      await tester.pumpAndSettle();
-      expect(
-        find.text('Failed to list this directory. Try another folder.'),
-        findsOneWidget,
-      );
-      expect(find.text('Retry'), findsOneWidget);
-      await tester.pumpWidget(const SizedBox.shrink());
-    });
+        active.lost = true;
+        if (closes) {
+          server.client.close().ignore();
+        } else {
+          session.discardSftpClient(server.client);
+        }
+        final before = server.requests;
+        await tester.tap(findTooltip('Refresh'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Failed to list this directory. Try another folder.'),
+          findsOneWidget,
+        );
+        expect(find.text('Retry'), findsOneWidget);
+        expect(server.requests, before);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 30));
+      });
+    }
 
     testWidgets('New folder does nothing once Files is left', (tester) async {
       final sshClient = ClosableMockSshClient();
@@ -1994,6 +2004,41 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 30));
       expect(servers.last.client.isClosed, isTrue);
+    });
+
+    testWidgets('New folder does not use a new client that others gave up', (
+      tester,
+    ) async {
+      final sshClient = ClosableMockSshClient();
+      final servers = <OneByOneSftpServer>[];
+      when(sshClient.sftp).thenAnswer((_) async {
+        final server = OneByOneSftpServer();
+        if (servers.isNotEmpty) server.hang();
+        servers.add(server);
+        return server.client;
+      });
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      servers.single.client.close().ignore();
+      await _createFolder(tester);
+      await tester.pump(const Duration(seconds: 3));
+      session.discardSftpClient(servers.last.client);
+      servers.last.resume();
+      await tester.pumpAndSettle();
+      expect(find.text(_couldNotCreateFolder), findsOneWidget);
+      expect(servers.last.client.isClosed, isFalse);
+      // Only its handshake.
+      expect(servers.last.requests, 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 30));
     });
 
     testWidgets('a home folder that is never found is not waited for', (

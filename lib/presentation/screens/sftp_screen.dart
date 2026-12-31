@@ -714,9 +714,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       session.discardSftpClient(opened, timedOut: true);
       rethrow;
     }
-    if (!mounted || !identical(_session, session)) {
+    if (!mounted || opened.isGivenUp || !identical(_session, session)) {
       // ignore: only_throw_errors
-      throw SSHStateError('Files was closed or lost its session');
+      throw SSHStateError('Files was closed or lost its connection');
     }
     return _sftp = opened;
   }
@@ -867,7 +867,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required bool showRefreshProgress,
   }) async {
     final sftp = _sftp;
-    // Without a session there is nothing to reopen, which the listing reports.
     if (sftp == null ||
         (allowReconnect && sftp.isGivenUp && _session != null)) {
       return _reconnectSftpAndLoadDirectory(
@@ -893,6 +892,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     });
 
     try {
+      // Nothing better can be opened, as the session is gone or this is a
+      // second try.
+      // ignore: only_throw_errors
+      if (sftp.isGivenUp) throw SftpAbortError('SFTP client was given up');
       final items = await listSftpDirectoryWithProgressTimeout(
         sftp,
         path,

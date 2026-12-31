@@ -127,6 +127,9 @@ class TerminalPathVerifier {
   SshSession? _terminalPathVerificationSession;
   Future<SftpClient?>? _terminalPathVerificationSftpFuture;
   SftpClient? _terminalPathVerificationSftp;
+
+  /// Whether others had given up the client that the last batch failed on.
+  bool _othersGaveUpSftp = false;
   String? _terminalPathVerificationHomeDirectory;
   DateTime? _terminalPathVerificationBackoffUntil;
   final Map<String, String> _pendingTerminalPathVerifications = {};
@@ -360,6 +363,7 @@ class TerminalPathVerifier {
         'errorType': error.runtimeType.toString(),
       },
     );
+    _othersGaveUpSftp = sftp.isGivenUp;
     session?.discardSftpClient(sftp, timedOut: error is TimeoutException);
     _forgetSftp();
   }
@@ -646,6 +650,7 @@ class TerminalPathVerifier {
         mounted &&
         scope == _currentTerminalPathCacheScope() &&
         identical(session, _activeSession());
+    _othersGaveUpSftp = false;
     try {
       final sftp = await _resolveTerminalPathVerificationSftp(
         session,
@@ -755,8 +760,9 @@ class TerminalPathVerifier {
       // idle. New output, or the refresh that shows results of this batch, can
       // enqueue these paths again, respecting channel backoff. A retry without
       // a new result causes no refresh, so it is the last one. Failures must
-      // not be cached as nonexistent paths.
-      _pendingTerminalPathVerifications.clear();
+      // not be cached as nonexistent paths. The batch sent nothing more once
+      // others had given the client up, so the rest gets its one try later.
+      if (!_othersGaveUpSftp) _pendingTerminalPathVerifications.clear();
       if (_isTerminalPathVerificationBackedOff()) {
         return null;
       }
