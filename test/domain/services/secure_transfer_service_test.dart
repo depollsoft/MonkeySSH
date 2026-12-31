@@ -558,6 +558,42 @@ void main() {
         expect(await legacyKeyKept(), isFalse);
       });
 
+      test('only a full backup restores connect on launch', () async {
+        final id = await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'alpha',
+                hostname: 'alpha.example.com',
+                username: 'demo',
+                connectOnLaunch: const Value(true),
+              ),
+            );
+        final single = await transferService.decryptPayload(
+          encodedPayload: await transferService.createHostPayload(
+            host: (await hostRepository.getById(id))!,
+            transferPassphrase: 'launch-pass',
+          ),
+          transferPassphrase: 'launch-pass',
+        );
+        final imported = await transferService.importHostPayload(single);
+        expect(imported.connectOnLaunch, isFalse);
+        await hostRepository.delete(imported.id);
+
+        final full = await transferService.decryptPayload(
+          encodedPayload: await transferService.createFullMigrationPayload(
+            transferPassphrase: 'launch-pass',
+          ),
+          transferPassphrase: 'launch-pass',
+        );
+        await transferService.importFullMigrationPayload(
+          payload: full,
+          mode: MigrationImportMode.replace,
+        );
+        final restored = await db.select(db.hosts).getSingle();
+        expect(restored.connectOnLaunch, isTrue);
+      });
+
       test('round-trips per-host agent handoff and orchestrator across host '
           'and full migration transfers', () async {
         final alphaId = await db

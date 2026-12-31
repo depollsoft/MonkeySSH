@@ -5,12 +5,17 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/tmux_state.dart';
+import '../../domain/models/window_linked_artifact.dart';
 import '../../domain/services/monkeymux_window_layout.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
+import 'linked_artifact_icon.dart';
 import 'terminal_overlay_focus.dart';
 
 /// Context-menu actions available on a MonkeyMux window row.
 enum MuxWindowContextAction {
+  /// Open the linked artifacts sheet for this window without switching to it.
+  linkedArtifacts,
+
   /// Pin an unpinned window to the top, or unpin a pinned window.
   togglePin,
 
@@ -43,6 +48,8 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
   required BuildContext context,
   required bool isPinned,
   Offset? globalPosition,
+  int linkedArtifactCount = 0,
+  WindowLinkedArtifact? primaryLinkedArtifact,
   bool showPin = true,
   bool showArrange = true,
   bool showOpenInNativeChat = false,
@@ -51,6 +58,7 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
   bool showDropToTerminal = false,
   bool canDropToTerminal = false,
   String? dropToTerminalDisabledReason,
+  bool showClose = true,
 }) {
   final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
   final box = context.findRenderObject() as RenderBox?;
@@ -72,6 +80,7 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
     _ => kMinInteractiveDimension,
   };
   final pinLabel = isPinned ? 'Unpin' : 'Pin to top';
+  final hasArtifactAction = linkedArtifactCount > 0;
   final hasBridgeAction = showOpenInNativeChat || showDropToTerminal;
   final hasLayoutAction = showPin || showArrange;
 
@@ -131,6 +140,32 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
     position: position,
     requestFocus: terminalOverlayRouteRequestFocus(context),
     items: [
+      if (hasArtifactAction)
+        PopupMenuItem<MuxWindowContextAction>(
+          key: const ValueKey('mux-window-menu-linked-artifacts'),
+          value: MuxWindowContextAction.linkedArtifacts,
+          height: itemHeight,
+          child: Row(
+            children: [
+              LinkedArtifactIcon(
+                artifact: primaryLinkedArtifact,
+                genericLink: primaryLinkedArtifact == null,
+                size: 16,
+                color: mutedColor,
+              ),
+              const SizedBox(width: 10),
+              Flexible(
+                child: Text(
+                  'Linked artifacts ($linkedArtifactCount)',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+      if (hasArtifactAction && (hasBridgeAction || hasLayoutAction))
+        const PopupMenuDivider(height: 8),
       if (showOpenInNativeChat)
         PopupMenuItem<MuxWindowContextAction>(
           key: const ValueKey('mux-window-menu-open-native-chat'),
@@ -188,19 +223,22 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
             ],
           ),
         ),
-      if (hasBridgeAction || hasLayoutAction) const PopupMenuDivider(height: 8),
-      PopupMenuItem<MuxWindowContextAction>(
-        key: const ValueKey('mux-window-menu-close'),
-        value: MuxWindowContextAction.close,
-        height: itemHeight,
-        child: Row(
-          children: [
-            Icon(Icons.close, size: 16, color: colorScheme.error),
-            const SizedBox(width: 10),
-            Text('Close window', style: TextStyle(color: colorScheme.error)),
-          ],
+      if (showClose &&
+          (hasArtifactAction || hasBridgeAction || hasLayoutAction))
+        const PopupMenuDivider(height: 8),
+      if (showClose)
+        PopupMenuItem<MuxWindowContextAction>(
+          key: const ValueKey('mux-window-menu-close'),
+          value: MuxWindowContextAction.close,
+          height: itemHeight,
+          child: Row(
+            children: [
+              Icon(Icons.close, size: 16, color: colorScheme.error),
+              const SizedBox(width: 10),
+              Text('Close window', style: TextStyle(color: colorScheme.error)),
+            ],
+          ),
         ),
-      ),
     ],
   );
 }

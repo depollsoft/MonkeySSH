@@ -600,6 +600,19 @@ final class AcpPendingRequestRegistry {
     return pending;
   }
 
+  /// Ties what waits to [connection], and returns what was not yet.
+  List<AcpPendingClientRequest> _rebind(AcpJsonRpcConnection connection) {
+    final rebound = <AcpPendingClientRequest>[];
+    for (final pending in _requests.values) {
+      if (pending.request.isAnswered) continue;
+      final request = connection.adoptInboundRequest(pending.request);
+      if (request == null) continue;
+      pending.request = request;
+      rebound.add(pending);
+    }
+    return rebound;
+  }
+
   /// The pending request whose [AcpPendingClientRequest.decisionKey] is
   /// [decisionKey], or `null` once it was answered, withdrawn, or followed by
   /// a later request under the same ID.
@@ -845,6 +858,96 @@ final class AcpClientCapabilityService {
     if (_sessionPermissionPolicies[sessionId] == policy) return;
     _sessionPermissionPolicies[sessionId] = policy;
     _sessionPolicyRevisions[sessionId] = ++_stateRevision;
+    if (policy == AcpPermissionPolicy.readOnly) {
+      _enforceReadOnlyOnPendingRequests();
+    }
+  }
+
+  AcpPermissionPolicy _effectivePermissionPolicyForRequest(
+    AcpPermissionRequest permission,
+  ) {
+    final rawMetaPolicy = AcpJson.object(
+      permission.meta['monkeyssh'],
+    )?['permissionPolicy'];
+    final requestPolicyOverride = switch (rawMetaPolicy) {
+      'readOnly' => AcpPermissionPolicy.readOnly,
+      'ask' => AcpPermissionPolicy.ask,
+      _ => null,
+    };
+    final sessionPolicy = permissionPolicyForSession(permission.sessionId);
+    if (requestPolicyOverride != null &&
+        requestPolicyOverride.index < sessionPolicy.index) {
+      return requestPolicyOverride;
+    }
+    return sessionPolicy;
+  }
+
+  Future<void> _respondReadOnlyDeniedPermission(
+    AcpPendingPermission pending,
+    AcpPermissionOption? option,
+  ) async {
+    try {
+      if (option != null) {
+        await pending.select(option.id);
+      } else {
+        await pending.cancel();
+      }
+    } on Object {
+      // A closed or replaced response channel cannot carry the answer.
+    }
+  }
+
+  void _enforceReadOnlyOnPendingRequests() {
+    for (final pending in registry.requests) {
+      switch (pending) {
+        case AcpPendingFileWrite():
+          if (permissionPolicyForSession(pending.sessionId) !=
+              AcpPermissionPolicy.readOnly) {
+            continue;
+          }
+          // Writes already inside `approveWrite` recheck the policy after
+          // path validation and respond with the same error. It is too late
+          // for one that was started.
+          if (pending.isStarted || _approvingWrites.contains(pending)) continue;
+          registry.remove(pending.id);
+          unawaited(
+            _respondWriteFailure(
+              pending,
+              'File writes are disabled in read-only mode',
+            ),
+          );
+        case AcpPendingPermission():
+          if (_effectivePermissionPolicyForRequest(pending.permission) !=
+              AcpPermissionPolicy.readOnly) {
+            continue;
+          }
+          final decision =
+              AcpPermissionPolicyEvaluator.evaluateReadOnlyPermissionRequest(
+                request: pending.permission,
+                tracked: _toolCallPathTracker.lookup(
+                  pending.sessionId,
+                  pending.permission.toolCall.toolCallId,
+                ),
+              );
+          if (!decision.autoDeny) continue;
+          registry.remove(pending.id);
+          _diagnostics.info(
+            'acp.capability',
+            'permission_auto_denied',
+            fields: {
+              'policy': AcpPermissionPolicy.readOnly.name,
+              'outcome': decision.selectedOption != null
+                  ? 'selected'
+                  : 'cancelled',
+            },
+          );
+          unawaited(
+            _respondReadOnlyDeniedPermission(pending, decision.selectedOption),
+          );
+        case AcpPendingElicitation():
+          break;
+      }
+    }
   }
 
   /// Overrides Ask/YOLO behavior for one ACP session sharing this bridge.
@@ -865,19 +968,29 @@ final class AcpClientCapabilityService {
   /// its place. Set by whoever attaches this service.
   bool Function(String sessionId) hasChatFor = (_) => true;
 
+  /// Optional live fallback policy for a session with no explicit per-session
+  /// override on a non-shared bridge, so policy toggles on the parent session
+  /// apply immediately even to subagents that ask before being admitted.
+  AcpPermissionPolicy? Function(String sessionId)? fallbackPermissionPolicy;
+
   /// Active permission policy for [sessionId].
   ///
-  /// A session with no policy of its own gets [permissionPolicy], except on a
-  /// bridge other devices share. There this device asks about every session
-  /// that no chat it has open shows. Such a session may be open on another
-  /// device, where it answers to the choice made on that device. That covers
-  /// a session this device never set up, and one whose chat it detached while
-  /// another of its chats keeps the connection, which keeps its policy for
-  /// when it reattaches. The device shows no request for such a session,
-  /// which leaves the answer to a device that does.
+  /// A session with no policy of its own gets [fallbackPermissionPolicy] or
+  /// [permissionPolicy], except on a bridge other devices share. There this
+  /// device asks about every session that no chat it has open shows. Such a
+  /// session may be open on another device, where it answers to the choice
+  /// made on that device. That covers a session this device never set up, and
+  /// one whose chat it detached while another of its chats keeps the
+  /// connection, which keeps its policy for when it reattaches. The device
+  /// shows no request for such a session, which leaves the answer to a device
+  /// that does.
   AcpPermissionPolicy permissionPolicyForSession(String sessionId) {
     final own = _sessionPermissionPolicies[sessionId];
-    if (!sharesBridge()) return own ?? permissionPolicy;
+    if (!sharesBridge()) {
+      return own ??
+          fallbackPermissionPolicy?.call(sessionId) ??
+          permissionPolicy;
+    }
     return own != null && hasChatFor(sessionId) ? own : AcpPermissionPolicy.ask;
   }
 
@@ -1076,7 +1189,8 @@ final class AcpClientCapabilityService {
   /// Starts routing server requests from [client].
   ///
   /// Detaching only cancels the stream subscription. It deliberately keeps
-  /// [registry] and terminals alive for bridge replay after reconnect.
+  /// [registry] and terminals alive for bridge replay after reconnect. See
+  /// [takeOverWaitingRequests] for what the bridge does not replay.
   void attach(AcpClient client) {
     if (_closed) throw StateError('ACP capability service is closed');
     _attachedClient = client;
@@ -1096,6 +1210,22 @@ final class AcpClientCapabilityService {
     );
     _updatesSubscription = client.updates.listen(_onSessionUpdate);
     _subscription = client.serverRequests.listen(_handle);
+  }
+
+  /// Answers what still waits in [registry] through the attached client.
+  ///
+  /// A bridge that goes on where an earlier connection ended does not send a
+  /// request again that it had delivered, though it still waits for the
+  /// answer. Call this once the bridge has replayed what was missed: requests
+  /// that were settled meanwhile are gone from the registry then, and those
+  /// it did send again have their new channel already.
+  void takeOverWaitingRequests() {
+    final client = _attachedClient;
+    if (client == null) return;
+    registry
+        ._rebind(client.connection)
+        .whereType<AcpPendingElicitation>()
+        .forEach(_cancelIfUnpresented);
   }
 
   /// Attaches to [client] and initializes it with exactly these capabilities,
@@ -1126,7 +1256,7 @@ final class AcpClientCapabilityService {
     await _updatesSubscription?.cancel();
     _updatesSubscription = null;
     // A retained request-scoped elicitation restarts its no-viewer deadline
-    // when the bridge replays it after reconnect.
+    // when the next connection takes it over or the bridge replays it.
     for (final timer in _unpresentedElicitationTimers.values) {
       timer.cancel();
     }
@@ -1217,10 +1347,20 @@ final class AcpClientCapabilityService {
     if (pending is! AcpPendingFileWrite || fileSystem == null) {
       throw StateError('No pending file write for request');
     }
+    // Nothing could tell the agent that the file was written.
+    if (pending.request.isStranded) throw const AcpConnectionClosedException();
     if (!_approvingWrites.add(pending)) {
       throw StateError('Write approval already in progress');
     }
     try {
+      // Only the answer is missing, whatever has become of the path since.
+      if (pending.isStarted) return await pending.report(limits.fileTimeout);
+      if (permissionPolicyForSession(pending.sessionId) ==
+          AcpPermissionPolicy.readOnly) {
+        throw const AcpClientCapabilityException(
+          'File writes are disabled in read-only mode',
+        );
+      }
       final path = await _validatedPath(
         pending.path,
         sessionId: pending.sessionId,
@@ -1232,10 +1372,19 @@ final class AcpClientCapabilityService {
           !identical(registry._requests[requestId], pending)) {
         throw const AcpClientCapabilityException('Request was cancelled');
       }
+      if (permissionPolicyForSession(pending.sessionId) ==
+          AcpPermissionPolicy.readOnly) {
+        throw const AcpClientCapabilityException(
+          'File writes are disabled in read-only mode',
+        );
+      }
       if (path != pending.path) {
         throw const AcpClientCapabilityException('Write target changed');
       }
-      await pending.approve(() => _writeFile(path, pending.content));
+      await pending.approve(
+        () => _writeFile(path, pending.content),
+        timeout: limits.fileTimeout,
+      );
     } on TimeoutException {
       await _respondWriteFailure(pending, 'Remote operation timed out');
       rethrow;
@@ -1253,21 +1402,23 @@ final class AcpClientCapabilityService {
     } finally {
       _approvingWrites.remove(pending);
       if (identical(registry._requests[requestId], pending)) {
-        registry.remove(requestId);
+        _forgetAnswered(pending);
       }
     }
   }
 
-  /// Rejects an unapproved file write.
+  /// Rejects a file write that was not started.
   Future<void> rejectWrite(String requestId) async {
     final pending = registry._requests[requestId];
     if (pending is! AcpPendingFileWrite) {
       throw StateError('No pending file write for request');
     }
+    // Too late: the agent hears what came of it.
+    if (pending.isStarted) return approveWrite(requestId);
     try {
       await pending.reject();
     } finally {
-      registry.remove(requestId);
+      _forgetAnswered(pending);
     }
   }
 
@@ -1277,12 +1428,42 @@ final class AcpClientCapabilityService {
     if (pending is! AcpPendingPermission) {
       throw StateError('No pending permission for request');
     }
+    final chosen = pending.permission.options
+        .where((option) => option.id == optionId)
+        .firstOrNull;
+    if (chosen != null &&
+        (chosen.kind == AcpPermissionOptionKind.allowOnce ||
+            chosen.kind == AcpPermissionOptionKind.allowAlways) &&
+        _effectivePermissionPolicyForRequest(pending.permission) ==
+            AcpPermissionPolicy.readOnly) {
+      final decision =
+          AcpPermissionPolicyEvaluator.evaluateReadOnlyPermissionRequest(
+            request: pending.permission,
+            tracked: _toolCallPathTracker.lookup(
+              pending.sessionId,
+              pending.permission.toolCall.toolCallId,
+            ),
+          );
+      if (decision.autoDeny) {
+        try {
+          await _respondReadOnlyDeniedPermission(
+            pending,
+            decision.selectedOption,
+          );
+        } finally {
+          registry.remove(requestId);
+        }
+        throw const AcpClientCapabilityException(
+          'Allowing non-read operations is disabled in read-only mode',
+        );
+      }
+    }
     // Validation is synchronous. Keep an unanswered request if it fails.
     final response = pending.select(optionId);
     try {
       await response;
     } finally {
-      registry.remove(requestId);
+      _forgetAnswered(pending);
     }
   }
 
@@ -1295,7 +1476,7 @@ final class AcpClientCapabilityService {
     try {
       await pending.cancel();
     } finally {
-      registry.remove(requestId);
+      _forgetAnswered(pending);
     }
   }
 
@@ -1341,7 +1522,7 @@ final class AcpClientCapabilityService {
       if (awaiting != null) registry.completeAwaiting(awaiting.elicitationId);
       rethrow;
     } finally {
-      _forgetPending(requestId);
+      _forgetAnswered(pending);
     }
     _logElicitationResolved(elicitation, 'accept');
   }
@@ -1352,7 +1533,7 @@ final class AcpClientCapabilityService {
     try {
       await pending.decline();
     } finally {
-      _forgetPending(requestId);
+      _forgetAnswered(pending);
     }
     _logElicitationResolved(pending.elicitation, 'decline');
   }
@@ -1363,7 +1544,7 @@ final class AcpClientCapabilityService {
     try {
       await pending.cancel();
     } finally {
-      _forgetPending(requestId);
+      _forgetAnswered(pending);
     }
     _logElicitationResolved(pending.elicitation, 'cancel');
   }
@@ -1382,6 +1563,14 @@ final class AcpClientCapabilityService {
       throw StateError('No pending elicitation for request');
     }
     return pending;
+  }
+
+  /// Forgets [pending] once it has been answered.
+  ///
+  /// It stays when the connection had closed before the answer: the bridge
+  /// still waits for one, and the next connection can carry it.
+  void _forgetAnswered(AcpPendingClientRequest pending) {
+    if (pending.request.isAnswered) _forgetPending(pending.id);
   }
 
   void _forgetPending(String requestId) {
@@ -1554,12 +1743,7 @@ final class AcpClientCapabilityService {
     final sessionId = permission.sessionId;
     final toolCallId = permission.toolCall.toolCallId;
     final isPosix = _isPosixForSession(sessionId);
-    final requestRequiresApproval =
-        AcpJson.object(permission.meta['monkeyssh'])?['permissionPolicy'] ==
-        'ask';
-    final policy = requestRequiresApproval
-        ? AcpPermissionPolicy.ask
-        : permissionPolicyForSession(sessionId);
+    final policy = _effectivePermissionPolicyForRequest(permission);
     final policyRevision = _sessionPolicyRevisions[sessionId] ?? 0;
     final rootSessionId = _rootSessionIds[sessionId];
     final sessionRootsRevision = _sessionRootRevisions[sessionId] ?? 0;
@@ -1585,10 +1769,12 @@ final class AcpClientCapabilityService {
         );
     _ensureRequestActive(request);
     final currentRootSessionId = _rootSessionIds[sessionId];
+    final latestEffectivePolicy = _effectivePermissionPolicyForRequest(
+      permission,
+    );
     final stateChanged =
         // Its chat may have been detached while the paths were checked.
-        (!requestRequiresApproval &&
-            permissionPolicyForSession(sessionId) != policy) ||
+        latestEffectivePolicy != policy ||
         (_sessionPolicyRevisions[sessionId] ?? 0) != policyRevision ||
         (_sessionRootRevisions[sessionId] ?? 0) != sessionRootsRevision ||
         currentRootSessionId != rootSessionId ||
@@ -1597,7 +1783,30 @@ final class AcpClientCapabilityService {
                 parentRootsRevision) ||
         _toolCallPathTracker.revisionFor(sessionId, toolCallId) !=
             toolCallRevision;
-    if (!stateChanged &&
+    if (latestEffectivePolicy == AcpPermissionPolicy.readOnly) {
+      final latestDecision =
+          AcpPermissionPolicyEvaluator.evaluateReadOnlyPermissionRequest(
+            request: permission,
+            tracked: _toolCallPathTracker.lookup(sessionId, toolCallId),
+          );
+      if (latestDecision.autoDeny) {
+        final option = latestDecision.selectedOption;
+        await request.respond(<String, Object?>{
+          'outcome': option != null
+              ? AcpSelectedPermissionOutcome(option.id).toJson()
+              : const AcpCancelledPermissionOutcome().toJson(),
+        });
+        _diagnostics.info(
+          'acp.capability',
+          'permission_auto_denied',
+          fields: {
+            'policy': latestEffectivePolicy.name,
+            'outcome': option != null ? 'selected' : 'cancelled',
+          },
+        );
+        return;
+      }
+    } else if (!stateChanged &&
         decision.autoApprove &&
         decision.selectedOption != null) {
       final option = decision.selectedOption!;
@@ -1825,8 +2034,13 @@ final class AcpClientCapabilityService {
       );
     }
     final policy = permissionPolicyForSession(sessionId);
+    if (policy == AcpPermissionPolicy.readOnly) {
+      throw const AcpClientCapabilityException(
+        'File writes are disabled in read-only mode',
+      );
+    }
     if (AcpPermissionPolicyEvaluator.shouldAutoApproveValidatedWrite(policy)) {
-      await _writeFile(path, content);
+      await _writeFile(path, content).timeout(limits.fileTimeout);
       _ensureRequestActive(request);
       await request.respond();
       _diagnostics.info(
@@ -1863,7 +2077,7 @@ final class AcpClientCapabilityService {
         'Write exceeds the configured limit',
       );
     }
-    await fileSystem!.write(path, bytes).timeout(limits.fileTimeout);
+    await fileSystem!.write(path, bytes);
   }
 
   Future<void> _createTerminal(AcpJsonRpcServerRequest request) async {
@@ -1875,6 +2089,11 @@ final class AcpClientCapabilityService {
     }
     final params = _objectParams(request);
     final sessionId = _requiredSessionId(params);
+    if (permissionPolicyForSession(sessionId) == AcpPermissionPolicy.readOnly) {
+      throw const AcpClientCapabilityException(
+        'Terminal commands are disabled in read-only mode',
+      );
+    }
     final command = _requiredString(params, 'command');
     final arguments = _stringList(params['args'], 'args');
     final environment = _environment(params['env']);
@@ -1931,6 +2150,11 @@ final class AcpClientCapabilityService {
       );
     }
     _ensureRequestActive(request);
+    if (permissionPolicyForSession(sessionId) == AcpPermissionPolicy.readOnly) {
+      throw const AcpClientCapabilityException(
+        'Terminal commands are disabled in read-only mode',
+      );
+    }
     if (_terminals.length + _terminalReservations >= limits.maxTerminals) {
       throw const AcpLimitExceededException('Too many active terminals');
     }
@@ -1944,6 +2168,12 @@ final class AcpClientCapabilityService {
     if (!_activeRequests.containsKey(request) || request.isCancelled) {
       unawaited(process.kill());
       _ensureRequestActive(request);
+    }
+    if (permissionPolicyForSession(sessionId) == AcpPermissionPolicy.readOnly) {
+      unawaited(process.kill());
+      throw const AcpClientCapabilityException(
+        'Terminal commands are disabled in read-only mode',
+      );
     }
     final id = '$_terminalIdPrefix-${++_nextTerminalId}';
     final display = _terminalDisplayNotifier(sessionId, id)

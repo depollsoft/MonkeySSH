@@ -158,6 +158,10 @@ class Hosts extends Table {
   /// to agents running in its sessions.
   BoolColumn get agentOrchestrator =>
       boolean().withDefault(const Constant(false))();
+
+  /// Whether the app connects to this host by itself when it opens.
+  BoolColumn get connectOnLaunch =>
+      boolean().withDefault(const Constant(false))();
 }
 
 /// SSH Keys table - stores SSH key pairs.
@@ -391,7 +395,7 @@ class AppDatabase extends _$AppDatabase {
   final AppleDatabaseFilePolicyApplier _appleDatabaseFilePolicyApplier;
 
   @override
-  int get schemaVersion => 14;
+  int get schemaVersion => 15;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -507,6 +511,12 @@ class AppDatabase extends _$AppDatabase {
         final columns = await _readColumnNames('hosts');
         if (!columns.contains(hosts.projectDirectories.$name)) {
           await m.addColumn(hosts, hosts.projectDirectories);
+        }
+      }
+      if (from < 15) {
+        final columns = await _readColumnNames('hosts');
+        if (!columns.contains(hosts.connectOnLaunch.$name)) {
+          await m.addColumn(hosts, hosts.connectOnLaunch);
         }
       }
     },

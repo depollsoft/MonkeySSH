@@ -238,6 +238,10 @@ void registerDomainServicesSettingsServiceTests() {
         expect(SettingKeys.cursorStyle, 'cursor_style');
         expect(SettingKeys.bellSound, 'bell_sound');
         expect(SettingKeys.shellCompletions, 'shell_completions');
+        expect(
+          SettingKeys.showLinkedArtifactPills,
+          'show_linked_artifact_pills',
+        );
         expect(SettingKeys.autoLockTimeout, 'auto_lock_timeout');
       });
     });
@@ -396,6 +400,11 @@ void registerDomainServicesSettingsServiceTests() {
           true,
         ),
         (shellCompletionsNotifierProvider, SettingKeys.shellCompletions, true),
+        (
+          showLinkedArtifactPillsNotifierProvider,
+          SettingKeys.showLinkedArtifactPills,
+          true,
+        ),
         (sharedClipboardNotifierProvider, SettingKeys.sharedClipboard, false),
         (
           sharedClipboardLocalReadNotifierProvider,
@@ -432,6 +441,35 @@ void registerDomainServicesSettingsServiceTests() {
           }
         });
       }
+
+      test('name sets keep saved names and drop malformed ones', () async {
+        final settings = container.read(settingsServiceProvider);
+        const key = SettingKeys.homePinnedProjects;
+        final provider = homePinnedProjectsNotifierProvider;
+        await settings.setString(key, '["api", 3]');
+        container.invalidate(provider);
+        expect(container.read(provider), isEmpty);
+        // Toggled before the saved names have loaded.
+        await container.read(provider.notifier).toggle('web');
+        expect(container.read(provider), {'api', 'web'});
+        expect(await settings.getString(key), '["api","web"]');
+
+        await Future.wait([
+          for (final name in ['api', 'docs', 'web'])
+            container.read(provider.notifier).toggle(name),
+        ]);
+        expect(await settings.getString(key), '["docs"]');
+        expect(container.read(homeCollapsedProjectsNotifierProvider), isEmpty);
+
+        for (final malformed in ['{"api":1}', '[', '']) {
+          await settings.setString(key, malformed);
+          container.invalidate(provider);
+          expect(
+            await container.read(provider.notifier).initializedValue(),
+            isEmpty,
+          );
+        }
+      });
 
       group('confirmMuxWindowCloseNotifierProvider', () {
         for (final (provider, key) in [

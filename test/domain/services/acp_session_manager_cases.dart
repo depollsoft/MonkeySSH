@@ -5070,6 +5070,18 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
 
         await capableManager.detachSession(key);
+        await expectLater(
+          capableManager.approveWrite(
+            key,
+            capableManager.state
+                .byKeyValue(key.value)!
+                .pendingWrites
+                .single
+                .requestKey,
+          ),
+          throwsA(isA<AcpConnectionClosedException>()),
+        );
+        expect(fileSystem.writes, isEmpty);
         await capableManager.reconnectSession(
           hostId: key.hostId,
           providerId: key.providerId,
@@ -5084,6 +5096,126 @@ void registerDomainServicesAcpSessionManagerTests() {
             .pendingWrites;
         expect(pendingWrites, hasLength(1));
         expect(pendingWrites.single.path, '/repo/new.txt');
+
+        await capableManager.approveWrite(key, pendingWrites.single.requestKey);
+        expect(fileSystem.writes, {'/repo/new.txt': 'pending content'});
+        expect(
+          capableConnector.servers[key.bridgeId]!.permissionResponses,
+          hasLength(1),
+        );
+        expect(
+          capableManager.state.byKeyValue(key.value)!.pendingWrites,
+          isEmpty,
+        );
+      });
+
+      // A bridge goes on where the last connection ended. It does not send a
+      // request again that it had delivered; see writeClientReplay in
+      // acp_bridge.go.
+      group('a request from before the connection was lost', () {
+        late AcpSessionKey key;
+        late Object first;
+        late Object second;
+
+        _FakeAcpServer server() => connector.servers[key.bridgeId]!;
+        List<AcpPendingPermission> cards() =>
+            manager.state.byKeyValue(key.value)!.pendingPermissions;
+        Object? selected(String option) => {
+          'outcome': {'outcome': 'selected', 'optionId': option},
+        };
+
+        setUp(() async {
+          key = await startCopilot();
+          first = server().requestPermission(key.acpSessionId, 't1');
+          second = server().requestPermission(key.acpSessionId, 't2');
+          await _pump();
+          expect(cards(), hasLength(2));
+          await manager.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+        });
+
+        Future<void> reattach() async {
+          final result = await manager.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+          );
+          expect(result, isA<AcpSessionLaunchStarted>());
+          await _pump();
+        }
+
+        test('is answered through the next one', () async {
+          final [one, two] = cards();
+          await reattach();
+          expect(server().permissionResponses, isEmpty);
+          await manager.respondToPermission(key, two.requestKey, 'deny');
+          await manager.respondToPermission(key, one.requestKey, 'allow');
+          expect(server().permissionResponses, {
+            second: selected('deny'),
+            first: selected('allow'),
+          });
+          expect(cards(), isEmpty);
+        });
+
+        test('keeps its card when it is answered while the connection is '
+            'gone', () async {
+          final [one, two] = cards();
+          await expectLater(
+            manager.respondToPermission(key, one.requestKey, 'allow'),
+            throwsA(isA<AcpConnectionClosedException>()),
+          );
+          await expectLater(
+            manager.cancelPermission(key, two.requestKey),
+            throwsA(isA<AcpConnectionClosedException>()),
+          );
+          expect(cards().map((card) => card.requestKey), [
+            one.requestKey,
+            two.requestKey,
+          ]);
+          await reattach();
+          await manager.respondToPermission(key, one.requestKey, 'allow');
+          expect(server().permissionResponses, {first: selected('allow')});
+          expect(cards().single.requestKey, two.requestKey);
+        });
+
+        test('loses its card when another device answered it or the agent '
+            'took it back', () async {
+          final [one, two] = cards();
+          await reattach();
+          server()
+            ..pushNotification(kAcpPeerRequestResolvedMethod, {
+              'requestId': first,
+            })
+            ..pushNotification(acpCancelRequestMethod, {'requestId': second});
+          await _pump();
+          expect(cards(), isEmpty);
+          // The helper drops the answer to a request that was taken back.
+          expect(server().permissionResponses.keys, [second]);
+          for (final card in [one, two]) {
+            await expectLater(
+              manager.respondToPermission(key, card.requestKey, 'allow'),
+              throwsStateError,
+            );
+          }
+          expect(server().permissionResponses.keys, [second]);
+        });
+
+        test('keeps its one card when the bridge does send it again', () async {
+          final [one, two] = cards();
+          await reattach();
+          server()._pushPermission('$first', key.acpSessionId, 't1');
+          await _pump();
+          expect(cards().map((card) => card.requestKey), [
+            one.requestKey,
+            two.requestKey,
+          ]);
+          await manager.respondToPermission(key, one.requestKey, 'allow');
+          expect(server().permissionResponses, {first: selected('allow')});
+        });
       });
 
       test(

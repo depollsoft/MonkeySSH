@@ -131,7 +131,9 @@ class SftpClient {
     this.printTrace,
     SftpServerTraits? server,
     bool Function()? downloadsLeaveRoom,
-  })  : _server = server ?? SftpServerTraits(),
+    int initialRequestId = 0,
+  })  : _requestId = SftpRequestId(initial: initialRequestId),
+        _server = server ?? SftpServerTraits(),
         _downloadsLeaveRoom = downloadsLeaveRoom {
     _liveStates[this] = _terminalState;
     _handshake.future.ignore();
@@ -153,7 +155,7 @@ class SftpClient {
 
   final _terminalState = TerminalState();
 
-  final _requestId = SftpRequestId();
+  final SftpRequestId _requestId;
 
   final _clock = clock.stopwatch()..start();
 
@@ -162,7 +164,8 @@ class SftpClient {
   final _movedUpAt = <int, Duration>{};
 
   /// The order in which the unanswered requests were sent. It is not the order
-  /// of their IDs, as file data gets one before it waits for its turn.
+  /// of their IDs, as file data gets one before it waits for its turn, and IDs
+  /// wrap on long-lived connections.
   final _places = <int, int>{};
 
   var _sent = 0;

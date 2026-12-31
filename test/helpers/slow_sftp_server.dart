@@ -25,6 +25,7 @@ class SlowSftpServer {
     required int bytesPerSecond,
     this.delay = const Duration(milliseconds: 25),
     bool Function()? downloadsLeaveRoom,
+    int initialRequestId = 0,
   }) {
     _up = _SlowLink(bytesPerSecond);
     _down = _SlowLink(bytesPerSecond);
@@ -43,6 +44,7 @@ class SlowSftpServer {
     client = SftpClient(
       _channel.channel,
       downloadsLeaveRoom: downloadsLeaveRoom,
+      initialRequestId: initialRequestId,
     );
   }
 
