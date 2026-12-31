@@ -657,14 +657,10 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         return;
       }
       if (replace) {
-        if (!await service.switchHostForReplacement(
-          session,
-          targetHost,
-          key.id,
-        )) {
+        if (!await service.switchHostForReplacement(session, targetHost, key)) {
           _fail(
             stage,
-            'Host login settings changed. The previous key wasn’t removed.',
+            'The host or key changed. The previous key wasn’t removed.',
           );
           return;
         }

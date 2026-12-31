@@ -118,11 +118,15 @@ String buildAuthorizedKeyLine(String publicKey, {String? comment}) {
 const authorizedKeyInstallCommand = 'exec /bin/sh -s';
 
 // Linux flock and BSD lockf both lock the open file description. Use the
-// directory because a replacement changes the file's inode. Keep descriptor
-// 9 open through publication. Even SIGKILL releases it without a stale file.
+// same regular file across renames and leave it in place. Network filesystems
+// may require write access for exclusive locks. Descriptor 9 stays open
+// through publication, and the OS releases the lock even after SIGKILL.
 // Also embedded inside the manual command's single-quoted /bin/sh script.
 const _lockAuthorizedKeys =
-    r'exec 9<"$d"; '
+    r'lock="$d/.monkeyssh-authorized-keys.lock"; '
+    r'if [ -L "$lock" ]; then result write_failed; fi; '
+    r'if [ -e "$lock" ]; then [ -f "$lock" ] && [ -w "$lock" ] || result write_failed; fi; '
+    r'exec 9>>"$lock"; '
     'if command -v flock >/dev/null 2>&1; then flock -n 9; '
     'elif command -v lockf >/dev/null 2>&1; then lockf -s -t 0 9; '
     'else result no_lock; fi || result busy;';
@@ -681,11 +685,11 @@ class AuthorizedKeyInstallService {
   Future<bool> switchHostForReplacement(
     SshSession session,
     Host verified,
-    int keyId,
+    SshKey key,
   ) async {
     final saved = await _hostRepository.switchVerifiedLoginKey(
       verified,
-      keyId,
+      key,
       matchesSession: () => sessionMatchesSavedHost(session, verified),
     );
     if (saved) _logSwitch(verified.id, removePassword: false);

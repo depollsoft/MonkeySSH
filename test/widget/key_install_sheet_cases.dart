@@ -138,7 +138,9 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
 }
 
 class _CountingKeyService extends KeyService {
-  _CountingKeyService(super.keyRepository);
+  _CountingKeyService(this.keys) : super(keys);
+
+  final KeyRepository keys;
 
   int generated = 0;
   SshKeyType? generatedType;
@@ -158,7 +160,7 @@ class _CountingKeyService extends KeyService {
     }
     generated++;
     generatedType = keyType;
-    return SshKey(
+    final key = SshKey(
       id: 40 + generated,
       name: name,
       keyType: 'ssh-ed25519',
@@ -166,6 +168,8 @@ class _CountingKeyService extends KeyService {
       privateKey: 'PRIVATE',
       createdAt: DateTime(2026),
     );
+    await keys.insert(key.toCompanion(false));
+    return key;
   }
 }
 
@@ -641,6 +645,33 @@ void registerWidgetKeyInstallSheetTests() {
           );
         },
       );
+
+      testWidgets('deleting the verified key prevents remote removal', (
+        tester,
+      ) async {
+        var checks = 0;
+        service.sessionMatchesOverride = (_, _) async {
+          if (++checks == 2) {
+            await KeyRepository(
+              db,
+              SecretEncryptionService.forTesting(),
+            ).delete(9);
+          }
+          return true;
+        };
+        when(() => session.authenticatedPublicKey).thenReturn(_secondPublicKey);
+        await pumpAuthorizedKeySheet(tester);
+        await tapVisible(tester, replaceSwitch);
+        await tester.tap(find.text('Replace & Use Key'));
+        await tester.pumpAndSettle();
+        expect(service.replacementSteps, ['stage']);
+        expect(
+          find.textContaining('previous key wasn’t removed'),
+          findsOneWidget,
+        );
+        final saved = await tester.runAsync(() => hosts.getById(1));
+        expect(saved!.keyId, isNull);
+      });
 
       testWidgets('reports incomplete removal separately from login failure', (
         tester,

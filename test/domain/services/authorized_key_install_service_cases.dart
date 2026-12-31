@@ -270,9 +270,40 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
             ),
           );
           expect(result.stderr, isEmpty);
-          expect(file.parent.listSync(), hasLength(1));
+          expect(
+            file.parent.listSync().map((e) => e.path),
+            unorderedEquals([
+              file.path,
+              '${file.parent.path}/.monkeyssh-authorized-keys.lock',
+            ]),
+          );
           return parseAuthorizedKeyInstallOutput(result.stdout);
         }
+
+        test('the writer lock uses a writable file descriptor', () async {
+          file.writeAsStringSync('$_otherEd25519 old\n');
+          // Simulate a filesystem refusing exclusive locks on read-only fds.
+          final script =
+              '''
+flock() { printf probe >&9; }
+${buildAuthorizedKeyInstallScript(keyLine)}
+''';
+          final result = await _runAsLoginShell(
+            shells.first,
+            keyLine,
+            home: home,
+            script: script,
+          );
+          expect(
+            parseAuthorizedKeyInstallOutput(result.stdout),
+            AuthorizedKeyInstallOutcome.added,
+          );
+          final lock = File(
+            '${file.parent.path}/.monkeyssh-authorized-keys.lock',
+          );
+          expect(lock.readAsStringSync(), 'probe');
+          expect(lock.statSync().mode & 0x1ff, 0x180);
+        });
 
         test('an append cannot slip between comparison and rename', () async {
           file.writeAsStringSync('$_otherEd25519 old\n');
@@ -1072,7 +1103,11 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
             HostsCompanion(keyId: Value(chosen)),
           );
           expect(
-            await service.switchHostForReplacement(session, original, verified),
+            await service.switchHostForReplacement(
+              session,
+              original,
+              _key().copyWith(id: verified),
+            ),
             isFalse,
           );
           expect((await hosts.getById(hostId))!.keyId, chosen);

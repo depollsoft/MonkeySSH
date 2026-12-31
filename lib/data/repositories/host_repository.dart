@@ -492,10 +492,19 @@ class HostRepository {
   /// [matchesSession] must only consult local state, never contact the server.
   Future<bool> switchVerifiedLoginKey(
     Host verified,
-    int keyId, {
+    SshKey key, {
     required Future<bool> Function() matchesSession,
   }) => _db.transaction(() async {
     if (!await matchesSession()) return false;
+    // Verification used an in-memory key. It may have been deleted or
+    // replaced by sync before the host started referencing it.
+    final savedKey = _db.select(_db.sshKeys)
+      ..where(
+        (k) =>
+            k.id.equals(key.id) &
+            k.publicKey.equals(key.publicKey) &
+            k.privateKey.equals('').not(),
+      );
     final updated =
         await (_db.update(_db.hosts)..where(
               (h) =>
@@ -505,11 +514,12 @@ class HostRepository {
                   h.port.equals(verified.port) &
                   h.username.equals(verified.username) &
                   h.jumpHostId.equalsNullable(verified.jumpHostId) &
-                  h.keyId.equalsNullable(verified.keyId),
+                  h.keyId.equalsNullable(verified.keyId) &
+                  existsQuery(savedKey),
             ))
             .write(
               HostsCompanion(
-                keyId: Value(keyId),
+                keyId: Value(key.id),
                 updatedAt: Value(DateTime.now()),
               ),
             );
