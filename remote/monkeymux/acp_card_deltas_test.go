@@ -124,7 +124,7 @@ type cardTestStream struct {
 
 func (s *cardTestStream) text(words int) string {
 	vocabulary := []string{
-		"ok\n", "PASS ", "\t", "\r\n", `"quoted"`, `\back\slash`, "日本語", "🙂", "é", "\x1b[32m", "\u2028", "</a>&",
+		"ok\n", "PASS ", "\t", "\r\n", `"quoted"`, `C:\new\name\n`, "日本語", "🙂", "é", "\x1b[32m", "\u2028", "</a>&",
 		`"card":{"slot":0,"sequence":1}`, "build/output/file.ts\n", "0", "\u0000", "\ufeff", "\ufffd", "warning: ", "....",
 	}
 	var text strings.Builder
@@ -357,8 +357,9 @@ func TestAcpCardDeltasSendTheLinesThatChanged(t *testing.T) {
 // size of a packet would tell whether the two are alike.
 func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
 	t.Parallel()
-	secret := "token=" + strings.Repeat("s3cr3t", 20)
-	other := strings.Repeat("x", len(secret))
+	// Each has a backslash and an n in the middle, as a path can.
+	secret := "token=" + strings.Repeat("s3cr3t", 10) + `\n` + strings.Repeat("s3cr3t", 10)
+	other := strings.Repeat("x", 66) + `\n` + strings.Repeat("x", 60)
 	before, after := cardTestOutput(40), cardTestOutput(80)[len(cardTestOutput(40)):]
 	output := before + secret + "\n" + after
 	twice := func(text string) string {
@@ -369,6 +370,15 @@ func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
 	titled := func(text string) string {
 		title, _ := json.Marshal(strings.TrimSuffix(strings.TrimPrefix(text, before), after))
 		return strings.Replace(once(output), `"npm run build"`, string(title), 1)
+	}
+	cut := func(text string) string { return once(strings.TrimPrefix(text, before)) }
+	headed := func(length int) func(string) string {
+		return func(text string) string {
+			if rest, found := strings.CutPrefix(text, before); found {
+				text = "...\n\n" + rest[len(secret)-length:]
+			}
+			return once(text)
+		}
 	}
 	unfinished := func(text string) string { return once(strings.TrimSuffix(text, "\n"+after)) }
 	lines := strings.SplitAfter(before, "\n")
@@ -385,6 +395,21 @@ func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
 		"the end of a line and all after it, in new text": {twice, func(guess string) string {
 			return guess[len(guess)-20:] + "\n" + after + cardTestOutput(30)
 		}, false},
+		"the end of a line behind a heading": {headed(60), func(guess string) string {
+			return before + guess + "\n" + after
+		}, false},
+		"the end of a line that was behind a heading": {headed(60), func(guess string) string {
+			return lines[1] + guess[68:] + "\n" + after
+		}, false},
+		"the short end of a line behind a heading": {headed(20), func(guess string) string {
+			return before + guess + "\n" + after
+		}, false},
+		"the end of a line after a backslash and an n": {twice, func(guess string) string {
+			return `C:\n` + guess[68:] + "\n" + after
+		}, false},
+		"the start of a line up to a backslash and an n": {once, func(guess string) string {
+			return before + guess[:68] + other[68:] + "\n" + changed
+		}, false},
 		"the start of a line at the end": {twice, func(guess string) string {
 			return output[len(before):] + guess[:20]
 		}, false},
@@ -395,6 +420,15 @@ func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
 		"in a changed text":  {once, func(guess string) string { return "again\n" + guess + "\n" + output }, false},
 		"at another place among lines that kept theirs": {once, func(guess string) string {
 			return strings.Join(lines[:20], "") + guess + "\n" + strings.Join(lines[21:], "") + secret + "\n" + changed
+		}, false},
+		"once more after it": {once, func(guess string) string {
+			return before + secret + "\n" + guess + "\n" + changed
+		}, false},
+		"as the first line, and all after it": {once, func(guess string) string {
+			return guess + "\n" + after
+		}, false},
+		"where the first line was": {cut, func(guess string) string {
+			return lines[1] + guess + "\n" + changed
 		}, false},
 		"at its place, but as the first line": {once, func(guess string) string {
 			return guess + "\n" + changed

@@ -32,14 +32,12 @@ const (
 	// acpCardFieldBytes is the longest text compared as a whole: a title, an ID
 	// or a short command.
 	acpCardFieldBytes = 1024
-	// acpCardFirstLines is how many lines of a text are looked for in the last
-	// card, and acpCardSearches in how many places each.
+	// acpCardFirstLines is how many lines the beginning of a text can have, see
+	// acpCardFirstLine. After it, that many lines are looked for in the last
+	// card, each in up to acpCardSearches places.
 	acpCardFirstLines = 4
 	acpCardSearches   = 256
 )
-
-// acpCardNewline ends a line in a JSON string.
-var acpCardNewline = []byte(`\n`)
 
 // acpCardOf says which call an event is the card of.
 type acpCardOf struct {
@@ -165,7 +163,7 @@ func (l *acpCardLines) slotFor(card acpCardOf) int {
 // confirm a guess of a complete line that was printed exactly where the old one
 // would have been. That is accepted, because no card that repeats its text would
 // shrink without such lines. A size says nothing about a part of a line, from
-// which a guess could be built up piece by piece: the first line, which can be
+// which a guess could be built up piece by piece: the beginning, which can have
 // the rest of one, and an unfinished last line always go as text.
 func acpCardParts(base, line []byte) []any {
 	var parts []any
@@ -240,32 +238,32 @@ func acpCardString(line []byte, at int) (start, end int) {
 	return start, end
 }
 
-// acpCardKeptLines returns where the last complete lines of old start in now, if
-// that is at one of its first lines, and where they start and end in old.
-func acpCardKeptLines(old, now []byte) (at, from, to int) {
-	if to = bytes.LastIndex(old, acpCardNewline); to < 0 {
-		return 0, 0, 0
-	}
-	to += len(acpCardNewline)
-	for range acpCardFirstLines {
-		next := bytes.Index(now[at:], acpCardNewline)
-		at += next + len(acpCardNewline)
-		if next < 0 || at+acpCardMatchBytes > len(now) {
-			break
+// acpCardLineEnds returns 0 and where each complete line ends in the text of a
+// JSON string. A backslash that the text itself has is written as two, so an n
+// after it is no line break.
+func acpCardLineEnds(text []byte) []int {
+	ends := []int{0}
+	for at := 0; ; {
+		next := bytes.IndexByte(text[at:], '\\')
+		if next < 0 {
+			return ends
 		}
-		from = 0
-		for range acpCardSearches {
-			found := bytes.Index(old[from:to], now[at-len(acpCardNewline):at+acpCardMatchBytes])
-			if found < 0 {
-				break
-			}
-			from += found + len(acpCardNewline)
-			if bytes.HasPrefix(now[at:], old[from:to]) {
-				return at, from, to
-			}
+		at = min(at+next+2, len(text))
+		if text[at-1] == 'n' {
+			ends = append(ends, at)
 		}
 	}
-	return 0, 0, 0
+}
+
+// acpCardFirstLine returns the first line after the beginning of a long text,
+// from what acpCardLineEnds returns. The beginning can have the rest of a line
+// that the agent cut, behind a short heading such as "...".
+func acpCardFirstLine(ends []int) int {
+	line := 1
+	for line < min(len(ends)-1, acpCardFirstLines) && ends[line]-ends[line-1] < acpCardMatchBytes {
+		line++
+	}
+	return line
 }
 
 // acpCardSameLines reports the complete lines of now that it has from old: those
@@ -274,29 +272,37 @@ func acpCardKeptLines(old, now []byte) (at, from, to int) {
 // start, and from the first one of which that is true only from the end, counted
 // from there.
 func acpCardSameLines(old, now []byte, report func(at, from, bytes int)) {
-	if at, from, to := acpCardKeptLines(old, now); to > 0 {
-		report(at, from, to-from)
-		return
-	}
-	olds, nows := bytes.SplitAfter(old, acpCardNewline), bytes.SplitAfter(now, acpCardNewline)
-	at, from, next := 0, 0, 0 // olds[next] starts at from
-	same := func(line []byte, place int) bool {
-		return place > 0 && place >= next && place < len(olds) && bytes.Equal(line, olds[place])
-	}
-	for index, shift := 0, 0; index < len(nows)-1; index++ {
-		line, more := nows[index], len(olds)-len(nows)
-		if index > 0 {
-			if shift == 0 && !same(line, index) && same(line, index+more) {
-				shift = more
+	olds, nows := acpCardLineEnds(old), acpCardLineEnds(now)
+	next, first := acpCardFirstLine(olds), acpCardFirstLine(nows)
+	for line := first; line < min(len(nows), first+acpCardFirstLines); line++ {
+		rest, searches := now[nows[line]:], 0
+		for place := next; place < len(olds)-1 && searches < acpCardSearches; place++ {
+			kept := old[olds[place]:olds[len(olds)-1]]
+			if len(kept) < acpCardMatchBytes {
+				break
 			}
-			if place := index + shift; same(line, place) {
-				for ; next < place; next++ {
-					from += len(olds[next])
+			if bytes.HasPrefix(rest, kept[:acpCardMatchBytes]) {
+				searches++
+				if bytes.HasPrefix(rest, kept) {
+					report(nows[line], olds[place], len(kept))
+					return
 				}
-				report(at, from, len(line))
 			}
 		}
-		at += len(line)
+	}
+	more := len(olds) - len(nows)
+	for line, shift := first, 0; line < len(nows)-1; line++ {
+		text := now[nows[line]:nows[line+1]]
+		same := func(place int) bool {
+			return place >= next && place < len(olds)-1 && bytes.Equal(text, old[olds[place]:olds[place+1]])
+		}
+		if shift == 0 && !same(line) && same(line+more) {
+			shift = more
+		}
+		if place := line + shift; same(place) {
+			report(nows[line], olds[place], len(text))
+			next = place + 1
+		}
 	}
 }
 

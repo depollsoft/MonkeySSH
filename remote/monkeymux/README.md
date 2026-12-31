@@ -562,16 +562,20 @@ A client that cannot make the frame drops the connection and attaches again
 from the last sequence it has, without `card_deltas`.
 
 The bridge compares each text with the one at the same place in the last card
-of the same call, and takes over a short text whole and complete lines of a long
-one: those that are still there after more was added at the end or removed at
-the beginning, or those that kept their place. It does not look for new output
-in older output, because the size of a frame would then tell somebody who
-watches the connection whether a command printed something twice. What a size can
-still show is that a complete line was printed again exactly where the old one
-would have been, in a card of which at least half stayed the same. The bridge
-cannot tell that from a line that is still there, and without such lines a card
-that repeats its text would not shrink. A size never shows it for a part of a
-line, so nobody can guess a secret piece by piece.
+of the same call. It takes over a short text whole, and complete lines of a
+long one: those that are still there after more was added at the end or removed
+at the beginning, or those that kept their place. The first line of a long
+text, with a short heading in front of it, and an unfinished last line always
+go as text, because an agent that shortens a text can cut a line there.
+
+The bridge does not look for new output in older output, because the size of a
+frame would then tell somebody who watches the connection whether a command
+printed something twice. What a size can still show is that a complete line was
+printed again exactly where the old one would have been, in a card of which at
+least half stayed the same. The bridge cannot tell that from a line that is
+still there, and without such lines a card that repeats its text would not
+shrink. A size never shows it for a part of a line, so nobody can guess a
+secret piece by piece.
 
 ### Output that nobody can see
 
