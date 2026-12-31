@@ -227,6 +227,45 @@ func TestAttachKeepsImagesAFrameHasNoRoomFor(t *testing.T) {
 	}
 }
 
+// TestAttachKeepsImagesTheRedrawPushesOutOfTheFrame covers images that were on
+// the screen as the client came. The redraw takes image 1 off, but keeps its
+// data to place it again later, and adds one that leaves a frame no room for
+// all of them.
+func TestAttachKeepsImagesTheRedrawPushesOutOfTheFrame(t *testing.T) {
+	const size = 64 << 10
+	placed := func(id, bytes int) string {
+		return fmt.Sprintf("\x1b[%d;1H\x1b_Ga=T,i=%d,c=2,r=1,C=1,q=2,f=32,s=1,v=1;%s\x1b\\", id, id, strings.Repeat("A", bytes))
+	}
+	stream := "\x1b[?1049h\x1b[2J\x1b[Hready" + placed(1, size) + placed(2, maxKittyImageRepairBytes-size*3/2)
+	const last = 2 + maxReplayedKittyImages
+	for id := 3; id <= last; id++ {
+		stream += placed(id, 8)
+	}
+	for name, test := range map[string]struct {
+		redraw string
+		want   int
+	}{
+		"an update":         {"\x1b_Ga=d,d=i,i=1,q=2\x1b\\" + placed(last+1, size), 1},
+		"a large redraw":    {"\x1b_Ga=d,d=i,i=1,q=2\x1b\\" + placed(last+1, 2*foregroundRedrawBufferLimitBytes), 1},
+		"its data is freed": {"\x1b_Ga=d,d=I,i=1,q=2\x1b\\" + placed(last+1, size), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, window, conn := attachDuringRedraw(t, stream)
+			server.handleWindowOutput(window.id, []byte(test.redraw))
+			resumeHeldRedraw(t, server, window)
+			for id := 1; id <= last+1; id++ {
+				want := 1
+				if id == 1 {
+					want = test.want
+				}
+				if sent := imageSends(conn.String(), id); sent != want {
+					t.Errorf("image %d was sent %d times, want %d", id, sent, want)
+				}
+			}
+		})
+	}
+}
+
 // TestAttachSendsAnImageOnceThatTheFrameNeedsFirst covers a program that uses
 // origin mode, where the image has to go before the text, and leaves it with
 // its redraw.
@@ -304,14 +343,26 @@ func TestAttachSendsImagesBeforeRedrawThatPlacesThem(t *testing.T) {
 	}
 }
 
-// TestRedrawPlacesAnImageByItsNumber covers a redraw that places an image by the
-// number the program gave it, however that is written, and then sends it again.
-func TestRedrawPlacesAnImageByItsNumber(t *testing.T) {
-	window := &muxWindow{kittyImageNumberToID: map[string]string{"7": "1"}}
-	for keys, sentFirst := range map[string]bool{"I=7": false, "I=007": false, "I=8": true} {
-		redraw := "\x1b_Ga=p," + keys + ",C=1,q=2\x1b\\behind it" + placedImage(1, 2, 2)
-		if _, ok := window.imagesInRedrawLocked([]byte(redraw))["1"]; ok != sentFirst {
-			t.Errorf("%s: the redraw sends its image before it uses it: %v, want %v", keys, ok, sentFirst)
+// TestAttachSendsImagesBeforeRedrawThatUsesANumber covers a redraw that places
+// image 2 by the number the program gave it, and then sends it again. By then
+// the number may stand for another image.
+func TestAttachSendsImagesBeforeRedrawThatUsesANumber(t *testing.T) {
+	const stored = "\x1b_Ga=t,i=1,q=2," + kittyPixelRoot + "\x1b\\\x1b_Ga=t,i=2,I=7,q=2," + kittyPixelRoot + "\x1b\\"
+	for name, sends := range map[string]string{
+		"the same number": placedImage(2, 4, 2),
+		"a number that stands for another image now": strings.Replace(placedImage(1, 3, 2), "i=1,", "i=1,I=7,", 1) + placedImage(2, 4, 2),
+	} {
+		for _, number := range []string{"7", "007"} {
+			t.Run(name+"/"+number, func(t *testing.T) {
+				server, window, conn := attachDuringRedraw(t, "\x1b[?1049h\x1b[2J\x1b[Hready"+stored)
+				redraw := clearScreen + "painted again\x1b[2;2H\x1b_Ga=p,I=" + number + ",C=1,q=2\x1b\\" + sends + "\x1b[?2026l"
+				server.handleWindowOutput(window.id, []byte(redraw))
+				resumeHeldRedraw(t, server, window)
+				before, _, found := strings.Cut(conn.String(), redraw)
+				if sent := imageSends(before, 2); !found || sent != 1 {
+					t.Errorf("image 2 was sent %d times before the redraw, want once: %q", sent, conn.String())
+				}
+			})
 		}
 	}
 }

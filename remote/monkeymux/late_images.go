@@ -68,7 +68,7 @@ type windowFrame struct {
 	text []byte
 	// images holds those images with their placements (appendLateImages).
 	images []byte
-	// imageIDs names them.
+	// imageIDs names every image that the frame sends, in text or in images.
 	imageIDs []string
 	// late reports that no image is in text, neither its data nor a placement.
 	late bool
@@ -227,6 +227,19 @@ func (images attachImages) before(redraw map[string]struct{}) []byte {
 	return append(out, images.placements...)
 }
 
+// outside returns the images that frame does not send, to send before it, but
+// for those that the program has deleted since. The kept placements are in the
+// frame.
+func (images attachImages) outside(frame windowFrame, retained map[string]uint32) []byte {
+	var out []byte
+	for _, image := range images.images {
+		if _, ok := retained[image.id]; ok && !slices.Contains(frame.imageIDs, image.id) {
+			out = image.appendTo(out)
+		}
+	}
+	return out
+}
+
 // attachReplayLocked returns the replay of window, the active one, for a
 // client that attaches or takes over, and the images to queue behind it. The
 // window of a program that answers a resize has its images held instead, for
@@ -265,8 +278,9 @@ func (s *muxServer) holdAttachImages(client *attachClient, window *muxWindow) {
 }
 
 // imagesInRedrawLocked names the images that redraw sends itself before it uses
-// them, or none when it changes the screen: the client keeps the images of each
-// screen apart.
+// them. It names none when redraw changes the screen, as the client keeps the
+// images of each screen apart, or names an image by its number alone, which may
+// have stood for another image then than it does now.
 func (w *muxWindow) imagesInRedrawLocked(redraw []byte) map[string]struct{} {
 	if len(kittyScreenModeChanges(redraw)) > 0 {
 		return nil
@@ -281,7 +295,10 @@ func (w *muxWindow) imagesInRedrawLocked(redraw []byte) map[string]struct{} {
 		end, control, _ := kittyGraphicsControlAt(redraw, start)
 		redraw = redraw[max(end, start+1):]
 		keys := parseKittyControl(control)
-		id := w.kittyPlacementImageIDLocked(keys)
+		id := kittyIDValue(keys["i"])
+		if id == "" && kittyIDValue(keys["I"]) != "" {
+			return nil
+		}
 		switch cmp.Or(keys["a"], "t") {
 		case "d":
 			continue

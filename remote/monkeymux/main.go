@@ -13067,7 +13067,7 @@ func (s *muxServer) resumePausedAttachForwarding(
 					failoverText, failoverOk := redrawWithoutImages(failoverBuffered, redrawn.imageIDs)
 					secondaryText, secondaryOk := redrawWithoutImages(secondaryBuffered, redrawn.imageIDs)
 					if ok && failoverOk && secondaryOk && redrawn.late && len(redrawn.images) > 0 {
-						frame.images, frame.afterRedraw = redrawn.images, true
+						frame.images, frame.imageIDs, frame.afterRedraw = redrawn.images, redrawn.imageIDs, true
 						buffered, failoverBuffered, secondaryBuffered = text, failoverText, secondaryText
 					}
 				}
@@ -13079,11 +13079,17 @@ func (s *muxServer) resumePausedAttachForwarding(
 		}
 	}
 	missingImages := map[*attachClient][]byte{}
-	if len(frame.text) == 0 && s.activeID == windowID {
-		// The program painted the screen again itself, and what it places it
-		// may have sent before the client came. A frame carries its images.
-		for client, images := range window.redrawForwardingAttachImages {
-			missingImages[client] = images.before(window.imagesInRedrawLocked(buffered))
+	if s.activeID == windowID {
+		for client, held := range window.redrawForwardingAttachImages {
+			if len(frame.text) > 0 {
+				// The frame has no room for all of them when the program has
+				// sent or placed too many others since.
+				missingImages[client] = held.outside(frame, window.kittyImageToken)
+				continue
+			}
+			// The program painted the screen again itself, and what it places
+			// it may have sent before the client came.
+			missingImages[client] = held.before(window.imagesInRedrawLocked(buffered))
 		}
 	}
 	window.releaseRedrawForwardingStateLocked()
@@ -13689,7 +13695,7 @@ func (s *muxServer) foregroundHistoryFallbackReplayForClientLocked(
 	return windowFrame{
 		text:     buildWindowReplay(window, mainScreen, replayHistory, s.keyboardModesUsed),
 		images:   screen.appendLateImages(nil, late),
-		imageIDs: replayImageIDs(late),
+		imageIDs: append(replayImageIDs(images), replayImageIDs(late)...),
 		late:     len(images)+len(held) == 0,
 	}
 }
