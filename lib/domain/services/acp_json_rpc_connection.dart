@@ -278,7 +278,9 @@ final class _PendingResponse {
   final String? loadingSessionId;
   final AcpRequestId id;
   final Completer<Object?> completer;
-  final Timer? timer;
+
+  /// Ends the wait for the answer. Replaced when the wait is extended.
+  Timer? timer;
   final AcpRequestCancellation? cancellation;
   final void Function()? onWriteStarted;
   final void Function(Object? result)? onResult;
@@ -442,15 +444,27 @@ final class AcpJsonRpcConnection {
         ? null
         : timeout ?? defaultRequestTimeout;
     late final _PendingResponse pending;
+    void expire() {
+      // An answer cannot overtake the chat's history. While that is on its
+      // way, the time says nothing about the peer.
+      final transport = _transport;
+      final allowance = transport is AcpHistoryTransport
+          ? transport.historyAllowance
+          : Duration.zero;
+      if (allowance > Duration.zero) {
+        pending.timer = Timer(allowance, expire);
+        return;
+      }
+      if (!_removePending(pending)) return;
+      pending.completer.completeError(
+        AcpRequestTimeoutException(requestId, method, effectiveTimeout!),
+      );
+      if (pending.writeStarted) _sendCancelRequest(requestId);
+    }
+
     final timer = effectiveTimeout == null
         ? null
-        : Timer(effectiveTimeout, () {
-            if (!_removePending(pending)) return;
-            pending.completer.completeError(
-              AcpRequestTimeoutException(requestId, method, effectiveTimeout),
-            );
-            if (pending.writeStarted) _sendCancelRequest(requestId);
-          });
+        : Timer(effectiveTimeout, expire);
     pending = _PendingResponse(
       id: requestId,
       completer: completer,
