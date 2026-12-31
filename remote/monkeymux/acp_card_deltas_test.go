@@ -444,18 +444,20 @@ func TestAcpCardDeltasKeepCallsApart(t *testing.T) {
 	for name, test := range map[string]struct {
 		first, second, want string
 	}{
-		"one call":                   {`"status":"in_progress","toolCallId":"a"`, `"status":"completed","toolCallId":"a"`, change},
-		"one call, spelled two ways": {`"toolCallId":"a"`, `"toolCallId" : "\u0061"`, change},
-		"two calls":                  {`"toolCallId":"a"`, `"toolCallId":"b"`, whole},
-		"two calls, with spaces":     {`"toolCallId": "a"`, `"toolCallId": "b"`, whole},
-		"two calls, one ID in both":  {`"rawInput":{"toolCallId":"a"},"toolCallId":"a"`, `"rawInput":{"toolCallId":"a"},"toolCallId":"b"`, whole},
-		"two calls, by the last ID":  {`"toolCallId":"a"`, `"toolCallId":"a","toolCallId":"b"`, whole},
-		"no ID":                      {`"title":"a"`, `"title":"a"`, unmarked},
-		"no ID but in other fields":  {`"rawInput":{"toolCallId":"a"}`, `"rawInput":{"toolCallId":"a"}`, unmarked},
-		"an ID by another name":      {`"toolcallid":"a"`, `"toolcallid":"a"`, unmarked},
-		"an ID that is no text":      {`"toolCallId":7`, `"toolCallId":7`, unmarked},
-		"an empty ID":                {`"toolCallId":""`, `"toolCallId":""`, unmarked},
-		"an ID that is not Unicode":  {`"toolCallId":"\ud800"`, `"toolCallId":"\ud801"`, unmarked},
+		"one call":                              {`"status":"in_progress","toolCallId":"a"`, `"status":"completed","toolCallId":"a"`, change},
+		"one call, spelled two ways":            {`"toolCallId":"a"`, `"toolCallId" : "\u0061"`, change},
+		"two calls":                             {`"toolCallId":"a"`, `"toolCallId":"b"`, whole},
+		"two calls, one ID in the text of both": {`"title":"\"toolCallId\":\"a\"","toolCallId":"a"`, `"title":"\"toolCallId\":\"a\"","toolCallId":"b"`, whole},
+		"two calls, up to an escaped quote":     {`"toolCallId":"a\"1"`, `"toolCallId":"a\"2"`, whole},
+		"two calls, with spaces":                {`"toolCallId": "a"`, `"toolCallId": "b"`, whole},
+		"two calls, one ID in both":             {`"rawInput":{"toolCallId":"a"},"toolCallId":"a"`, `"rawInput":{"toolCallId":"a"},"toolCallId":"b"`, whole},
+		"two calls, by the last ID":             {`"toolCallId":"a"`, `"toolCallId":"a","toolCallId":"b"`, whole},
+		"no ID":                                 {`"title":"a"`, `"title":"a"`, unmarked},
+		"no ID but in other fields":             {`"rawInput":{"toolCallId":"a"}`, `"rawInput":{"toolCallId":"a"}`, unmarked},
+		"an ID by another name":                 {`"toolcallid":"a"`, `"toolcallid":"a"`, unmarked},
+		"an ID that is no text":                 {`"toolCallId":7`, `"toolCallId":7`, unmarked},
+		"an empty ID":                           {`"toolCallId":""`, `"toolCallId":""`, unmarked},
+		"an ID that is not Unicode":             {`"toolCallId":"\ud800"`, `"toolCallId":"\ud801"`, unmarked},
 	} {
 		client := &acpBridgeClient{cards: new(acpCardLines)}
 		app := &cardTestApp{T: t}
