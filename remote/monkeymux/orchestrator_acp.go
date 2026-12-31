@@ -367,29 +367,30 @@ func (b *acpBridge) offersOrchestratorMcp() bool {
 // entry into ACP session setup requests when the bridge belongs to a MonkeyMux
 // workspace and no "monkeymux" entry is already present.
 func (b *acpBridge) injectOrchestratorMcpServer(raw json.RawMessage) json.RawMessage {
-	return b.injectOrchestratorMcpServerForRequest(raw, "", "")
+	rewritten, _ := b.injectOrchestratorMcpServerForRequest(raw, "", "")
+	return rewritten
 }
 
 func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 	raw json.RawMessage,
 	method string,
 	requestID string,
-) json.RawMessage {
+) (json.RawMessage, bool) {
 	if !b.offersOrchestratorMcp() {
-		return raw
+		return raw, false
 	}
 	var msg map[string]json.RawMessage
 	if json.Unmarshal(raw, &msg) != nil {
-		return raw
+		return raw, false
 	}
 	var params map[string]json.RawMessage
 	if json.Unmarshal(msg["params"], &params) != nil || params == nil {
-		return raw
+		return raw, false
 	}
 	var servers []json.RawMessage
 	if rawServers, ok := params["mcpServers"]; ok && len(bytes.TrimSpace(rawServers)) > 0 && string(bytes.TrimSpace(rawServers)) != "null" {
 		if json.Unmarshal(rawServers, &servers) != nil {
-			return raw
+			return raw, false
 		}
 	}
 	for _, server := range servers {
@@ -397,13 +398,13 @@ func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 			Name string `json:"name"`
 		}
 		if json.Unmarshal(server, &entry) == nil && strings.EqualFold(strings.TrimSpace(entry.Name), orchestratorMcpServerName) {
-			return raw
+			return raw, false
 		}
 	}
 	session, socket, windowID, bridgeID := b.orchestratorContext()
 	exe, exeArgs, err := orchestratorMcpCommandSpec(socket, session, windowID, "", bridgeID)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	if method == "" {
 		_ = json.Unmarshal(msg["method"], &method)
@@ -425,29 +426,35 @@ func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 		"args":    exeArgs,
 		"env":     []any{},
 	}
+	// Some adapters give MCP subprocesses a minimal environment. The
+	// workspace socket is explicit, but the native bridge socket also
+	// needs the same runtime directory as the server.
+	if dir, ok := envLookupValue(osEnvironSlice(), "XDG_RUNTIME_DIR"); ok && dir != "" {
+		entry["env"] = []map[string]string{{"name": "XDG_RUNTIME_DIR", "value": dir}}
+	}
 	if b.isAcpV2() {
 		entry["type"] = "stdio"
 	}
 	encodedEntry, err := json.Marshal(entry)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	servers = append(servers, encodedEntry)
 	encodedServers, err := json.Marshal(servers)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	params["mcpServers"] = encodedServers
 	encodedParams, err := json.Marshal(params)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	msg["params"] = encodedParams
 	encoded, err := json.Marshal(msg)
 	if err != nil || len(encoded) > acpMaxFrameBytes {
-		return raw
+		return raw, false
 	}
-	return encoded
+	return encoded, true
 }
 
 func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message acpWireMessage) {

@@ -121,6 +121,7 @@ class _CountingKeyService extends KeyService {
   _CountingKeyService(super.keyRepository);
 
   int generated = 0;
+  SshKeyType? generatedType;
   Object? generateError;
 
   @override
@@ -136,6 +137,7 @@ class _CountingKeyService extends KeyService {
       throw error;
     }
     generated++;
+    generatedType = keyType;
     return SshKey(
       id: 40 + generated,
       name: name,
@@ -252,6 +254,19 @@ void registerWidgetKeyInstallSheetTests() {
       );
       await tester.pumpAndSettle();
     }
+
+    testWidgets('can generate and verify a post-quantum key during install', (
+      tester,
+    ) async {
+      await pumpSheet(tester);
+      await tester.tap(find.text('Generate a post-quantum key'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Install Key'));
+      await tester.pumpAndSettle();
+      expect(keyService.generatedType, SshKeyType.mlDsa44Ed25519);
+      expect(service.installedKeyIds, [41]);
+      expect(service.verifiedKeyIds, [41]);
+    });
 
     testWidgets('installs, verifies, then removes the password', (
       tester,

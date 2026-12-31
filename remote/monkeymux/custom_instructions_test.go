@@ -370,7 +370,7 @@ func TestAcpBridgeCustomInstructionsSystemPromptTier1(t *testing.T) {
 		initializeResult: json.RawMessage(`{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{}}}}`),
 	}
 	req := json.RawMessage(`{"jsonrpc":"2.0","id":"req-1","method":"session/new","params":{"cwd":` + jsonQuote(project) + `,"mcpServers":[]}}`)
-	rewritten := bridge.injectCustomInstructionsForSessionSetup(req, "session/new", `"req-1"`)
+	rewritten := bridge.injectCustomInstructionsForSessionSetup(req, "session/new", `"req-1"`, false)
 	var parsed struct {
 		Params struct {
 			SystemPrompt struct {
@@ -399,7 +399,7 @@ func TestAcpBridgeCustomInstructionsSystemPromptTier1(t *testing.T) {
 	bridge.mu.Unlock()
 
 	loadReq := json.RawMessage(`{"jsonrpc":"2.0","id":"req-2","method":"session/load","params":{"sessionId":"sess-1","cwd":` + jsonQuote(project) + `,"mcpServers":[]}}`)
-	loadRewritten := bridge.injectCustomInstructionsForSessionSetup(loadReq, "session/load", `"req-2"`)
+	loadRewritten := bridge.injectCustomInstructionsForSessionSetup(loadReq, "session/load", `"req-2"`, false)
 	if string(loadRewritten) != string(loadReq) {
 		t.Fatalf("second session/load on already-tracked session should not rewrite systemPrompt: %s", loadRewritten)
 	}
@@ -409,7 +409,7 @@ func TestAcpBridgeCustomInstructionsSystemPromptTier1(t *testing.T) {
 		cwd:              project,
 		initializeResult: json.RawMessage(`{"protocolVersion":2,"info":{"name":"codex"},"capabilities":{"session":{"systemPrompt":{}}}}`),
 	}
-	rewrittenV2 := bridgeV2.injectCustomInstructionsForSessionSetup(req, "session/new", `"req-v2"`)
+	rewrittenV2 := bridgeV2.injectCustomInstructionsForSessionSetup(req, "session/new", `"req-v2"`, false)
 	if !strings.Contains(string(rewrittenV2), "Project ACP rule.") {
 		t.Fatalf("v2 provider did not receive systemPrompt: %s", rewrittenV2)
 	}
@@ -429,7 +429,7 @@ func TestAcpBridgeCustomInstructionsAntigravityMetaTier1(t *testing.T) {
 		initializeResult: json.RawMessage(`{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}`),
 	}
 	req := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":` + jsonQuote(project) + `,"_meta":{"existing":true}}}`)
-	rewritten := bridge.injectCustomInstructionsForSessionSetup(req, "session/new", "1")
+	rewritten := bridge.injectCustomInstructionsForSessionSetup(req, "session/new", "1", false)
 	var parsed struct {
 		Params struct {
 			Meta struct {
@@ -465,7 +465,7 @@ func TestAcpBridgeCustomInstructionsPromptFallbackAndEchoFilter(t *testing.T) {
 		initializeResult: json.RawMessage(`{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}}`),
 	}
 	newReq := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":` + jsonQuote(project) + `,"mcpServers":[]}}`)
-	rewrittenNew := bridge.injectCustomInstructionsForSessionSetup(newReq, "session/new", "1")
+	rewrittenNew := bridge.injectCustomInstructionsForSessionSetup(newReq, "session/new", "1", false)
 	if string(rewrittenNew) != string(newReq) {
 		t.Fatalf("Tier 3 provider must not mutate session/new: %s", rewrittenNew)
 	}
@@ -624,7 +624,7 @@ func TestAcpBridgeCustomInstructionsEnvTier2AvoidsDoubleInject(t *testing.T) {
 		customInstructions: &acpCustomInstructionsBridgeState{deliveredViaEnv: true},
 	}
 	req := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":` + jsonQuote(project) + `}}`)
-	if got := bridge.injectCustomInstructionsForSessionSetup(req, "session/new", "1"); string(got) != string(req) {
+	if got := bridge.injectCustomInstructionsForSessionSetup(req, "session/new", "1", false); string(got) != string(req) {
 		t.Fatalf("bridge with deliveredViaEnv must not rewrite session/new: %s", got)
 	}
 }
