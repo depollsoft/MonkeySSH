@@ -18,7 +18,7 @@ const (
 	// the client has not acknowledged.
 	acpControlStreamWindowBytes = 512 * 1024
 	// acpControlStreamChunkBytes keeps each frame small enough to be written
-	// within socketTimeout on a slow link.
+	// well within clientStallTimeout on a slow link.
 	acpControlStreamChunkBytes = 32 * 1024
 	// acpControlStreamInputMaxBytes bounds client input waiting for a bridge
 	// that has stopped reading.
