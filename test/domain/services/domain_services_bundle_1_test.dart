@@ -19,6 +19,7 @@ import 'secure_transfer_custom_agents_cases.dart';
 import 'serial_task_queue_cases.dart';
 import 'settings_service_cases.dart';
 import 'sftp_listing_cases.dart';
+import 'sftp_reply_limit_cases.dart';
 import 'ssh_agent_channel_flood_cases.dart';
 import 'ssh_config_import_service_cases.dart';
 import 'ssh_transport_perf_cases.dart';
@@ -44,6 +45,7 @@ void main() {
   registerDomainServicesSerialTaskQueueTests();
   registerDomainServicesSettingsServiceTests();
   registerDomainServicesSftpListingTests();
+  registerDomainServicesSftpReplyLimitTests();
   registerDomainServicesSshAgentChannelFloodTests();
   registerDomainServicesSshConfigImportServiceTests();
   registerDomainServicesSshTransportPerfTests();

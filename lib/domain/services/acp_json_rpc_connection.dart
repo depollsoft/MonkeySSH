@@ -176,9 +176,11 @@ final class AcpJsonRpcServerRequest {
     required Future<void> Function(Object? result) respond,
     required Future<void> Function(int code, String message, Object? data)
     respondError,
+    required bool Function() isClosed,
     void Function(AcpJsonRpcServerRequest request)? onAnswered,
   }) : _respond = respond,
        _respondError = respondError,
+       _isClosed = isClosed,
        _onAnswered = onAnswered;
 
   /// Encoded frame size for bounded request buffering.
@@ -199,6 +201,7 @@ final class AcpJsonRpcServerRequest {
   final Future<void> Function(Object? result) _respond;
   final Future<void> Function(int code, String message, Object? data)
   _respondError;
+  final bool Function() _isClosed;
   final void Function(AcpJsonRpcServerRequest request)? _onAnswered;
   final _cancellation = Completer<void>();
   var _answered = false;
@@ -206,6 +209,10 @@ final class AcpJsonRpcServerRequest {
 
   /// Whether a response (including a cancellation error) has been sent.
   bool get isAnswered => _answered;
+
+  /// Whether the connection closed before this was answered. The next one can
+  /// take it over; see [AcpJsonRpcConnection.adoptInboundRequest].
+  bool get isStranded => !_answered && _isClosed();
 
   /// Whether the peer withdrew this request, with `$/cancel_request` or
   /// through [AcpJsonRpcConnection.withdrawInboundRequest].
@@ -220,17 +227,22 @@ final class AcpJsonRpcServerRequest {
   Future<void> get cancelled => _cancellation.future;
 
   /// Responds successfully exactly once.
+  ///
+  /// Fails with [AcpConnectionClosedException] and leaves the request
+  /// unanswered when it [isStranded].
   Future<void> respond([Object? result]) {
     if (_cancelledByPeer) return Future<void>.value();
+    if (isStranded) return Future<void>.error(_closedException);
     _markAnswered();
-    return _respond(result);
+    return _unlessClosed(_respond(result));
   }
 
-  /// Responds with a JSON-RPC error exactly once.
+  /// Responds with a JSON-RPC error exactly once. See [respond].
   Future<void> respondError(int code, String message, {Object? data}) {
     if (_cancelledByPeer) return Future<void>.value();
+    if (isStranded) return Future<void>.error(_closedException);
     _markAnswered();
-    return _respondError(code, message, data);
+    return _unlessClosed(_respondError(code, message, data));
   }
 
   /// Answers with `-32800` because this side abandoned the request.
@@ -256,6 +268,20 @@ final class AcpJsonRpcServerRequest {
     _cancellation.complete();
   }
 
+  static const _closedException = AcpConnectionClosedException();
+
+  /// Takes the answer back when the connection closed while it [waited] behind
+  /// other output, so that none of it went out.
+  Future<void> _unlessClosed(Future<void> waited) => waited.onError<Object>(
+    (_, stack) {
+      _answered = false;
+      Error.throwWithStackTrace(_closedException, stack);
+    },
+    test: (error) =>
+        error is AcpConnectionClosedException ||
+        error is AcpTransportClosedException,
+  );
+
   void _markAnswered() {
     if (_answered) throw StateError('JSON-RPC request was already answered');
     _answered = true;
@@ -278,7 +304,9 @@ final class _PendingResponse {
   final String? loadingSessionId;
   final AcpRequestId id;
   final Completer<Object?> completer;
-  final Timer? timer;
+
+  /// Ends the wait for the answer. Replaced when the wait is extended.
+  Timer? timer;
   final AcpRequestCancellation? cancellation;
   final void Function()? onWriteStarted;
   final void Function(Object? result)? onResult;
@@ -442,15 +470,27 @@ final class AcpJsonRpcConnection {
         ? null
         : timeout ?? defaultRequestTimeout;
     late final _PendingResponse pending;
+    void expire() {
+      // An answer cannot overtake the chat's history. While that is on its
+      // way, the time says nothing about the peer.
+      final transport = _transport;
+      final allowance = transport is AcpHistoryTransport
+          ? transport.historyAllowance
+          : Duration.zero;
+      if (allowance > Duration.zero) {
+        pending.timer = Timer(allowance, expire);
+        return;
+      }
+      if (!_removePending(pending)) return;
+      pending.completer.completeError(
+        AcpRequestTimeoutException(requestId, method, effectiveTimeout!),
+      );
+      if (pending.writeStarted) _sendCancelRequest(requestId);
+    }
+
     final timer = effectiveTimeout == null
         ? null
-        : Timer(effectiveTimeout, () {
-            if (!_removePending(pending)) return;
-            pending.completer.completeError(
-              AcpRequestTimeoutException(requestId, method, effectiveTimeout),
-            );
-            if (pending.writeStarted) _sendCancelRequest(requestId);
-          });
+        : Timer(effectiveTimeout, expire);
     pending = _PendingResponse(
       id: requestId,
       completer: completer,
@@ -617,35 +657,15 @@ final class AcpJsonRpcConnection {
         );
         return;
       }
-      final request = AcpJsonRpcServerRequest._(
-        byteLength: byteLength,
-        id: id,
-        method: method,
-        params: message['params'],
-        raw: immutable ? message : AcpJson.immutableObject(message),
-        respond: (result) => _writeMessage(<String, Object?>{
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': result,
-        }),
-        respondError: (code, errorMessage, data) =>
-            _writeMessage(<String, Object?>{
-              'jsonrpc': '2.0',
-              'id': id,
-              'error': <String, Object?>{
-                'code': code,
-                'message': errorMessage,
-                'data': ?data,
-              },
-            }),
-        onAnswered: (answered) {
-          if (identical(_inboundRequests[answered.id], answered)) {
-            _inboundRequests.remove(answered.id);
-          }
-        },
+      _serverRequests.add(
+        _trackInbound(
+          id: id,
+          method: method,
+          params: message['params'],
+          raw: immutable ? message : AcpJson.immutableObject(message),
+          byteLength: byteLength,
+        ),
       );
-      _inboundRequests[id] = request;
-      _serverRequests.add(request);
       return;
     }
     if (id is! String && id is! int) {
@@ -720,6 +740,59 @@ final class AcpJsonRpcConnection {
       pending.completer.complete(result);
     }
   }
+
+  AcpJsonRpcServerRequest _trackInbound({
+    required AcpRequestId id,
+    required String method,
+    required Object? params,
+    required AcpJsonMap raw,
+    required int byteLength,
+  }) => _inboundRequests[id] = AcpJsonRpcServerRequest._(
+    byteLength: byteLength,
+    id: id,
+    method: method,
+    params: params,
+    raw: raw,
+    respond: (result) => _writeMessage(<String, Object?>{
+      'jsonrpc': '2.0',
+      'id': id,
+      'result': result,
+    }),
+    respondError: (code, errorMessage, data) => _writeMessage(<String, Object?>{
+      'jsonrpc': '2.0',
+      'id': id,
+      'error': <String, Object?>{
+        'code': code,
+        'message': errorMessage,
+        'data': ?data,
+      },
+    }),
+    isClosed: () => _closed,
+    onAnswered: (answered) {
+      if (identical(_inboundRequests[answered.id], answered)) {
+        _inboundRequests.remove(answered.id);
+      }
+    },
+  );
+
+  /// Takes over the unanswered [request] that came on an earlier connection
+  /// to the same peer, and returns the one to answer instead.
+  ///
+  /// For a peer that outlives the connection and does not send again what it
+  /// had delivered. It is not reported on [serverRequests], and the peer can
+  /// withdraw it like any other. Returns null when the peer has used the id on
+  /// this connection: [serverRequests] reports that request.
+  AcpJsonRpcServerRequest? adoptInboundRequest(
+    AcpJsonRpcServerRequest request,
+  ) => _inboundRequests.containsKey(request.id)
+      ? null
+      : _trackInbound(
+          id: request.id,
+          method: request.method,
+          params: request.params,
+          raw: request.raw,
+          byteLength: request.byteLength,
+        );
 
   void _invokePendingErrorCallback(_PendingResponse pending, Object error) {
     if (pending.onError case final onError?) {

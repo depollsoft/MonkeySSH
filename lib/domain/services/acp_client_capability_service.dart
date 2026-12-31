@@ -600,6 +600,19 @@ final class AcpPendingRequestRegistry {
     return pending;
   }
 
+  /// Ties what waits to [connection], and returns what was not yet.
+  List<AcpPendingClientRequest> _rebind(AcpJsonRpcConnection connection) {
+    final rebound = <AcpPendingClientRequest>[];
+    for (final pending in _requests.values) {
+      if (pending.request.isAnswered) continue;
+      final request = connection.adoptInboundRequest(pending.request);
+      if (request == null) continue;
+      pending.request = request;
+      rebound.add(pending);
+    }
+    return rebound;
+  }
+
   /// The pending request whose [AcpPendingClientRequest.decisionKey] is
   /// [decisionKey], or `null` once it was answered, withdrawn, or followed by
   /// a later request under the same ID.
@@ -893,8 +906,9 @@ final class AcpClientCapabilityService {
             continue;
           }
           // Writes already inside `approveWrite` recheck the policy after
-          // path validation and respond with the same error.
-          if (_approvingWrites.contains(pending)) continue;
+          // path validation and respond with the same error. It is too late
+          // for one that was started.
+          if (pending.isStarted || _approvingWrites.contains(pending)) continue;
           registry.remove(pending.id);
           unawaited(
             _respondWriteFailure(
@@ -1175,7 +1189,8 @@ final class AcpClientCapabilityService {
   /// Starts routing server requests from [client].
   ///
   /// Detaching only cancels the stream subscription. It deliberately keeps
-  /// [registry] and terminals alive for bridge replay after reconnect.
+  /// [registry] and terminals alive for bridge replay after reconnect. See
+  /// [takeOverWaitingRequests] for what the bridge does not replay.
   void attach(AcpClient client) {
     if (_closed) throw StateError('ACP capability service is closed');
     _attachedClient = client;
@@ -1195,6 +1210,22 @@ final class AcpClientCapabilityService {
     );
     _updatesSubscription = client.updates.listen(_onSessionUpdate);
     _subscription = client.serverRequests.listen(_handle);
+  }
+
+  /// Answers what still waits in [registry] through the attached client.
+  ///
+  /// A bridge that goes on where an earlier connection ended does not send a
+  /// request again that it had delivered, though it still waits for the
+  /// answer. Call this once the bridge has replayed what was missed: requests
+  /// that were settled meanwhile are gone from the registry then, and those
+  /// it did send again have their new channel already.
+  void takeOverWaitingRequests() {
+    final client = _attachedClient;
+    if (client == null) return;
+    registry
+        ._rebind(client.connection)
+        .whereType<AcpPendingElicitation>()
+        .forEach(_cancelIfUnpresented);
   }
 
   /// Attaches to [client] and initializes it with exactly these capabilities,
@@ -1225,7 +1256,7 @@ final class AcpClientCapabilityService {
     await _updatesSubscription?.cancel();
     _updatesSubscription = null;
     // A retained request-scoped elicitation restarts its no-viewer deadline
-    // when the bridge replays it after reconnect.
+    // when the next connection takes it over or the bridge replays it.
     for (final timer in _unpresentedElicitationTimers.values) {
       timer.cancel();
     }
@@ -1316,10 +1347,14 @@ final class AcpClientCapabilityService {
     if (pending is! AcpPendingFileWrite || fileSystem == null) {
       throw StateError('No pending file write for request');
     }
+    // Nothing could tell the agent that the file was written.
+    if (pending.request.isStranded) throw const AcpConnectionClosedException();
     if (!_approvingWrites.add(pending)) {
       throw StateError('Write approval already in progress');
     }
     try {
+      // Only the answer is missing, whatever has become of the path since.
+      if (pending.isStarted) return await pending.report(limits.fileTimeout);
       if (permissionPolicyForSession(pending.sessionId) ==
           AcpPermissionPolicy.readOnly) {
         throw const AcpClientCapabilityException(
@@ -1346,7 +1381,10 @@ final class AcpClientCapabilityService {
       if (path != pending.path) {
         throw const AcpClientCapabilityException('Write target changed');
       }
-      await pending.approve(() => _writeFile(path, pending.content));
+      await pending.approve(
+        () => _writeFile(path, pending.content),
+        timeout: limits.fileTimeout,
+      );
     } on TimeoutException {
       await _respondWriteFailure(pending, 'Remote operation timed out');
       rethrow;
@@ -1364,21 +1402,23 @@ final class AcpClientCapabilityService {
     } finally {
       _approvingWrites.remove(pending);
       if (identical(registry._requests[requestId], pending)) {
-        registry.remove(requestId);
+        _forgetAnswered(pending);
       }
     }
   }
 
-  /// Rejects an unapproved file write.
+  /// Rejects a file write that was not started.
   Future<void> rejectWrite(String requestId) async {
     final pending = registry._requests[requestId];
     if (pending is! AcpPendingFileWrite) {
       throw StateError('No pending file write for request');
     }
+    // Too late: the agent hears what came of it.
+    if (pending.isStarted) return approveWrite(requestId);
     try {
       await pending.reject();
     } finally {
-      registry.remove(requestId);
+      _forgetAnswered(pending);
     }
   }
 
@@ -1423,7 +1463,7 @@ final class AcpClientCapabilityService {
     try {
       await response;
     } finally {
-      registry.remove(requestId);
+      _forgetAnswered(pending);
     }
   }
 
@@ -1436,7 +1476,7 @@ final class AcpClientCapabilityService {
     try {
       await pending.cancel();
     } finally {
-      registry.remove(requestId);
+      _forgetAnswered(pending);
     }
   }
 
@@ -1482,7 +1522,7 @@ final class AcpClientCapabilityService {
       if (awaiting != null) registry.completeAwaiting(awaiting.elicitationId);
       rethrow;
     } finally {
-      _forgetPending(requestId);
+      _forgetAnswered(pending);
     }
     _logElicitationResolved(elicitation, 'accept');
   }
@@ -1493,7 +1533,7 @@ final class AcpClientCapabilityService {
     try {
       await pending.decline();
     } finally {
-      _forgetPending(requestId);
+      _forgetAnswered(pending);
     }
     _logElicitationResolved(pending.elicitation, 'decline');
   }
@@ -1504,7 +1544,7 @@ final class AcpClientCapabilityService {
     try {
       await pending.cancel();
     } finally {
-      _forgetPending(requestId);
+      _forgetAnswered(pending);
     }
     _logElicitationResolved(pending.elicitation, 'cancel');
   }
@@ -1523,6 +1563,14 @@ final class AcpClientCapabilityService {
       throw StateError('No pending elicitation for request');
     }
     return pending;
+  }
+
+  /// Forgets [pending] once it has been answered.
+  ///
+  /// It stays when the connection had closed before the answer: the bridge
+  /// still waits for one, and the next connection can carry it.
+  void _forgetAnswered(AcpPendingClientRequest pending) {
+    if (pending.request.isAnswered) _forgetPending(pending.id);
   }
 
   void _forgetPending(String requestId) {
@@ -1992,7 +2040,7 @@ final class AcpClientCapabilityService {
       );
     }
     if (AcpPermissionPolicyEvaluator.shouldAutoApproveValidatedWrite(policy)) {
-      await _writeFile(path, content);
+      await _writeFile(path, content).timeout(limits.fileTimeout);
       _ensureRequestActive(request);
       await request.respond();
       _diagnostics.info(
@@ -2029,7 +2077,7 @@ final class AcpClientCapabilityService {
         'Write exceeds the configured limit',
       );
     }
-    await fileSystem!.write(path, bytes).timeout(limits.fileTimeout);
+    await fileSystem!.write(path, bytes);
   }
 
   Future<void> _createTerminal(AcpJsonRpcServerRequest request) async {
