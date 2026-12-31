@@ -2645,6 +2645,11 @@ final class MonkeyMuxAcpTransport
   bool get sendsRewoundHistory => _bridgeSendsRewoundHistory;
   var _bridgeSendsRewoundHistory = false;
 
+  /// Whether the bridge's last hello advertised `late_pictures`, so that
+  /// [requestHistory] brings the pictures it holds back.
+  bool get sendsLatePictures => _bridgeSendsLatePictures && _connected;
+  var _bridgeSendsLatePictures = false;
+
   final _historyRequests = <int, Completer<String>>{};
   var _lastHistoryRef = 0;
 
@@ -3036,6 +3041,7 @@ final class MonkeyMuxAcpTransport
           monkeyMuxAcpOpenUrlCapability,
           monkeyMuxAcpSessionSetupCapability,
           monkeyMuxAcpHistoryPagesCapability,
+          monkeyMuxAcpLatePicturesCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
         ],
         'deviceLabel': _deviceLabel,
@@ -3829,6 +3835,10 @@ final class MonkeyMuxAcpTransport
         _bridgePagesHistory &&
         capabilities is List &&
         capabilities.contains(monkeyMuxAcpHistoryRewindsCapability);
+    _bridgeSendsLatePictures =
+        _bridgePagesHistory &&
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpLatePicturesCapability);
     _agentSessions = switch (message['openSessions']) {
       final List<Object?> sessions => sessions.whereType<String>().toSet(),
       _ => const {},

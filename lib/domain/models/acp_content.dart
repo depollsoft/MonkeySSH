@@ -1,4 +1,7 @@
+import 'package:collection/collection.dart';
+
 import 'acp_json.dart';
+import 'acp_late_picture.dart';
 
 /// Display hints attached to ACP content.
 final class AcpAnnotations implements AcpExtensible {
@@ -141,6 +144,9 @@ sealed class AcpMediaContent extends AcpContentBlock {
   /// Base64-encoded media.
   final String data;
 
+  /// The length of [data], also while that is still to come.
+  int get dataLength => data.length;
+
   /// Media MIME type.
   final String mimeType;
 
@@ -172,6 +178,7 @@ final class AcpImageContent extends AcpMediaContent {
     required super.mimeType,
     super.annotations,
     this.uri,
+    this.latePicture,
     super.meta = const <String, Object?>{},
     super.extensions = const <String, Object?>{},
   });
@@ -184,6 +191,9 @@ final class AcpImageContent extends AcpMediaContent {
     data: AcpJson.string(json, 'data') ?? '',
     mimeType: AcpJson.string(json, 'mimeType') ?? '',
     uri: AcpJson.string(json, 'uri'),
+    latePicture: (AcpJson.string(json, 'data') ?? '').isEmpty
+        ? AcpLatePicture.fromJson(json[AcpLatePicture.field])
+        : null,
     annotations: annotations,
     meta: AcpJson.meta(json),
     extensions: AcpJson.extensions(json, const [
@@ -192,11 +202,42 @@ final class AcpImageContent extends AcpMediaContent {
       'mimeType',
       'uri',
       'annotations',
+      AcpLatePicture.field,
     ]),
   );
 
   /// Optional media URI.
   final String? uri;
+
+  /// The picture that the host sends after the words, or `null` when it came
+  /// with them. [data] is empty until it is here.
+  final AcpLatePicture? latePicture;
+
+  @override
+  String get data => latePicture?.data ?? super.data;
+
+  @override
+  int get dataLength => latePicture?.size ?? super.dataLength;
+
+  /// Whether [other] is the same image. While the data of one is not here, its
+  /// length says so.
+  bool matches(AcpImageContent other) {
+    final late = latePicture?.data == null && latePicture != null;
+    final otherLate =
+        other.latePicture?.data == null && other.latePicture != null;
+    if (!late && !otherLate) return _same(toJson(), other.toJson());
+    return dataLength == other.dataLength &&
+        (latePicture == null ||
+            other.latePicture == null ||
+            latePicture!.hash == other.latePicture!.hash) &&
+        _same(_withoutData(), other._withoutData());
+  }
+
+  static final _same = const DeepCollectionEquality().equals;
+
+  AcpJsonMap _withoutData() => toJson()
+    ..remove('data')
+    ..remove(AcpLatePicture.field);
 
   @override
   String get type => 'image';
@@ -205,6 +246,8 @@ final class AcpImageContent extends AcpMediaContent {
   AcpJsonMap toJson() => <String, Object?>{
     ...super.toJson(),
     if (uri != null) 'uri': uri,
+    if (latePicture case final picture? when picture.data == null)
+      AcpLatePicture.field: picture.toJson(),
   };
 }
 

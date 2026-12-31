@@ -197,6 +197,8 @@ type acpWireMessage struct {
 	// Unattached asks, in a stop command, that the bridge stop only if no
 	// client is attached to it. It answers "in_use" when one is.
 	Unattached bool `json:"unattached,omitempty"`
+	// entrySequence is the sequence of the transcript entry in a pending frame.
+	entrySequence uint64
 	// Browser-open interception fields; see acp_browser.go.
 	URL   string `json:"url,omitempty"`
 	Token string `json:"token,omitempty"`
@@ -345,6 +347,10 @@ type acpBridgeClient struct {
 	backgroundWork bool
 	openURLAware   bool
 	sessionSetup   bool
+	// latePictures is set for a client that asks for pictures itself, and
+	// picture is the one it is getting; see acp_late_pictures.go.
+	latePictures   bool
+	picture        acpKeptPicture
 	lastSeen       time.Time
 	acceptedInputs uint64
 	ackedSequence  uint64
@@ -4312,6 +4318,7 @@ func (b *acpBridge) handleAttach(
 		backgroundWork: slices.Contains(hello.Capabilities, acpBackgroundWorkCapability),
 		openURLAware:   slices.Contains(hello.Capabilities, acpOpenURLCapability),
 		sessionSetup:   slices.Contains(hello.Capabilities, acpSessionSetupCapability),
+		latePictures:   slices.Contains(hello.Capabilities, acpLatePicturesCapability),
 		lastSeen:       now,
 		displaced:      make(chan struct{}),
 	}
@@ -5037,6 +5044,7 @@ func (b *acpBridge) writeClientReplay(client *acpBridgeClient, bw *bufio.Writer)
 		}()
 	}
 	write := func(message acpWireMessage) bool {
+		message = client.withPicturesLate(message)
 		select {
 		case <-client.done:
 			return false

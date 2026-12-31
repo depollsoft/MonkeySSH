@@ -96,6 +96,7 @@ final class AcpBridgeSession {
     bool Function(String sessionId)? leftEarlierMessages,
     bool Function()? pagesHistory,
     bool Function()? sendsRewoundHistory,
+    bool Function()? sendsLatePictures,
     Future<String> Function(Map<String, Object?> request)? requestHistory,
     this.beginHistoryLoad,
   }) : authBrowserUrls = authBrowserUrls ?? const Stream<Uri>.empty(),
@@ -121,6 +122,7 @@ final class AcpBridgeSession {
        _leftEarlierMessages = leftEarlierMessages,
        _pagesHistory = pagesHistory,
        _sendsRewoundHistory = sendsRewoundHistory,
+       _sendsLatePictures = sendsLatePictures,
        _requestHistory = requestHistory;
 
   /// Requests current bridge metadata over the attached transport.
@@ -201,6 +203,7 @@ final class AcpBridgeSession {
   final bool Function(String sessionId)? _leftEarlierMessages;
   final bool Function()? _pagesHistory;
   final bool Function()? _sendsRewoundHistory;
+  final bool Function()? _sendsLatePictures;
   final Future<String> Function(Map<String, Object?> request)? _requestHistory;
 
   /// Whether the bridge sent only the end of [sessionId]'s conversation when
@@ -216,6 +219,10 @@ final class AcpBridgeSession {
   /// Whether [requestHistory] also brings the end of a conversation as a rewind
   /// left it. Known once the bridge has said hello.
   bool get sendsRewoundHistory => _sendsRewoundHistory?.call() ?? false;
+
+  /// Whether [requestHistory] also brings the pictures that the bridge left out
+  /// of a conversation. Known once the bridge has said hello.
+  bool get sendsLatePictures => _sendsLatePictures?.call() ?? false;
 
   /// Asks the bridge for the list of a conversation's prompts or for a page of
   /// it. Completes with the body of its answer, and fails when the connection
@@ -995,6 +1002,7 @@ final class MonkeyMuxAcpBridgeConnector
       leftEarlierMessages: transport.leftEarlierMessages,
       pagesHistory: () => transport.pagesHistory,
       sendsRewoundHistory: () => transport.sendsRewoundHistory,
+      sendsLatePictures: () => transport.sendsLatePictures,
       requestHistory: transport.requestHistory,
       beginHistoryLoad: transport.beginHistoryLoad,
       onClose: client.close,

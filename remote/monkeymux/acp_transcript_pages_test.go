@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
@@ -102,11 +103,11 @@ type historyTestAttach struct {
 	request func(acpHistoryRequest) acpHistoryReply
 }
 
-func attachHistoryTest(t *testing.T, bridge *acpBridge) historyTestAttach {
+func attachHistoryTest(t *testing.T, bridge *acpBridge, capabilities ...string) historyTestAttach {
 	t.Helper()
 	peer, reader := attachTestClient(t, bridge, acpWireMessage{
 		ReplayMode:   "pending",
-		Capabilities: []string{"transcript_tail", acpHistoryPagesCapability},
+		Capabilities: append(capabilities, "transcript_tail", acpHistoryPagesCapability),
 	})
 	if hello := readTestAcpFrame(t, reader, peer); !slices.Contains(hello.Capabilities, acpHistoryPagesCapability) {
 		t.Fatalf("hello capabilities = %v", hello.Capabilities)
@@ -125,7 +126,7 @@ func attachHistoryTest(t *testing.T, bridge *acpBridge) historyTestAttach {
 	attach.request = func(request acpHistoryRequest) acpHistoryReply {
 		t.Helper()
 		ref++
-		request.Ref, request.SessionID = ref, "root"
+		request.Ref, request.SessionID = ref, cmp.Or(request.SessionID, "root")
 		data, err := json.Marshal(request)
 		if err != nil {
 			t.Fatal(err)
@@ -406,7 +407,7 @@ func TestAcpHistoryIndexStaysWithinAWireFrame(t *testing.T) {
 		int(last-first) != acpHistoryIndexPrompts-1 {
 		t.Errorf("lists prompts %d to %d", first, last)
 	}
-	body, err := gzipAcpHistory(acpHistoryReply{Prompts: listed})
+	body, err := gzipAcpHistory(acpHistoryReply{Prompts: listed}, gzip.DefaultCompression)
 	if err != nil {
 		t.Fatal(err)
 	}

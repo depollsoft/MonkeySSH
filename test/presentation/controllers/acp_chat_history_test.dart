@@ -77,6 +77,7 @@ void main() {
   late domain.AcpTimelineBuilder live;
   late AcpChatHistory history;
   late AcpSessionState session;
+  final pages = <domain.AcpTimeline>[];
   var available = true;
 
   void start({
@@ -97,11 +98,13 @@ void main() {
       hasCursors: hasCursors,
     );
     then?.call(host);
+    pages.clear();
     live = host.live(turns: liveTurns, maxEntries: liveMaxEntries);
     available = true;
     history = AcpChatHistory(
       request: host.request,
       available: () => available,
+      onPage: pages.add,
       maxEntries: maxEntries,
       maxPagesBytes: maxPagesBytes,
       retryDelay: retryDelay,
@@ -185,6 +188,8 @@ void main() {
     await open(5);
     expect(history.isDetached, isTrue);
     final asked = host.pageRequests.length;
+    // Whoever gets the pictures of a page hears of it.
+    expect(pages, hasLength(asked));
     host.replace(turns: 3);
     live = host.live(turns: 3);
     session = FakeHistoryHost.session(

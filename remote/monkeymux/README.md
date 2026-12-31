@@ -523,6 +523,21 @@ rewind without starting over:
   that started before the page. The answer is `stale` when the bridge does not
   have the place that the rewind went back to.
 
+A client that lists `late_pictures`, which the bridge hello advertises, gets the
+words of a conversation before its pictures. In what comes with the attach, and
+in pages, an image block of a user message or a tool call whose `data` is 24 KB
+or more in base64 has empty `data` and a `latePicture` with the SHA-256 (`hash`)
+and the length (`size`) of the data, a hint where to find it (`at`), and the
+`width` and `height` in pixels if the bridge can read them. A copy of the same
+picture in the `rawOutput` of the update is left out. What the agent sends while
+the client is attached, and a user message among the events that a client missed,
+stay whole. The client asks with `"op":"picture"` and
+
+    "picture":{"hash":...,"size":...,"at":...,"offset":0,"limit":65536}
+
+and gets `picture` with up to 256 KB of `data` from `offset` on, or with `gone`
+if no message of that session or its subagents has the picture any more.
+
 The replay buffer is memory-only. Bridge metadata exposed by `list` and
 `status` contains bounded provider/session IDs, working directory, state,
 counts, timing, and a command hash so clients can rediscover native windows; it

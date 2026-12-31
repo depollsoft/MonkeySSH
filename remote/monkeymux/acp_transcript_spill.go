@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -38,7 +39,11 @@ var errAcpSpillFull = errors.New("the conversation history outgrew its files")
 
 // acpSpillFile holds the data of older transcript entries.
 type acpSpillFile struct {
-	file *os.File
+	file interface {
+		io.ReaderAt
+		io.WriterAt
+		io.Closer
+	}
 	// path is set where an open file cannot be deleted.
 	path string
 	size int64

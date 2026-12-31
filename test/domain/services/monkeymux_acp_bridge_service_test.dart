@@ -1595,8 +1595,12 @@ void main() {
         expect(transport.sendsRewoundHistory, isFalse);
         expect(
           _decodeFrame(channel.writes.first)['capabilities'],
-          contains(monkeyMuxAcpHistoryPagesCapability),
+          containsAll([
+            monkeyMuxAcpHistoryPagesCapability,
+            monkeyMuxAcpLatePicturesCapability,
+          ]),
         );
+        expect(transport.sendsLatePictures, isFalse);
         expect(transport.leftEarlierMessages('session-1'), isTrue);
         expect(transport.leftEarlierMessages('session-2'), isFalse);
         expect(transport.pagesHistory, isTrue);
@@ -1627,15 +1631,18 @@ void main() {
           capabilities: [
             monkeyMuxAcpHistoryPagesCapability,
             monkeyMuxAcpHistoryRewindsCapability,
+            monkeyMuxAcpLatePicturesCapability,
           ],
         );
         expect(transport.sendsRewoundHistory, isTrue);
+        expect(transport.sendsLatePictures, isTrue);
         final page = expectLater(
           transport.requestHistory({'op': 'page', 'before': 7}),
           throwsA(isA<AcpTransportClosedException>()),
         );
         await channel.remoteClose();
         await page.timeout(const Duration(seconds: 5));
+        expect(transport.sendsLatePictures, isFalse);
         await expectLater(
           transport.requestHistory({'op': 'index'}),
           throwsA(isA<AcpTransportClosedException>()),

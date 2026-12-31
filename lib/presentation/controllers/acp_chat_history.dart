@@ -81,14 +81,17 @@ class AcpChatHistory extends ChangeNotifier {
   AcpChatHistory({
     required Future<String> Function(AcpJsonMap request) request,
     required bool Function() available,
+    void Function(domain.AcpTimeline page)? onPage,
     this.maxEntries = 3000,
     this.maxPagesBytes = 24 * 1024 * 1024,
     this.retryDelay = const Duration(seconds: 2),
   }) : _request = request,
-       _available = available;
+       _available = available,
+       _onPage = onPage;
 
   final Future<String> Function(AcpJsonMap request) _request;
   final bool Function() _available;
+  final void Function(domain.AcpTimeline page)? _onPage;
 
   /// Most timeline entries kept in one run, unless they are all near the
   /// reader.
@@ -697,6 +700,7 @@ class AcpChatHistory extends ChangeNotifier {
         'pages': _pages.length + 1,
       },
     );
+    _onPage?.call(page.timeline);
     return page;
   }
 
@@ -1469,6 +1473,7 @@ class AcpChatHistories {
         AcpChatHistory(
           request: (request) => _manager.requestHistory(key, request),
           available: () => _manager.pagesHistory(key),
+          onPage: (page) => _manager.loadPagePictures(key, page),
         );
     return _histories[key.value] = history;
   }

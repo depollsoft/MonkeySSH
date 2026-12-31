@@ -14,6 +14,7 @@ import 'package:equatable/equatable.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../domain/models/acp_elicitation_questions.dart';
+import '../../domain/models/acp_late_picture.dart';
 import '../../domain/models/acp_quota.dart';
 import '../../domain/models/mcp_ui.dart';
 
@@ -684,6 +685,9 @@ enum AcpImageSourceKind {
 
   /// The image is an `http`/`https` URI that requires an explicit resolver.
   networkUri,
+
+  /// The host sends the image after the words around it.
+  latePicture,
 }
 
 /// An image referenced by a prompt or embedded in assistant Markdown.
@@ -701,13 +705,14 @@ class AcpImageContent extends Equatable {
     Uint8List? bytes,
     this.uri,
     this.dataUri,
+    this.latePicture,
     this.mimeType,
     this.label,
     this.decodeWidth,
     this.decodeHeight,
   }) : _bytes = bytes == null ? null : Uint8List.fromList(bytes),
        assert(
-         bytes != null || dataUri != null || uri != null,
+         bytes != null || dataUri != null || uri != null || latePicture != null,
          'AcpImageContent requires bytes, a data URI, or a URI',
        );
 
@@ -723,6 +728,9 @@ class AcpImageContent extends Equatable {
   /// Encoded inline image data, decoded by the image widget off the UI isolate
   /// for large payloads. [uri] remains available as a fallback.
   final String? dataUri;
+
+  /// The image that the host sends after the words, in place of [dataUri].
+  final AcpLatePicture? latePicture;
 
   /// The image URI (`data:`, `file:`, `http:`/`https:`), when not in memory.
   final String? uri;
@@ -744,6 +752,7 @@ class AcpImageContent extends Equatable {
     if (_bytes != null) {
       return AcpImageSourceKind.bytes;
     }
+    if (latePicture != null) return AcpImageSourceKind.latePicture;
     final value = dataUri ?? uri ?? '';
     if (value.startsWith('data:')) {
       return AcpImageSourceKind.dataUri;
@@ -758,6 +767,7 @@ class AcpImageContent extends Equatable {
   List<Object?> get props => [
     _bytes,
     dataUri,
+    latePicture,
     uri,
     mimeType,
     label,

@@ -1052,6 +1052,7 @@ func (b *acpBridge) appendTranscriptTailLocked(
 			children = children[1:]
 		}
 		add(data)
+		frames[len(frames)-1].entrySequence = entry.sequence
 	}
 	for _, child := range children {
 		announce(child)
