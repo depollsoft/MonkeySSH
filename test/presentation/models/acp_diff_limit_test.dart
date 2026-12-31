@@ -653,6 +653,19 @@ void main() {
     const patch = '--- a/$_path\n+++ b/$_path\n@@ -1 +1 @@\n-before\n+after';
     for (final (name, output, notice) in [
       ('complete', patch, false),
+      ('SQL deletion', patch.replaceFirst('-before', '--- comment'), false),
+      (
+        'added pluses',
+        patch
+            .replaceFirst('+after', '+++ comment\n+after')
+            .replaceFirst('+1 @@', '+1,2 @@'),
+        false,
+      ),
+      (
+        'Codex SQL deletion',
+        '*** Begin Patch\n*** Update File: $_path\n@@\n--- comment\n+after\n*** End Patch',
+        false,
+      ),
       (
         'Codex',
         '*** Begin Patch\n*** Update File: $_path\n@@\n-before\n+after\n*** End Patch',

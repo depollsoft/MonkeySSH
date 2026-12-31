@@ -3931,21 +3931,20 @@ bool _completeTextPatch(String source, List<AcpDiff> diffs) {
   // original source as well, including repeated edits of the same file.
   int count(String pattern) =>
       RegExp(pattern, multiLine: true).allMatches(text).length;
-  final oldFiles = count(r'^---[ \t]');
-  final newFiles = count(r'^\+\+\+[ \t]');
+  // Match the paired headers that the display parser uses for splitting.
+  // A single "--- comment" can be a deleted SQL comment inside a hunk.
+  final fileHeaders = count(r'^---[ \t].*\r?\n\+\+\+[ \t]');
   final gitFiles = count(r'^diff --git[ \t]');
   if (hasAcpCodexPatchHeader(text)) {
     // Codex uses a closing marker instead of counted hunks.
-    return oldFiles == 0 &&
-        newFiles == 0 &&
+    return fileHeaders == 0 &&
         gitFiles == 0 &&
         count(r'^\*\*\* Begin Patch\r?$') == 1 &&
         count(r'^\*\*\* End Patch\r?$') == 1 &&
         text.endsWith('\n*** End Patch') &&
         count(r'^\*\*\* (?:Update|Add|Delete) File:') == diffs.length;
   }
-  return oldFiles == diffs.length &&
-      newFiles == diffs.length &&
+  return fileHeaders == diffs.length &&
       (gitFiles == 0 || gitFiles == diffs.length) &&
       diffs.every((diff) => _hasCompleteHunks(diff.unifiedDiff));
 }
