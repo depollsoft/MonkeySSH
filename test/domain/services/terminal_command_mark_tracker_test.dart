@@ -13,6 +13,24 @@ void main() {
   }
 
   group('TerminalCommandMarkTracker', () {
+    test('joins long soft wraps and keeps spaces and hard line breaks', () {
+      final tracker = TerminalCommandMarkTracker();
+      final terminal = createWiredTerminal(tracker)..resize(32, 16);
+      final line = 'abcdefgh ' * 1000;
+      terminal.write(
+        '\x1b]133;A\x07\$ \x1b]133;B\x07cat report\r\n'
+        '\x1b]133;C\x07'
+        '$line\r\n\r\n  last  \r\n   \r\n'
+        '\x1b]133;D;0\x07',
+      );
+
+      final block = tracker.latestCommandBlock()!;
+      expect(block.output, '$line\n\n  last  ');
+      expect(block.outputLineCount, 3);
+      expect(tracker.blockById(block.id)!.output, block.output);
+      expect(tracker.commandBlocks().single.output, block.output);
+    });
+
     test('extracts command, exit status, cwd, and output from OSC 133', () {
       final tracker = TerminalCommandMarkTracker();
       createWiredTerminal(tracker).write(

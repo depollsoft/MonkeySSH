@@ -68,6 +68,51 @@ void main() {
   });
 
   group('showTerminalCommandBlockActionSheet', () {
+    testWidgets('limits layout of long output while keeping its full text', (
+      tester,
+    ) async {
+      final output = '${'a' * 4095}🍌${'b' * 20000}';
+      final block = TerminalCommandBlock(
+        id: 1,
+        outputRow: 1,
+        command: 'cat report.json',
+        output: output,
+      );
+      TerminalCommandBlockAction? action;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () async {
+                  action = await showTerminalCommandBlockActionSheet(
+                    context,
+                    block: block,
+                    canRerun: true,
+                  );
+                },
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      final preview = tester
+          .widgetList<Text>(find.byType(Text))
+          .singleWhere((text) => text.maxLines == 6);
+      expect(preview.data!.length, lessThan(5000));
+      expect(preview.data, endsWith('🍌'));
+      expect(preview.semanticsLabel, output);
+      await tester.ensureVisible(find.text('Copy Output'));
+      await tester.tap(find.text('Copy Output'));
+      await tester.pumpAndSettle();
+      expect(action, TerminalCommandBlockAction.copyOutput);
+      expect(block.output, output);
+    });
+
     testWidgets('shows Fix with Agent for failed block and returns action', (
       tester,
     ) async {

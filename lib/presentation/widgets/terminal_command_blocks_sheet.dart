@@ -119,6 +119,14 @@ class _TerminalCommandBlockActionSheet extends StatelessWidget {
         .take(6)
         .join('\n');
 
+    // maxLines clips the result, but Flutter still shapes the whole paragraph.
+    // Keep a generous prefix for the six visible lines. Assistive technology
+    // and command actions can still use the complete text.
+    const previewLimit = 4096;
+    final visiblePreview = outputPreviewLines.length > previewLimit
+        ? outputPreviewLines.characters.take(previewLimit).toString()
+        : outputPreviewLines;
+
     return SafeArea(
       top: false,
       child: ConstrainedBox(
@@ -204,7 +212,10 @@ class _TerminalCommandBlockActionSheet extends StatelessWidget {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        outputPreviewLines,
+                        visiblePreview,
+                        semanticsLabel: visiblePreview == outputPreviewLines
+                            ? null
+                            : outputPreviewLines,
                         maxLines: 6,
                         overflow: TextOverflow.ellipsis,
                         style: FluttyTheme.monoStyle.copyWith(
