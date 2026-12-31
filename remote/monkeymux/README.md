@@ -564,26 +564,28 @@ all of a command's output so far for every new line. A client that lists
 A client that cannot make the frame drops the connection and attaches again
 from the last sequence it has, without `card_deltas`.
 
-The bridge compares each text with the one at the same place in the last card
-of the same call. What the call is and the tool's input, which no output gets
-into, it takes over as they are. Of any other text it takes over only whole
-lines: those that are still there after more was added at the end or removed at
-the beginning, or those that kept their place. An agent that shortens a text can
-cut a line at either end and put a note next to it: a few short lines, or a
-longer one and a blank line. So at both ends such a note and the first longer
-line next to it always go as text, and so do a title, a path or any other text
-without a line break, however short.
+The bridge takes only one thing from the last card of the same call: whole lines
+of a text, for the text at the same path, which means under the same field names
+and at the same places in lists. These are the lines that are still there after
+more was added at the end or removed at the beginning, or those that kept their
+place. Everything else goes as text each time, also what did not change: short
+texts, numbers, field names, the title and the tool's input.
 
-The bridge does not look for new output in older output, because the size of a
-frame would then tell somebody who watches the connection whether a command
-printed something twice. What a size can still show is that a whole line was
-printed again exactly where the old one would have been, in a card of which at
-least half stayed the same. The bridge cannot tell that from a line that is
-still there, and without such lines a card that repeats its text would not
-shrink. A size does not show it for a part of a line, so nobody can guess a
-secret piece by piece. One case is left: an agent that cuts a text in its middle
-and puts a note between the two halves. The bridge cannot see that. No agent is
-known to do so in a card that it sends again.
+That keeps the size of a frame from telling too much to somebody who watches the
+connection. It depends only on which whole lines are alike, never on a part of a
+line or on another value, so nobody can guess a secret piece by piece. An agent
+that shortens a text can cut a line at either end and put a note next to it: a few
+short lines, or a longer one and a blank line. So at both ends such a note and the
+first longer line next to it always go as text. The bridge does not look for new
+output in older output either.
+
+Two cases are left. A size can show that a whole line was printed again exactly
+where the old one would have been, in a card of which at least half stayed the
+same. The bridge cannot tell that from a line that is still there, and without
+such lines a card that repeats its text would not shrink. The other case is an
+agent that cuts a text in its middle and puts a note between the two halves,
+which the bridge cannot see. No agent is known to do so in a card that it sends
+again.
 
 ### Output that nobody can see
 

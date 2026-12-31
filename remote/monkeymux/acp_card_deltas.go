@@ -34,21 +34,10 @@ const (
 	// most two there. Without a limit, output that has only short lines would
 	// always go whole.
 	acpCardNoteLines = 16
-	// acpCardFirstLines is how many lines after the beginning are looked for in
-	// the last card, and acpCardSearches in how many places each.
+	// acpCardFirstLines is how many of the first whole lines are looked for in the
+	// last card, in case the first ones are only a note and a line that was cut.
 	acpCardFirstLines = 4
-	acpCardSearches   = 256
 )
-
-// acpCardOwnFields are, from the outside in, the fields of a line that say what
-// was called and that no output gets into. Any other can have some: a title can
-// say what a tool does right now, and an agent can add fields of its own.
-var acpCardOwnFields = [][]string{
-	{"version", "type", "bridgeId", "sequence", "data"},
-	{"jsonrpc", "method", "params"},
-	{"sessionId", "update"},
-	{"sessionUpdate", "toolCallId", "kind", "status", "rawInput"},
-}
 
 // acpCardOf says which call an event is the card of.
 type acpCardOf struct {
@@ -164,29 +153,29 @@ func (l *acpCardLines) slotFor(card acpCardOf) int {
 }
 
 // acpCardParts returns the parts that make line out of base, or nil if they
-// would not save half of it. It compares each JSON string in line with the one
-// at the same place in base. In the fields that no output gets into, see
-// acpCardOwnFields, it takes over a string that is the same. In all others it
-// takes over only whole lines.
+// would not save half of it. Only one thing is ever taken from base: whole lines
+// of a text, for the text at the same path in line, see acpCardSameLines. All
+// else goes as text, also what is the same: short texts, numbers, names of
+// fields, and what is around them.
 //
-// What a tool adds to its output is not looked for in what it printed before:
-// the size of a packet would tell whether the two are alike. The two cards alone
-// cannot show whether a line is still there or was printed again, so a size can
-// confirm a guess of a whole line that was printed exactly where the old one
-// would have been. That is accepted, because no card that repeats its text would
-// shrink without such lines. A size says nothing about a part of a line, from
-// which a guess could be built up piece by piece. So the lines at both ends of
-// a text, where an agent can have cut one, always go as text; see acpCardEdge.
+// So the size of a packet can only depend on which whole lines are alike. It
+// says nothing about a part of a line or about a value, from which a guess could
+// be built up piece by piece. What a tool adds to its output is not looked for
+// in what it printed before either. The two cards alone cannot show whether a
+// line is still there or was printed again, so a size can confirm a guess of a
+// whole line that was printed exactly where the old one would have been. That is
+// accepted, because no card that repeats its text would shrink without it.
 func acpCardParts(base, line []byte) []any {
+	type span struct{ start, end int }
+	texts := map[string]span{}
+	eachAcpCardText(base, func(path string, start, end int) { texts[path] = span{start, end} })
 	var parts []any
 	var same struct{ at, from, bytes int } // line[at:] is base[from:], not in parts yet
 	text, added := 0, 0                    // where the text not in parts starts
-	characters := true                     // half a character would change in JSON
 	add := func(to int) {
 		if to > text {
 			parts = append(parts, string(line[text:to]))
 			added += to - text
-			characters = characters && utf8.Valid(line[text:to])
 		}
 	}
 	flush := func() {
@@ -196,50 +185,59 @@ func acpCardParts(base, line []byte) []any {
 			text = same.at + same.bytes
 		}
 	}
-	take := func(at, from, bytes int) {
-		if at != same.at+same.bytes || from != same.from+same.bytes {
-			flush()
-			same.at, same.from, same.bytes = at, from, 0
-		}
-		same.bytes += bytes
-	}
-	depth, foreign := 0, 0 // foreign is the depth of a field that output can be in
-	for was, at := 0, 0; at < len(line); {
-		oldStart, oldEnd := acpCardString(base, was)
-		start, end := acpCardString(line, at)
-		if bytes.Equal(base[was:oldStart], line[at:start]) {
-			take(at, was, oldStart-was)
-		}
-		for _, c := range line[at:start] {
-			switch c {
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
+	eachAcpCardText(line, func(path string, start, end int) {
+		old := texts[path]
+		acpCardSameLines(base[old.start:old.end], line[start:end], func(at, from, bytes int) {
+			at, from = start+at, old.start+from
+			if at != same.at+same.bytes || from != same.from+same.bytes {
+				flush()
+				same.at, same.from, same.bytes = at, from, 0
 			}
-		}
-		old, now := base[oldStart:oldEnd], line[start:end]
-		if bytes.HasPrefix(line[end:], []byte(`":`)) && (depth <= foreign || foreign == 0 && depth <= len(acpCardOwnFields)) {
-			foreign = depth
-			if slices.Contains(acpCardOwnFields[depth-1], string(now)) {
-				foreign = 0
-			}
-		}
-		if foreign == 0 && bytes.Equal(old, now) {
-			take(start, oldStart, len(old))
-		} else {
-			acpCardSameLines(old, now, func(at, from, bytes int) {
-				take(start+at, oldStart+from, bytes)
-			})
-		}
-		was, at = oldEnd, end
-	}
+			same.bytes += bytes
+		})
+	})
 	flush()
 	add(len(line))
-	if !characters || added > len(line)/2 || !bytes.Equal(joinAcpCardParts(base, parts), line) {
+	if added > len(line)/2 || !bytes.Equal(joinAcpCardParts(base, parts), line) {
 		return nil
 	}
 	return parts
+}
+
+// eachAcpCardText reports each string in line, which is valid JSON, that is a
+// value and not too short to take anything from. The path has the names and the
+// places in lists that lead to it.
+func eachAcpCardText(line []byte, report func(path string, start, end int)) {
+	type step struct {
+		name  []byte // with its quotes, or nil in a list
+		index int
+	}
+	var steps []step
+	for start, end := 0, 0; end < len(line); {
+		from := end
+		start, end = acpCardString(line, from)
+		for _, c := range line[from:start] {
+			switch c {
+			case '{', '[':
+				steps = append(steps, step{})
+			case '}', ']':
+				steps = steps[:len(steps)-1]
+			case ',':
+				steps[len(steps)-1].index++
+			}
+		}
+		if bytes.HasPrefix(line[end:], []byte(`":`)) {
+			steps[len(steps)-1].name = line[start-1 : end+1]
+		} else if end-start >= acpCardMatchBytes {
+			var path []byte
+			for _, step := range steps {
+				if path = append(path, step.name...); step.name == nil {
+					path = fmt.Appendf(path, "[%d]", step.index)
+				}
+			}
+			report(string(path), start, end)
+		}
+	}
 }
 
 // acpCardString returns where the first JSON string after line[at] starts and
@@ -265,32 +263,35 @@ func acpCardString(line []byte, at int) (start, end int) {
 	return start, end
 }
 
-// acpCardLineEnds returns 0 and where each line ends in the text of a JSON
-// string, without what is behind the last one. A backslash that the text itself
-// has is written as two, so an n after it is no line break.
-func acpCardLineEnds(text []byte) []int {
-	ends := []int{0}
+// acpCardText is the text of a JSON string. Its line i is text[ends[i]:ends[i+1]],
+// and what is behind the last line break is no line. Those from first on that are
+// before last are whole lines.
+type acpCardText struct {
+	text        []byte
+	ends        []int
+	first, last int
+}
+
+func (t acpCardText) line(i int) []byte { return t.text[t.ends[i]:t.ends[i+1]] }
+
+// newAcpCardText finds the lines of text. A backslash that the text itself has
+// is written as two, so an n after it is no line break.
+func newAcpCardText(text []byte) acpCardText {
+	t := acpCardText{text: text, ends: []int{0}}
 	for at := 0; ; {
 		next := bytes.IndexByte(text[at:], '\\')
 		if next < 0 {
-			return ends
+			break
 		}
 		at = min(at+next+2, len(text))
 		if text[at-1] == 'n' {
-			ends = append(ends, at)
+			t.ends = append(t.ends, at)
 		}
 	}
-}
-
-// acpCardWholeLines returns acpCardLineEnds, and the first and the last of them
-// between which every line is a whole one.
-func acpCardWholeLines(text []byte) (ends []int, first, last int) {
-	ends = acpCardLineEnds(text)
-	lines := len(ends) - 1
-	size := func(line int) int { return ends[line+1] - ends[line] }
-	first = acpCardEdge(lines, size)
-	last = lines - acpCardEdge(lines, func(line int) int { return size(lines - 1 - line) })
-	return ends, first, max(first, last)
+	lines := len(t.ends) - 1
+	t.first = acpCardEdge(lines, func(line int) int { return len(t.line(line)) })
+	t.last = lines - acpCardEdge(lines, func(line int) int { return len(t.line(lines - 1 - line)) })
+	return t
 }
 
 // acpCardEdge returns how many lines at an end of a text may not be whole. An
@@ -315,38 +316,53 @@ func acpCardEdge(lines int, size func(line int) int) int {
 // start, and from the first one of which that is true only from the end, counted
 // from there.
 func acpCardSameLines(old, now []byte, report func(at, from, bytes int)) {
-	olds, next, oldLast := acpCardWholeLines(old)
-	nows, first, nowLast := acpCardWholeLines(now)
-	for line := first; line < min(nowLast, first+acpCardFirstLines); line++ {
-		rest, searches := now[nows[line]:nows[nowLast]], 0
-		for place := next; place < oldLast && searches < acpCardSearches; place++ {
-			kept := old[olds[place]:olds[oldLast]]
-			if len(kept) < acpCardMatchBytes {
-				break
-			}
-			if bytes.HasPrefix(rest, kept[:acpCardMatchBytes]) {
-				searches++
-				if bytes.HasPrefix(rest, kept) {
-					report(nows[line], olds[place], len(kept))
-					return
-				}
-			}
+	was, is := newAcpCardText(old), newAcpCardText(now)
+	for line := is.first; line < min(is.last, is.first+acpCardFirstLines); line++ {
+		from := was.ends[was.last-acpCardKept(was, is, line)]
+		if kept := was.ends[was.last] - from; kept >= acpCardMatchBytes {
+			report(is.ends[line], from, kept)
+			return
 		}
 	}
-	more := len(olds) - len(nows)
-	for line, shift := first, 0; line < nowLast; line++ {
-		text := now[nows[line]:nows[line+1]]
+	next, more := was.first, len(was.ends)-len(is.ends)
+	for line, shift := is.first, 0; line < is.last; line++ {
+		text := is.line(line)
 		same := func(place int) bool {
-			return place >= next && place < oldLast && bytes.Equal(text, old[olds[place]:olds[place+1]])
+			return place >= next && place < was.last && bytes.Equal(text, was.line(place))
 		}
 		if shift == 0 && !same(line) && same(line+more) {
 			shift = more
 		}
 		if place := line + shift; same(place) {
-			report(nows[line], olds[place], len(text))
+			report(is.ends[line], was.ends[place], len(text))
 			next = place + 1
 		}
 	}
+}
+
+// acpCardKept returns how many of the last lines of was are, in the same order,
+// the lines of is from first on. It is the search of Knuth, Morris and Pratt,
+// which needs no limit: one on lines that only begin alike would show in the size.
+func acpCardKept(was, is acpCardText, first int) int {
+	lines, kept := is.last-first, 0
+	fewer := make([]int, lines+1) // how many can still be right if one more is not
+	try := func(line []byte) {
+		for kept > 0 && !bytes.Equal(line, is.line(first+kept)) {
+			kept = fewer[kept]
+		}
+		if bytes.Equal(line, is.line(first+kept)) {
+			kept++
+		}
+	}
+	for line := 1; line < lines; line++ {
+		try(is.line(first + line))
+		fewer[line+1] = kept
+	}
+	kept = 0
+	for place := max(was.first, was.last-lines); place < was.last; place++ {
+		try(was.line(place))
+	}
+	return kept
 }
 
 // joinAcpCardParts is what the client does with the parts.

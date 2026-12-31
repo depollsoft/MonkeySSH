@@ -311,12 +311,22 @@ func TestAcpCardDeltasSendWhatACommandPrintsOnce(t *testing.T) {
 	for number := range 3000 {
 		fmt.Fprintln(&numbers, number)
 	}
+	openCode := func(output string) string { return openCodeCard("root", "build", "in_progress", output) }
+	repeated := strings.Join(strings.SplitAfter(cardTestOutput(125), "\n"), strings.Repeat("the same line again and again and again\n", 7))
 	for name, test := range map[string]struct {
 		prints string
+		card   func(string) string
 		times  int // how much smaller the frames have to be
 	}{
-		"long lines":  {cardTestOutput(1000), 30},
-		"short lines": {numbers.String(), 10},
+		"long lines":        {cardTestOutput(1000), openCode, 20},
+		"short lines":       {numbers.String(), openCode, 7},
+		"lines that repeat": {repeated + repeated, openCode, 20},
+		"behind a note without a blank line": {cardTestOutput(1000), func(output string) string {
+			if hidden := len(output) - 30000; hidden > 0 {
+				output = fmt.Sprintf("[%d bytes in front of this are not shown]\n%s", hidden, output[hidden:])
+			}
+			return testCardText("root", "build", output)
+		}, 20},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -325,7 +335,7 @@ func TestAcpCardDeltasSendWhatACommandPrintsOnce(t *testing.T) {
 			output, whole := "", 0
 			for index, line := range strings.SplitAfter(test.prints, "\n") {
 				output += line
-				message := cardTestMessage(uint64(index+1), openCodeCard("root", "build", "in_progress", output))
+				message := cardTestMessage(uint64(index+1), test.card(output))
 				var sent bytes.Buffer
 				if err := client.writeFrame(&sent, message); err != nil {
 					t.Fatal(err)
@@ -339,7 +349,7 @@ func TestAcpCardDeltasSendWhatACommandPrintsOnce(t *testing.T) {
 			if got := app.parts + app.whole; got > whole/test.times {
 				t.Fatalf("sent %d bytes for %d of output in %d of frames", got, len(output), whole)
 			}
-			if per := app.parts / app.deltas; per > 750 {
+			if per := app.parts / app.deltas; per > 1200 {
 				t.Fatalf("%d bytes for each line of output", per)
 			}
 		})
@@ -363,7 +373,7 @@ func TestAcpCardDeltasSendTheLinesThatChanged(t *testing.T) {
 		}
 		whole += len(want)
 	}
-	if got := app.parts + app.whole; app.deltas != 99 || got > whole/8 {
+	if got := app.parts + app.whole; app.deltas != 99 || got > whole/7 {
 		t.Fatalf("sent %d bytes of %d, with %d changes", got, whole, app.deltas)
 	}
 }
@@ -484,105 +494,213 @@ func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
 	}
 }
 
-// Two cards have the same known text around a part of a line, wherever an agent
-// can put one. The size of the second must not tell whether the parts are alike.
-func TestAcpCardDeltasDoNotTellAPartOfALine(t *testing.T) {
-	t.Parallel()
-	encode := func(text string) string {
+// cardGuess makes pairs of cards of one call. In them, @ stands for a secret and
+// # for what somebody takes it for, anywhere in both cards: a part of a line, a
+// text, a number or the name of a field. Only no whole line with # in the middle
+// of a text is like one with @ in the middle of the other, see acpCardParts.
+type cardGuess struct{ *rand.Rand }
+
+func (g cardGuess) one(of ...string) string { return of[g.IntN(len(of))] }
+
+// text is what an agent can make of lines: with a cut one and a note at each end.
+func (g cardGuess) text(lines []string) string {
+	known, mark := strings.Repeat("known ", 9), g.one("@", "#")
+	begin := g.one("", "", mark+"\n", mark+"\n", "file "+mark+"\n", mark+" "+known+"\n")
+	switch g.IntN(5) {
+	case 0:
+		begin = g.one("...\n\n", "```\n", strings.Repeat("\n", acpCardNoteLines)) + begin
+	case 1:
+		blank := g.one("\n", "\r\n")
+		begin = "[... 1234567890 bytes are not shown ...]" + blank + blank + begin
+	}
+	end := g.one("", "", mark, mark+"\n", mark+"\n", `C:\new\`+mark+"\n", known+mark, known+mark+"\n")
+	switch g.IntN(5) {
+	case 0:
+		end += g.one("\n```", "\n\n[running]\n", strings.Repeat("\n", acpCardNoteLines))
+	case 1:
+		end += "\n\n[It has been running for 1234567890 seconds]" + g.one("", "\n")
+	}
+	return begin + strings.Join(lines, "") + end
+}
+
+// texts are what a command has printed, and that some time later: more lines at
+// the end or less, and some fewer at the beginning.
+func (g cardGuess) texts() (texts [2]string) {
+	lines := strings.SplitAfter(cardTestOutput(150), "\n")
+	if g.IntN(20) == 0 { // a line after many that begin as it does
+		alike := strings.Repeat("the token is @@@@@@@@ a\n", 300)
+		end := "the token is ######## b\n" + strings.Join(lines[:120], "")
+		return [2]string{lines[130] + alike + end + lines[131], lines[130] + end + lines[131] + lines[132]}
+	}
+	start, end := g.IntN(20), 120+g.IntN(10)
+	nextStart, nextEnd := start+g.IntN(9), end+g.IntN(12)-1
+	changed := g.IntN(3) == 0
+	if changed {
+		nextStart = start
+	}
+	// Where one text ends, the other can have a whole line.
+	whole := g.one("@\n", "#\n")
+	for _, at := range []int{start, max(0, nextStart-1), end, nextEnd} {
+		if g.IntN(2) == 0 {
+			lines[at] = whole
+		}
+	}
+	for range g.IntN(4) {
+		lines[start+g.IntN(end-start)] = g.one("@ in a line\n", "# in some line\n", "token=@\n", "token=#!\n")
+	}
+	texts[0] = g.text(lines[start:end])
+	if changed {
+		lines[(start+end)/2] = g.one("another line\n", "one more\nand another\n")
+	}
+	texts[1] = g.text(lines[nextStart:nextEnd])
+	return texts
+}
+
+// value is a JSON value, with text in it or without.
+func (g cardGuess) value(text string, depth int) string {
+	switch kind := g.IntN(8); {
+	case depth < 3 && kind < 3:
+		return g.fields(text, depth+1)
+	case depth < 3 && kind == 3:
+		list := g.value(text, depth+1)
+		for range g.IntN(3) {
+			list = g.one(list+","+g.value("", depth+1), g.value("", depth+1)+","+list)
+		}
+		return "[" + list + "]"
+	case text != "":
 		encoded, _ := json.Marshal(text)
 		return string(encoded)
+	case kind < 6:
+		return g.one("7", "true", "@", "#", "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,#,18]", "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,@,18]")
+	default:
+		return `"` + g.one("", "done", "@", "#", "cat #", "cat @", strings.Repeat("known ", 9)+g.one("@", "#")) + `"`
 	}
-	output := cardTestOutput(60)
-	lines := strings.SplitAfter(output, "\n")
-	more := cardTestOutput(120)[len(output):]
-	short := strings.Join(lines[:14], "") // under 1 KB
-	card := func(fields string) string {
-		return historyTestUpdate("root", "tool_call_update", `"toolCallId":"build",`+fields)
-	}
-	text := func(text string) string {
-		return card(`"status":"in_progress","content":[{"type":"content","content":{"type":"text","text":` + encode(text) + `}}]`)
-	}
-	many := func(text string) string {
-		return card(`"rawOutput":[` + strings.Repeat(`{"output":`+encode(text)+`},`, 9) + `{"exit":0}]`)
-	}
-	field := func(fields string) string {
-		return card(fields + `,"content":[{"type":"content","content":{"type":"text","text":` + encode(output) + `}}]`)
-	}
-	for name, test := range map[string]struct {
-		card  func(part string) string
-		tells bool
-		first func(part string) string // the first card, if not the same
-	}{
-		// This one is accepted, and shows that the test can tell.
-		"a whole line": {func(part string) string { return text(output + part + "\n" + more) }, true, nil},
+}
 
-		"at the beginning":    {func(part string) string { return text(part + "\n" + output) }, false, nil},
-		"behind a short note": {func(part string) string { return text("...\n\n" + part + "\n" + output) }, false, nil},
-		"behind a long note": {func(part string) string {
-			return text("[... 1234567890 bytes omitted ...]\r\n\r\n" + part + "\n" + output)
-		}, false, nil},
-		"at the end":                             {func(part string) string { return text(output + part) }, false, nil},
-		"at the end, with a line end":            {func(part string) string { return text(output + part + "\n") }, false, nil},
-		"at the end of a code block":             {func(part string) string { return text("```\n" + output + part + "\n```") }, false, nil},
-		"in front of a short note":               {func(part string) string { return text(output + part + "\n\n[running]\n") }, false, nil},
-		"in front of a long note":                {func(part string) string { return text(output + part + "\n\n[Running for 1234567890 seconds now]\n") }, false, nil},
-		"in front of a long note at the end":     {func(part string) string { return text(output + part + "\n[Output cut, the full text is in a file]") }, false, nil},
-		"at the beginning of many short outputs": {func(part string) string { return many(part + "\n" + short) }, false, nil},
-		"at the end of many short outputs":       {func(part string) string { return many(short + part) }, false, nil},
-		"alone, many times": {func(part string) string {
-			return field(`"rawOutput":[` + strings.Repeat(`{"output":`+encode(part)+`},`, 9) + `{"exit":0}]`)
-		}, false, nil},
-		"in a title":                      {func(part string) string { return field(`"title":` + encode(part)) }, false, nil},
-		"in a place":                      {func(part string) string { return field(`"locations":[{"path":` + encode(part) + `}]`) }, false, nil},
-		"in a field that nobody knows":    {func(part string) string { return field(`"data":` + encode(part)) }, false, nil},
-		"in a field named as another one": {func(part string) string { return field(`"_meta":{"status":` + encode(part) + `}`) }, false, nil},
-		"in such a field around the update": {func(part string) string {
-			return strings.Replace(text(output), `"update":`, `"_meta":{"status":`+encode(part)+`},"update":`, 1)
-		}, false, nil},
-		"in the name of a field":  {func(part string) string { return field(`"_meta":{` + encode(part) + `:true}`) }, false, nil},
-		"behind the tool's input": {func(part string) string { return field(`"rawInput":{"command":"a"},"last":` + encode(part)) }, false, nil},
-		"where a whole line was, at the end": {func(part string) string { return text(output + part + "\n") }, false, func(part string) string {
-			return text(output + part + "\n" + more)
-		}},
-		"where the last whole line was, at the end": {func(part string) string { return text(output + part + "\n") }, false, func(part string) string {
-			return text(output + part + "\n" + lines[0])
-		}},
-		"where a whole line was, at the beginning": {func(part string) string { return text(part + "\n" + more) }, false, func(part string) string {
-			return text(output + part + "\n" + more)
-		}},
-		"where the end was, in a changed text": {func(part string) string {
-			return text(strings.Replace(output, lines[30], "another line\n", 1) + part + "\n" + more[:len(more)/4])
-		}, false, func(part string) string {
-			return text(output + part + "\n")
-		}},
-	} {
-		if test.first == nil {
-			test.first = test.card
+func (g cardGuess) fields(text string, depth int) string {
+	fields := []string{`"` + g.one("rawInput", "rawOutput", "output") + `":` + g.value(text, depth)}
+	for range g.IntN(4) {
+		fields = append(fields, `"`+g.one("title", "status", "kind", "rawInput", "rawOutput", "output", "@", "#")+`":`+g.value("", depth))
+	}
+	g.Shuffle(len(fields), func(i, j int) { fields[i], fields[j] = fields[j], fields[i] })
+	return "{" + strings.Join(fields, ",") + "}"
+}
+
+func (g cardGuess) cards() (cards [2]string) {
+	texts := g.texts()
+	seed := g.Uint64()
+	for index, text := range texts {
+		around := g
+		if g.IntN(8) > 0 { // the same fields in both
+			around.Rand = rand.New(rand.NewPCG(seed, 0))
 		}
-		for _, length := range []int{1, 20, 60} {
-			size := func(guess string) int {
-				client := &acpBridgeClient{cards: new(acpCardLines)}
-				app := &cardTestApp{T: t}
-				var sent bytes.Buffer
-				for index, card := range []string{test.first(strings.Repeat("s", length)), test.card(guess)} {
-					sent.Reset()
-					message := cardTestMessage(uint64(index+1), card)
-					if err := client.writeFrame(&sent, message); err != nil {
-						t.Fatal(err)
-					}
-					if app.restore(sent.String()) != cardTestLine(t, message) {
-						t.Fatalf("%s: frame %d changed", name, index)
-					}
-				}
-				if app.deltas == 0 {
-					t.Errorf("%s: sent whole", name)
-				}
-				return sent.Len()
+		cards[index] = `"toolCallId":"build",` + strings.TrimPrefix(around.fields(text, 0), "{")
+	}
+	for range max(0, g.IntN(4)-2) {
+		from, to := g.one("@", "rawOutput", "output", "status"), g.one("#", "rawInput", "title")
+		cards[1] = strings.Replace(cards[1], `"`+from+`"`, `"`+to+`"`, 1)
+	}
+	for index, card := range cards {
+		cards[index] = historyTestUpdate("root", "tool_call_update", strings.TrimSuffix(card, "}"))
+	}
+	return cards
+}
+
+// The size of a card must not tell whether a guess is right, unless it is one of
+// a whole line.
+func TestAcpCardDeltasSizesDoNotConfirmAGuess(t *testing.T) {
+	t.Parallel()
+	size := func(cards [2]string, secret, guess string) (int, bool) {
+		client := &acpBridgeClient{cards: new(acpCardLines)}
+		app := &cardTestApp{T: t}
+		var sent bytes.Buffer
+		for index, card := range cards {
+			sent.Reset()
+			message := cardTestMessage(uint64(index+1), strings.NewReplacer("@", secret, "#", guess).Replace(card))
+			if err := client.writeFrame(&sent, message); err != nil {
+				t.Fatal(err)
 			}
-			right, wrong := size(strings.Repeat("s", length)), size(strings.Repeat("x", length))
-			if tells := right != wrong; tells != test.tells {
-				t.Errorf("%s, %d characters: %d bytes for the right guess, %d for a wrong one", name, length, right, wrong)
+			if app.restore(sent.String()) != cardTestLine(t, message) {
+				t.Fatalf("frame %d changed: %s", index, card)
 			}
+		}
+		return sent.Len(), app.deltas > 0
+	}
+	random := cardGuess{rand.New(rand.NewPCG(1, 1))}
+	digits := func(length int) string {
+		text := []byte(strconv.Itoa(1 + random.IntN(9)))
+		for len(text) < length {
+			text = append(text, byte('0'+random.IntN(10)))
+		}
+		return string(text)
+	}
+	const rounds = 5000
+	changes := 0
+	for round := range rounds {
+		cards := random.cards()
+		secret := digits(1 + random.IntN(8)*random.IntN(9))
+		wrong := digits(len(secret))
+		if random.IntN(2) == 0 { // all right but the end
+			wrong = secret[:len(secret)-1] + wrong[:1]
+		}
+		right, change := size(cards, secret, secret)
+		if other, _ := size(cards, secret, wrong); other != right {
+			t.Fatalf("round %d: %d bytes for the right guess, %d for %s instead of %s\n%s\n%s", round, right, other, wrong, secret, cards[0], cards[1])
+		}
+		if change {
+			changes++
+		}
+	}
+	if changes < rounds/2 {
+		t.Errorf("only %d of %d cards were sent as a change", changes, rounds)
+	}
+
+	// A whole line at the same place is accepted, and shows that sizes can tell.
+	output := cardTestOutput(60)
+	line := func(mark string) string {
+		return testCardText("root", "build", output+strings.Repeat(mark, 9)+"\n"+output)
+	}
+	cards := [2]string{line("@"), line("#")}
+	right, _ := size(cards, "1234", "1234")
+	if wrong, _ := size(cards, "1234", "1235"); wrong == right {
+		t.Errorf("%d bytes for a whole line, whether it is the same or not", right)
+	}
+}
+
+// Lines are taken only from the text at the same path.
+func TestAcpCardDeltasCompareTheSamePath(t *testing.T) {
+	t.Parallel()
+	encoded, _ := json.Marshal(cardTestOutput(100))
+	for name, test := range map[string]struct {
+		first, second string
+		change        bool
+	}{
+		"the same":              {`"rawOutput":{"output":TEXT}`, `"rawOutput":{"output":TEXT}`, true},
+		"behind new fields":     {`"rawOutput":{"output":TEXT}`, `"title":"a","meta":[[{"a":[1]}],[]],"rawOutput":{"exit":[0,1],"output":TEXT}`, true},
+		"behind another text":   {`"rawOutput":{"output":TEXT}`, `"title":"` + strings.Repeat("title", 9) + `","rawOutput":{"output":TEXT}`, true},
+		"another name":          {`"rawOutput":TEXT`, `"rawInput":TEXT`, false},
+		"another name outside":  {`"rawOutput":{"output":TEXT}`, `"rawInput":{"output":TEXT}`, false},
+		"further inside":        {`"rawOutput":{"output":TEXT}`, `"rawOutput":{"output":{"output":TEXT}}`, false},
+		"in a list":             {`"content":TEXT`, `"content":[TEXT]`, false},
+		"in a list in a list":   {`"content":[TEXT]`, `"content":[[TEXT]]`, false},
+		"the same in a list":    {`"content":[[1,2],{"a":3},TEXT]`, `"content":[{"a":[3,4,5]},"b",TEXT,6]`, true},
+		"another one in a list": {`"content":[{"text":TEXT}]`, `"content":[{"text":""},{"text":TEXT}]`, false},
+	} {
+		client := &acpBridgeClient{cards: new(acpCardLines)}
+		app := &cardTestApp{T: t}
+		for index, fields := range []string{test.first, test.second} {
+			var sent bytes.Buffer
+			message := cardTestMessage(uint64(index+1), historyTestUpdate("root", "tool_call_update",
+				`"toolCallId":"a",`+strings.Replace(fields, "TEXT", string(encoded), 1)))
+			if err := client.writeFrame(&sent, message); err != nil {
+				t.Fatal(err)
+			}
+			if app.restore(sent.String()) != cardTestLine(t, message) {
+				t.Fatalf("%s: frame %d changed", name, index)
+			}
+		}
+		if change := app.deltas > 0; change != test.change {
+			t.Errorf("%s: sent as a change: %t", name, change)
 		}
 	}
 }
@@ -775,7 +893,7 @@ func TestAcpCardDeltasGoToTheDevicesThatAsk(t *testing.T) {
 	if app.deltas != len(want)-2 {
 		t.Fatalf("%d of %d cards were sent as a change", app.deltas, len(want))
 	}
-	if got, all := app.parts+app.whole, len(strings.Join(want, "")); got > all/4 {
+	if got, all := app.parts+app.whole, len(strings.Join(want, "")); got > all/3 {
 		t.Fatalf("sent %d bytes of %d", got, all)
 	}
 }
@@ -926,7 +1044,7 @@ func TestAcpCardDeltasWaitWhileTheAppIsAway(t *testing.T) {
 		h.fromBridge(bridge, line.String())
 		sent += line.Len()
 	}
-	for range 100 {
+	for range 70 {
 		send("tool_call_update")
 	}
 	if responses := h.readUntilQuiet(100 * time.Millisecond); len(responses) != 0 {
