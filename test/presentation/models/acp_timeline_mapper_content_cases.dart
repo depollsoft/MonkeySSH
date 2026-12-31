@@ -246,6 +246,58 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
       expect(withAudio.audio.map((clip) => clip.data), ['BBBB']);
     });
 
+    test('a large picture whose copy MonkeyMux emptied keeps its file link', () {
+      // MonkeyMux passes on one of the two copies that Claude sends. With both,
+      // this update is over what the timeline keeps of one.
+      final picture = 'QUJD' * (150 * 1024);
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson(<String, Object?>{
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 't',
+            'title': 'Read shot.png',
+            'kind': 'read',
+            'rawInput': {'file_path': '/repo/shot.png'},
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson(<String, Object?>{
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 't',
+            'status': 'completed',
+            'rawOutput': [
+              {
+                'type': 'image',
+                'source': {
+                  'type': 'base64',
+                  'data': '',
+                  'media_type': 'image/png',
+                },
+              },
+            ],
+            'content': [
+              {
+                'type': 'content',
+                'content': {
+                  'type': 'image',
+                  'data': picture,
+                  'mimeType': 'image/png',
+                },
+              },
+            ],
+          }),
+        );
+
+      final timeline = builder.snapshot();
+      final card = _map(timeline.entries).single as p.AcpToolCallEntry;
+      final image = card.toolCall.images.single;
+
+      expect(timeline.overflowed, isFalse);
+      expect(image.uri, '/repo/shot.png');
+      expect(image.dataUri, 'data:image/png;base64,$picture');
+      expect(card.toolCall.rawOutput, isNull);
+    });
+
     test('hides assistant-only MCP UI tool resources across precomputed, fallback, rawOutput, and merge paths', () {
       // 1. Precomputed mcpUiAttachments from AcpToolCallEntry.merge:
       //    assistant-only UI resource is hidden while user-visible sibling
