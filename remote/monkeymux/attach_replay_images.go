@@ -62,6 +62,11 @@ func (s *muxServer) attachReplayImagesLocked(
 			if event.id == "" || event.delete || event.mappingOnly || event.animation {
 				continue
 			}
+			// One that makes a virtual placement with its data may since have
+			// been sent with another placement and the same data.
+			if kittyNonZero(event.control["U"]) {
+				continue
+			}
 			if token, ok := window.kittyImageToken[event.id]; ok && len(window.kittyImageAnimations[event.id]) == 0 {
 				tokens[event.id] = token
 			}
