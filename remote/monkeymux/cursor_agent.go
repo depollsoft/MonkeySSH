@@ -87,8 +87,7 @@ func cursorPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	ruleContent := cursorCustomInstructionsRuleContent(ctx.customInstructions())
-	plugin, mcpPayload, hasMcp, err := ctx.cursorLaunchPluginPayload(ruleContent)
+	plugin, mcpPayload, ruleContent, err := ctx.cursorLaunchPluginPayload(ctx.customInstructions())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -101,7 +100,7 @@ func cursorPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	if _, err := ctx.writeJSON(filepath.Join(plugin, "hooks", "hooks.json"), hooks); err != nil {
 		return nil, nil, err
 	}
-	if hasMcp {
+	if mcpPayload != nil {
 		if _, err := writeAgentLaunchFile(directory, filepath.Join(plugin, ".mcp.json"), string(mcpPayload)+"\n"); err != nil {
 			return nil, nil, err
 		}

@@ -354,7 +354,7 @@ class _ProjectAttentionState extends ConsumerState<_ProjectAttention> {
     if (attentionSurfaceVisible(context)) {
       _alerts = watchWaitingWindows(ref, [
         for (final entry in widget.group.hosts) ...entry.connectionIds,
-      ]);
+      ], includeTaskRequests: ref.watch(muxInboxViewProvider));
     }
     final alerts = _alerts;
     if (alerts.isEmpty) return const SizedBox.shrink();

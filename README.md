@@ -89,8 +89,12 @@ permission requests. The agent may use its own tools and keep session history.
 | **Files** | SFTP browser, upload/download, remote file creation, direct remote text editing, syntax highlighting, path-aware navigation from terminal output |
 | **Automation** | Snippets, variable-aware snippet insertion, host auto-connect commands, saved agent launch presets |
 | **Networking** | Local and remote port forwards for tunnels, dashboards, previews, and remote services, live per-session forward controls, automatic proxying for detected remote listeners, an in-app browser for forwarded ports with file uploads, downloads, and site permissions, and Android device debugging over the current SSH session |
-| **Keys and trust** | Generate/import/export Ed25519 and RSA keys, verify SSH host fingerprints, track trusted hosts locally |
+| **Keys and trust** | Generate, import and export Ed25519, hybrid ML-DSA-44 + Ed25519 and RSA keys, verify SSH host fingerprints, track trusted hosts locally |
 | **Security and portability** | PIN + biometrics, auto-lock, encrypted offline transfer bundles, encrypted full-app migration packages, no required cloud sync, telemetry sharing off by default |
+
+For post-quantum sign-in, choose **ML-DSA** in **Add SSH Key** or **Generate a post-quantum key** in **Key Login**. The server must accept `ssh-mldsa44-ed25519`, enabled in [OpenSSH 10.6](https://www.openssh.org/txt/release-10.6). Regenerate any experimental `ssh-mldsa44-ed25519@openssh.com` keys before importing them. Ed25519 remains the default for compatibility.
+
+Key Login installs the public key over SSH and verifies a new login before switching the host to that key. If a server starts presenting a hybrid host key, verify its new fingerprint with the administrator before replacing a saved key. Session key exchange separately prefers `mlkem768x25519-sha256` whenever the server offers it.
 
 The SFTP editor opens UTF-8 text files up to 10 MB. It shows files over 1 MB in pages, including Markdown source. Use the arrows to turn pages or tap the page number to jump. **Save** writes the entire file, including edits on other pages.
 

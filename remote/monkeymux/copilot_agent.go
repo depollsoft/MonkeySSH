@@ -43,13 +43,15 @@ func copilotPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 		return nil, nil, err
 	}
 	prefix := []string{"--plugin-dir", filepath.Join(directory, plugin)}
+	bundle := ctx.customInstructions()
 	if mcpArgs, ok, err := ctx.copilotOrchestratorMcpArgs(); err != nil {
 		return nil, nil, err
 	} else if ok {
 		prefix = append(prefix, mcpArgs...)
+		bundle = bundle.withTerminalTaskStatus(ctx.env)
 	}
 	env := ctx.env
-	if mergedEnv, err := withCopilotCustomInstructionsEnv(env, directory, ctx.customInstructions()); err == nil {
+	if mergedEnv, err := withCopilotCustomInstructionsEnv(env, directory, bundle); err == nil {
 		env = mergedEnv
 	}
 	return prefix, env, nil

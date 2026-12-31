@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.394"
+	monkeyMuxVersion                  = "0.1.396"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -657,6 +657,9 @@ var (
 )
 
 type controlMessage struct {
+	TaskReport *taskReport `json:"taskReport,omitempty"`
+	TaskInput  uint64      `json:"taskInput,omitempty"`
+
 	Role           string   `json:"role,omitempty"`
 	ID             string   `json:"id,omitempty"`
 	Type           string   `json:"type,omitempty"`
@@ -814,6 +817,8 @@ type controlMessage struct {
 }
 
 type controlResponse struct {
+	TaskInput uint64 `json:"taskInput,omitempty"`
+
 	ID                 string                 `json:"id,omitempty"`
 	Type               string                 `json:"type"`
 	Status             string                 `json:"status,omitempty"`
@@ -863,6 +868,8 @@ type controlResponse struct {
 }
 
 type windowSnapshot struct {
+	TaskStatus                string   `json:"taskStatus,omitempty"`
+	SettledAt                 int64    `json:"settledAtEpochSeconds,omitempty"`
 	ID                        string   `json:"id"`
 	Index                     int      `json:"index"`
 	Name                      string   `json:"name"`
@@ -960,6 +967,8 @@ type serverRestore struct {
 }
 
 type restoreWindowState struct {
+	NativeTask windowTask `json:"nativeTask,omitzero"`
+
 	ID                        string   `json:"id,omitempty"`
 	Index                     int      `json:"index,omitempty"`
 	Name                      string   `json:"name,omitempty"`
@@ -1014,6 +1023,8 @@ type restoreWindowState struct {
 }
 
 type muxServer struct {
+	nextTerminalTaskInput uint64 // guarded by mu
+
 	recovery        *recoveryWriter
 	discardRecovery bool
 	// unrestored holds the saved windows Restore could not bring back.
@@ -1167,6 +1178,8 @@ type muxServer struct {
 }
 
 type muxWindow struct {
+	task                      windowTask
+	taskInput                 uint64
 	agentSessionWatch         *agentSessionWatch
 	inputMu                   sync.Mutex
 	replies                   windowReplyQueue
@@ -1494,6 +1507,7 @@ type terminalOutputParserSnapshot struct {
 }
 
 type windowBroadcastIdentity struct {
+	taskStatus                string
 	name                      string
 	cwd                       string
 	worktreePathsKey          string
@@ -5651,12 +5665,14 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 			}
 			recovered = chat
 			if chat.acpBridge != nil {
+				state.NativeTask = windowTask{}
 				// Only the new bridge will own this window. The old id lets a
 				// reconnecting device recognize its detached conversation.
 				state.NativeAcpPreviousBridgeIDs = previousNativeAcpBridgeIDs(state.NativeAcpPreviousBridgeIDs, state.NativeAcpBridgeID, "")
 				state.NativeAcpBridgeID = chat.id
 			}
 		}
+		state.NativeTask = state.restoredNativeTask(recoveryCtx)
 		options := createWindowOptionsForRestore(state, restore.StartInYoloMode)
 		options.windowID = reservedIDs[i]
 		if recovered != nil && len(options.args) == 0 {
@@ -5832,6 +5848,7 @@ func createWindowOptionsForRestore(
 			agentTool:                  agentTool,
 			agentToolConfirmed:         agentTool != "",
 			nativeAcpBridgeID:          state.NativeAcpBridgeID,
+			nativeTask:                 state.NativeTask,
 			nativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
 			nativeAcpProviderID:        state.NativeAcpProviderID,
 			nativeAcpDefaultStore:      state.NativeAcpDefaultStore,
@@ -6015,6 +6032,7 @@ func isShellRestoreWindow(state restoreWindowState) bool {
 }
 
 type createWindowOptions struct {
+	nativeTask                 windowTask
 	windowID                   string
 	name                       string
 	pinned                     bool
@@ -6342,6 +6360,8 @@ func (s *muxServer) createWindowWithStarter(
 		index:                      len(s.windows),
 		order:                      windowOrder,
 		pinned:                     options.pinned,
+		task:                       options.nativeTask,
+		taskInput:                  options.nativeTask.Input,
 		name:                       name,
 		cwd:                        cwd,
 		worktreePaths:              initialWorktreePaths,
@@ -10136,11 +10156,16 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			Session: s.session,
 		})
 	case "orchestrator_status":
+		var input uint64
+		if request.Orchestrator && request.WindowToken != "" {
+			input = s.terminalTaskInput(request.WindowToken)
+		}
 		client.send(controlResponse{
-			ID:      request.ID,
-			Type:    "orchestrator_status",
-			Status:  "ok",
-			Session: s.session,
+			TaskInput: input,
+			ID:        request.ID,
+			Type:      "orchestrator_status",
+			Status:    "ok",
+			Session:   s.session,
 		})
 	case "list_windows":
 		cached := request.Cached && client != nil && client.conn != nil
@@ -10229,6 +10254,8 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		// The window has been published. Send any process, session and
 		// version changes later via window_updated.
 		s.scheduleProcessMetadataRefresh(window)
+	case "report_task_status", "resume_task":
+		s.handleTaskStatus(client, request)
 	case "rename_window":
 		id := request.WindowID
 		if id == "" && request.WindowIndex != nil {
@@ -11179,6 +11206,7 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 		return
 	}
 	if window.nativeAcpSessionID != "" {
+		window.task = windowTask{}
 		window.agentSessionTitle = ""
 	}
 	window.setNativeAcpSessionIDLocked(sessionID)
@@ -11546,6 +11574,8 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		Name:                       window.name,
 		Active:                     s.activeID == window.id,
 		Pinned:                     window.pinned,
+		TaskStatus:                 window.task.Status,
+		SettledAt:                  window.task.SettledAt,
 		Notifications:              copyPendingWindowOscNotifications(window.notificationOscs),
 		CurrentCommand:             window.currentCommandLocked(),
 		CurrentPath:                window.cwd,
@@ -12103,6 +12133,10 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 }
 
 func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool, error) {
+	return s.closeWindowIfCurrent(windowID, handoff, nil)
+}
+
+func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *taskExpiry) (bool, error) {
 	var replay []byte
 	var imageFollowUp []byte
 	var activeChanged bool
@@ -12135,6 +12169,10 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 		s.mu.Unlock()
 		return false, fmt.Errorf("window %q not found", windowID)
 	}
+	if expiry != nil && !expiry.matchesLocked(s, initialWindow) {
+		s.mu.Unlock()
+		return false, nil
+	}
 	nativeAcpBridgeID = initialWindow.nativeAcpBridgeID
 	if nativeAcpBridgeID != "" {
 		initialWindow.closing = true
@@ -12143,7 +12181,11 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 
 	if nativeAcpBridgeID != "" {
 		var err error
-		nativeAcpBridgeSocket, nativeAcpBridgeStopping, err = beginStopNativeAcpBridgeForWindow(nativeAcpBridgeID)
+		if expiry != nil {
+			nativeAcpBridgeSocket, nativeAcpBridgeStopping, err = stopSettledChat(nativeAcpBridgeID, expiry.task)
+		} else {
+			nativeAcpBridgeSocket, nativeAcpBridgeStopping, err = beginStopNativeAcpBridgeForWindow(nativeAcpBridgeID)
+		}
 		if err != nil {
 			s.mu.Lock()
 			if current := s.windowByIDLocked(windowID); current != nil && !current.closed {
@@ -12188,6 +12230,12 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 			return shouldShutdown, nil
 		}
 		return false, fmt.Errorf("window %q not found", windowID)
+	}
+	// Terminal input may have arrived while we waited for attachMu.
+	if expiry != nil && nativeAcpBridgeID == "" && !expiry.matchesLocked(s, window) {
+		s.mu.Unlock()
+		s.attachMu.Unlock()
+		return false, nil
 	}
 	// A native upgrade leaves the old process hosting the chat bridges.
 	// Freeze its complete layout before the first terminal is removed.
@@ -13779,6 +13827,11 @@ func (w *muxWindow) noteForegroundCommandLocked(pgrp int, command string) {
 	}
 	w.foregroundCommand = command
 	w.foregroundCommandPid = pgrp
+	// exec can replace one agent with another without changing the group.
+	if w.task.processGroup > 0 && pgrp > 0 && !w.task.belongsToTerminalLocked(w, pgrp) {
+		w.task = windowTask{}
+		w.taskInput = 0
+	}
 }
 
 // foregroundAppOwnsScreenLocked reports whether a program other than the
@@ -15296,7 +15349,12 @@ func (s *muxServer) writeWindowDataLocked(
 		window.wheelGovernor.reset(profile)
 	}
 	window.wheelGovernor.paneRows = window.screenHeight
+	window.wheelGovernor.utf8Mouse = window.privateModes["1005"]
 	if !response {
+		if window.nativeAcpBridgeID == "" && (window.task.Status != "" || window.taskInput != 0) &&
+			(bracketedPaste || window.task.inputResumes(data, window.wheelGovernor.utf8Mouse)) {
+			s.resumeTaskLocked(window)
+		}
 		if bracketedPaste {
 			// A paste must reach the pty untouched; treat it as opaque so the
 			// governor neither rewrites wheel-shaped bytes in the payload nor
@@ -19263,6 +19321,7 @@ func agentToolFromRetainedMetadata(
 
 func (w *muxWindow) broadcastIdentityLocked() windowBroadcastIdentity {
 	identity := windowBroadcastIdentity{
+		taskStatus:                w.task.Status,
 		name:                      w.name,
 		cwd:                       w.cwd,
 		worktreePathsKey:          strings.Join(w.worktreePaths, "\x00"),
@@ -21286,7 +21345,12 @@ func (s *muxServer) startAgentSessionTitleRefresher() {
 	go func() {
 		ticker := time.NewTicker(agentSessionTitleRefreshInterval)
 		defer ticker.Stop()
-		for range ticker.C {
+		var nextExpiryCheck time.Time
+		for now := range ticker.C {
+			if !now.Before(nextExpiryCheck) {
+				nextExpiryCheck = now.Add(time.Hour)
+				s.expireSettledTasks(now)
+			}
 			if !s.refreshQuietAgentSessionTitles() {
 				return
 			}

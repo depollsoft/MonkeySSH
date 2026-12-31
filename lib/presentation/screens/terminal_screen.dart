@@ -43,6 +43,8 @@ import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/agent_usage_rings.dart';
 import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/command_names.dart';
+import '../../domain/models/connection_attention.dart'
+    show acpSessionWaitingReason;
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/host_notifications.dart';
 import '../../domain/models/host_project.dart';
@@ -162,6 +164,7 @@ import '../widgets/linked_artifacts_sheet.dart';
 import '../widgets/monkey_terminal_view.dart';
 import '../widgets/monkeymux_offer_sheet.dart';
 import '../widgets/monkeymux_recovery_dialog.dart';
+import '../widgets/mux_inbox.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';
