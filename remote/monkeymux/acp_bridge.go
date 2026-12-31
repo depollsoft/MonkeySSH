@@ -4927,7 +4927,8 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 		}
 		// Coalesce immediately available streaming frames for non-lease clients;
 		// lease-aware writers flush per frame so a takeover immediately preempts
-		// queued frames instead of delivering frames already buffered in bw.
+		// queued frames instead of delivering frames already buffered in bw. The
+		// others get no backlog: only a shared view's load is held.
 		displaced := false
 		if !client.leaseAware {
 			for bw.Buffered() < 32*1024 {

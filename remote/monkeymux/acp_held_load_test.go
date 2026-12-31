@@ -232,6 +232,30 @@ func TestAcpHeldLoadSendsAShortReplayAsEver(t *testing.T) {
 	}
 }
 
+// The writer joins queued frames for a view without a lease, and would send a
+// released hold among them as an empty one.
+func TestAcpHeldLoadIsOnlyForAViewWithALease(t *testing.T) {
+	t.Parallel()
+	h := newHeldLoadTest(t)
+	h.leave()
+	h.conn, h.reader = attachTestClient(t, h.bridge, acpWireMessage{
+		Capabilities: []string{acpSharedAttachCapability, acpHistoryPagesCapability, "transcript_tail"},
+		ClientToken:  testTokenMac,
+		ReplayMode:   "adaptive",
+	})
+	for h.read().Type != "replay_end" {
+	}
+	h.load(1 << 20)
+	if client, hold := h.view(); client == nil || client.leaseAware || hold != nil {
+		t.Fatal("the load of a view without a lease is held")
+	}
+	said := publishHistoryTurns(t, h.bridge, 0, 20, 100)
+	h.answer()
+	if got := historyTestSaid(t, h.readReplay(1)); !slices.Equal(got, said) {
+		t.Fatalf("replay said %q", got)
+	}
+}
+
 // What the transcript cannot keep must reach the view, without a wait for the
 // rest of the load.
 func TestAcpHeldLoadSendsWhatTheTranscriptLeavesOut(t *testing.T) {
