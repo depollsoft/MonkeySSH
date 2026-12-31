@@ -1932,12 +1932,19 @@ class AcpSessionManager {
           ? recoveryBridge
           : null;
       final hostPolicy = recovery?.permissionPolicy;
+      final cachedMode = _SessionController._restartModeFor(previous);
+      // A helper that predates recoveryMode can still report an edit
+      // grant newer than a cached Plan or Default on this device.
+      final fallbackMode =
+          hostPolicy == AcpPermissionPolicy.autoAcceptEdits &&
+              cachedMode != 'auto'
+          ? 'accept-edits'
+          : cachedMode;
       final restartMode =
           permissionPolicy == null ||
               permissionPolicy == AcpPermissionPolicy.autoAcceptEdits
           ? _SessionController._confirmedRestartMode(
-              recovery?.recoveryMode ??
-                  _SessionController._restartModeFor(previous),
+              recovery?.recoveryMode ?? fallbackMode,
               hostPolicy ?? previous?.permissionPolicy,
             )
           : null;
@@ -18360,10 +18367,15 @@ class _SessionController {
         state.key.providerId != AcpBuiltinProviderIds.antigravity) {
       return null;
     }
-    return _confirmedRestartMode(
-      _modeOption(state)?.currentValue ?? state.modeState?.currentModeId,
-      state.permissionPolicy,
-    );
+    final mode =
+        _modeOption(state)?.currentValue ?? state.modeState?.currentModeId;
+    // Older clients could save a local edit grant without switching
+    // Antigravity out of Default. Request only that edit capability.
+    if ((mode == 'default' || mode == null) &&
+        state.permissionPolicy == AcpPermissionPolicy.autoAcceptEdits) {
+      return 'accept-edits';
+    }
+    return _confirmedRestartMode(mode, state.permissionPolicy);
   }
 
   static String? _confirmedRestartMode(

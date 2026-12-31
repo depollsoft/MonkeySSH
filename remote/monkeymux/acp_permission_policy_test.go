@@ -40,6 +40,18 @@ func TestAntigravityAutoPermissionMode(t *testing.T) {
 	}
 	const provider = "builtin:antigravity-acp"
 	const edits = acpPermissionPolicyAutoAcceptEdits
+	// An Auto child must stop when its parent drops from full approval
+	// to edits only, even though local Auto requests only get edit grants.
+	for _, requested := range []string{
+		classifyHandoffPermissionModeValue(provider, spec, "auto"),
+		classifyHandoffPermissionOptionValue(provider, mode, "auto"),
+	} {
+		task := handoffTask{maxAppliedPolicy: edits}
+		task.recordAppliedPermissionPolicyLocked(recordedHandoffAppliedPolicy(requested, acpPermissionPolicyYolo))
+		if task.maxAppliedPolicy != acpPermissionPolicyYolo {
+			t.Errorf("Auto child retained at %q, could survive parent downgrade", task.maxAppliedPolicy)
+		}
+	}
 	if !handoffModeValueExceedsPolicy(provider, spec, "auto", edits) ||
 		!handoffConfigOptionValueExceedsPolicy(provider, mode, "auto", edits) {
 		t.Error("an edits-only handoff must not be able to select Auto")

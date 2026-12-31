@@ -2467,6 +2467,69 @@ void main() {
           },
         );
       }
+      for (final (helper, previous, override, expected) in [
+        (true, 'default', null, 'accept-edits'),
+        (true, 'plan', null, 'accept-edits'),
+        (false, 'default', null, 'accept-edits'),
+        (false, 'default', AcpPermissionPolicy.ask, 'default'),
+      ]) {
+        test(
+          'legacy edit grant with $previous (helper $helper, override $override)',
+          () async {
+            final first = buildManager(connector(initialMode: previous));
+            final old = await startNew(first, providerId: providerId);
+            final saved = _SavedChat(
+              first.state
+                  .byKeyValue(old.value)!
+                  .copyWith(
+                    permissionPolicy: helper
+                        ? AcpPermissionPolicy.ask
+                        : AcpPermissionPolicy.autoAcceptEdits,
+                  ),
+            );
+            final bridge = recoveryConnector(
+              policy: AcpPermissionPolicy.autoAcceptEdits,
+            );
+            final manager = buildManager(bridge, savedChats: saved);
+            final key = helper
+                ? AcpSessionKey.of(
+                    hostId: 1,
+                    providerId: providerId,
+                    bridgeId: 'replacement',
+                    acpSessionId: old.acpSessionId,
+                  )
+                : old;
+            if (helper) {
+              bridge.availableBridges.add(key.bridgeId);
+              manager.adoptRestoredBridge(
+                key,
+                previousBridgeIds: [old.bridgeId],
+              );
+            }
+            final result = await manager.reconnectSession(
+              hostId: 1,
+              providerId: providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              cwd: '/repo',
+              restoredWindow: helper,
+              permissionPolicy: override,
+            );
+            final next = (result as AcpSessionLaunchStarted).key;
+            final state = manager.state.byKeyValue(next.value)!;
+            expect(
+              (state.configOptions.single as AcpSelectConfigOption)
+                  .currentValue,
+              expected,
+            );
+            expect(
+              state.permissionPolicy,
+              override ?? AcpPermissionPolicy.autoAcceptEdits,
+            );
+          },
+        );
+      }
+
       for (final cold in [false, true]) {
         test(
           'fresh adapter uses explicit Ask or the saved predecessor (cold $cold)',

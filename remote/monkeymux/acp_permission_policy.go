@@ -444,7 +444,7 @@ func inferHandoffPermissionChoice(providerID, current string, choices []handoffM
 	for _, c := range choices {
 		// Antigravity offers Auto alongside Accept edits, without a YOLO
 		// choice. The agent itself decides which commands are safe.
-		if providerID == "builtin:antigravity-acp" && !dedicated && current == "auto" && c.id == "accept-edits" {
+		if !dedicated && isAntigravityAuto(providerID, current) && c.id == "accept-edits" {
 			return acpPermissionPolicyAutoAcceptEdits
 		}
 		if c.id == current {
@@ -452,6 +452,13 @@ func inferHandoffPermissionChoice(providerID, current string, choices []handoffM
 		}
 	}
 	return classifyHandoffPermissionChoice(current, currentName, dedicated, choicesHaveExplicitYolo(choices, dedicated))
+}
+
+// A mode selected by a child is tracked at the minimum parent tier
+// that permits it. This high-water mark can stop the child on a later
+// downgrade. It never grants permissions to the child or to local edits.
+func isAntigravityAuto(providerID, mode string) bool {
+	return providerID == "builtin:antigravity-acp" && mode == "auto"
 }
 
 func classifyHandoffPermissionOptionValue(providerID string, opt handoffConfigOption, value any) string {
@@ -473,6 +480,9 @@ func classifyHandoffPermissionOptionValue(providerID string, opt handoffConfigOp
 		if !ok {
 			return ""
 		}
+		if isHandoffModeSelectOption(opt) && isAntigravityAuto(providerID, sVal) {
+			return acpPermissionPolicyYolo
+		}
 		dedicated := isHandoffPermissionConfigOption(opt)
 		if !dedicated && !isHandoffPermissionModeOption(opt) {
 			return ""
@@ -486,6 +496,9 @@ func classifyHandoffPermissionOptionValue(providerID string, opt handoffConfigOp
 }
 
 func classifyHandoffPermissionModeValue(providerID string, spec handoffSelectSpec, value string) string {
+	if isAntigravityAuto(providerID, value) {
+		return acpPermissionPolicyYolo
+	}
 	if !isHandoffPermissionModeSpec(spec) {
 		return ""
 	}
@@ -693,7 +706,7 @@ func selectHandoffPermissionModeValue(spec handoffSelectSpec, targetPolicy strin
 // Auto can authorize commands inside Antigravity. Its local edit policy
 // describes what MonkeyMux may approve, not what a child may select.
 func antigravityAutoExceedsPolicy(providerID, mode, allowedPolicy string) bool {
-	return providerID == "builtin:antigravity-acp" && mode == "auto" &&
+	return isAntigravityAuto(providerID, mode) &&
 		allowedPolicy != "" && allowedPolicy != acpPermissionPolicyYolo
 }
 

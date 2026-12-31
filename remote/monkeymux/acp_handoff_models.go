@@ -1423,7 +1423,10 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 						return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
 							label, handoffClip(key, handoffMaxModelLabelClip), handoffClip(v, handoffMaxModelLabelClip))
 					}
-					requestedPolicy = classifyHandoffPermissionChoice(v, "", false, true)
+					requestedPolicy = classifyHandoffPermissionModeValue(task.agent.ProviderID, handoffSelectSpec{optionID: key}, v)
+					if requestedPolicy == "" {
+						requestedPolicy = classifyHandoffPermissionChoice(v, "", false, true)
+					}
 				} else if isHandoffPermissionConfigID(key) {
 					requestedPolicy = classifyHandoffPermissionChoice(v, "", true, true)
 					if allowedPolicy == acpPermissionPolicyReadOnly {
@@ -1747,6 +1750,11 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 	if problem := validateHandoffSessionOptionsForPolicy(task.agent.ProviderID, label, finalOpts, targetPolicy); problem != "" {
 		s.mu.Unlock()
 		return problem
+	}
+	// An agent already in Auto needs no switch RPC, but still requires
+	// full approval from the parent for the lifetime of this task.
+	if isAntigravityAuto(task.agent.ProviderID, finalOpts.modeSpec().current) {
+		task.recordAppliedPermissionPolicyLocked(acpPermissionPolicyYolo)
 	}
 	task.appliedProviderPolicy = targetPolicy
 	s.mu.Unlock()
