@@ -1816,6 +1816,8 @@ void main() {
       FakeAcpBridgeConnector connector({
         String initialMode = 'default',
         bool legacyOnly = false,
+        bool keepDefault = false,
+        bool Function()? failLoad,
         void Function(FakeAcpTransport, Object)? onEdits,
         void Function(FakeAcpTransport, Object)? onDefault,
         Completer<void Function()>? pendingPrompt,
@@ -1834,7 +1836,20 @@ void main() {
           },
           onRequest: (wire, id, method, params) {
             if (method == 'session/set_mode') {
+              if (keepDefault) {
+                wire.notify('session/update', {
+                  'sessionId': 'agy',
+                  'update': {
+                    'sessionUpdate': 'current_mode_update',
+                    'currentModeId': 'default',
+                  },
+                });
+              }
               wire.reply(id, const <String, Object?>{});
+              return true;
+            }
+            if (method == 'session/load' && failLoad?.call() == true) {
+              wire.replyError(id, -32603, 'Load failed');
               return true;
             }
             if (method == 'session/new' || method == 'session/load') {
@@ -2144,10 +2159,61 @@ void main() {
         },
       );
 
+      test('a legacy restore keeps the agent-reported Default', () async {
+        await configStore.saveConfigOption(
+          1,
+          providerId,
+          configId: 'mode',
+          value: 'auto',
+        );
+        final bridge = connector(legacyOnly: true, keepDefault: true);
+        final manager = buildManager(bridge);
+        final key = await startNew(manager, providerId: providerId);
+        expect(
+          bridge.transportList.single
+              .paramsFor('session/set_mode')
+              .single['modeId'],
+          'auto',
+        );
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(state.modeState!.currentModeId, 'default');
+        expect(state.permissionPolicy, AcpPermissionPolicy.ask);
+      });
+
+      test('retry after replacement load failure keeps Auto', () async {
+        var fail = true;
+        final bridge = connector(failLoad: () => fail);
+        final manager = buildManager(bridge);
+        final key = await startNew(manager, providerId: providerId);
+        await manager.setConfigOption(key, configId: 'mode', value: 'auto');
+        await manager.prompt(key, const [AcpTextContent('hi')]);
+        await manager.detachSession(key);
+        bridge.availableBridges.clear();
+        final first = await manager.reconnectSession(
+          hostId: 1,
+          providerId: providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+          onSessionPublished: (_) {},
+        );
+        final failed = (first as AcpSessionLaunchFailed).key!;
+        fail = false;
+        final result = await manager.retrySetup(failed);
+        expect(result, isA<AcpSessionLaunchStarted>());
+        expect(
+          bridge.transportList.last
+              .paramsFor('session/set_config_option')
+              .single['value'],
+          'auto',
+        );
+      });
+
       FakeAcpBridgeConnector recoveryConnector({
         String? mode,
         AcpPermissionPolicy? policy,
         bool Function()? loaded,
+        bool Function()? settledWhen,
       }) => connector(
         metadataBuilder: (id) => id == 'replacement'
             ? MonkeyMuxAcpBridgeMetadata(
@@ -2159,7 +2225,10 @@ void main() {
                 openSessionIds: const {'agy'},
                 sessionId: loaded?.call() == true ? 'agy' : null,
                 recoveryPending: loaded?.call() != true,
-                recoveryMode: mode,
+                recoveryMode:
+                    settledWhen?.call() == true && loaded?.call() == true
+                    ? null
+                    : mode,
                 permissionPolicy: policy,
                 clientCount: 0,
                 pendingRequestCount: 0,
@@ -2242,34 +2311,77 @@ void main() {
         },
       );
 
-      test('joins a chat another device already recovered without changing its mode', () async {
-        late final FakeAcpBridgeConnector bridge;
-        bridge = recoveryConnector(
-          mode: 'auto',
-          policy: AcpPermissionPolicy.autoAcceptEdits,
-          loaded: () => bridge.statusCount > 0,
+      for (final settled in [true, false]) {
+        test(
+          'refresh distinguishes a completed load from an interrupted restore (settled $settled)',
+          () async {
+            late final FakeAcpBridgeConnector bridge;
+            bridge = recoveryConnector(
+              mode: 'auto',
+              policy: AcpPermissionPolicy.autoAcceptEdits,
+              loaded: () => bridge.statusCount > 0,
+              settledWhen: () => settled,
+            );
+            bridge.availableBridges.add('replacement');
+            final manager = buildManager(bridge);
+            final result = await manager.reconnectSession(
+              hostId: 1,
+              providerId: providerId,
+              bridgeId: 'replacement',
+              acpSessionId: 'agy',
+              cwd: '/repo',
+              restoredWindow: true,
+            );
+            expect(result, isA<AcpSessionLaunchStarted>());
+            expect(
+              bridge.transportList.last
+                  .paramsFor('session/set_config_option')
+                  .map((p) => p['value']),
+              settled ? <String>[] : ['auto'],
+            );
+            final key = (result as AcpSessionLaunchStarted).key;
+            expect(
+              manager.state.byKeyValue(key.value)!.permissionPolicy,
+              settled
+                  ? AcpPermissionPolicy.ask
+                  : AcpPermissionPolicy.autoAcceptEdits,
+            );
+          },
         );
-        bridge.availableBridges.add('replacement');
-        final manager = buildManager(bridge);
-        final result = await manager.reconnectSession(
-          hostId: 1,
-          providerId: providerId,
-          bridgeId: 'replacement',
-          acpSessionId: 'agy',
-          cwd: '/repo',
-          restoredWindow: true,
-        );
-        expect(result, isA<AcpSessionLaunchStarted>());
-        expect(
-          bridge.transportList.last.paramsFor('session/set_config_option'),
-          isEmpty,
-        );
-        final key = (result as AcpSessionLaunchStarted).key;
-        expect(
-          manager.state.byKeyValue(key.value)!.permissionPolicy,
-          AcpPermissionPolicy.ask,
-        );
-      });
+      }
+
+      test(
+        'detached chat on the same bridge finishes interrupted recovery',
+        () async {
+          var retry = false;
+          final bridge = recoveryConnector(
+            mode: 'auto',
+            policy: AcpPermissionPolicy.autoAcceptEdits,
+            loaded: () => true,
+            settledWhen: () => !retry,
+          );
+          bridge.availableBridges.add('replacement');
+          final manager = buildManager(bridge);
+          Future<AcpSessionLaunchResult> open() => manager.reconnectSession(
+            hostId: 1,
+            providerId: providerId,
+            bridgeId: 'replacement',
+            acpSessionId: 'agy',
+            cwd: '/repo',
+            restoredWindow: true,
+          );
+          final first = (await open() as AcpSessionLaunchStarted).key;
+          await manager.detachSession(first);
+          retry = true;
+          expect(await open(), isA<AcpSessionLaunchStarted>());
+          expect(
+            bridge.transportList.last
+                .paramsFor('session/set_config_option')
+                .map((p) => p['value']),
+            ['auto'],
+          );
+        },
+      );
 
       test('an empty config reply cannot grant edits', () async {
         final bridge = connector(

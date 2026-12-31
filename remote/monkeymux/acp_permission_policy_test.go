@@ -95,6 +95,7 @@ func TestAntigravityInterruptedRecovery(t *testing.T) {
 		if b.interruptedRecoveryModeLocked() != "" {
 			t.Fatal("a second device must not replay a live owner's mode change")
 		}
+		b.trackRecoveryModeLocked("peer", acpEnvelope{method: "session/load", Params: json.RawMessage(`{"sessionId":"chat"}`)})
 		delete(b.clients, "first")
 		if got := b.interruptedRecoveryModeLocked(); (got == "auto") != requested {
 			t.Fatalf("requested %v, got retry %q", requested, got)

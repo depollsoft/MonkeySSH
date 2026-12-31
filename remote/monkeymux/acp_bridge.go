@@ -2751,6 +2751,11 @@ func (b *acpBridge) trackRecoveryModeLocked(clientID string, envelope acpEnvelop
 	}
 	switch envelope.method {
 	case "session/load", "session/resume":
+		// Another device loading history cannot cancel the owner's intent.
+		if clientID == "" || (clientID != b.recoveryOwner &&
+			(len(b.clients) != 1 || b.writerClientID != clientID)) {
+			return
+		}
 		var params struct {
 			Meta struct {
 				MonkeySSH struct {
@@ -2759,8 +2764,7 @@ func (b *acpBridge) trackRecoveryModeLocked(clientID string, envelope acpEnvelop
 			} `json:"_meta"`
 		}
 		if json.Unmarshal(envelope.Params, &params) == nil &&
-			params.Meta.MonkeySSH.RestoreMode == b.recoveryMode && clientID != "" &&
-			(clientID == b.recoveryOwner || (len(b.clients) == 1 && clientID == b.writerClientID)) {
+			params.Meta.MonkeySSH.RestoreMode == b.recoveryMode {
 			b.recoveryModeSessionID = session
 			b.recoveryOwner = clientID
 			return

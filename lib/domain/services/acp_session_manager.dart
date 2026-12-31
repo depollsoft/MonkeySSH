@@ -1088,6 +1088,7 @@ class AcpSessionManager {
     required AcpAuthenticationChooser? chooseAuthentication,
     required List<AcpSessionKey> replace,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
+    String? restartMode,
     bool preserveHostYoloPermissions = false,
     bool inheritPermissionPolicy = false,
     bool Function()? cancelled,
@@ -1133,6 +1134,7 @@ class AcpSessionManager {
                 cwd: cwd,
                 workspace: workspace,
                 existingSessionId: existingSessionId,
+                restartMode: restartMode,
                 permissionPolicy: permissionPolicy,
                 preserveHostYoloPermissions: preserveHostYoloPermissions,
                 inheritPermissionPolicy: inheritPermissionPolicy,
@@ -1165,6 +1167,7 @@ class AcpSessionManager {
             confirmInstall: confirmInstall,
             chooseAuthentication: chooseAuthentication,
             existingSessionId: existingSessionId,
+            restartMode: restartMode,
             permissionPolicy: permissionPolicy,
             preserveHostYoloPermissions: preserveHostYoloPermissions,
             inheritPermissionPolicy: inheritPermissionPolicy,
@@ -2063,8 +2066,11 @@ class AcpSessionManager {
       // possible. Its history load runs outside the queue.
       // A recovered window has a new process. Its old sequence numbers,
       // initialization and pending permission requests belong to the old one.
+      // Even a copy already keyed to the replacement must recheck recovery
+      // ownership before sending any policy or restoring the mode.
       final restored =
-          existing != null && existing.attachment.bridgeKey != key.bridge;
+          existing != null &&
+          (existing.attachment.bridgeKey != key.bridge || recovery != null);
       // Only what the bridge still has can be added to a saved chat. It shows
       // until the chat opened in its place is ready.
       final outdated = existing?.isOutdatedCopyFor(liveBridge) ?? false;
@@ -5971,7 +5977,10 @@ class AcpSessionManager {
     // Publish the new controller for those requests, but retain the previous
     // transcript until the load commits.
     final restoring =
-        replacing != null && replacing.attachment.bridgeKey != bridgeKey;
+        replacing != null &&
+        (replacing.attachment.bridgeKey != bridgeKey ||
+            (freshHelperAdapter &&
+                launch.providerId == AcpBuiltinProviderIds.antigravity));
     String? provisionalKeyValue;
     AcpSessionKey? publishedKey;
 
@@ -6189,6 +6198,7 @@ class AcpSessionManager {
                         cwd: cwd,
                         workspace: workspace,
                         existingSessionId: retrySessionId,
+                        restartMode: restartMode,
                         permissionPolicy: permissionPolicy,
                         preserveHostYoloPermissions:
                             preserveHostYoloPermissions,
@@ -11778,10 +11788,11 @@ class _SessionController {
           );
           // Only the first loader may apply a saved mode. A second device
           // can finish attaching after that loader has selected Ask.
-          final ownsLoad = liveBridge.recoveryPending
-              ? setupBridge.recoveryPending && setupBridge.sessionId == null
-              : setupBridge.sessionId == existingSessionId &&
-                    setupBridge.recoveryMode == modeToRestore;
+          final ownsLoad =
+              (setupBridge.recoveryPending && setupBridge.sessionId == null) ||
+              (setupBridge.sessionId == existingSessionId &&
+                  modeToRestore != null &&
+                  setupBridge.recoveryMode == modeToRestore);
           if (!ownsLoad ||
               !setupBridge.reportsSession(existingSessionId) ||
               setupBridge.clientCount > 1 ||
@@ -19207,6 +19218,7 @@ class _SessionController {
       final timeout = remainingBudget();
       if (timeout != null) {
         try {
+          final beforeModeUpdate = _currentModeUpdateCount;
           await attachment.client.setMode(
             sessionId: _key.acpSessionId,
             modeId: savedModeId,
@@ -19216,7 +19228,9 @@ class _SessionController {
           if (_disposed || !_holdsAttachment) return;
           _flushPendingSessionUpdates();
           final latestModes = _state.modeState;
-          if (latestModes != null && latestModes.currentModeId != savedModeId) {
+          if (beforeModeUpdate == _currentModeUpdateCount &&
+              latestModes != null &&
+              latestModes.currentModeId != savedModeId) {
             _update(
               (s) => s.copyWith(
                 modeState: AcpSessionModeState(
