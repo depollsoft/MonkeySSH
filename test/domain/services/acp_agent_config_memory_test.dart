@@ -77,15 +77,17 @@ class _SavedChat extends AcpSavedChatStore {
   final AcpSessionState state;
 
   @override
-  Future<AcpReopenedChat?> read(AcpSessionKey key) async => (
-    chat: AcpSavedChat(
-      state: state,
-      sequence: 0,
-      bridgeStartedAt: state.createdAt,
-    ),
-    timeline: AcpTimelineBuilder(),
-    bytes: 0,
-  );
+  Future<AcpReopenedChat?> read(AcpSessionKey key) async => key != state.key
+      ? null
+      : (
+          chat: AcpSavedChat(
+            state: state,
+            sequence: 0,
+            bridgeStartedAt: state.createdAt,
+          ),
+          timeline: AcpTimelineBuilder(),
+          bytes: 0,
+        );
 }
 
 void main() {
@@ -1814,8 +1816,12 @@ void main() {
       FakeAcpBridgeConnector connector({
         bool legacyOnly = false,
         void Function(FakeAcpTransport, Object)? onEdits,
+        void Function(FakeAcpTransport, Object)? onDefault,
+        Completer<void Function()>? pendingPrompt,
         bool initialOptions = false,
+        MonkeyMuxAcpBridgeMetadata Function(String)? metadataBuilder,
       }) => FakeAcpBridgeConnector(
+        metadataBuilder: metadataBuilder,
         workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
             '/repo',
         transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
@@ -1852,7 +1858,17 @@ void main() {
               });
               return true;
             }
+            if (method == 'session/prompt' && pendingPrompt != null) {
+              pendingPrompt.complete(
+                () => wire.reply(id, {'stopReason': 'end_turn'}),
+              );
+              return true;
+            }
             if (method == 'session/set_config_option') {
+              if (params['value'] == 'default' && onDefault != null) {
+                onDefault(wire, id);
+                return true;
+              }
               if (params['value'] == 'accept-edits' && onEdits != null) {
                 onEdits(wire, id);
                 return true;
@@ -2019,37 +2035,176 @@ void main() {
         },
       );
 
-      for (final initial in [false, true]) {
-        test(
-          'empty restart keeps Accept edits when another chat saved Auto (initial options $initial)',
-          () async {
-            final bridge = connector(initialOptions: initial);
-            final manager = buildManager(bridge);
-            final key = await startNew(manager, providerId: providerId);
-            await manager.setConfigOption(
-              key,
-              configId: 'mode',
-              value: 'accept-edits',
+      for (final mode in ['accept-edits', 'default', 'plan']) {
+        for (final initial in [false, true]) {
+          test(
+            'empty restart keeps $mode when another chat saved Auto (initial options $initial)',
+            () async {
+              final bridge = connector(initialOptions: initial);
+              final manager = buildManager(bridge);
+              final key = await startNew(manager, providerId: providerId);
+              await manager.setConfigOption(key, configId: 'mode', value: mode);
+              await configStore.saveConfigOption(
+                1,
+                providerId,
+                configId: 'mode',
+                value: 'auto',
+              );
+              final result = await manager.restartSession(key);
+              expect(result, isA<AcpSessionLaunchStarted>());
+              final wire = bridge.transportList.last;
+              expect(wire.methods, contains('session/new'));
+              final selections = initial
+                  ? (wire.paramsFor('session/new').single['configOptions']!
+                            as List)
+                        .whereType<Map>()
+                  : wire.paramsFor('session/set_config_option');
+              expect(
+                selections.map((p) => p['value']),
+                initial || mode != 'default' ? [mode] : <String>[],
+              );
+              expect(
+                (await configStore.read(1, providerId)).configOptions['mode'],
+                'auto',
+              );
+            },
+          );
+        }
+      }
+      for (final rpcError in [false, true]) {
+        test('Ask reports a refused downgrade (error $rpcError)', () async {
+          final manager = buildManager(
+            connector(
+              onDefault: (wire, id) {
+                if (rpcError) {
+                  wire.replyError(id, -32602, 'Refused');
+                } else {
+                  wire.reply(id, {'configOptions': options('auto')});
+                }
+              },
+            ),
+          );
+          final key = await startNew(manager, providerId: providerId);
+          await manager.setConfigOption(key, configId: 'mode', value: 'auto');
+          await expectLater(
+            manager.setPermissionPolicy(key, AcpPermissionPolicy.ask),
+            throwsStateError,
+          );
+          expect(
+            manager.state.byKeyValue(key.value)!.permissionPolicy,
+            AcpPermissionPolicy.autoAcceptEdits,
+          );
+          expect(
+            (await configStore.read(1, providerId)).configOptions['mode'],
+            'auto',
+          );
+        });
+      }
+
+      test(
+        'an unconfirmed edit selection during a turn grants nothing',
+        () async {
+          final pending = Completer<void Function()>();
+          final manager = buildManager(
+            connector(
+              pendingPrompt: pending,
+              onEdits: (wire, id) {
+                wire.reply(id, {'configOptions': options('default')});
+              },
+            ),
+          );
+          final key = await startNew(manager, providerId: providerId);
+          final turn = manager.prompt(key, const [AcpTextContent('Hello')]);
+          final finish = await pending.future;
+          try {
+            await expectLater(
+              manager.setPermissionPolicy(
+                key,
+                AcpPermissionPolicy.autoAcceptEdits,
+              ),
+              throwsStateError,
             );
-            await configStore.saveConfigOption(
-              1,
-              providerId,
-              configId: 'mode',
-              value: 'auto',
+            expect(
+              manager.state.byKeyValue(key.value)!.permissionPolicy,
+              AcpPermissionPolicy.ask,
             );
-            final result = await manager.restartSession(key);
-            expect(result, isA<AcpSessionLaunchStarted>());
-            final wire = bridge.transportList.last;
-            expect(wire.methods, contains('session/new'));
-            final selections = initial
-                ? (wire.paramsFor('session/new').single['configOptions']!
-                          as List)
-                      .whereType<Map>()
-                : wire.paramsFor('session/set_config_option');
-            expect(selections.map((p) => p['value']), ['accept-edits']);
             expect(
               (await configStore.read(1, providerId)).configOptions['mode'],
-              'auto',
+              isNull,
+            );
+          } finally {
+            finish();
+            await turn;
+          }
+          expect(
+            manager.state.byKeyValue(key.value)!.permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+        },
+      );
+
+      for (final cold in [false, true]) {
+        test(
+          'fresh adapter uses explicit Ask or the saved predecessor (cold $cold)',
+          () async {
+            final bridge = connector(
+              metadataBuilder: (id) => id == 'replacement'
+                  ? MonkeyMuxAcpBridgeMetadata(
+                      id: id,
+                      provider: 'Antigravity',
+                      providerId: providerId,
+                      commandHash: 'hash',
+                      state: MonkeyMuxAcpProviderState.running,
+                      openSessionIds: const {'agy'},
+                      recoveryPending: true,
+                      clientCount: 0,
+                      pendingRequestCount: 0,
+                      inFlightTurnCount: 0,
+                      lastActivity: DateTime(2026),
+                      startedAt: DateTime(2026),
+                      nextSequence: 1,
+                    )
+                  : fakeAcpBridgeMetadata(id),
+            );
+            final first = buildManager(bridge);
+            final old = await startNew(first, providerId: providerId);
+            await first.setConfigOption(old, configId: 'mode', value: 'auto');
+            await first.detachSession(old);
+            final manager = cold
+                ? buildManager(
+                    bridge,
+                    savedChats: _SavedChat(first.state.byKeyValue(old.value)!),
+                  )
+                : first;
+            final key = AcpSessionKey.of(
+              hostId: old.hostId,
+              providerId: providerId,
+              bridgeId: 'replacement',
+              acpSessionId: old.acpSessionId,
+            );
+            bridge.availableBridges.add(key.bridgeId);
+            manager.adoptRestoredBridge(key, previousBridgeIds: [old.bridgeId]);
+            final result = await manager.reconnectSession(
+              hostId: 1,
+              providerId: providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              cwd: '/repo',
+              restoredWindow: true,
+              permissionPolicy: cold ? null : AcpPermissionPolicy.ask,
+            );
+            expect(result, isA<AcpSessionLaunchStarted>());
+            expect(
+              manager.state.byKeyValue(key.value)!.permissionPolicy,
+              cold
+                  ? AcpPermissionPolicy.autoAcceptEdits
+                  : AcpPermissionPolicy.ask,
+            );
+            expect(
+              bridge.transportList.last
+                  .paramsFor('session/set_config_option')
+                  .map((p) => p['value']),
+              cold ? ['auto'] : <String>[],
             );
           },
         );

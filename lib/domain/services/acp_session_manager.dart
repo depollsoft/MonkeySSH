@@ -1453,6 +1453,7 @@ class AcpSessionManager {
           reopened.chat.key.providerId == key.providerId &&
           reopened.chat.key.acpSessionId == key.acpSessionId,
     );
+    _recoveryPredecessors.remove(key);
     unawaited(store.forget(key));
   }
 
@@ -1463,6 +1464,7 @@ class AcpSessionManager {
     _readAheadChats.removeWhere(
       (_, reopened) => reopened.chat.key.hostId == hostId,
     );
+    _recoveryPredecessors.removeWhere((key, _) => key.hostId == hostId);
     await _savedChats?.forgetHost(hostId);
   }
 
@@ -1814,6 +1816,16 @@ class AcpSessionManager {
     final (saved, savedEpoch) = read.$2 == _savedChatEpoch
         ? read
         : await _readSavedChat(key);
+    final predecessor =
+        saved == null &&
+            snapshot == null &&
+            !takeOver &&
+            remoteBridge?.recoveryPending == true &&
+            remoteBridge?.sessionId == null &&
+            remoteBridge?.providerId == providerId &&
+            remoteBridge!.reportsSession(acpSessionId)
+        ? await _readRecoveryPredecessor(key)
+        : null;
 
     final bridges = [
       key.bridge,
@@ -1905,19 +1917,26 @@ class AcpSessionManager {
       // Only restore this exact chat, and never override a caller's policy.
       final previous =
           tracked?.state ??
-          (savedEpoch == _savedChatEpoch && saved?.chat.key == key
+          (savedEpoch != _savedChatEpoch
+              ? null
+              : saved?.chat.key == key
               ? saved?.chat.state
-              : null);
+              : predecessor);
       final restartMode =
           permissionPolicy == null ||
               permissionPolicy == AcpPermissionPolicy.autoAcceptEdits
-          ? _SessionController._automaticModeFor(previous)
+          ? _SessionController._restartModeFor(previous)
           : null;
       final restartPolicy =
           permissionPolicy ??
-          (restartMode == null
-              ? AcpPermissionPolicy.ask
-              : AcpPermissionPolicy.autoAcceptEdits);
+          switch (restartMode) {
+            'auto' || 'accept-edits' => AcpPermissionPolicy.autoAcceptEdits,
+            'default' || 'plan'
+                when previous?.permissionPolicy ==
+                    AcpPermissionPolicy.readOnly =>
+              AcpPermissionPolicy.readOnly,
+            _ => AcpPermissionPolicy.ask,
+          };
       if (!bridgeCanResume()) {
         // Recreating this bridge holds its lifecycle queue. Never wait
         // for a stop on that same bridge inside the recreation.
@@ -2169,7 +2188,10 @@ class AcpSessionManager {
           existingSessionId: acpSessionId,
           confirmInstall: null,
           chooseAuthentication: chooseAuthentication,
-          permissionPolicy: freshAdapter && restartMode != null
+          permissionPolicy:
+              freshAdapter &&
+                  providerId == AcpBuiltinProviderIds.antigravity &&
+                  (permissionPolicy != null || restartMode != null)
               ? restartPolicy
               : restored
               ? existing._permissionPolicy
@@ -3160,7 +3182,7 @@ class AcpSessionManager {
             cwd: cwd,
             confirmInstall: null,
             existingSessionId: startFreshSession ? null : key.acpSessionId,
-            restartMode: controller._antigravityAutomaticMode,
+            restartMode: controller._antigravityRestartMode,
             permissionPolicy: permissionPolicy,
             preserveHostYoloPermissions:
                 controller._preserveHostYoloPermissions,
@@ -3750,7 +3772,7 @@ class AcpSessionManager {
             cwd: cwd,
             confirmInstall: null,
             existingSessionId: startFreshSession ? null : key.acpSessionId,
-            restartMode: controller._antigravityAutomaticMode,
+            restartMode: controller._antigravityRestartMode,
             permissionPolicy: permissionPolicy,
             preserveHostYoloPermissions:
                 controller._preserveHostYoloPermissions,
@@ -3989,6 +4011,27 @@ class AcpSessionManager {
 
   final _bridgeAdoptions = <String, Future<void>>{};
 
+  // A helper may replace the bridge while the app is closed. Keep only
+  // the reported aliases and read a predecessor on demand during recovery.
+  final _recoveryPredecessors = <AcpSessionKey, List<String>>{};
+
+  Future<AcpSessionState?> _readRecoveryPredecessor(AcpSessionKey key) async {
+    final previous = _recoveryPredecessors[key];
+    if (previous == null) return null;
+    for (final id in previous.reversed) {
+      final old = AcpSessionKey(
+        host: key.host,
+        provider: key.provider,
+        bridgeId: id,
+        acpSessionId: key.acpSessionId,
+      );
+      final (saved, epoch) = await _readSavedChat(old);
+      if (epoch != _savedChatEpoch || _appLocked || _disposed) return null;
+      if (saved != null && saved.chat.key == old) return saved.chat.state;
+    }
+    return null;
+  }
+
   /// Waits for a prior bridge's teardown before choosing the default chat.
   Future<void>? pendingBridgeAdoption(AcpSessionKey key) =>
       _bridgeAdoptions[key.value];
@@ -4002,6 +4045,13 @@ class AcpSessionManager {
   }) {
     if (_disposed || key.acpSessionId.isEmpty || previousBridgeIds.isEmpty) {
       return;
+    }
+    if (key.providerId == AcpBuiltinProviderIds.antigravity &&
+        _savedChats != null) {
+      _recoveryPredecessors[key] = List.unmodifiable(previousBridgeIds);
+      while (_recoveryPredecessors.length > _maxSessionListEntries) {
+        _recoveryPredecessors.remove(_recoveryPredecessors.keys.first);
+      }
     }
     _recentBridgeMoves.putIfAbsent(
       key.value,
@@ -4198,6 +4248,7 @@ class AcpSessionManager {
       _readAheadChats.removeWhere(
         (_, reopened) => reopened.chat.key.bridge == bridge,
       );
+      _recoveryPredecessors.removeWhere((key, _) => key.bridge == bridge);
       unawaited(_savedChats?.forgetBridge(hostId, bridgeId));
       return const _Done(null);
     });
@@ -5368,7 +5419,7 @@ class AcpSessionManager {
           confirmInstall: null,
           chooseAuthentication: chooseAuthentication,
           startedBridge: true,
-          restartMode: controller._antigravityAutomaticMode,
+          restartMode: controller._antigravityRestartMode,
           bridgeStartedAt: startedAt,
           permissionPolicy: permissionPolicy,
           preserveHostYoloPermissions: preserveHostYoloPermissions,
@@ -12794,6 +12845,7 @@ class _SessionController {
           // session/new and the fallback pass without changing host defaults.
           final mode =
               restartMode ??
+              (_fellBackToFreshSession ? 'default' : null) ??
               savedConfig.configOptions['mode'] ??
               savedConfig.legacyModeId;
           if (mode is String) {
@@ -18210,17 +18262,23 @@ class _SessionController {
   String? get _currentAntigravityMode =>
       _modeOption(_state)?.currentValue ?? _state.modeState?.currentModeId;
 
-  String? get _antigravityAutomaticMode => _automaticModeFor(_state);
+  String? get _antigravityRestartMode =>
+      _key.providerId == AcpBuiltinProviderIds.antigravity
+      ? _restartModeFor(_state) ?? 'default'
+      : null;
 
-  static String? _automaticModeFor(AcpSessionState? state) {
+  static String? _restartModeFor(AcpSessionState? state) {
     if (state == null ||
-        state.key.providerId != AcpBuiltinProviderIds.antigravity ||
-        state.permissionPolicy != AcpPermissionPolicy.autoAcceptEdits) {
+        state.key.providerId != AcpBuiltinProviderIds.antigravity) {
       return null;
     }
     final mode =
         _modeOption(state)?.currentValue ?? state.modeState?.currentModeId;
-    return mode == 'auto' || mode == 'accept-edits' ? mode : null;
+    if (mode == 'default' || mode == 'plan') return mode;
+    return state.permissionPolicy == AcpPermissionPolicy.autoAcceptEdits &&
+            (mode == 'auto' || mode == 'accept-edits')
+        ? mode
+        : null;
   }
 
   // An Ask chosen during an outstanding Accept edits request must see
@@ -18238,9 +18296,13 @@ class _SessionController {
   }
 
   Future<void> _restoreAntigravityMode({String? restartMode}) async {
-    if (_permissionPolicy != AcpPermissionPolicy.autoAcceptEdits) return;
+    if (_permissionPolicy != AcpPermissionPolicy.autoAcceptEdits &&
+        !(_permissionPolicy == AcpPermissionPolicy.ask &&
+            (restartMode == 'plan' || restartMode == 'default'))) {
+      return;
+    }
     try {
-      await _enableAntigravityEdits(restartMode: restartMode, remember: false);
+      await _applyAntigravityMode(restartMode: restartMode, remember: false);
     } on AcpRemoteException {
       // A host can stop supporting Auto, e.g. after an account change.
       // Keep the conversation and the mode the agent reported.
@@ -18252,7 +18314,7 @@ class _SessionController {
 
   // Auto also reviews safe commands. Never lose that choice when enabling
   // local edit approvals, or promote an edits-only choice to Auto.
-  Future<void> _enableAntigravityEdits({
+  Future<void> _applyAntigravityMode({
     required bool remember,
     String? restartMode,
   }) async {
@@ -18265,7 +18327,8 @@ class _SessionController {
     final modes = _state.modeState;
     final current = option?.currentValue ?? modes?.currentModeId;
     if (current != 'default' &&
-        (restartMode == null || _antigravityAutomaticMode == null)) {
+        (restartMode == null ||
+            (current != 'auto' && current != 'accept-edits'))) {
       return;
     }
     final mode = restartMode ?? 'accept-edits';
@@ -18294,7 +18357,7 @@ class _SessionController {
         _permissionPolicy == policy &&
         !(policy == AcpPermissionPolicy.autoAcceptEdits &&
             _key.providerId == AcpBuiltinProviderIds.antigravity &&
-            _antigravityAutomaticMode == null) &&
+            _currentAntigravityMode == 'default') &&
         _effectivePermissionPolicy.index <= policy.index &&
         (policy != AcpPermissionPolicy.readOnly ||
             !_hasUnreconciledReadOnlyControls());
@@ -18307,7 +18370,7 @@ class _SessionController {
       if (_permissionPolicy == AcpPermissionPolicy.yolo) {
         await setPermissionPolicy(AcpPermissionPolicy.ask, remember: false);
       }
-      await _enableAntigravityEdits(remember: remember);
+      await _applyAntigravityMode(remember: remember);
       if (_disposed || !_holdsAttachment) {
         throw const AcpConnectionClosedException();
       }
@@ -18351,6 +18414,11 @@ class _SessionController {
     }
     // A handed-off chat approves on its own only when this one does.
     unawaited(_configureHandoff());
+    if (_key.providerId == AcpBuiltinProviderIds.antigravity &&
+        policy == AcpPermissionPolicy.ask &&
+        effective.index > policy.index) {
+      throw StateError('Antigravity did not switch to Ask.');
+    }
     if (remember && _permissionPolicy == policy) {
       await _rememberPermissionPolicy(policy);
     }
@@ -19467,6 +19535,12 @@ class _SessionController {
     required bool duringTurn,
   }) {
     _deferredConfigValues.remove(configId);
+    // agy mode controls permissions. Keep showing the confirmed mode until
+    // the agent reports the change, even after the current turn ends.
+    if (configId == 'mode' &&
+        _key.providerId == AcpBuiltinProviderIds.antigravity) {
+      return;
+    }
     if (value is! String || !duringTurn) return;
     final answered = options
         .whereType<AcpSelectConfigOption>()
