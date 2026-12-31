@@ -816,12 +816,14 @@ Tools exposed by `monkeymux mcp`:
 - `report_artifact` and `remove_artifact` to attach, update, reorder, or remove
   durable artifacts (`pull_request`, `issue`, or remote `file` on disk) on the
   caller's own MonkeyMux window (`window-artifacts-v1`). Artifacts upsert
-  idempotently by canonical HTTPS URL or normalized remote path, maintain a
-  server-authoritative display order (`order` and `pinned`, controlled via
-  `pinned` and `placement` with active PRs sticking first and newer items ahead
-  of older ones by default), persist across helper upgrades and terminal/native
-  chat conversions, clear on ACP session switches, and surface in `list_windows`
-  and MonkeySSH's top floating pills and sheet.
+  idempotently by canonical HTTPS URL or normalized remote path. The server
+  maintains display order (`order` and `pinned`, controlled via `pinned` and
+  `placement`). By default, active PRs stay pinned and newer items appear first.
+  Links keep their pins and order across helper upgrades, terminal/native chat
+  conversions, and “Hand off to” in the same window. A handoff binds the links
+  to the new agent's first session. Switching conversations or explicitly
+  resuming another chat clears them. Links appear in `list_windows` and
+  MonkeySSH's top floating pills and sheet.
 
 When workspace controls are on, MonkeyMux asks agents in new native chats
 and wrapped terminal windows to report task changes automatically. No

@@ -77,6 +77,7 @@ class _ChatState extends State<_Chat> {
           laterPrompts: view.laterPrompts,
           hasEarlier: view.hasEarlier,
           hasLater: view.hasLater,
+          onAskAgain: view.stopped ? widget.history.askAgain : null,
           opened: view.opened,
           onOpenPrompt: widget.history.open,
           onCancelOpen: widget.history.cancelOpen,
@@ -507,5 +508,32 @@ void main() {
     host.gate!.complete();
     await tester.pumpAndSettle();
     expect(find.text('Loading earlier messages'), findsNothing);
+  });
+
+  testWidgets('offers to load again what failed too often', (tester) async {
+    await pumpChat(tester);
+    host.fails = true;
+    for (var i = 0; i < 40 && position().extentBefore > 1; i++) {
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, 450));
+      await tester.pump();
+    }
+    expect(find.text('Load earlier messages'), findsNothing);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(seconds: 8));
+    await tester.pump();
+    final asked = host.requests.length;
+    await tester.pump(const Duration(minutes: 10));
+    await tester.pump();
+    expect(host.requests, hasLength(asked));
+    expect(find.text('Loading earlier messages'), findsNothing);
+
+    host.fails = false;
+    final first = onScreen(tester).first;
+    await tester.tap(find.text('Load earlier messages'));
+    await tester.pumpAndSettle();
+    expect(find.text('Load earlier messages'), findsNothing);
+    expect(host.requests.length, greaterThan(asked));
+    expect(onScreen(tester), contains(first));
   });
 }

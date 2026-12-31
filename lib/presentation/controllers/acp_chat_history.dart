@@ -32,6 +32,7 @@ final class AcpChatHistoryView {
     this.hasLater = false,
     this.needsAgent = false,
     this.canLoad = false,
+    this.stopped = false,
     this.opened,
   });
 
@@ -58,6 +59,10 @@ final class AcpChatHistoryView {
 
   /// Whether the host can be asked for more now.
   final bool canLoad;
+
+  /// Whether the host failed so often that it is not asked for more until the
+  /// reader wants it with [AcpChatHistory.askAgain].
+  final bool stopped;
 
   /// The prompt last opened with [AcpChatHistory.open], where it now is.
   final AcpHistoryTarget? opened;
@@ -104,6 +109,11 @@ class AcpChatHistory extends ChangeNotifier {
   /// How long after a failed request the next one may go out. Each failure in
   /// a row doubles it, up to 32 times.
   final Duration retryDelay;
+
+  /// How often the host is asked in vain while the chat is connected. Whatever
+  /// was sent of a page is lost with it, so asking on could keep a slow link
+  /// busy for ever.
+  static const _maxFailures = 4;
 
   /// Rows that stay around those on screen when the far end of a run goes.
   static const _rowsKept = 40;
@@ -171,6 +181,13 @@ class AcpChatHistory extends ChangeNotifier {
   Timer? _rest;
   var _failures = 0;
 
+  /// Failures in a row of each kind of request made while the chat was
+  /// connected. That the short list of prompts comes says nothing of a page.
+  final _failuresConnected = <String, int>{};
+
+  bool get _stopped =>
+      _failuresConnected.values.any((count) => count >= _maxFailures);
+
   /// The last live entry when the host found none of them in the conversation.
   /// It is asked again once there are others.
   int? _unplacedThrough;
@@ -235,8 +252,32 @@ class AcpChatHistory extends ChangeNotifier {
     if (nearEnd) unawaited(_loadLater());
   }
 
+  /// Goes on loading what the reader comes near, after the host failed too
+  /// often.
+  void askAgain() {
+    _resume();
+    _changed();
+  }
+
+  void _resume() {
+    _rest?.cancel();
+    _resting = false;
+    _failures = 0;
+    _failuresConnected.clear();
+  }
+
+  /// Notes that the host answered a [request].
+  void _answered(String request) {
+    final stopped = _stopped;
+    _failures = 0;
+    _failuresConnected.remove(request);
+    // No timer ends the rest then.
+    if (stopped && !_stopped) _resting = false;
+  }
+
   /// Loads [prompt] and shows it, with what follows it.
   Future<void> open(AcpHistoryPrompt prompt) async {
+    if (_stopped) _resume();
     final opening = ++_openings;
     final generation = _generation;
     await _open(prompt, opening);
@@ -429,8 +470,10 @@ class AcpChatHistory extends ChangeNotifier {
     if (session.status == AcpConnectionStatus.ready &&
         _session?.status != AcpConnectionStatus.ready) {
       // What failed without a connection can work now.
-      _rest?.cancel();
-      _resting = false;
+      if (!_stopped) {
+        _rest?.cancel();
+        _resting = false;
+      }
       _failures = 0;
     }
     _session = session;
@@ -556,6 +599,7 @@ class AcpChatHistory extends ChangeNotifier {
     final anchors = acpHistoryAnchors(session.timeline);
     final domain.AcpTimeline(:source, :rewinds) = session.timeline;
     final askedThrough = _lastLiveOrder;
+    final connected = _isConnected;
     final AcpHistoryIndex index;
     try {
       index = await readAcpHistoryIndex(
@@ -566,11 +610,13 @@ class AcpChatHistory extends ChangeNotifier {
         }),
       );
     } on Object catch (error) {
-      if (generation == _generation) _restAfter('index', error);
+      if (generation == _generation) {
+        _restAfter('index', error, connected: connected);
+      }
       return null;
     }
-    _failures = 0;
     if (_disposed || generation != _generation) return null;
+    _answered('index');
     if (_pages.isNotEmpty && _epoch != index.epoch) {
       _indexIsOld = true;
       await _keepPages(before: index.kept, epoch: index.epoch);
@@ -673,6 +719,7 @@ class AcpChatHistory extends ChangeNotifier {
       return null;
     }
     final generation = _generation;
+    final connected = _isConnected;
     final AcpHistoryPage page;
     try {
       page = await readAcpHistoryPage(
@@ -680,11 +727,13 @@ class AcpChatHistory extends ChangeNotifier {
         sessionId: session.key.acpSessionId,
       );
     } on Object catch (error) {
-      if (generation == _generation) _restAfter('page', error);
+      if (generation == _generation) {
+        _restAfter('page', error, connected: connected);
+      }
       return null;
     }
-    _failures = 0;
     if (_disposed || generation != _generation) return null;
+    _answered('page');
     if (page.stale || _index?.epoch != indexed) {
       // The conversation was rewound or replaced meanwhile.
       if (page.stale) _indexIsOld = true;
@@ -1026,6 +1075,7 @@ class AcpChatHistory extends ChangeNotifier {
         hasEarlier: canLoad && placed && _hasMore && !_atStart,
         needsAgent: !canLoad || !placed || startsMidway,
         canLoad: canLoad,
+        stopped: _stopped,
         opened: _openedTarget(rows),
       );
     }
@@ -1087,6 +1137,7 @@ class AcpChatHistory extends ChangeNotifier {
       hasLater: !_joined,
       needsAgent: startsMidway,
       canLoad: canLoad,
+      stopped: _stopped,
       opened: _openedTarget(rows),
     );
   }
@@ -1421,7 +1472,9 @@ class AcpChatHistory extends ChangeNotifier {
     return null;
   }
 
-  void _restAfter(String request, Object error) {
+  bool get _isConnected => _session?.status == AcpConnectionStatus.ready;
+
+  void _restAfter(String request, Object error, {required bool connected}) {
     if (_disposed) return;
     DiagnosticsLogService.instance.info(
       'acp.history',
@@ -1430,6 +1483,10 @@ class AcpChatHistory extends ChangeNotifier {
     );
     _resting = true;
     _rest?.cancel();
+    if (connected) {
+      _failuresConnected[request] = (_failuresConnected[request] ?? 0) + 1;
+    }
+    if (_stopped) return _changed();
     _rest = Timer(retryDelay * (1 << math.min(_failures++, 5)), () {
       _resting = false;
       _changed();
