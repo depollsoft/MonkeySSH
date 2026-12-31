@@ -304,6 +304,18 @@ func TestAttachSendsImagesBeforeRedrawThatPlacesThem(t *testing.T) {
 	}
 }
 
+// TestRedrawPlacesAnImageByItsNumber covers a redraw that places an image by the
+// number the program gave it, however that is written, and then sends it again.
+func TestRedrawPlacesAnImageByItsNumber(t *testing.T) {
+	window := &muxWindow{kittyImageNumberToID: map[string]string{"7": "1"}}
+	for keys, sentFirst := range map[string]bool{"I=7": false, "I=007": false, "I=8": true} {
+		redraw := "\x1b_Ga=p," + keys + ",C=1,q=2\x1b\\behind it" + placedImage(1, 2, 2)
+		if _, ok := window.imagesInRedrawLocked([]byte(redraw))["1"]; ok != sentFirst {
+			t.Errorf("%s: the redraw sends its image before it uses it: %v, want %v", keys, ok, sentFirst)
+		}
+	}
+}
+
 // TestAttachSendsKeptPlacementsBeforeRedraw covers a program that made a
 // virtual placement before the client came and only prints its cells again.
 func TestAttachSendsKeptPlacementsBeforeRedraw(t *testing.T) {
