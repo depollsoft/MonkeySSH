@@ -1318,6 +1318,33 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         }
       });
 
+      test(
+        'an untracked completion must not cancel Stop for another chat',
+        () async {
+          for (final stillRunning in [true, false]) {
+            final bridge = await connected();
+            final sent = bridge.prompt(1);
+            await _settle();
+            bridge.output({
+              'id': 1,
+              'result': {'messageId': 'm1'},
+            });
+            await sent;
+            if (stillRunning) bridge.turns.add('chat');
+            bridge.losing = true;
+            await bridge.cancel();
+            await _settle();
+            bridge.replay = (channel) => bridge.output({
+              'id': 99,
+              'result': {'stopReason': 'end_turn'},
+            }, to: channel);
+            await bridge.breakLink();
+            expect(bridge.got, [1, if (stillRunning) 'session/cancel']);
+            await bridge.close();
+          }
+        },
+      );
+
       test('a stop typed during the break spares the next turn', () async {
         final bridge = await connected();
         unawaited(bridge.prompt(1));

@@ -75,8 +75,8 @@ final class MonkeyMuxAcpInputFrame {
   /// the user meant.
   bool outdated = false;
 
-  /// A rejected prompt may have been an insertion into a running turn.
-  /// Check the session's status after replay before discarding its Stop.
+  /// An untracked reply might end another chat. A rejected insertion
+  /// can also leave the turn active. Check the session after replay.
   bool checkTurnBeforeCancel = false;
 
   /// Whether this is a request that waits for an answer.
@@ -207,7 +207,7 @@ final class MonkeyMuxAcpInputLog {
                 (endedSession != null && frame.sessionId != endedSession)) {
               continue;
             }
-            if (message['error'] != null && endedSession != null) {
+            if (endedSession == null || message['error'] != null) {
               frame.checkTurnBeforeCancel = true;
             } else {
               frame.outdated = true;
@@ -270,7 +270,8 @@ final class MonkeyMuxAcpInputLog {
       if (!frame.isRequest) {
         if (frame.isCancel) (laterCancels[frame.sessionId] ??= []).add(frame);
         if (frame.outdated ||
-            (frame.checkTurnBeforeCancel && !hasOpenTurn(frame.sessionId!))) {
+            (frame.checkTurnBeforeCancel &&
+                (frame.sessionId == null || !hasOpenTurn(frame.sessionId!)))) {
           dropped.add(frame);
         }
         continue;
