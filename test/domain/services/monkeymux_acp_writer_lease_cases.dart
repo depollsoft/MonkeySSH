@@ -204,6 +204,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         'session_setup',
         'history_pages',
         'transcript_tail',
+        'card_deltas',
       ]);
       expect(hello['deviceLabel'], 'iPad');
       expect(hello['clientToken'], _token);

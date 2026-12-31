@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 // ignore_for_file: public_member_api_docs
 
+import 'package:archive/archive.dart' show getCrc32;
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart'
     show AsyncData, AsyncError, ProviderContainer;
@@ -23,8 +25,10 @@ import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/terminal_chat_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
+import 'package:monkeyssh/domain/services/acp_card_deltas.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
+import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
@@ -125,6 +129,66 @@ String _historyOutput(int sequence, Map<String, Object?> data) => _frame({
   'sequence': sequence,
   'data': data,
 });
+
+/// Sends tool cards on one channel as the bridge does: the first of a slot
+/// whole, and the next ones as what changed.
+class _CardSender {
+  final _slots = <int, ({int sequence, Uint8List frame})>{};
+
+  String send(int sequence, Map<String, Object?> data, {int slot = 0}) {
+    final text = _historyOutput(sequence, data).trim();
+    final frame = utf8.encode(text);
+    final base = _slots[slot];
+    _slots[slot] = (sequence: sequence, frame: frame);
+    if (base == null) {
+      return '{"card":{"slot":$slot,"sequence":$sequence},'
+          '${text.substring(1)}\n';
+    }
+    // The frames differ in their sequence, and from some point in the data on.
+    final baseData = utf8.decode(base.frame).indexOf('"data"');
+    final data0 = text.indexOf('"data"');
+    var same = 0;
+    while (baseData + same < base.frame.length &&
+        base.frame[baseData + same] == frame[data0 + same]) {
+      same += 1;
+    }
+    return _frame({
+      'card': {
+        'slot': slot,
+        'sequence': sequence,
+        'base': base.sequence,
+        'sum': getCrc32(frame).toRadixString(16).padLeft(8, '0'),
+        'parts': [
+          text.substring(0, data0),
+          baseData,
+          same,
+          utf8.decode(frame.sublist(data0 + same)),
+        ],
+      },
+      'version': 1,
+      'type': 'output',
+      'bridgeId': _bridgeId,
+      'sequence': sequence,
+      'data': const {
+        'method': 'session/update',
+        'params': {
+          'sessionId': 'session-1',
+          'update': {'sessionUpdate': 'tool_call_update'},
+        },
+      },
+    });
+  }
+
+  /// A frame that has the key of a mark near its start, but no mark.
+  static String lookalike(int sequence, Map<String, Object?> data) =>
+      '{"card":"gold",${_historyOutput(sequence, data).substring(1)}';
+
+  /// Makes the next change of [slot] build on a card the app does not have.
+  void lose(int slot) {
+    final base = _slots[slot]!;
+    _slots[slot] = (sequence: base.sequence + 100, frame: base.frame);
+  }
+}
 
 class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
@@ -6739,6 +6803,540 @@ touch "$HOME/installed"
         await transport.close();
         await load.finish();
         expect(handedOver, isTrue);
+      });
+
+      group('with tool cards sent as what changed', () {
+        Map<String, Object?> card(int step, {String id = 'tool'}) => {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': id,
+          'title': 'Build',
+          'status': 'in_progress',
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'text',
+                'text': [
+                  for (var line = 0; line <= step; line++) 'é line $line\n',
+                ].join(),
+              },
+            },
+          ],
+        };
+
+        /// A transport with [before] received, and a load that began then.
+        Future<
+          ({
+            MonkeyMuxAcpTransport transport,
+            List<Map<String, Object?>> received,
+            AcpHistoryLoad load,
+            AcpTimelineBuilder? Function() timeline,
+            void Function(String wire) send,
+            Future<void> Function() reopen,
+            List<Map<String, Object?>> Function() hellos,
+          })
+        >
+        begin(int connectionId, List<String> before, {String? refused}) async {
+          var next = 0;
+          final h = harness(
+            connectionId: connectionId,
+            nextSequence: () => next,
+          );
+          final transport = h.bridge.connect(
+            sessionProvider: () async => h.session,
+            bridgeId: _bridgeId,
+            providerId: 'copilot',
+            reconnectBackoff: const [Duration(milliseconds: 20)],
+          );
+          addTearDown(transport.close);
+          final received = <Map<String, Object?>>[];
+          final frames = transport.incomingFrames.listen(
+            (frame) => received.add(frame.message),
+          );
+          addTearDown(frames.cancel);
+          await _waitUntil(() => transport.isConnected);
+          void send(String wire) => h.controls.last.addText(
+            serverLine(
+              framesOfType(h.streamFrames, 'acp_stream_open').last['stream'],
+              wire,
+            ),
+          );
+          if (refused != null) {
+            next = 100;
+            send(refused);
+            await _waitUntil(
+              () => framesOfType(h.streamFrames, 'acp_stream_open').length == 2,
+            );
+            await _waitUntil(() => transport.isConnected);
+          }
+          before.forEach(send);
+          await _waitUntil(() => received.length == before.length);
+          next = 100;
+          AcpTimelineBuilder? timeline;
+          final load = transport.beginHistoryLoad(
+            sessionId: sessionId,
+            loadRequestId: 7,
+            maxFrameBytes: acpJsonRpcDefaultMaxFrameBytes,
+            childParents: const {},
+            toolCallDefaults: const {},
+            onChildSession: (_, _) => false,
+            onTimeline: (built, _) => timeline = built,
+          )!;
+          return (
+            transport: transport,
+            received: received,
+            load: load,
+            timeline: () => timeline,
+            send: send,
+            reopen: () async {
+              final opens = framesOfType(
+                h.streamFrames,
+                'acp_stream_open',
+              ).length;
+              await h.controls.last.remoteClose();
+              await _waitUntil(
+                () =>
+                    framesOfType(h.streamFrames, 'acp_stream_open').length ==
+                    opens + 1,
+              );
+              await _waitUntil(() => transport.isConnected);
+            },
+            hellos: () => [
+              for (final frame in framesOfType(
+                h.streamFrames,
+                'acp_stream_write',
+              ))
+                for (final line in const LineSplitter().convert(
+                  frame['data']! as String,
+                ))
+                  if (_decodeFrame(utf8.encode(line)) case final written
+                      when written['type'] == 'hello')
+                    written,
+            ],
+          );
+        }
+
+        List<Object?> updates(List<Map<String, Object?>> received) => [
+          for (final frame in received)
+            (frame['params'] as Map<String, Object?>?)?['update'],
+        ];
+        final loaded = {
+          'jsonrpc': '2.0',
+          'id': 7,
+          'result': <String, Object?>{},
+        };
+
+        test('reads on from the cards here, and hands them back', () async {
+          final bridge = _CardSender();
+          final h = await begin(1830, [
+            bridge.send(1, update(card(20))),
+            bridge.send(2, update(card(21))),
+          ]);
+          h.send(
+            bridge.send(3, update(card(22))) +
+                bridge.send(4, update(card(20, id: 'other')), slot: 1) +
+                bridge.send(5, update(card(21, id: 'other')), slot: 1),
+          );
+          // What follows the answer goes back unread, some of it cut.
+          final after =
+              bridge.send(7, update(card(23))) +
+              bridge.send(8, update(card(22, id: 'other')), slot: 1);
+          h
+            ..send(_historyOutput(6, loaded) + after.substring(0, 300))
+            ..send(after.substring(300) + bridge.send(9, update(card(24))));
+          await _waitUntil(() => h.received.any((frame) => frame['id'] == 7));
+          await h.load.finish();
+          expect(
+            describeAcpTimeline(h.timeline()!.snapshot()),
+            reference([card(22), card(20, id: 'other'), card(21, id: 'other')]),
+          );
+          h.send(bridge.send(10, update(card(23, id: 'other')), slot: 1));
+          await _waitUntil(() => h.received.length == 7);
+          expect(updates(h.received), [
+            card(20),
+            card(21),
+            null,
+            card(23),
+            card(22, id: 'other'),
+            card(24),
+            card(23, id: 'other'),
+          ]);
+          expect(h.transport.lastDeliveredSequence, 10);
+          expect(h.hellos(), hasLength(1));
+        });
+
+        test('goes on here when the load is abandoned', () async {
+          final bridge = _CardSender();
+          final h = await begin(1831, [bridge.send(1, update(card(20)))]);
+          final first = bridge.send(2, update(card(21)));
+          final cut = bridge.send(3, update(card(22)));
+          h.send(first + cut.substring(0, 250));
+          await _waitUntil(() => h.transport.lastDeliveredSequence == 2);
+          final finished = h.load.finish();
+          h.send(cut.substring(250) + bridge.send(4, update(card(23))));
+          await finished;
+          expect(
+            describeAcpTimeline(h.timeline()!.snapshot()),
+            reference([card(21)]),
+          );
+          await _waitUntil(() => h.received.length == 3);
+          expect(updates(h.received), [card(20), card(22), card(23)]);
+          expect(h.hellos(), hasLength(1));
+        });
+
+        for (final (name, abandoned) in [
+          ('during the load', false),
+          ('as the load ends', true),
+        ]) {
+          test('starts over when the channel drops $name', () async {
+            final old = _CardSender();
+            final h = await begin(abandoned ? 1832 : 1833, [
+              old.send(1, update(card(20))),
+            ]);
+            // The end of the next change never arrives.
+            h.send(
+              old.send(2, update(card(21))) +
+                  old.send(3, update(card(22))).substring(0, 250),
+            );
+            await _waitUntil(() => h.transport.lastDeliveredSequence == 2);
+            final finished = abandoned ? h.load.finish() : null;
+            await h.reopen();
+            expect(h.hellos().last['lastAck'], 2);
+            expect(
+              h.hellos().last['capabilities'],
+              contains(monkeyMuxAcpCardDeltasCapability),
+            );
+            final bridge = _CardSender();
+            h.send(
+              bridge.send(3, update(card(22))) +
+                  bridge.send(4, update(card(23))),
+            );
+            await _waitUntil(() => h.transport.lastDeliveredSequence == 4);
+            await (finished ?? h.load.finish());
+            h.send(bridge.send(5, update(card(24))));
+            await _waitUntil(() => h.transport.lastDeliveredSequence == 5);
+            expect(
+              [
+                ...describeAcpTimeline(h.timeline()!.snapshot()),
+                ...updates(h.received),
+              ],
+              abandoned
+                  ? [
+                      ...reference([card(21)]),
+                      card(20),
+                      card(22),
+                      card(23),
+                      card(24),
+                    ]
+                  : [
+                      ...reference([card(21), card(22), card(23)]),
+                      card(20),
+                      card(24),
+                    ],
+            );
+            expect(h.hellos(), hasLength(2));
+          });
+
+          test('takes no change to a card of a channel lost $name', () async {
+            final old = _CardSender();
+            final h = await begin(abandoned ? 1835 : 1836, [
+              old.send(1, update(card(20))),
+            ]);
+            h.send(old.send(2, update(card(21))));
+            await _waitUntil(() => h.transport.lastDeliveredSequence == 2);
+            final finished = abandoned ? h.load.finish() : null;
+            await h.reopen();
+            h.send(old.send(3, update(card(22))));
+            await _waitUntil(() => h.hellos().length == 3);
+            expect(h.hellos().last['lastAck'], 2);
+            await (finished ?? h.load.finish());
+          });
+        }
+
+        test('takes no frame for a change once one was refused', () async {
+          final lookalike = _CardSender.lookalike(1, update(card(20)));
+          final h = await begin(1837, [lookalike], refused: lookalike);
+          h.send(
+            _CardSender.lookalike(2, update(card(21))) +
+                _historyOutput(3, loaded),
+          );
+          await _waitUntil(() => h.received.any((frame) => frame['id'] == 7));
+          await h.load.finish();
+          expect(
+            describeAcpTimeline(h.timeline()!.snapshot()),
+            reference([card(21)]),
+          );
+          h.send(_CardSender.lookalike(4, update(card(22))));
+          await _waitUntil(() => h.received.length == 3);
+          expect(updates(h.received), [card(20), null, card(22)]);
+          expect(h.hellos(), hasLength(2));
+        });
+
+        test('attaches again when a change does not fit', () async {
+          final bridge = _CardSender();
+          final h = await begin(1834, [bridge.send(1, update(card(20)))]);
+          final good = bridge.send(2, update(card(21)));
+          bridge.lose(0);
+          h.send(
+            good +
+                bridge.send(3, update(card(22))) +
+                _historyOutput(4, update(card(23))),
+          );
+          await _waitUntil(() => h.hellos().length == 2);
+          await _waitUntil(() => h.transport.isConnected);
+          expect(h.hellos().last['lastAck'], 2);
+          expect(
+            h.hellos().last['capabilities'],
+            isNot(contains(monkeyMuxAcpCardDeltasCapability)),
+          );
+          h.send(
+            _historyOutput(3, update(card(22))) +
+                _historyOutput(4, update(card(23))) +
+                _historyOutput(5, loaded),
+          );
+          await _waitUntil(() => h.received.any((frame) => frame['id'] == 7));
+          await h.load.finish();
+          expect(
+            describeAcpTimeline(h.timeline()!.snapshot()),
+            reference([card(21)]),
+          );
+          expect(updates(h.received), [card(20), card(22), card(23), null]);
+          expect(h.transport.lastDeliveredSequence, 5);
+        });
+      });
+    });
+
+    group('tool cards sent as what changed', () {
+      Map<String, Object?> card(int lines) => {
+        'jsonrpc': '2.0',
+        'method': 'session/update',
+        'params': {
+          'sessionId': 'session-1',
+          'update': {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'tool',
+            'rawOutput': [
+              for (var line = 0; line < lines; line++) 'é "line" $line\n',
+            ].join(),
+          },
+        },
+      };
+
+      Future<
+        ({
+          MonkeyMuxAcpTransport transport,
+          List<AcpDecodedFrame> received,
+          List<MonkeyMuxAcpTransportStatus> states,
+          void Function(String wire) send,
+          Future<void> Function() drop,
+          List<Map<String, Object?>> Function() written,
+          RecordingDiagnosticsLogger diagnostics,
+        })
+      >
+      open(int connectionId) async {
+        final h = harness(connectionId: connectionId, nextSequence: () => 100);
+        final diagnostics = RecordingDiagnosticsLogger();
+        final transport =
+            MonkeyMuxAcpBridgeService(
+              installer: _FakeInstaller(
+                const MonkeyMuxInstallation(
+                  executablePath: '/bin/monkeymux',
+                  platform: 'darwin-arm64',
+                  version: 'test',
+                ),
+              ),
+              monkeyMuxService: h.mux,
+              diagnostics: diagnostics,
+            ).connect(
+              sessionProvider: () async => h.session,
+              bridgeId: _bridgeId,
+              providerId: 'copilot',
+              reconnectBackoff: const [Duration(seconds: 30)],
+              lastAcknowledgedSequence: 10,
+            );
+        addTearDown(transport.close);
+        final received = <AcpDecodedFrame>[];
+        final states = <MonkeyMuxAcpTransportStatus>[];
+        final frames = transport.incomingFrames.listen(received.add);
+        final changes = transport.states.listen(
+          (state) => states.add(state.status),
+        );
+        addTearDown(frames.cancel);
+        addTearDown(changes.cancel);
+        await _waitUntil(() => transport.isConnected);
+        return (
+          transport: transport,
+          received: received,
+          states: states,
+          send: (String wire) => h.controls.last.addText(
+            _frame({
+              'type': 'acp_stream_data',
+              'stream': framesOfType(
+                h.streamFrames,
+                'acp_stream_open',
+              ).last['stream'],
+              'data': wire,
+              'bytes': utf8.encode(wire).length,
+            }),
+          ),
+          drop: () => h.controls.last.remoteClose(),
+          written: () => [
+            for (final frame in framesOfType(
+              h.streamFrames,
+              'acp_stream_write',
+            ))
+              for (final line in const LineSplitter().convert(
+                frame['data']! as String,
+              ))
+                _decodeFrame(utf8.encode(line)),
+          ],
+          diagnostics: diagnostics,
+        );
+      }
+
+      List<Object?> hellos(List<Map<String, Object?>> written) => [
+        for (final message in written)
+          if (message['type'] == 'hello')
+            (
+              message['lastAck'],
+              (message['capabilities']! as List).contains(
+                monkeyMuxAcpCardDeltasCapability,
+              ),
+            ),
+      ];
+
+      test('arrive as they do for a client that does not ask', () async {
+        final asked = await open(1840);
+        final plain = await open(1841);
+        final bridge = _CardSender();
+        final wire = StringBuffer();
+        var whole = 0;
+        for (var sequence = 11; sequence <= 30; sequence++) {
+          final frame = _historyOutput(sequence, card(sequence * 9));
+          whole += frame.length;
+          plain.send(frame);
+          wire.write(bridge.send(sequence, card(sequence * 9)));
+        }
+        // Each line cut in two, and held back in the middle.
+        final lines = '$wire';
+        expect(lines.length, lessThan(whole ~/ 4));
+        for (var at = 0; at < lines.length; at += 997) {
+          asked.send(lines.substring(at, math.min(at + 997, lines.length)));
+          await pumpEventQueue();
+        }
+        await _waitUntil(
+          () => asked.received.length == 20 && plain.received.length == 20,
+        );
+        for (final (index, frame) in asked.received.indexed) {
+          expect(frame.message, plain.received[index].message);
+          // Limits on what a chat holds count the whole card.
+          expect(frame.byteLength, plain.received[index].byteLength);
+          expect(frame.isReplay, plain.received[index].isReplay);
+        }
+        expect(asked.transport.lastDeliveredSequence, 30);
+        expect(hellos(asked.written()), [(10, true)]);
+      });
+
+      test('are sent whole again after one that does not fit', () async {
+        final h = await open(1842);
+        final bridge = _CardSender();
+        h.send(bridge.send(11, card(20)) + bridge.send(12, card(21)));
+        await _waitUntil(() => h.received.length == 2);
+        bridge.lose(0);
+        h.send(bridge.send(13, card(22)) + bridge.send(14, card(23)));
+        await _waitUntil(() => h.states.length >= 3);
+        await h.transport.write(
+          utf8.encode(
+            '{"jsonrpc":"2.0","id":1,"method":"session/prompt",'
+            '"params":{"sessionId":"session-1","prompt":[]}}\n',
+          ),
+        );
+        // At once, whatever a lost channel would have waited for.
+        await _waitUntil(() => h.transport.isConnected);
+        expect(hellos(h.written()), [(10, true), (12, false)]);
+        h.send(_historyOutput(13, card(22)) + _historyOutput(14, card(23)));
+        await _waitUntil(() => h.received.length == 4);
+        expect(
+          [for (final frame in h.received) frame.message],
+          [card(20), card(21), card(22), card(23)],
+        );
+        expect(h.states.skip(1), [
+          MonkeyMuxAcpTransportStatus.connected,
+          MonkeyMuxAcpTransportStatus.reconnecting,
+          MonkeyMuxAcpTransportStatus.connected,
+        ]);
+        expect(
+          h.written().where((message) => message['type'] == 'input'),
+          hasLength(1),
+        );
+        final refused = h.diagnostics.events.singleWhere(
+          (event) => event.message == 'card_delta_refused',
+        );
+        expect(refused.fields, containsPair('sequence', 12));
+        expect(refused.fields, containsPair('restoredCount', 1));
+        expect(refused.searchableText, isNot(contains('line')));
+      });
+
+      test('do not build on a line that a lost channel cut off', () async {
+        final h = await open(1843);
+        final old = _CardSender();
+        h.send(
+          old.send(11, card(20)) +
+              old.send(12, card(22), slot: 1).substring(0, 400),
+        );
+        await _waitUntil(() => h.received.length == 1);
+        await pumpEventQueue();
+        await h.drop();
+        await _waitUntil(() => !h.transport.isConnected);
+        h.transport.reconnectNow(resetAttempts: true);
+        await _waitUntil(() => h.transport.isConnected);
+        expect(hellos(h.written()), [(10, true), (11, true)]);
+        final bridge = _CardSender();
+        h.send(
+          bridge.send(12, card(22)) +
+              bridge.send(13, card(23)) +
+              bridge.send(14, card(24), slot: 1) +
+              bridge.send(15, card(25), slot: 1),
+        );
+        await _waitUntil(() => h.received.length == 5);
+        expect(
+          [for (final frame in h.received) frame.message],
+          [card(20), card(22), card(23), card(24), card(25)],
+        );
+        expect(hellos(h.written()), hasLength(2));
+      });
+
+      test('are not looked for once one was refused', () async {
+        final h = await open(1845);
+        final lookalike = _CardSender.lookalike(11, card(20));
+        h.send(lookalike);
+        await _waitUntil(() => hellos(h.written()).length == 2);
+        await _waitUntil(() => h.transport.isConnected);
+        h.send(lookalike + _CardSender.lookalike(12, card(21)));
+        await _waitUntil(() => h.received.length == 2);
+        expect(h.received.first.message, card(20));
+        await h.drop();
+        await _waitUntil(() => !h.transport.isConnected);
+        h.transport.reconnectNow(resetAttempts: true);
+        await _waitUntil(() => h.transport.isConnected);
+        h.send(_CardSender.lookalike(13, card(22)));
+        await _waitUntil(() => h.received.length == 3);
+        expect(hellos(h.written()), [(10, true), (10, false), (12, false)]);
+      });
+
+      test('do not build on a card of an earlier channel', () async {
+        final h = await open(1844);
+        final old = _CardSender();
+        h.send(old.send(11, card(20)));
+        await _waitUntil(() => h.received.length == 1);
+        await h.drop();
+        await _waitUntil(() => !h.transport.isConnected);
+        h.transport.reconnectNow(resetAttempts: true);
+        await _waitUntil(() => h.transport.isConnected);
+        h.send(old.send(12, card(21)));
+        await _waitUntil(() => hellos(h.written()).length == 3);
+        expect(hellos(h.written()).last, (11, false));
+        expect(h.received, hasLength(1));
       });
     });
 

@@ -541,6 +541,31 @@ pipes on every platform—never a POSIX PTY or Windows ConPTY.
 (elicitation) requests and completed prompt turns, plus how many permission and
 input requests are pending right now. Push notifications use them; see below.
 
+### Tool cards that are sent again and again
+
+Some agents send a tool's whole card again with every step, for example with
+all of a command's output so far for every new line. A client that lists
+`card_deltas` in its hello gets the sequenced `tool_call` and
+`tool_call_update` frames of 2 to 128 KB with a mark as their first field:
+
+- `"card":{"slot":N,"sequence":S}` is a whole frame. The client keeps the frame
+  as it is without the mark in slot `N`, one of eight, for as long as the
+  connection lasts.
+- `"card":{"slot":N,"sequence":S,"base":B,"sum":...,"parts":[...]}` stands for
+  a frame that is not sent: the `data` next to it only says which kind of
+  update it is. The client makes the frame from the one in slot `N`, whose
+  sequence is `B`, and puts it in its place. A string in `parts` is text to
+  add. Two numbers are an offset in the kept frame and how many bytes to take
+  from there. `sum` is the CRC-32 of the result, in hexadecimal.
+
+A client that cannot make the frame drops the connection and attaches again
+from the last sequence it has, without `card_deltas`.
+
+The bridge takes over a text that the last card had at the same place, the end
+of it when it lost its beginning, or the lines that kept their place. It never
+looks for new output in older output: the size of a frame would otherwise tell
+somebody who watches the connection whether a command printed something twice.
+
 ### Output that nobody can see
 
 An agent's spinner redraws many times a second, and each redraw wakes the

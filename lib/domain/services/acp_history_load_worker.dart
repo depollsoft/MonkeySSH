@@ -9,6 +9,7 @@ import '../models/acp_timeline.dart';
 import '../models/acp_updates.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
+import 'acp_card_deltas.dart';
 
 /// A run of bridge output sequences whose updates the worker applied, both
 /// ends included. The transport still commits and acknowledges each one.
@@ -89,6 +90,7 @@ final class AcpHistoryAbsorber {
     this.maxFrameBytes = monkeyMuxAcpBridgeMaxFrameBytes,
     bool connected = false,
     int handshakeHighWater = 0,
+    this.cards,
   }) : _children = Map.of(childParents),
        _helloSeen = connected,
        _handshakeHighWater = handshakeHighWater,
@@ -111,6 +113,10 @@ final class AcpHistoryAbsorber {
 
   /// The transcript built so far.
   final AcpTimelineBuilder timeline;
+
+  /// The tool cards that the bridge may send changes to, as of the frames read,
+  /// or `null` when it was not asked for changes.
+  AcpCardLines? cards;
 
   /// Child sessions the controller owns, each with the session that
   /// announced it.
@@ -158,6 +164,7 @@ final class AcpHistoryAbsorber {
   /// was replaced. The bridge sends that output again.
   void reset() {
     if (stopReason != null) return;
+    if (cards != null) cards = AcpCardLines();
     _partial.clear();
     _partialLength = 0;
     _helloSeen = false;
@@ -190,7 +197,15 @@ final class AcpHistoryAbsorber {
         _partial.clear();
         _partialLength = 0;
       }
-      if (_readFrame(frame, out)) {
+      if (cards case final cards?) {
+        if (cards.restoreText(frame) case final restored?) {
+          frame = restored;
+        } else {
+          // The transport cannot restore it either, and attaches again.
+          stopReason = 'card_delta_refused';
+        }
+      }
+      if (stopReason == null && _readFrame(frame, out)) {
         start = newline + 1;
       } else {
         // Leave the frame that stopped the load for the transport, or the
@@ -592,7 +607,11 @@ final class AcpHistoryLoadResult {
     required this.absorbedCount,
     required this.absorbedThrough,
     required this.stopReason,
+    required this.cards,
   });
+
+  /// The tool cards that the bridge may send changes to, as of [carry].
+  final AcpCardLines? cards;
 
   /// The highest output sequence whose update is in [timeline]. A bridge
   /// that resends up to here after the worker ended is resending updates the
@@ -639,6 +658,7 @@ final class AcpHistoryLoadWorker {
     int maxFrameBytes = monkeyMuxAcpBridgeMaxFrameBytes,
     bool connected = false,
     int handshakeHighWater = 0,
+    AcpCardLines? cards,
   }) {
     final worker = AcpHistoryLoadWorker._(onBatch, onLost);
     worker._port.listen(worker._onMessage);
@@ -656,6 +676,7 @@ final class AcpHistoryLoadWorker {
           maxFrameBytes: maxFrameBytes,
           connected: connected,
           handshakeHighWater: handshakeHighWater,
+          cards: cards,
         ),
         onExit: worker._exitPort.sendPort,
         debugName: 'acp-history-load',
@@ -779,6 +800,7 @@ typedef _WorkerSetup = ({
   int maxFrameBytes,
   bool connected,
   int handshakeHighWater,
+  AcpCardLines? cards,
 });
 
 void _workerMain(_WorkerSetup setup) {
@@ -791,6 +813,7 @@ void _workerMain(_WorkerSetup setup) {
     maxFrameBytes: setup.maxFrameBytes,
     connected: setup.connected,
     handshakeHighWater: setup.handshakeHighWater,
+    cards: setup.cards,
   );
   final unread = <AcpHistoryLoadInput>[];
   // Inputs that arrived while a child query was open, oldest first.
@@ -884,6 +907,7 @@ void _workerMain(_WorkerSetup setup) {
             absorbedCount: absorber.absorbedCount,
             absorbedThrough: absorber.absorbedThrough,
             stopReason: absorber.stopReason,
+            cards: absorber.cards,
           ),
         );
       case 4:

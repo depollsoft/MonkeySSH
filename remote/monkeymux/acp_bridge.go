@@ -120,6 +120,9 @@ type acpProviderInput struct {
 // channel. Data is intentionally opaque: MonkeyMux relays it but never logs or
 // writes ACP content to disk.
 type acpWireMessage struct {
+	// Card stays first: the client looks for it there; see acp_card_deltas.go.
+	Card              *acpCardMark    `json:"card,omitempty"`
+	card              *acpCardOf      // the call that the event is the card of
 	Version           int             `json:"version,omitempty"`
 	Type              string          `json:"type"`
 	BridgeID          string          `json:"bridgeId,omitempty"`
@@ -333,6 +336,8 @@ type acpBridgeClient struct {
 	// before it closes and is what the writer goroutine sends next.
 	displaced   chan struct{}
 	leaseNotice *acpWireMessage
+	// cards is set for a client that takes tool cards as what changed.
+	cards *acpCardLines
 }
 
 func (c *acpBridgeClient) cancel() {
@@ -3684,6 +3689,7 @@ func (b *acpBridge) publishRouted(
 		Sequence:          b.nextSequence,
 		HistoricalChild:   historicalChild,
 		childAnnouncement: retainedChild,
+		card:              parseAcpCardOf(transcriptKind, transcriptSession, data),
 		Data:              data,
 		State:             state,
 		ExitCode:          exitCode,
@@ -4108,6 +4114,9 @@ func (b *acpBridge) handleAttach(
 		sessionSetup:   slices.Contains(hello.Capabilities, acpSessionSetupCapability),
 		lastSeen:       now,
 		displaced:      make(chan struct{}),
+	}
+	if slices.Contains(hello.Capabilities, acpCardDeltasCapability) {
+		client.cards = new(acpCardLines)
 	}
 	b.mu.Lock()
 	// A recovered provider accepts settings from one device before the
@@ -4789,7 +4798,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 		case message = <-client.send:
 			client.noteRoom()
 		}
-		if err := writeAcpWireFrame(bw, message); err != nil {
+		if err := client.writeFrame(bw, message); err != nil {
 			b.detachClient(client.id)
 			return
 		}
@@ -4816,7 +4825,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 					displaced = true
 				case next := <-client.send:
 					client.noteRoom()
-					if err := writeAcpWireFrame(bw, next); err != nil {
+					if err := client.writeFrame(bw, next); err != nil {
 						b.detachClient(client.id)
 						return
 					}
@@ -4860,7 +4869,7 @@ func (b *acpBridge) writeClientReplay(client *acpBridgeClient, bw *bufio.Writer)
 			return false
 		default:
 		}
-		if err := writeAcpWireFrame(bw, message); err != nil {
+		if err := client.writeFrame(bw, message); err != nil {
 			b.detachClient(client.id)
 			return false
 		}
