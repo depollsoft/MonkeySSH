@@ -537,6 +537,9 @@ func TestOrchestratorEndToEndNativeAcpWindow(t *testing.T) {
 	if remaining := server.snapshot(acpWindow).LinkedArtifacts; len(remaining) != 0 {
 		t.Fatalf("expected artifact removed, got %+v", remaining)
 	}
+	server.mu.Lock()
+	beforeReport := server.restoreWindowStateLocked(acpWindow)
+	server.mu.Unlock()
 	report := map[string]any{"status": "settled", "complete": true, "merged": true, "no_follow_up": true}
 	callOrchestratorToolJSON(t, native, "report_task_status", report)
 	settled := server.snapshot(acpWindow)
@@ -571,6 +574,28 @@ func TestOrchestratorEndToEndNativeAcpWindow(t *testing.T) {
 	// the replacement took ownership of the socket.
 	if task := saved.restoredNativeTask(ctx); task.Status != "" || task.Input <= saved.NativeTask.Input {
 		t.Fatal("upgrade ignored input after the snapshot")
+	}
+	server.mu.Lock()
+	afterWake := server.restoreWindowStateLocked(acpWindow)
+	server.mu.Unlock()
+	if afterWake.NativeTask.Status != "" || afterWake.NativeTask.Input <= saved.NativeTask.Input {
+		t.Error("snapshot dropped the acknowledged wake")
+	}
+	for _, state := range []restoreWindowState{beforeReport, afterWake} {
+		task := state.restoredNativeTask(ctx)
+		if task.Status != "" || task.Input <= saved.NativeTask.Input {
+			t.Errorf("upgrade restored obsolete generation for empty report: %+v", task)
+		}
+		replacement := newMuxServer("upgrade")
+		w := &muxWindow{id: "@1", nativeAcpBridgeID: bridge.id, task: task, taskInput: task.Input}
+		replacement.windows = []*muxWindow{w}
+		replacement.handleTaskStatus(&controlClient{}, controlMessage{
+			Type: "report_task_status", Orchestrator: true, BridgeID: bridge.id, AgentSessionID: newParsed.SessionID,
+			TaskReport: &taskReport{Status: "settled", Complete: true, Merged: true, NoFollowUp: true},
+		})
+		if w.task.Status != "" {
+			t.Error("delayed report resurrected settlement")
+		}
 	}
 	if _, _, err := stopSettledChat(bridge.id, windowTask{SessionID: newParsed.SessionID}); err == nil {
 		t.Fatal("stale expiry stopped a resumed bridge")

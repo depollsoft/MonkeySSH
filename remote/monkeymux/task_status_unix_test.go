@@ -176,3 +176,42 @@ func TestSettledTerminalExpiry(t *testing.T) {
 		t.Fatal("settled terminal still open")
 	}
 }
+
+func TestTaskExecInPlace(t *testing.T) {
+	w := &muxWindow{command: "codex", foregroundPid: 9, foregroundCommandPid: 9,
+		taskInput: 7, task: windowTask{Status: "settled", processGroup: 9, agentTool: "codex"}}
+	w.noteForegroundCommandLocked(9, "codex")
+	if w.task.Status != "settled" || w.taskInput != 7 {
+		t.Fatal("ordinary refresh dropped task")
+	}
+	w.noteForegroundCommandLocked(9, "claude")
+	if w.task.Status != "" || w.taskInput != 0 {
+		t.Fatal("agent replacing Codex in the same process inherited its report")
+	}
+}
+
+func TestTaskExpiryProgramStatusPrecedence(t *testing.T) {
+	original := foregroundProcessGroupForWindow
+	t.Cleanup(func() { foregroundProcessGroupForWindow = original })
+	foregroundProcessGroupForWindow = func(w *muxWindow) int { return w.foregroundPid }
+	s := newMuxServer("expiry")
+	task := windowTask{Status: "settled", SessionID: "abc", processGroup: 9, agentTool: "codex"}
+	w := &muxWindow{id: "@1", command: "codex", agentSessionID: "abc", foregroundPid: 9, task: task,
+		terminalProgress: &terminalProgressSnapshot{}}
+	s.windows = []*muxWindow{w, {id: "@2"}}
+	e := taskExpiry{w, task, time.Now()}
+	if e.matchesLocked(s, w) {
+		t.Fatal("ongoing progress must prevent expiry")
+	}
+	for _, status := range []string{"working", "blocked", "error", "done", "idle"} {
+		w.programStatus = map[string]*programStatusRecord{"test": {state: status}}
+		if e.matchesLocked(s, w) != (status == "done" || status == "idle") {
+			t.Errorf("stale progress took precedence over %s", status)
+		}
+	}
+	w.programStatus = nil
+	w.programStatusReporter = &programStatusReporter{}
+	if !e.matchesLocked(s, w) {
+		t.Fatal("reporter did not supersede stale progress")
+	}
+}

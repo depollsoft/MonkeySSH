@@ -197,7 +197,7 @@ func (s *muxServer) resumeTaskLocked(w *muxWindow) {
 // Looking at a terminal, including a focus nudge or mouse scroll, isn't work.
 // The input stream may split a focus or mouse report across writes, even
 // when wheel acceleration is off. Classify it without delaying delivery.
-func (t *windowTask) inputResumes(data []byte) bool {
+func (t *windowTask) inputResumes(data []byte, utf8Mouse bool) bool {
 	if t.inputPrefix != "" {
 		data = append([]byte(t.inputPrefix), data...)
 		t.inputPrefix = ""
@@ -208,12 +208,12 @@ func (t *windowTask) inputResumes(data []byte) bool {
 			data = data[3:]
 			continue
 		}
-		if mouseReportPrefixLen(data, true) > 0 {
+		if mouseReportPrefixLen(data, true, utf8Mouse) > 0 {
 			t.inputPrefix = string(data)
 			return false
 		}
 		// Scrolling in any direction is passive, with or without modifiers.
-		n, _, button := mouseReport(data, true)
+		n, _, button := mouseReport(data, true, utf8Mouse)
 		base := button &^ (4 | 8 | 16)
 		if n == 0 || base < 64 || base > 67 {
 			return true
@@ -330,16 +330,16 @@ func notifyTaskResumed(socket, session string, req controlMessage) error {
 // prefer a visible conversation if the bridge cannot confirm the snapshot.
 func (state restoreWindowState) restoredNativeTask(ctx context.Context) windowTask {
 	task := state.NativeTask
-	if task.Status == "" || !isNativeAcpRestoreWindow(state) {
+	if !isNativeAcpRestoreWindow(state) {
 		return windowTask{}
 	}
 	info, err := acpBridgeStatusContext(ctx, state.NativeAcpBridgeID)
 	if err != nil || info.ID != state.NativeAcpBridgeID || info.State != "running" {
-		return windowTask{}
+		return windowTask{Input: task.Input}
 	}
-	if info.SessionID != task.SessionID || !info.TaskTracked || info.TaskInput != task.Input {
-		// Reject an old report still in flight when the new server starts.
-		return windowTask{Input: info.TaskInput}
+	// Even an empty snapshot can predate the first report and its wake.
+	if task.Status == "" || info.SessionID != task.SessionID || !info.TaskTracked || info.TaskInput != task.Input {
+		return windowTask{Input: max(task.Input, info.TaskInput)}
 	}
 	return task
 }
@@ -361,11 +361,15 @@ func (e taskExpiry) matchesLocked(s *muxServer, w *muxWindow) bool {
 	// terminal merely because the previous agent said it was done.
 	if w.interactiveShell || !w.agentResumableLocked() || e.task.processGroup <= 0 ||
 		!e.task.belongsToTerminalLocked(w, w.foregroundProcessGroupLocked()) ||
-		e.now.Sub(w.lastActivity) < 5*time.Minute || w.terminalProgress != nil {
+		e.now.Sub(w.lastActivity) < 5*time.Minute {
 		return false
 	}
 	status := w.programStatusSummaryLocked().state
-	return status == "" || status == "idle" || status == "done"
+	if status != "" {
+		return status == "idle" || status == "done"
+	}
+	// A program reporting OSC 7501 owns status even between records.
+	return w.programStatusReporter != nil || w.terminalProgress == nil
 }
 
 func (s *muxServer) expireSettledTasks(now time.Time) {

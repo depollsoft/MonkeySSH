@@ -896,3 +896,32 @@ func TestWriteWindowCopilotTouchWheelGating(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskUTF8Mouse(t *testing.T) {
+	installWheelTestClock(t)
+	for _, accelerated := range []bool{false, true} {
+		for _, report := range []string{"\x1b[M\x60\xc2\x80!", "\x1b[Ma\xc3\x80\xc2\x80"} {
+			for split := 1; split <= len(report); split++ {
+				s, w, pty := newWheelTestWindow("agy", accelerated)
+				w.privateModes = map[string]bool{"1005": true, "1000": accelerated}
+				w.task = windowTask{Status: "settled"}
+				for _, chunk := range []string{report[:split], report[split:]} {
+					if chunk != "" {
+						if err := s.writeWindowInput(w.id, []byte(chunk), false); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if w.task.Status != "settled" || w.task.inputPrefix != "" || pty.String() != report {
+					t.Fatalf("split %d accelerated=%t: task=%q, carry=%q, delivered=%q", split, accelerated, w.task.Status, w.task.inputPrefix, pty.String())
+				}
+				if err := s.writeWindowInput(w.id, []byte("x"), false); err != nil {
+					t.Fatal(err)
+				}
+				if w.task.Status != "" {
+					t.Fatal("typing did not resume the task")
+				}
+			}
+		}
+	}
+}

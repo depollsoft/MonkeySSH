@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.388"
+	monkeyMuxVersion                  = "0.1.389"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -13784,14 +13784,13 @@ func (w *muxWindow) noteForegroundCommandLocked(pgrp int, command string) {
 		w.inPlaceRedrawPid = 0
 		w.lastInPlaceRedrawPgrpCheck = time.Time{}
 	}
-	if w.task.processGroup > 0 && pgrp > 0 && (pgrp != w.task.processGroup ||
-		(isShellCommandName(cleanProcessCommandName(command)) && w.liveAgentToolForRestartLocked() != "")) {
-		// The agent has handed the terminal back to another process.
+	w.foregroundCommand = command
+	w.foregroundCommandPid = pgrp
+	// exec can replace one agent with another without changing the group.
+	if w.task.processGroup > 0 && pgrp > 0 && !w.task.belongsToTerminalLocked(w, pgrp) {
 		w.task = windowTask{}
 		w.taskInput = 0
 	}
-	w.foregroundCommand = command
-	w.foregroundCommandPid = pgrp
 }
 
 // foregroundAppOwnsScreenLocked reports whether a program other than the
@@ -15306,9 +15305,10 @@ func (s *muxServer) writeWindowDataLocked(
 		window.wheelGovernor.reset(profile)
 	}
 	window.wheelGovernor.paneRows = window.screenHeight
+	window.wheelGovernor.utf8Mouse = window.privateModes["1005"]
 	if !response {
 		if window.nativeAcpBridgeID == "" && (window.task.Status != "" || window.taskInput != 0) &&
-			(bracketedPaste || window.task.inputResumes(data)) {
+			(bracketedPaste || window.task.inputResumes(data, window.wheelGovernor.utf8Mouse)) {
 			s.resumeTaskLocked(window)
 		}
 		if bracketedPaste {

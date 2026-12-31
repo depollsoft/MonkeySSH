@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type wheelAccelerationProfile struct {
@@ -61,7 +62,8 @@ var scheduleWheelFlush = func(delay time.Duration, action func()) {
 }
 
 type wheelGovernor struct {
-	profile *wheelAccelerationProfile
+	utf8Mouse bool
+	profile   *wheelAccelerationProfile
 	// paneRows is the pane height the TUI lays out for, refreshed before each
 	// use; 0 leaves rowCap unapplied.
 	paneRows int
@@ -151,7 +153,7 @@ func (g *wheelGovernor) inPrecisionMode(button int, now time.Time) bool {
 
 func (g *wheelGovernor) reportInDirection(direction int) []byte {
 	report := append([]byte(nil), g.template...)
-	_, buttonOffset, button := wheelReport(report)
+	_, buttonOffset, button := wheelReport(report, g.utf8Mouse)
 	wantDown := direction > 0
 	if (button&1 != 0) != wantDown {
 		// SGR's last decimal digit and X10's button byte both encode
@@ -183,12 +185,12 @@ func (g *wheelGovernor) process(data []byte, now time.Time) []byte {
 		// rather than passing its prefix straight through and losing track of
 		// the event when the rest arrives in the next chunk.
 		if data[offset] == 0x1b {
-			if prefix := wheelReportPrefixLen(data[offset:]); prefix == len(data)-offset {
+			if prefix := mouseReportPrefixLen(data[offset:], false, g.utf8Mouse); prefix == len(data)-offset {
 				g.carry = append(g.carry[:0], data[offset:]...)
 				break
 			}
 		}
-		length, _, button := wheelReport(data[offset:])
+		length, _, button := wheelReport(data[offset:], g.utf8Mouse)
 		if length == 0 {
 			if g.owed != 0 {
 				reorder = true
@@ -287,12 +289,12 @@ func (g *wheelGovernor) takeOpaque(data []byte) []byte {
 // still-incomplete prefix of an SGR or X10 wheel report, and 0 otherwise. The
 // length bound keeps a malformed run from buffering without end.
 func wheelReportPrefixLen(data []byte) int {
-	return mouseReportPrefixLen(data, false)
+	return mouseReportPrefixLen(data, false, false)
 }
 
 // Only task input also recognizes URXVT. The governor must never buffer
 // ordinary numeric CSI input in anticipation of an ungoverned report.
-func mouseReportPrefixLen(data []byte, includeURXVT bool) int {
+func mouseReportPrefixLen(data []byte, includeURXVT, utf8Mouse bool) int {
 	const maxWheelReport = 32
 	if len(data) == 0 || len(data) > maxWheelReport || data[0] != 0x1b {
 		return 0
@@ -307,8 +309,8 @@ func mouseReportPrefixLen(data []byte, includeURXVT bool) int {
 		return 2
 	}
 	switch data[2] {
-	case 'M': // X10: ESC [ M then three coordinate bytes.
-		if len(data) < 6 {
+	case 'M':
+		if x10ReportLen(data, utf8Mouse) == 0 {
 			return len(data)
 		}
 		return 0
@@ -328,13 +330,37 @@ func mouseReportPrefixLen(data []byte, includeURXVT bool) int {
 	}
 }
 
-// wheelReport recognizes whole SGR and six-byte X10 reports at the start of
+// x10ReportLen returns zero for a partial ESC [ M report, -1 for invalid
+// UTF-8, or its byte length. DEC 1005 encodes the button and both coordinates
+// as individual UTF-8 characters. Plain X10 uses three arbitrary bytes.
+func x10ReportLen(data []byte, utf8Mouse bool) int {
+	if !utf8Mouse {
+		if len(data) < 6 {
+			return 0
+		}
+		return 6
+	}
+	n := 3
+	for range 3 {
+		if !utf8.FullRune(data[n:]) {
+			return 0
+		}
+		r, size := utf8.DecodeRune(data[n:])
+		if r == utf8.RuneError && size == 1 {
+			return -1
+		}
+		n += size
+	}
+	return n
+}
+
+// wheelReport recognizes whole SGR and X10 reports at the start of
 // data. Non-wheel reports return button -1 but still consume their full length,
 // so X10 coordinate bytes are never mistaken for the start of another report.
 // An incomplete trailing report is reported by wheelReportPrefixLen and held by
 // process; wheelReport itself just consumes the remaining bytes.
-func wheelReport(data []byte) (length, buttonOffset, button int) {
-	length, buttonOffset, button = mouseReport(data, false)
+func wheelReport(data []byte, utf8Mouse bool) (length, buttonOffset, button int) {
+	length, buttonOffset, button = mouseReport(data, false, utf8Mouse)
 	if base := button &^ (4 | 8 | 16); base != 64 && base != 65 {
 		button = -1
 	}
@@ -343,18 +369,26 @@ func wheelReport(data []byte) (length, buttonOffset, button int) {
 
 // mouseReport decodes a press without limiting it to the vertical wheel
 // buttons the governor can accelerate. Releases return button -1.
-func mouseReport(data []byte, includeURXVT bool) (length, buttonOffset, button int) {
+func mouseReport(data []byte, includeURXVT, utf8Mouse bool) (length, buttonOffset, button int) {
 	button = -1
 	if len(data) < 3 || data[0] != 0x1b || data[1] != '[' {
 		return
 	}
 	switch data[2] {
 	case 'M':
-		if len(data) < 6 {
+		length = x10ReportLen(data, utf8Mouse)
+		if length < 0 {
+			return 0, 0, -1
+		}
+		if length == 0 {
 			return len(data), 0, -1
 		}
-		length, buttonOffset = 6, 3
+		buttonOffset = 3
 		button = int(data[3]) - 32
+		if utf8Mouse {
+			code, _ := utf8.DecodeRune(data[3:])
+			button = int(code) - 32
+		}
 	default:
 		cursor := 3
 		urxvt := data[2] != '<'

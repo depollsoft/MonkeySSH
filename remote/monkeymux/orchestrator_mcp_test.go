@@ -1128,7 +1128,7 @@ func TestTaskInputAcrossWrites(t *testing.T) {
 	} {
 		for i := 0; i <= len(input); i++ {
 			var task windowTask
-			if got := task.inputResumes([]byte(input[:i])) || task.inputResumes([]byte(input[i:])); got != resumes {
+			if got := task.inputResumes([]byte(input[:i]), false) || task.inputResumes([]byte(input[i:]), false); got != resumes {
 				t.Fatalf("input %q split at %d resumed=%t, want %t", input, i, got, resumes)
 			}
 			if !resumes && task.inputPrefix != "" {
