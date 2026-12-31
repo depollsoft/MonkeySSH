@@ -13,6 +13,12 @@ const _markdownImageReadTimeout = Duration(seconds: 30);
 class _MarkdownView {
   /// Whether it was closed or read again, so nobody waits for its images.
   bool gone = false;
+
+  /// The editor can hide the preview without closing the document.
+  GlobalKey? previewKey;
+
+  bool get wantsImages =>
+      !gone && (previewKey == null || previewKey!.currentContext != null);
 }
 
 /// On initial open we can fall back to source. Refreshing an existing
@@ -42,7 +48,9 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       return null;
     }
     final actions = _markdownDocumentActions(() => view);
+    final key = view.previewKey = GlobalKey();
     return (context, text) => RemoteMarkdownDocumentBody(
+      key: key,
       remotePath: remotePath,
       text: text,
       actions: actions,
@@ -363,7 +371,9 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       return await read(source.path);
     } on SftpStatusError catch (error) {
       final from = source.rootRelativeFrom;
-      if (error.code != SftpStatusCode.noSuchFile || from == null) {
+      if (!wanted() ||
+          error.code != SftpStatusCode.noSuchFile ||
+          from == null) {
         return null;
       }
       final fromRoot = await _repositoryRootPath(
@@ -371,7 +381,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
         source.path,
         documentPath: from,
       );
-      return fromRoot == null ? null : await read(fromRoot);
+      return fromRoot == null || !wanted() ? null : await read(fromRoot);
     } on Object catch (error) {
       if (error is! Exception && !isExpectedSshOperationError(error)) {
         rethrow;
@@ -448,7 +458,7 @@ class _MarkdownImageCache {
     }
     final generation = _generation;
     final views = {view};
-    bool wanted() => views.any((view) => !view.gone);
+    bool wanted() => views.any((view) => view.wantsImages);
     final future = _limited(fetch, wanted).then<Uint8List?>(
       (bytes) {
         if (generation != _generation) {

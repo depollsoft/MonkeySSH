@@ -3315,7 +3315,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           // need longer for the file.
           await SftpClient.requestWithTimeout(
             transfer,
-            const Duration(minutes: 2),
+            RemoteFileService.shareTimeout,
             () => ref
                 .read(remoteFileServiceProvider)
                 .createFileBytes(

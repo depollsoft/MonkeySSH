@@ -680,6 +680,9 @@ class RemoteFileService {
   }) : _maxInFlightUploadBytes = maxInFlightUploadBytes,
        _cancelDrainTimeout = cancelDrainTimeout;
 
+  /// Silence allowed on the dedicated channel for an incoming share.
+  static const shareTimeout = Duration(minutes: 2);
+
   final int _maxInFlightUploadBytes;
   final Duration _cancelDrainTimeout;
 
@@ -1761,6 +1764,7 @@ class RemoteFileService {
     final temporaryPath = '$scratch/new';
     var temporaryExists = false;
     var published = false;
+    Future<SftpFile>? lateOpen;
     int? stagingOwner;
     try {
       if (requireStaging) {
@@ -1785,13 +1789,32 @@ class RemoteFileService {
           return await writeInPlace();
         }
       }
-      final temporaryFile = await sftp.open(
+      Future<SftpFile> openStaged() => sftp.open(
         temporaryPath,
         mode:
             SftpFileOpenMode.write |
             SftpFileOpenMode.create |
             SftpFileOpenMode.exclusive,
       );
+      final SftpFile temporaryFile;
+      if (requireStaging && onCleanup != null) {
+        // No other requests are outstanding on this dedicated channel.
+        // Give cleanup one more interval to receive proof of creation.
+        // A timed-out OPEN alone never authorizes removing a file.
+        final opening = SftpClient.requestWithTimeout(
+          sftp,
+          shareTimeout * 2,
+          openStaged,
+        );
+        try {
+          temporaryFile = await opening.timeout(shareTimeout);
+        } on TimeoutException {
+          lateOpen = opening;
+          rethrow;
+        }
+      } else {
+        temporaryFile = await openStaged();
+      }
       temporaryExists = true;
       var temporaryFileOpen = true;
       try {
@@ -1853,6 +1876,15 @@ class RemoteFileService {
       published = true;
     } finally {
       Future<void> removeStaging() async {
+        if (lateOpen case final opening?) {
+          try {
+            final file = await opening;
+            temporaryExists = true;
+            await _batchCleanup(file.close);
+          } on Object {
+            // Creation was never confirmed. Only try the empty directory.
+          }
+        }
         if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
         await _cleanUpQuietly(sftp.rmdir(scratch));
       }

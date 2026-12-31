@@ -5,7 +5,8 @@ import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
-import 'package:dartssh2/src/sftp/sftp_packet.dart' show SftpFStatPacket;
+import 'package:dartssh2/src/sftp/sftp_packet.dart'
+    show SftpFStatPacket, SftpLStatPacket;
 import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/rendering.dart';
@@ -673,8 +674,9 @@ Future<void> _endFailedWrite(WidgetTester tester) async {
 /// Opens a browser on [host], over a link that carries 64 KB a second.
 Future<SlowSftpServer> _pumpSlowMarkdownBrowser(
   WidgetTester tester,
-  InMemorySftpClient host,
-) async {
+  InMemorySftpClient host, {
+  bool edit = false,
+}) async {
   final server = SlowSftpServer(
     DistantSftpClient(host),
     bytesPerSecond: 64 * 1024,
@@ -683,16 +685,28 @@ Future<SlowSftpServer> _pumpSlowMarkdownBrowser(
   final session = _sftpSession(ssh);
   addTearDown(session.close);
   when(ssh.sftp).thenAnswer((_) async => server.client);
+  final db = AppDatabase.forTesting(NativeDatabase.memory());
+  addTearDown(db.close);
   await tester.pumpWidget(
     _buildSftpTestApp(
       session: session,
+      overrides: [databaseProvider.overrideWithValue(db)],
       child: const SftpScreen(hostId: 1, connectionId: 7),
     ),
   );
   await _settleSlowly(tester);
-  await tester.tap(find.text('README.md'));
-  await _settleSlowly(tester);
-  expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+  if (edit) {
+    await tester.tap(findTooltip('More actions for README.md'));
+    await _settleSlowly(tester);
+    await tester.tap(find.text('Edit'));
+    await _settleSlowly(tester);
+    await tester.tap(findTooltip('Preview'));
+    await _settleSlowly(tester);
+  } else {
+    await tester.tap(find.text('README.md'));
+    await _settleSlowly(tester);
+    expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+  }
   return server;
 }
 
@@ -2515,6 +2529,35 @@ void main() {
       expect(SftpClient.isClientClosed(share.server.client), isTrue);
       await tester.pumpWidget(const SizedBox.shrink());
     });
+
+    testWidgets(
+      'a late exclusive open is cleaned up after the share times out',
+      (tester) async {
+        final host = _ShareHost();
+        final share = await _shareSlowly(tester, host, size: 1024);
+        final outage = Completer<void>();
+        share.server.forgets = (type) {
+          if (type == SftpLStatPacket.packetType &&
+              host.stagingFolders.isNotEmpty) {
+            // The directory was verified. Hold OPEN until the UI gives up.
+            share.server.outage = outage.future;
+          }
+          return false;
+        };
+        await _settleSlowly(tester);
+        expect(share.server.outage, isNotNull);
+        await _untilSilent(tester, share.server, const Duration(seconds: 123));
+        await tester.pump();
+        expect(find.textContaining('Upload timed out'), findsOneWidget);
+        expect(share.finished(), 0);
+        outage.complete();
+        await _settleSlowly(tester);
+        expect(host.files, isEmpty);
+        expect(host.stagingFolders, isEmpty);
+        expect(SftpClient.isClientClosed(share.server.client), isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
 
     testWidgets('a share that ended in an outage is removed after it', (
       tester,
@@ -4665,6 +4708,25 @@ void main() {
       expect(find.byIcon(Icons.broken_image_outlined), findsNWidgets(4));
       // The host doesn't answer the closing of the files either.
       await tester.pump(const Duration(seconds: 31));
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('returning to source stops downloads for the editor preview', (
+      tester,
+    ) async {
+      final host = InMemorySftpClient()
+        ..writeFile('/home/demo/a.png', _picture(4096))
+        ..writeFile('/home/demo/README.md', utf8.encode('![a](a.png)'));
+      final server = await _pumpSlowMarkdownBrowser(tester, host, edit: true);
+      await tester.pump(const Duration(seconds: 5));
+      expect(server.disk.openFiles, greaterThan(0));
+      await tester.tap(findTooltip('Show source'));
+      await _settleSlowly(tester);
+      expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+      final before = server.disk.requests;
+      await tester.pump(const Duration(minutes: 2));
+      expect(server.disk.openFiles, 0);
+      expect(server.disk.requests - before, lessThan(20));
       await _tearDownMarkdownBrowser(tester);
     });
 
