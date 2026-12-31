@@ -36,7 +36,6 @@ void _requireSftpSuccess(SftpResponsePacket reply) {
   }
 }
 
-const _uploadReplyTimeout = Duration(seconds: 10);
 const _kReadChunkSize = 64 * 1024;
 const _kReadMaxPendingRequests = 128;
 // Short replies below this size are treated as a hiccup rather than as the
@@ -59,13 +58,32 @@ class SftpClient {
   // The same client may serve unrelated requests while a batch runs.
   static final _requestTimeoutKey = Object();
 
-  /// Bounds individual SFTP requests made by [operation], leaving the
-  /// duration of the operation itself and other callers unrestricted.
+  /// Makes the requests of [operation] fail with a [TimeoutException] once the
+  /// server has been silent for [timeout].
+  ///
+  /// Each answer to a request in front starts the time again, as a slow link
+  /// can need minutes for the writes that were sent before. The operation
+  /// itself and other callers are unrestricted.
   static Future<T> withRequestTimeout<T>(
     Duration timeout,
     Future<T> Function() operation,
   ) =>
       runZoned(operation, zoneValues: {_requestTimeoutKey: timeout});
+
+  /// Like [withRequestTimeout], but gives [operation] on a mock or fake
+  /// [client] no more than [timeout], as those know no limits of their own.
+  static Future<T> requestWithTimeout<T>(
+    SftpClient client,
+    Duration timeout,
+    Future<T> Function() operation,
+  ) {
+    if (isRealClient(client)) return withRequestTimeout(timeout, operation);
+    return operation().timeout(
+      timeout,
+      onTimeout: () =>
+          throw TimeoutException('SFTP operation timed out', timeout),
+    );
+  }
 
   /// Lists [path] and gives up once the server is silent for [pageTimeout], so
   /// large directories over high-RTT links keep making progress while stalled
@@ -113,7 +131,9 @@ class SftpClient {
     this.printDebug,
     this.printTrace,
     SftpServerTraits? server,
-  }) : _server = server ?? SftpServerTraits() {
+    int initialRequestId = 0,
+  })  : _requestId = SftpRequestId(initial: initialRequestId),
+        _server = server ?? SftpServerTraits() {
     _liveStates[this] = _terminalState;
     _handshake.future.ignore();
     _channel.stream.listen(
@@ -134,7 +154,13 @@ class SftpClient {
 
   final _terminalState = TerminalState();
 
-  final _requestId = SftpRequestId();
+  final SftpRequestId _requestId;
+
+  final _clock = clock.stopwatch()..start();
+
+  /// When each request with a limit was sent, or the server last answered one
+  /// in front of it.
+  final _movedUpAt = <int, Duration>{};
 
   late final _replyWaiters = PendingRequests<int, SftpResponsePacket>(
     terminalState: _terminalState,
@@ -184,11 +210,8 @@ class SftpClient {
           SftpFileOpenMode.create |
           SftpFileOpenMode.exclusive,
       SftpFileAttrs(mode: const SftpFileMode.value(0x180)),
-      timeout: _uploadReplyTimeout,
     );
-    if (reply is SftpHandlePacket) {
-      return SftpFile(this, reply.handle, timeout: _uploadReplyTimeout);
-    }
+    if (reply is SftpHandlePacket) return SftpFile(this, reply.handle);
     if (reply is! SftpStatusPacket ||
         reply.code == SftpStatusCode.ok ||
         reply.code == SftpStatusCode.eof) {
@@ -199,15 +222,12 @@ class SftpClient {
 
   /// Whether the server advertises OpenSSH's hard-link extension.
   Future<bool> get supportsHardLink async =>
-      (await handshake).extensions['hardlink@openssh.com'] == '1';
+      (await _handshakeWithin(null)).extensions['hardlink@openssh.com'] == '1';
 
   /// Adds a second name to an existing file, failing if newPath exists.
   Future<void> hardLink(String oldPath, String newPath) async {
-    await _checkExtension('hardlink@openssh.com', '1')
-        .timeout(_uploadReplyTimeout);
-    final request = SftpExtendedPacket(
-        _requestId.next, SftpHardLinkRequest(oldPath, newPath).encode());
-    final reply = await _sendRequest(request, timeout: _uploadReplyTimeout);
+    await _checkExtension('hardlink@openssh.com', '1');
+    final reply = await _sendExtended(SftpHardLinkRequest(oldPath, newPath));
     _requireSftpSuccess(reply);
   }
 
@@ -459,15 +479,7 @@ class SftpClient {
     Duration? timeout,
   }) async {
     timeout ??= Zone.current[_requestTimeoutKey] as Duration?;
-    if (timeout == null) {
-      await handshake;
-    } else {
-      await handshake.timeout(
-        timeout,
-        onTimeout: () =>
-            throw TimeoutException('SFTP operation timed out', timeout),
-      );
-    }
+    await _handshakeWithin(timeout);
     final reply = _waitReply(request.requestId);
     try {
       _sendPacket(request);
@@ -478,23 +490,59 @@ class SftpClient {
     if (timeout == null) {
       return await reply;
     }
-    return await reply.timeout(
+    return await _replyWithin(timeout, request.requestId, reply);
+  }
+
+  /// Waits for the handshake, for as long as a request may take.
+  Future<SftpHandsake> _handshakeWithin(Duration? timeout) {
+    timeout ??= Zone.current[_requestTimeoutKey] as Duration?;
+    if (timeout == null) return handshake;
+    return handshake.timeout(
       timeout,
-      onTimeout: () {
-        _replyWaiters.cancel(request.requestId);
-        throw TimeoutException('SFTP operation timed out', timeout);
-      },
+      onTimeout: () =>
+          throw TimeoutException('SFTP operation timed out', timeout),
     );
+  }
+
+  /// Waits for the [reply] to request [id], for up to [limit] after it was
+  /// sent or the server last answered a request in front of it.
+  ///
+  /// Answers to later requests don't count, so a server that forgets this one
+  /// can't make it wait forever.
+  Future<SftpResponsePacket> _replyWithin(
+    Duration limit,
+    int id,
+    Future<SftpResponsePacket> reply,
+  ) async {
+    _movedUpAt[id] = _clock.elapsed;
+    try {
+      while (true) {
+        // A listing that is done forgets the requests it still waited for.
+        final movedUpAt = _movedUpAt[id];
+        final left = movedUpAt == null
+            ? Duration.zero
+            : limit - (_clock.elapsed - movedUpAt);
+        if (left <= Duration.zero) {
+          throw TimeoutException('SFTP operation timed out', limit);
+        }
+        final answer = await reply
+            .then<SftpResponsePacket?>((answer) => answer)
+            .timeout(left, onTimeout: () => null);
+        if (answer != null) return answer;
+      }
+    } finally {
+      _movedUpAt.remove(id);
+      _replyWaiters.cancel(id);
+    }
   }
 
   Future<SftpResponsePacket> _sendOpen(
     String path,
     SftpFileOpenMode mode,
-    SftpFileAttrs attrs, {
-    Duration? timeout,
-  }) async {
+    SftpFileAttrs attrs,
+  ) async {
     final request = SftpOpenPacket(_requestId.next, path, mode.flag, attrs);
-    return await _sendRequest(request, timeout: timeout);
+    return await _sendRequest(request);
   }
 
   Future<SftpResponsePacket> _sendClose(
@@ -538,10 +586,9 @@ class SftpClient {
     return await _sendRequest(request);
   }
 
-  Future<SftpResponsePacket> _sendFStat(Uint8List handle,
-      {Duration? timeout}) async {
+  Future<SftpResponsePacket> _sendFStat(Uint8List handle) async {
     final request = SftpFStatPacket(_requestId.next, handle);
-    return await _sendRequest(request, timeout: timeout);
+    return await _sendRequest(request);
   }
 
   Future<SftpResponsePacket> _sendSetStat(
@@ -631,6 +678,14 @@ class SftpClient {
   }
 
   bool _dispatchReply(SftpResponsePacket packet) {
+    // IDs wrap on long-lived connections. Only a reply to an earlier
+    // outstanding request shows that a later one is making progress.
+    if (_movedUpAt.isNotEmpty) {
+      final now = _clock.elapsed;
+      _replyWaiters.forEachAfter(packet.requestId, (id) {
+        if (_movedUpAt.containsKey(id)) _movedUpAt[id] = now;
+      });
+    }
     return _replyWaiters.complete(packet.requestId, packet);
   }
 
@@ -639,7 +694,7 @@ class SftpClient {
   }
 
   Future<void> _checkExtension(String name, String version) async {
-    final handshake = await this.handshake;
+    final handshake = await _handshakeWithin(null);
     final extensionVersion = handshake.extensions[name];
     if (extensionVersion == null) {
       throw SftpExtensionUnsupportedError(name);

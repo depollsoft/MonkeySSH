@@ -17,6 +17,20 @@ class PendingRequests<K, V> {
   /// Whether nobody waits for a reply.
   bool get isEmpty => _completers.isEmpty;
 
+  /// Visits waiters registered after [key], in send order, without copying
+  /// the keys. A late reply for a key no longer pending visits nothing.
+  /// [visit] must not add or remove waiters.
+  void forEachAfter(K key, void Function(K) visit) {
+    var after = false;
+    for (final pending in _completers.keys) {
+      if (after) {
+        visit(pending);
+      } else if (pending == key) {
+        after = true;
+      }
+    }
+  }
+
   /// Whether [key] currently has a waiter.
   bool isWaiting(K key) => _completers.containsKey(key);
 

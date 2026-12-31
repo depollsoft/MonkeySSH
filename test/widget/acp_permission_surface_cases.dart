@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart' as session;
 import 'package:monkeyssh/domain/models/acp_tool_subject.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 
 Future<void> _pump(
@@ -139,6 +140,42 @@ void registerAcpPermissionSurfaceTests() {
         find.text('The agent is no longer waiting for this request.'),
         findsNothing,
       );
+    });
+
+    testWidgets('an answer without a connection says so and leaves the card '
+        'for later', (tester) async {
+      var connected = false;
+      final answers = <String>[];
+      await _pump(tester, [
+        AcpToolPermissionPrompt(
+          stableKey: 'away',
+          title: 'Allow this action?',
+          options: const [
+            AcpPermissionOption(
+              id: 'opt-allow',
+              name: 'Allow',
+              kind: AcpPermissionOptionKind.allowOnce,
+            ),
+          ],
+          onSelect: (option) async => connected
+              ? answers.add(option)
+              : throw const AcpConnectionClosedException(),
+          onCancel: () async {},
+        ),
+      ]);
+
+      await tester.tap(find.text('Allow'));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('Not connected. Answer again when the chat is back.'),
+        findsOneWidget,
+      );
+
+      connected = true;
+      await tester.tap(find.text('Allow'));
+      await tester.pump();
+      expect(answers, ['opt-allow']);
     });
 
     testWidgets('a vanished session is reported instead of thrown', (

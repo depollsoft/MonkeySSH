@@ -5080,11 +5080,17 @@ class SshSession {
   set remoteMuxSessionName(String? value) {
     if (value == _remoteMuxSessionName) return;
     _remoteMuxSessionName = value;
+    if (value != null) _hasOpenedMux = true;
     _notifyMetadataChanged();
     _notifyMuxAttachmentChanged();
   }
 
   String? _remoteMuxSessionName;
+  bool _hasOpenedMux = false;
+
+  /// Whether the terminal has left its multiplexer for a plain shell, rather
+  /// than having yet to attach to one.
+  bool get hasLeftMux => _hasOpenedMux && _remoteMuxSessionName == null;
 
   /// Multiplexer session that owned the foreground window the last time the
   /// terminal UI published its window list.
