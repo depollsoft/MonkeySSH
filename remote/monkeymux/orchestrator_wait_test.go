@@ -16,6 +16,7 @@ import (
 // A request that goes unanswered says nothing about what the agent is doing.
 func TestOrchestratorWaitOnlyEndsForAnAgentKnownToHaveEnded(t *testing.T) {
 	setupAcpStartTest(t)
+	t.Setenv("MONKEYMUX_ORCHESTRATOR_MCP", "1")
 	server := newMuxServer("wait")
 	socket, err := socketPath("wait")
 	if err != nil {
@@ -77,6 +78,7 @@ func TestOrchestratorWaitOnlyEndsForAnAgentKnownToHaveEnded(t *testing.T) {
 // serveOrchestratorRequests lets seen read and change each request to server.
 func serveOrchestratorRequests(t *testing.T, server *muxServer, seen func(request string) string) {
 	t.Helper()
+	t.Setenv("MONKEYMUX_ORCHESTRATOR_MCP", "1")
 	listener, err := net.Listen("unix", server.socketPath)
 	if err != nil {
 		t.Fatal(err)
