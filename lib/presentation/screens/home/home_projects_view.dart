@@ -69,12 +69,51 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
             ),
       ],
       pinned: ref.watch(homePinnedProjectsNotifierProvider),
+      includeDefaultWorkspaces: query.isNotEmpty,
     );
     final collapsed = ref.watch(homeCollapsedProjectsNotifierProvider);
     // A search opens every project, so no match stays out of sight.
     bool isCollapsed(ProjectGroup group) =>
         query.isEmpty && collapsed.contains(group.key);
-    final visible = filterProjects(overview, query, hosts: hosts);
+    // Each connection belongs to one entry. Its first ID also identifies
+    // the entry when it is reconstructed for a default workspace.
+    final hits = <int, _ProjectRows>{};
+    var loading = false;
+    bool matchesWindow(ProjectHostEntry entry) {
+      if (entry.connectionIds.isEmpty) return false;
+      if (entry.project.name.isEmpty &&
+          ref
+              .watch(secondaryMuxAttachmentsProvider)
+              .contains(entry.connectionIds.single)) {
+        return false;
+      }
+      final rows = _projectRows(ref, entry);
+      final lists = <_ProjectWindowList>[];
+      for (final list in rows.lists) {
+        // Only a change in membership needs to rebuild the projects list.
+        final found = ref.watch(
+          _searchableWindows(list).select(
+            (entries) => entries?.any((entry) => _windowMatches(entry, query)),
+          ),
+        );
+        if (found == null) loading = true;
+        if (found == true) lists.add(list);
+      }
+      final shells = [
+        for (final id in rows.shells)
+          if ('shell #$id'.contains(query)) id,
+      ];
+      if (lists.isEmpty && shells.isEmpty) return false;
+      hits[entry.connectionIds.first] = (lists: lists, shells: shells);
+      return true;
+    }
+
+    final visible = filterProjects(
+      overview,
+      query,
+      hosts: hosts,
+      matchesWindow: matchesWindow,
+    );
     final hostById = {for (final host in hosts) host.id: host};
     final hasPinned = visible.pinned.isNotEmpty;
     final hasProjects =
@@ -82,6 +121,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
     final hasOthers =
         visible.hosts.isNotEmpty || visible.connections.isNotEmpty;
     if (query.isNotEmpty && !hasProjects && !hasOthers) {
+      if (loading) return const BrandListSkeleton();
       return const LibraryNoResults('projects');
     }
 
@@ -101,6 +141,8 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
                 _ProjectHostSection(
                   key: ValueKey((entry.hostId, entry.project.name)),
                   entry: entry,
+                  hits: hits[entry.connectionIds.firstOrNull],
+                  query: query,
                 ),
             ],
           ),
@@ -154,14 +196,14 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
           SliverList.list(
             children: [
               for (final connection in visible.connections)
-                _ProjectHostRow(
+                _ProjectHostSection(
                   key: ValueKey('project-connection-${connection.id}'),
-                  entry: ProjectHostEntry(
-                    hostId: connection.hostId,
-                    host: hostById[connection.hostId],
-                    project: const HostProject(name: '', directory: ''),
-                    connectionIds: [connection.id],
+                  entry: unassignedEntry(
+                    connection,
+                    hostById[connection.hostId],
                   ),
+                  hits: hits[connection.id],
+                  query: query,
                 ),
               for (final host in visible.hosts)
                 _HostRow(
@@ -411,63 +453,168 @@ int? _leadConnection(Iterable<int> ids, Map<int, SshConnectionState> states) =>
     ids.where((id) => states[id] == SshConnectionState.connected).lastOrNull ??
     ids.lastOrNull;
 
+typedef _ProjectWindowList = ({
+  SshSession session,
+  RemoteMuxBackend backend,
+  String workspace,
+  String? extraFlags,
+});
+
+typedef _ProjectRows = ({List<int> shells, List<_ProjectWindowList> lists});
+
+/// Search and display must agree on which attachment owns each window list.
+_ProjectRows _projectRows(WidgetRef ref, ProjectHostEntry entry) {
+  final ids = entry.connectionIds;
+  // Plain shells have no window list, so each connection is a window, even
+  // once the user starts tmux inside one of them.
+  final shells = <int>[];
+  // Attachments of one login and multiplexer show the same windows. An
+  // edited host can still have its old ones open, with their own windows.
+  // The newest attachment listed here wins. One shown as a shell, or under
+  // another project, must not take the windows away from this project.
+  final lists = <(String, RemoteMuxBackend?), _ProjectWindowList>{};
+  final sessions = ref.read(activeSessionsProvider.notifier);
+  for (final id in ids) {
+    final assignment = ref.watch(connectionProjectProvider(id));
+    final live = ref.watch(
+      activeConnectionProvider(id).select(
+        (c) => c == null
+            ? null
+            : (
+                connected: c.state == SshConnectionState.connected,
+                backend: c.remoteMuxBackend,
+                workspace: c.remoteMuxSessionName?.trim() ?? '',
+                endpoint: c.endpointKey,
+              ),
+      ),
+    );
+    if (live == null) continue;
+    if (ids.length > 1 && assignment != null && assignment.backend == null) {
+      shells.add(id);
+      continue;
+    }
+    final backend = live.backend ?? assignment?.backend;
+    if (live.connected && (backend != null || assignment == null)) {
+      final session = sessions.getSession(id);
+      if (session == null) continue;
+      lists[(live.endpoint, backend)] = (
+        session: session,
+        backend:
+            backend ??
+            RemoteMuxBackendPresentation.fromStorageValue(
+              entry.host?.remoteMuxBackend,
+            ) ??
+            RemoteMuxBackend.tmux,
+        extraFlags: entry.host?.tmuxExtraFlags,
+        // A plain shell keeps its project while the multiplexer inside it
+        // moves between workspaces.
+        workspace: live.backend == null || live.workspace.isEmpty
+            ? assignment?.project.name ?? entry.project.name
+            : live.workspace,
+      );
+    }
+  }
+  return (shells: shells, lists: lists.values.toList());
+}
+
+// Search can see a workspace before its row ever scrolls into view. Keep a
+// single subscription for the two readers, independent of the search text.
+final _projectWindows = Provider.autoDispose
+    .family<MuxBadgeController, _ProjectWindowList>((ref, list) {
+      final (:session, :backend, :workspace, :extraFlags) = list;
+      final controller = _createHomeBadge(
+        sessions: ref.watch(activeSessionsProvider.notifier),
+        tmux: ref.watch(tmuxServiceProvider),
+        monkeyMux: ref.watch(monkeyMuxServiceProvider),
+        holds: ref.watch(muxSessionEndHoldsProvider),
+        connectionId: () => session.connectionId,
+        resolveBackend: (_) =>
+            backend == RemoteMuxBackend.auto ? RemoteMuxBackend.tmux : backend,
+        resolveSessionName: (_, _) async => workspace,
+        extraFlags: () => extraFlags,
+      );
+      ref.onDispose(controller.dispose);
+      final known = knownMuxWorkspace(
+        session,
+        backend: backend,
+        name: workspace,
+      );
+      if (known != null) controller.restore(session, known);
+      unawaited(controller.queryTmux());
+      return controller;
+    });
+
+/// Bind native chats to the same windows as the rows before matching titles.
+final _searchableWindows = Provider.autoDispose
+    .family<List<ConnectionWindowEntry>?, _ProjectWindowList>((ref, list) {
+      final controller = ref.watch(_projectWindows(list))
+        ..addListener(ref.invalidateSelf);
+      ref.onDispose(() => controller.removeListener(ref.invalidateSelf));
+      final windows = controller.windows;
+      if (windows == null) return controller.queried ? const [] : null;
+      final session = list.session;
+      final native =
+          controller.muxBackend == RemoteMuxBackend.monkeyMux &&
+          windows.any((window) => window.isNativeAcp);
+      final selectedChat = native
+          ? ref.watch(
+              activeSessionsProvider.select(
+                (_) => session.activeNativeAcpSessionKey,
+              ),
+            )
+          : null;
+      return buildConnectionWindowEntries(
+        windows: windows,
+        sessions: native
+            ? acpSessionsInWorkspace(
+                ref.watch(_hostMuxChats(session.hostId)),
+                windows,
+              )
+            : const [],
+        bridges: native
+            ? ref.watch(
+                connectionBridgeMetadataProvider.select(
+                  (snapshot) => snapshot.forHost(session.hostId),
+                ),
+              )
+            : const {},
+        selectedChat: selectedChat,
+      );
+    });
+
+bool _windowMatches(ConnectionWindowEntry entry, String query) {
+  final window = entry.window;
+  return [
+    ?window?.name,
+    ?window?.paneTitle,
+    ?window?.listTitle,
+    ?entry.session?.title,
+    ?entry.session?.providerLabel,
+    ?entry.bridge?.sessionTitle,
+  ].any((title) => title.toLowerCase().contains(query));
+}
+
 /// A host inside an open project, with the project's windows below it.
 class _ProjectHostSection extends ConsumerWidget {
-  const _ProjectHostSection({required this.entry, super.key});
+  const _ProjectHostSection({
+    required this.entry,
+    required this.hits,
+    required this.query,
+    super.key,
+  });
 
   final ProjectHostEntry entry;
+  final _ProjectRows? hits;
+  final String query;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final ids = entry.connectionIds;
-    // Plain shells have no window list, so each connection is a window, even
-    // once the user starts tmux inside one of them.
-    final shells = <int>[];
-    // Attachments of one login and multiplexer show the same windows. An
-    // edited host can still have its old ones open, with their own windows.
-    // The newest attachment listed here wins. One shown as a shell, or under
-    // another project, must not take the windows away from this project.
-    final lists =
-        <
-          (String, RemoteMuxBackend?),
-          ({int id, RemoteMuxBackend? backend, String workspace})
-        >{};
-    for (final id in ids) {
-      final assignment = ref.watch(connectionProjectProvider(id));
-      final live = ref.watch(
-        activeConnectionProvider(id).select(
-          (c) => c == null
-              ? null
-              : (
-                  connected: c.state == SshConnectionState.connected,
-                  backend: c.remoteMuxBackend,
-                  workspace: c.remoteMuxSessionName?.trim() ?? '',
-                  endpoint: c.endpointKey,
-                ),
-        ),
-      );
-      if (live == null) continue;
-      if (ids.length > 1 && assignment != null && assignment.backend == null) {
-        shells.add(id);
-        continue;
-      }
-      final backend = live.backend ?? assignment?.backend;
-      if (live.connected && (backend != null || assignment == null)) {
-        lists[(live.endpoint, backend)] = (
-          id: id,
-          backend: backend,
-          // A plain shell keeps its project while the multiplexer inside it
-          // moves between workspaces.
-          workspace: live.backend == null || live.workspace.isEmpty
-              ? entry.project.name
-              : live.workspace,
-        );
-      }
-    }
     final row = _ProjectHostRow(entry: entry);
+    if (entry.project.name.isEmpty && hits == null) return row;
+    final (:shells, :lists) = hits ?? _projectRows(ref, entry);
     if (shells.isEmpty && lists.isEmpty) return row;
-    final sessions = ref.read(activeSessionsProvider.notifier);
-    final backends = {for (final list in lists.values) list.backend};
+    final backends = {for (final list in lists) list.backend};
+    final filter = hits == null ? '' : query;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -488,43 +635,40 @@ class _ProjectHostSection extends ConsumerWidget {
               children: [
                 for (final id in shells)
                   _ProjectShellRow(hostId: entry.hostId, connectionId: id),
-                for (final (:id, :backend, :workspace) in lists.values) ...[
+                for (final list in lists) ...[
                   if (lists.length > 1)
-                    if (sessions.getActiveConnection(id)?.config
-                        case final config?)
-                      Padding(
-                        padding: const EdgeInsetsDirectional.fromSTEB(
-                          20,
-                          8,
-                          16,
-                          4,
-                        ),
-                        child: _HomeEndpoint(
-                          user: config.username,
-                          address: [
-                            '${config.hostname}:${config.port}',
-                            if (backends.length > 1) ?backend?.label,
-                          ].join(' · '),
-                          compact: true,
-                        ),
+                    Padding(
+                      padding: const EdgeInsetsDirectional.fromSTEB(
+                        20,
+                        8,
+                        16,
+                        4,
                       ),
-                  _RestsWhileCovered(
-                    key: ValueKey('project-windows-$id'),
-                    child: _TmuxConnectionBadge(
-                      windowsOnly: true,
-                      initiallyExpanded: false,
-                      secondaryAttachments: const {},
-                      connectionId: id,
-                      preferredSessionName: workspace,
-                      configuredMuxBackend:
-                          backend ??
-                          RemoteMuxBackendPresentation.fromStorageValue(
-                            entry.host?.remoteMuxBackend,
-                          ) ??
-                          RemoteMuxBackend.tmux,
-                      tmuxExtraFlags: entry.host?.tmuxExtraFlags,
-                      onTap: () =>
-                          _openProjectConnection(context, entry.hostId, id),
+                      child: _HomeEndpoint(
+                        user: list.session.config.username,
+                        address: [
+                          '${list.session.config.hostname}:${list.session.config.port}',
+                          if (backends.length > 1) list.backend.label,
+                        ].join(' · '),
+                        compact: true,
+                      ),
+                    ),
+                  _TmuxConnectionBadge(
+                    key: ValueKey(
+                      'project-windows-${list.session.connectionId}',
+                    ),
+                    projectWindows: ref.watch(_projectWindows(list)),
+                    windowQuery: query.isEmpty ? null : filter,
+                    initiallyExpanded: false,
+                    secondaryAttachments: const {},
+                    connectionId: list.session.connectionId,
+                    preferredSessionName: list.workspace,
+                    configuredMuxBackend: list.backend,
+                    tmuxExtraFlags: list.extraFlags,
+                    onTap: () => _openProjectConnection(
+                      context,
+                      entry.hostId,
+                      list.session.connectionId,
                     ),
                   ),
                 ],
@@ -562,7 +706,7 @@ void _openProjectEntry(
 /// The [compact] row stands for the whole project, so it leads with the
 /// project's name and puts the host beside the directory.
 class _ProjectHostRow extends ConsumerWidget {
-  const _ProjectHostRow({required this.entry, this.compact = false, super.key});
+  const _ProjectHostRow({required this.entry, this.compact = false});
 
   final ProjectHostEntry entry;
   final bool compact;
