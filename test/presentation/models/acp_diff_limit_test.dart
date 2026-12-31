@@ -424,6 +424,65 @@ void main() {
     expect(listed, inExclusiveRange(0, 40));
   });
 
+  test('inline UI cannot pay for an oversized structured diff', () {
+    final chat = AcpTimelineBuilder();
+    _apply(chat, {
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'large-ui',
+      'title': 'edit',
+      'kind': 'edit',
+      'status': 'completed',
+      'content': [
+        {
+          'type': 'diff',
+          'path': _path,
+          'oldText': 'a' * 600000,
+          'newText': 'b' * 600000,
+        },
+        {
+          'type': 'content',
+          'content': {
+            'type': 'resource',
+            'resource': {
+              'uri': 'ui://example/resource',
+              'mimeType': 'text/html;profile=mcp-app',
+              'text': 'x' * 500000,
+            },
+          },
+        },
+      ],
+    });
+    final entry = chat.snapshot().entries.single as AcpToolCallEntry;
+    expect(entry.mcpUiAttachments, hasLength(1));
+    expect(
+      _card(chat).diffs.single.unifiedDiff,
+      endsWith(kAcpDiffLeftOutNotice),
+    );
+  });
+
+  test('only complete raw-input patches replace an omitted diff', () {
+    final huge = file * 9;
+    const patch = '--- a/$_path\n+++ b/$_path\n@@ -1 +1 @@\n-before\n+after';
+    const codex =
+        '*** Begin Patch\n*** Update File: $_path\n@@\n-before\n+after';
+    for (final (input, complete) in [
+      ({'patch': patch.replaceFirst('+1 @@', '+1,2 @@')}, false),
+      ({'input': codex}, false),
+      ({'diff': '…\n$patch'}, false),
+      ({'patch': patch}, true),
+      ({'diff': '$codex\n*** End Patch'}, true),
+      ({'path': _path, 'oldText': 'before', 'newText': 'after'}, true),
+    ]) {
+      final diffs = _card(_chat([(huge, '$huge!')], rawInput: input)).diffs;
+      expect(diffs.first.unifiedDiff, contains('+after'));
+      expect(
+        diffs.last.unifiedDiff.endsWith(kAcpDiffLeftOutNotice),
+        !complete,
+        reason: '$input',
+      );
+    }
+  });
+
   test('only a complete text patch for the omitted file replaces its notice', () {
     final huge = file * 9;
     const patch = '--- a/$_path\n+++ b/$_path\n@@ -1 +1 @@\n-before\n+after';

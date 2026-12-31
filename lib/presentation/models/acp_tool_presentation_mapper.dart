@@ -741,6 +741,10 @@ List<AcpDiff> synthesizeAcpDiffsFromRawInput({
   return result;
 }
 
+/// The patch source used for tool input, before normalization for display.
+String? acpRawInputPatch(Map<String, Object?>? input) =>
+    _firstString(input, const ['patch', 'diff', 'input']);
+
 List<AcpDiff> _computeSynthesizedDiffs({
   required Map<String, Object?> inputMap,
   required AcpToolKind kind,
@@ -754,7 +758,7 @@ List<AcpDiff> _computeSynthesizedDiffs({
   buildUnifiedDiff,
 }) {
   // 1. Patch / diff string in rawInput (e.g. Codex `apply_patch`).
-  final patchText = _firstString(inputMap, const ['patch', 'diff', 'input']);
+  final patchText = acpRawInputPatch(inputMap);
   if (patchText != null) {
     final parsed = extractAcpDiffsFromText(patchText);
     if (parsed.isNotEmpty) return List<AcpDiff>.unmodifiable(parsed);

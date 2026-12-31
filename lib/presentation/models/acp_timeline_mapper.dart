@@ -2515,18 +2515,10 @@ AcpToolCallEntry _mapToolCall(
   final coveredPaths = <String>{};
   if (textualDiffs.isNotEmpty) {
     diffs.addAll(textualDiffs);
-    final text = selectedRawOutput!.trim();
     if (leftOutDiffs.isNotEmpty &&
         outputMap?['_truncated'] != true &&
-        !text.startsWith('…') &&
-        !text.endsWith('…') &&
-        !text.contains('\n…\n')) {
-      // Codex patches use a closing marker instead of counted hunks.
-      final codex = hasAcpCodexPatchHeader(text);
-      final complete = codex
-          ? text.endsWith('\n*** End Patch')
-          : textualDiffs.every((diff) => _hasCompleteHunks(diff.unifiedDiff));
-      if (complete) coveredPaths.addAll(textualDiffs.map((diff) => diff.path));
+        _completeTextPatch(selectedRawOutput!, textualDiffs)) {
+      coveredPaths.addAll(textualDiffs.map((diff) => diff.path));
     }
   }
   if (diffs.isEmpty) {
@@ -2539,8 +2531,11 @@ AcpToolCallEntry _mapToolCall(
       buildUnifiedDiff: _buildUnifiedDiff,
     );
     diffs.addAll(synthesized);
-    if (inputMap?['_truncated'] != true) {
-      coveredPaths.addAll(synthesized.map((diff) => diff.path));
+    if (leftOutDiffs.isNotEmpty && inputMap?['_truncated'] != true) {
+      final patch = acpRawInputPatch(inputMap);
+      if (patch == null || _completeTextPatch(patch, synthesized)) {
+        coveredPaths.addAll(synthesized.map((diff) => diff.path));
+      }
     }
   }
   // Keep the notice unless a fallback covers that file.
@@ -3920,6 +3915,16 @@ int? _myersEditDistance(List<String> oldLines, List<String> newLines) {
 
 // The text parser also accepts partial patches for display. Only a complete
 // replacement can stand in for a structured change that did not fit.
+bool _completeTextPatch(String source, List<AcpDiff> diffs) {
+  final text = source.trim();
+  if (text.startsWith('…') || text.endsWith('…') || text.contains('\n…\n')) {
+    return false;
+  }
+  // The parser normalizes even a partial Codex patch into counted hunks.
+  if (hasAcpCodexPatchHeader(text)) return text.endsWith('\n*** End Patch');
+  return diffs.every((diff) => _hasCompleteHunks(diff.unifiedDiff));
+}
+
 bool _hasCompleteHunks(String patch) {
   final header = RegExp(r'^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@');
   var found = false;

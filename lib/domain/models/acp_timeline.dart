@@ -5586,12 +5586,19 @@ class AcpTimelineBuilder {
         return rank != 0 ? rank : a - b;
       });
     final keptContent = <int, AcpToolContent>{};
+    // The extra inline UI allowance must never pay for comparing file
+    // versions. Charge each upgrade from a marker only its additional cost.
+    var diffBudget = _limits.maxEntryBytes;
     void admitContent(int index, AcpToolContent item) {
       final kept = keptContent[index];
       final bytes =
           _approximateToolContentBytes(item) -
           (kept == null ? 0 : _approximateToolContentBytes(kept));
       if (bytes > remaining) return;
+      if (item is AcpToolDiff) {
+        if (bytes > diffBudget) return;
+        diffBudget -= bytes;
+      }
       keptContent[index] = item;
       remaining -= bytes;
     }
