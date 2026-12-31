@@ -3904,16 +3904,14 @@ class MonkeyRenderTerminal extends RenderBox
     });
   }
 
-  /// The texture to draw this frame's text from, if there is one and nothing
-  /// scales it.
+  /// The texture to draw this frame's text from, if there is one.
   TerminalGlyphTexture? _beginGlyphs(Canvas canvas, Offset offset) {
     final texture = _painter.glyphTexture;
     if (texture == null) return null;
     _watchGlyphOrigin();
     final origin = _glyphOrigin = _originOnScreen();
-    final (at, stretch) = origin ?? (Offset.zero, 1.0);
-    texture.beginFrame(canvas, offset, at, stretch);
-    return origin == null ? null : texture;
+    texture.beginFrame(canvas, offset, origin?.$1, origin?.$2 ?? 1);
+    return texture;
   }
 
   List<TerminalTextUnderline> _inlineUnderlines;

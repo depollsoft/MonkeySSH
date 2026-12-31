@@ -93,6 +93,7 @@ void registerWidgetTerminalGlyphTextureTests() {
       double textScale = 1,
       TerminalTheme theme = _whiteText,
       Offset at = Offset.zero,
+      double zoom = 1,
       // The view stretches to the full width once it is built again.
       int frames = 3,
     }) async {
@@ -105,16 +106,19 @@ void registerWidgetTerminalGlyphTextureTests() {
             debugShowCheckedModeBanner: false,
             home: Padding(
               padding: EdgeInsets.only(left: at.dx, top: at.dy),
-              child: MonkeyTerminalView(
-                terminal,
-                readOnly: true,
-                theme: theme,
-                textScaler: TextScaler.linear(textScale),
-                textStyle: TerminalStyle(
-                  fontFamily: 'JetBrains Mono',
-                  fontSize: fontSize,
+              child: Transform.scale(
+                scale: zoom,
+                child: MonkeyTerminalView(
+                  terminal,
+                  readOnly: true,
+                  theme: theme,
+                  textScaler: TextScaler.linear(textScale),
+                  textStyle: TerminalStyle(
+                    fontFamily: 'JetBrains Mono',
+                    fontSize: fontSize,
+                  ),
+                  useGlyphTexture: texture,
                 ),
-                useGlyphTexture: texture,
               ),
             ),
           ),
@@ -203,6 +207,23 @@ void registerWidgetTerminalGlyphTextureTests() {
       expect(textureOf(tester).rowsDrawn, 0);
       expect(textureOf(tester).bytes, 0);
       expectSame(await pixels(tester), expected, 'every row');
+    });
+
+    testWidgets('leaves a terminal that is zoomed to the painter', (
+      tester,
+    ) async {
+      final terminal = terminalWith('some\r\n\r\n   \r\ntext');
+      await show(tester, terminal, texture: true);
+      await settle(tester);
+      final texture = textureOf(tester);
+      expect((texture.rowsDrawn, texture.rowsLeft), (2, 0));
+      final bytes = texture.bytes;
+
+      await show(tester, terminal, texture: true, zoom: 1.5);
+      expect((texture.rowsDrawn, texture.rowsLeft), (0, 2));
+      await show(tester, terminal, texture: true);
+      expect((texture.rowsDrawn, texture.rowsLeft), (2, 0));
+      expect(texture.bytes, bytes);
     });
 
     testWidgets('draws text in its own colours', (tester) async {

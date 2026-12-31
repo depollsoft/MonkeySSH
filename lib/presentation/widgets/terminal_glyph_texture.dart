@@ -129,6 +129,7 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   Offset _offset = Offset.zero;
   Offset _origin = Offset.zero;
   double _stretch = 1;
+  bool _isPlaced = false;
   // The origin's whole pixel down, and how far below that it is.
   int _top = 0;
   double _fraction = 0;
@@ -200,12 +201,22 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
 
   /// Starts a frame of a terminal that is at [offset] on [canvas] and at
   /// [origin] on the screen, in logical pixels, where it is stretched sideways
-  /// by [stretch].
-  void beginFrame(Canvas canvas, Offset offset, Offset origin, double stretch) {
+  /// by [stretch]. Without an [origin], such as while the terminal is zoomed,
+  /// the painter draws every row.
+  void beginFrame(
+    Canvas canvas,
+    Offset offset,
+    Offset? origin,
+    double stretch,
+  ) {
+    _frame++;
+    rowsDrawn = 0;
+    rowsLeft = 0;
+    _isPlaced = origin != null;
+    if (origin == null) return;
     _canvas = canvas;
     _offset = offset;
     _origin = origin;
-    _frame++;
     final top = origin.dy * pixelRatio;
     _top = top.floor();
     final fraction = top - _top;
@@ -219,8 +230,6 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
     final rows = _previousRows..clear();
     _previousRows = _rows;
     _rows = rows;
-    rowsDrawn = 0;
-    rowsLeft = 0;
   }
 
   /// Adds the glyphs of [line] at [offset] to those that [flush] draws.
@@ -231,8 +240,8 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
     final place = offset - _offset;
     final exactSteps = place.dy * pixelRatio * _phases;
     final steps = exactSteps.round();
-    if (!_isExact || (exactSteps - steps).abs() > 0.01) {
-      rowsLeft++;
+    if (!_isPlaced || !_isExact || (exactSteps - steps).abs() > 0.01) {
+      if (_hasText(line)) rowsLeft++;
       return false;
     }
     final left = (_origin.dx + place.dx * _stretch) * pixelRatio;
@@ -273,6 +282,14 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
       );
     }
     return true;
+  }
+
+  static bool _hasText(BufferLine line) {
+    for (var i = 0; i < line.length; i++) {
+      final charCode = line.getCodePoint(i);
+      if (charCode != 0 && charCode != 0x20) return true;
+    }
+    return false;
   }
 
   bool _isOtherPagePending(_Page page) {
