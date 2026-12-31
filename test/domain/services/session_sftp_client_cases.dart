@@ -216,6 +216,23 @@ void registerDomainServicesSessionSftpClientTests() {
       });
     });
 
+    test('takes no more paths to a client that is given up under it', () {
+      withTerminal(const Duration(milliseconds: 500), (async, terminal) {
+        terminal.startUpload();
+        terminal.verifier.primeTerminalFilePathVerification('lib/main.dart');
+        async.elapse(const Duration(seconds: 1));
+        final first = terminal.servers.single;
+        expect(first.lookups, 1);
+        terminal.session.discardSftpClient(first.client);
+
+        terminal.showPath('lib/other.dart');
+        async.elapse(const Duration(seconds: 40));
+        expect(first.lookups, 1);
+        expect(terminal.servers.last.lookups, 1);
+        expect(terminal.upload, true);
+      });
+    });
+
     test('does not go to a client that has been closed meanwhile', () {
       withTerminal(const Duration(milliseconds: 500), (async, terminal) {
         terminal.showPath('lib/main.dart');

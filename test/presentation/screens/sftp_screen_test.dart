@@ -230,6 +230,23 @@ SshSession _sftpSession(SSHClient client) => SshSession(
   ),
 );
 
+const _aMoment = Duration(seconds: 1);
+const _couldNotCreateFolder =
+    'Could not create folder. Check permissions and try again.';
+
+/// Creates a folder through the dialog, up to the button that sends it.
+Future<void> _createFolder(WidgetTester tester) async {
+  await tester.tap(findTooltip('Add to folder'));
+  await tester.pumpAndSettle();
+  // An empty folder offers it as well, behind the sheet.
+  await tester.tap(find.text('New folder').last);
+  await tester.pumpAndSettle();
+  await tester.enterText(_dialogTextField, 'new-folder');
+  await tester.pumpAndSettle();
+  await tester.tap(find.widgetWithText(FilledButton, 'Create'));
+  await tester.pumpAndSettle();
+}
+
 class _ReconnectingSessions extends TestActiveSessionsNotifier {
   _ReconnectingSessions(SshSession first) : super(sessions: [first]);
   SshSession? replacement;
@@ -1862,6 +1879,165 @@ void main() {
         });
       }
     }
+
+    testWidgets('New folder tells that the connection is gone', (tester) async {
+      final sshClient = ClosableMockSshClient();
+      final server = OneByOneSftpServer();
+      when(sshClient.sftp).thenAnswer((_) async => server.client);
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      final active = _ReconnectingSessions(session);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          active: active,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      active.lost = true;
+      session.discardSftpClient(server.client);
+      expect(server.client.isClosed, isFalse);
+      final before = server.requests;
+      await _createFolder(tester);
+      expect(server.requests, before);
+      expect(find.text(_couldNotCreateFolder), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 30));
+    });
+
+    testWidgets('Refresh tells that the connection is gone', (tester) async {
+      final sshClient = ClosableMockSshClient();
+      final server = OneByOneSftpServer();
+      when(sshClient.sftp).thenAnswer((_) async => server.client);
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      final active = _ReconnectingSessions(session);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          active: active,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      active.lost = true;
+      server.client.close().ignore();
+      await tester.tap(findTooltip('Refresh'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Failed to list this directory. Try another folder.'),
+        findsOneWidget,
+      );
+      expect(find.text('Retry'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('New folder does nothing once Files is left', (tester) async {
+      final sshClient = ClosableMockSshClient();
+      final first = OneByOneSftpServer();
+      final second = OneByOneSftpServer();
+      final opened = Completer<SftpClient>();
+      var opens = 0;
+      when(sshClient.sftp)
+          .thenAnswer((_) async => opens++ == 0 ? first.client : opened.future);
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      first.client.close().ignore();
+      await _createFolder(tester);
+      expect(opens, 2);
+      await tester.pumpWidget(const SizedBox.shrink());
+      opened.complete(second.client);
+      await tester.pumpAndSettle();
+      // Only its handshake.
+      expect(second.requests, 1);
+    });
+
+    testWidgets('New folder does not wait for ever for a new client', (
+      tester,
+    ) async {
+      final sshClient = ClosableMockSshClient();
+      final servers = <OneByOneSftpServer>[];
+      when(sshClient.sftp).thenAnswer((_) async {
+        final server = OneByOneSftpServer();
+        if (servers.isNotEmpty) server.hang();
+        servers.add(server);
+        return server.client;
+      });
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      servers.single.client.close().ignore();
+      await _createFolder(tester);
+      expect(servers, hasLength(2));
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pumpAndSettle();
+      expect(find.text(_couldNotCreateFolder), findsOneWidget);
+      expect(servers.last.client.isGivenUp, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 30));
+      expect(servers.last.client.isClosed, isTrue);
+    });
+
+    testWidgets('a home folder that is never found is not waited for', (
+      tester,
+    ) async {
+      final sshClient = ClosableMockSshClient();
+      final server = OneByOneSftpServer(pace: const Duration(milliseconds: 500))
+        ..forgetsHome = true;
+      when(sshClient.sftp).thenAnswer((_) async => server.client);
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      // Keeps the server at work.
+      Object? upload;
+      unawaited(
+        server.client
+            .open('/tmp/picture')
+            .then((file) => file.writeBytes(Uint8List(2 * 1024 * 1024)))
+            .then<void>(
+              (_) => upload = true,
+              onError: (Object e) => upload = e,
+            ),
+      );
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 11));
+      final failure = find.text(sftpTimeoutMessage('opening the SFTP browser'));
+      expect(failure, findsOneWidget);
+      expect(server.client.isGivenUp, isFalse);
+      await tester.pump(const Duration(seconds: 60));
+      expect(upload, true);
+
+      // Nothing is left over, so the time without requests does not count.
+      await tester.pump(const Duration(minutes: 5));
+      server.hang();
+      server.client.stat('/tmp').ignore();
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(SftpClient.silenceOf(server.client), lessThan(_aMoment));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
 
     testWidgets('Upload does not start twice while a new client opens', (
       tester,

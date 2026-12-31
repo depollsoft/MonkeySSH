@@ -615,7 +615,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
       pendingSftp = sftp;
       final initialDirectory = withSftpOperationTimeout(
-        remoteFileService.resolveInitialDirectory(sftp),
+        // Also drops the request, as others may keep this client in use.
+        SftpClient.withRequestTimeout(
+          const Duration(seconds: 10),
+          () => remoteFileService.resolveInitialDirectory(sftp),
+        ),
       );
       final earlyStat = initial ? _statPendingAbsolutePath(sftp) : null;
       final initialPath = await initialDirectory;
@@ -699,8 +703,22 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   /// The client for a new action, never one that was given up.
   Future<SftpClient> _sftpForAction() async {
     final (sftp, session) = (_sftp!, _session);
-    if (!sftp.isGivenUp || session == null) return sftp;
-    return _sftp = await _openSftpClient(session);
+    if (!sftp.isGivenUp) return sftp;
+    // dartssh2 errors do not implement Exception or Error.
+    // ignore: only_throw_errors
+    if (session == null) throw SSHStateError('SSH session is gone');
+    final opened = await _openSftpClient(session);
+    try {
+      await withSftpOperationTimeout(opened.handshake);
+    } on TimeoutException {
+      session.discardSftpClient(opened, timedOut: true);
+      rethrow;
+    }
+    if (!mounted || !identical(_session, session)) {
+      // ignore: only_throw_errors
+      throw SSHStateError('Files was closed or lost its session');
+    }
+    return _sftp = opened;
   }
 
   void _handleConnectFailure(
@@ -740,7 +758,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     try {
       final resolvedPath = normalizeSftpAbsolutePath(
-        await _sftp!.absolute('.').timeout(_requestedPathLookupTimeout),
+        await SftpClient.withRequestTimeout(
+          _requestedPathLookupTimeout,
+          () => _sftp!.absolute('.'),
+        ).timeout(_requestedPathLookupTimeout),
       );
       if (resolvedPath != null) {
         _homeDirectoryPath = resolvedPath;
@@ -846,7 +867,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required bool showRefreshProgress,
   }) async {
     final sftp = _sftp;
-    if (sftp == null || (allowReconnect && sftp.isGivenUp)) {
+    // Without a session there is nothing to reopen, which the listing reports.
+    if (sftp == null ||
+        (allowReconnect && sftp.isGivenUp && _session != null)) {
       return _reconnectSftpAndLoadDirectory(
         path,
         request: request,

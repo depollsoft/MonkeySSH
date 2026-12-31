@@ -661,6 +661,7 @@ class TerminalPathVerifier {
       bool canCheckMore() =>
           !batch.isCompleted &&
           identical(sftp, _terminalPathVerificationSftp) &&
+          !sftp.isGivenUp &&
           _pendingTerminalPathVerifications.isNotEmpty;
       Future<void> verifyPaths() async {
         while (canCheckMore()) {
