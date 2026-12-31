@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.389"
+	monkeyMuxVersion                  = "0.1.399"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1309,6 +1309,15 @@ type muxWindow struct {
 	activityUpdateScheduled    bool
 	cursorVisible              bool
 	cursorVisibilityKnown      bool
+	// foregroundCheck is the pending checkForeground, if any. foregroundUnnamed
+	// is the process group the last refresh found no command for.
+	foregroundCheck   *time.Timer
+	foregroundUnnamed int
+	// untold is set while checkForeground found something that clients which
+	// do not show the window have not heard of. It is what they still know, or
+	// zero once some of them may know something else. The next refresh for
+	// output or the recheck tells them.
+	untold *windowBroadcastIdentity
 	// kittyKeyboard holds the kitty keyboard state of the main [0] and
 	// alternate [1] screens, which the protocol keeps independent.
 	kittyKeyboard     [2]kittyKeyboardModes
@@ -4720,18 +4729,36 @@ var processOpenFilePathsForMetadata = defaultProcessOpenFilePathsForMetadata
 var processWorkingDirectoryForMetadata = defaultProcessWorkingDirectoryForMetadata
 
 func cachedProcessTable(now time.Time) map[int]processInfo {
-	return processTableSnapshot(now, false)
+	return processTableSnapshot(now, func(map[int]processInfo) bool { return true })
+}
+
+// cachedProcessTableWithGroup lists the processes again when the cached list,
+// which another window may have needed a moment ago, has none of group. The
+// group's program can have started since. A list that failed stays cached.
+func cachedProcessTableWithGroup(now time.Time, group int) map[int]processInfo {
+	return processTableSnapshot(now, func(processes map[int]processInfo) bool {
+		if _, leads := processes[group]; leads || processes == nil {
+			return true
+		}
+		for _, process := range processes {
+			if process.pgid == group {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func refreshCachedProcessTable(now time.Time) map[int]processInfo {
-	return processTableSnapshot(now, true)
+	return processTableSnapshot(now, func(map[int]processInfo) bool { return false })
 }
 
-func processTableSnapshot(now time.Time, force bool) map[int]processInfo {
+func processTableSnapshot(now time.Time, usable func(cached map[int]processInfo) bool) map[int]processInfo {
 	commandProcessTableCache.mu.Lock()
 	defer commandProcessTableCache.mu.Unlock()
-	if !force && !commandProcessTableCache.loadedAt.IsZero() &&
-		now.Sub(commandProcessTableCache.loadedAt) < processMetadataInterval {
+	if !commandProcessTableCache.loadedAt.IsZero() &&
+		now.Sub(commandProcessTableCache.loadedAt) < processMetadataInterval &&
+		usable(commandProcessTableCache.processes) {
 		return commandProcessTableCache.processes
 	}
 	started := time.Now()
@@ -6962,47 +6989,127 @@ func (s *muxServer) scheduleProcessMetadataRefresh(window *muxWindow) {
 	if len(s.attachClients) == 0 && len(s.controls) == 0 {
 		minInterval = detachedProcessMetadataInterval
 	}
-	if s.closed || window.closed || window.pty == nil || window.metadataRefreshInFlight ||
+	if s.closed || window.closed || window.pty == nil {
+		s.mu.Unlock()
+		return
+	}
+	s.scheduleForegroundCheckLocked(window, processMetadataInterval)
+	if window.metadataRefreshInFlight ||
 		(!window.lastProcessMetadataRefresh.IsZero() &&
 			time.Since(window.lastProcessMetadataRefresh) < minInterval) {
 		s.mu.Unlock()
 		return
 	}
+	s.startProcessMetadataRefreshLocked(window, false)
+	s.mu.Unlock()
+}
+
+func (s *muxServer) startProcessMetadataRefreshLocked(window *muxWindow, checked bool) {
 	window.metadataRefreshInFlight = true
 	// Registered under s.mu while open, like the other window watchers, so
 	// close waits for the refresh instead of racing its commit.
 	s.windowWatchers.Add(1)
-	s.mu.Unlock()
 	go func() {
 		defer s.windowWatchers.Done()
-		s.refreshProcessMetadataAndBroadcast(window)
+		s.refreshProcessMetadataAndBroadcast(window, checked)
 	}()
 }
 
-func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow) {
+// scheduleForegroundCheckLocked makes checkForeground run after wait, unless
+// one is pending or no app shows the window. The caller holds s.mu.
+func (s *muxServer) scheduleForegroundCheckLocked(window *muxWindow, wait time.Duration) {
+	if window.foregroundCheck == nil && s.windowShownLocked(window.id) {
+		window.foregroundCheck = time.AfterFunc(wait, func() { s.checkForeground(window) })
+	}
+}
+
+// checkForeground notices a program that started or ended around a window's
+// last output. Output refreshes the metadata, but only once per interval, and
+// what a program prints as it starts or exits is often the last output for a
+// while. Without this the window kept the old program's name until window
+// recovery's five-second recheck. It only compares process groups, so it costs
+// no process list, and it stops once the output has.
+func (s *muxServer) checkForeground(window *muxWindow) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	window.foregroundCheck = nil
+	if s.closed || window.closed || window.pty == nil || !s.windowShownLocked(window.id) {
+		return
+	}
+	// Not foregroundProcessGroupLocked: it stores the group, and the refresh
+	// has to see that it changed.
+	group := foregroundProcessGroupForWindow(window)
+	if group <= 0 || group == window.foregroundCommandPid || group == window.foregroundUnnamed {
+		if time.Since(window.lastActivity) < processMetadataInterval {
+			s.scheduleForegroundCheckLocked(window, processMetadataInterval)
+		}
+		return
+	}
+	wait := processMetadataInterval - time.Since(window.lastProcessMetadataRefresh)
+	if wait <= 0 {
+		wait = processMetadataInterval
+		if !window.metadataRefreshInFlight {
+			s.startProcessMetadataRefreshLocked(window, true)
+		}
+	}
+	// Again after the refresh, which finds nothing if the window's directory
+	// or agent changed meanwhile.
+	s.scheduleForegroundCheckLocked(window, wait)
+}
+
+func (w *muxWindow) stopForegroundCheckLocked() {
+	if w.foregroundCheck != nil {
+		w.foregroundCheck.Stop()
+		w.foregroundCheck = nil
+	}
+}
+
+// mixUntoldLocked notes that clients which do not show the window may know more
+// of it than untold says, so that the next news goes to all of them.
+func (w *muxWindow) mixUntoldLocked() {
+	if w.untold != nil {
+		w.untold = &windowBroadcastIdentity{}
+	}
+}
+
+// refreshProcessMetadataAndBroadcast tells the clients what a refresh changed.
+// What checkForeground found (checked) goes at once only to those that show the
+// window, so that it wakes no phone in the background. The others hear of it
+// from the next refresh for output or from window recovery's recheck, if it is
+// still news by then.
+func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow, checked bool) {
 	s.mu.Lock()
 	before := window.broadcastIdentityLocked()
 	s.mu.Unlock()
 	s.refreshProcessMetadata(window.id)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	window.metadataRefreshInFlight = false
-	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
-		window.broadcastIdentityLocked() != before {
-		snap := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
-		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snap,
-		})
+	if s.closed || s.windowByIDLocked(window.id) != window || window.closed {
+		return
 	}
-	s.mu.Unlock()
+	after := window.broadcastIdentityLocked()
+	if checked && after == before {
+		return
+	}
+	known := before
+	if window.untold != nil {
+		known, window.untold = *window.untold, nil
+	}
+	switch {
+	case checked:
+		if s.broadcastWindowRefreshLocked(window) {
+			window.untold = &known
+		}
+	case after != known:
+		s.broadcastLocked(s.windowUpdatedLocked(window))
+	case after != before:
+		// Only the clients that heard of the program need to hear of its end.
+		s.broadcastWindowRefreshLocked(window)
+	default:
+		return
+	}
+	window.lastBroadcast = time.Now()
 }
 
 func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
@@ -7517,6 +7624,7 @@ func wrapSynchronizedTerminalOutputBeforeIncompleteSequence(
 
 func (s *muxServer) retireWindowLocked(window *muxWindow) {
 	window.closed = true
+	window.stopForegroundCheckLocked()
 	window.replies.take()
 	window.injectInput.close(fmt.Errorf("window %q not found", window.id))
 	window.wheelGovernor.reset(nil)
@@ -11534,6 +11642,7 @@ func (s *muxServer) snapshot(window *muxWindow) windowSnapshot {
 }
 
 func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
+	window.mixUntoldLocked()
 	flags := ""
 	if window.alert {
 		flags = "#"
@@ -13786,6 +13895,7 @@ func (w *muxWindow) noteForegroundCommandLocked(pgrp int, command string) {
 	}
 	w.foregroundCommand = command
 	w.foregroundCommandPid = pgrp
+	w.foregroundUnnamed = 0
 	// exec can replace one agent with another without changing the group.
 	if w.task.processGroup > 0 && pgrp > 0 && !w.task.belongsToTerminalLocked(w, pgrp) {
 		w.task = windowTask{}
@@ -19521,6 +19631,8 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		}
 		w.noteForegroundCommandLocked(pgrp, command)
 		w.resetWheelGovernorIfInactiveLocked()
+	} else {
+		w.foregroundUnnamed = pgrp
 	}
 	if bridgeID == "" && policyUpdate.apply {
 		w.agentYolo = policyUpdate.yolo
@@ -19737,7 +19849,10 @@ func (w *muxWindow) focusModeActiveLocked() bool {
 }
 
 func commandNameForProcessGroup(pgrp int) string {
-	return commandNameForProcessGroupWithProcesses(pgrp, cachedProcessTable(time.Now()))
+	if pgrp <= 0 {
+		return ""
+	}
+	return commandNameForProcessGroupWithProcesses(pgrp, cachedProcessTableWithGroup(time.Now(), pgrp))
 }
 
 func commandNameForProcessGroupWithProcesses(pgrp int, processes map[int]processInfo) string {
@@ -21071,6 +21186,7 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 			}
 		}
 		window.closed = true
+		window.stopForegroundCheckLocked()
 		window.replies.take()
 		window.injectInput.close(fmt.Errorf("window %q not found", window.id))
 		window.wheelGovernor.reset(nil)

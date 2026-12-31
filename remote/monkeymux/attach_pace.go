@@ -250,12 +250,26 @@ func (s *muxServer) setClientRefreshesLocked(client *controlClient, away, titles
 	client.away = away
 	client.titlesHidden = titlesHidden
 	s.sendSkippedRefreshesLocked(client)
+	for _, window := range s.windows {
+		window.mixUntoldLocked()
+	}
 }
 
 // skipsRefreshLocked is whether the client's app would not show a refresh of
 // the window with id.
 func (s *muxServer) skipsRefreshLocked(client *controlClient, id string) bool {
 	return client.away || client.titlesHidden && id != s.activeID
+}
+
+// windowShownLocked is whether a connected app shows the window with id or its
+// name. Callers hold s.mu.
+func (s *muxServer) windowShownLocked(id string) bool {
+	for client := range s.controls {
+		if client.conn != nil && !client.deliveryOnly.Load() && !s.skipsRefreshLocked(client, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // releaseClientPacesLocked restores live output for the clients control paced.
@@ -269,8 +283,8 @@ func (s *muxServer) releaseClientPacesLocked(control *controlClient) {
 
 // broadcastWindowRefreshLocked sends a window_updated that carries nothing but
 // a new title or newer activity. A client whose app does not show the window
-// gets the latest one when it does.
-func (s *muxServer) broadcastWindowRefreshLocked(window *muxWindow) {
+// gets the latest one when it does. Reports whether there is such a client.
+func (s *muxServer) broadcastWindowRefreshLocked(window *muxWindow) (skipped bool) {
 	recipients := false
 	for client := range s.controls {
 		if client.conn == nil || client.deliveryOnly.Load() {
@@ -281,22 +295,24 @@ func (s *muxServer) broadcastWindowRefreshLocked(window *muxWindow) {
 				client.skippedRefreshes = map[string]struct{}{}
 			}
 			client.skippedRefreshes[window.id] = struct{}{}
+			skipped = true
 			continue
 		}
 		recipients = true
 	}
 	if !recipients {
-		return
+		return skipped
 	}
 	frame, ok := encodeControlFrame(s.windowUpdatedLocked(window))
 	if !ok {
-		return
+		return skipped
 	}
 	for client := range s.controls {
 		if client.conn != nil && !client.deliveryOnly.Load() && !s.skipsRefreshLocked(client, window.id) {
 			client.enqueue(frame)
 		}
 	}
+	return skipped
 }
 
 func (s *muxServer) sendSkippedRefreshesLocked(client *controlClient) {
