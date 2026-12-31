@@ -12,6 +12,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/app_metadata.dart';
+import '../../app/notification_navigation.dart';
 import '../../app/store_capture.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
@@ -141,6 +142,7 @@ class HomeScreen extends ConsumerStatefulWidget {
     super.key,
     this.initialTab = HomeScreenTab.hosts,
     this.navigationId,
+    this.waitingNavigation,
   });
 
   /// The tab selected when the home screen route is opened.
@@ -150,6 +152,9 @@ class HomeScreen extends ConsumerStatefulWidget {
   /// [initialTab] again, while other rebuilds keep the user's tab.
   final String? navigationId;
 
+  /// Optional one-time action when a Live Activity opens Connections.
+  final WaitingNavigation? waitingNavigation;
+
   @override
   ConsumerState<HomeScreen> createState() => _HomeScreenState();
 }
@@ -158,6 +163,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     with WidgetsBindingObserver {
   late int _selectedIndex;
   bool _isOpeningTerminalRoute = false;
+  final _waitingSection = GlobalKey<ConnectionsWaitingSectionState>();
+
+  // Keep the list stable across Home rebuilds, including the book layout.
+  late final _connections = KeyboardListNavigation(
+    autofocus: true,
+    child: _ConnectionsPanel(waitingKey: _waitingSection),
+  );
+
+  void _selectInitialTab() {
+    _selectedIndex = widget.initialTab.index;
+    final waiting = widget.waitingNavigation;
+    if (waiting == null) return;
+    final id = widget.navigationId;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.navigationId == id) {
+        _waitingSection.currentState?.reveal(
+          openSingle: waiting == WaitingNavigation.openSingle,
+        );
+      }
+    });
+  }
 
   /// Switches to the Connections tab so the user lands there when
   /// returning from the terminal.
@@ -265,7 +291,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   @override
   void initState() {
     super.initState();
-    _selectedIndex = widget.initialTab.index;
+    _selectInitialTab();
     WidgetsBinding.instance.addObserver(this);
     if (supportsDesktopUpdates) {
       final updates = ref.read(desktopUpdateServiceProvider);
@@ -300,7 +326,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     if (oldWidget.initialTab != widget.initialTab ||
         widget.navigationId != null &&
             oldWidget.navigationId != widget.navigationId) {
-      _selectedIndex = widget.initialTab.index;
+      _selectInitialTab();
     }
   }
 
@@ -715,29 +741,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
 
   /// Live connections on a fold's right page, set off from the left page by
   /// a hairline.
-  Widget _buildConnectionsPage({AppBar? appBar}) {
-    // Arrows, Return and Esc drive the list here too.
-    const connections = KeyboardListNavigation(
-      autofocus: true,
-      child: _ConnectionsPanel(),
-    );
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        border: Border(
-          left: BorderSide(
-            color: Theme.of(context).colorScheme.outline.withAlpha(60),
-          ),
+  Widget _buildConnectionsPage({AppBar? appBar}) => DecoratedBox(
+    decoration: BoxDecoration(
+      border: Border(
+        left: BorderSide(
+          color: Theme.of(context).colorScheme.outline.withAlpha(60),
         ),
       ),
-      child: appBar == null
-          ? const SafeArea(child: connections)
-          : Scaffold(
-              resizeToAvoidBottomInset: false,
-              appBar: appBar,
-              body: const SafeArea(top: false, child: connections),
-            ),
-    );
-  }
+    ),
+    child: appBar == null
+        ? SafeArea(child: _connections)
+        : Scaffold(
+            resizeToAvoidBottomInset: false,
+            appBar: appBar,
+            body: SafeArea(top: false, child: _connections),
+          ),
+  );
 
   Widget _buildSettingsButton() => IconButton(
     icon: const Icon(Icons.settings_outlined),
@@ -1033,10 +1052,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             onShowConnections: showsQueue ? switchToConnectionsTab : null,
           ),
           // Arrows, Return and Esc drive the list from a hardware keyboard.
-          1 => const KeyboardListNavigation(
-            autofocus: true,
-            child: _ConnectionsPanel(),
-          ),
+          1 => _connections,
           2 => _KeysPanel(showsAddButton: showsAddButtons),
           3 => SnippetsPanel(
             key: _snippetsPanelKey,
@@ -2597,7 +2613,9 @@ class _HostProjects extends ConsumerWidget {
 }
 
 class _ConnectionsPanel extends ConsumerWidget {
-  const _ConnectionsPanel();
+  const _ConnectionsPanel({required this.waitingKey});
+
+  final GlobalKey<ConnectionsWaitingSectionState> waitingKey;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -2694,14 +2712,14 @@ class _ConnectionsPanel extends ConsumerWidget {
         const PanelHeader(title: 'connections'),
         Expanded(
           child: connectionIds.isEmpty
-              ? const Center(
+              ? Center(
                   child: SingleChildScrollView(
-                    padding: EdgeInsets.symmetric(horizontal: 24),
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        ConnectionsWaitingSection(),
-                        BrandEmptyState(
+                        ConnectionsWaitingSection(key: waitingKey),
+                        const BrandEmptyState(
                           title: 'no active sessions',
                           message:
                               'Open a host and your live terminals show up '
@@ -2714,8 +2732,8 @@ class _ConnectionsPanel extends ConsumerWidget {
               : CustomScrollView(
                   key: const PageStorageKey('home-connections'),
                   slivers: [
-                    const SliverToBoxAdapter(
-                      child: ConnectionsWaitingSection(),
+                    SliverToBoxAdapter(
+                      child: ConnectionsWaitingSection(key: waitingKey),
                     ),
                     for (final group in groups.entries)
                       if (group.key is int)
