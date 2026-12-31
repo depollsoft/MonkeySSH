@@ -444,6 +444,7 @@ func TestPushGraceOnlyFollowsTheChatLastShown(t *testing.T) {
 	a := pushNativeChat{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", acpPushSessionIDRef("one")}
 	b := pushNativeChat{a.BridgeID, acpPushSessionIDRef("two")}
 	report := func(chat pushNativeChat, foreground bool) {
+		view.capturedAt = h.notifier.now()
 		h.notifier.recordPresence(client, client, &pushControlRequest{Foreground: foreground, pushNativeChat: chat}, view)
 		h.clock.Advance(time.Second)
 	}
@@ -1147,7 +1148,7 @@ func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
 	}
 
 	poll := func() (bool, string) {
-		return h.notifier.observeBridge(bridgeID, acpBridgeInfo{StartedAt: 1, CompletedTurns: signals.completedTurns, CompletedSessionSince: signals.completedSessionSince, CompletedSessionRef: signals.completedSessionRef})
+		return h.notifier.observeBridge(bridgeID, acpBridgeInfo{StartedAt: 1, CompletedTurns: signals.completedTurns, CompletedSessionSince: signals.completedSessionSince, CompletedSessionRef: signals.completedSessionRef}, h.clock.Now())
 	}
 	poll()
 	signals.observeProviderResponseLocked("2", nil)
