@@ -703,11 +703,20 @@ void registerDomainServicesSshTransportPerfTests() {
       final second = SSHKeyPair.fromPem(sshCertTestHostEd25519PrivateKey)
           .single;
 
-      Future<SSHClient> start(List<SSHIdentity> identities) async {
+      Future<SSHClient> start(
+        List<SSHIdentity> identities, {
+        bool hostbased = false,
+      }) async {
         final client = SSHClient(
           _SilentSshSocket(),
           username: 'tester',
-          identities: identities,
+          identities: hostbased ? null : identities,
+          hostbasedIdentities: hostbased ? identities : null,
+          hostName: hostbased ? 'client.example' : null,
+          userNameOnClientHost: hostbased ? 'tester' : null,
+          preferredAuthMethods: hostbased
+              ? const [SSHAuthMethod.hostbased]
+              : null,
           onPasswordRequest: () => 'test',
           keepAliveInterval: null,
           disableHostkeyVerification: true,
@@ -725,7 +734,42 @@ void registerDomainServicesSshTransportPerfTests() {
         );
         await Future<void>.delayed(Duration.zero);
         expect(client.authenticatedPublicKey, isNull);
+        expect(client.authenticationMethods, isNull);
         return client;
+      }
+
+      for (final method in ['direct', 'probe', 'hostbased']) {
+        test('reports the signature behind a certificate ($method)', () async {
+          final identity = SSHCertificateIdentity(
+            method == 'probe'
+                ? SSHIdentity.custom(
+                    type: second.type,
+                    publicKey: second.toPublicKey(),
+                    signer: second.sign,
+                    shouldProbe: true,
+                  )
+                : second,
+            base64.decode(_testValidUserCert),
+          );
+          final hostbased = method == 'hostbased';
+          final client = await start([identity], hostbased: hostbased);
+          if (identity.shouldProbe) {
+            client.handlePacket(
+              SSH_Message_Userauth_PK_Ok(
+                publicKeyAlgorithm: identity.type,
+                publicKey: identity.certificate,
+              ).encode(),
+            );
+            await Future<void>.delayed(Duration.zero);
+          }
+          client.handlePacket(Uint8List.fromList([52]));
+          await client.authenticated;
+          expect(
+            client.authenticatedPublicKey,
+            hostbased ? null : identity.certificate,
+          );
+          expect(client.authenticationMethods, ['ssh-ed25519']);
+        });
       }
 
       test(
@@ -751,6 +795,7 @@ void registerDomainServicesSshTransportPerfTests() {
         client.handlePacket(Uint8List.fromList([52]));
         await client.authenticated;
         expect(client.authenticatedPublicKey, isNull);
+        expect(client.authenticationMethods, ['password']);
       });
 
       test('a probe counts only after signing and success', () async {

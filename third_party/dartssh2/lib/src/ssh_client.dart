@@ -15,6 +15,7 @@ import 'package:dartssh2/src/ssh_channel_id.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/forward/ssh_forward.dart';
 import 'package:dartssh2/src/ssh_keepalive.dart';
+import 'package:dartssh2/src/ssh_hostkey.dart';
 import 'package:dartssh2/src/ssh_identity.dart';
 import 'package:dartssh2/src/ssh_session.dart';
 import 'package:dartssh2/src/ssh_transport.dart';
@@ -607,6 +608,14 @@ class SSHClient {
   /// The most recently completed exchange, including any subsequent rekey.
   SSHNegotiatedAlgorithms? get negotiatedAlgorithms =>
       _transport.negotiatedAlgorithms;
+
+  // For certificate identities the request names the certificate, but the
+  // signature on the wire names the underlying signing algorithm.
+  Uint8List _encodeAuthSignature(SSHSignature signature) {
+    final encoded = signature.encode();
+    _signedAlgorithm = SSHSignature.getType(encoded);
+    return encoded;
+  }
 
   void _recordAcceptedFactor() {
     final method = _currentAuthMethod;
@@ -1790,14 +1799,13 @@ class SSHClient {
       return;
     }
 
-    _signedAlgorithm = identity.type;
     _pendingPublicKey = publicKeyBlob;
     _sendMessage(
       SSH_Message_Userauth_Request.publicKey(
         username: username,
         publicKeyAlgorithm: identity.type,
         publicKey: publicKeyBlob,
-        signature: signature.encode(),
+        signature: _encodeAuthSignature(signature),
       ),
     );
   }
@@ -2279,14 +2287,13 @@ class SSHClient {
       return;
     }
 
-    _signedAlgorithm = identity.type;
     _pendingPublicKey = publicKeyBlob;
     _sendMessage(
       SSH_Message_Userauth_Request.publicKey(
         username: username,
         publicKeyAlgorithm: identity.type,
         publicKey: publicKeyBlob,
-        signature: signature.encode(),
+        signature: _encodeAuthSignature(signature),
       ),
     );
   }
@@ -2325,7 +2332,6 @@ class SSHClient {
       return;
     }
 
-    _signedAlgorithm = identity.type;
     _sendMessage(
       SSH_Message_Userauth_Request.hostbased(
         username: username,
@@ -2333,7 +2339,7 @@ class SSHClient {
         hostKey: hostKey,
         clientHostName: hostName!,
         clientUsername: userNameOnClientHost!,
-        signature: signature.encode(),
+        signature: _encodeAuthSignature(signature),
       ),
     );
   }
