@@ -1,15 +1,13 @@
-1.0, code name Baboon. The monkey didn't grow up.
+MonkeySSH 1.1
 
 What's new
 
-- Share a screenshot, file, link or text into an agent's draft.
-- Edit a message you already sent to Claude Code or Codex.
-- Drag the strip of dots to find any message you sent.
-- Sync hosts and keys between your devices on one network (Pro).
-- Pick alerts per host, or mute a chatty one.
-- Play SFTP videos full screen.
+- In Files, choose Add as project on a folder. Pin projects and see their windows across hosts.
+- Open pull requests, issues and files your agent links in chat.
+- Compare a Git worktree with its base branch.
+- Ask a side question with /ask while the agent keeps working (Pro).
+- Choose which hosts connect when the app opens.
 
 What's fixed
 
-- Long chats keep everything after a reconnect.
-- Reconnecting reopens your last window.
+- If a connection drops in the background, MonkeySSH tries to reconnect when you return.

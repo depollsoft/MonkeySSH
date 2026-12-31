@@ -5,6 +5,8 @@ import '../../app/theme.dart';
 import '../../domain/models/acp_session_state.dart' as session;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../../domain/services/acp_json_rpc_connection.dart'
+    show AcpConnectionClosedException;
 import 'acp_chat_typography.dart';
 import 'acp_floating_surface.dart';
 import 'adaptive_button_row.dart';
@@ -249,22 +251,25 @@ class _AcpPermissionSurfaceState extends State<AcpPermissionSurface> {
       return;
     }
     setState(() => _resolving.add(key));
+    void tell(String message) {
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text(message)));
+    }
+
     try {
       try {
         await action();
         // AcpSessionManager reports a request whose session was replaced or
-        // ended between the frame and the tap as a StateError; that is the
-        // one failure this surface absorbs. Anything else keeps its normal
-        // error path.
+        // ended between the frame and the tap as a StateError. This surface
+        // absorbs that and a lost connection, which leaves the card for
+        // later. Anything else keeps its normal error path.
         // ignore: avoid_catching_errors
       } on StateError {
-        if (mounted) {
-          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-            const SnackBar(
-              content: Text('The agent is no longer waiting for this request.'),
-            ),
-          );
-        }
+        tell('The agent is no longer waiting for this request.');
+        return;
+      } on AcpConnectionClosedException {
+        tell('Not connected. Answer again when the chat is back.');
         return;
       }
       await HapticFeedback.selectionClick();
