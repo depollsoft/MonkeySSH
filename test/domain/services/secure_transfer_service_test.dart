@@ -567,6 +567,7 @@ void main() {
                 hostname: 'alpha.example.com',
                 username: 'demo',
                 connectOnLaunch: const Value(true),
+                requirePostQuantum: const Value(true),
               ),
             );
         final single = await transferService.decryptPayload(
@@ -578,6 +579,7 @@ void main() {
         );
         final imported = await transferService.importHostPayload(single);
         expect(imported.connectOnLaunch, isFalse);
+        expect(imported.requirePostQuantum, isTrue);
         await hostRepository.delete(imported.id);
 
         final full = await transferService.decryptPayload(
@@ -592,6 +594,7 @@ void main() {
         );
         final restored = await db.select(db.hosts).getSingle();
         expect(restored.connectOnLaunch, isTrue);
+        expect(restored.requirePostQuantum, isTrue);
       });
 
       test('round-trips per-host agent handoff and orchestrator across host '

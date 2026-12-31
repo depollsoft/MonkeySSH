@@ -119,6 +119,7 @@ Host _savedHost({String username = 'secret-user'}) => Host(
   agentHandoff: false,
   agentOrchestrator: false,
   connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 /// Registers tests from authorized_key_install_service_test.dart.
@@ -1099,7 +1100,7 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
           ]) {
             await keys.update(changed);
             expect(
-              await service.switchHostForReplacement(session, original, key),
+              await service.switchHostToKey(session, original, key),
               isFalse,
             );
             expect((await hosts.getById(hostId))!.keyId, isNull);
@@ -1108,15 +1109,12 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
           await (db.update(db.sshKeys)..where((k) => k.id.equals(key.id)))
               .write(const SshKeysCompanion(passphrase: Value('ENCv1:broken')));
           expect(
-            await service.switchHostForReplacement(session, original, _key()),
+            await service.switchHostToKey(session, original, _key()),
             isFalse,
           );
           expect((await hosts.getById(hostId))!.keyId, isNull);
           await keys.update(key);
-          expect(
-            await service.switchHostForReplacement(session, original, key),
-            isTrue,
-          );
+          expect(await service.switchHostToKey(session, original, key), isTrue);
           expect((await hosts.getById(hostId))!.keyId, key.id);
         },
       );
@@ -1149,7 +1147,7 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
             HostsCompanion(keyId: Value(chosen)),
           );
           expect(
-            await service.switchHostForReplacement(
+            await service.switchHostToKey(
               session,
               original,
               _key().copyWith(id: verified),
@@ -1162,24 +1160,20 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
       );
 
       test('a deleted host cannot count as a successful switch', () async {
-        await expectLater(
-          service.switchHostToKey(100, 7, removePassword: false),
-          throwsStateError,
+        final original = _savedHost();
+        when(() => session.config)
+            .thenReturn(SshConnectionConfig.fromHost(original));
+        await keys.insert(_key().toCompanion(false));
+        expect(
+          await service.switchHostToKey(session, original, _key()),
+          isFalse,
         );
         expect(diagnostics.events, isEmpty);
       });
 
       test('switches the host to the key and removes the password', () async {
-        final keyId = await db
-            .into(db.sshKeys)
-            .insert(
-              SshKeysCompanion.insert(
-                name: 'k',
-                keyType: 'ssh-ed25519',
-                publicKey: _ed25519,
-                privateKey: 'x',
-              ),
-            );
+        final key = _key();
+        await keys.insert(key.toCompanion(false));
         final hostId = await hosts.insert(
           HostsCompanion.insert(
             label: 'h',
@@ -1189,14 +1183,30 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
           ),
         );
 
-        await service.switchHostToKey(hostId, keyId, removePassword: false);
+        final original = (await hosts.getById(hostId))!;
+        when(() => session.config)
+            .thenReturn(SshConnectionConfig.fromHost(original));
+        expect(await service.switchHostToKey(session, original, key), isTrue);
         var host = (await hosts.getById(hostId))!;
-        expect(host.keyId, keyId);
+        expect(host.keyId, key.id);
         expect(host.password, 'hunter2');
 
-        await service.switchHostToKey(hostId, keyId, removePassword: true);
+        Future<bool> removePassword() => service.switchHostToKey(
+          session,
+          original,
+          key,
+          removePassword: true,
+        );
+        await hosts.update(host.copyWith(requirePostQuantum: true));
+        expect(await removePassword(), isFalse);
+        expect((await hosts.getById(hostId))!.password, 'hunter2');
+        await hosts.update(host.copyWith(password: const Value('new')));
+        expect(await removePassword(), isFalse);
+        expect((await hosts.getById(hostId))!.password, 'new');
+        await hosts.update(host);
+        expect(await removePassword(), isTrue);
         host = (await hosts.getById(hostId))!;
-        expect(host.keyId, keyId);
+        expect(host.keyId, key.id);
         expect(host.password, isNull);
         expect(diagnostics.events.last.fields['passwordRemoved'], isTrue);
       });

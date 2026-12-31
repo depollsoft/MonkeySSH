@@ -183,6 +183,7 @@ Host testHost({
   bool agentHandoff = false,
   bool agentOrchestrator = false,
   bool connectOnLaunch = false,
+  bool requirePostQuantum = false,
 }) {
   final timestamp = createdAt ?? DateTime(2026);
   return Host(
@@ -224,5 +225,6 @@ Host testHost({
     agentHandoff: agentHandoff,
     agentOrchestrator: agentOrchestrator,
     connectOnLaunch: connectOnLaunch,
+    requirePostQuantum: requirePostQuantum,
   );
 }

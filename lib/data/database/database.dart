@@ -162,6 +162,10 @@ class Hosts extends Table {
   /// Whether the app connects to this host by itself when it opens.
   BoolColumn get connectOnLaunch =>
       boolean().withDefault(const Constant(false))();
+
+  /// Only connect with hybrid key exchange and hybrid host and login keys.
+  BoolColumn get requirePostQuantum =>
+      boolean().withDefault(const Constant(false))();
 }
 
 /// SSH Keys table - stores SSH key pairs.
@@ -395,7 +399,7 @@ class AppDatabase extends _$AppDatabase {
   final AppleDatabaseFilePolicyApplier _appleDatabaseFilePolicyApplier;
 
   @override
-  int get schemaVersion => 15;
+  int get schemaVersion => 16;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -517,6 +521,12 @@ class AppDatabase extends _$AppDatabase {
         final columns = await _readColumnNames('hosts');
         if (!columns.contains(hosts.connectOnLaunch.$name)) {
           await m.addColumn(hosts, hosts.connectOnLaunch);
+        }
+      }
+      if (from < 16) {
+        final columns = await _readColumnNames('hosts');
+        if (!columns.contains(hosts.requirePostQuantum.$name)) {
+          await m.addColumn(hosts, hosts.requirePostQuantum);
         }
       }
     },

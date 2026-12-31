@@ -9,7 +9,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:drift/drift.dart' show Value;
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -534,8 +533,13 @@ class AuthorizedKeyInstallService {
   /// The `user@host:port` endpoints a connection to [host] dials, target
   /// first, following saved jump hosts the way a connection does. Returns
   /// null when the chain is longer than a connection follows.
-  Future<List<String>?> savedEndpointChain(Host host) async {
-    final chain = [_endpoint(host.username, host.hostname, host.port)];
+  Future<List<(String, bool)>?> savedEndpointChain(Host host) async {
+    final chain = [
+      (
+        _endpoint(host.username, host.hostname, host.port),
+        host.requirePostQuantum,
+      ),
+    ];
     final visited = {host.id};
     for (var jumpId = host.jumpHostId; jumpId != null;) {
       if (visited.contains(jumpId)) {
@@ -545,7 +549,10 @@ class AuthorizedKeyInstallService {
       if (visited.length > _maxSavedJumpChain) return null;
       final jump = await _hostRepository.getById(jumpId);
       if (jump == null) break;
-      chain.add(_endpoint(jump.username, jump.hostname, jump.port));
+      chain.add((
+        _endpoint(jump.username, jump.hostname, jump.port),
+        jump.requirePostQuantum,
+      ));
       visited.add(jumpId);
       jumpId = jump.jumpHostId;
     }
@@ -558,10 +565,13 @@ class AuthorizedKeyInstallService {
   Future<bool> sessionMatchesSavedHost(SshSession session, Host host) async {
     final saved = await savedEndpointChain(host);
     if (saved == null) return false;
-    final live = <String>[];
+    final live = <(String, bool)>[];
     SshConnectionConfig? config = session.config;
     while (config != null) {
-      live.add(_endpoint(config.username, config.hostname, config.port));
+      live.add((
+        _endpoint(config.username, config.hostname, config.port),
+        config.requirePostQuantum,
+      ));
       config = config.jumpHost;
     }
     return listEquals(saved, live);
@@ -599,6 +609,7 @@ class AuthorizedKeyInstallService {
       hostname: savedHost.hostname,
       port: savedHost.port,
       username: savedHost.username,
+      requirePostQuantum: savedHost.requirePostQuantum,
       privateKey: key.privateKey,
       passphrase: key.passphrase,
       jumpHost: base.jumpHost,
@@ -680,43 +691,22 @@ class AuthorizedKeyInstallService {
     );
   }
 
-  /// Commit the verified login before retiring the connection key. An
-  /// intervening edit or sync leaves the current settings and old key intact.
-  Future<bool> switchHostForReplacement(
+  /// Commit only the login that was verified. An intervening edit or sync
+  /// must leave the current settings, password and remote key intact.
+  Future<bool> switchHostToKey(
     SshSession session,
     Host verified,
-    SshKey key,
-  ) async {
+    SshKey key, {
+    bool removePassword = false,
+  }) async {
     final saved = await _hostRepository.switchVerifiedLoginKey(
       verified,
       key,
       matchesSession: () => sessionMatchesSavedHost(session, verified),
+      removePassword: removePassword,
     );
-    if (saved) _logSwitch(verified.id, removePassword: false);
+    if (saved) _logSwitch(verified.id, removePassword: removePassword);
     return saved;
-  }
-
-  /// Points [hostId] at [keyId] and, when [removePassword] is set, deletes
-  /// its saved password.
-  Future<void> switchHostToKey(
-    int hostId,
-    int keyId, {
-    required bool removePassword,
-  }) async {
-    final saved = await _hostRepository.updateFields(
-      hostId,
-      HostsCompanion(keyId: Value(keyId), updatedAt: Value(DateTime.now())),
-    );
-    if (!saved) throw StateError('Couldn’t update the saved host.');
-    if (removePassword) {
-      final host = await _hostRepository.getById(hostId);
-      if (host != null && host.password != null) {
-        await _hostRepository.update(
-          host.copyWith(password: const Value(null)),
-        );
-      }
-    }
-    _logSwitch(hostId, removePassword: removePassword);
   }
 
   void _logSwitch(int hostId, {required bool removePassword}) {

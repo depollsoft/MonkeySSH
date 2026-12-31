@@ -13,6 +13,11 @@ upstream; replace this directory with the released package once it does.
 
 ## Patch
 
+`SSHClient.negotiatedAlgorithms` publishes names after NEWKEYS, including
+rekeys. `SSHClient.authenticationMethods` records successful factors (including
+partial successes) and exposes them only after login. Neither includes key
+material, usernames, or failed attempts.
+
 `SftpClient.silenceOf` tells a slow server from one that is stuck.
 
 `ssh-mldsa44-ed25519` follows [OpenSSH 10.6](https://github.com/openssh/openssh-portable/blob/V_10_6_P1/ssh-mldsa-eddsa.c)

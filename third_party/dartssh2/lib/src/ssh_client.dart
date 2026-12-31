@@ -15,6 +15,7 @@ import 'package:dartssh2/src/ssh_channel_id.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/forward/ssh_forward.dart';
 import 'package:dartssh2/src/ssh_keepalive.dart';
+import 'package:dartssh2/src/ssh_hostkey.dart';
 import 'package:dartssh2/src/ssh_identity.dart';
 import 'package:dartssh2/src/ssh_session.dart';
 import 'package:dartssh2/src/ssh_transport.dart';
@@ -596,6 +597,32 @@ class SSHClient {
       : null;
 
   SSHAuthMethod? _currentAuthMethod;
+  String? _signedAlgorithm;
+  final _acceptedFactors = <String>[];
+  List<String>? _authenticationMethods;
+
+  /// Methods accepted by the server, in order, available only after login.
+  /// For signed requests use the signature name, never the key or comment.
+  List<String>? get authenticationMethods => _authenticationMethods;
+
+  /// The most recently completed exchange, including any subsequent rekey.
+  SSHNegotiatedAlgorithms? get negotiatedAlgorithms =>
+      _transport.negotiatedAlgorithms;
+
+  // For certificate identities the request names the certificate, but the
+  // signature on the wire names the underlying signing algorithm.
+  Uint8List _encodeAuthSignature(SSHSignature signature) {
+    final encoded = signature.encode();
+    _signedAlgorithm = SSHSignature.getType(encoded);
+    return encoded;
+  }
+
+  void _recordAcceptedFactor() {
+    final method = _currentAuthMethod;
+    if (method != null) {
+      _acceptedFactors.add(_signedAlgorithm ?? method.name);
+    }
+  }
 
   SSHIdentity? _currentProbedIdentity;
   Uint8List? _pendingPublicKey;
@@ -1639,6 +1666,8 @@ class SSHClient {
     printDebug?.call('SSHClient._handleUserauthSuccess');
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = null;
+    _recordAcceptedFactor();
+    _authenticationMethods = List.unmodifiable(_acceptedFactors);
     _authenticatedPublicKey = _pendingPublicKey?.asUnmodifiableView();
     _authenticated.complete();
     onAuthenticated?.call();
@@ -1706,6 +1735,7 @@ class SSHClient {
     _pendingPublicKey = null;
 
     if (message.partialSuccess) {
+      _recordAcceptedFactor();
       printDebug?.call(
         'Authentication partially succeeded with '
         '${_currentAuthMethod?.name}',
@@ -1775,7 +1805,7 @@ class SSHClient {
         username: username,
         publicKeyAlgorithm: identity.type,
         publicKey: publicKeyBlob,
-        signature: signature.encode(),
+        signature: _encodeAuthSignature(signature),
       ),
     );
   }
@@ -2167,6 +2197,7 @@ class SSHClient {
       );
     }
 
+    _signedAlgorithm = null;
     _currentAuthMethod = _authMethodsLeft.removeFirst();
     printDebug?.call('_currentAuthMethod = $_currentAuthMethod');
 
@@ -2262,7 +2293,7 @@ class SSHClient {
         username: username,
         publicKeyAlgorithm: identity.type,
         publicKey: publicKeyBlob,
-        signature: signature.encode(),
+        signature: _encodeAuthSignature(signature),
       ),
     );
   }
@@ -2308,7 +2339,7 @@ class SSHClient {
         hostKey: hostKey,
         clientHostName: hostName!,
         clientUsername: userNameOnClientHost!,
-        signature: signature.encode(),
+        signature: _encodeAuthSignature(signature),
       ),
     );
   }

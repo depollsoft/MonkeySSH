@@ -494,6 +494,7 @@ class HostRepository {
     Host verified,
     SshKey key, {
     required Future<bool> Function() matchesSession,
+    required bool removePassword,
   }) => _db.transaction(() async {
     if (!await matchesSession()) return false;
     // Sync can change just the private key or passphrase. Check the
@@ -506,7 +507,18 @@ class HostRepository {
         key.privateKey.isEmpty) {
       return false;
     }
+    // The password prompt follows the initial switch. Never remove a
+    // different password or switch back to a key changed in the meantime.
+    final storedPassword = removePassword
+        ? await _storedPasswordForHost(verified.id)
+        : null;
     try {
+      if (removePassword &&
+          (verified.password == null ||
+              await _secretEncryptionService.decryptNullable(storedPassword) !=
+                  verified.password)) {
+        return false;
+      }
       if (await _secretEncryptionService.decryptNullable(savedKey.privateKey) !=
               key.privateKey ||
           await _secretEncryptionService.decryptNullable(savedKey.passphrase) !=
@@ -525,14 +537,24 @@ class HostRepository {
                   h.port.equals(verified.port) &
                   h.username.equals(verified.username) &
                   h.jumpHostId.equalsNullable(verified.jumpHostId) &
-                  h.keyId.equalsNullable(verified.keyId),
+                  h.requirePostQuantum.equals(verified.requirePostQuantum) &
+                  h.keyId.equalsNullable(
+                    removePassword ? key.id : verified.keyId,
+                  ),
             ))
             .write(
               HostsCompanion(
                 keyId: Value(key.id),
+                password: removePassword
+                    ? const Value(null)
+                    : const Value.absent(),
                 updatedAt: Value(DateTime.now()),
               ),
             );
+    if (updated == 1 && removePassword) {
+      _undecryptablePasswordHostIds.remove(verified.id);
+      _decryptCache.remove(storedPassword);
+    }
     return updated == 1;
   });
 

@@ -964,6 +964,7 @@ class SecureTransferService {
     ),
     agentOrchestrator: Value((item['agentOrchestrator'] as bool?) ?? false),
     connectOnLaunch: Value(connectOnLaunch),
+    requirePostQuantum: Value((item['requirePostQuantum'] as bool?) ?? false),
     sortOrder: sortOrder,
   );
 

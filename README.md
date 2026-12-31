@@ -94,6 +94,8 @@ permission requests. The agent may use its own tools and keep session history.
 
 For post-quantum sign-in, choose **ML-DSA** in **Add SSH Key** or **Generate a post-quantum key** in **Key Login**. The server must accept `ssh-mldsa44-ed25519`, enabled in [OpenSSH 10.6](https://www.openssh.org/txt/release-10.6). Regenerate any experimental `ssh-mldsa44-ed25519@openssh.com` keys before importing them. Ed25519 remains the default for compatibility.
 
+Tap the terminal title to see the negotiated algorithms for the destination and each jump. **Require post-quantum SSH** in the host editor limits new connections to ML-KEM-768 + X25519 key exchange and hybrid ML-DSA-44 + Ed25519 signatures for both the server and your login. Configure each jump separately. First install and test your hybrid login key, confirm the server has a hybrid host key, and verify any changed fingerprint through a trusted channel. Strict mode skips passwords and keyboard-interactive login, including extra prompts. Keep a separate recovery method available. The setting is local to the device for nearby sync and included in encrypted host exports and backups.
+
 Key Login installs the public key over SSH and verifies a new login before switching the host to that key. If a server starts presenting a hybrid host key, verify its new fingerprint with the administrator before replacing a saved key. Session key exchange separately prefers `mlkem768x25519-sha256` whenever the server offers it.
 
 The SFTP editor opens UTF-8 text files up to 10 MB. It shows files over 1 MB in pages, including Markdown source. Use the arrows to turn pages or tap the page number to jump. **Save** writes the entire file, including edits on other pages.
