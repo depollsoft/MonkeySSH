@@ -23,7 +23,7 @@ void _apply(AcpTimelineBuilder chat, AcpJsonMap update) =>
 AcpTimelineBuilder _chat(
   List<(String?, String)> edits, {
   AcpJsonMap? rawInput,
-  String? rawOutput,
+  Object? rawOutput,
 }) {
   final chat = AcpTimelineBuilder(clock: () => DateTime(2026));
   _apply(chat, {
@@ -479,6 +479,30 @@ void main() {
         diffs.last.unifiedDiff.endsWith(kAcpDiffLeftOutNotice),
         !complete,
         reason: '$input',
+      );
+    }
+  });
+
+  test('a retained image and patch respect the output truncation flag', () {
+    final huge = file * 9;
+    const patch = '--- a/$_path\n+++ b/$_path\n@@ -1 +1 @@\n-before\n+after';
+    for (final truncated in [false, true]) {
+      final output = {
+        if (truncated) '_truncated': true,
+        'content': [
+          {
+            'type': 'image',
+            'mimeType': 'image/png',
+            'data': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+          },
+          {'type': 'text', 'text': patch},
+        ],
+      };
+      final card = _card(_chat([(huge, '$huge!')], rawOutput: output));
+      expect(card.diffs.first.unifiedDiff, contains('+after'));
+      expect(
+        card.diffs.last.unifiedDiff.endsWith(kAcpDiffLeftOutNotice),
+        truncated,
       );
     }
   });

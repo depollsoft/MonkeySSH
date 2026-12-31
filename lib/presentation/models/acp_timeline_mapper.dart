@@ -2515,8 +2515,12 @@ AcpToolCallEntry _mapToolCall(
   final coveredPaths = <String>{};
   if (textualDiffs.isNotEmpty) {
     diffs.addAll(textualDiffs);
+    // Image extraction can select a complete last text block from an
+    // envelope that lost earlier changes to the same file.
     if (leftOutDiffs.isNotEmpty &&
         outputMap?['_truncated'] != true &&
+        rawOutputMap?['_truncated'] != true &&
+        asToolJsonMap(entry.rawOutput)?['_truncated'] != true &&
         _completeTextPatch(selectedRawOutput!, textualDiffs)) {
       coveredPaths.addAll(textualDiffs.map((diff) => diff.path));
     }
