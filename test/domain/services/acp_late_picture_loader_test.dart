@@ -542,7 +542,10 @@ void main() {
         final data = [for (var i = 0; i < 3; i++) _data(i, size ~/ 12 * 4)];
         final images = data.map(_late).toList();
         var underWay = 0;
-        var alone = 0;
+        final starts = <int>[];
+        final stalls = name == 'one that stalls';
+        Future<void>? burst;
+        var released = 0;
         final waits = <int>[];
         final limits = <int>[];
         final loader = AcpLatePictureLoader(
@@ -552,17 +555,28 @@ void main() {
             final limit = wanted['limit']! as int;
             final from = data.firstWhere((it) => _hash(it) == wanted['hash']);
             limits.add(limit);
-            if (underWay++ == 0) alone++;
+            if (underWay++ == 0) starts.add(limits.length);
             final now = DateTime.now();
             final there = now.add(Duration(milliseconds: roundTrip));
             final start = free.isAfter(there) ? free : there;
             free = start.add(Duration(microseconds: limit * 1000000 ~/ speed));
-            if (name == 'one that stalls' && limits.length < 3) {
+            if (stalls && limits.length <= 2) {
+              // One packet releases both replies. Two timers set for the same
+              // deadline can run in either order after rounding to milliseconds.
               free = begin.add(const Duration(milliseconds: 1200));
+              final wait = free.difference(now);
+              waits.add(wait.inMilliseconds);
+              burst ??= Future<void>.delayed(wait, () {
+                released = underWay;
+                underWay = 0;
+              });
+              await burst;
+            } else {
+              final wait = free.difference(now);
+              waits.add(wait.inMilliseconds);
+              await Future<void>.delayed(wait);
+              underWay--;
             }
-            waits.add(free.difference(now).inMilliseconds);
-            await Future<void>.delayed(free.difference(now));
-            underWay--;
             return base64Encode(
               gzip.encode(
                 utf8.encode(
@@ -590,8 +604,11 @@ void main() {
         expect(waits.take(4).reduce(max), lessThan(first), reason: reason);
         expect(waits.skip(4).reduce(max), lessThan(later), reason: reason);
         expect(limits.reduce(max), greaterThanOrEqualTo(enough ~/ 2));
-        // And the link is busy, also from one picture to the next.
-        expect(alone, 1, reason: '$limits');
+        // The link only starts empty at the beginning and immediately
+        // after the stalled pair. It stays busy across picture boundaries.
+        expect(released, stalls ? 2 : 0, reason: reason);
+        expect(starts, [1, if (stalls) 3], reason: reason);
+        expect(underWay, 0, reason: reason);
         expect(
           watch.elapsedMilliseconds,
           lessThan(size * 1000 ~/ speed * 2 + 4 * roundTrip + 500),
