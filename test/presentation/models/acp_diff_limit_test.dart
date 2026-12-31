@@ -446,7 +446,9 @@ void main() {
         true,
       ),
       ('missing a hunk line', patch.replaceFirst('+1 @@', '+1,2 @@'), true),
-      ('clipped by retention', 'â€¦\n$patch', true),
+      ('clipped by retention', '…\n$patch', true),
+      ('clipped tail', '$patch\n…', true),
+      ('clipped middle', 'earlier\n…\n$patch', true),
     ]) {
       final diffs = _card(_chat([(huge, '$huge!')], rawOutput: output)).diffs;
       expect(diffs.first.unifiedDiff, contains('+after'), reason: name);

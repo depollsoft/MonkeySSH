@@ -2518,9 +2518,9 @@ AcpToolCallEntry _mapToolCall(
     final text = selectedRawOutput!.trim();
     if (leftOutDiffs.isNotEmpty &&
         outputMap?['_truncated'] != true &&
-        !text.startsWith('â€¦') &&
-        !text.endsWith('â€¦') &&
-        !text.contains('\nâ€¦\n')) {
+        !text.startsWith('…') &&
+        !text.endsWith('…') &&
+        !text.contains('\n…\n')) {
       // Codex patches use a closing marker instead of counted hunks.
       final codex = text.startsWith('*** Begin Patch');
       final complete = codex
