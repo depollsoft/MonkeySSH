@@ -1,23 +1,21 @@
-This is MonkeySSH 1.0, code name Baboon. The version number grew up. The monkey didn't.
+MonkeySSH 1.1
+
+How many times have you typed "cd" today?
+
+- In Files, open a folder's menu and choose Add as project. Next time, open it straight from Hosts. Several projects can share one SSH login.
+- Switch to Projects to group windows by project name across hosts. Pin a favorite to the top. Even a collapsed project shows how many agents are waiting for you.
 
 What's new
 
-- Share a screenshot, file, link or text from another app into an agent's draft. In the share sheet, tap Save on this device, then open MonkeySSH. Nothing goes out until you tap Send.
-- Take back a message. In Claude Code and Codex chats, tap the time under something you sent, then the pencil. The files it already changed stay changed, so be quick.
-- Find your place in a long chat. A strip of dots stands for the messages you sent. Drag along it to read them and jump.
-- Sync hosts, keys, passwords, snippets and forwarding rules between your own devices with Nearby sync (Pro). Open the app on both, on the same local network. No account and no cloud storage.
-- Choose which alerts each host may send, or mute a chatty one for up to 24 hours.
-- New chats start with the model, effort and mode you last picked for that agent on that host.
-- If the app closes unexpectedly, the hosts you had open reconnect when you start it again.
-- Play videos full screen in SFTP.
-- Watching an agent work uses less battery. The screen stays just as lively.
+- When your agent links a pull request, issue or file, open it from the top of the chat.
+- In Working tree changes, switch between worktrees your agent is using. Compare changes against a base branch or show only uncommitted edits.
+- Scroll back through long chats or use the dots to jump to an earlier message.
+- Ask a question without interrupting the agent's current task. Type /ask in a native chat to open a side chat (Pro).
+- Read what's changed in an agent update before you install it in Agent Management (Pro).
+- Want a host ready every time? Turn on Connect when the app opens in Edit Host. It works when sign-in needs no input from you.
 
 What's fixed
 
-- Long chats keep the whole conversation after a reconnect, and no longer get stuck reconnecting.
-- Reconnecting takes you back to the chat or terminal you had open, not to the first window.
-- You can switch windows and open new ones while a chat is still loading.
-- When your machine restarts, Restore brings native chats back as chats instead of shells.
-- If a host's key changes, you get to check it instead of a failed connection.
-- On iPhone Duo, third-party keyboards no longer leave a blank band above the keys, and sheets line up beside the vertical bar.
-- The monkey on the app icon shows up on dark Home Screens. It was there the whole time.
+- If a connection dies while the app is in the background, MonkeySSH tries to reconnect when you return.
+- When you jump to an older message, the chat keeps your place as new replies arrive.
+- After you resize the terminal, tapping a file path opens the file under your finger.

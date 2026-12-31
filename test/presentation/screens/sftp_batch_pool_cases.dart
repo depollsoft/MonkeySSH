@@ -17,6 +17,7 @@ import 'package:path/path.dart' as p;
 import '../../helpers/distant_sftp.dart';
 import '../../helpers/in_memory_sftp.dart';
 import '../../helpers/sftp_folder_server.dart';
+import '../../helpers/slow_sftp_server.dart';
 
 const _mib = 1024 * 1024;
 
@@ -984,16 +985,17 @@ void registerPresentationScreensSftpBatchPoolTests() {
         );
         Object? result;
         unawaited(
-          server.sftp
-              .hardLink('/tmp/stage', '/tmp/final')
-              .then<void>(
-                (_) {
-                  result = 'ok';
-                },
-                onError: (Object e) {
-                  result = e;
-                },
-              ),
+          SftpClient.withRequestTimeout(
+            const Duration(seconds: 10),
+            () => server.sftp.hardLink('/tmp/stage', '/tmp/final'),
+          ).then<void>(
+            (_) {
+              result = 'ok';
+            },
+            onError: (Object e) {
+              result = e;
+            },
+          ),
         );
         clock.elapse(const Duration(seconds: 30));
         expect(result, switch (code) {
@@ -1890,9 +1892,69 @@ void registerPresentationScreensSftpBatchPoolTests() {
         expect(report.unanswered, isTrue);
         expect(report.unconfirmed, isFalse);
       });
-      expect(took, const Duration(seconds: 10));
+      expect(took, const Duration(seconds: 30));
       expect(contentOf(host), containsPair('/to/a.txt', 'a'));
       expect(contentOf(host), containsPair('/to/b.txt', 'b'));
+    });
+
+    group('over 512 kbit/s', () {
+      const kib = 1024;
+      final names = [for (var i = 0; i < 20; i++) 'file$i'];
+
+      /// Uploads [names], 300 KB each. The server stops after [stopAfter].
+      Future<(SftpBatchReport, Duration)> uploadSlowly(
+        InMemorySftpClient host, {
+        Duration? stopAfter,
+      }) async {
+        final clock = FakeAsync();
+        final disk = DistantSftpClient(host);
+        SftpBatchReport? report;
+        clock.run((_) {
+          final server = SlowSftpServer(disk, bytesPerSecond: 64 * kib);
+          if (stopAfter != null) Timer(stopAfter, () => server.silent = true);
+          upload(server.client, [
+            for (final name in names)
+              AppPlatformFile(name: name, bytes: Uint8List(300 * kib)),
+          ]).then((value) => report = value);
+        });
+        while (report == null && clock.elapsed < const Duration(minutes: 10)) {
+          clock.elapse(const Duration(seconds: 1));
+          // Cancelled streams end outside the fake clock.
+          await Future<void>(() {});
+        }
+        expect(disk.mostOpenFiles, greaterThan(4));
+        return (report!, clock.elapsed);
+      }
+
+      // Six files share the link, so every request waits behind up to 2 MB of
+      // the others. That takes half a minute.
+      for (final (what, existing) in [('sent', false), ('replaced', true)]) {
+        test('all files are $what', () async {
+          final host = emptyHost();
+          for (final name in names) {
+            if (existing) host.writeFile('/to/$name', [1]);
+          }
+          final (report, took) = await uploadSlowly(host);
+          expect(_results(report), [for (final name in names) '$name: done']);
+          expect(report.warning, isNull);
+          expect(host.files.keys, unorderedEquals(names.map((n) => '/to/$n')));
+          expect(
+            host.files.values.map((bytes) => bytes.length),
+            everyElement(300 * kib),
+          );
+          expect(took, lessThan(const Duration(seconds: 120)));
+        });
+      }
+
+      test('a server that stops ends the batch', () async {
+        final (report, took) = await uploadSlowly(
+          emptyHost(),
+          stopAfter: const Duration(seconds: 40),
+        );
+        expect(report.doneCount, inInclusiveRange(1, 19));
+        expect(report.unanswered, isTrue);
+        expect(took, lessThan(const Duration(minutes: 4)));
+      });
     });
 
     for (final posixRename in [true, false]) {
