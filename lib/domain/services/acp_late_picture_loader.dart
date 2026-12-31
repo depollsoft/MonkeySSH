@@ -82,6 +82,7 @@ class AcpLatePictureLoader {
 
   /// Bounds of what is on its way at once, in two pieces.
   static const _minWindow = 16 * 1024;
+  static const _initialWindow = 96 * 1024;
   static const _maxWindow = 512 * 1024;
 
   /// The first piece. It is there as soon as anything can be, and so says how
@@ -96,7 +97,8 @@ class AcpLatePictureLoader {
   static const _roundTrips = 3;
 
   final _clock = Stopwatch()..start();
-  var _window = 96 * 1024;
+  var _window = _initialWindow;
+  var _link = 0;
   var _underWay = 0;
   double? _roundTrip;
 
@@ -132,7 +134,9 @@ class AcpLatePictureLoader {
   /// Like [look], once the chat has all that the host sent with the attach.
   void attached() {
     _attached = true;
-    // It can be another link now.
+    // A new link may be much slower. Ignore late timings from the old one.
+    _link++;
+    _window = _initialWindow;
     _roundTrip = null;
     look();
   }
@@ -388,6 +392,7 @@ class AcpLatePictureLoader {
   /// Asks for [length] characters of [picture] from [offset] on. Returns `null`
   /// when they did not come.
   Future<_Piece?> _ask(AcpLatePicture picture, int offset, int length) async {
+    final link = _link;
     final askedAt = _clock.elapsedMicroseconds;
     final underWay = _underWay += length;
     try {
@@ -401,7 +406,9 @@ class AcpLatePictureLoader {
           'limit': length,
         },
       });
-      _adapt(underWay, (_clock.elapsedMicroseconds - askedAt) / 1e6);
+      if (link == _link) {
+        _adapt(underWay, (_clock.elapsedMicroseconds - askedAt) / 1e6);
+      }
       final piece = readAcpHistoryPicture(body);
       if (piece.gone || piece.data.length == length) return piece;
     } on Object catch (error) {

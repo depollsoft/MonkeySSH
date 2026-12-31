@@ -211,6 +211,24 @@ func TestAcpPictureSentTwiceComesOnce(t *testing.T) {
 	}
 }
 
+func TestAcpRawPictureCopiesWithDifferentEscapes(t *testing.T) {
+	picture := strings.Repeat("AB/C", 8192)
+	plain := fmt.Sprintf("%q", picture)
+	escaped := strings.ReplaceAll(plain, "/", `\/`)
+	unicode := strings.ReplaceAll(plain, "/", `\u002F`)
+	for _, content := range []string{plain, escaped, unicode} {
+		// A key is not a copy of an image, even when the strings match.
+		raw := `{` + content + ` :[` + escaped + `,{"copy":` + plain + `},` + unicode + `],"other":"prefix` + picture + `"}`
+		data := historyTestUpdate("root", "tool_call_update",
+			`"toolCallId":"t","content":[{"type":"image","data":`+content+`}],"rawOutput":`+raw)
+		marked := acpWithPicturesLate(json.RawMessage(data), 7, false)
+		want := `"rawOutput":{` + content + ` :["",{"copy":""},""],"other":"prefix` + picture + `"}`
+		if !json.Valid(marked) || !bytes.Contains(marked, []byte(want)) {
+			t.Errorf("did not drop just the matching picture values for encoding %.12s", content)
+		}
+	}
+}
+
 // A view that comes back is sent what it missed as the events they were.
 func TestAcpReturningViewGetsMissedPicturesLate(t *testing.T) {
 	bridge := newHistoryTestBridge(t)

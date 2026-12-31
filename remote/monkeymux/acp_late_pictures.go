@@ -268,6 +268,46 @@ func acpMarkOf(text string, at uint64) acpPictureMark {
 	return mark
 }
 
+// acpRawPictureCopies finds string values, never object keys, that repeat a
+// picture in the tool's content. Walk the quoted strings once, at any nesting
+// depth. The two copies can spell the same base64 differently in JSON.
+func acpRawPictureCopies(data []byte, raw acpJSONSpan, pictures map[string]bool) []acpJSONSpan {
+	shortest := raw.end - raw.start + 1
+	for text := range pictures {
+		shortest = min(shortest, len(text)+2)
+	}
+	var copies []acpJSONSpan
+	for pos := raw.start; raw.end-pos >= shortest; {
+		quote := bytes.IndexByte(data[pos:raw.end], '"')
+		if quote < 0 {
+			break
+		}
+		start := pos + quote
+		end := acpSkipJSON(data[:raw.end], start)
+		pos = end
+		if end-start < shortest {
+			continue
+		}
+		for pos < raw.end && strings.IndexByte(" \t\n\r", data[pos]) >= 0 {
+			pos++
+		}
+		if pos < raw.end && data[pos] == ':' {
+			continue
+		}
+		// Avoid copying a large unescaped string just to look it up.
+		value := data[start+1 : end-1]
+		if bytes.IndexByte(value, '\\') < 0 {
+			if !pictures[string(value)] {
+				continue
+			}
+		} else if !pictures[acpPictureText(data[start:end])] {
+			continue
+		}
+		copies = append(copies, acpJSONSpan{start, end})
+	}
+	return copies
+}
+
 // acpWithPicturesLate returns the notification in data with a mark in place of
 // each larger picture, or data itself if it has none. The rest stays byte for
 // byte as the agent sent it.
@@ -287,6 +327,7 @@ func acpWithPicturesLate(data json.RawMessage, at uint64, mayEcho bool) json.Raw
 	}
 	var edits []edit
 	raw, hasRaw := acpJSONField(data, update, "rawOutput")
+	markedPictures := make(map[string]bool)
 	for _, span := range pictures {
 		text := acpPictureText(span.of(data))
 		if text == "" {
@@ -297,18 +338,12 @@ func acpWithPicturesLate(data json.RawMessage, at uint64, mayEcho bool) json.Raw
 			continue
 		}
 		edits = append(edits, edit{span, `"","` + acpLatePictureField + `":` + string(mark)})
-		for from := raw.start; hasRaw && from < raw.end; {
-			copied := bytes.Index(data[from:raw.end], span.of(data))
-			if copied < 0 {
-				break
-			}
-			start := from + copied
-			from = start + span.end - span.start
-			// The same picture twice in the content needs it once here.
-			if !slices.ContainsFunc(edits, func(e edit) bool { return e.span.start == start }) {
-				edits = append(edits, edit{acpJSONSpan{start, from}, `""`})
-			}
+		if hasRaw {
+			markedPictures[text] = true
 		}
+	}
+	for _, span := range acpRawPictureCopies(data, raw, markedPictures) {
+		edits = append(edits, edit{span, `""`})
 	}
 	if len(edits) == 0 {
 		return data

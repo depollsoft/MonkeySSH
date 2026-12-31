@@ -271,6 +271,26 @@ void main() {
     expect(chat.asked[asked].offset, kept);
   });
 
+  test('a new link starts with small pieces after a fast link', () async {
+    final first = chat.add(_data(1, 1200 * 1024));
+    chat.timeline = _timeline([first]);
+    show(first);
+    chat.loader.attached();
+    await _until(() => chat.loads == 1);
+    final initial = chat.asked.take(2).map((piece) => piece.limit).toList();
+    expect(chat.asked.any((piece) => piece.limit > initial.last), isTrue);
+    hide(first);
+
+    final next = chat.add(_data(2, 600 * 1024));
+    chat
+      ..timeline = _timeline([next])
+      ..asked.clear();
+    show(next);
+    chat.loader.attached();
+    await _until(() => chat.loads == 2);
+    expect(chat.asked.take(2).map((piece) => piece.limit), initial);
+  });
+
   test('a retry waits for an outstanding piece to finish', () async {
     final data = _data(1, 100 * 1024);
     final image = chat.add(data);
