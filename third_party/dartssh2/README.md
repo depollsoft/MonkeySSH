@@ -85,6 +85,9 @@ patch; that would need backpressure on the transport's socket writes.
 
 `lib/src/ssh_client.dart`:
 
+- `authenticatedPublicKey` exposes the public key blob from the signed request
+  that completed login. MonkeySSH uses it to replace the right authorized key
+  even when several identities were tried or a password was available.
 - `_setUpSession` and `subsystem` call `destroy()` instead of `close()` when a
   required setup request fails (`env`, `pty-req`, `exec`, `shell`,
   `subsystem`). `close()` only sends `SSH_MSG_CHANNEL_EOF` when the remote side

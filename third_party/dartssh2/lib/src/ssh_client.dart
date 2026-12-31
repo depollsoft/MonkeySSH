@@ -598,6 +598,8 @@ class SSHClient {
   SSHAuthMethod? _currentAuthMethod;
 
   SSHIdentity? _currentProbedIdentity;
+  Uint8List? _pendingPublicKey;
+  Uint8List? _authenticatedPublicKey;
 
   var _transportReady = false;
 
@@ -608,6 +610,10 @@ class SSHClient {
   /// A [Future] that completes when the client has authenticated, or
   /// completes with an error if the client could not authenticate.
   Future<void> get authenticated => _authenticated.future;
+
+  /// Wire blob of the signed user key that completed authentication.
+  /// Null for unsigned probes, partial success and password fallback.
+  Uint8List? get authenticatedPublicKey => _authenticatedPublicKey;
 
   /// Identification string sent by the other side. For example,
   /// "SSH-2.0-OpenSSH_7.4p1". May be null if the handshake has not yet
@@ -1633,6 +1639,7 @@ class SSHClient {
     printDebug?.call('SSHClient._handleUserauthSuccess');
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = null;
+    _authenticatedPublicKey = _pendingPublicKey?.asUnmodifiableView();
     _authenticated.complete();
     onAuthenticated?.call();
     _keepAlive?.start();
@@ -1696,6 +1703,7 @@ class SSHClient {
     printTrace?.call('<- $socket: $message');
     printDebug?.call('SSHClient._handleUserauthFailure');
     _currentProbedIdentity = null;
+    _pendingPublicKey = null;
 
     if (message.partialSuccess) {
       printDebug?.call(
@@ -1761,6 +1769,7 @@ class SSHClient {
       return;
     }
 
+    _pendingPublicKey = publicKeyBlob;
     _sendMessage(
       SSH_Message_Userauth_Request.publicKey(
         username: username,
@@ -2247,6 +2256,7 @@ class SSHClient {
       return;
     }
 
+    _pendingPublicKey = publicKeyBlob;
     _sendMessage(
       SSH_Message_Userauth_Request.publicKey(
         username: username,

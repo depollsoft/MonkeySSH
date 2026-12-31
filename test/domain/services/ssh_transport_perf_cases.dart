@@ -14,6 +14,8 @@ import 'package:dartssh2/src/kex/ml_kem.dart';
 import 'package:dartssh2/src/message/msg_channel.dart';
 import 'package:dartssh2/src/message/msg_kex.dart';
 import 'package:dartssh2/src/message/msg_kex_ecdh.dart';
+import 'package:dartssh2/src/message/msg_service.dart';
+import 'package:dartssh2/src/message/msg_userauth.dart';
 import 'package:dartssh2/src/sftp/sftp_packet.dart';
 import 'package:dartssh2/src/ssh_channel.dart';
 import 'package:dartssh2/src/ssh_client.dart' show clientTestHooks;
@@ -693,6 +695,84 @@ void registerDomainServicesSshTransportPerfTests() {
           expect(closeError, isA<SSHSocketError>());
           expect(socket.keepAliveRequestsSent, 1);
         });
+      });
+    });
+
+    group('authenticated public key', () {
+      final first = SSHKeyPair.fromPem(sshEd25519PrivateKey).single;
+      final second = SSHKeyPair.fromPem(sshCertTestHostEd25519PrivateKey)
+          .single;
+
+      Future<SSHClient> start(List<SSHIdentity> identities) async {
+        final client = SSHClient(
+          _SilentSshSocket(),
+          username: 'tester',
+          identities: identities,
+          onPasswordRequest: () => 'test',
+          keepAliveInterval: null,
+          disableHostkeyVerification: true,
+        );
+        client.done.ignore();
+        addTearDown(() => SSHClient.destroySocket(client));
+        final hooks = clientTestHooks(client);
+        transportTestHooks(hooks.transport)
+          ..remoteVersion = 'SSH-2.0-TestServer'
+          ..sessionId = Uint8List(32)
+          ..kexInProgress = false;
+        hooks.handleTransportReady();
+        client.handlePacket(
+          SSH_Message_Service_Accept('ssh-userauth').encode(),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(client.authenticatedPublicKey, isNull);
+        return client;
+      }
+
+      test(
+        'only records the signed identity accepted after a rejection',
+        () async {
+          final client = await start([first, second]);
+          client.handlePacket(
+            SSH_Message_Userauth_Failure(methodsLeft: ['publickey']).encode(),
+          );
+          await Future<void>.delayed(Duration.zero);
+          client.handlePacket(Uint8List.fromList([52]));
+          await client.authenticated;
+          expect(client.authenticatedPublicKey, second.toPublicKey().encode());
+        },
+      );
+
+      test('a password fallback does not report a rejected identity', () async {
+        final client = await start([first]);
+        client.handlePacket(
+          SSH_Message_Userauth_Failure(methodsLeft: ['password']).encode(),
+        );
+        await Future<void>.delayed(Duration.zero);
+        client.handlePacket(Uint8List.fromList([52]));
+        await client.authenticated;
+        expect(client.authenticatedPublicKey, isNull);
+      });
+
+      test('a probe counts only after signing and success', () async {
+        final client = await start([
+          SSHIdentity.custom(
+            type: first.type,
+            publicKey: first.toPublicKey(),
+            signer: first.sign,
+            shouldProbe: true,
+          ),
+        ]);
+        client.handlePacket(
+          SSH_Message_Userauth_PK_Ok(
+            publicKeyAlgorithm: first.type,
+            publicKey: first.toPublicKey().encode(),
+          ).encode(),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(client.authenticatedPublicKey, isNull);
+        client.handlePacket(Uint8List.fromList([52]));
+        await client.authenticated;
+        expect(client.authenticatedPublicKey, first.toPublicKey().encode());
       });
     });
 
