@@ -129,10 +129,14 @@ class _TransferWindow {
 
   var _measured = Duration.zero;
 
-  /// How much of long transfers may be under way while they leave room.
-  var _roomForLong = 0;
-
   double get _bestRate => max(_rate, _rateBefore);
+
+  /// How much of long transfers may be under way while they leave room, once
+  /// [_roundTrip] is known. The link can have become slower since then.
+  int get _roomForLong => min(
+        _most,
+        (_bestRate * (_roundTrip! + _reserve).inMicroseconds).round(),
+      );
 
   /// Some servers need their time for each request, however small it is. A
   /// quarter of the room keeps the link busy if that is no more than 60 ms.
@@ -146,18 +150,12 @@ class _TransferWindow {
     if (piece._sent!.before == 0) {
       _roundTrip = took;
       _measured = now;
-    } else if (known == null) {
-      return;
     } else if (now - _measured > _measureAgain) {
       _roundTrip = null;
-      return;
-    } else if (took < known) {
+    } else if (known != null && took < known) {
       // The link may have stood still while it was measured.
       _roundTrip = took;
     }
-    final enough =
-        (_bestRate * (_roundTrip! + _reserve).inMicroseconds).round();
-    _roomForLong = min(_most, enough);
   }
 
   /// Calls [send] once there is room for [transfer].
