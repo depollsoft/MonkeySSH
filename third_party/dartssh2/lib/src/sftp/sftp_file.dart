@@ -18,10 +18,7 @@ class SftpFile {
   final SftpClient _client;
 
   /// Creates an [SftpFile] representing an open handle on the remote server.
-  SftpFile(this._client, this._handle, {Duration? timeout})
-      : _timeout = timeout;
-
-  final Duration? _timeout;
+  SftpFile(this._client, this._handle);
 
   var _isClosed = false;
 
@@ -32,13 +29,13 @@ class SftpFile {
   Future<void> close() async {
     if (_isClosed) return;
     _isClosed = true;
-    await _client._close(_handle, timeout: _timeout);
+    await _client._close(_handle);
   }
 
   /// Retrieves metadata and attributes for this open file handle.
   Future<SftpFileAttrs> stat() async {
     _mustNotBeClosed();
-    final reply = await _client._sendFStat(_handle, timeout: _timeout);
+    final reply = await _client._sendFStat(_handle);
     if (reply is SftpAttrsPacket) return reply.attrs;
     if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
     throw SftpStatusError.fromStatus(reply);

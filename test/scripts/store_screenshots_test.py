@@ -821,6 +821,23 @@ class DemoWorkspaceTest(unittest.TestCase):
         self.assertEqual([call.kwargs['window'] for call in closed], expected)
         self.assertEqual([call.args[0].name for call in reopen.call_args_list], expected)
 
+    def test_auto_mode_is_set_after_the_window_inherits_default_permissions(self):
+        chats = workspace.DemoChats(Path('/monkeymux'), {}, self.folder)
+        window = {'id': '@1', 'status': 'idle', 'acp': {'mode': 'default', 'completedTurns': 1}}
+        with patch.object(workspace, 'MonkeyMuxTools') as tools, \
+             patch.object(chats, 'windows', return_value={workspace.FIX_WINDOW: window}):
+            call = tools.return_value.__enter__.return_value.call
+            call.side_effect = lambda tool, **_: {'window': window} if tool == 'create_window' else {}
+            chats._open(workspace.FIX_CHAT)
+        self.assertEqual([entry.args[0] for entry in call.call_args_list],
+                         ['create_window', 'configure_window', 'send_prompt', 'read_window'])
+        create, configure, send, _ = call.call_args_list
+        self.assertIsNone(create.kwargs.get('prompt'))
+        self.assertEqual(configure.kwargs['mode'], 'auto')
+        self.assertEqual(configure.kwargs['window'], window['id'])
+        self.assertEqual(send.kwargs['text'], workspace.FIX_CHAT.prompt)
+        self.assertEqual(send.kwargs['window'], window['id'])
+
     def test_the_deploy_chat_has_to_ask_for_the_deploy(self):
         # The request itself has no title, so the check reads the transcript.
         blocked = {workspace.DEPLOY_WINDOW: {'id': '@1', 'status': 'blocked'}}

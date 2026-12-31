@@ -69,6 +69,15 @@ abstract interface class AcpAuthBrowserTransport implements AcpTransport {
   Stream<Uri> get authBrowserUrls;
 }
 
+/// Optional report from a transport that hands over a chat's history before
+/// anything else, so that every answer waits behind it.
+abstract interface class AcpHistoryTransport implements AcpTransport {
+  /// How long a request may still wait after its own time is up, because the
+  /// history in front of its answer is on its way. Zero when none is, or when
+  /// it no longer gets any further.
+  Duration get historyAllowance;
+}
+
 /// A decoded ACP frame. The transport must provide a deeply immutable message.
 final class AcpDecodedFrame {
   /// Creates a frame with its UTF-8 size, excluding the NDJSON newline.

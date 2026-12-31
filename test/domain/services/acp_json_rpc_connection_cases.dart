@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
@@ -30,6 +31,14 @@ final class _MemoryTransport implements AcpTransport {
     closed = true;
     await _incoming.close();
   }
+}
+
+/// Every answer waits behind a history that got further [historyAllowance]
+/// ago, or not at all lately.
+final class _HistoryMemoryTransport extends _MemoryTransport
+    implements AcpHistoryTransport {
+  @override
+  Duration historyAllowance = Duration.zero;
 }
 
 final class _DecodedMemoryTransport extends _MemoryTransport
@@ -788,6 +797,106 @@ void registerDomainServicesAcpJsonRpcConnectionTests() {
         await connection.close();
         await closeExpectation;
         expect(transport.closed, isTrue);
+      });
+
+      group('a request behind history that is still arriving', () {
+        const timeout = Duration(seconds: 60);
+
+        void run(
+          void Function(
+            FakeAsync async,
+            _HistoryMemoryTransport transport,
+            AcpJsonRpcConnection connection,
+            List<Object?> outcomes,
+            AcpRequestCancellation cancellation,
+          )
+          body,
+        ) => fakeAsync((async) {
+          final transport = _HistoryMemoryTransport()
+            ..historyAllowance = const Duration(seconds: 20);
+          final connection = AcpJsonRpcConnection(
+            transport: transport,
+            defaultRequestTimeout: timeout,
+            requestIdFactory: () => 'request',
+          );
+          final outcomes = <Object?>[];
+          final cancellation = AcpRequestCancellation();
+          unawaited(
+            connection
+                .request('session/list', cancellation: cancellation)
+                .then<void>(outcomes.add, onError: outcomes.add),
+          );
+          body(async, transport, connection, outcomes, cancellation);
+          expect(outcomes, hasLength(1));
+          expect(async.pendingTimers, isEmpty);
+          unawaited(connection.close());
+          async.flushMicrotasks();
+          expect(outcomes, hasLength(1));
+        });
+
+        List<Object?> methods(_MemoryTransport transport) => [
+          for (final write in transport.writes)
+            (jsonDecode(utf8.decode(write)) as Map)['method'],
+        ];
+
+        test('is answered after its own time', () {
+          run((async, transport, connection, outcomes, _) {
+            async.elapse(const Duration(minutes: 5));
+            expect(outcomes, isEmpty);
+            transport.add(
+              utf8.encode(
+                '{"jsonrpc":"2.0","id":"request","result":"answer"}\n',
+              ),
+            );
+            async.flushMicrotasks();
+            expect(outcomes, ['answer']);
+            expect(methods(transport), ['session/list']);
+          });
+        });
+
+        test('times out once when the history stands still', () {
+          run((async, transport, connection, outcomes, _) {
+            async.elapse(const Duration(seconds: 90));
+            transport.historyAllowance = Duration.zero;
+            async.elapse(const Duration(seconds: 9));
+            expect(outcomes, isEmpty);
+            async.elapse(const Duration(seconds: 1));
+            expect(outcomes, [isA<AcpRequestTimeoutException>()]);
+            expect(methods(transport), [
+              'session/list',
+              acpCancelRequestMethod,
+            ]);
+          });
+        });
+
+        test('can be cancelled, or closed, while it waits longer', () {
+          run((async, transport, connection, outcomes, cancellation) {
+            async.elapse(const Duration(seconds: 70));
+            cancellation.cancel();
+            async.flushMicrotasks();
+            expect(outcomes, [isA<AcpRequestCancelledException>()]);
+            expect(methods(transport), [
+              'session/list',
+              acpCancelRequestMethod,
+            ]);
+          });
+          run((async, transport, connection, outcomes, _) {
+            async.elapse(const Duration(seconds: 70));
+            unawaited(connection.close());
+            async.flushMicrotasks();
+            expect(outcomes, [isA<AcpConnectionClosedException>()]);
+          });
+        });
+
+        test('that is already complete changes nothing', () {
+          run((async, transport, connection, outcomes, _) {
+            transport.historyAllowance = Duration.zero;
+            async.elapse(timeout - const Duration(milliseconds: 1));
+            expect(outcomes, isEmpty);
+            async.elapse(const Duration(milliseconds: 1));
+            expect(outcomes, [isA<AcpRequestTimeoutException>()]);
+          });
+        });
       });
 
       test(
