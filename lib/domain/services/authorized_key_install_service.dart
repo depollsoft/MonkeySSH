@@ -117,6 +117,27 @@ String buildAuthorizedKeyLine(String publicKey, {String? comment}) {
 /// key) goes to `/bin/sh` on the channel's stdin.
 const authorizedKeyInstallCommand = 'exec /bin/sh -s';
 
+// Lock a stable name beside the file: rename replaces the file's inode.
+// mkdir works on both Linux and macOS. A competing writer must retry, never
+// remove another writer's lock or continue after a failed acquisition.
+const _writerLockName = '.monkeyssh-authorized-keys.lock';
+const _lockAuthorizedKeys =
+    'lock="\$d/$_writerLockName"\n'
+    r"""
+src=
+dst=
+cleanup() {
+  if [ -f "$src" ]; then rm "$src"; fi
+  if [ -f "$dst" ]; then rm "$dst"; fi
+  rmdir "$lock"
+}
+if ! mkdir "$lock" 2>/dev/null; then
+  if [ -d "$lock" ]; then result busy; else result write_failed; fi
+fi
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+""";
+
 /// The POSIX script body that appends the key line held in `$key`.
 ///
 /// It only appends: an existing file is never rewritten. `~/.ssh` is created
@@ -130,14 +151,18 @@ const authorizedKeyInstallCommand = 'exec /bin/sh -s';
 /// script.
 const authorizedKeyInstallScriptBody =
     'm=$authorizedKeyInstallMarker\n'
-    r"""
-if [ -z "$HOME" ] || [ ! -d "$HOME" ]; then echo "$m=no_home"; exit 0; fi
+    r'''
+result() { echo "$m=$1"; exit 0; }
+[ -n "$HOME" ] && [ -d "$HOME" ] || result no_home
 umask 077
 d="$HOME/.ssh"
 f="$d/authorized_keys"
 if [ ! -d "$d" ]; then
-  mkdir -p "$d" && chmod 700 "$d" || { echo "$m=mkdir_failed"; exit 0; }
+  mkdir -p "$d" && chmod 700 "$d" || result mkdir_failed
 fi
+'''
+    '$_lockAuthorizedKeys'
+    r"""
 t=${key%% *}
 b=${key#* }
 b=${b%% *}
@@ -203,18 +228,20 @@ String buildAuthorizedKeyReplacementScript(
       'old=${shellEscapePosix("${old[0]} ${old[1]}")}\n'
       'key=${shellEscapePosix(keyLine)}\n'
       'verified=${verified ? 1 : 0}\n'
-      r"""
+      r'''
 result() { echo "$m=$1"; exit 0; }
 [ -n "$HOME" ] && [ -d "$HOME" ] || result no_home
 d="$HOME/.ssh"
 f="$d/authorized_keys"
+[ -d "$d" ] || result cannot_replace
+umask 077
+'''
+      '$_lockAuthorizedKeys'
+      r"""
 [ -f "$f" ] && [ -s "$f" ] && [ ! -L "$f" ] || result cannot_replace
 [ -w "$f" ] || result write_failed
-umask 077
 export LC_ALL=C
 src=$(mktemp "$d/.authorized_keys.src.XXXXXXXX") || result write_failed
-dst=
-trap 'rm "$src"; if [ -f "$dst" ]; then rm "$dst"; fi' EXIT
 dst=$(mktemp "$d/.authorized_keys.new.XXXXXXXX") || result write_failed
 # Some awk implementations truncate records with embedded NULs. The cmp
 # before publication also rejects such a file, rather than rewriting it.
@@ -272,17 +299,19 @@ if [ "$verified" = 1 ]; then result replaced; else result added; fi
 /// A short command a person can paste into a terminal on the server to
 /// authorize [keyLine] by hand.
 ///
-/// It sticks to `&&`, `||`, `~`, single quotes and `printf` so bash, zsh,
-/// fish and csh all run it. It appends only when no line starts with the key
+/// Run the lock and its exit trap in /bin/sh even from fish or csh.
+/// It appends only when no line starts with the key
 /// type and blob (comment lines start with `#`, so they don't count), and the
 /// leading newline keeps the key off a last line that lacks one.
 /// [keyLine] must come from [buildAuthorizedKeyLine].
 String buildManualAuthorizedKeyCommand(String keyLine) {
   final parts = keyLine.split(' ');
-  return 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && '
-      'touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && '
-      "grep -q '^${parts[0]} ${parts[1]}' ~/.ssh/authorized_keys || "
-      "printf '\\n%s\\n' '$keyLine' >> ~/.ssh/authorized_keys";
+  return "/bin/sh -c 'umask 077; mkdir -p ~/.ssh && cd ~/.ssh && chmod 700 . || exit 1; "
+      'mkdir $_writerLockName || exit 1; trap "rmdir $_writerLockName" EXIT; '
+      'trap "exit 1" HUP INT TERM; '
+      'touch authorized_keys && chmod 600 authorized_keys || exit 1; '
+      'grep -q "^${parts[0]} ${parts[1]}" authorized_keys || '
+      "printf \"\\n%s\\n\" \"$keyLine\" >> authorized_keys'";
 }
 
 /// What happened to `authorized_keys`.
@@ -295,6 +324,9 @@ enum AuthorizedKeyInstallOutcome {
 
   /// No safely replaceable matching entry, or the file changed.
   cannotReplace,
+
+  /// Another writer holds the remote authorized_keys lock.
+  busy,
 
   /// The key was already authorized; nothing was written.
   alreadyPresent,
@@ -328,6 +360,7 @@ AuthorizedKeyInstallOutcome parseAuthorizedKeyInstallOutput(String output) {
   return switch (match?.group(1)) {
     'added' => AuthorizedKeyInstallOutcome.added,
     'present' => AuthorizedKeyInstallOutcome.alreadyPresent,
+    'busy' => AuthorizedKeyInstallOutcome.busy,
     'replaced' => AuthorizedKeyInstallOutcome.replaced,
     'cannot_replace' => AuthorizedKeyInstallOutcome.cannotReplace,
     'restricted' => AuthorizedKeyInstallOutcome.restrictedCopy,
@@ -349,6 +382,8 @@ String describeAuthorizedKeyInstallOutcome(
   AuthorizedKeyInstallOutcome.cannotReplace =>
     'Couldn’t safely replace the connection key. Check for an unrestricted '
         'entry in ~/.ssh/authorized_keys or install without replacing it.',
+  AuthorizedKeyInstallOutcome.busy =>
+    'Another key install may be running. Try again when it finishes.',
   AuthorizedKeyInstallOutcome.alreadyPresent =>
     'The key was already in ~/.ssh/authorized_keys.',
   AuthorizedKeyInstallOutcome.restrictedCopy =>
@@ -638,6 +673,22 @@ class AuthorizedKeyInstallService {
     );
   }
 
+  /// Commit the verified login before retiring the connection key. An
+  /// intervening edit or sync leaves the current settings and old key intact.
+  Future<bool> switchHostForReplacement(
+    SshSession session,
+    Host verified,
+    int keyId,
+  ) async {
+    final saved = await _hostRepository.switchVerifiedLoginKey(
+      verified,
+      keyId,
+      matchesSession: () => sessionMatchesSavedHost(session, verified),
+    );
+    if (saved) _logSwitch(verified.id, removePassword: false);
+    return saved;
+  }
+
   /// Points [hostId] at [keyId] and, when [removePassword] is set, deletes
   /// its saved password.
   Future<void> switchHostToKey(
@@ -658,6 +709,10 @@ class AuthorizedKeyInstallService {
         );
       }
     }
+    _logSwitch(hostId, removePassword: removePassword);
+  }
+
+  void _logSwitch(int hostId, {required bool removePassword}) {
     _diagnostics.info(
       'onboarding.key',
       'host_switched',

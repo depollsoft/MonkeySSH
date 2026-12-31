@@ -51,13 +51,14 @@ class _MutableActiveSessionsNotifier extends ActiveSessionsNotifier {
 }
 
 class _FakeInstallService extends AuthorizedKeyInstallService {
-  _FakeInstallService(HostRepository hosts)
+  _FakeInstallService(this.hosts)
     : super(
         hostRepository: hosts,
         connectKeyOnly: (_) async =>
             const SshConnectionResult(success: false, error: 'unused'),
       );
 
+  final HostRepository hosts;
   AuthorizedKeyInstallOutcome outcome = AuthorizedKeyInstallOutcome.added;
   KeyLoginVerification verification = const KeyLoginVerification(success: true);
   Object? installError;
@@ -99,7 +100,7 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
     replacementSteps.add(verified ? 'remove' : 'stage');
     if (verified) {
       expect(verifiedKeyIds, [key.id]);
-      expect(switches.single.keyId, key.id);
+      expect((await hosts.getById(verifiedHost!.id))?.keyId, key.id);
       return removalOutcome;
     }
     return outcome;
@@ -612,6 +613,34 @@ void registerWidgetKeyInstallSheetTests() {
           findsOneWidget,
         );
       });
+
+      testWidgets(
+        'a host edit during the final session check prevents removal',
+        (tester) async {
+          var checks = 0;
+          service.sessionMatchesOverride = (_, host) async {
+            if (++checks == 2) {
+              await hosts.updateFields(
+                host.id,
+                const HostsCompanion(username: Value('changed')),
+              );
+            }
+            return true;
+          };
+          when(() => session.authenticatedPublicKey)
+              .thenReturn(_secondPublicKey);
+          await pumpAuthorizedKeySheet(tester);
+          await tapVisible(tester, replaceSwitch);
+          await tester.tap(find.text('Replace & Use Key'));
+          await tester.pumpAndSettle();
+          expect(service.replacementSteps, ['stage']);
+          expect(service.switches, isEmpty);
+          expect(
+            find.textContaining('previous key wasn’t removed'),
+            findsOneWidget,
+          );
+        },
+      );
 
       testWidgets('reports incomplete removal separately from login failure', (
         tester,

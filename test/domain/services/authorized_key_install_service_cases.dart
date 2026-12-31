@@ -274,6 +274,48 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
           return parseAuthorizedKeyInstallOutput(result.stdout);
         }
 
+        test('an append cannot slip between comparison and rename', () async {
+          file.writeAsStringSync('$_otherEd25519 old\n');
+          const unrelated = 'ssh-rsa OTHER unrelated';
+          // Invoke the regular install at the exact point where a successful
+          // append would be lost if the replacement did not hold the lock.
+          final script =
+              '''
+mv() {
+  /bin/sh -s > "\$HOME/append" <<'APPEND'
+${buildAuthorizedKeyInstallScript(unrelated)}
+APPEND
+  command mv "\$@"
+}
+${buildAuthorizedKeyReplacementScript(_otherEd25519, keyLine, verified: false)}
+''';
+          final result = await _runAsLoginShell(
+            shells.first,
+            keyLine,
+            home: home,
+            script: script,
+          );
+          expect(
+            parseAuthorizedKeyInstallOutput(result.stdout),
+            AuthorizedKeyInstallOutcome.added,
+          );
+          final append = File('${home.path}/append').readAsStringSync();
+          expect(
+            parseAuthorizedKeyInstallOutput(append),
+            AuthorizedKeyInstallOutcome.busy,
+          );
+          final retry = await _runInstall(shells.first, unrelated, home: home);
+          expect(
+            parseAuthorizedKeyInstallOutput(retry.output),
+            AuthorizedKeyInstallOutcome.added,
+          );
+          expect(
+            await replace(verified: true),
+            AuthorizedKeyInstallOutcome.replaced,
+          );
+          expect(file.readAsLinesSync(), [keyLine, unrelated]);
+        });
+
         test('keeps old access until verified, then replaces in place', () async {
           const head = ' # $_otherEd25519 backup\r\n\n';
           final old = '  ${_otherEd25519.replaceFirst(' ', '\t')} laptop\r\n';
@@ -348,6 +390,42 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
               AuthorizedKeyInstallOutcome.restrictedCopy,
             );
             expect(file.readAsStringSync(), restricted);
+          },
+        );
+
+        test(
+          'all writers leave another install’s lock and entries intact',
+          () async {
+            file.writeAsStringSync('$_otherEd25519 old\n$keyLine\n');
+            final lock = Directory(
+              '${file.parent.path}/.monkeyssh-authorized-keys.lock',
+            )..createSync();
+            final result = await _runAsLoginShell(
+              shells.first,
+              keyLine,
+              home: home,
+              script: buildAuthorizedKeyReplacementScript(
+                _otherEd25519,
+                keyLine,
+                verified: true,
+              ),
+            );
+            expect(
+              parseAuthorizedKeyInstallOutput(result.stdout),
+              AuthorizedKeyInstallOutcome.busy,
+            );
+            final manual = await Process.run(
+              shells.first,
+              [
+                '-c',
+                buildManualAuthorizedKeyCommand('ssh-rsa OTHER unrelated'),
+              ],
+              environment: {'PATH': '/usr/bin:/bin', 'HOME': home.path},
+              includeParentEnvironment: false,
+            );
+            expect(manual.exitCode, isNot(0));
+            expect(lock.existsSync(), isTrue);
+            expect(file.readAsStringSync(), '$_otherEd25519 old\n$keyLine\n');
           },
         );
 
@@ -933,6 +1011,44 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         expect(verifier.hostRepository, isNull);
         expect(verifier.keyRepository, isNull);
       });
+
+      test(
+        'an intervening key selection wins over a verified replacement',
+        () async {
+          final hostId = await hosts.insert(
+            HostsCompanion.insert(
+              label: 'test',
+              hostname: 'host',
+              username: 'user',
+            ),
+          );
+          final original = (await hosts.getById(hostId))!;
+          when(() => session.config)
+              .thenReturn(SshConnectionConfig.fromHost(original));
+          Future<int> insertKey(String name, String publicKey) => db
+              .into(db.sshKeys)
+              .insert(
+                SshKeysCompanion.insert(
+                  name: name,
+                  keyType: 'ssh-ed25519',
+                  publicKey: publicKey,
+                  privateKey: 'test',
+                ),
+              );
+          final chosen = await insertKey('chosen', _otherEd25519);
+          final verified = await insertKey('verified', _ed25519);
+          await hosts.updateFields(
+            hostId,
+            HostsCompanion(keyId: Value(chosen)),
+          );
+          expect(
+            await service.switchHostForReplacement(session, original, verified),
+            isFalse,
+          );
+          expect((await hosts.getById(hostId))!.keyId, chosen);
+          expect(diagnostics.events, isEmpty);
+        },
+      );
 
       test('a deleted host cannot count as a successful switch', () async {
         await expectLater(

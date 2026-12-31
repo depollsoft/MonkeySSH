@@ -657,19 +657,20 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         return;
       }
       if (replace) {
-        // Login verification can take long enough for the host to change.
-        final latest = await hosts.getById(hostId);
-        if (latest == null ||
-            latest.keyId != targetHost.keyId ||
-            !await service.sessionMatchesSavedHost(session, latest)) {
+        if (!await service.switchHostForReplacement(
+          session,
+          targetHost,
+          key.id,
+        )) {
           _fail(
             stage,
             'Host login settings changed. The previous key wasn’t removed.',
           );
           return;
         }
+      } else {
+        await service.switchHostToKey(hostId, key.id, removePassword: false);
       }
-      await service.switchHostToKey(hostId, key.id, removePassword: false);
       _setStage(KeyInstallStage.verify, _StageState.done);
       if (replace) {
         stage = KeyInstallStage.replace;
