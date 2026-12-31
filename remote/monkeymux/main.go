@@ -1403,6 +1403,9 @@ type muxWindow struct {
 	// redrawForwardingAttachImages names the images that the replay of an
 	// attach carried, for the frame that ends the redraw it asked for.
 	redrawForwardingAttachImages *attachReplayImages
+	// kittyDataDeletes counts the program's deletes that also free image data
+	// (an uppercase d=).
+	kittyDataDeletes uint64
 	// redrawForwardingClipboard holds the OSC 5522 packets forwarded during
 	// the pause apart from the redraw; see forwardKittyClipboardLocked.
 	redrawForwardingClipboard kittyClipboardDelivery
@@ -13616,6 +13619,7 @@ func (s *muxServer) foregroundHistoryFallbackReplayForClientLocked(
 	if window == nil || screen == nil {
 		return nil
 	}
+	clientHas = window.clientImagesForFrameLocked(screen, clientHas)
 	images, replayed := window.kittyImageReplaySelectionLocked(clientHas)
 	// The frame is rendered from the screen model, which drops the APC image
 	// transmissions, so every image its placeholder cells reference must travel

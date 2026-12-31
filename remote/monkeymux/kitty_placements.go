@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -274,6 +275,26 @@ func withoutKittyControlKey(seq []byte, key string) []byte {
 		}
 		return kept
 	})
+}
+
+// clientImagesForFrameLocked returns clientHas without the images that a frame
+// of screen has to send although the client holds them: on the main screen the
+// frame first deletes the placements of each image it places again, and with
+// them the virtual placement that the image's own transmission made.
+func (w *muxWindow) clientImagesForFrameLocked(
+	screen *terminalScreen,
+	clientHas map[string]uint32,
+) map[string]uint32 {
+	if len(clientHas) == 0 || screen.AlternateScreenActive() {
+		return clientHas
+	}
+	clientHas = maps.Clone(clientHas)
+	for _, id := range screen.KittyPlacementImageIDs() {
+		if virtual, _ := w.kittyRootIsVirtual(id, false); virtual {
+			delete(clientHas, id)
+		}
+	}
+	return clientHas
 }
 
 // noteKittyRootScreenLocked records that imageID's retained root was
@@ -937,6 +958,9 @@ func (w *muxWindow) applyKittyImageDeleteLocked(
 	screen *terminalScreen,
 ) bool {
 	changed := w.observeKittyPlacementDeleteLocked(event.control, alt, screen)
+	if selector := event.control["d"]; selector != strings.ToLower(selector) {
+		w.kittyDataDeletes++
+	}
 	switch event.control["d"] {
 	case "I", "N":
 		if kittyIDValue(event.control["p"]) != "" {

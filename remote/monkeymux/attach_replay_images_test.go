@@ -166,6 +166,17 @@ func TestAttachFrameSendsImagesAgainWhenInDoubt(t *testing.T) {
 			},
 			again: []int{2},
 		},
+		"a delete that may free data": {
+			during: func(_ *testing.T, server *muxServer, window *muxWindow, _ *recordingConn) {
+				server.handleWindowOutput(window.id, []byte("\x1b_Ga=d,d=I,i=1,p=1,q=2\x1b\\"))
+			},
+			again: []int{1, 2, 3},
+		},
+		"a delete of placements": {
+			during: func(_ *testing.T, server *muxServer, window *muxWindow, _ *recordingConn) {
+				server.handleWindowOutput(window.id, []byte("\x1b_Ga=d,d=i,i=1,p=1,q=2\x1b\\"))
+			},
+		},
 		"the client asked for an image": {
 			during: func(t *testing.T, server *muxServer, _ *muxWindow, _ *recordingConn) {
 				if served := server.replayRequestedImages(testAppClientID, []string{"1"}); !slices.Equal(served, []string{"1"}) {
@@ -261,6 +272,29 @@ func TestAttachReplayImagesLeaveOutWhatTheClientMayLack(t *testing.T) {
 	// A write that the queue refused has carried nothing.
 	if unsent != nil {
 		t.Errorf("noted %v without a write", unsent.tokens)
+	}
+
+	// The number stands for image 42 by now, not for the one that was sent.
+	numbered := "\x1b_Ga=t,I=9,q=2," + kittyPixelRoot + "\x1b\\"
+	server.handleWindowOutput(window.id, []byte(numbered+"\x1b_Ga=t,i=42,I=9,q=2,"+kittyPixelRoot+"\x1b\\"))
+	server.mu.Lock()
+	images = server.attachReplayImagesLocked(client, window, []byte(numbered))
+	server.mu.Unlock()
+	if images != nil {
+		t.Errorf("noted %v for an image that only has a number", images.tokens)
+	}
+
+	// A delete that comes before the redraw is asked for counts as well.
+	server.mu.Lock()
+	images = server.attachReplayImagesLocked(client, window, []byte("\x1b_Ga=t,i=1,q=2,"+kittyPixelRoot+"\x1b\\"))
+	server.mu.Unlock()
+	server.handleWindowOutput(window.id, []byte("\x1b_Ga=d,d=Z,z=5,q=2\x1b\\"))
+	server.noteAttachReplayImages(window, images)
+	server.mu.Lock()
+	held := server.fallbackClientImagesLocked(window)
+	server.mu.Unlock()
+	if images == nil || held != nil {
+		t.Errorf("noted %v, and %v counts as held after the delete", images, held)
 	}
 
 	// The program has left the screen that the images were sent for.

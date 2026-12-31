@@ -2,8 +2,11 @@ package main
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // kittyReplayFollowUp returns the write a replay of window sends after its
@@ -829,4 +832,41 @@ func TestKittyRootReplaysItsVirtualPlacementOnlyOnItsScreen(t *testing.T) {
 	window.privateModes["1049"] = false
 	window.observeKittyGraphicsLocked([]byte("\x1b[?1049l"))
 	check("main", "i=2", "i=1")
+}
+
+// TestFrameRestoresVirtualPlacementItDeletes covers images the client holds, on
+// the main screen: placing one again deletes its placements first, and only its
+// transmission brings back the virtual one that it made itself.
+func TestFrameRestoresVirtualPlacementItDeletes(t *testing.T) {
+	image := func(keys string) string { return "\x1b_Ga=T," + keys + ",c=2,r=1,q=2," + kittyPixelRoot + "\x1b\\" }
+	stream := image("i=1,U=1") + image("i=2,U=1") + image("i=4,p=1,P=1,H=1,V=1") +
+		"\x1b[3;9H\x1b_Ga=p,i=1,c=2,r=1,C=1,q=2\x1b\\\x1b[4;9H" + image("i=3,C=1")
+	for screen, sends := range map[string][]int{"": {1}, "\x1b[?1049h": nil} {
+		server := newMuxServerWithSize("test", 80, 40)
+		window := &muxWindow{id: "@1", lastActivity: time.Now()}
+		server.windows = []*muxWindow{window}
+		server.mu.Lock()
+		window.recordScreenGeometryLocked(80, 40)
+		window.screenWidth, window.screenHeight = 80, 40
+		server.mu.Unlock()
+		server.handleWindowOutput(window.id, []byte(screen+stream))
+		server.mu.Lock()
+		frame := string(server.foregroundHistoryFallbackReplayForClientLocked(window, window.screenLocked(), maps.Clone(window.kittyImageToken)))
+		server.mu.Unlock()
+		for id := 1; id <= 4; id++ {
+			want := 0
+			if slices.Contains(sends, id) {
+				want = 1
+			}
+			if got := strings.Count(frame, fmt.Sprintf("\x1b_Ga=t,i=%d,", id)); got != want {
+				t.Errorf("%q: the frame carries image %d %d times, want %d", screen, id, got, want)
+			}
+		}
+		deleted := strings.Index(frame, "\x1b_Ga=d,d=i,i=1,")
+		restored := strings.Index(frame, "\x1b_Ga=t,i=1,U=1,")
+		child := strings.LastIndex(frame, "\x1b_Ga=p,i=4,p=1,P=1,")
+		if child < 0 || (len(sends) > 0) != (deleted >= 0 && restored > deleted && child > restored) {
+			t.Errorf("%q: image 1 is deleted at %d and sent at %d, its child placed at %d", screen, deleted, restored, child)
+		}
+	}
 }
