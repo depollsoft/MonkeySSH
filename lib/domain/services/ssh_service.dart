@@ -4957,6 +4957,15 @@ class SshSession {
   /// The SSH client.
   final SSHClient client;
 
+  /// OpenSSH public key that completed login, independent of saved host edits
+  /// and the other identities tried during automatic authentication.
+  String? get authenticatedPublicKey {
+    final blob = client.authenticatedPublicKey;
+    return blob == null
+        ? null
+        : '${SSHHostKey.getType(blob)} ${base64Encode(blob)}';
+  }
+
   /// The SSH server identification string reported during the handshake, e.g.
   /// `SSH-2.0-OpenSSH_for_Windows_9.5`. Null until the handshake completes.
   String? get remoteSoftwareVersion => client.remoteVersion;

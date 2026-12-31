@@ -21,6 +21,9 @@ class _AppReviewDemoSshClient implements SSHClient {
   Future<void> get authenticated => Future<void>.value();
 
   @override
+  Uint8List? get authenticatedPublicKey => null;
+
+  @override
   String get username => host.username;
 
   @override
