@@ -6088,7 +6088,7 @@ class AcpSessionManager {
     // Keep the existing selection and queued prompts until this attempt
     // has loaded its history and still owns the destination.
     if (cancelled != null) controller._dispatchHolds++;
-    final openFuture = controller.open(
+    final opening = controller.open(
       requestAntigravityEdits: requestAntigravityEdits,
       restartMode: restartMode,
       fallbackTranscript: restoring ? replacing._timelineBuilder : null,
@@ -6101,6 +6101,12 @@ class AcpSessionManager {
       liveBridge: liveBridge,
       chooseAuthentication: chooseAuthentication,
     );
+    // open() creates the provisional state synchronously. Reserve the
+    // permission queue until all saved and recovered modes have settled,
+    // before publishing that state to a user who may immediately pick Ask.
+    final openFuture = launch.providerId == AcpBuiltinProviderIds.antigravity
+        ? controller._permissionChanges.run(() => opening)
+        : opening;
     if ((existingSessionId != null ||
             onSessionPublished != null ||
             publishProvisional) &&
@@ -18728,6 +18734,18 @@ class _SessionController {
     }
   }
 
+  // Other selectors in a partial reply tell us nothing about a requested
+  // mode change. Keep the last reported mode and flush live updates instead.
+  bool _hasConfigReply(String id, List<AcpSessionConfigOption> options) {
+    if (options.isEmpty) return false;
+    if (id != 'mode' || _key.providerId != AcpBuiltinProviderIds.antigravity) {
+      return true;
+    }
+    return options.whereType<AcpSelectConfigOption>().any(
+      (option) => option.id == 'mode' && option.currentValue.isNotEmpty,
+    );
+  }
+
   Future<void> setConfigOption({
     required String configId,
     required Object value,
@@ -18760,7 +18778,7 @@ class _SessionController {
       value: value,
     );
     final List<AcpSessionConfigOption> validationOptions;
-    if (options.isNotEmpty) {
+    if (_hasConfigReply(configId, options)) {
       _noteConfigChoice(
         configId,
         value,
@@ -19177,7 +19195,7 @@ class _SessionController {
           );
           applied++;
           if (_disposed || !_holdsAttachment) return;
-          if (updated.isNotEmpty) {
+          if (_hasConfigReply(nextOption.id, updated)) {
             _update(
               (s) => s.copyWith(
                 configOptions: _configOptionsToShow(
@@ -19351,7 +19369,7 @@ class _SessionController {
             );
             if (_disposed || !_holdsAttachment) return;
             final List<AcpSessionConfigOption> validationOptions;
-            if (updated.isNotEmpty) {
+            if (_hasConfigReply(option.id, updated)) {
               final shown = _configOptionsToShow(
                 _bounded(updated, _maxSessionListEntries),
               );

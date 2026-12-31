@@ -2550,18 +2550,17 @@ void main() {
           },
         );
       }
-      for (final empty in [false, true]) {
+      for (final reply in ['auto', 'empty', 'unrelated']) {
         test(
-          'rejects an edits-only handoff when the agent keeps Auto (empty $empty)',
+          'rejects an edits-only handoff when the agent keeps Auto ($reply)',
           () async {
             final bridge = connector(
               initialMode: 'auto',
-              onEdits: (wire, id) => wire.reply(
-                id,
-                empty
-                    ? const <String, Object?>{}
-                    : {'configOptions': options('auto')},
-              ),
+              onEdits: (wire, id) => wire.reply(id, switch (reply) {
+                'empty' => const <String, Object?>{},
+                'unrelated' => {'configOptions': _defaultConfigOptions},
+                _ => {'configOptions': options('auto')},
+              }),
             );
             final manager = buildManager(bridge);
             final key = await startNew(
@@ -2764,6 +2763,53 @@ void main() {
           },
         );
       }
+
+      test(
+        'Ask chosen during restore runs after the edit confirmation',
+        () async {
+          await configStore.savePermissionPolicy(
+            1,
+            providerId,
+            AcpPermissionPolicy.autoAcceptEdits,
+          );
+          final pending = Completer<void Function()>();
+          final bridge = connector(
+            onEdits: (wire, id) => pending.complete(
+              () => wire.reply(id, {'configOptions': options('accept-edits')}),
+            ),
+          );
+          final manager = buildManager(bridge);
+          late AcpSessionKey provisional;
+          final opening = startNew(
+            manager,
+            providerId: providerId,
+            onSessionPublished: (key) => provisional = key,
+          );
+          final confirm = await pending.future;
+          final ask = manager.setPermissionPolicy(
+            provisional,
+            AcpPermissionPolicy.ask,
+          );
+          await pumpEventQueue();
+          confirm();
+          final key = await opening;
+          await ask;
+          expect(
+            bridge.transportList.last
+                .paramsFor('session/set_config_option')
+                .map((p) => p['value']),
+            ['accept-edits', 'default'],
+          );
+          expect(
+            manager.state.byKeyValue(key.value)!.permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+          expect(
+            (await configStore.read(1, providerId)).permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+        },
+      );
 
       test('a refused edit grant never becomes active during setup', () async {
         await configStore.savePermissionPolicy(
