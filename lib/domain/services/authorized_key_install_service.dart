@@ -364,8 +364,13 @@ class AuthorizedKeyInstallService {
   /// The `user@host:port` endpoints a connection to [host] dials, target
   /// first, following saved jump hosts the way a connection does. Returns
   /// null when the chain is longer than a connection follows.
-  Future<List<String>?> savedEndpointChain(Host host) async {
-    final chain = [_endpoint(host.username, host.hostname, host.port)];
+  Future<List<(String, bool)>?> savedEndpointChain(Host host) async {
+    final chain = [
+      (
+        _endpoint(host.username, host.hostname, host.port),
+        host.requirePostQuantum,
+      ),
+    ];
     final visited = {host.id};
     for (var jumpId = host.jumpHostId; jumpId != null;) {
       if (visited.contains(jumpId)) {
@@ -375,7 +380,10 @@ class AuthorizedKeyInstallService {
       if (visited.length > _maxSavedJumpChain) return null;
       final jump = await _hostRepository.getById(jumpId);
       if (jump == null) break;
-      chain.add(_endpoint(jump.username, jump.hostname, jump.port));
+      chain.add((
+        _endpoint(jump.username, jump.hostname, jump.port),
+        jump.requirePostQuantum,
+      ));
       visited.add(jumpId);
       jumpId = jump.jumpHostId;
     }
@@ -388,10 +396,13 @@ class AuthorizedKeyInstallService {
   Future<bool> sessionMatchesSavedHost(SshSession session, Host host) async {
     final saved = await savedEndpointChain(host);
     if (saved == null) return false;
-    final live = <String>[];
+    final live = <(String, bool)>[];
     SshConnectionConfig? config = session.config;
     while (config != null) {
-      live.add(_endpoint(config.username, config.hostname, config.port));
+      live.add((
+        _endpoint(config.username, config.hostname, config.port),
+        config.requirePostQuantum,
+      ));
       config = config.jumpHost;
     }
     return listEquals(saved, live);
@@ -426,6 +437,7 @@ class AuthorizedKeyInstallService {
       hostname: savedHost.hostname,
       port: savedHost.port,
       username: savedHost.username,
+      requirePostQuantum: savedHost.requirePostQuantum,
       privateKey: key.privateKey,
       passphrase: key.passphrase,
       jumpHost: base.jumpHost,

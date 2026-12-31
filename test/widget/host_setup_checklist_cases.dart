@@ -170,6 +170,7 @@ Host _host({int? keyId, String? password = 'secret'}) => Host(
   agentHandoff: false,
   agentOrchestrator: false,
   connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 /// Registers tests from host_setup_checklist_test.dart.

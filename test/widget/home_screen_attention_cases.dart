@@ -150,6 +150,7 @@ Host _host(int id, String label) => Host(
   agentHandoff: false,
   agentOrchestrator: false,
   connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 MonkeyMuxAcpBridgeMetadata _bridge({required int pending}) =>

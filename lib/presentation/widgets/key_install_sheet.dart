@@ -153,7 +153,8 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     if (host.jumpHostId != null || session.config.jumpHost != null) {
       return null;
     }
-    return session.config.username == host.username &&
+    return session.config.requirePostQuantum == host.requirePostQuantum &&
+        session.config.username == host.username &&
         session.config.hostname.toLowerCase() == host.hostname.toLowerCase() &&
         session.config.port == host.port;
   }
@@ -171,6 +172,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         host.hostname.toLowerCase(),
         host.port,
         host.jumpHostId,
+        host.requirePostQuantum,
       ),
     ];
     if (host.jumpHostId != null && allHosts != null) {
@@ -192,6 +194,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
           jump.hostname.toLowerCase(),
           jump.port,
           jump.jumpHostId,
+          jump.requirePostQuantum,
         ));
         jumpId = jump.jumpHostId;
       }

@@ -160,8 +160,26 @@ bool _verifyRsa(
 /// Registers tests from ssh_agent_forwarding_test.dart.
 void registerDomainServicesSshAgentForwardingTests() {
   group('ssh_agent_forwarding', () {
+    test(
+      'strict negotiation is identical with and without a forwarded agent',
+      () {
+        for (final handler in [null, _MockAgentHandler()]) {
+          final client = createSshClient(
+            _IdleSocket(),
+            username: 'demo',
+            requirePostQuantum: true,
+            agentHandler: handler,
+          );
+          addTearDown(client.close);
+          expect(client.algorithms.kex, [SSHKexType.mlkem768x25519]);
+          expect(client.algorithms.hostkey, [SSHHostkeyType.mlDsa44Ed25519]);
+          expect(client.preferredAuthMethods, [SSHAuthMethod.publicKey]);
+        }
+      },
+    );
+
     test('sends keepalives half as often while the app is off screen', () {
-      final client = createAgentForwardingSshClient(
+      final client = createSshClient(
         _IdleSocket(),
         username: 'demo',
         agentHandler: _MockAgentHandler(),
