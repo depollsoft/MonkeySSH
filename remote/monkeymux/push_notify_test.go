@@ -1147,7 +1147,7 @@ func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
 	}
 
 	poll := func() (bool, string) {
-		return h.notifier.observeBridge(bridgeID, acpBridgeInfo{StartedAt: 1, CompletedTurns: signals.completedTurns, CompletedSessionSince: signals.completedSessionSince, CompletedSessionRef: signals.completedSessionRef})
+		return h.notifier.observeBridge(bridgeID, acpBridgeInfo{StartedAt: 1, CompletedTurns: signals.completedTurns, CompletedSessionSince: signals.completedSessionSince, CompletedSessionRef: signals.completedSessionRef}, h.clock.Now())
 	}
 	poll()
 	signals.observeProviderResponseLocked("2", nil)

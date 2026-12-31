@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.389"
+	monkeyMuxVersion                  = "0.1.407"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -7204,12 +7204,17 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	after := window.broadcastIdentityLocked()
 	// A native agent window's turns and requests are pushed from its bridge.
 	var statusPushes []string
+	var statusAt time.Time
 	if !validAcpBridgeID(window.nativeAcpBridgeID) {
 		statusPushes = programStatusPushKinds(
 			before.programStatus,
 			window.programStatusSteps,
 			after.programStatus,
 		)
+		if len(statusPushes) > 0 {
+			// Before the lock is released and another window can be shown.
+			statusAt = s.pushNotifier().now()
+		}
 	}
 	sinceBroadcast := now.Sub(window.lastBroadcast)
 	switch {
@@ -7359,7 +7364,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		s.notePushAlert(windowID, pushAlert)
 	}
 	for _, kind := range statusPushes {
-		s.notePushProgramStatus(windowID, kind)
+		s.notePushProgramStatus(windowID, kind, statusAt)
 	}
 
 	if shouldWrite {
@@ -9703,11 +9708,10 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		return
 	}
 	delete(s.attachClients, client.conn)
-	var detachedAt time.Time
-	var view pushServerView
 	if client.id != "" && s.pushNotifier().store.mayHaveDevices() && s.attachClientByIDLocked(client.id) == nil {
-		detachedAt = s.pushNotifier().now()
-		view = pushServerView{activeID: s.activeID, visits: s.pushWindowVisitsLocked()}
+		// Under s.mu, so that no pushView sees the device gone before this.
+		view := pushServerView{activeID: s.activeID, visits: s.pushWindowVisitsLocked()}
+		s.pushNotifier().rememberDetachedVisits(client.id, view, s.pushNotifier().now())
 	}
 	s.forgetClientVisibilityLocked(client.id)
 	s.refreshWindowVisibilityLocked()
@@ -9749,9 +9753,6 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		width != s.publishedWidth ||
 			height != s.publishedHeight
 	s.mu.Unlock()
-	if !detachedAt.IsZero() {
-		s.pushNotifier().rememberDetachedVisits(client.id, view, detachedAt)
-	}
 	client.close()
 	if sizeChanged {
 		s.resizeWithRedraw(width, height, false, false, "")
@@ -12225,6 +12226,9 @@ func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *
 		replacement := s.replacementWindowForClosedLocked(window)
 		if replacement != nil {
 			s.activeID = replacement.id
+			// Closing a window chooses the next one. After a program that
+			// ended by itself (markWindowClosed), nobody need be there.
+			replacement.pushVisit.selected = s.pushNotifier().now()
 			s.pendingFocusRefreshConn = nil
 			s.clearVisibleTerminalAlertsLocked(replacement)
 			s.pendingResizeWidth = 0
