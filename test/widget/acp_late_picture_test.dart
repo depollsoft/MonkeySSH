@@ -193,6 +193,84 @@ void main() {
     expect(other.isShown, isFalse);
   });
 
+  testWidgets('one tall tool result only requests pictures near the viewport', (
+    tester,
+  ) async {
+    final pictures = List.generate(12, (_) => _picture());
+    final scroll = ScrollController();
+    addTearDown(scroll.dispose);
+    final result = SizedBox(
+      width: 320,
+      height: 240,
+      child: SingleChildScrollView(
+        controller: scroll,
+        child: Column(
+          children: [
+            for (final picture in pictures)
+              AcpInlineImage(image: image(picture)),
+          ],
+        ),
+      ),
+    );
+    await tester.pumpWidget(wrap(result));
+    expect(inline, findsNWidgets(pictures.length));
+    expect(pictures.first.isShown, isTrue);
+    expect(pictures.last.isShown, isFalse);
+    expect(pictures.where((it) => it.isShown).length, lessThanOrEqualTo(3));
+
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    expect(pictures.first.isShown, isFalse);
+    expect(pictures.last.isShown, isTrue);
+    expect(pictures.where((it) => it.isShown).length, lessThanOrEqualTo(3));
+
+    await tester.pumpWidget(wrap(result, onScreen: false));
+    expect(pictures.any((it) => it.isShown), isFalse);
+    scroll.jumpTo(0);
+    await tester.pump();
+    expect(pictures.any((it) => it.isShown), isFalse);
+
+    await tester.pumpWidget(wrap(result));
+    expect(pictures.first.isShown, isTrue);
+    expect(pictures.last.isShown, isFalse);
+  });
+
+  testWidgets('a picture moves into view as the content above it shrinks', (
+    tester,
+  ) async {
+    final picture = _picture();
+    final height = ValueNotifier<double>(1000);
+    addTearDown(height.dispose);
+    await tester.pumpWidget(
+      wrap(
+        SizedBox(
+          width: 320,
+          height: 240,
+          child: SingleChildScrollView(
+            child: Column(
+              children: [
+                ValueListenableBuilder(
+                  valueListenable: height,
+                  builder: (_, value, _) => SizedBox(height: value),
+                ),
+                AcpInlineImage(image: image(picture)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    // Let the placeholder settle before changing only its sibling.
+    await tester.pump();
+    expect(picture.isShown, isFalse);
+    height.value = 0;
+    await tester.pump();
+    expect(picture.isShown, isTrue);
+    height.value = 1000;
+    await tester.pump();
+    expect(picture.isShown, isFalse);
+  });
+
   testWidgets('a chat wants the pictures near its view', (tester) async {
     final pictures = [_picture(), _picture()];
     final scroll = ScrollController();

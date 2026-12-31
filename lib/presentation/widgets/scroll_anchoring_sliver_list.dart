@@ -93,14 +93,39 @@ class ScrollAnchoringSliverList extends SliverList {
 /// out like its child.
 class ScrollAnchoredBox extends SingleChildRenderObjectWidget {
   /// Creates a box that reports its content-driven size changes.
-  const ScrollAnchoredBox({super.key, super.child});
+  const ScrollAnchoredBox({super.key, this.onPaintOffsetChanged, super.child});
+
+  /// Called during paint when the box moves in its layer, for instance when
+  /// another child of the same row changes height without a scroll.
+  final VoidCallback? onPaintOffsetChanged;
 
   @override
   RenderProxyBox createRenderObject(BuildContext context) =>
-      _RenderScrollAnchoredBox();
+      _RenderScrollAnchoredBox()..onPaintOffsetChanged = onPaintOffsetChanged;
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant RenderProxyBox renderObject,
+  ) {
+    (renderObject as _RenderScrollAnchoredBox).onPaintOffsetChanged =
+        onPaintOffsetChanged;
+  }
 }
 
 class _RenderScrollAnchoredBox extends RenderProxyBox {
+  VoidCallback? onPaintOffsetChanged;
+  Offset? _lastPaintOffset;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (onPaintOffsetChanged != null && offset != _lastPaintOffset) {
+      _lastPaintOffset = offset;
+      onPaintOffsetChanged!();
+    }
+    super.paint(context, offset);
+  }
+
   BoxConstraints? _laidOutConstraints;
   Size? _laidOutSize;
 

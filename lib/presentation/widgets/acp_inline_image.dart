@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show compute, visibleForTesting;
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -349,7 +350,8 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
   /// Whether [_latePicture] knows that it is on screen here.
   var _shows = false;
-  var _onScreen = false;
+  ScrollPosition? _pictureScroll;
+  var _visibilityPending = false;
 
   AcpImageContent get _image => _arrived ?? widget.image;
 
@@ -379,14 +381,6 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    // Off behind another screen, and in a tab that is not open.
-    _onScreen = TickerMode.valuesOf(context).enabled;
-    _showLatePicture(shows: _onScreen);
-  }
-
-  @override
   void dispose() {
     _listenTo(null);
     super.dispose();
@@ -394,10 +388,56 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
   void _listenTo(AcpLatePicture? picture) {
     if (identical(picture, _latePicture)) return;
+    _pictureScroll?.removeListener(_checkPictureVisibility);
+    _pictureScroll = null;
     _showLatePicture(shows: false);
     _latePicture?.changes.removeListener(_onLatePicture);
     _latePicture = picture?..changes.addListener(_onLatePicture);
-    _showLatePicture(shows: _onScreen);
+  }
+
+  void _watchPictureVisibility() {
+    final active =
+        _latePicture?.isMissing == true && TickerMode.valuesOf(context).enabled;
+    final scroll = active ? Scrollable.maybeOf(context)?.position : null;
+    if (scroll != _pictureScroll) {
+      _pictureScroll?.removeListener(_checkPictureVisibility);
+      _pictureScroll = scroll?..addListener(_checkPictureVisibility);
+    }
+    if (scroll == null) {
+      _showLatePicture(shows: active);
+    } else {
+      _checkPictureVisibility();
+    }
+  }
+
+  // A single tool row can contain many pictures. Check each missing picture
+  // after layout, including the same small margin that the chat list caches.
+  // Scrolling never has to rebuild the image to change which ones are wanted.
+  void _checkPictureVisibility() {
+    if (_visibilityPending) return;
+    _visibilityPending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _visibilityPending = false;
+      if (!mounted || _pictureScroll == null) return;
+      final box = context.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) {
+        _showLatePicture(shows: false);
+        return;
+      }
+      final viewport = RenderAbstractViewport.maybeOf(box);
+      _showLatePicture(
+        shows:
+            viewport == null ||
+            viewport.paintBounds
+                .inflate(RenderAbstractViewport.defaultCacheExtent)
+                .overlaps(
+                  MatrixUtils.transformRect(
+                    box.getTransformTo(viewport),
+                    box.paintBounds,
+                  ),
+                ),
+      );
+    });
   }
 
   void _showLatePicture({required bool shows}) {
@@ -778,6 +818,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
   @override
   Widget build(BuildContext context) {
+    if (_latePicture != null) _watchPictureVisibility();
     if (_state != _ImageState.ready) {
       if (widget.placeholder case final placeholder?) return placeholder;
     }
@@ -854,6 +895,9 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
     final onTap = widget.onTap;
     return ScrollAnchoredBox(
+      onPaintOffsetChanged: _pictureScroll == null
+          ? null
+          : _checkPictureVisibility,
       child: Semantics(
         label: _label,
         image: true,

@@ -57,11 +57,15 @@ class _Chat {
   AcpTimeline timeline = const AcpTimeline.empty();
   int loads = 0;
   final settled = Completer<void>()..complete();
+  Future<void>? applied;
 
   late final loader = AcpLatePictureLoader(
     request: _answer,
     available: () => connected,
-    settled: () => settled.future,
+    settled: ({required forReuse}) async {
+      await settled.future;
+      if (forReuse) await applied;
+    },
     timeline: () => timeline,
     onLoaded: () => loads++,
     diagnostics: const NoopDiagnosticsLogger(),
@@ -267,6 +271,28 @@ void main() {
     expect(chat.asked[asked].offset, kept);
   });
 
+  test('a retry waits for an outstanding piece to finish', () async {
+    final data = _data(1, 100 * 1024);
+    final image = chat.add(data);
+    final hold = Completer<void>();
+    chat
+      ..timeline = _timeline([image])
+      ..held = hold.future
+      ..fails = 1;
+    show(image);
+    chat.loader.look();
+    try {
+      await _until(() => chat.asked.length >= 2);
+      await _pause();
+      expect(chat.asked, hasLength(2));
+    } finally {
+      hold.complete();
+    }
+    await _until(() => image.data.isNotEmpty);
+    expect(image.data, data);
+    expect(chat.mostUnderWay, lessThanOrEqualTo(2));
+  });
+
   test('asks again for a piece that did not come', () async {
     final data = _data(1, 300 * 1024);
     final image = chat.add(data);
@@ -406,6 +432,40 @@ void main() {
     expect(chat.order, [_hash(fresh)]);
   });
 
+  test('an earlier page restores a picture for the next save', () async {
+    final data = _data(1, 60 * 1024);
+    final image = chat.add(data);
+    chat.timeline = _timeline([image]);
+    final page = _timeline([_here(data)]);
+    chat.loader.addPage(page);
+    await _until(() => image.data.isNotEmpty);
+    await _pause();
+    expect(image.data, data);
+    expect(chat.asked, isEmpty);
+    expect(chat.loads, 1);
+    expect(page.entries, hasLength(1));
+  });
+
+  test(
+    'waits for replay to be applied before releasing held pictures',
+    () async {
+      final data = _data(1, 60 * 1024);
+      final applied = Completer<void>();
+      chat.applied = applied.future;
+      chat.loader
+        ..keepPicturesOf(_timeline([_here(data)]))
+        ..attached();
+      await _pause();
+      final image = chat.add(data);
+      chat.timeline = _timeline([image]);
+      show(image);
+      applied.complete();
+      await _until(() => chat.loads == 1);
+      expect(image.data, data);
+      expect(chat.asked, isEmpty);
+    },
+  );
+
   test('gets the pictures of earlier pages too', () async {
     final data = _data(1, 60 * 1024);
     final image = chat.add(data);
@@ -427,7 +487,7 @@ void main() {
         throw StateError('no');
       },
       available: () => true,
-      settled: () => settled.future,
+      settled: ({required forReuse}) => settled.future,
       timeline: () => _timeline([image]),
       onLoaded: () {},
       diagnostics: const NoopDiagnosticsLogger(),
@@ -494,7 +554,7 @@ void main() {
             );
           },
           available: () => true,
-          settled: () async {},
+          settled: ({required forReuse}) async {},
           timeline: () => _timeline(images),
           onLoaded: () {},
           diagnostics: const NoopDiagnosticsLogger(),

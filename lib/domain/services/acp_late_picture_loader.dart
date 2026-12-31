@@ -45,11 +45,12 @@ class AcpLatePictureLoader {
   /// Creates a loader for the chat that [timeline] returns.
   ///
   /// It asks with [request] while [available], once [settled] completes, and
-  /// calls [onLoaded] when it has got what it could.
+  /// calls [onLoaded] when it has got what it could. For reuse, [settled]
+  /// must wait for replayed messages to reach the timeline as well.
   AcpLatePictureLoader({
     required Future<String> Function(AcpJsonMap request) request,
     required bool Function() available,
-    required Future<void> Function() settled,
+    required Future<void> Function({required bool forReuse}) settled,
     required AcpTimeline Function() timeline,
     required void Function() onLoaded,
     DiagnosticsLogger? diagnostics,
@@ -66,7 +67,7 @@ class AcpLatePictureLoader {
 
   final Future<String> Function(AcpJsonMap request) _request;
   final bool Function() _available;
-  final Future<void> Function() _settled;
+  final Future<void> Function({required bool forReuse}) _settled;
   final AcpTimeline Function() _timeline;
   final void Function() _onLoaded;
   final DiagnosticsLogger _diagnostics;
@@ -138,9 +139,8 @@ class AcpLatePictureLoader {
 
   /// Gets the pictures of [page] too, for as long as somebody has it.
   void addPage(AcpTimeline page) {
-    if (!acpTimelinePictures(page).any((image) => image.latePicture != null)) {
-      return;
-    }
+    // Even a page with only inline pictures can fill a saved placeholder.
+    if (acpTimelinePictures(page).isEmpty) return;
     _pages
       ..removeWhere((page) => page.target == null)
       ..add(WeakReference(page));
@@ -214,10 +214,12 @@ class AcpLatePictureLoader {
       while (_again && !_disposed) {
         _again = false;
         _announce();
-        await _settled();
+        final held = _held;
+        await _settled(forReuse: held.isNotEmpty);
         if (_disposed) return;
-        await _reuse();
-        if (_attached) {
+        if (!identical(held, _held)) continue;
+        loaded += await _reuse();
+        if (_attached && identical(held, _held)) {
           _attached = false;
           _held = const [];
         }
@@ -257,26 +259,33 @@ class AcpLatePictureLoader {
 
   /// Takes pictures that this device has already, in another copy of the
   /// message.
-  Future<void> _reuse() async {
-    final missing = [
-      for (final image in _pictures)
-        if (image.latePicture case final picture? when picture.isMissing)
-          picture,
-    ];
-    if (missing.isEmpty) return;
+  Future<int> _reuse() async {
+    final missing = <int, Map<String, Set<AcpLatePicture>>>{};
+    for (final image in _pictures) {
+      final picture = image.latePicture;
+      if (picture == null || !picture.isMissing) continue;
+      final byHash = missing[picture.size] ??= {};
+      (byHash[picture.hash] ??= {}).add(picture);
+    }
+    if (missing.isEmpty) return 0;
+    var reused = 0;
     for (final image in [..._held, ..._pictures]) {
       final data = image.data;
-      if (!missing.any(
-        (picture) => picture.isMissing && picture.size == data.length,
-      )) {
-        continue;
-      }
+      final byHash = missing[data.length];
+      if (byHash == null) continue;
       final hash = await image.pictureHash();
-      if (_disposed) return;
-      for (final picture in missing) {
-        if (picture.isMissing && picture.hash == hash) picture.complete(data);
+      if (_disposed) break;
+      final matches = byHash.remove(hash);
+      if (matches == null) continue;
+      for (final picture in matches) {
+        if (!picture.isMissing) continue;
+        picture.complete(data);
+        reused++;
       }
+      if (byHash.isEmpty) missing.remove(data.length);
+      if (missing.isEmpty) break;
     }
+    return reused;
   }
 
   /// Gets what is wanted, and returns how many pictures that were.
@@ -307,11 +316,14 @@ class AcpLatePictureLoader {
       final (:picture, :offset, :answer) = onTheWay.removeFirst();
       final piece = await answer;
       if (piece == null) {
-        // What comes after it is asked for again too.
-        onTheWay.clear();
-        asked.clear();
+        // A later piece of this picture cannot be appended across the gap.
+        // Drain it before retrying, keeping any other picture in the queue.
+        asked.remove(picture);
         _failures++;
         await _rest();
+        if (onTheWay.isNotEmpty && onTheWay.first.picture == picture) {
+          await onTheWay.removeFirst().answer;
+        }
         continue;
       }
       _failures = 0;

@@ -885,6 +885,32 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
         expect(asked, isEmpty);
       });
 
+      test('keeps a cached picture past the first batch of replay', () async {
+        sendsPicture();
+        host.pictures = answer;
+        await open();
+        show();
+        await until(() => image().data.isNotEmpty);
+        await restart();
+        await manager.loadSavedChats(1);
+        expect(showSaved()?.key, key);
+        host.pictures = answer;
+        asked.clear();
+        bridge
+          ..startedAt = DateTime(2026, 12, 25)
+          ..output.clear();
+        // Replay yields several times before this tool result arrives.
+        for (var i = 0; i < 600; i++) {
+          bridge.says('Earlier message $i', id: 'earlier-$i');
+        }
+        sendsPicture();
+        await open();
+        expect(host.attachments.last.resumedFrom, 0);
+        await until(() => image().data.isNotEmpty);
+        expect(image().data, data);
+        expect(asked, isEmpty);
+      });
+
       test('nothing is asked for in a chat that is not on screen', () async {
         sendsPicture();
         host.pictures = answer;

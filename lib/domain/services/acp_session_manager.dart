@@ -13322,7 +13322,8 @@ class _SessionController {
   late final _latePictures = AcpLatePictureLoader(
     request: requestHistory,
     available: () => pagesHistory && attachment.sendsLatePictures,
-    settled: () => attachment.waitForReplay(),
+    settled: ({required forReuse}) =>
+        forReuse ? _takeInReplay(null) : attachment.waitForReplay(),
     timeline: () => _timelineBuilder.snapshot(),
     // The copy saved meanwhile lacks them.
     onLoaded: () {
