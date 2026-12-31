@@ -234,26 +234,19 @@ ProjectOverview filterProjects(
   final listed = {for (final host in overview.hosts) host.id};
   bool matchesConnection(ProjectConnection connection) {
     final host = hostById[connection.hostId];
-    if (connection.project != null &&
-        matchesWindow != null &&
-        matchesWindow(unassignedEntry(connection, host))) {
-      return true;
+    if (host != null && hostMatchesQuery(host, query)) {
+      return !listed.contains(host.id);
     }
-    return host != null &&
-        !listed.contains(host.id) &&
-        hostMatchesQuery(host, query);
+    return connection.project != null &&
+        matchesWindow != null &&
+        matchesWindow(unassignedEntry(connection, host));
   }
 
-  final connections = overview.connections.where(matchesConnection).toList();
-  final shown = {for (final connection in connections) connection.hostId};
   return (
     pinned: filter(overview.pinned),
     open: filter(overview.open),
     saved: filter(overview.saved),
-    hosts: [
-      for (final host in overview.hosts)
-        if (!shown.contains(host.id) && hostMatchesQuery(host, query)) host,
-    ],
-    connections: connections,
+    hosts: [...overview.hosts.where((host) => hostMatchesQuery(host, query))],
+    connections: [...overview.connections.where(matchesConnection)],
   );
 }

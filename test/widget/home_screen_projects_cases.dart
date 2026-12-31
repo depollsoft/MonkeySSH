@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/host_project.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
@@ -29,6 +30,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
 import 'package:monkeyssh/presentation/models/project_groups.dart';
+import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
 import 'package:monkeyssh/presentation/screens/home_screen.dart';
@@ -197,6 +199,7 @@ Widget projectsHome({
   void Function(String workspace)? onCloseWindow,
   Future<void>? closeAnswer,
   String? Function()? serverId,
+  ConnectionBridgeLister? listBridges,
   Duration? listDelay,
 }) {
   final mux = MockMonkeyMuxService();
@@ -332,6 +335,8 @@ Widget projectsHome({
       monkeyMuxServiceProvider.overrideWithValue(mux),
       tmuxServiceProvider.overrideWithValue(tmux),
       acpSessionManagerProvider.overrideWithValue(manager),
+      if (listBridges != null)
+        connectionBridgeListerProvider.overrideWithValue(listBridges),
     ],
     child: MaterialApp.router(
       debugShowCheckedModeBanner: false,
@@ -570,6 +575,7 @@ void registerHomeProjectsCases() {
       void Function(String workspace)? onCloseWindow,
       Future<void>? closeAnswer,
       String? Function()? serverId,
+      ConnectionBridgeLister? listBridges,
       Duration? listDelay,
       bool byProject = true,
       List<String> pinned = const [],
@@ -619,6 +625,7 @@ void registerHomeProjectsCases() {
           onCloseWindow: onCloseWindow,
           closeAnswer: closeAnswer,
           serverId: serverId,
+          listBridges: listBridges,
           listDelay: listDelay,
         ),
       );
@@ -1643,6 +1650,61 @@ void registerHomeProjectsCases() {
       },
     );
 
+    testWidgets('window search waits for confirmation of remembered IDs', (
+      tester,
+    ) async {
+      const delay = Duration(seconds: 5);
+      final windows = [_window(0, 'Previous title')];
+      await pump(
+        tester,
+        listDelay: delay,
+        live: [LiveProject(1, 'app', windows)],
+      );
+      await tester.pump(delay);
+      await tester.pumpAndSettle();
+      expect(find.text('Previous title'), findsOneWidget);
+      await tester.tap(find.widgetWithText(InkWell, 'app'));
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Search projects'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'title');
+      await tester.pump();
+      expect(find.text('Previous title'), findsNothing);
+      windows[0] = _window(0, 'Replacement title');
+      await tester.pump(delay);
+      await tester.pumpAndSettle();
+      expect(find.text('Previous title'), findsNothing);
+      expect(find.text('Replacement title'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('window search lists a default tmux workspace once per login', (
+      tester,
+    ) async {
+      LiveProject login(String user) => LiveProject(
+        1,
+        'studio',
+        [_window(0, 'Studio logs')],
+        username: user,
+        assigned: RemoteMuxBackend.tmux,
+        attached: RemoteMuxBackend.tmux,
+      );
+      await pump(tester, live: [login('old'), login('dev'), login('dev')]);
+      await tester.tap(findTooltip('Search projects'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'logs');
+      await tester.pumpAndSettle();
+      expect(find.text('Studio logs'), findsNWidgets(2));
+      expect(find.text('Connection #1'), findsOneWidget);
+      expect(find.text('Connection #2'), findsNothing);
+      expect(find.text('Connection #3'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), 'studio');
+      await tester.pumpAndSettle();
+      expect(find.text('Connection #2'), findsOneWidget);
+      expect(find.text('Studio logs'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('window search includes default workspaces under no project', (
       tester,
     ) async {
@@ -1679,10 +1741,13 @@ void registerHomeProjectsCases() {
       tester,
     ) async {
       await pump(tester, collapsed: ['app']);
-      final mux = ProviderScope.containerOf(
+      final container = ProviderScope.containerOf(
         tester.element(find.byType(HomeScreen)),
         listen: false,
-      ).read(monkeyMuxServiceProvider);
+      );
+      final mux = container.read(monkeyMuxServiceProvider);
+      final viewers = container.read(windowTitleViewersProvider);
+      expect(viewers.contains(1), isFalse);
       final changes = StreamController<TmuxWindowChangeEvent>();
       addTearDown(changes.close);
       when(() => mux.watchWindowChanges(any(), 'app'))
@@ -1693,15 +1758,22 @@ void registerHomeProjectsCases() {
       await tester.pumpAndSettle();
       expect(find.text('No matching projects'), findsOneWidget);
 
-      changes.add(TmuxWindowListEvent([_window(0, 'Deployment logs')]));
+      expect(viewers.contains(1), isTrue);
+      final shell = _window(0, 'shell');
+      changes.add(TmuxWindowListEvent([shell, _window(1, 'Deployment logs')]));
       await tester.pumpAndSettle();
       expect(find.text('Deployment logs'), findsOneWidget);
-      changes.add(TmuxWindowListEvent([_window(0, 'shell')]));
+      await tester.tap(findTooltip('Close window “Deployment logs”'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
+      await tester.pumpAndSettle();
+      changes.add(TmuxWindowListEvent([shell]));
       await tester.pumpAndSettle();
       expect(find.text('No matching projects'), findsOneWidget);
       await tester.tap(findTooltip('Close search'));
       await tester.pumpAndSettle();
       expect(changes.hasListener, isFalse);
+      expect(viewers.contains(1), isFalse);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -1749,6 +1821,32 @@ void registerHomeProjectsCases() {
             ),
             title: 'Prepare release',
           ),
+          fakeAcpSession(
+            key: AcpSessionKey.of(
+              hostId: 1,
+              providerId: 'builtin:claude-code',
+              bridgeId: 'bridge',
+              acpSessionId: 'fork',
+            ),
+            title: 'Other fork',
+          ),
+        ],
+        listBridges: (_) async => [
+          MonkeyMuxAcpBridgeMetadata(
+            id: 'bridge',
+            providerId: 'builtin:claude-code',
+            sessionId: 'main',
+            sessionTitle: 'Server title',
+            provider: 'Claude Code',
+            commandHash: 'hash',
+            state: MonkeyMuxAcpProviderState.running,
+            clientCount: 0,
+            pendingRequestCount: 0,
+            inFlightTurnCount: 0,
+            lastActivity: DateTime(2026),
+            startedAt: DateTime(2026),
+            nextSequence: 1,
+          ),
         ],
       );
       await tester.tap(findTooltip('Search projects'));
@@ -1758,6 +1856,10 @@ void registerHomeProjectsCases() {
       expect(find.text('Prepare release'), findsOneWidget);
       expect(find.text('worker'), findsOneWidget);
       expect(find.text('docs'), findsNothing);
+      await tester.enterText(find.byType(TextField), 'server title');
+      await tester.pumpAndSettle();
+      expect(find.text('Prepare release'), findsOneWidget);
+      expect(find.text('Other fork'), findsNothing);
       await tester.enterText(find.byType(TextField), 'work');
       await tester.pumpAndSettle();
       expect(find.text('worker'), findsOneWidget);

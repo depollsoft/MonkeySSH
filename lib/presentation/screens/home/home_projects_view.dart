@@ -78,26 +78,49 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
     // Each connection belongs to one entry. Its first ID also identifies
     // the entry when it is reconstructed for a default workspace.
     final hits = <int, _ProjectRows>{};
+    final searched = <int>{};
+    final defaultOwners =
+        <(int, String, RemoteMuxBackend, String, String?), int>{};
     var loading = false;
     bool matchesWindow(ProjectHostEntry entry) {
       if (entry.connectionIds.isEmpty) return false;
-      if (entry.project.name.isEmpty &&
-          ref
-              .watch(secondaryMuxAttachmentsProvider)
-              .contains(entry.connectionIds.single)) {
-        return false;
-      }
       final rows = _projectRows(ref, entry);
       final lists = <_ProjectWindowList>[];
       for (final list in rows.lists) {
+        final id = list.session.connectionId;
+        if (list.backend == RemoteMuxBackend.monkeyMux) searched.add(id);
         // Only a change in membership needs to rebuild the projects list.
         final found = ref.watch(
-          _searchableWindows(list).select(
-            (entries) => entries?.any((entry) => _windowMatches(entry, query)),
-          ),
+          _searchableWindows(list).select((snapshot) {
+            if (snapshot == null) return null;
+            return (
+              matches: snapshot.entries.any(
+                (entry) => _windowMatches(entry, query),
+              ),
+              serverId: snapshot.serverId,
+            );
+          }),
         );
-        if (found == null) loading = true;
-        if (found == true) lists.add(list);
+        if (found == null) {
+          loading = true;
+          continue;
+        }
+        if (!found.matches) continue;
+        lists.add(list);
+        // Default workspaces have one row per connection. Among the lists
+        // that actually supply a match, show the newest attachment once.
+        if (entry.project.name.isEmpty) {
+          defaultOwners[(
+                entry.hostId,
+                list.endpoint,
+                list.backend,
+                list.workspace,
+                list.backend == RemoteMuxBackend.monkeyMux
+                    ? found.serverId
+                    : list.extraFlags,
+              )] =
+              id;
+        }
       }
       final shells = [
         for (final id in rows.shells)
@@ -114,15 +137,21 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
       hosts: hosts,
       matchesWindow: matchesWindow,
     );
+    final owners = defaultOwners.values.toSet();
     final hostById = {for (final host in hosts) host.id: host};
     final hasPinned = visible.pinned.isNotEmpty;
     final hasProjects =
         hasPinned || visible.open.isNotEmpty || visible.saved.isNotEmpty;
     final hasOthers =
         visible.hosts.isNotEmpty || visible.connections.isNotEmpty;
+    Widget results(Widget child) =>
+        _SearchTitleViewer(connectionIds: searched, child: child);
     if (query.isNotEmpty && !hasProjects && !hasOthers) {
-      if (loading) return const BrandListSkeleton();
-      return const LibraryNoResults('projects');
+      return results(
+        loading
+            ? const BrandListSkeleton()
+            : const LibraryNoResults('projects'),
+      );
     }
 
     _ProjectHeader headerOf(ProjectGroup group) => _ProjectHeader(
@@ -163,7 +192,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
         const _ProjectDivider(),
       ],
     );
-    return CustomScrollView(
+    final scrollView = CustomScrollView(
       // Keeps its place when home changes layout or tab and builds it anew.
       key: PageStorageKey(
         query.isEmpty ? 'home-projects' : 'filtered-projects',
@@ -196,15 +225,17 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
           SliverList.list(
             children: [
               for (final connection in visible.connections)
-                _ProjectHostSection(
-                  key: ValueKey('project-connection-${connection.id}'),
-                  entry: unassignedEntry(
-                    connection,
-                    hostById[connection.hostId],
+                if (!hits.containsKey(connection.id) ||
+                    owners.contains(connection.id))
+                  _ProjectHostSection(
+                    key: ValueKey('project-connection-${connection.id}'),
+                    entry: unassignedEntry(
+                      connection,
+                      hostById[connection.hostId],
+                    ),
+                    hits: hits[connection.id],
+                    query: query,
                   ),
-                  hits: hits[connection.id],
-                  query: query,
-                ),
               for (final host in visible.hosts)
                 _HostRow(
                   key: ValueKey('project-host-${host.id}'),
@@ -228,7 +259,19 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
         ),
       ],
     );
+    return results(scrollView);
   }
+}
+
+// A rename can make a window match even when no result row exists yet.
+class _SearchTitleViewer extends ConnectionViewer {
+  const _SearchTitleViewer({required this.connectionIds, required super.child});
+
+  @override
+  final Set<int> connectionIds;
+
+  @override
+  Provider<ConnectionViewers> get viewers => windowTitleViewersProvider;
 }
 
 class _ProjectsHeading extends StatelessWidget {
@@ -455,6 +498,7 @@ int? _leadConnection(Iterable<int> ids, Map<int, SshConnectionState> states) =>
 
 typedef _ProjectWindowList = ({
   SshSession session,
+  String endpoint,
   RemoteMuxBackend backend,
   String workspace,
   String? extraFlags,
@@ -499,6 +543,7 @@ _ProjectRows _projectRows(WidgetRef ref, ProjectHostEntry entry) {
       if (session == null) continue;
       lists[(live.endpoint, backend)] = (
         session: session,
+        endpoint: live.endpoint,
         backend:
             backend ??
             RemoteMuxBackendPresentation.fromStorageValue(
@@ -521,7 +566,7 @@ _ProjectRows _projectRows(WidgetRef ref, ProjectHostEntry entry) {
 // single subscription for the two readers, independent of the search text.
 final _projectWindows = Provider.autoDispose
     .family<MuxBadgeController, _ProjectWindowList>((ref, list) {
-      final (:session, :backend, :workspace, :extraFlags) = list;
+      final (:session, :backend, :workspace, :extraFlags, endpoint: _) = list;
       final controller = _createHomeBadge(
         sessions: ref.watch(activeSessionsProvider.notifier),
         tmux: ref.watch(tmuxServiceProvider),
@@ -544,14 +589,24 @@ final _projectWindows = Provider.autoDispose
       return controller;
     });
 
+typedef _SearchableWindows = ({
+  String? serverId,
+  List<ConnectionWindowEntry> entries,
+});
+
 /// Bind native chats to the same windows as the rows before matching titles.
 final _searchableWindows = Provider.autoDispose
-    .family<List<ConnectionWindowEntry>?, _ProjectWindowList>((ref, list) {
+    .family<_SearchableWindows?, _ProjectWindowList>((ref, list) {
       final controller = ref.watch(_projectWindows(list))
         ..addListener(ref.invalidateSelf);
       ref.onDispose(() => controller.removeListener(ref.invalidateSelf));
       final windows = controller.windows;
-      if (windows == null) return controller.queried ? const [] : null;
+      // A recreated workspace can reuse a remembered window's ID.
+      if (windows == null || controller.isRestored) {
+        return controller.queried && !controller.loadingWindows
+            ? (serverId: null, entries: const <ConnectionWindowEntry>[])
+            : null;
+      }
       final session = list.session;
       final native =
           controller.muxBackend == RemoteMuxBackend.monkeyMux &&
@@ -563,7 +618,7 @@ final _searchableWindows = Provider.autoDispose
               ),
             )
           : null;
-      return buildConnectionWindowEntries(
+      final entries = buildConnectionWindowEntries(
         windows: windows,
         sessions: native
             ? acpSessionsInWorkspace(
@@ -580,17 +635,24 @@ final _searchableWindows = Provider.autoDispose
             : const {},
         selectedChat: selectedChat,
       );
+      return (serverId: controller.serverId, entries: entries);
     });
 
 bool _windowMatches(ConnectionWindowEntry entry, String query) {
   final window = entry.window;
+  // A bridge reports one session title even when it hosts several forks.
+  final sessionId =
+      entry.session?.key.acpSessionId ?? window?.nativeAcpSessionId;
   return [
     ?window?.name,
     ?window?.paneTitle,
     ?window?.listTitle,
     ?entry.session?.title,
     ?entry.session?.providerLabel,
-    ?entry.bridge?.sessionTitle,
+    if (sessionId == null ||
+        sessionId.isEmpty ||
+        entry.bridge?.sessionId == sessionId)
+      ?entry.bridge?.sessionTitle,
   ].any((title) => title.toLowerCase().contains(query));
 }
 

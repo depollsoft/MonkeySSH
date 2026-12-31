@@ -4586,7 +4586,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       });
     }
 
-    if (!_badge.queried || _badge.windows == null) {
+    if (!_badge.queried ||
+        _badge.windows == null ||
+        widget.windowQuery != null && _badge.isRestored) {
       return const SizedBox.shrink();
     }
 
@@ -5263,7 +5265,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }();
     _runTmuxPreviewAction(closing.whenComplete(releaseSessionEnd));
 
-    // Optimistically remove from the list.
+    // A project's shared list waits for the server update, which notifies
+    // both the rows and the search that decided whether to show the project.
+    if (widget.windowsOnly) return;
     setState(() {
       _badge.windows = _badge.windows
           ?.where(
