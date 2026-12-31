@@ -4584,7 +4584,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 .where(
                   (session) =>
                       session.key.hostId == targetHostId &&
-                      session.isOpenMuxWindow,
+                      session.isMuxWindowCandidate,
                 )
                 .toList(growable: false);
           }()
@@ -5623,7 +5623,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       inBar: true,
       presentation: presentation,
       connectionStatus:
-          muxTaskBadge(context, window, session, reason: entry.reason) ??
+          muxTaskBadge(
+            context,
+            window,
+            session,
+            reason: entry.reason,
+            bridge: entry.bridge,
+          ) ??
           ConnectionWindowStatusChip(entry: entry),
       canEditLayout: canEdit,
       onTogglePin: canEdit ? () => unawaited(_togglePin(window, owner)) : null,

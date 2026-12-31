@@ -11,15 +11,54 @@ import '../../domain/models/terminal_program_status.dart';
 import '../../domain/models/terminal_progress.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/settings_service.dart';
+import '../providers/connection_attention_provider.dart';
 import 'acp_session_presentation.dart';
 import 'attention_presentation.dart';
 import 'mux_window_status_badge.dart';
+
+/// Share the existing poller only while an on-screen Inbox has native work.
+Map<String, MonkeyMuxAcpBridgeMetadata> watchInboxBridges(
+  BuildContext context,
+  WidgetRef ref,
+  int hostId,
+  List<TmuxWindow> windows,
+  List<AcpSessionState> sessions,
+) {
+  if (!ref.watch(muxInboxViewProvider) ||
+      !attentionSurfaceVisible(context) ||
+      (!windows.any((window) => window.isNativeAcp) &&
+          !sessions.any(
+            (session) => session.isOpenMuxWindow && !session.isLive,
+          ))) {
+    return const {};
+  }
+  return ref.watch(
+    connectionBridgeMetadataProvider.select(
+      (snapshot) => snapshot.forHost(hostId),
+    ),
+  );
+}
+
+AttentionReason? _nativeReason(
+  AcpSessionState? session,
+  MonkeyMuxAcpBridgeMetadata? bridge,
+) => session != null
+    ? acpSessionWaitingReason(session, bridge: bridge)
+    : bridge == null
+    ? null
+    : bridgeWaitingReason(bridge);
 
 bool _needsAttention(
   TmuxWindow? window,
   AcpSessionState? session,
   AttentionReason? reason,
+  MonkeyMuxAcpBridgeMetadata? bridge,
 ) {
+  if (session?.isLive != true &&
+      (bridge?.state == MonkeyMuxAcpProviderState.exited ||
+          bridge?.state == MonkeyMuxAcpProviderState.protocolError)) {
+    return true;
+  }
   // A retained bell or notification can outrank a later progress warning
   // in the badge. Keep that window visible even after a completion report.
   final progress = window?.activityProgress?.state;
@@ -42,8 +81,7 @@ bool _needsAttention(
     return true;
   }
   return session != null &&
-      (acpSessionWaitingReason(session) != null ||
-          session.status == AcpConnectionStatus.failed ||
+      (session.status == AcpConnectionStatus.failed ||
           session.status == AcpConnectionStatus.providerExited ||
           session.error != null);
 }
@@ -72,7 +110,12 @@ class MuxInbox<T> {
     if (!enabled) return true;
     final report = window?.taskStatus;
     if (report == MuxTaskStatus.needsInput ||
-        _needsAttention(window, session, reason)) {
+        _needsAttention(
+          window,
+          session,
+          reason ?? _nativeReason(session, bridge),
+          bridge,
+        )) {
       return true;
     }
     if (report == MuxTaskStatus.settled) {
@@ -104,7 +147,7 @@ class MuxInbox<T> {
   int get foldedCount => _working.length + _settled.length;
 
   /// Builds only the disclosures until their contents are requested.
-  List<Widget> sections(Widget Function(T item) row) {
+  List<Widget> sections(Widget Function(T item) row, {bool slivers = false}) {
     _settled.sort((a, b) => b.time.compareTo(a.time));
     return [
       if (_working.isNotEmpty)
@@ -113,7 +156,8 @@ class MuxInbox<T> {
           label: 'Working',
           icon: Icons.timelapse,
           count: _working.length,
-          rows: () => _working.map(row),
+          sliver: slivers,
+          row: (index) => row(_working[index]),
         ),
       if (_settled.isNotEmpty)
         _InboxSection(
@@ -121,7 +165,8 @@ class MuxInbox<T> {
           label: 'Settled',
           icon: Icons.done_all,
           count: _settled.length,
-          rows: () => _settled.map((entry) => row(entry.item)),
+          sliver: slivers,
+          row: (index) => row(_settled[index].item),
         ),
     ];
   }
@@ -156,13 +201,15 @@ class _InboxSection extends StatefulWidget {
     required this.label,
     required this.count,
     required this.icon,
-    required this.rows,
+    required this.sliver,
+    required this.row,
     super.key,
   });
   final String label;
   final int count;
   final IconData icon;
-  final Iterable<Widget> Function() rows;
+  final bool sliver;
+  final Widget Function(int index) row;
 
   @override
   State<_InboxSection> createState() => _InboxSectionState();
@@ -175,7 +222,7 @@ class _InboxSectionState extends State<_InboxSection> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final color = theme.colorScheme.onSurfaceVariant;
-    return Column(
+    final header = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         const Divider(height: 1),
@@ -218,8 +265,25 @@ class _InboxSectionState extends State<_InboxSection> {
             ),
           ),
         ),
-        if (_expanded) ...widget.rows(),
       ],
+    );
+    if (widget.sliver) {
+      return SliverMainAxisGroup(
+        slivers: [
+          SliverToBoxAdapter(child: header),
+          if (_expanded)
+            SliverList.builder(
+              itemCount: widget.count,
+              itemBuilder: (_, index) => widget.row(index),
+            ),
+        ],
+      );
+    }
+    if (!_expanded) return header;
+    // Home embeds its short window preview in a box, not a viewport.
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [header, for (var i = 0; i < widget.count; i++) widget.row(i)],
     );
   }
 }
@@ -230,13 +294,34 @@ Widget? muxTaskBadge(
   TmuxWindow? window,
   AcpSessionState? session, {
   AttentionReason? reason,
+  MonkeyMuxAcpBridgeMetadata? bridge,
 }) {
   final report = window?.taskStatus;
-  if (report == null || _needsAttention(window, session, reason)) return null;
+  final waiting = reason ?? _nativeReason(session, bridge);
+  if (waiting != null &&
+      reason == null &&
+      window?.isNativeAcp == true &&
+      (bridge != null || report != null)) {
+    final colors = attentionToneColors(
+      Theme.of(context).colorScheme,
+      waiting.tone,
+    );
+    return MuxWindowStatusBadge(
+      label: waiting.label,
+      icon: waiting.icon,
+      semanticsLabel: 'native agent ${waiting.description}',
+      foregroundColor: colors.$1,
+      backgroundColor: colors.$2,
+    );
+  }
+  if (report == null || _needsAttention(window, session, waiting, bridge)) {
+    return null;
+  }
   if (report == MuxTaskStatus.inProgress &&
       (window?.reportedStatus?.state == TerminalProgramState.done ||
           window?.reportedStatus?.state == TerminalProgramState.idle ||
-          nativeTurnState(session: session) == NativeTurnState.idle)) {
+          nativeTurnState(session: session, bridge: bridge) ==
+              NativeTurnState.idle)) {
     return null;
   }
   final (label, icon, tone) = switch (report) {

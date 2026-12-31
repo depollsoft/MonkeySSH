@@ -43,6 +43,8 @@ import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/agent_usage_rings.dart';
 import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/command_names.dart';
+import '../../domain/models/connection_attention.dart'
+    show acpSessionWaitingReason;
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/host_notifications.dart';
 import '../../domain/models/host_project.dart';

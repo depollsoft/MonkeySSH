@@ -1095,7 +1095,7 @@ final class AcpSessionsDigest {
     required int? hostId,
   }) => AcpSessionsDigest([
     for (final session in sessions)
-      if (session.key.hostId == hostId && session.isOpenMuxWindow)
+      if (session.key.hostId == hostId && session.isMuxWindowCandidate)
         (
           coreFields(session),
           AcpActivitySnapshot.fromSession(session),

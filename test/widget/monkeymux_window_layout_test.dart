@@ -15,6 +15,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
@@ -31,9 +32,11 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
+import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
+import 'package:monkeyssh/presentation/widgets/connection_window_status.dart';
 import 'package:monkeyssh/presentation/widgets/mono_header_title.dart';
 import 'package:monkeyssh/presentation/widgets/mux_inbox.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_layout_controls.dart';
@@ -47,6 +50,35 @@ import '../support/fake_acp_session_manager.dart';
 Finder _windowsHeader() => find.byWidgetPredicate(
   (widget) => widget is PanelHeader && widget.title == 'windows',
 );
+
+class _InboxBridges extends ConnectionBridgeMetadataNotifier {
+  @override
+  HostBridgeMetadata build() => HostBridgeMetadata.empty;
+
+  void publish({required int turns, int requests = 0}) {
+    state = HostBridgeMetadata({
+      7: HostBridges(
+        connectionId: 42,
+        bridges: [
+          MonkeyMuxAcpBridgeMetadata(
+            id: 'bridge',
+            provider: 'Copilot',
+            providerId: 'copilot',
+            commandHash: 'hash',
+            state: MonkeyMuxAcpProviderState.running,
+            clientCount: 0,
+            pendingRequestCount: requests,
+            pendingPermissionCount: requests,
+            inFlightTurnCount: turns,
+            lastActivity: DateTime(2026),
+            startedAt: DateTime(2026),
+            nextSequence: 1,
+          ),
+        ],
+      ),
+    });
+  }
+}
 
 class _AlwaysConfirmCloseNotifier extends ConfirmMuxWindowCloseNotifier {
   @override
@@ -281,6 +313,7 @@ Future<void> _pumpNavigatorSheet(
   required RemoteMultiplexerService mux,
   required RemoteMuxBackend backend,
   FakeAcpSessionManager? acpManager,
+  _InboxBridges? bridges,
   void Function(TmuxNavigatorAction?)? onResult,
   List<TmuxWindow>? initialWindows,
   bool initialArranging = false,
@@ -302,6 +335,8 @@ Future<void> _pumpNavigatorSheet(
         databaseProvider.overrideWithValue(database),
         tmuxServiceProvider.overrideWithValue(mockTmux),
         agentLaunchPresetServiceProvider.overrideWithValue(mockPresets),
+        if (bridges != null)
+          connectionBridgeMetadataProvider.overrideWith(() => bridges),
         acpSessionManagerProvider.overrideWithValue(manager),
         acpSessionManagerStateProvider.overrideWith((ref) => manager.states),
         confirmMuxWindowCloseNotifierProvider.overrideWith(
@@ -508,7 +543,261 @@ void main() {
         expect((result! as TmuxSwitchWindowAction).windowId, '@3');
       },
     );
+    TmuxWindow native(MuxTaskStatus? report) => TmuxWindow(
+      index: 1,
+      id: '@2',
+      name: 'Build',
+      isActive: false,
+      nativeAcpBridgeId: 'bridge',
+      nativeAcpProviderId: 'copilot',
+      nativeAcpSessionId: 'session',
+      taskStatus: report,
+    );
+
+    AcpSessionState child(String status) => AcpSessionState(
+      key: AcpSessionKey.of(
+        hostId: 7,
+        providerId: 'copilot',
+        bridgeId: 'bridge',
+        acpSessionId: 'session',
+      ),
+      providerLabel: 'Copilot',
+      title: 'Build',
+      cwd: '/work',
+      status: AcpConnectionStatus.ready,
+      childStates: {
+        'child': (
+          status: status,
+          title: null,
+          description: null,
+          canCancel: false,
+          stopping: false,
+        ),
+      },
+      createdAt: DateTime(2026),
+      lastActivityAt: DateTime(2026),
+    );
+
+    test(
+      'home keeps only a failed session bound to the current conversation',
+      () {
+        final session = child('running')
+            .copyWith(status: AcpConnectionStatus.failed);
+        final other = session.copyWith(
+          key: AcpSessionKey.of(
+            hostId: 7,
+            providerId: 'copilot',
+            bridgeId: 'bridge',
+            acpSessionId: 'old',
+          ),
+        );
+        final entries = buildConnectionWindowEntries(
+          windows: [native(MuxTaskStatus.watching)],
+          sessions: [session, other],
+        );
+        expect(entries.single.session, same(session));
+        expect(
+          buildConnectionWindowEntries(
+            windows: [active],
+            sessions: [session, other],
+          ).single.window,
+          same(active),
+        );
+      },
+    );
+
+    testWidgets('compact rail folds running bridges until idle or waiting', (
+      tester,
+    ) async {
+      final mux = _FakeLayoutMuxService([active, native(null)]);
+      addTearDown(mux.dispose);
+      final bridges = _InboxBridges();
+      await _pumpBarHost(
+        tester,
+        mux: mux,
+        placement: TmuxBarPlacement.sidebar,
+        initiallyExpanded: false,
+        bridges: bridges,
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(Scaffold).first),
+        listen: false,
+      );
+      await container
+          .read(muxInboxViewProvider.notifier)
+          .setEnabled(enabled: true);
+      await tester.pumpAndSettle();
+      final button = find.byKey(const ValueKey('tmux-sidebar-window-tap-@2'));
+      bridges.publish(turns: 1);
+      await tester.pumpAndSettle();
+      expect(button, findsNothing);
+      expect(findTooltip('Show grouped windows'), findsOneWidget);
+      bridges.publish(turns: 1, requests: 1);
+      await tester.pumpAndSettle();
+      expect(button, findsOneWidget);
+      bridges.publish(turns: 0);
+      await tester.pumpAndSettle();
+      expect(button, findsOneWidget);
+    });
+
+    testWidgets('expanding a large Working group builds only nearby rows', (
+      tester,
+    ) async {
+      final mux = _FakeLayoutMuxService([
+        active,
+        for (var i = 1; i <= 120; i++)
+          TmuxWindow(
+            index: i,
+            id: '@$i-ci',
+            name: 'Build $i',
+            isActive: false,
+            taskStatus: MuxTaskStatus.watching,
+          ),
+      ]);
+      addTearDown(mux.dispose);
+      await _pumpNavigatorSheet(
+        tester,
+        mux: mux,
+        backend: RemoteMuxBackend.monkeyMux,
+      );
+      await tester.tap(findTooltip('Inbox view'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Working'));
+      await tester.pumpAndSettle();
+      expect(find.text('Build 1'), findsOneWidget);
+      expect(find.text('Build 120', skipOffstage: false), findsNothing);
+      await tester.scrollUntilVisible(
+        find.text('Build 120'),
+        550,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text('Build 120'), findsOneWidget);
+    });
+
     for (final view in ['sheet', 'sidebar', 'bar']) {
+      Future<void> show(
+        WidgetTester tester,
+        _FakeLayoutMuxService mux, {
+        FakeAcpSessionManager? manager,
+        _InboxBridges? bridges,
+      }) async {
+        addTearDown(mux.dispose);
+        if (view == 'sheet') {
+          await _pumpNavigatorSheet(
+            tester,
+            mux: mux,
+            backend: RemoteMuxBackend.monkeyMux,
+            acpManager: manager,
+            bridges: bridges,
+          );
+        } else {
+          await _pumpBarHost(
+            tester,
+            mux: mux,
+            placement: view == 'sidebar'
+                ? TmuxBarPlacement.sidebar
+                : TmuxBarPlacement.bottomOverlay,
+            initiallyExpanded: true,
+            manager: manager,
+            bridges: bridges,
+          );
+        }
+        await tester.tap(findTooltip('Inbox view'));
+        await tester.pumpAndSettle();
+      }
+
+      testWidgets(
+        '$view keeps a bound failure visible and drops dead orphans',
+        (tester) async {
+          final session = child('running').copyWith(childStates: const {});
+          final manager = FakeAcpSessionManager(sessions: [session]);
+          final mux = _FakeLayoutMuxService([
+            active,
+            native(MuxTaskStatus.settled),
+          ]);
+          await show(tester, mux, manager: manager);
+          expect(find.text('Settled'), findsOneWidget);
+          for (final status in [
+            AcpConnectionStatus.failed,
+            AcpConnectionStatus.providerExited,
+          ]) {
+            manager.emit(
+              AcpSessionManagerState(
+                sessions: [session.copyWith(status: status)],
+              ),
+            );
+            await tester.pump();
+            await tester.pump();
+            expect(find.text('Settled'), findsNothing);
+            expect(find.text('Build'), findsOneWidget);
+          }
+          mux.emitWindows([active]);
+          await tester.pump();
+          await tester.pump();
+          expect(find.text('Build'), findsNothing);
+        },
+      );
+
+      testWidgets(
+        '$view surfaces a child action and an error without a new decision card',
+        (tester) async {
+          final running = child('running');
+          final manager = FakeAcpSessionManager();
+          await show(
+            tester,
+            _FakeLayoutMuxService([active, native(MuxTaskStatus.watching)]),
+            manager: manager,
+          );
+          manager.emit(AcpSessionManagerState(sessions: [running]));
+          await tester.pump();
+          await tester.pump();
+          expect(find.text('Working'), findsOneWidget);
+          for (final state in [
+            child('requires_action'),
+            running.copyWith(
+              error: const AcpSessionError(
+                kind: AcpSessionErrorKind.bridgeUnavailable,
+                message: 'Disconnected',
+              ),
+            ),
+          ]) {
+            manager.emit(AcpSessionManagerState(sessions: [state]));
+            await tester.pump();
+            await tester.pump();
+            expect(find.text('Working'), findsNothing);
+            expect(find.text('Build'), findsOneWidget);
+            manager.emit(AcpSessionManagerState(sessions: [running]));
+            await tester.pump();
+            await tester.pump();
+            expect(find.text('Working'), findsOneWidget);
+          }
+        },
+      );
+
+      testWidgets('$view follows detached bridge work, requests and idle', (
+        tester,
+      ) async {
+        final bridges = _InboxBridges();
+        final mux = _FakeLayoutMuxService([active, native(null)]);
+        await show(tester, mux, bridges: bridges);
+        bridges.publish(turns: 1);
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Working'), findsOneWidget);
+        mux.emitWindows([active, native(MuxTaskStatus.inProgress)]);
+        await tester.pump();
+        await tester.pump();
+        bridges.publish(turns: 0);
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Working'), findsNothing);
+        bridges.publish(turns: 1, requests: 1);
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Working'), findsNothing);
+        expect(find.text('permission'), findsOneWidget);
+      });
+
       testWidgets(
         '$view folds settled and returns attention to the main list',
         (tester) async {
@@ -1665,10 +1954,12 @@ Future<_BarHostResult> _pumpBarHost(
   TextDirection direction = TextDirection.ltr,
   ThemeData? theme,
   double availableHeight = 420,
+  FakeAcpSessionManager? manager,
+  _InboxBridges? bridges,
 }) async {
   final result = _BarHostResult();
   final session = _session();
-  final acpManager = FakeAcpSessionManager();
+  final acpManager = manager ?? FakeAcpSessionManager();
   final mockTmux = MockTmuxService();
   when(() => mockTmux.prefetchInstalledAgentTools(any()))
       .thenAnswer((_) async {});
@@ -1696,6 +1987,8 @@ Future<_BarHostResult> _pumpBarHost(
         tmuxServiceProvider.overrideWithValue(mockTmux),
         agentLaunchPresetServiceProvider.overrideWithValue(mockPresets),
         localNotificationServiceProvider.overrideWithValue(mockNotifications),
+        if (bridges != null)
+          connectionBridgeMetadataProvider.overrideWith(() => bridges),
         acpSessionManagerProvider.overrideWithValue(acpManager),
         acpSessionManagerStateProvider.overrideWith((ref) => acpManager.states),
         hostNotificationPrefsProvider(7)

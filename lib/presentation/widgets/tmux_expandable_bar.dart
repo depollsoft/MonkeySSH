@@ -910,6 +910,10 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
           before.providerLabel != after.providerLabel ||
           before.cwd != after.cwd ||
           before.isLive != after.isLive ||
+          before.error != after.error ||
+          acpSessionWaitingReason(before) != acpSessionWaitingReason(after) ||
+          before.backgroundWork.watches.isEmpty !=
+              after.backgroundWork.watches.isEmpty ||
           usageModelProviderForSession(before) !=
               usageModelProviderForSession(after) ||
           AcpActivitySnapshot.fromSession(before) !=
@@ -937,7 +941,8 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
     final hostId = widget.session.hostId;
     _nativeAcpSessions = manager.state.sessions
         .where(
-          (session) => session.key.hostId == hostId && session.isOpenMuxWindow,
+          (session) =>
+              session.key.hostId == hostId && session.isMuxWindowCandidate,
         )
         .toList(growable: false);
     _acpSessionSubscription = manager.states.listen((state) {
@@ -947,7 +952,7 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
       final nextSessions = state.sessions
           .where(
             (session) =>
-                session.key.hostId == hostId && session.isOpenMuxWindow,
+                session.key.hostId == hostId && session.isMuxWindowCandidate,
           )
           .toList(growable: false);
       if (_sameNativeWindowPresentation(_nativeAcpSessions, nextSessions)) {
@@ -2155,6 +2160,15 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
           ? sessions
           : acpSessionsInWorkspace(sessions, windows),
       selectedChat: widget.activeNativeAcpSessionKey,
+      bridges: _isSidebar || _showsExpandedSidebarContent
+          ? watchInboxBridges(
+              context,
+              ref,
+              widget.session.hostId,
+              windows,
+              sessions,
+            )
+          : const {},
     );
     if (_isSidebar) {
       return WindowTitleViewer(
@@ -2814,6 +2828,7 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
           w,
           window: w,
           session: _projection.sessionForWindow(w),
+          bridge: _projection.bridges[w.nativeAcpBridgeId],
           selected: _isWindowShown(w),
         ))
           w,
@@ -2836,6 +2851,7 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
             if (inbox.keep(
               entry,
               session: entry,
+              bridge: _projection.bridges[entry.key.bridgeId],
               selected: _isSessionShown(entry.key),
             ))
               _buildCollapsedNativeAcpButton(theme, entry),
@@ -3251,8 +3267,7 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
               ],
             ),
           ),
-        for (final section in groups.sections)
-          SliverToBoxAdapter(key: section.key, child: section),
+        ...groups.sections,
         SliverToBoxAdapter(
           key: const ValueKey('mux-bar-footer'),
           child: buildMuxWindowFooter(
@@ -3468,6 +3483,7 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
     return MuxWindowPresentation.window(
       window,
       session: session,
+      bridge: _projection.bridges[window.nativeAcpBridgeId],
       folder: _projection.folderLabels[session?.key],
       isActive: _isWindowShown(window),
       showProgress: widget.activeMuxBackend == RemoteMuxBackend.monkeyMux,
