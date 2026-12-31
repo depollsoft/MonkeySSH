@@ -615,7 +615,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
       pendingSftp = sftp;
       final initialDirectory = withSftpOperationTimeout(
-        remoteFileService.resolveInitialDirectory(sftp),
+        // Also drops the request, as others may keep this client in use.
+        SftpClient.withRequestTimeout(
+          const Duration(seconds: 10),
+          () => remoteFileService.resolveInitialDirectory(sftp),
+        ),
       );
       final earlyStat = initial ? _statPendingAbsolutePath(sftp) : null;
       final initialPath = await initialDirectory;
@@ -682,8 +686,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (path == null || path == '/') {
       return null;
     }
-    // Nothing awaits this if the connection fails or the path changes.
-    return (path: path, attrs: sftp.stat(path)..ignore());
+    // Nothing awaits this if the connection fails or the path changes, so it
+    // needs a limit of its own.
+    final attrs = SftpClient.withRequestTimeout(
+      const Duration(seconds: 10),
+      () => sftp.stat(path),
+    );
+    return (path: path, attrs: attrs..ignore());
   }
 
   Future<SftpClient> _openSftpClient(SshSession session) async {
@@ -694,6 +703,28 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       session.discardSftpOpen(sftpOpenFuture);
       rethrow;
     }
+  }
+
+  /// The client for a new action, never one that was given up.
+  Future<SftpClient> _sftpForAction() async {
+    final (sftp, session) = (_sftp!, _session);
+    if (!sftp.isGivenUp) return sftp;
+    // dartssh2 errors do not implement Exception or Error.
+    // ignore: only_throw_errors
+    if (session == null) throw SSHStateError('SSH session is gone');
+    final opened = await _openSftpClient(session);
+    try {
+      await withSftpOperationTimeout(opened.handshake);
+    } on Object catch (error) {
+      // A failed handshake can leave the SSH channel half open.
+      session.discardSftpClient(opened, timedOut: error is TimeoutException);
+      rethrow;
+    }
+    if (!mounted || opened.isGivenUp || !identical(_session, session)) {
+      // ignore: only_throw_errors
+      throw SSHStateError('Files was closed or lost its connection');
+    }
+    return _sftp = opened;
   }
 
   void _handleConnectFailure(
@@ -707,7 +738,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       fields: {'errorType': error.runtimeType},
     );
     if (_shouldReconnectSftpAfterDirectoryError(error)) {
-      session?.discardSftpClient(pendingSftp);
+      session?.discardSftpClient(
+        pendingSftp,
+        timedOut: error is TimeoutException,
+      );
     }
     if (!mounted) {
       return;
@@ -730,7 +764,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     try {
       final resolvedPath = normalizeSftpAbsolutePath(
-        await _sftp!.absolute('.').timeout(_requestedPathLookupTimeout),
+        await SftpClient.withRequestTimeout(
+          _requestedPathLookupTimeout,
+          () => _sftp!.absolute('.'),
+        ).timeout(_requestedPathLookupTimeout),
       );
       if (resolvedPath != null) {
         _homeDirectoryPath = resolvedPath;
@@ -835,7 +872,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required bool allowReconnect,
     required bool showRefreshProgress,
   }) async {
-    if (_sftp == null) {
+    final sftp = _sftp;
+    if (sftp == null ||
+        (allowReconnect && sftp.isGivenUp && _session != null)) {
       return _reconnectSftpAndLoadDirectory(
         path,
         request: request,
@@ -859,8 +898,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     });
 
     try {
+      // Nothing better can be opened, as the session is gone or this is a
+      // second try.
+      // ignore: only_throw_errors
+      if (sftp.isGivenUp) throw SftpAbortError('SFTP client was given up');
       final items = await listSftpDirectoryWithProgressTimeout(
-        _sftp!,
+        sftp,
         path,
         stillWanted: () => mounted && request == _directoryRequest,
       );
@@ -898,6 +941,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
       if (!mounted || request != _directoryRequest) {
         return false;
+      }
+      if (_shouldReconnectSftpAfterDirectoryError(e)) {
+        _session?.discardSftpClient(sftp, timedOut: e is TimeoutException);
       }
       if (rethrowTimeout && e is TimeoutException) {
         rethrow;
@@ -962,6 +1008,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       error is SSHError ||
       (error is SftpError && error is! SftpStatusError);
 
+  SshSession? get _session {
+    final connectionId = _connectionId ?? widget.connectionId;
+    return connectionId == null
+        ? null
+        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
+  }
+
   Future<bool> _reconnectSftpAndLoadDirectory(
     String path, {
     required int request,
@@ -989,9 +1042,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       'reconnect_start',
       fields: {'connectionId': connectionId},
     );
-    if (_sftp != null) {
-      session.discardSftpClient(_sftp);
-    }
     // Rebuild, so Upload and New folder go while no client is open.
     setState(() => _sftp = null);
 
@@ -2729,7 +2779,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     final remotePath = joinRemotePath(_currentPath, name.trim());
     try {
-      await _sftp!.mkdir(remotePath);
+      await (await _sftpForAction()).mkdir(remotePath);
       await _loadDirectory(_currentPath);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2762,10 +2812,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       ),
     );
 
-    final sftp = _sftp;
-    if (newName != null && newName != file.filename && sftp != null) {
+    if (newName != null && newName != file.filename && _sftp != null) {
       try {
-        if (!await _renameWithoutReplacing(sftp, file.filename, newName)) {
+        if (!await _renameWithoutReplacing(file.filename, newName)) {
           _showMessage('"$newName" already exists here');
           return;
         }
@@ -2794,12 +2843,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   }
 
   /// Renames an item of the current folder. False when [to] is taken.
-  Future<bool> _renameWithoutReplacing(
-    SftpClient sftp,
-    String from,
-    String to,
-  ) async {
+  Future<bool> _renameWithoutReplacing(String from, String to) async {
     final directory = _currentPath;
+    final sftp = await _sftpForAction();
     final source = joinRemotePath(directory, from);
     final target = joinRemotePath(directory, to);
     final onlyCaseDiffers = from.toLowerCase() == to.toLowerCase();
@@ -2844,11 +2890,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (confirmed && _sftp != null) {
       try {
         final path = joinRemotePath(_currentPath, file.filename);
-        if (file.attr.isDirectory) {
-          await _sftp!.rmdir(path);
-        } else {
-          await _sftp!.remove(path);
-        }
+        final sftp = await _sftpForAction();
+        await (file.attr.isDirectory ? sftp.rmdir(path) : sftp.remove(path));
         await _loadDirectory(_currentPath);
         _showMessage('Deleted "${file.filename}"');
       } on Object catch (e) {
@@ -3430,7 +3473,14 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (!mounted || _sftp == null) {
       return;
     }
-    final sftp = _sftp!;
+    final SftpClient sftp;
+    try {
+      sftp = await _sftpForAction();
+    } on Object catch (e) {
+      if (e is! Exception && !isExpectedSshOperationError(e)) rethrow;
+      return _showMessage('Upload failed. Check the connection and try again.');
+    }
+    if (!mounted || _batchRunning) return;
     unawaited(
       telemetryService.logSftpTransferStarted(
         direction: 'upload',

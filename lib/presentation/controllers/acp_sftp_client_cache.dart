@@ -9,6 +9,8 @@ library;
 
 import 'package:dartssh2/dartssh2.dart';
 
+import '../../domain/services/ssh_service.dart';
+
 /// Borrows the SSH session-owned SFTP client for the current connection.
 ///
 /// `SshSession.sftp` caches and closes this shared channel. Callers here must
@@ -39,7 +41,7 @@ class AcpSftpClientCache {
   /// Returns the cached client only when it is owned by [connectionId];
   /// otherwise returns `null` (the caller should [ensure] a fresh one).
   SftpClient? clientForConnection(int? connectionId) {
-    if (_client == null || connectionId == null) {
+    if (connectionId == null || (_client?.isGivenUp ?? true)) {
       return null;
     }
     return connectionId == _connectionId ? _client : null;
@@ -74,10 +76,10 @@ class AcpSftpClientCache {
       invalidateIfStale(null);
       return null;
     }
-    if (_client != null && _connectionId == connectionId) {
-      return _client;
+    if (clientForConnection(connectionId) case final client?) {
+      return client;
     }
-    // The cached client (if any) belongs to a stale connection.
+    // The cached client (if any) is given up or of a stale connection.
     _client = null;
     _connectionId = null;
     final pending = _opening;
