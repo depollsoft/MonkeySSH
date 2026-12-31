@@ -302,6 +302,7 @@ class SftpScreen extends ConsumerStatefulWidget {
     this.selectionConstraints,
     this.openInEditor = false,
     this.createIfMissing = false,
+    this.preservePosixBackslashes = false,
     this.showCloseButton = false,
     this.shareId,
     super.key,
@@ -341,6 +342,10 @@ class SftpScreen extends ConsumerStatefulWidget {
   /// create missing parent directories on save) when [initialPath] does not
   /// exist yet.
   final bool createIfMissing;
+
+  /// Whether [initialPath] should preserve literal backslashes on POSIX hosts
+  /// instead of converting them into `/` path separators.
+  final bool preservePosixBackslashes;
 
   /// Whether to show an explicit close affordance in the app bar.
   final bool showCloseButton;
@@ -660,8 +665,20 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   /// that answer before it starts on the path, but later versions may hold it
   /// until the path is looked up, so a hung mount can fail the connection.
   /// Retry therefore asks one at a time, which names the path that hangs.
+  bool get _preservePosixBackslashesForSession {
+    if (!widget.preservePosixBackslashes) return false;
+    final connectionId = _connectionId ?? widget.connectionId;
+    final session = connectionId == null
+        ? null
+        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
+    return !(session?.remoteIsWindows ?? false);
+  }
+
   _EarlyStat? _statPendingAbsolutePath(SftpClient sftp) {
-    final path = normalizeSftpAbsolutePath(_pendingInitialPath);
+    final path = normalizeSftpAbsolutePath(
+      _pendingInitialPath,
+      preservePosixBackslashes: _preservePosixBackslashesForSession,
+    );
     if (path == null || path == '/') {
       return null;
     }
@@ -1097,6 +1114,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       requestedPath,
       workingDirectory: widget.initialWorkingDirectory,
       homeDirectory: homeDirectory,
+      preservePosixBackslashes: _preservePosixBackslashesForSession,
     );
     if (normalizedPath == null) {
       _closeRequestedPathWithError(

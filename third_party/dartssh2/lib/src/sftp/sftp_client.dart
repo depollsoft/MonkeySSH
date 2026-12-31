@@ -126,7 +126,9 @@ class SftpClient {
     this.printDebug,
     this.printTrace,
     SftpServerTraits? server,
-  }) : _server = server ?? SftpServerTraits() {
+    int initialRequestId = 0,
+  })  : _requestId = SftpRequestId(initial: initialRequestId),
+        _server = server ?? SftpServerTraits() {
     _liveStates[this] = _terminalState;
     _handshake.future.ignore();
     _channel.stream.listen(
@@ -147,7 +149,7 @@ class SftpClient {
 
   final _terminalState = TerminalState();
 
-  final _requestId = SftpRequestId();
+  final SftpRequestId _requestId;
 
   final _clock = clock.stopwatch()..start();
 
@@ -663,8 +665,14 @@ class SftpClient {
   }
 
   bool _dispatchReply(SftpResponsePacket packet) {
-    final now = _clock.elapsed;
-    _movedUpAt.updateAll((id, at) => id > packet.requestId ? now : at);
+    // IDs wrap on long-lived connections. Only a reply to an earlier
+    // outstanding request shows that a later one is making progress.
+    if (_movedUpAt.isNotEmpty) {
+      final now = _clock.elapsed;
+      _replyWaiters.forEachAfter(packet.requestId, (id) {
+        if (_movedUpAt.containsKey(id)) _movedUpAt[id] = now;
+      });
+    }
     return _replyWaiters.complete(packet.requestId, packet);
   }
 

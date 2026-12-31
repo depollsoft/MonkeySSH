@@ -20,7 +20,11 @@ import 'distant_sftp.dart';
 /// it was sent for the files in front of it. The files are on [disk].
 class SlowSftpServer {
   /// Connects a client over a link with [bytesPerSecond] each way.
-  SlowSftpServer(this.disk, {required int bytesPerSecond}) {
+  SlowSftpServer(
+    this.disk, {
+    required int bytesPerSecond,
+    int initialRequestId = 0,
+  }) {
     _up = _SlowLink(bytesPerSecond);
     _down = _SlowLink(bytesPerSecond);
     _channel = SSHChannelController(
@@ -35,7 +39,7 @@ class SlowSftpServer {
         _up.send(message.data, _receive);
       },
     );
-    client = SftpClient(_channel.channel);
+    client = SftpClient(_channel.channel, initialRequestId: initialRequestId);
   }
 
   static const _packetSize = 32768;

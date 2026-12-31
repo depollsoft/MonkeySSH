@@ -84,6 +84,7 @@ Host _testHost({
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 Snippet _testSnippet({
@@ -567,6 +568,27 @@ void main() {
         },
       );
     }
+
+    testWidgets('saves connect when the app opens', (tester) async {
+      final harness = await _pumpHostCreateScreen(tester);
+      await _fillRequiredHostFields(tester);
+      final switchFinder = find.byKey(
+        const Key('host-connect-on-launch-switch'),
+      );
+      await tester.scrollUntilVisible(
+        switchFinder,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(switchFinder);
+      await tester.pump();
+      await _tapBottomSave(tester);
+
+      expect(
+        harness.hostRepository.insertedHost!.connectOnLaunch.value,
+        isTrue,
+      );
+    });
 
     testWidgets('saves automatic forwarding and a custom proxy domain', (
       tester,

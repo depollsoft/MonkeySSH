@@ -186,6 +186,7 @@ Host _host(int id) => Host(
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
 );
 
 /// Registers tests from app_link_navigation_test.dart.
