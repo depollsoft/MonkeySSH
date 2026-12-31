@@ -93,12 +93,13 @@ void registerWidgetTerminalGlyphTextureTests() {
       double textScale = 1,
       TerminalTheme theme = _whiteText,
       Offset at = Offset.zero,
+      // The view stretches to the full width once it is built again.
+      int frames = 3,
     }) async {
       tester.view.physicalSize = _screen;
       tester.view.devicePixelRatio = pixelRatio;
       addTearDown(tester.view.reset);
-      // The view stretches to the full width once it is built again.
-      for (var i = 0; i < 2; i++) {
+      for (var i = 0; i < frames; i++) {
         await tester.pumpWidget(
           MaterialApp(
             debugShowCheckedModeBanner: false,
@@ -119,7 +120,6 @@ void registerWidgetTerminalGlyphTextureTests() {
           ),
         );
       }
-      await tester.pump();
     }
 
     MonkeyRenderTerminal renderTerminal(WidgetTester tester) => tester
@@ -252,31 +252,40 @@ void registerWidgetTerminalGlyphTextureTests() {
         int tolerance = _rounding,
         Offset at = Offset.zero,
       }) async {
-        Future<void> pump({required bool texture}) => show(
-          tester,
-          terminal,
-          texture: texture,
-          pixelRatio: pixelRatio,
-          fontSize: fontSize,
-          textScale: textScale,
-          theme: theme,
-          at: at,
-        );
         // The first frame after the change, and the screen once it settles.
-        await pump(texture: true);
-        final first = await pixels(tester);
-        await settle(tester);
-        final settled = await pixels(tester);
+        final frames = <Uint8List>[];
+        for (final texture in [false, true]) {
+          await show(tester, terminal, texture: texture);
+          if (texture) {
+            await settle(tester);
+            expect(textureOf(tester).rowsDrawn, greaterThan(5), reason: what);
+          }
+          for (final count in [1, 3]) {
+            await show(
+              tester,
+              terminal,
+              texture: texture,
+              pixelRatio: pixelRatio,
+              fontSize: fontSize,
+              textScale: textScale,
+              theme: theme,
+              at: at,
+              frames: count,
+            );
+            if (texture && count > 1) await settle(tester);
+            frames.add(await pixels(tester));
+          }
+        }
         expect(textureOf(tester).rowsDrawn, greaterThan(5), reason: what);
-        await pump(texture: false);
-        final expected = await pixels(tester);
-        expectSame(first, expected, '$what, first frame');
-        expectSame(settled, expected, '$what, settled', tolerance: tolerance);
-        await pump(texture: true);
-        await settle(tester);
+        expectSame(frames[2], frames[0], '$what, first frame');
+        expectSame(
+          frames[3],
+          frames[1],
+          '$what, settled',
+          tolerance: tolerance,
+        );
       }
 
-      await check('at first');
       await check('a larger font', fontSize: 17);
       await check('a text scale', textScale: 1.3);
       await check(
@@ -349,7 +358,8 @@ void registerWidgetTerminalGlyphTextureTests() {
       // The engine works in real time, and the code that waits for it only runs
       // on in a pump.
       Future<void> finishDrawing(WidgetTester tester) async {
-        for (var i = 0; i < 10; i++) {
+        for (var i = 0; texture.isDrawing; i++) {
+          expect(i, lessThan(2000), reason: 'the glyphs are never drawn');
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 5)),
           );
@@ -406,6 +416,22 @@ void registerWidgetTerminalGlyphTextureTests() {
         await finishDrawing(tester);
         expect(changes, 1);
         expect(drawRow(), isTrue);
+      });
+
+      testWidgets('draws none for a row that the painter draws anyway', (
+        tester,
+      ) async {
+        final lines = terminalWith('text█\r\ntext').buffer.lines;
+        line = lines[0];
+        expect(drawRow(), isFalse);
+        expect(texture.isBusy, isFalse);
+        line = lines[1];
+        expect(drawRow(), isFalse);
+        await startDrawing(tester);
+        await finishDrawing(tester);
+        expect(drawRow(), isTrue);
+        line = lines[0];
+        expect(drawRow(), isFalse);
       });
 
       testWidgets('draws large ones a few at a time', (tester) async {
@@ -633,7 +659,7 @@ class _GlyphSource implements TerminalGlyphSource {
       const Color(0xFFFFFFFF);
 
   @override
-  bool isRectPaintedBlockElement(int charCode) => false;
+  bool isRectPaintedBlockElement(int charCode) => charCode == 0x2588;
 
   @override
   ui.Paragraph layOutGlyph(

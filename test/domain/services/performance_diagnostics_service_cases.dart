@@ -65,10 +65,10 @@ void registerDomainServicesPerformanceDiagnosticsServiceTests() {
         TestWidgetsFlutterBinding.ensureInitialized();
         service.start();
         logger.events.clear();
-        void frames(int count, {required int? textureRowsPercent}) {
+        void frames(int count, {required ({int drawn, int left})? rows}) {
           for (var i = 1; i <= count; i++) {
             service
-              ..noteTerminalFrame(textureRowsPercent: textureRowsPercent)
+              ..noteTerminalFrame(textureRows: rows)
               ..handleTimings([_frame(buildMicros: i * 10, rasterMicros: i)]);
           }
         }
@@ -77,10 +77,12 @@ void registerDomainServicesPerformanceDiagnosticsServiceTests() {
         for (var i = 0; i < 400; i++) {
           service.handleTimings([_frame(buildMicros: 100, rasterMicros: 100)]);
         }
-        frames(299, textureRowsPercent: null);
+        frames(299, rows: null);
         expect(logger.events, isEmpty);
-        frames(300, textureRowsPercent: 90);
-        frames(300, textureRowsPercent: null);
+        // A blank screen has no rows to draw in either way.
+        frames(200, rows: (drawn: 0, left: 0));
+        frames(100, rows: (drawn: 27, left: 3));
+        frames(300, rows: null);
 
         expect(logger.events, hasLength(2));
         expect(logger.events.first.message, 'terminal');
@@ -88,10 +90,10 @@ void registerDomainServicesPerformanceDiagnosticsServiceTests() {
           'glyphTexture': true,
           'textureRowsPercent': 90,
           'frames': 300,
-          'buildMedianUs': 1510,
-          'buildP90Us': 2710,
-          'rasterMedianUs': 151,
-          'rasterP90Us': 271,
+          'buildMedianUs': 760,
+          'buildP90Us': 1710,
+          'rasterMedianUs': 76,
+          'rasterP90Us': 171,
         });
         expect(logger.events.last.fields['glyphTexture'], isFalse);
       });

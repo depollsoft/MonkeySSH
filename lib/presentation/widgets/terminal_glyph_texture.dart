@@ -48,7 +48,8 @@ abstract interface class TerminalGlyphSource {
 /// A glyph is drawn into a picture, read back and checked before it goes into
 /// the texture, so a drawing that failed never gets there. The texture is
 /// dropped whenever the app leaves the screen, where the system may take its
-/// graphics memory away.
+/// graphics memory away. What the last frame drew from it stays until the first
+/// frame after that, like everything else in that frame.
 class TerminalGlyphTexture with WidgetsBindingObserver {
   /// Creates an empty texture that calls [onChanged] when a repaint can draw
   /// more from it, or has to draw again without it.
@@ -102,6 +103,9 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   var _previousRows = <BufferLine, _Row>{};
   final _cell = CellData.empty();
   final _paint = Paint()..filterQuality = FilterQuality.low;
+  // What the row that is laid out needs and the texture does not have.
+  final _missing = <(_Glyph, int)>[];
+  final _newKeys = <int>[];
 
   int _generation = 0;
   int _additions = 0;
@@ -116,6 +120,10 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
   /// Whether glyphs are waiting to be drawn, or being drawn.
   @visibleForTesting
   bool get isBusy => _building || _timer != null || _queue.isNotEmpty;
+
+  /// Whether glyphs are being drawn.
+  @visibleForTesting
+  bool get isDrawing => _building;
 
   late Canvas _canvas;
   Offset _offset = Offset.zero;
@@ -139,10 +147,6 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
 
   /// The rows of the last frame that the painter had to draw.
   int rowsLeft = 0;
-
-  /// The part of the last frame's rows that were drawn from the texture.
-  int get rowsDrawnPercent =>
-      rowsDrawn * 100 ~/ math.max(1, rowsDrawn + rowsLeft);
 
   /// Forgets every glyph: the font, its size or the colours changed, or the
   /// graphics memory may be gone.
@@ -320,9 +324,25 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
 
   _Row _layOutRow(BufferLine line, double left, int phase) {
     final row = _Row(line.revision, _additions, left);
+    _missing.clear();
+    _newKeys.clear();
+    if (_findGlyphs(row, line)) {
+      for (final (glyph, quarter) in _missing) {
+        _request(glyph, quarter, phase);
+      }
+      row.complete = _missing.isEmpty;
+    } else {
+      _newKeys.forEach(_glyphs.remove);
+    }
+    return row;
+  }
+
+  /// Adds the glyphs of [line] to [row], and those that the texture does not
+  /// have to [_missing]. Returns false when the painter has to draw the row
+  /// even with all of them.
+  bool _findGlyphs(_Row row, BufferLine line) {
     final cell = _cell;
     final cellWidth = _source.cellSize.width * _stretch * pixelRatio;
-    var complete = true;
     for (var i = 0; i < line.length; i++) {
       line.getCellData(i, cell);
       final content = cell.content;
@@ -342,7 +362,7 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
           flags & (CellFlags.overline | CellFlags.strikethrough) != 0 ||
           (cells != 1 && cells != 2) ||
           _source.isRectPaintedBlockElement(charCode)) {
-        return row;
+        return false;
       }
       if (charCode == 0x20 || charCode == 0xA0 || charCode == 0x3000) {
         continue;
@@ -354,18 +374,19 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
       if (_glyphs.length == _maxGlyphs && !_closed) {
         _close();
       }
-      final glyph = _closed
-          ? _glyphs[key]
-          : _glyphs[key] ??= _Glyph(charCode, cells, style);
+      var glyph = _glyphs[key];
+      if (glyph == null && !_closed) {
+        glyph = _glyphs[key] = _Glyph(charCode, cells, style);
+        _newKeys.add(key);
+      }
       if (glyph == null || glyph.rejected) {
-        return row;
+        return false;
       }
       // Impeller draws at the nearest quarter of a pixel across.
-      final quarters = ((left + column * cellWidth) * 4 + 0.5).floor();
+      final quarters = ((row.left + column * cellWidth) * 4 + 0.5).floor();
       if (glyph.slots[quarters & 3] == null) {
-        _request(glyph, quarters & 3, phase);
-        complete = false;
-      } else if (complete) {
+        _missing.add((glyph, quarters & 3));
+      } else if (_missing.isEmpty) {
         row.glyphs.add(glyph);
         row.quarters.add(quarters);
         row.colors.add(
@@ -373,8 +394,7 @@ class TerminalGlyphTexture with WidgetsBindingObserver {
         );
       }
     }
-    row.complete = complete;
-    return row;
+    return true;
   }
 
   void _request(_Glyph glyph, int quarter, int phase) {

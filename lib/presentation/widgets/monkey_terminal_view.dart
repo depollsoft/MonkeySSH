@@ -5406,8 +5406,11 @@ class MonkeyRenderTerminal extends RenderBox
     _paint(context, offset);
     _maybeLogTerminalPaint(stopwatch.elapsedMicroseconds);
     if (notesFrames) {
+      final texture = _painter.glyphTexture;
       PerformanceDiagnosticsService.instance.noteTerminalFrame(
-        textureRowsPercent: _painter.glyphTexture?.rowsDrawnPercent,
+        textureRows: texture == null
+            ? null
+            : (drawn: texture.rowsDrawn, left: texture.rowsLeft),
       );
     }
     context.setWillChangeHint();

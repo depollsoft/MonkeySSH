@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -37,12 +39,13 @@ class PerformanceDiagnosticsService {
 
   bool _started = false;
 
-  // The part of the rows that came from the glyph texture, null if it was off,
-  // by the number of a frame that painted a terminal and is not timed yet.
-  final _terminalFrames = <int, int?>{};
+  // The rows of text by who drew them, null if the glyph texture was off, by the
+  // number of a frame that painted a terminal and is not timed yet.
+  final _terminalFrames = <int, ({int drawn, int left})?>{};
   final _terminalTimings = <FrameTiming>[];
   bool _terminalTimingsWithTexture = false;
-  int _textureRowsPercents = 0;
+  int _textureRowsDrawn = 0;
+  int _textureRows = 0;
 
   /// Registers the frame-timings callback. Safe to call more than once.
   void start() {
@@ -55,11 +58,12 @@ class PerformanceDiagnosticsService {
   }
 
   /// Notes that a terminal is painted in the current frame, and how many of its
-  /// rows came from the texture of glyphs. Null when that is switched off.
-  void noteTerminalFrame({required int? textureRowsPercent}) {
+  /// rows of text were drawn from the texture of glyphs and left to the painter.
+  /// Null when the texture is switched off.
+  void noteTerminalFrame({required ({int drawn, int left})? textureRows}) {
     if (_started) {
       _terminalFrames[PlatformDispatcher.instance.frameData.frameNumber] =
-          textureRowsPercent;
+          textureRows;
     }
   }
 
@@ -70,15 +74,17 @@ class PerformanceDiagnosticsService {
     if (!_terminalFrames.containsKey(timing.frameNumber)) {
       return;
     }
-    final textureRowsPercent = _terminalFrames.remove(timing.frameNumber);
-    final glyphTexture = textureRowsPercent != null;
+    final textureRows = _terminalFrames.remove(timing.frameNumber);
+    final glyphTexture = textureRows != null;
     if (glyphTexture != _terminalTimingsWithTexture) {
-      _terminalTimings.clear();
-      _textureRowsPercents = 0;
+      _clearTerminalTimings();
       _terminalTimingsWithTexture = glyphTexture;
     }
     _terminalTimings.add(timing);
-    _textureRowsPercents += textureRowsPercent ?? 0;
+    if (textureRows != null) {
+      _textureRowsDrawn += textureRows.drawn;
+      _textureRows += textureRows.drawn + textureRows.left;
+    }
     if (_terminalTimings.length < _terminalFramesPerEntry) {
       return;
     }
@@ -94,7 +100,8 @@ class PerformanceDiagnosticsService {
       'terminal',
       fields: {
         'glyphTexture': glyphTexture,
-        'textureRowsPercent': _textureRowsPercents ~/ _terminalTimings.length,
+        'textureRowsPercent':
+            _textureRowsDrawn * 100 ~/ math.max(1, _textureRows),
         'frames': _terminalTimings.length,
         'buildMedianUs': at(0.5, (timing) => timing.buildDuration),
         'buildP90Us': at(0.9, (timing) => timing.buildDuration),
@@ -102,8 +109,13 @@ class PerformanceDiagnosticsService {
         'rasterP90Us': at(0.9, (timing) => timing.rasterDuration),
       },
     );
+    _clearTerminalTimings();
+  }
+
+  void _clearTerminalTimings() {
     _terminalTimings.clear();
-    _textureRowsPercents = 0;
+    _textureRowsDrawn = 0;
+    _textureRows = 0;
   }
 
   /// Processes [timings] and logs any janky frame.
