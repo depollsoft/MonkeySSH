@@ -31,10 +31,19 @@ func placedImage(id, row, col int) string {
 }
 
 // attachDuringRedraw attaches a client to a window that has printed stream, an
-// agent's unless it is on the alternate screen, and keeps the redraw pause that the attach begins until the test resumes it.
+// agent's unless it is on the alternate screen, and keeps the redraw pause that
+// the attach begins until the test resumes it.
 func attachDuringRedraw(t *testing.T, stream string) (*muxServer, *muxWindow, *recordingConn) {
 	t.Helper()
-	server := newMuxServerWithSize("test", 80, 40)
+	return attachDuringRedrawFrom(t, 80, 40, stream)
+}
+
+// attachDuringRedrawFrom is attachDuringRedraw to a window that has had another
+// size until the redraw was asked for, as after a switch to one that was last
+// shown at that size.
+func attachDuringRedrawFrom(t *testing.T, width, height int, stream string) (*muxServer, *muxWindow, *recordingConn) {
+	t.Helper()
+	server := newMuxServerWithSize("test", width, height)
 	window := &muxWindow{id: "@1", index: 0, lastActivity: time.Now()}
 	if !strings.HasPrefix(stream, "\x1b[?1049h") {
 		window.agentTool = "codex"
@@ -42,8 +51,8 @@ func attachDuringRedraw(t *testing.T, stream string) (*muxServer, *muxWindow, *r
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
 	server.mu.Lock()
-	window.recordScreenGeometryLocked(80, 40)
-	window.screenWidth, window.screenHeight = 80, 40
+	window.recordScreenGeometryLocked(width, height)
+	window.screenWidth, window.screenHeight = width, height
 	server.mu.Unlock()
 	server.handleWindowOutput(window.id, []byte(stream))
 
@@ -66,6 +75,9 @@ func attachDuringRedraw(t *testing.T, stream string) (*muxServer, *muxWindow, *r
 		t.Fatal("the attach did not ask for a redraw")
 	})
 	holdRedrawPause(t, server, window)
+	server.mu.Lock()
+	window.screenWidth, window.screenHeight = 80, 40
+	server.mu.Unlock()
 	return server, window, conn
 }
 
@@ -216,6 +228,37 @@ func TestAttachKeepsRedrawThatNeedsItsImages(t *testing.T) {
 				assertClientShows(t, window, got)
 			})
 		}
+	}
+}
+
+// TestImagesOfAResizedWindowStayByTheirText covers a window that has just lost
+// rows, which moves the others up. The frame has the rows as they were, and only
+// a redraw of them all puts everything where the window has it now.
+func TestImagesOfAResizedWindowStayByTheirText(t *testing.T) {
+	const update = "\x1b[40;1H\x1b[2Kspinner tick"
+	var rows strings.Builder
+	for row := 1; row <= 40; row++ {
+		fmt.Fprintf(&rows, "\x1b[%d;1H\x1b[2Krow %d", row, row)
+	}
+	const placed = "\x1b[%d;10H\x1b_Ga=p,i=1,"
+	for name, test := range map[string]struct {
+		redraw    string
+		row       int
+		textFirst bool
+	}{
+		"an update":      {update, 20, false},
+		"every row anew": {"\x1b_Ga=d,d=a,q=2\x1b\\" + rows.String() + "\x1b[5;10H\x1b_Ga=p,i=1,c=2,r=1,C=1,q=2\x1b\\" + update, 5, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, window, conn := attachDuringRedrawFrom(t, 100, 50, "\x1b[?1049h\x1b[2J\x1b[20;1Hbeside it"+placedImage(1, 20, 10)+"\x1b[50;1Hready")
+			server.handleWindowOutput(window.id, []byte(test.redraw))
+			resumeHeldRedraw(t, server, window)
+			got := conn.String()
+			at, tick := strings.Index(got, fmt.Sprintf(placed, test.row)), strings.Index(got, update)
+			if at < 0 || tick < 0 || (tick < at) != test.textFirst || strings.Count(got, "\x1b_Ga=p,i=1,") != 1 {
+				t.Errorf("the image is placed on row %d at %d, the redraw is at %d: %q", test.row, at, tick, got)
+			}
+		})
 	}
 }
 

@@ -169,6 +169,25 @@ func redrawWithoutImages(redraw []byte, images []string) (text []byte, ok bool) 
 	}
 }
 
+// placesImagesAfterRedraw reports whether s, the model after redraw, has the
+// images where a client has them that applied redraw to frame, the text of the
+// screen before it. It has not when redraw scrolled an image off the screen: the
+// client crops that one, or keeps it in its scrollback. Nor has it when the size
+// changed in between, unless redraw painted over all that this moved.
+func (s *terminalScreen) placesImagesAfterRedraw(before *terminalScreen, frame, redraw []byte) bool {
+	if s.kittyScrolledOff != before.kittyScrolledOff {
+		return false
+	}
+	if s.width == before.width && s.height == before.height {
+		return true
+	}
+	client := newTerminalScreen(s.width, s.height)
+	client.Write(frame)
+	client.Write(redraw)
+	want, got := s.grid(), client.grid()
+	return got.cursorRow == want.cursorRow && got.cursorCol == want.cursorCol && vtRowsEqual(got.rows, want.rows)
+}
+
 // foregroundReplayPartsLocked returns what a window whose program redraws it
 // needs before that redraw: the main screen behind an alternate-screen
 // program, the images of the replay and those that follow it.

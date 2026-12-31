@@ -386,6 +386,16 @@ func (c vtCell) blank() bool {
 	return (c.r == 0 || c.r == ' ') && len(c.comb) == 0 && c.width != 0
 }
 
+// vtRowsEqual reports whether two grids show the same text and colours. Like a
+// frame, it keeps a cell nothing was written to apart from a written space.
+func vtRowsEqual(a, b [][]vtCell) bool {
+	return slices.EqualFunc(a, b, func(a, b []vtCell) bool {
+		return slices.EqualFunc(a, b, func(x, y vtCell) bool {
+			return x.r == y.r && x.width == y.width && x.attrs == y.attrs && slices.Equal(x.comb, y.comb)
+		})
+	})
+}
+
 // unwritten reports a cell nothing was written to, or one an erase cleared;
 // a written space does not count.
 func (c vtCell) unwritten() bool {

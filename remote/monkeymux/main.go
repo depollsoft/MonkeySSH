@@ -13058,18 +13058,16 @@ func (s *muxServer) resumePausedAttachForwarding(
 					buffered = queryData
 					failoverBuffered = queryData
 					secondaryBuffered = nil
-				} else if screen := window.screenLocked(); frame.late && len(window.kittyImageOrder) > 0 &&
-					screen.kittyScrolledOff == window.redrawForwardingFallbackScreen.kittyScrolledOff {
+				} else if screen := window.screenLocked(); frame.late && len(window.kittyImageOrder) > 0 {
 					// The redraw may paint every row anew, as Pi's does, over a
 					// frame that was made for another size. So it goes before the
-					// images too, which are placed where it left them. One that
-					// scrolled an image off the screen comes after them, as only
-					// the client can crop that image or keep it in its scrollback.
+					// images too, which are placed where it left them.
 					redrawn := s.foregroundHistoryFallbackReplayForClientLocked(window, screen, fallbackClientHas)
 					text, ok := redrawWithoutImages(buffered, redrawn.imageIDs)
 					failoverText, failoverOk := redrawWithoutImages(failoverBuffered, redrawn.imageIDs)
 					secondaryText, secondaryOk := redrawWithoutImages(secondaryBuffered, redrawn.imageIDs)
-					if ok && failoverOk && secondaryOk && redrawn.late && len(redrawn.images) > 0 {
+					if ok && failoverOk && secondaryOk && redrawn.late && len(redrawn.images) > 0 &&
+						screen.placesImagesAfterRedraw(window.redrawForwardingFallbackScreen, frame.text, secondaryText) {
 						frame.images, frame.imageIDs, frame.afterRedraw = redrawn.images, redrawn.imageIDs, true
 						buffered, failoverBuffered, secondaryBuffered = text, failoverText, secondaryText
 					}
