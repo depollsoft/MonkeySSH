@@ -2036,6 +2036,10 @@ int _utf8ByteLengthRange(String value, int start, int end) {
   return bytes;
 }
 
+/// UTF-8 cost of retaining both sides of a file comparison.
+int acpDiffSourceBytes(String? oldText, String newText) =>
+    _utf8ByteLength(oldText ?? '') + _utf8ByteLength(newText);
+
 int _approximateToolContentBytes(AcpToolContent content) =>
     _toolContentByteCache[content] ??=
         _approximateJsonBytes(content.meta) +
@@ -2052,8 +2056,7 @@ int _approximateToolContentBytes(AcpToolContent content) =>
             :final patch,
           ) =>
             _utf8ByteLength(path) +
-                _utf8ByteLength(oldText ?? '') +
-                _utf8ByteLength(newText) +
+                acpDiffSourceBytes(oldText, newText) +
                 (patch == null
                     ? 0
                     : _utf8ByteLength(patch.text) +

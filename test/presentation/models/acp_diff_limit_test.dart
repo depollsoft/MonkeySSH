@@ -520,6 +520,51 @@ void main() {
     expect(listed, inExclusiveRange(0, 40));
   });
 
+  test('inline UI cannot fund a comparison synthesized from raw input', () {
+    final pair = {'oldText': 'a' * 600000, 'newText': 'b' * 600000};
+    for (final input in [
+      pair,
+      {
+        'edits': [pair],
+      },
+      {'oldText': '界' * 200000, 'newText': '字' * 200000},
+      {'content': 'x' * 1200000},
+    ]) {
+      final chat = AcpTimelineBuilder();
+      _apply(chat, {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'raw-ui',
+        'title': 'edit',
+        'kind': 'edit',
+        'status': 'completed',
+        'rawInput': {'path': _path, ...input},
+        'content': [
+          {
+            'type': 'content',
+            'content': {'type': 'text', 'text': 'x' * 1500000},
+          },
+          {
+            'type': 'content',
+            'content': {
+              'type': 'resource',
+              'resource': {
+                'uri': 'ui://example/resource',
+                'mimeType': 'text/html;profile=mcp-app',
+                'text': 'x' * 2000000,
+              },
+            },
+          },
+        ],
+      });
+      final diff = _card(chat).diffs.single;
+      expect(diff.path, _path);
+      expect(diff.fastLineCounts, isNull);
+      expect(diff.unifiedDiff, endsWith(kAcpDiffLeftOutNotice));
+      expect(diff.oldText, isNull);
+      expect(diff.newText, isNull);
+    }
+  });
+
   test('inline UI cannot pay for an oversized structured diff', () {
     final chat = AcpTimelineBuilder();
     _apply(chat, {

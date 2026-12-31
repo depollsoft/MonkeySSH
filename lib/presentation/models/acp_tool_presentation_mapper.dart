@@ -16,7 +16,8 @@ import '../../domain/models/acp_tool_meta.dart';
 import '../../domain/models/acp_tool_subject.dart';
 import '../widgets/syntax_highlight_language.dart';
 import 'acp_timeline.dart';
-import 'acp_timeline_mapper.dart' show countAcpUnifiedDiffLines;
+import 'acp_timeline_mapper.dart'
+    show countAcpUnifiedDiffLines, kAcpDiffLeftOutNotice;
 
 /// Maximum number of structured search matches surfaced per tool call.
 const int kAcpMaxSearchMatches = 200;
@@ -776,6 +777,29 @@ List<AcpDiff> _computeSynthesizedDiffs({
       ]) ??
       locations.firstOrNull?.path;
 
+  // Raw input may have borrowed capacity reserved for an inline UI
+  // resource. Bound the whole batch before installing either callback.
+  var remaining = const d.AcpTimelineLimits().maxEntryBytes;
+  AcpDiff comparison(String path, String? before, String after) {
+    if ((before?.length ?? 0) + after.length > remaining ||
+        (remaining -= d.acpDiffSourceBytes(before, after)) < 0) {
+      remaining = 0;
+      return AcpDiff(
+        path: path,
+        unifiedDiff: '--- a/$path\n+++ b/$path\n$kAcpDiffLeftOutNotice',
+      );
+    }
+    return AcpDiff.lazy(
+      path: path,
+      computeUnifiedDiff: () =>
+          buildUnifiedDiff(path: path, oldText: before, newText: after),
+      computeLineCounts: () =>
+          countAcpUnifiedDiffLines(oldText: before, newText: after),
+      oldText: before,
+      newText: after,
+    );
+  }
+
   // 2. Single-hunk old/new replacement pairs.
   final oldText = _firstStringAllowEmpty(inputMap, const [
     'old_string',
@@ -790,21 +814,8 @@ List<AcpDiff> _computeSynthesizedDiffs({
     'new_text',
   ]);
   if (oldText != null || newText != null) {
-    final path = filePath ?? 'changes';
-    final effectiveNew = newText ?? '';
     return List<AcpDiff>.unmodifiable(<AcpDiff>[
-      AcpDiff.lazy(
-        path: path,
-        computeUnifiedDiff: () => buildUnifiedDiff(
-          path: path,
-          oldText: oldText,
-          newText: effectiveNew,
-        ),
-        computeLineCounts: () =>
-            countAcpUnifiedDiffLines(oldText: oldText, newText: effectiveNew),
-        oldText: oldText,
-        newText: effectiveNew,
-      ),
+      comparison(filePath ?? 'changes', oldText, newText ?? ''),
     ]);
   }
 
@@ -832,21 +843,7 @@ List<AcpDiff> _computeSynthesizedDiffs({
           _firstString(editMap, const ['file_path', 'filePath', 'path']) ??
           filePath ??
           'changes';
-      final effectiveNew = editNew ?? '';
-      diffs.add(
-        AcpDiff.lazy(
-          path: editPath,
-          computeUnifiedDiff: () => buildUnifiedDiff(
-            path: editPath,
-            oldText: editOld,
-            newText: effectiveNew,
-          ),
-          computeLineCounts: () =>
-              countAcpUnifiedDiffLines(oldText: editOld, newText: effectiveNew),
-          oldText: editOld,
-          newText: effectiveNew,
-        ),
-      );
+      diffs.add(comparison(editPath, editOld, editNew ?? ''));
     }
     if (diffs.isNotEmpty) return List<AcpDiff>.unmodifiable(diffs);
   }
@@ -863,13 +860,7 @@ List<AcpDiff> _computeSynthesizedDiffs({
     ]);
     if (content != null) {
       return List<AcpDiff>.unmodifiable(<AcpDiff>[
-        AcpDiff.lazy(
-          path: filePath,
-          computeUnifiedDiff: () =>
-              buildUnifiedDiff(path: filePath, newText: content),
-          computeLineCounts: () => countAcpUnifiedDiffLines(newText: content),
-          newText: content,
-        ),
+        comparison(filePath, null, content),
       ]);
     }
   }
