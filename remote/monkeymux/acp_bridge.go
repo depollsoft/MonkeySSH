@@ -51,11 +51,17 @@ const (
 	// drains the retained replay, which it reads from the bridge's own event
 	// slice rather than a copy.
 	acpClientLiveQueueCapacity = 1024 + 4
+	// A client this many bytes behind is detached too, however few frames they
+	// are. It resumes from its last ACK, so the limit stays well below what the
+	// replay retains.
+	acpClientLiveQueueMaxBytes = 16 * 1024 * 1024
 	// While a history load runs, the provider's output is read only as fast as
-	// the clients take it: past this many queued frames the reader waits. The
-	// rest of the queue is for frames that do not come from the provider.
-	acpLoadQueueHighWater = acpClientLiveQueueCapacity / 2
-	// A client that takes nothing from its full queue for this long, for
+	// the clients take it: past this many queued frames, or before a frame that
+	// would bring the queue past this many bytes, the reader waits. The rest of
+	// the queue is for frames that do not come from the provider.
+	acpLoadQueueHighWater      = acpClientLiveQueueCapacity / 2
+	acpLoadQueueHighWaterBytes = acpClientLiveQueueMaxBytes / 2
+	// A client that takes nothing of its full queue for this long, for
 	// instance because it still reads a long replay, is detached rather than
 	// waited for. Well below the time other devices give a request.
 	acpLoadClientStall = 10 * time.Second
@@ -294,9 +300,16 @@ type acpBridgeClient struct {
 	done     chan struct{}
 	doneOnce sync.Once
 	// room is signalled when a frame leaves send; see waitForLoadClients.
-	// lastTaken is when that last happened, in Unix nanoseconds.
+	// lastTaken is when that last happened, or when the client last took a
+	// part of such a frame, in Unix nanoseconds.
 	room      chan struct{}
 	lastTaken atomic.Int64
+	// sendsQueue is the writer's own: it is through with the replay and sends
+	// what is in send.
+	sendsQueue bool
+	// queuedBytes is the Data of the frames in send, and of a frame that is
+	// being put there; see tryEnqueueAcpClient.
+	queuedBytes atomic.Int64
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
 	// events snapshotted at attach, of which those after replayAfter are
@@ -344,6 +357,12 @@ func (c *acpBridgeClient) cancel() {
 		close(c.done)
 		_ = c.conn.Close()
 	})
+}
+
+// noteTaken records that the writer took message from send.
+func (c *acpBridgeClient) noteTaken(message acpWireMessage) {
+	c.queuedBytes.Add(-int64(len(message.Data)))
+	c.noteRoom()
 }
 
 func (c *acpBridgeClient) noteRoom() {
@@ -1730,7 +1749,9 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 // Only session/update frames wait. A request or a response the bridge has read
 // goes out at once, into the part of the queue kept free for it. A client that
 // takes nothing for acpLoadClientStall is detached, and resumes from its last
-// ACK. Outside a load the agent never waits for a client.
+// ACK. A device that already shows the conversation gets only the number of such
+// an update, see loadOwnerLocked, so the update's size doesn't count for it.
+// Outside a load the agent never waits for a client.
 func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 	stall := b.loadClientStall
 	if stall <= 0 {
@@ -1738,12 +1759,28 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 	}
 	started := time.Now()
 	checked := false
+	var update struct {
+		Method string `json:"method"`
+		Params struct {
+			SessionID string `json:"sessionId"`
+			Update    struct {
+				Kind string `json:"sessionUpdate"`
+			} `json:"update"`
+		} `json:"params"`
+	}
 	for {
 		var behind *acpBridgeClient
 		b.mu.Lock()
 		if len(b.loadingSessions) > 0 {
+			var route acpEventRoute
+			if checked && update.Params.Update.Kind != "state_update" {
+				route.only = b.loadOwnerLocked(update.Params.SessionID)
+			}
 			for _, client := range b.clients {
-				if len(client.send) >= acpLoadQueueHighWater {
+				queued := client.queuedBytes.Load()
+				if len(client.send) >= acpLoadQueueHighWater ||
+					queued > 0 && queued+int64(len(frame)) > acpLoadQueueHighWaterBytes &&
+						!b.passiveForLocked(client, route, "") {
 					behind = client
 					break
 				}
@@ -1754,13 +1791,13 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 			return
 		}
 		if !checked {
-			var update struct {
-				Method string `json:"method"`
-			}
-			if json.Unmarshal(frame, &update) != nil || update.Method != "session/update" {
+			_ = json.Unmarshal(frame, &update)
+			if update.Method != "session/update" {
 				return
 			}
+			// Look again, now that it is known whom the update goes to.
 			checked = true
+			continue
 		}
 		// Every client's time runs from the start of this wait, so that
 		// several stalled ones hold the agent no longer than one.
@@ -1768,13 +1805,18 @@ func (b *acpBridge) waitForLoadClients(frame json.RawMessage) {
 		if taken := time.Unix(0, behind.lastTaken.Load()); taken.After(since) {
 			since = taken
 		}
-		timer := time.NewTimer(time.Until(since.Add(stall)))
+		left := time.Until(since.Add(stall))
+		if left <= 0 {
+			b.detachClient(behind.id)
+			continue
+		}
+		timer := time.NewTimer(left)
 		select {
 		case <-behind.room:
 		case <-behind.done:
 		case <-behind.displaced:
 		case <-timer.C:
-			b.detachClient(behind.id)
+			// Look again: it may have taken a part of a large frame.
 		}
 		timer.Stop()
 	}
@@ -3844,20 +3886,28 @@ func (b *acpBridge) publishRouted(
 	return true
 }
 
+// tryEnqueueAcpClient queues message for the client's writer. It reports false,
+// with nothing queued, when the client is gone or too far behind. The size of
+// one frame never counts against it: only what already waits does.
 func tryEnqueueAcpClient(client *acpBridgeClient, message acpWireMessage) bool {
 	select {
 	case <-client.done:
 		return false
 	default:
 	}
-	select {
-	case <-client.done:
-		return false
-	case client.send <- message:
-		return true
-	default:
-		return false
+	// Counted first: the writer may take the frame, and take its bytes off
+	// again, before the send below has returned.
+	size := int64(len(message.Data))
+	if client.queuedBytes.Add(size)-size < acpClientLiveQueueMaxBytes {
+		select {
+		case <-client.done:
+		case client.send <- message:
+			return true
+		default:
+		}
 	}
+	client.queuedBytes.Add(-size)
+	return false
 }
 
 func (b *acpBridge) failProviderProtocol() {
@@ -4715,62 +4765,47 @@ func replayHasGap(replay []acpReplayEvent, after uint64, highWater uint64) bool 
 	return expected != highWater+1
 }
 
-// acpDeadlineWriter applies a per-chunk write deadline to each socket write
-// and clears it once the write returns, so a stalled peer cannot block a
-// bridge writer goroutine indefinitely while an idle connection has no active
-// deadline.
+// acpDeadlineWriter gives up once its peer stalls for timeout, so it cannot
+// block a bridge writer goroutine indefinitely; see writeWhileTaken. The
+// deadline is cleared once a write returns: an idle connection has none.
 type acpDeadlineWriter struct {
 	conn    net.Conn
 	timeout time.Duration
+	// client, when set, is told when a part of its queue got through.
+	client *acpBridgeClient
 }
 
 func (w acpDeadlineWriter) Write(p []byte) (int, error) {
 	total := 0
-	for len(p) > 0 {
-		chunk := p
-		if len(chunk) > attachWriteChunkBytes {
-			chunk = p[:attachWriteChunkBytes]
+	var err error
+	for total < len(p) && err == nil {
+		var written int
+		written, err = writeWhileTaken(w.conn, p[total:min(total+attachWriteChunkBytes, len(p))], w.timeout)
+		total += written
+		if written > 0 && w.client != nil && w.client.sendsQueue {
+			w.client.lastTaken.Store(time.Now().UnixNano())
 		}
-		if w.timeout > 0 {
-			_ = w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
-		}
-		n, err := w.conn.Write(chunk)
-		total += n
-		if err != nil {
-			if w.timeout > 0 {
-				_ = w.conn.SetWriteDeadline(time.Time{})
-			}
-			return total, err
-		}
-		if n <= 0 {
-			if w.timeout > 0 {
-				_ = w.conn.SetWriteDeadline(time.Time{})
-			}
-			return total, io.ErrUnexpectedEOF
-		}
-		p = p[n:]
 	}
-	if w.timeout > 0 {
-		_ = w.conn.SetWriteDeadline(time.Time{})
-	}
-	return total, nil
+	_ = w.conn.SetWriteDeadline(time.Time{})
+	return total, err
 }
 
 func (b *acpBridge) clientWriteTimeoutDuration() time.Duration {
 	if b.clientWriteTimeout > 0 {
 		return b.clientWriteTimeout
 	}
-	return socketTimeout
+	return clientStallTimeout
 }
 
 func (b *acpBridge) writeClient(client *acpBridgeClient) {
 	bw := bufio.NewWriterSize(
-		acpDeadlineWriter{conn: client.conn, timeout: b.clientWriteTimeoutDuration()},
+		acpDeadlineWriter{conn: client.conn, timeout: b.clientWriteTimeoutDuration(), client: client},
 		32*1024,
 	)
 	if !b.writeClientReplay(client, bw) {
 		return
 	}
+	client.sendsQueue = true
 	for {
 		// Prefer cancellation when both it and a queued message are ready. This
 		// avoids retaining a writer goroutine for a disconnected idle client.
@@ -4791,7 +4826,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 			writeLeaseNotice(client)
 			return
 		case message = <-client.send:
-			client.noteRoom()
+			client.noteTaken(message)
 		}
 		if err := writeAcpWireFrame(bw, message); err != nil {
 			b.detachClient(client.id)
@@ -4819,7 +4854,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 				case <-client.displaced:
 					displaced = true
 				case next := <-client.send:
-					client.noteRoom()
+					client.noteTaken(next)
 					if err := writeAcpWireFrame(bw, next); err != nil {
 						b.detachClient(client.id)
 						return
