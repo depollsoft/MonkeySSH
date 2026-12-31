@@ -3,7 +3,7 @@ part of 'sftp_client.dart';
 /// A read or write of file data that waits for its turn in a
 /// [_TransferWindow].
 class _Transfer {
-  _Transfer(this.id, this.file, this.bytes, this.onCut, {this.isRest = false});
+  _Transfer(this.id, this.file, this.bytes, this.onCut, {this.restOf});
 
   final int id;
 
@@ -11,8 +11,8 @@ class _Transfer {
 
   int bytes;
 
-  /// Whether it is the rest of a request whose first piece is being sent.
-  final bool isRest;
+  /// The id of the first piece, which is being sent, if this is the rest.
+  final int? restOf;
 
   /// Adds the rest of a request that is sent for its first [bytes] only.
   final void Function(int bytes) onCut;
@@ -170,10 +170,14 @@ class _TransferWindow {
     if (_underWay.isEmpty) {
       _lastQuick = _clock.elapsed;
       // Not between small files that move one after the other.
-      if (_lastQuick - _rateSince > _rateAge * 2) _smallLimit = _small;
+      if (_lastQuick - _rateSince > _rateAge * 2) {
+        _smallLimit = _small;
+        // The way may have become longer. A try for more has to wait.
+        if (_leavesRoom?.call() ?? false) _quickest = null;
+      }
     }
     final queue = _waiting[transfer.file] ??= Queue();
-    if (transfer.isRest) {
+    if (transfer.restOf != null) {
       queue.addFirst(transfer);
     } else {
       queue.add(transfer);

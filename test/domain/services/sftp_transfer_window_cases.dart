@@ -787,6 +787,26 @@ void registerDomainServicesSftpTransferWindowTests() {
         });
       });
 
+      test('learns after a pause that the way has become longer', () {
+        Duration time({required bool hasChanged}) => fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 2 * _mib,
+            delay: Duration(milliseconds: hasChanged ? 25 : 150),
+            transfersLeaveRoom: () => isUsed,
+          );
+          Future<void> upload(String name) =>
+              server.upload(_mib - _kib, name: name);
+          server
+            ..time(() => upload('first'))
+            ..delay = const Duration(milliseconds: 150);
+          async.elapse(const Duration(seconds: 10));
+          return server.time(() => upload('second'));
+        });
+
+        expect(time(hasChanged: true), lessThan(time(hasChanged: false) * 1.1));
+      });
+
       test('does not try for more soon after the last touch', () {
         for (var pause = 1; pause <= 12; pause++) {
           fakeAsync((async) {
@@ -1027,37 +1047,45 @@ void registerDomainServicesSftpTransferWindowTests() {
         });
       }
 
-      test('ends once the server has been silent for the limit', () {
-        for (var moment = 0; moment < 10; moment++) {
-          fakeAsync((async) {
-            const limit = Duration(seconds: 10);
-            final server = _Server(
-              async,
-              bytesPerSecond: 64 * _kib,
-              transfersLeaveRoom: () => isUsed,
-            );
-            Duration? endedAt;
-            SftpClient.withRequestTimeout(
-              limit,
-              () => server.download('big'),
-            ).then<void>(
-              (_) {},
-              onError: (Object error) {
-                expect(error, isA<TimeoutException>());
-                endedAt = async.elapsed;
-              },
-            );
-            async.elapse(Duration(seconds: 45, milliseconds: 37 * moment));
-            expect(endedAt, isNull);
-            server.silent = true;
-            final silentAt = async.elapsed;
-            async.elapse(limit * 2);
-            expect(endedAt! - silentAt, greaterThan(limit * 0.95));
-            // The last pieces were still on their way.
-            expect(endedAt! - silentAt, lessThan(limit * 1.1));
-          });
-        }
-      });
+      for (final (what, start) in [
+        ('upload', (_Server server) => server.upload(8 * _mib)),
+        ('download', (_Server server) => server.download('big')),
+      ]) {
+        test(
+          'ends the $what once the server has been silent for the limit',
+          () {
+            for (var moment = 0; moment < 10; moment++) {
+              fakeAsync((async) {
+                const limit = Duration(seconds: 10);
+                final server = _Server(
+                  async,
+                  bytesPerSecond: 64 * _kib,
+                  transfersLeaveRoom: () => isUsed,
+                );
+                Duration? endedAt;
+                SftpClient.withRequestTimeout(
+                  limit,
+                  () => start(server),
+                ).then<void>(
+                  (_) {},
+                  onError: (Object error) {
+                    expect(error, isA<TimeoutException>());
+                    endedAt = async.elapsed;
+                  },
+                );
+                async.elapse(Duration(seconds: 45, milliseconds: 37 * moment));
+                expect(endedAt, isNull);
+                server.silent = true;
+                final silentAt = async.elapsed;
+                async.elapse(limit * 2);
+                expect(endedAt! - silentAt, greaterThan(limit * 0.95));
+                // The last pieces were still on their way.
+                expect(endedAt! - silentAt, lessThan(limit * 1.1));
+              });
+            }
+          },
+        );
+      }
 
       test('ends with its file, in the middle of a read', () {
         for (var moment = 0; moment < 10; moment++) {

@@ -510,8 +510,9 @@ class SftpClient {
 
   /// Sends the [request] for [transfer] when it is its turn.
   ///
-  /// The limit on its reply already runs while it waits. It is in the queue once
-  /// this returns, so that the rest of a read follows its first piece.
+  /// The limit on its reply already runs while it waits, and goes on for the
+  /// rest of a request that is cut. It is in the queue once this returns, so that
+  /// the rest follows its first piece.
   Future<SftpResponsePacket> _sendInTurn(
     _Transfer transfer,
     _TransferWindow window,
@@ -520,6 +521,7 @@ class SftpClient {
   ) async {
     transfer.file._mustNotBeClosed();
     final id = transfer.id;
+    if (_movedUpAt[transfer.restOf] case final at?) _movedUpAt[id] = at;
     final reply = _waitReply(id);
     window.add(transfer, () => _sendOrFail(request()));
     try {
@@ -571,7 +573,7 @@ class SftpClient {
     int id,
     Future<SftpResponsePacket> reply,
   ) async {
-    _movedUpAt[id] = _clock.elapsed;
+    _movedUpAt[id] ??= _clock.elapsed;
     try {
       while (true) {
         // A listing that is done forgets the requests it still waited for.
@@ -631,21 +633,22 @@ class SftpClient {
   ) {
     final zone = Zone.current;
     final pieces = <int, Future<SftpResponsePacket>>{};
-    void send(int offset, int length, {bool isRest = false}) {
+    void send(int offset, int length, {int? restOf}) {
+      final id = _requestId.next;
       final transfer = _Transfer(
-        _requestId.next,
+        id,
         file,
         length,
         (bytes) => zone.run(
-          () => send(offset + bytes, length - bytes, isRest: true),
+          () => send(offset + bytes, length - bytes, restOf: id),
         ),
-        isRest: isRest,
+        restOf: restOf,
       );
       pieces[offset] = _sendInTurn(
         transfer,
         window,
         timeout,
-        () => request(transfer.id, offset, transfer.bytes),
+        () => request(id, offset, transfer.bytes),
       )..ignore();
     }
 
