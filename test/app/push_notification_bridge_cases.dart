@@ -403,6 +403,27 @@ void registerAppPushNotificationBridgeTests() {
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
 
+    testWidgets('a Live Activity cannot pick a fork from a bridge alone', (
+      tester,
+    ) async {
+      final notifications = _ActivityNotifications()
+        ..delivered = [
+          const DeliveredNotification.remote('collapse', 'sealed'),
+        ];
+      final (_, _, router) = await _pump(
+        tester,
+        target: const PushNavigationTarget(
+          hostId: 4,
+          kind: PushEventKind.input,
+          bridgeId: '0123456789abcdef0123456789abcdef',
+        ),
+        notifications: notifications,
+      );
+      await tapActivity(tester, 'waiting/$sealedDigest');
+      expect(router.state.extra, WaitingNavigation.showList);
+      expect(router.canPop(), isFalse);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
     testWidgets(
       'a question Live Activity opens its delivered chat above Connections',
       (tester) async {

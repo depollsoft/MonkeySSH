@@ -114,12 +114,16 @@ class ConnectionsWaitingSectionState
   EngagementTimer? _ageTicker;
   WaitingOnYouSnapshot _snapshot = WaitingOnYouSnapshot.empty;
   Object? _opening;
+  int _revealGeneration = 0;
   final _conversations = <Object, _Conversation>{};
   int _lastOrdinal = 0;
 
   /// A previous visit may have left the list scrolled past the requests.
   /// Only a single attached decision can be opened without choosing a row.
   void reveal({required bool openSingle}) {
+    // A newer tap supersedes a pending lookup, even for the same row.
+    _revealGeneration++;
+    if (_opening != null) setState(() => _opening = null);
     if (!attentionSurfaceVisible(context)) return;
     final position = Scrollable.of(context).position;
     position.jumpTo(position.minScrollExtent);
@@ -166,6 +170,7 @@ class ConnectionsWaitingSectionState
             session,
     ];
     if (candidates.isEmpty) return;
+    final generation = _revealGeneration;
     setState(() => _opening = item.identity);
     try {
       final location = await resolveWaitingOnYouLocation(
@@ -176,7 +181,9 @@ class ConnectionsWaitingSectionState
       );
       // The user may have left, or the agent replaced this request with
       // another in the very same session during the window lookup.
-      if (!mounted || !_pending(item)) return;
+      if (!mounted || generation != _revealGeneration || !_pending(item)) {
+        return;
+      }
       if (location == null) {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
@@ -202,7 +209,9 @@ class ConnectionsWaitingSectionState
       }
       _navigate(location, extra: item.request);
     } finally {
-      if (mounted) setState(() => _opening = null);
+      if (mounted && generation == _revealGeneration) {
+        setState(() => _opening = null);
+      }
     }
   }
 

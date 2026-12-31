@@ -2712,14 +2712,14 @@ class _ConnectionsPanel extends ConsumerWidget {
         const PanelHeader(title: 'connections'),
         Expanded(
           child: connectionIds.isEmpty
-              ? const Center(
+              ? Center(
                   child: SingleChildScrollView(
-                    padding: EdgeInsets.symmetric(horizontal: 24),
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        ConnectionsWaitingSection(),
-                        BrandEmptyState(
+                        ConnectionsWaitingSection(key: waitingKey),
+                        const BrandEmptyState(
                           title: 'no active sessions',
                           message:
                               'Open a host and your live terminals show up '

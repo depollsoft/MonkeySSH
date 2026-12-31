@@ -248,6 +248,7 @@ class _LiveActivityTapObserver with WidgetsBindingObserver {
 class _PushNotificationBridgeState
     extends ConsumerState<PushNotificationBridge> {
   _LiveActivityTapObserver? _activityTaps;
+  int _activityTapGeneration = 0;
   AppLifecycleListener? _lifecycle;
   StreamSubscription<PushRemoteMessage>? _foregroundMessages;
   StreamSubscription<PushRemoteMessage>? _openedMessages;
@@ -742,6 +743,7 @@ class _PushNotificationBridgeState
     String? digest, {
     required bool waiting,
   }) async {
+    final generation = ++_activityTapGeneration;
     if (digest == null) {
       _navigation.add(
         const _PushTap(null, waiting: WaitingNavigation.openSingle),
@@ -749,9 +751,13 @@ class _PushNotificationBridgeState
       return;
     }
     final payload = await _deliveredActivityPayload(digest);
-    if (!mounted) return;
+    if (!mounted || generation != _activityTapGeneration) return;
     if (payload != null) {
-      await _handleOpenedMessage(_localPushMessage(payload), waiting: waiting);
+      await _handleOpenedMessage(
+        _localPushMessage(payload),
+        waiting: waiting,
+        activityGeneration: generation,
+      );
     } else if (waiting) {
       _showWaitingList();
     }
@@ -807,6 +813,7 @@ class _PushNotificationBridgeState
   Future<void> _handleOpenedMessage(
     PushRemoteMessage message, {
     bool waiting = false,
+    int? activityGeneration,
   }) async {
     final payload = message.encryptedPayload;
     // A fresh tap on a waiting activity can revisit the same alert.
@@ -818,8 +825,17 @@ class _PushNotificationBridgeState
         .read(pushNotificationControllerProvider.notifier)
         .resolve(message);
     if (!mounted || target?.kind == PushEventKind.clear) return;
+    if (activityGeneration != null &&
+        activityGeneration != _activityTapGeneration) {
+      return;
+    }
+    // A bridge can serve multiple forks. Without the reference, following
+    // the bridge would pick whichever conversation happened to load first.
     if (waiting &&
-        (target == null || !target.hasWindow && target.bridgeId == null)) {
+        (target == null ||
+            (target.bridgeId == null
+                ? !target.hasWindow
+                : target.acpSessionRef == null))) {
       _showWaitingList();
       return;
     }

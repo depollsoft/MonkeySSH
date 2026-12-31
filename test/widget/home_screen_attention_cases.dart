@@ -798,6 +798,36 @@ void registerWidgetHomeScreenAttentionTests() {
     });
 
     testWidgets(
+      'a newer Live Activity tap cancels an unfinished question lookup',
+      (tester) async {
+        final chat = decisions(['a']);
+        manager.emit(AcpSessionManagerState(sessions: [chat]));
+        await pumpHome(tester);
+        final gate = Completer<List<TmuxWindow>>();
+        when(() => monkeyMux.listWindows(sessions.last, 'side'))
+            .thenAnswer((_) => gate.future);
+        router.go(
+          buildTmuxAlertHomeLocation(),
+          extra: WaitingNavigation.openSingle,
+        );
+        await tester.pump();
+        await tester.pump();
+        final opening = find.byKey(const ValueKey('waiting-on-you-opening'));
+        expect(opening, findsOneWidget);
+        router.go(
+          buildTmuxAlertHomeLocation(),
+          extra: WaitingNavigation.showList,
+        );
+        await tester.pump();
+        await tester.pump();
+        gate.complete(windows[9]!);
+        await tester.pumpAndSettle();
+        expect(opened, isEmpty);
+        expect(opening, findsNothing);
+      },
+    );
+
+    testWidgets(
       'a waiting Live Activity returns a scrolled list to the requests',
       (tester) async {
         manager.emit(
@@ -1409,6 +1439,33 @@ void registerWidgetHomeScreenAttentionTests() {
         expect(find.text('no active sessions'), findsOneWidget);
         expect(find.byType(WaitingOnYouRow), findsNothing);
         expect(listCalls, 0);
+      },
+    );
+
+    testWidgets(
+      'a Live Activity reveals notices after the last connection closes',
+      (tester) async {
+        final offline = decisions(['a'])
+            .copyWith(status: AcpConnectionStatus.detached, attached: false);
+        manager.emit(AcpSessionManagerState(sessions: [offline]));
+        await pumpHome(
+          tester,
+          connections: const [],
+          size: const Size(1170, 990),
+        );
+        final notice = find.text('Beta · disconnected');
+        final scroll = Scrollable.of(tester.element(notice)).position;
+        expect(scroll.maxScrollExtent, greaterThan(0));
+        scroll.jumpTo(scroll.maxScrollExtent);
+        await tester.pump();
+        router.go(
+          buildTmuxAlertHomeLocation(),
+          extra: WaitingNavigation.showList,
+        );
+        await tester.pumpAndSettle();
+        expect(scroll.pixels, 0);
+        expect(notice.hitTestable(), findsOneWidget);
+        expect(opened, isEmpty);
       },
     );
 
