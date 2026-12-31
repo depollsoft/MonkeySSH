@@ -540,6 +540,9 @@ String textBeforeAcpDiffs(String output, List<AcpDiff> diffs) {
   return start <= 0 ? '' : output.substring(0, start).trimRight();
 }
 
+/// Whether the output contains a Codex patch header, possibly after prose.
+bool hasAcpCodexPatchHeader(String output) => _codexPatchStart.hasMatch(output);
+
 final _codexPatchStart = RegExp(
   r'^\*\*\* (?:Begin Patch|(?:Update|Add|Delete) File:)',
   multiLine: true,

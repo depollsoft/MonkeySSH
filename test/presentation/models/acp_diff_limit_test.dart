@@ -439,6 +439,17 @@ void main() {
         '*** Begin Patch\n*** Update File: $_path\n@@\n-before\n+after',
         true,
       ),
+      for (final prefix in ['Summary\n*** Begin Patch\n', 'Summary\n'])
+        (
+          'partial Codex with prefix $prefix',
+          '$prefix*** Update File: $_path\n@@\n-before\n+after',
+          true,
+        ),
+      (
+        'complete Codex after a summary',
+        'Summary\n*** Begin Patch\n*** Update File: $_path\n@@\n-before\n+after\n*** End Patch',
+        false,
+      ),
       ('another file', patch.replaceAll(_path, 'other.dart'), true),
       (
         'clipped by the mapper',

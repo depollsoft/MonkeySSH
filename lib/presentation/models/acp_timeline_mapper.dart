@@ -2522,9 +2522,9 @@ AcpToolCallEntry _mapToolCall(
         !text.endsWith('…') &&
         !text.contains('\n…\n')) {
       // Codex patches use a closing marker instead of counted hunks.
-      final codex = text.startsWith('*** Begin Patch');
+      final codex = hasAcpCodexPatchHeader(text);
       final complete = codex
-          ? text.endsWith('*** End Patch')
+          ? text.endsWith('\n*** End Patch')
           : textualDiffs.every((diff) => _hasCompleteHunks(diff.unifiedDiff));
       if (complete) coveredPaths.addAll(textualDiffs.map((diff) => diff.path));
     }
