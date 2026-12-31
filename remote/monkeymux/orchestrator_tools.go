@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -2080,6 +2081,17 @@ func windowShowsAgentExitFallback(lines []string) bool {
 	return false
 }
 
+// agentMayReadPrompt reports whether an agent that owns its new window can be
+// expected to read. On Windows the first output is the console's own, which
+// puts no text on the screen, so the window can go quiet before the agent has
+// drawn anything. Text and bracketed paste together show that it reads. Some
+// turn on bracketed paste seconds before they draw, or never; they get the time
+// that the lookup of their name used to take.
+func agentMayReadPrompt(content *windowContentSnapshot, waited time.Duration) bool {
+	return runtime.GOOS != "windows" || content.BracketedPaste && len(content.Lines) > 0 ||
+		waited >= processCommandRecheckInterval
+}
+
 // deliverInitialPrompt waits briefly for a newly created window to emit its
 // first output and settle before injecting an initial prompt, so shells and
 // TUIs do not drop early bytes during startup. For explicit `agent` launches,
@@ -2110,7 +2122,8 @@ func (c *orchestratorClient) deliverInitialPromptWithTimeout(
 	if expectedAgentTool != "" {
 		settle = orchestratorBootSettle
 	}
-	deadline := time.Now().Add(bootTimeout)
+	started := time.Now()
+	deadline := started.Add(bootTimeout)
 	var lastWritten int64
 	var sawOutputAt time.Time
 	ready := false
@@ -2148,7 +2161,8 @@ func (c *orchestratorClient) deliverInitialPromptWithTimeout(
 				// Confirm a non-shell process owns the pane before injecting an
 				// agent prompt so a failed launch that fell back to an
 				// interactive shell never executes the prompt as shell input.
-				if resp.Window != nil && resp.Window.CurrentCommand != "" && !isShellCommandName(resp.Window.CurrentCommand) {
+				if resp.Window != nil && resp.Window.CurrentCommand != "" && !isShellCommandName(resp.Window.CurrentCommand) &&
+					agentMayReadPrompt(resp.WindowContent, time.Since(started)) {
 					ready = true
 					break
 				}
