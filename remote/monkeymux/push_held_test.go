@@ -97,8 +97,7 @@ func (h *pushHeldTest) lock(device pushTestDevice) {
 func (h *pushHeldTest) selectWindow(id string) {
 	h.server.mu.Lock()
 	defer h.server.mu.Unlock()
-	h.server.activeID = id
-	h.server.windowByIDLocked(id).selectedAt = h.clock.Now()
+	h.server.switchActiveWindowLocked(h.server.windowByIDLocked(id), h.clock.Now())
 }
 
 // after polls until d has passed.
@@ -197,6 +196,32 @@ func TestPushAfterLockGoesByTheTimeOfTheEvent(t *testing.T) {
 	h.expect("asked before the lock", "")
 }
 
+// A window can leave the screen after the status arrived but before it
+// comes off the push queue, without the app sending another presence report.
+func TestPushAfterSwitchGoesByTheTimeOfTheEvent(t *testing.T) {
+	for _, then := range []string{"stay", "lock", "disconnect"} {
+		t.Run(then, func(t *testing.T) {
+			h := newPushHeldTest(t, false)
+			h.server.handleWindowOutput("@1", []byte(programStatusOsc(pushHeldAsks)))
+			h.clock.Advance(50 * time.Millisecond)
+			h.selectWindow("@2")
+			h.clock.Advance(50 * time.Millisecond)
+			switch then {
+			case "lock":
+				h.lock(h.phone)
+			case "disconnect":
+				h.server.mu.Lock()
+				client := h.server.attachClientByIDLocked(h.phone.id)
+				h.server.mu.Unlock()
+				h.server.removeAttachClient(client)
+			}
+			h.deliverQueued()
+			h.after(5 * time.Minute)
+			h.expect("asked before the switch", "")
+		})
+	}
+}
+
 // Another device can turn to the window while the event is still in the queue.
 func TestPushAfterLockCountsALookBeforeTheEventIsHeld(t *testing.T) {
 	for _, stays := range []bool{true, false} {
@@ -236,6 +261,11 @@ func TestPushAfterLockIsForgottenOnceItNoLongerHolds(t *testing.T) {
 		}, ""},
 		{"another turn began in a chat of a much older helper", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) {
 			h.status = acpBridgeInfo{StartedAt: 1, CompletedTurns: h.status.CompletedTurns, InFlightTurn: 1}
+		}, ""},
+		{"too many working sessions, only subagents left", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) {
+			h.status.ActiveChildren = 65
+			h.status.WorkingSessionRefs = nil
+			h.status.InFlightSessionRefs = []string{}
 		}, ""},
 		{"another chat of the agent works", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) { h.works("another") }, "finished"},
 		{"another chat of an older helper works", true, (*pushHeldTest).finishTurn, func(h *pushHeldTest) {
@@ -307,6 +337,24 @@ func TestPushAfterLockLooksAtTheChatFirst(t *testing.T) {
 			h.expect("later", test.want)
 		})
 	}
+}
+
+// The helper only learns of the completion at the next poll. Another
+// device can already have seen it by then.
+func TestPushAfterLockCountsAChatVisitBetweenPolls(t *testing.T) {
+	h := newPushHeldTest(t, true)
+	tablet := newPushTestDevice(t, 2)
+	registerTestAttachClient(t, h.server, &recordingConn{}, tablet.id, 80, 24)
+	h.lock(h.phone)
+	h.after(5 * time.Second)
+	h.clock.Advance(100 * time.Millisecond)
+	h.finishTurn()
+	h.clock.Advance(100 * time.Millisecond)
+	h.look(tablet)
+	h.clock.Advance(100 * time.Millisecond)
+	h.lock(tablet)
+	h.after(time.Minute)
+	h.expect("seen before the next poll", "")
 }
 
 // An ACP v2 agent can answer a prompt long after its turn has ended.
@@ -546,13 +594,16 @@ func TestSelectingAWindowRecordsWhen(t *testing.T) {
 	first, second := server.windows[0], server.windows[1]
 	server.activeID = first.id
 	for _, choose := range []func(string) error{server.selectWindow, server.selectWindowWithoutReplay} {
-		first.selectedAt, second.selectedAt = time.Time{}, time.Time{}
+		first.pushVisit, second.pushVisit = pushWindowVisit{}, pushWindowVisit{}
 		before := time.Now()
-		if err := choose(first.id); err != nil || !first.selectedAt.IsZero() {
-			t.Fatalf("choosing the active window: %v, recorded %v", err, first.selectedAt)
+		if err := choose(first.id); err != nil || !first.pushVisit.selected.IsZero() {
+			t.Fatalf("choosing the active window: %v, recorded %v", err, first.pushVisit.selected)
 		}
-		if err := choose(second.id); err != nil || second.selectedAt.Before(before) {
-			t.Fatalf("choosing another window: %v, recorded %v", err, second.selectedAt)
+		if err := choose(second.id); err != nil || second.pushVisit.selected.Before(before) {
+			t.Fatalf("choosing another window: %v, recorded %v", err, second.pushVisit.selected)
+		}
+		if !first.pushVisit.left.Equal(second.pushVisit.selected) {
+			t.Fatalf("left first at %v, selected second at %v", first.pushVisit.left, second.pushVisit.selected)
 		}
 		if err := choose(first.id); err != nil {
 			t.Fatal(err)

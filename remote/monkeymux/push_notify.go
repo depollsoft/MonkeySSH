@@ -422,6 +422,9 @@ type pushDeferred struct {
 	kind     string
 	alerts   pushAlertCategories
 	at       time.Time
+	// A native completion happened between the previous successful poll
+	// and at. A device may have seen it before the latter poll.
+	earliest time.Time
 	// An entry admits the host reference for this one-off event. Its mask
 	// limits which bells and notices this alias may receive when coalesced.
 	eligible pushEligibility
@@ -475,6 +478,11 @@ func (eligible pushEligibility) recipients(devices []pushDeviceRecord, kind stri
 	return records
 }
 
+type pushWindowVisit struct {
+	selected time.Time // when the window was chosen
+	left     time.Time // when a different window was chosen
+}
+
 // pushServerView is the server state attendance depends on, captured under
 // the server mutex so the notifier never takes it.
 type pushServerView struct {
@@ -491,8 +499,7 @@ type pushServerView struct {
 	// holds the windows whose program reports done or idle.
 	blocked  map[string]string
 	finished map[string]bool
-	// selected is when each window was last chosen as the active one.
-	selected map[string]time.Time
+	visits   map[string]pushWindowVisit
 }
 
 // pushJob is one event addressed to one device.
@@ -1078,14 +1085,14 @@ func (n *pushNotifier) forgetDevice(deviceID string) {
 	}
 }
 
-func (s *muxServer) pushSelectionsLocked() map[string]time.Time {
-	selected := make(map[string]time.Time)
+func (s *muxServer) pushWindowVisitsLocked() map[string]pushWindowVisit {
+	visits := make(map[string]pushWindowVisit)
 	for _, window := range s.windows {
-		if !window.selectedAt.IsZero() {
-			selected[window.id] = window.selectedAt
+		if window.pushVisit != (pushWindowVisit{}) {
+			visits[window.id] = window.pushVisit
 		}
 	}
-	return selected
+	return visits
 }
 
 // pushView captures the state attendance depends on.
@@ -1100,7 +1107,7 @@ func (s *muxServer) pushView(clientIDs []string) pushServerView {
 		titles:   map[string]string{},
 		blocked:  map[string]string{},
 		finished: map[string]bool{},
-		selected: s.pushSelectionsLocked(),
+		visits:   s.pushWindowVisitsLocked(),
 	}
 	for _, window := range s.windows {
 		switch summary := window.programStatusSummaryLocked(); summary.state {
@@ -1136,19 +1143,24 @@ func (r *pushControlRequest) presenceHeartbeat() time.Duration {
 
 // A device can visit a window and switch away between polls. Remember
 // those selections before a lock, chat switch or disconnect ends the visit.
-func (presence *pushPresence) rememberTerminalVisits(selected map[string]time.Time, now time.Time) {
+func (presence *pushPresence) rememberTerminalVisits(visits map[string]pushWindowVisit, now time.Time) {
 	if presence.chat.BridgeID != "" || presence.since.IsZero() {
 		return
 	}
-	for id, at := range selected {
-		if at.Before(presence.since) || now.Sub(at) > pushDeferWindow {
-			continue
-		}
+	for id, visit := range visits {
 		target := pushViewedTarget{windowID: id}
-		if at.After(presence.turned[target]) {
+		// Only turning to a window counts as a look on another device.
+		// For this device the window stayed visible until it was left.
+		if at := visit.selected; !at.Before(presence.since) && now.Sub(at) <= pushDeferWindow &&
+			at.After(presence.turned[target]) {
 			presence.turned[target] = at
 		}
-		if at.After(presence.viewed[target]) {
+		at := visit.left
+		if visit.selected.After(at) {
+			at = visit.selected
+		}
+		if at.After(presence.since) && now.Sub(at) <= pushViewGrace &&
+			at.After(presence.viewed[target]) {
 			presence.viewed[target] = at
 		}
 	}
@@ -1156,13 +1168,13 @@ func (presence *pushPresence) rememberTerminalVisits(selected map[string]time.Ti
 
 // Losing the connection may leave no final presence report. The selection
 // times were captured while this client was still attached.
-func (n *pushNotifier) rememberDetachedVisits(clientID string, selected map[string]time.Time) {
+func (n *pushNotifier) rememberDetachedVisits(clientID string, visits map[string]pushWindowVisit) {
 	now := n.now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, presence := range n.presence {
 		if presence.clientID == clientID && presence.foreground && presence.freshAt(now) {
-			presence.rememberTerminalVisits(selected, now)
+			presence.rememberTerminalVisits(visits, now)
 		}
 	}
 }
@@ -1201,7 +1213,7 @@ func (n *pushNotifier) recordPresence(
 	viewing := foreground && clientID != "" && view.attached[clientID]
 	wasViewing := presence.foreground && n.presentLocked(presence, view, now)
 	if wasViewing {
-		presence.rememberTerminalVisits(view.selected, now)
+		presence.rememberTerminalVisits(view.visits, now)
 	}
 	if viewing {
 		turned := !wasViewing || chat != presence.chat
@@ -1316,6 +1328,18 @@ func (n *pushNotifier) presentLocked(presence *pushPresence, view pushServerView
 	return presence.freshAt(now) && view.attached[presence.clientID]
 }
 
+// A switch does not send a presence report. For a device that still has
+// the terminal open, include switches since the last report.
+func (n *pushNotifier) lastViewedLocked(p *pushPresence, target pushViewedTarget, view pushServerView, now time.Time) time.Time {
+	at := p.viewed[target]
+	if target.windowID != "" && p.chat.BridgeID == "" && p.foreground && n.presentLocked(p, view, now) {
+		if left := view.visits[target.windowID].left; left.After(at) && left.After(p.since) {
+			return left
+		}
+	}
+	return at
+}
+
 // attendingLocked reports whether the device is looking at windowID or did so
 // in the last pushViewGrace.
 func (n *pushNotifier) attendingLocked(
@@ -1339,8 +1363,8 @@ func (n *pushNotifier) attendingLocked(
 			return false
 		}
 	}
-	at, ok := presence.viewed[pushTarget(windowID, chat)]
-	return ok && now.Sub(at) <= pushViewGrace
+	at := n.lastViewedLocked(presence, pushTarget(windowID, chat), view, now)
+	return !at.IsZero() && now.Sub(at) <= pushViewGrace
 }
 
 // pushTarget is what a device shows when it shows chat, or else windowID.
@@ -1385,7 +1409,7 @@ func (n *pushNotifier) unseenLocked(
 ) bool {
 	presence := n.presence[deviceID]
 	return !n.viewingLocked(presence, windowID, chat, view, now) &&
-		presence.viewed[pushTarget(windowID, chat)].Before(at)
+		n.lastViewedLocked(presence, pushTarget(windowID, chat), view, now).Before(at)
 }
 
 // staleLocked reports whether a held event needs no push any more: its device
@@ -1395,8 +1419,9 @@ func (n *pushNotifier) unseenLocked(
 // window, does not say that anybody looks.
 func (n *pushNotifier) staleLocked(event pushDeferred, view pushServerView, now time.Time) bool {
 	target := event.target()
-	since := func(at time.Time) bool { return !at.IsZero() && !at.Before(event.at) }
-	selected := view.selected[target.windowID]
+	earliest := cmp.Or(event.earliest, event.at)
+	since := func(at time.Time) bool { return !at.IsZero() && !at.Before(earliest) }
+	selected := view.visits[target.windowID].selected
 	for deviceID, presence := range n.presence {
 		if since(presence.turned[target]) {
 			return true
@@ -1408,7 +1433,7 @@ func (n *pushNotifier) staleLocked(event pushDeferred, view pushServerView, now 
 			return true
 		}
 		if deviceID == event.deviceID &&
-			(since(presence.viewed[target]) || n.viewingLocked(presence, event.windowID, event.chat, view, now)) {
+			(since(n.lastViewedLocked(presence, target, view, now)) || n.viewingLocked(presence, event.windowID, event.chat, view, now)) {
 			return true
 		}
 	}
@@ -2188,6 +2213,7 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 				kind:     kind,
 				alerts:   alerts,
 				at:       happened,
+				earliest: at,
 			}, devices)
 			continue
 		}
@@ -3008,6 +3034,11 @@ func (n *pushNotifier) observeBridge(bridgeID string, info acpBridgeInfo) (bool,
 	if info.WorkingSessionRefs == nil {
 		// Too many to list, or a bridge before 0.1.387.
 		next.busy, next.busyRefs = info.InFlightTurn > 0, info.InFlightSessionRefs
+		// A request can have returned while its subagents still work.
+		// Their parents need not be among the requests still in flight.
+		if info.ActiveChildren > 0 {
+			next.busy, next.busyRefs = true, nil
+		}
 	}
 	n.bridges[bridgeID] = next
 	if known && previous.startedAt != next.startedAt {
@@ -3065,6 +3096,7 @@ func (n *pushNotifier) deferLocked(event pushDeferred, devices []pushDeviceRecor
 			n.deferred[index].alerts |= event.alerts
 			if existing.held || event.held {
 				n.deferred[index].at, n.deferred[index].held = event.at, true
+				n.deferred[index].earliest = event.earliest
 			}
 			if existing.chat != event.chat {
 				n.deferred[index].chat = pushNativeChat{BridgeID: cmp.Or(existing.chat.BridgeID, event.chat.BridgeID)}

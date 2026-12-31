@@ -1287,7 +1287,7 @@ type muxWindow struct {
 	terminalOutputForwarding   bool
 	kittyClipboard             kittyClipboardWindowState
 	lastActivity               time.Time
-	selectedAt                 time.Time // when it last became the active window by choice
+	pushVisit                  pushWindowVisit
 	outputGeneration           uint64
 	lastProcessMetadataRefresh time.Time
 	metadataRefreshInFlight    bool
@@ -9684,9 +9684,9 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		client.close()
 		return
 	}
-	var selected map[string]time.Time
+	var visits map[string]pushWindowVisit
 	if client.id != "" && s.pushNotifier().store.mayHaveDevices() {
-		selected = s.pushSelectionsLocked()
+		visits = s.pushWindowVisitsLocked()
 	}
 	delete(s.attachClients, client.conn)
 	s.forgetClientVisibilityLocked(client.id)
@@ -9729,8 +9729,8 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		width != s.publishedWidth ||
 			height != s.publishedHeight
 	s.mu.Unlock()
-	if len(selected) > 0 {
-		s.pushNotifier().rememberDetachedVisits(client.id, selected)
+	if len(visits) > 0 {
+		s.pushNotifier().rememberDetachedVisits(client.id, visits)
 	}
 	client.close()
 	if sizeChanged {
@@ -11845,6 +11845,21 @@ func (s *muxServer) acknowledgeWindowAlertsLocked(window *muxWindow) {
 	}
 }
 
+// Record both sides of the switch at the same instant. A status from
+// the previous window may still be waiting in the push queue.
+func (s *muxServer) switchActiveWindowLocked(window *muxWindow, now time.Time) {
+	if s.activeID == window.id {
+		return
+	}
+	if previous := s.windowByIDLocked(s.activeID); previous != nil {
+		previous.pushVisit.left = now
+	}
+	s.lastActiveID = s.activeID
+	s.activeID = window.id
+	window.pushVisit.selected = now
+	s.refreshWindowVisibilityLocked()
+}
+
 func (s *muxServer) selectWindow(windowID string) error {
 	return s.selectWindowWithSkip(windowID, nil)
 }
@@ -11862,12 +11877,7 @@ func (s *muxServer) selectWindowWithoutReplay(windowID string) error {
 		s.attachMu.Unlock()
 		return fmt.Errorf("window %q not found", windowID)
 	}
-	if s.activeID != windowID {
-		s.lastActiveID = s.activeID
-		s.activeID = windowID
-		window.selectedAt = time.Now()
-		s.refreshWindowVisibilityLocked()
-	}
+	s.switchActiveWindowLocked(window, time.Now())
 	window.alert = false
 	window.notificationOscs = nil
 	s.bumpStateRevisionLocked()
@@ -11964,12 +11974,7 @@ func (s *muxServer) selectWindowWithSkip(
 	resetViewportParser :=
 		s.pendingFocusRefreshConn != nil ||
 			(s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0)
-	if s.activeID != windowID {
-		s.lastActiveID = s.activeID
-		s.activeID = windowID
-		window.selectedAt = time.Now()
-		s.refreshWindowVisibilityLocked()
-	}
+	s.switchActiveWindowLocked(window, time.Now())
 	if replayOnly {
 		s.clearVisibleTerminalAlertsLocked(window)
 	} else {
