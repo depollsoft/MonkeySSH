@@ -422,9 +422,18 @@ class AcpChatHistory extends ChangeNotifier {
             .any((row) => row.id == visible.$1 || row.id == visible.$2);
   }
 
+  /// Whether the last row on screen is the newest. An answer of the host may
+  /// have dropped the view since.
+  bool get _readsLast =>
+      _visible != null &&
+      _visible!.$2 == (_view ?? _compose(_session!)).entries.lastOrNull?.id;
+
   void _follow(AcpSessionState session) {
     final previous = _session?.timeline;
-    final lastRow = _view?.entries.lastOrNull?.id;
+    final readsLast =
+        previous != null &&
+        !identical(previous.source, session.timeline.source) &&
+        _readsLast;
     if (session.status == AcpConnectionStatus.ready &&
         _session?.status != AcpConnectionStatus.ready) {
       // What failed without a connection can work now.
@@ -440,9 +449,7 @@ class AcpChatHistory extends ChangeNotifier {
     if (before == null || identical(previous, live)) return;
     // A copy built anew numbers its entries afresh.
     if (!identical(before.source, live.source)) {
-      return _liveReplaced(
-        readsLast: lastRow != null && _visible?.$2 == lastRow,
-      );
+      return _liveReplaced(readsLast: readsLast);
     }
     if (before.rewinds != live.rewinds) {
       if (_pages.isEmpty) return _restart();

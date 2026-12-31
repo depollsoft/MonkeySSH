@@ -523,9 +523,15 @@ void main() {
     });
   }
 
-  for (final atEnd in [true, false]) {
+  for (final (atEnd, moment) in [
+    for (final moment in ['', ' right after a page came']) ...[
+      (true, moment),
+      (false, moment),
+    ],
+  ]) {
     test('goes on ${atEnd ? 'at the end' : 'in the pages'} with a copy that '
-        'does not follow them', () async {
+        'does not follow them$moment', () async {
+      final pageCame = moment.isNotEmpty;
       start();
       view();
       await settle();
@@ -537,15 +543,20 @@ void main() {
       history.show(
         firstRow: rows[12].id,
         lastRow: rows[rows.length - (atEnd ? 1 : 2)].id,
-        nearStart: false,
+        nearStart: pageCame,
         nearEnd: true,
       );
+      // No frame shows the page yet.
+      if (pageCame) await settle();
       for (var turn = 0; turn < 30; turn++) {
         host.addTurn();
       }
       live = host.live(turns: 3);
       session = FakeHistoryHost.session(live.snapshot());
-      expect(rowsOf(view()), atEnd ? turns(67, 70) : turns(30, 35));
+      expect(
+        rowsOf(view()),
+        atEnd ? turns(67, 70) : turns(pageCame ? 25 : 30, 35),
+      );
       expect(view().hasLater, !atEnd);
       expect(history.lostPlaces, atEnd ? 1 : 0);
       await catchUp();
