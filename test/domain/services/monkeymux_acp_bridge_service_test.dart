@@ -3292,6 +3292,7 @@ touch "$HOME/installed"
                     ..._metadata(),
                     'openSessionIds': ['parent', '', 'x' * 257, 12],
                     'recentFrom': 7,
+                    'replacedAt': 5,
                     'recoveryPending': true,
                     'providerId': 'any-agent',
                     'provider': 'Any agent',
@@ -3320,6 +3321,8 @@ touch "$HOME/installed"
     expect(bridges[0].openSessionIds, {'parent'});
     expect(bridges[0].recentFrom, 7);
     expect(bridges[1].recentFrom, isNull);
+    expect(bridges[0].replacedAt, 5);
+    expect(bridges[1].replacedAt, isNull);
     expect(bridges[0].recoveryPending, isTrue);
     expect(bridges[0].reportsSession('parent'), isTrue);
     expect(bridges[0].reportsSession('session-1'), isTrue);

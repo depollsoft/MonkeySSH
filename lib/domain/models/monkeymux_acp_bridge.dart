@@ -89,6 +89,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     required this.startedAt,
     required this.nextSequence,
     this.recentFrom,
+    this.replacedAt,
     this.providerId,
     this.sessionId,
     this.openSessionIds = const {},
@@ -214,6 +215,10 @@ final class MonkeyMuxAcpBridgeMetadata {
   /// The sequence that about the last megabyte of output starts with, if there
   /// is more and [sessionId]'s conversation can be had from its end.
   final int? recentFrom;
+
+  /// The sequence at which [sessionId]'s conversation was last rewound or
+  /// loaded again, if it was.
+  final int? replacedAt;
 
   /// Client holding the input lease, when a lease-aware helper reports one.
   final MonkeyMuxAcpLeaseHolder? writer;

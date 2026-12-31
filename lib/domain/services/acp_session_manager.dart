@@ -9800,6 +9800,8 @@ class _SessionController {
     return recentFrom != null &&
         _lastAcknowledgedBridgeSequence > 0 &&
         _lastAcknowledgedBridgeSequence + 1 < recentFrom &&
+        // The end does not say what is gone.
+        _lastAcknowledgedBridgeSequence >= (bridge.replacedAt ?? 0) &&
         bridge.sessionId == _key.acpSessionId &&
         followsLatest &&
         // The bridge says once that a request was answered elsewhere, and the

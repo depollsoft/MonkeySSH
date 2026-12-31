@@ -245,6 +245,9 @@ type acpBridgeInfo struct {
 	// RecentFrom is set when the end of SessionID's conversation is less to
 	// send than all output after an earlier sequence. See recentFromLocked.
 	RecentFrom uint64 `json:"recentFrom,omitempty"`
+	// ReplacedAt is the sequence at which SessionID's conversation was last
+	// rewound or loaded again. What a client has from before may be gone.
+	ReplacedAt uint64 `json:"replacedAt,omitempty"`
 	// InFlightSessionRefs names, by acpPushSessionIDRef, the sessions that
 	// InFlightTurn counts a request or a turn for, so a client showing one
 	// chat is not kept busy by another on the same bridge. It is null when
@@ -5349,6 +5352,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		StartedAt:        b.startedAt.Unix(),
 		NextSequence:     b.nextSequence,
 		RecentFrom:       b.recentFromLocked(),
+		ReplacedAt:       b.replacedAtLocked(),
 		Writer:           b.writerInfoLocked(now),
 		ActiveChildren:   b.activeSubagentCountLocked(now),
 

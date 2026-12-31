@@ -5489,6 +5489,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     ),
     nextSequence: nextSequence,
     recentFrom: _readNonNegativeInt(map['recentFrom']),
+    replacedAt: _readNonNegativeInt(map['replacedAt']),
     writer: writer is Map ? _parseLeaseHolder(writer) : null,
     permissionPolicy: _parseBridgePermissionPolicy(map['permissionPolicy']),
   );

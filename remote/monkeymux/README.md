@@ -517,7 +517,9 @@ output and all of the conversation of its `sessionId`: a sequence from which on
 the output is at most 1 MB. A client whose `lastAck` is older than that can
 attach as a new one, with no `lastAck`, and get there with less to send. If the
 bridge has lost a part of the conversation in between, `earlierSessions` does not
-name it, and the client is better off with all that it missed.
+name it, and the client is better off with all that it missed. So it is with a
+`lastAck` before `replacedAt`, the sequence at which that conversation was last
+rewound or loaded again: the end does not say what is gone.
 
 A bridge whose hello advertises `history_rewinds` helps a client to follow a
 rewind without starting over:

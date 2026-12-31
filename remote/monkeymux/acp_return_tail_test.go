@@ -105,6 +105,43 @@ func TestAcpRecentFromNeedsAnEndToTakeInstead(t *testing.T) {
 	}
 }
 
+func TestAcpReplacedAtSaysWhereTheConversationLastChangedBehindAView(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	expect := func(what string, want uint64) {
+		t.Helper()
+		if at := bridge.snapshot().ReplacedAt; at != want {
+			t.Fatalf("replacedAt = %d after %s, want %d", at, what, want)
+		}
+	}
+	publishHistoryTurns(t, bridge, 0, 8, 1024)
+	publishHistoryCursors(t, bridge, 0, 8)
+	expect("8 turns", 0)
+	if data, _ := json.Marshal(bridge.snapshot()); strings.Contains(string(data), "replacedAt") {
+		t.Fatalf("status = %s", data)
+	}
+
+	publishTranscriptTest(t, bridge, rewindTestRewound("c4"))
+	rewound := bridge.nextSequence
+	expect("a rewind", rewound)
+	publishHistoryTurns(t, bridge, 8, 2, 1024)
+	expect("more turns", rewound)
+
+	load := func(sessionID string) (before uint64) {
+		t.Helper()
+		before = bridge.nextSequence
+		trackTranscriptTestRequest(t, bridge, fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":"load","method":"session/load","params":{"sessionId":%q}}`, sessionID))
+		publishTranscriptTest(t, bridge, sessionChunk(sessionID, "hello"))
+		publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"load","result":{}}`)
+		return before
+	}
+	load("other")
+	bridge.sessionID = "root"
+	expect("a load of another conversation", rewound)
+	// A client that has all of the load has what replaced the conversation.
+	expect("a load", load("root")+1)
+}
+
 func TestAcpTailBytesShortensTheEndThatAnAttachBrings(t *testing.T) {
 	const turn = 10 * 1024
 	for _, test := range []struct{ asked, want int }{

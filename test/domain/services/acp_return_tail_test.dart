@@ -164,6 +164,28 @@ void main() {
       expectAllThatWasMissed(bridge);
     });
 
+    test('when another device went back in it', () async {
+      final bridge = FakeReturningBridge();
+      await open(bridge);
+      await leave();
+      bridge
+        ..addTurns(20)
+        ..rewindElsewhere(30)
+        ..addTurns(40);
+      await comeBack();
+      expectAllThatWasMissed(bridge);
+      expect(state().timeline.endOf, isEmpty);
+
+      // That it was there for is no matter.
+      bridge.rewindElsewhere(10);
+      await until(() => shown().last == 'Answer 79');
+      await leave();
+      bridge.addTurns(40);
+      await comeBack();
+      expectEnd(bridge);
+      expect(shown(), _turns(110, 120));
+    });
+
     test('when the user had scrolled up', () async {
       final bridge = FakeReturningBridge();
       await open(bridge);

@@ -96,6 +96,9 @@ class FakeReturningBridge {
   /// Whether the bridge says from where its output is recent.
   bool tellsRecent = true;
 
+  /// Where another device last went back in the conversation.
+  int? _replacedAt;
+
   /// The session that the bridge was last asked to set up.
   String sessionId = FakeHistoryHost.sessionId;
 
@@ -277,6 +280,14 @@ class FakeReturningBridge {
     },
   ]);
 
+  /// Has another device take back the last [turns] turns.
+  void rewindElsewhere(int turns) {
+    final told = history.rewind(turns: history.turns - turns);
+    _transcript.length -= 3 * turns;
+    told.map(_notification).forEach(_publish);
+    _replacedAt = _published.length;
+  }
+
   /// Has the bridge drop all output but the newest.
   void forget() => _retainedFrom = _published.length;
 
@@ -309,6 +320,7 @@ class FakeReturningBridge {
     startedAt: DateTime.utc(2026),
     nextSequence: _published.length,
     recentFrom: _recentFrom,
+    replacedAt: _replacedAt,
     sessionId: sessionId,
   );
 
@@ -326,6 +338,7 @@ class FakeReturningBridge {
     'startedAtUnix': DateTime.utc(2026).millisecondsSinceEpoch ~/ 1000,
     'nextSequence': _published.length,
     'recentFrom': ?_recentFrom,
+    'replacedAt': ?_replacedAt,
   };
 
   bool _attaching = false;

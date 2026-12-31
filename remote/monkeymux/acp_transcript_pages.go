@@ -123,6 +123,8 @@ type acpTranscriptEpoch struct {
 	// not kept here has no cursorID: what it left is not known, as after a load.
 	cursorID string
 	end      uint64
+	// sequence is that of the output that came with it.
+	sequence uint64
 }
 
 // acpTranscriptEpochsMax bounds the epochs a bridge can compare. A view that
@@ -131,6 +133,7 @@ const acpTranscriptEpochsMax = 256
 
 func (b *acpBridge) beginEpochLocked(epoch acpTranscriptEpoch) {
 	b.transcript.epoch++
+	epoch.sequence = b.nextSequence
 	if len(b.transcript.epochs) >= acpTranscriptEpochsMax {
 		b.transcript.epochs = slices.Delete(b.transcript.epochs, 0, 1)
 	}
@@ -165,6 +168,17 @@ func (b *acpBridge) rewoundAtLocked(sessionID, cursorID string) (uint64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// replacedAtLocked returns the sequence of the last output that replaced or
+// rewound the current conversation, or 0 if none is known.
+func (b *acpBridge) replacedAtLocked() uint64 {
+	for _, epoch := range slices.Backward(b.transcript.epochs) {
+		if b.sameSessionTreeLocked(epoch.sessionID, b.sessionID) {
+			return epoch.sequence
+		}
+	}
+	return 0
 }
 
 // acpHistoryUnits says where the message, tool call or other unit begins that
