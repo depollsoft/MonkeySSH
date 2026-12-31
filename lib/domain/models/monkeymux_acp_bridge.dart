@@ -30,6 +30,10 @@ const monkeyMuxAcpSharedAttachCapability = 'shared_attach';
 /// prompts and sends from it, and a client when it queues prompts there.
 const monkeyMuxAcpSharedQueueCapability = 'shared_queue';
 
+/// Capability a client lists when it takes an edit that an agent reports with
+/// two whole files as a patch of [kMonkeyMuxHunksFormat].
+const monkeyMuxAcpEditPatchesCapability = 'edit_patches';
+
 /// Capability a bridge advertises when it sends the earlier part of a
 /// conversation in pages, and a client when it asks for them. The attach then
 /// brings only the end of a long conversation.

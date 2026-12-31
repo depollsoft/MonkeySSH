@@ -758,6 +758,11 @@ final class AcpDiffChange implements AcpExtensible {
   );
 }
 
+/// The [AcpDiffPatch.format] of a patch that MonkeyMux makes out of the whole
+/// files of a v1 `diff`: the hunks that the app would find in them, without
+/// headers.
+const kMonkeyMuxHunksFormat = 'monkeymux_hunks';
+
 /// Optional textual patch attached to an ACP v2 `diff` tool call content block.
 @immutable
 final class AcpDiffPatch implements AcpExtensible {

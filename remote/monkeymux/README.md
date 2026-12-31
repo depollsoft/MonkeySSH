@@ -482,6 +482,21 @@ sharing client is sent the `lease` frame and disconnected, since it could no
 longer write. A sharing client cannot join a writer that does not share; it
 gets `canSend:false` and may take over.
 
+Some agents report an edit with the whole file before and after it. A client
+that lists `edit_patches` in its hello gets such a `diff` in a `tool_call` or
+`tool_call_update` without `oldText` and `newText`. In their place it has
+`"patch":{"format":"monkeymux_hunks","text":...}`: the hunks of a unified diff
+with three lines of context, without headers. A line there is what stands
+between two line feeds, so it keeps a carriage return, and a file that ends
+with a line feed has an empty last line. The bridge makes the new file out of
+the old one and the hunks before it sends them. It sends the whole files when
+that fails, when more than 256 lines changed, when both have more than 100,000
+lines together or repeat themselves so much that the search would take long,
+when one is empty or not valid Unicode, and when the hunks are longer than half
+of both files or 128 KB, or keep a line of more than 16 KB. What it keeps, and
+the sizes that it counts, are those of the whole files, and a permission
+request always goes as the agent sent it.
+
 The bridge also keeps each session's conversation, apart from the replay
 buffer. The newest 8 MB stay in memory. What is older goes to files in
 `~/.monkeyssh/history`, readable only by the user and up to 512 MB for a

@@ -340,6 +340,7 @@ type acpBridgeClient struct {
 	backgroundWork bool
 	openURLAware   bool
 	sessionSetup   bool
+	editPatches    bool // takes edits as in acp_edit_patches.go
 	lastSeen       time.Time
 	acceptedInputs uint64
 	ackedSequence  uint64
@@ -396,6 +397,9 @@ type acpBridge struct {
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
 	claudeLaunch claudeAcpLaunch
+
+	// edits has a lock of its own; see acp_edit_patches.go.
+	edits acpEditPatches
 
 	mu sync.Mutex
 	// providerInput holds the frames queued for stdin, which one writer
@@ -4173,6 +4177,7 @@ func (b *acpBridge) handleAttach(
 		backgroundWork: slices.Contains(hello.Capabilities, acpBackgroundWorkCapability),
 		openURLAware:   slices.Contains(hello.Capabilities, acpOpenURLCapability),
 		sessionSetup:   slices.Contains(hello.Capabilities, acpSessionSetupCapability),
+		editPatches:    slices.Contains(hello.Capabilities, acpEditPatchesCapability),
 		lastSeen:       now,
 		displaced:      make(chan struct{}),
 	}
@@ -4840,6 +4845,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 			return
 		case message = <-client.send:
 			client.noteTaken(message)
+			message = b.patchEdits(client, message)
 		}
 		if err := writeAcpWireFrame(bw, message); err != nil {
 			b.detachClient(client.id)
@@ -4868,6 +4874,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 					displaced = true
 				case next := <-client.send:
 					client.noteTaken(next)
+					next = b.patchEdits(client, next)
 					if err := writeAcpWireFrame(bw, next); err != nil {
 						b.detachClient(client.id)
 						return
@@ -4903,6 +4910,7 @@ func (b *acpBridge) writeClientReplay(client *acpBridgeClient, bw *bufio.Writer)
 		}()
 	}
 	write := func(message acpWireMessage) bool {
+		message = b.patchEdits(client, message)
 		select {
 		case <-client.done:
 			return false

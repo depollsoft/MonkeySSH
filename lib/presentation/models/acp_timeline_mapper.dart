@@ -3121,6 +3121,24 @@ List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
       ? diff.path
       : (changes.isNotEmpty ? changes.first.path : 'changes');
   final rawPatch = diff.patch;
+  if (rawPatch != null &&
+      rawPatch.format == d.kMonkeyMuxHunksFormat &&
+      rawPatch.text.startsWith('@@ -')) {
+    // Every field is as for the two whole files, in which MonkeyMux found the
+    // hunks as _buildUnifiedDiff does.
+    final hunks = rawPatch.text;
+    return <AcpDiff>[
+      AcpDiff(
+        path: diff.path,
+        unifiedDiff: _sharedUnifiedDiffs[diff] ??=
+            '--- a/${diff.path}\n+++ b/${diff.path}\n$hunks'.trimRight(),
+        computeLineCounts: () =>
+            _sharedDiffLineCounts[diff] ??= _countHunkLines(hunks),
+        oldText: diff.oldText ?? '',
+        newText: diff.newText,
+      ),
+    ];
+  }
   final patchText = rawPatch?.text.replaceAll('\r\n', '\n').trimRight();
   if (rawPatch == null || patchText == null || patchText.trim().isEmpty) {
     final label = changes.length > 1
@@ -3733,6 +3751,14 @@ final class _YamlLikeToolPayloadWriter {
   final added = (distance + newLines.length - oldLines.length) ~/ 2;
   final removed = (distance + oldLines.length - newLines.length) ~/ 2;
   return (added: added, removed: removed);
+}
+
+({int added, int removed}) _countHunkLines(String hunks) {
+  final lines = hunks.split('\n');
+  return (
+    added: lines.where((line) => line.startsWith('+')).length,
+    removed: lines.where((line) => line.startsWith('-')).length,
+  );
 }
 
 int _countSplitLines(String source) {

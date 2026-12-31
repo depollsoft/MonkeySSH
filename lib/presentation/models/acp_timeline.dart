@@ -967,13 +967,14 @@ class AcpDiff extends Equatable {
   const AcpDiff({
     required this.path,
     required String unifiedDiff,
+    ({int added, int removed}) Function()? computeLineCounts,
     this.oldText,
     this.newText,
     this.changes = const <AcpDiffChange>[],
     this.patchFormat,
   }) : _unifiedDiff = unifiedDiff,
        _computeUnifiedDiff = null,
-       _computeLineCounts = null;
+       _computeLineCounts = computeLineCounts;
 
   /// Creates a diff whose unified diff text is formatted lazily on first read.
   ///
@@ -1010,7 +1011,7 @@ class AcpDiff extends Equatable {
       _unifiedDiff ?? (_resolvedUnifiedDiffs[this] ??= _computeUnifiedDiff!());
 
   /// Fast line-change counts computed without formatting unified diff hunks,
-  /// when this diff was constructed with [AcpDiff.lazy].
+  /// when this diff was constructed with a way to do so.
   ({int added, int removed})? get fastLineCounts {
     final compute = _computeLineCounts;
     if (compute == null) return null;
