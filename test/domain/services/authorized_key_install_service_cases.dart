@@ -61,6 +61,7 @@ Future<({String stdout, String stderr})> _runAsLoginShell(
   String keyLine, {
   required Directory home,
   bool setHome = true,
+  String? script,
 }) async {
   final process = await Process.start(
     shell,
@@ -73,7 +74,9 @@ Future<({String stdout, String stderr})> _runAsLoginShell(
   );
   final stdout = process.stdout.transform(utf8.decoder).join();
   final stderr = process.stderr.transform(utf8.decoder).join();
-  process.stdin.add(utf8.encode(buildAuthorizedKeyInstallScript(keyLine)));
+  process.stdin.add(
+    utf8.encode(script ?? buildAuthorizedKeyInstallScript(keyLine)),
+  );
   await process.stdin.close();
   await process.exitCode;
   return (stdout: await stdout, stderr: await stderr);
@@ -245,6 +248,132 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
           expect(result.mode(result.authorizedKeys.path), 0x180); // 0600
         });
       }
+
+      group('verified replacement', () {
+        late File file;
+        setUp(() {
+          final ssh = Directory('${home.path}/.ssh')..createSync();
+          file = File('${ssh.path}/authorized_keys');
+        });
+
+        Future<AuthorizedKeyInstallOutcome> replace({
+          required bool verified,
+        }) async {
+          final result = await _runAsLoginShell(
+            shells.first,
+            keyLine,
+            home: home,
+            script: buildAuthorizedKeyReplacementScript(
+              _otherEd25519,
+              keyLine,
+              verified: verified,
+            ),
+          );
+          expect(result.stderr, isEmpty);
+          expect(file.parent.listSync(), hasLength(1));
+          return parseAuthorizedKeyInstallOutput(result.stdout);
+        }
+
+        test('keeps old access until verified, then replaces in place', () async {
+          const head = ' # $_otherEd25519 backup\r\n\n';
+          final old = '  ${_otherEd25519.replaceFirst(' ', '\t')} laptop\r\n';
+          const tail =
+              'ssh-rsa OTHER $_otherEd25519\nrestrict ssh-rsa OTHER unrelated\n# no final newline';
+          file.writeAsStringSync('$head$old$tail');
+          expect(
+            await replace(verified: false),
+            AuthorizedKeyInstallOutcome.added,
+          );
+          expect(file.readAsStringSync(), '$head$keyLine\r\n$old$tail');
+          expect(
+            await replace(verified: false),
+            AuthorizedKeyInstallOutcome.alreadyPresent,
+          );
+          expect(
+            await replace(verified: true),
+            AuthorizedKeyInstallOutcome.replaced,
+          );
+          expect(file.readAsStringSync(), '$head$keyLine\r\n$tail');
+          expect(file.statSync().mode & 0x1ff, 0x180);
+        });
+
+        test(
+          'keeps an existing new entry and removes duplicate plain old keys',
+          () async {
+            const kept = '$_ed25519 existing comment\n';
+            file.writeAsStringSync('$_otherEd25519 old\n$kept$_otherEd25519');
+            expect(
+              await replace(verified: false),
+              AuthorizedKeyInstallOutcome.alreadyPresent,
+            );
+            expect(
+              await replace(verified: true),
+              AuthorizedKeyInstallOutcome.replaced,
+            );
+            expect(file.readAsStringSync(), kept);
+          },
+        );
+
+        test('does not remove old access if the new key disappeared', () async {
+          const original = '$_otherEd25519 old\n';
+          file.writeAsStringSync(original);
+          expect(
+            await replace(verified: true),
+            AuthorizedKeyInstallOutcome.cannotReplace,
+          );
+          expect(file.readAsStringSync(), original);
+        });
+
+        test(
+          'refuses missing, commented, restricted and lookalike entries',
+          () async {
+            for (final original in [
+              '# $_otherEd25519\n',
+              'restrict $_otherEd25519\n',
+              'command="echo test" $_otherEd25519\n',
+              'ssh-rsa OTHER $_otherEd25519\n',
+              '${_otherEd25519}extra\n',
+            ]) {
+              file.writeAsStringSync(original);
+              expect(
+                await replace(verified: false),
+                AuthorizedKeyInstallOutcome.cannotReplace,
+              );
+              expect(file.readAsStringSync(), original);
+            }
+            const restricted = '$_otherEd25519\nfrom="localhost" $_ed25519\n';
+            file.writeAsStringSync(restricted);
+            expect(
+              await replace(verified: false),
+              AuthorizedKeyInstallOutcome.restrictedCopy,
+            );
+            expect(file.readAsStringSync(), restricted);
+          },
+        );
+
+        test('refuses to replace a symlink', () async {
+          final target = File('${home.path}/target')
+            ..writeAsStringSync(_otherEd25519);
+          Link(file.path).createSync(target.path);
+          expect(
+            await replace(verified: false),
+            AuthorizedKeyInstallOutcome.cannotReplace,
+          );
+          expect(target.readAsStringSync(), _otherEd25519);
+          expect(Link(file.path).existsSync(), isTrue);
+        });
+
+        test('never replaces a key with itself under a different label', () {
+          expect(
+            () => buildAuthorizedKeyReplacementScript(
+              '$_ed25519 saved',
+              keyLine,
+              verified: true,
+            ),
+            throwsFormatException,
+          );
+        });
+      });
 
       test('does not duplicate a key, even with another comment', () async {
         final shell = shells.first;
@@ -559,6 +688,31 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         expect(event.searchableText, isNot(contains('secret')));
       });
 
+      test('replacement uses the actual session key and keeps both keys out of logs', () async {
+        when(() => session.authenticatedPublicKey).thenReturn(_otherEd25519);
+        stubExec('$authorizedKeyInstallMarker=replaced\n');
+        final outcome = await service.replaceConnectionKey(
+          session,
+          _key(),
+          verified: true,
+        );
+        expect(outcome, AuthorizedKeyInstallOutcome.replaced);
+        expect(utf8.decode(stdinBytes), contains("old='$_otherEd25519'"));
+        expect(utf8.decode(stdinBytes), contains('verified=1'));
+        expect(
+          diagnostics.events.single.searchableText,
+          isNot(contains('AAAA')),
+        );
+      });
+
+      test('a password session cannot remove a key', () async {
+        expect(
+          await service.replaceConnectionKey(session, _key(), verified: true),
+          AuthorizedKeyInstallOutcome.cannotReplace,
+        );
+        verifyNever(() => session.execute(any()));
+      });
+
       test('refuses Windows hosts without running anything', () async {
         when(() => session.remoteIsWindows).thenReturn(true);
         final outcome = await service.installKey(session, _key());
@@ -568,6 +722,8 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
 
       MockSshClient connectedClient({required String output}) {
         final client = MockSshClient();
+        when(() => client.authenticatedPublicKey)
+            .thenReturn(base64Decode(_ed25519.split(' ')[1]));
         when(client.close).thenAnswer((_) async {});
         when(
           () => client.run(
@@ -581,6 +737,8 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
 
       test('a key that refuses a pty fails verification', () async {
         final client = MockSshClient();
+        when(() => client.authenticatedPublicKey)
+            .thenReturn(base64Decode(_ed25519.split(' ')[1]));
         when(client.close).thenAnswer((_) async {});
         when(
           () => client.run(
@@ -641,6 +799,23 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
             expect(event.searchableText, isNot(contains('secret')));
             expect(event.searchableText, isNot(contains('PRIVATE')));
           }
+        },
+      );
+
+      test(
+        'a working shell authenticated with another key is not proof',
+        () async {
+          final client = connectedClient(output: '$keyLoginVerifiedMarker\n');
+          when(() => client.authenticatedPublicKey)
+              .thenReturn(base64Decode(_otherEd25519.split(' ')[1]));
+          nextResult = SshConnectionResult(success: true, client: client);
+          final result = await service.verifyKeyOnlyLogin(
+            session,
+            _key(),
+            savedHost: _savedHost(),
+          );
+          expect(result.success, isFalse);
+          verify(client.close).called(1);
         },
       );
 
@@ -757,6 +932,14 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         expect(verifier.interactiveAuthPromptHandler, isNull);
         expect(verifier.hostRepository, isNull);
         expect(verifier.keyRepository, isNull);
+      });
+
+      test('a deleted host cannot count as a successful switch', () async {
+        await expectLater(
+          service.switchHostToKey(100, 7, removePassword: false),
+          throwsStateError,
+        );
+        expect(diagnostics.events, isEmpty);
       });
 
       test('switches the host to the key and removes the password', () async {

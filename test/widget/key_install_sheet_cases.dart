@@ -86,6 +86,25 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
     return outcome;
   }
 
+  final replacementSteps = <String>[];
+  AuthorizedKeyInstallOutcome removalOutcome =
+      AuthorizedKeyInstallOutcome.replaced;
+
+  @override
+  Future<AuthorizedKeyInstallOutcome> replaceConnectionKey(
+    SshSession session,
+    SshKey key, {
+    required bool verified,
+  }) async {
+    replacementSteps.add(verified ? 'remove' : 'stage');
+    if (verified) {
+      expect(verifiedKeyIds, [key.id]);
+      expect(switches.single.keyId, key.id);
+      return removalOutcome;
+    }
+    return outcome;
+  }
+
   Host? verifiedHost;
 
   @override
@@ -142,7 +161,7 @@ class _CountingKeyService extends KeyService {
       id: 40 + generated,
       name: name,
       keyType: 'ssh-ed25519',
-      publicKey: _publicKey,
+      publicKey: _secondPublicKey,
       privateKey: 'PRIVATE',
       createdAt: DateTime(2026),
     );
@@ -504,12 +523,117 @@ void registerWidgetKeyInstallSheetTests() {
         await tester.pumpAndSettle();
       }
 
+      final replaceSwitch = find.byKey(const Key('key-install-replace-switch'));
+      final updateSwitch = find.byKey(
+        const Key('key-install-update-host-switch'),
+      );
+
+      Future<void> tapVisible(WidgetTester tester, Finder finder) async {
+        await tester.ensureVisible(finder);
+        await tester.pumpAndSettle();
+        await tester.tap(finder);
+        await tester.pumpAndSettle();
+      }
+
+      testWidgets(
+        'offers replacement only for a different authenticated key and resets consent',
+        (tester) async {
+          when(() => session.authenticatedPublicKey)
+              .thenReturn(_secondPublicKey);
+          await pumpAuthorizedKeySheet(tester);
+          expect(tester.widget<SwitchListTile>(replaceSwitch).value, isFalse);
+          await tapVisible(tester, replaceSwitch);
+          expect(find.text('Replace & Use Key'), findsOneWidget);
+          await tapVisible(tester, updateSwitch);
+          expect(replaceSwitch, findsNothing);
+          await tapVisible(tester, updateSwitch);
+          expect(tester.widget<SwitchListTile>(replaceSwitch).value, isFalse);
+          await tapVisible(tester, replaceSwitch);
+          await tapVisible(tester, find.text('Generate a new Ed25519 key'));
+          expect(tester.widget<SwitchListTile>(replaceSwitch).value, isFalse);
+          await tester.tap(find.text('Install & Use Key'));
+          await tester.pumpAndSettle();
+          expect(service.installedKeyIds, [41]);
+          expect(service.replacementSteps, isEmpty);
+        },
+      );
+
+      testWidgets('replaces a saved key only after verifying and switching', (
+        tester,
+      ) async {
+        when(() => session.authenticatedPublicKey).thenReturn(_publicKey);
+        await pumpAuthorizedKeySheet(
+          tester,
+          host: _host(password: null, keyId: 9),
+        );
+        expect(replaceSwitch, findsNothing);
+        await tapVisible(tester, find.text('Generate a new Ed25519 key'));
+        expect(find.textContaining('remove Laptop key'), findsOneWidget);
+        await tapVisible(tester, replaceSwitch);
+        await tester.tap(find.text('Replace & Use Key'));
+        await tester.pumpAndSettle();
+        expect(service.replacementSteps, ['stage', 'remove']);
+        expect(service.installedKeyIds, isEmpty);
+        expect(
+          find.text('replaced key in ~/.ssh/authorized_keys'),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets('never removes the connection key when verification fails', (
+        tester,
+      ) async {
+        when(() => session.authenticatedPublicKey).thenReturn(_secondPublicKey);
+        service.verification = const KeyLoginVerification(success: false);
+        await pumpAuthorizedKeySheet(tester);
+        await tapVisible(tester, replaceSwitch);
+        await tester.tap(find.text('Replace & Use Key'));
+        await tester.pumpAndSettle();
+        expect(service.replacementSteps, ['stage']);
+        expect(service.switches, isEmpty);
+        expect(find.text('Try Again'), findsOneWidget);
+      });
+
+      testWidgets('a host edit during verification keeps the old entry', (
+        tester,
+      ) async {
+        var checks = 0;
+        service.sessionMatchesOverride = (_, _) async => ++checks == 1;
+        when(() => session.authenticatedPublicKey).thenReturn(_secondPublicKey);
+        await pumpAuthorizedKeySheet(tester);
+        await tapVisible(tester, replaceSwitch);
+        await tester.tap(find.text('Replace & Use Key'));
+        await tester.pumpAndSettle();
+        expect(service.verifiedKeyIds, [9]);
+        expect(service.replacementSteps, ['stage']);
+        expect(service.switches, isEmpty);
+        expect(
+          find.textContaining('previous key wasn’t removed'),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets('reports incomplete removal separately from login failure', (
+        tester,
+      ) async {
+        when(() => session.authenticatedPublicKey).thenReturn(_secondPublicKey);
+        service.removalOutcome = AuthorizedKeyInstallOutcome.cannotReplace;
+        await pumpAuthorizedKeySheet(tester);
+        await tapVisible(tester, replaceSwitch);
+        await tester.tap(find.text('Replace & Use Key'));
+        await tester.pumpAndSettle();
+        expect(service.replacementSteps, ['stage', 'remove']);
+        expect(find.textContaining('Couldn’t confirm removal'), findsOneWidget);
+        expect(find.text('Add the Key by Hand'), findsNothing);
+      });
+
       testWidgets(
         'installs over the live session and updates host when toggle is on',
         (tester) async {
           await pumpAuthorizedKeySheet(tester);
 
           expect(find.text('Install Authorized Key'), findsOneWidget);
+          expect(replaceSwitch, findsNothing);
           expect(find.text('build-box · me@build.example.com'), findsOneWidget);
           expect(find.text('Use this key for build-box'), findsOneWidget);
           expect(find.text('Install & Use Key'), findsOneWidget);
@@ -585,6 +709,7 @@ void registerWidgetKeyInstallSheetTests() {
             keys: [secondKey, currentKey],
           );
 
+          expect(replaceSwitch, findsNothing);
           // The non-current key is selected by default so rotating is one tap.
           expect(find.text('current'), findsOneWidget);
           expect(find.text('Install & Use Key'), findsOneWidget);
