@@ -197,6 +197,29 @@ void main() {
       expect(_starting(diff, '-'), ['-before', '-…${'a' * 199} OLD']);
       expect(_starting(diff, '+'), ['+after', '+…${'a' * 199} NEW']);
     }
+    final diff = _diff('$long OLD', 'one more\n$long NEW');
+    expect(_starting(diff, '-'), ['-…${'a' * 199} OLD']);
+    expect(_starting(diff, '+'), ['+one more', '+…${'a' * 199} NEW']);
+  });
+
+  test('cuts so much that the view need not cut the rest', () {
+    const limit = kAcpMapperMaxDiffSourceChars;
+    // Both sides are just as long as they may be, without what is around them.
+    final letters = _diff('a' * limit, '${'a' * (limit - 1)}b');
+    expect(_starting(letters, '-'), ['-…${'a' * 201}']);
+    expect(_starting(letters, '+'), ['+…${'a' * 200}b']);
+
+    final long = 'a' * 16000;
+    String text(String word) =>
+        [for (var line = 0; line < 30; line++) '$long\n$word $line'].join('\n');
+    final beside = _diff(text('old'), text('new'));
+    expect(_starting(beside, '-').last, '-old 29');
+    expect(_starting(beside, '+'), hasLength(30));
+    expect(beside.unifiedDiff, isNot(contains(kAcpDiffCutNotice)));
+
+    for (final diff in [letters, beside, _diff(file, file.toUpperCase())]) {
+      expect(diff.unifiedDiff.length, lessThan(kAcpDiffMaxSourceChars));
+    }
   });
 
   test('cuts a change that is too large itself, and says so', () {
@@ -211,7 +234,7 @@ void main() {
     ]) {
       final diff = _diff(old, now);
       expect(diff.unifiedDiff, endsWith(kAcpDiffCutNotice), reason: name);
-      expect(diff.unifiedDiff.length, lessThan(2.2 * limit), reason: name);
+      expect(diff.unifiedDiff.length, lessThan(2 * limit), reason: name);
       expect(diff.fastLineCounts, (
         added: added,
         removed: removed,
@@ -255,6 +278,28 @@ void main() {
       ]);
       expect(diffs.first.unifiedDiff, contains('+c'));
     }
+  });
+
+  test('says so for every file, also when nothing else fits', () {
+    var full = 0;
+    for (var spare = 0; spare < 400; spare += 10) {
+      final large = 'a' * (512 * 1024 - spare);
+      final chat = _chat([(large, '$large!'), (file, 'a'), ('', file)]);
+      expect(_card(chat).diffs, hasLength(3), reason: '$spare');
+      final entry = chat.snapshot().entries.single as AcpToolCallEntry;
+      final isLeftOut = [
+        for (final diff in entry.content) (diff as AcpToolDiff).isLeftOut,
+      ];
+      if (isLeftOut.first) continue;
+      expect(isLeftOut, [false, true, true], reason: '$spare');
+      if (full++ > 0) continue;
+      const most = 1024 * 1024;
+      expect(
+        approximateTimelineEntryBytes(entry),
+        inInclusiveRange(most - 20, most),
+      );
+    }
+    expect(full, inExclusiveRange(10, 40));
   });
 
   test('prefers what the agent was asked to do over that notice', () {

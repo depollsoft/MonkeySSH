@@ -3911,25 +3911,31 @@ String _buildUnifiedDiff({
   if (oldLines.length + newLines.length > _maxComparedLines) {
     return _leftOutUnifiedDiff(path);
   }
-  final (lines, isCut: isCut) = _cutDiffLines(
-    _buildDiffLines(oldLines, newLines),
-  );
-  final buffer = StringBuffer()
-    ..writeln('--- a/$path')
-    ..writeln('+++ b/$path');
-  for (final hunk in _buildDiffHunks(lines)) {
-    buffer.writeln(
-      '@@ -${hunk.oldStart},${hunk.oldCount} '
-      '+${hunk.newStart},${hunk.newCount} @@',
-    );
-    for (final line in hunk.lines) {
-      buffer
-        ..write(line.kind.prefix)
-        ..writeln(line.text);
+  final allLines = _buildDiffLines(oldLines, newLines);
+  var room = kAcpMapperMaxDiffSourceChars;
+  while (true) {
+    final (lines, isCut: isCut) = _cutDiffLines(allLines, room);
+    final buffer = StringBuffer()
+      ..writeln('--- a/$path')
+      ..writeln('+++ b/$path');
+    for (final hunk in _buildDiffHunks(lines)) {
+      buffer.writeln(
+        '@@ -${hunk.oldStart},${hunk.oldCount} '
+        '+${hunk.newStart},${hunk.newCount} @@',
+      );
+      for (final line in hunk.lines) {
+        buffer
+          ..write(line.kind.prefix)
+          ..writeln(line.text);
+      }
     }
+    if (isCut) buffer.writeln(kAcpDiffCutNotice);
+    // The view cuts off all that comes after the room for both sides, so the
+    // places and the lines around the changes have to fit in there too.
+    final over = buffer.length - 2 * kAcpMapperMaxDiffSourceChars;
+    if (over <= 0 || room < 1000) return buffer.toString().trimRight();
+    room = math.max(room ~/ 2, room - over ~/ 2 - 1);
   }
-  if (isCut) buffer.writeln(kAcpDiffCutNotice);
-  return buffer.toString().trimRight();
 }
 
 const int _diffContextLines = 3;
@@ -4021,25 +4027,21 @@ List<_DiffLine> _buildDiffLines(List<String> oldLines, List<String> newLines) {
   ];
 }
 
-/// Leaves out what is too much to show of a change that was found in the whole
-/// texts, and whatever comes after that.
-(List<_DiffLine>, {bool isCut}) _cutDiffLines(List<_DiffLine> lines) {
+/// Leaves out what is more than [most] characters on one side of a change that
+/// was found in the whole texts, and whatever comes after that.
+(List<_DiffLine>, {bool isCut}) _cutDiffLines(List<_DiffLine> lines, int most) {
   // For each kind of line. A text has one line feed less than it has lines.
-  final room = List.filled(
-    _DiffLineKind.values.length,
-    kAcpMapperMaxDiffSourceChars + 1,
-  );
+  final room = List.filled(_DiffLineKind.values.length, most + 1);
   final shown = <_DiffLine>[];
   var isCut = false;
   for (final (index, line) in lines.indexed) {
     if (line.kind == _DiffLineKind.context) {
       if (isCut && room.any((left) => left <= 1)) break;
       // It must not take the room of what changed.
-      const most = kAcpMapperMaxDiffSourceChars ~/ 8;
       shown.add(
-        line.text.length <= most
+        line.text.length <= most ~/ 8
             ? line
-            : _DiffLine(line.kind, _partOfLine(line.text, '', most)),
+            : _DiffLine(line.kind, _partOfLine(line.text, '', most ~/ 8)),
       );
       continue;
     }
@@ -4056,49 +4058,61 @@ List<_DiffLine> _buildDiffLines(List<String> oldLines, List<String> newLines) {
   return (shown, isCut: isCut);
 }
 
-/// The line that stands where the changed line at [index] stood, or which stood
-/// there before, or nothing.
+/// The line that the changed line at [index] replaced, or which replaced it:
+/// the one most like it in the same place, or nothing. Only looks for it if the
+/// line is long, since a short one can be shown from its start.
 String _replacedBy(List<_DiffLine> lines, int index) {
+  final line = lines[index];
+  if (line.text.length < 1000) return '';
   var start = index;
   while (start > 0 && lines[start - 1].kind != _DiffLineKind.context) {
     start--;
   }
-  final kind = lines[index].kind;
-  var before = 0;
-  for (var at = start; at < index; at++) {
-    if (lines[at].kind == kind) before++;
-  }
+  var found = '';
+  var most = 0;
   for (var at = start; at < lines.length; at++) {
-    final line = lines[at];
-    if (line.kind == _DiffLineKind.context) break;
-    if (line.kind != kind && before-- == 0) return line.text;
+    final other = lines[at];
+    if (other.kind == _DiffLineKind.context) break;
+    if (other.kind == line.kind) continue;
+    final (before, after) = _sameEnds(line.text, other.text);
+    if (before + after > most) {
+      most = before + after;
+      found = other.text;
+    }
   }
-  return '';
+  return found;
+}
+
+/// How many characters are the same at the beginning and at the end.
+(int, int) _sameEnds(String one, String other) {
+  final shorter = math.min(one.length, other.length);
+  var before = 0;
+  while (before < shorter &&
+      one.codeUnitAt(before) == other.codeUnitAt(before)) {
+    before++;
+  }
+  var after = 0;
+  while (after < shorter - before &&
+      one.codeUnitAt(one.length - 1 - after) ==
+          other.codeUnitAt(other.length - 1 - after)) {
+    after++;
+  }
+  return (before, after);
 }
 
 /// Up to [room] characters of a line that is too long to show: what is not as
 /// in [other], and a little around it.
 String _partOfLine(String line, String other, int room) {
-  final shorter = math.min(line.length, other.length);
-  var start = 0;
-  while (start < shorter && line.codeUnitAt(start) == other.codeUnitAt(start)) {
-    start++;
-  }
-  var same = 0;
-  while (same < shorter - start &&
-      line.codeUnitAt(line.length - 1 - same) ==
-          other.codeUnitAt(other.length - 1 - same)) {
-    same++;
-  }
+  final (before, after) = _sameEnds(line, other);
   final around = math.min(200, room ~/ 2);
   // Never between the two halves of one character.
   int whole(int at) =>
       at < line.length && (line.codeUnitAt(at) & 0xFC00) == 0xDC00
       ? at - 1
       : at;
-  start = whole(math.max(0, start - around));
+  final start = whole(math.max(0, before - around));
   final end = whole(
-    math.min(start + room, math.min(line.length, line.length - same + around)),
+    math.min(start + room, math.min(line.length, line.length - after + around)),
   );
   return '${start > 0 ? '…' : ''}${line.substring(start, end)}'
       '${end < line.length ? '…' : ''}';

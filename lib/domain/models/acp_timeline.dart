@@ -5586,14 +5586,22 @@ class AcpTimelineBuilder {
         return rank != 0 ? rank : a - b;
       });
     final keptContent = <int, AcpToolContent>{};
+    // The user can be asked to allow a diff that does not fit, and has to be
+    // told, so there is always room for that.
+    for (final (index, item) in entry.content.indexed) {
+      if (item is! AcpToolDiff) continue;
+      final leftOut = AcpToolDiff.leftOut(item.path);
+      final bytes = _approximateToolContentBytes(leftOut);
+      if (bytes > remaining) continue;
+      keptContent[index] = leftOut;
+      remaining -= bytes;
+    }
     for (final index in byCost) {
-      var item = entry.content[index];
-      if (item is AcpToolDiff &&
-          _approximateToolContentBytes(item) > remaining) {
-        // The user can be asked to allow it, and has to be told.
-        item = AcpToolDiff.leftOut(item.path);
-      }
-      final bytes = _approximateToolContentBytes(item);
+      final item = entry.content[index];
+      final leftOut = keptContent[index];
+      final bytes =
+          _approximateToolContentBytes(item) -
+          (leftOut == null ? 0 : _approximateToolContentBytes(leftOut));
       if (bytes > remaining) continue;
       keptContent[index] = item;
       remaining -= bytes;
