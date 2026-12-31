@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/services/authorized_key_install_service.dart';
 import 'package:monkeyssh/domain/services/key_service.dart';
 
 import '../../helpers/ssh_key_fixtures.dart';
@@ -82,6 +83,58 @@ void registerDomainServicesKeyServiceTests() {
       });
 
       group('generateKey', () {
+        test(
+          'stores, imports and prepares an encrypted hybrid key for install',
+          () async {
+            final saved = (await keyService.generateKey(
+              name: 'Hybrid',
+              keyType: SshKeyType.mlDsa44Ed25519,
+              passphrase: 'secret',
+              kdfRounds: 1,
+            ))!;
+            expect(saved.keyType, 'ssh-mldsa44-ed25519');
+            expect(SSHKeyPair.isEncryptedPem(saved.privateKey), isTrue);
+            expect(
+              await keyService.importKey(
+                name: 'Wrong passphrase',
+                privateKeyPem: saved.privateKey,
+                passphrase: 'wrong',
+              ),
+              isNull,
+            );
+            final imported = (await keyService.importKey(
+              name: 'Another name',
+              privateKeyPem: saved.privateKey,
+              passphrase: 'secret',
+            ))!;
+            expect(imported.keyType, saved.keyType);
+            expect(imported.publicKey, saved.publicKey);
+            expect(
+              imported.fingerprint,
+              computeOpenSshPublicKeyFingerprint(saved.publicKey),
+            );
+            final line = buildAuthorizedKeyLine(
+              imported.publicKey,
+              comment: imported.name,
+            );
+            expect(line, '${saved.publicKey} Another-name');
+            expect(buildAuthorizedKeyInstallScript(line), contains(line));
+            expect(buildManualAuthorizedKeyCommand(line), contains(line));
+            final public = base64Decode(saved.publicKey.split(' ')[1]);
+            for (final damaged in [
+              public.sublist(0, public.length - 1),
+              [...public, 0],
+            ]) {
+              expect(
+                () => buildAuthorizedKeyLine(
+                  '${saved.keyType} ${base64Encode(damaged)}',
+                ),
+                throwsFormatException,
+              );
+            }
+          },
+        );
+
         test('generates and stores an Ed25519 key', () async {
           final key = await keyService.generateKey(
             name: 'Generated Ed25519',

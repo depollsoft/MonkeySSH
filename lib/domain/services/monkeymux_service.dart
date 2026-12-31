@@ -6288,6 +6288,8 @@ TmuxWindow? _windowFromJson(Object? value) {
     terminalProgress: _terminalProgressFromJson(value['terminalProgress']),
     programStatus: TerminalProgramStatus.fromJson(value['programStatus']),
     programStatusReporter: value['programStatusReporter'] == true,
+    taskStatus: MuxTaskStatus.fromWire(value['taskStatus']),
+    settledAtEpochSeconds: value['settledAtEpochSeconds'] as int?,
     lastActivityEpochSeconds: value['lastActivityEpochSeconds'] as int?,
     pendingNotifications: _muxWindowNotificationsFromJson(
       value['notifications'],
