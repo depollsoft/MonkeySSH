@@ -13633,6 +13633,7 @@ func (s *muxServer) foregroundHistoryFallbackReplayForClientLocked(
 	if window == nil || screen == nil {
 		return windowFrame{}
 	}
+	clientHas = window.clientImagesForFrameLocked(screen, clientHas)
 	images, replayed := window.kittySelectedImagesLocked(clientHas)
 	// The frame is rendered from the screen model, which drops the APC image
 	// transmissions, so every image its placeholder cells reference must travel
