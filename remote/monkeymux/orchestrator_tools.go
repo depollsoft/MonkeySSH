@@ -3590,8 +3590,9 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		}
 		needText := condition == "pattern"
 		// A chat that is slow to answer lets the list grow old. What a window
-		// after it has written is then read again.
-		if snap.WrittenBytes != nil && time.Since(listedAt) < orchestratorListMaxAge {
+		// after it has written is then read again, which fails once the wait is
+		// over.
+		if snap.WrittenBytes != nil && waitCtx.Err() == nil && time.Since(listedAt) < orchestratorListMaxAge {
 			return *snap.WrittenBytes, "", nil, true
 		}
 		lines := 1

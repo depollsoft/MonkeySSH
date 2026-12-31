@@ -11504,7 +11504,7 @@ func (s *muxServer) addWrittenBytesLocked(snapshots []windowSnapshot) {
 		if window.closed {
 			continue
 		}
-		if window.screen != nil {
+		if window.screen != nil && window.nativeAcpBridgeID == "" {
 			written := window.screen.Written()
 			snapshots[next].WrittenBytes = &written
 		}

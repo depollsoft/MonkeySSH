@@ -264,3 +264,76 @@ func TestOrchestratorWaitReadsAWindowAgainAfterASlowChat(t *testing.T) {
 			lists.Load(), slow.Load(), readAgain.Load(), result)
 	}
 }
+
+// Once a wait is over, what the list said counts no more than a window that can
+// no longer be read, however young the list is.
+func TestOrchestratorWaitThatIsOverMatchesNothingMore(t *testing.T) {
+	setupAcpStartTest(t)
+	maxAge := orchestratorListMaxAge
+	orchestratorListMaxAge = time.Hour
+	t.Cleanup(func() { orchestratorListMaxAge = maxAge })
+	server := newMuxServer("wait")
+	socket, err := socketPath("wait")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.socketPath = socket
+	bridge, _ := newCancelTestBridge(t)
+	chatSocket, err := acpSocketPath(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idle := time.Now().Add(-time.Minute)
+	server.windows = []*muxWindow{
+		{id: "@1", order: 1, nativeAcpBridgeID: bridge.id, lastActivity: idle},
+		{id: "@2", index: 1, order: 2, pty: &recordingPty{}, lastActivity: idle},
+	}
+	server.windows[1].screenLocked()
+	serveOrchestratorRequests(t, server, func(request string) string { return request })
+	chat, err := net.Listen("unix", chatSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = chat.Close() })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		conn, err := chat.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		cancel() // the wait ends while the chat has not answered
+		<-t.Context().Done()
+	}()
+
+	client := newOrchestratorClient(socket, "wait", "", "")
+	result := client.waitForWindowsInternal(ctx, "", []string{"@1", "@2"}, "any", "idle", "", 1, 30, false, false, nil)
+	if !result.TimedOut || len(result.Windows) != 2 || result.Windows[0].Matched || result.Windows[1].Matched {
+		t.Fatalf("a wait that ended while it asked a chat = %+v, want no match", result)
+	}
+}
+
+// read_window reports no number for a native chat, whose own window shows a
+// line of text all the same.
+func TestListedWrittenBytesAreThoseOfTerminals(t *testing.T) {
+	t.Parallel()
+	server := newMuxServer("wait")
+	server.windows = []*muxWindow{
+		{id: "@1", order: 1, nativeAcpBridgeID: "0123456789abcdef0123456789abcdef", pty: &recordingPty{}},
+		{id: "@2", index: 1, order: 2, pty: &recordingPty{}},
+	}
+	for _, window := range server.windows {
+		server.handleWindowOutput(window.id, []byte("text"))
+	}
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	windows := server.snapshotsLocked()
+	server.addWrittenBytesLocked(windows)
+	if windows[0].WrittenBytes != nil {
+		t.Errorf("the chat has %d written bytes, want no number", *windows[0].WrittenBytes)
+	}
+	if written := windows[1].WrittenBytes; written == nil || *written != 4 {
+		t.Errorf("the terminal's written bytes = %v, want 4", written)
+	}
+}
