@@ -1817,6 +1817,7 @@ void main() {
         String initialMode = 'default',
         bool legacyOnly = false,
         bool keepDefault = false,
+        bool reportConfig = false,
         String? modeReply,
         bool Function()? failLoad,
         void Function(FakeAcpTransport, Object)? onEdits,
@@ -1837,6 +1838,15 @@ void main() {
           },
           onRequest: (wire, id, method, params) {
             if (method == 'session/set_mode') {
+              if (reportConfig) {
+                wire.notify('session/update', {
+                  'sessionId': 'agy',
+                  'update': {
+                    'sessionUpdate': 'config_option_update',
+                    'configOptions': options('default'),
+                  },
+                });
+              }
               if (keepDefault) {
                 wire.notify('session/update', {
                   'sessionId': 'agy',
@@ -2226,6 +2236,23 @@ void main() {
           );
         },
       );
+
+      test('a config update overrides the legacy acknowledgment', () async {
+        final manager = buildManager(connector(reportConfig: true));
+        final key = await startNew(manager, providerId: providerId);
+        await manager.setMode(key, 'auto');
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(
+          (state.configOptions.single as AcpSelectConfigOption).currentValue,
+          'default',
+        );
+        expect(state.modeState!.currentModeId, 'default');
+        expect(state.permissionPolicy, AcpPermissionPolicy.ask);
+        expect(
+          (await configStore.read(1, providerId)).configOptions['mode'],
+          isNull,
+        );
+      });
 
       for (final notify in [true, false]) {
         test(

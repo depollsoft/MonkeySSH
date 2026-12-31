@@ -117,14 +117,15 @@ type orchestratorAcpSubagentInfo struct {
 }
 
 type acpOrchestratorTranscriptResponse struct {
-	Bridge          acpBridgeInfo                   `json:"bridge"`
-	Items           []acpOrchestratorTranscriptItem `json:"items,omitempty"`
-	Truncated       bool                            `json:"truncated,omitempty"`
-	LastSeq         uint64                          `json:"lastSeq,omitempty"`
-	LastSerial      uint64                          `json:"lastSerial,omitempty"`
-	PendingRequests []orchestratorAcpPendingRequest `json:"pendingRequests,omitempty"`
-	Options         *orchestratorAcpOptionsSnapshot `json:"options,omitempty"`
-	Subagents       []orchestratorAcpSubagentInfo   `json:"subagents,omitempty"`
+	PendingRecoveryMode string                          `json:"pendingRecoveryMode,omitempty"`
+	Bridge              acpBridgeInfo                   `json:"bridge"`
+	Items               []acpOrchestratorTranscriptItem `json:"items,omitempty"`
+	Truncated           bool                            `json:"truncated,omitempty"`
+	LastSeq             uint64                          `json:"lastSeq,omitempty"`
+	LastSerial          uint64                          `json:"lastSerial,omitempty"`
+	PendingRequests     []orchestratorAcpPendingRequest `json:"pendingRequests,omitempty"`
+	Options             *orchestratorAcpOptionsSnapshot `json:"options,omitempty"`
+	Subagents           []orchestratorAcpSubagentInfo   `json:"subagents,omitempty"`
 }
 
 type acpOrchestratorPromptRequest struct {
@@ -589,6 +590,7 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptionsChecked(
 	lastSerial := b.transcript.serial
 	pendingRequests := b.extractOrchestratorPendingRequestsLocked()
 	optionsSnap := b.snapshotOrchestratorOptionsLocked(targetSessionID)
+	pendingRecoveryMode := b.pendingRecoveryModeLocked(targetSessionID)
 	subagents := b.snapshotOrchestratorSubagentsLocked(b.clock())
 
 	type trackedItem struct {
@@ -672,12 +674,13 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptionsChecked(
 
 	if req.MetadataOnly {
 		return acpOrchestratorTranscriptResponse{
-			Bridge:          info,
-			LastSeq:         lastSeq,
-			LastSerial:      lastSerial,
-			PendingRequests: pendingRequests,
-			Options:         optionsSnap,
-			Subagents:       subagents,
+			PendingRecoveryMode: pendingRecoveryMode,
+			Bridge:              info,
+			LastSeq:             lastSeq,
+			LastSerial:          lastSerial,
+			PendingRequests:     pendingRequests,
+			Options:             optionsSnap,
+			Subagents:           subagents,
 		}, nil
 	}
 

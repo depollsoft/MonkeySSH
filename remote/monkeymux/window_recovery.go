@@ -804,7 +804,7 @@ func (s *muxServer) enrichRecoveryNativePolicies(windows []recoveryWindow) {
 			bridgePolicy := bridge.hostPermissionPolicyForSessionLocked(sessionID)
 			optsSnap := bridge.snapshotOrchestratorOptionsLocked(sessionID)
 			if bridge.providerID == w.NativeAcpProviderID {
-				if pending := bridge.interruptedRecoveryModeLocked(); pending != "" && sessionID == bridge.sessionID {
+				if pending := bridge.pendingRecoveryModeLocked(sessionID); pending != "" {
 					mode = pending
 				} else if optsSnap != nil {
 					mode = optsSnap.Mode
@@ -822,7 +822,7 @@ func (s *muxServer) enrichRecoveryNativePolicies(windows []recoveryWindow) {
 			cancel()
 			if err == nil && (w.NativeAcpSessionID == "" || meta.Bridge.SessionID == "" || meta.Bridge.SessionID == w.NativeAcpSessionID) {
 				if meta.Bridge.ProviderID == w.NativeAcpProviderID {
-					mode = meta.Bridge.RecoveryMode
+					mode = cmp.Or(meta.PendingRecoveryMode, meta.Bridge.RecoveryMode)
 					if mode == "" && meta.Options != nil {
 						mode = meta.Options.Mode
 					}

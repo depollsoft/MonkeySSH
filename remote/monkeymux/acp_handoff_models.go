@@ -810,6 +810,17 @@ func (s *handoffBridgeState) observeHandoffSessionUpdate(task *handoffTask, para
 		task.observedConfigRaw = slices.Clone(notification.Update.ConfigOptions)
 		task.observedConfigSeq++
 		task.sessionOpts.mergeConfigOptions(notification.Update.ConfigOptions)
+		// Both APIs represent one Antigravity mode. Give them a common
+		// sequence so a stale notification cannot confirm a later call.
+		if task.agent.ProviderID == "builtin:antigravity-acp" {
+			if mode, _, _, ok := findHandoffConfigOptionCurrent(notification.Update.ConfigOptions, "mode"); ok && mode != "" {
+				task.observedMode = mode
+				task.observedModeSeq++
+				if task.sessionOpts.hasLegacyModes {
+					task.sessionOpts.legacyMode = mode
+				}
+			}
+		}
 		after := task.currentModelLabelLocked()
 		changed := after != before && task.childSession != ""
 		wakeLocked()
@@ -1225,6 +1236,13 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 	if isV2 {
 		params["type"] = "id"
 	}
+	antigravityMode := task.agent.ProviderID == "builtin:antigravity-acp" && spec.optionID == "mode"
+	if antigravityMode {
+		s.mu.Lock()
+		beforeLegacySeq = task.observedModeSeq
+		beforeConfigSeq = task.observedConfigSeq
+		s.mu.Unlock()
+	}
 	raw, err := child.hostRequest(ctx, "session/set_config_option", params)
 	if err != nil {
 		return handoffOptionSwitchProblem(label, kindSingular, targetID, err)
@@ -1249,6 +1267,9 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 	}
 	if reported == "" {
 		val, ok, waitErr := s.waitObservedUpdate(ctx, task, func() (bool, any) {
+			if antigravityMode {
+				return task.observedModeSeq > beforeLegacySeq && task.observedMode != "", task.observedMode
+			}
 			if task.observedConfigSeq > beforeConfigSeq {
 				if strVal, _, isBool, found := findHandoffConfigOptionCurrent(task.observedConfigRaw, spec.optionID); found && !isBool && strings.TrimSpace(strVal) != "" {
 					return true, strings.TrimSpace(strVal)
@@ -1269,7 +1290,7 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 			reported = val.(string)
 		}
 	}
-	if task.agent.ProviderID == "builtin:antigravity-acp" && spec.optionID == "mode" && reported == "" {
+	if antigravityMode && reported == "" {
 		return "Antigravity did not confirm the requested mode."
 	}
 	if problem := verifyHandoffSelectApplied(label, kindSingular, targetID, reported, spec); problem != "" {

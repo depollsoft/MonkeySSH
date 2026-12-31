@@ -2789,9 +2789,17 @@ func (b *acpBridge) trackRecoveryModeLocked(clientID string, envelope acpEnvelop
 // A joining peer never takes over a live client's pending permission
 // change. Only an interrupted, still-Default chat can advertise a retry.
 func (b *acpBridge) interruptedRecoveryModeLocked() string {
-	if b.recoveryModeSessionID == "" || b.recoveryModeSessionID != b.sessionID ||
-		b.clients[b.recoveryOwner] != nil || len(b.clients) > 1 ||
-		b.sessionOptions[b.sessionID].modeSpec().current != "default" {
+	if b.clients[b.recoveryOwner] != nil || len(b.clients) > 1 {
+		return ""
+	}
+	return b.pendingRecoveryModeLocked(b.sessionID)
+}
+
+// A checkpoint must preserve the original choice even while the owner
+// is still connected. This does not authorize another client to apply it.
+func (b *acpBridge) pendingRecoveryModeLocked(sessionID string) string {
+	if b.recoveryModeSessionID == "" || b.recoveryModeSessionID != sessionID || sessionID != b.sessionID ||
+		b.sessionOptions[sessionID].modeSpec().current != "default" {
 		return ""
 	}
 	return recoveryAcpMode(b.providerID, b.hostPermissionPolicyForSessionLocked(b.sessionID), b.recoveryMode)

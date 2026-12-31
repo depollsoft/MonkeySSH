@@ -15748,6 +15748,15 @@ class _SessionController {
               configOptions: _configOptionsToShow(reported),
               deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
             );
+            if (!_isActivelyLoadingSession &&
+                !notification.isReplay &&
+                _key.providerId == AcpBuiltinProviderIds.antigravity) {
+              final mode = _modeOption(next)?.currentValue;
+              if (mode != null && mode.isNotEmpty) {
+                _currentModeUpdateCount++;
+                next = _withReportedMode(next, mode);
+              }
+            }
           case AcpUsageUpdate():
             next = next.copyWith(usage: update);
           case AcpCurrentModeUpdate(:final modeId):
@@ -19833,7 +19842,9 @@ class _SessionController {
     _flushPendingSessionUpdates();
     final modes = _state.modeState;
     if (before != _currentModeUpdateCount) {
-      return modes?.currentModeId == requested;
+      return _key.providerId == AcpBuiltinProviderIds.antigravity
+          ? _currentAntigravityMode == requested
+          : modes?.currentModeId == requested;
     }
     final active = reported ?? requested;
     if (modes != null) {
@@ -19861,7 +19872,8 @@ class _SessionController {
               meta: modes.meta,
               extensions: modes.extensions,
             ),
-      configOptions: selector != null && selector.offers(id)
+      configOptions:
+          selector != null && selector.currentValue != id && selector.offers(id)
           ? [
               for (final option in state.configOptions)
                 if (identical(option, selector))

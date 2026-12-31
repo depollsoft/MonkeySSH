@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -90,6 +92,38 @@ func TestAntigravityEmptyModeResponse(t *testing.T) {
 	}
 }
 
+func TestAntigravityHandoffConfirmation(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		child, lines, _ := newMcpUiTestBridge(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		s := &handoffBridgeState{}
+		task := &handoffTask{agent: handoffAgent{ProviderID: "builtin:antigravity-acp"}, observedModeSeq: 1, observedMode: "accept-edits"}
+		spec := handoffSelectSpec{optionID: "mode", current: "auto", options: []handoffModelOption{{id: "auto"}, {id: "accept-edits"}}}
+		label := "mode"
+		if live {
+			label = "config option mode"
+		}
+		done := make(chan string, 1)
+		go func() {
+			done <- s.applyHandoffSelectConfigOption(ctx, task, child, "Antigravity", "chat", false, label, spec, "accept-edits", 0, 0)
+		}()
+		select {
+		case line := <-lines:
+			if live {
+				s.observeHandoffSessionUpdate(task, json.RawMessage(`{"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"accept-edits"}}`))
+			}
+			req := parseAcpEnvelope(json.RawMessage(line))
+			child.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{}}`, req.ID)), "", nil)
+		case <-ctx.Done():
+			t.Fatal("missing option request")
+		}
+		if problem := <-done; (problem == "") != live {
+			t.Errorf("live update %v, problem %q", live, problem)
+		}
+	}
+}
+
 func TestAntigravityInterruptedRecovery(t *testing.T) {
 	for _, requested := range []bool{false, true} {
 		b := &acpBridge{
@@ -108,6 +142,17 @@ func TestAntigravityInterruptedRecovery(t *testing.T) {
 			t.Fatal("a second device must not replay a live owner's mode change")
 		}
 		b.trackRecoveryModeLocked("peer", acpEnvelope{method: "session/load", Params: json.RawMessage(`{"sessionId":"chat"}`)})
+		if requested {
+			b.id = "0123456789abcdef0123456789abcdef"
+			b.servedDone = make(chan struct{})
+			server := &muxServer{windows: []*muxWindow{{id: "@1", nativeAcpBridgeID: b.id, nativeAcpSessionID: "chat", nativeAcpProviderID: b.providerID, nativeAcpDefaultStore: true}}}
+			server.trackInProcessAcpBridge(b)
+			windows := server.recoveryWindowsLocked()
+			server.enrichRecoveryNativePolicies(windows)
+			if len(windows) != 1 || windows[0].NativeAcpMode != "auto" {
+				t.Error("checkpoint during first load lost Auto")
+			}
+		}
 		delete(b.clients, "first")
 		if got := b.interruptedRecoveryModeLocked(); (got == "auto") != requested {
 			t.Fatalf("requested %v, got retry %q", requested, got)
