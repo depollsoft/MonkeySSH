@@ -37,9 +37,10 @@ class PanelHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final fourTools = views != null && actions.length >= 4;
     return Container(
       constraints: const BoxConstraints(minHeight: height),
-      padding: const EdgeInsetsDirectional.fromSTEB(18, 4, 10, 4),
+      padding: EdgeInsetsDirectional.fromSTEB(18, 4, fourTools ? 4 : 10, 4),
       decoration: BoxDecoration(
         border: Border(bottom: BorderSide(color: colorScheme.outlineVariant)),
       ),
@@ -51,10 +52,15 @@ class PanelHeader extends StatelessWidget {
                   header: true,
                   child: MonoHeaderTitle(title, fontSize: 23),
                 )
-              : _PanelViewSwitch(views);
+              : _PanelViewSwitch(views, gap: fourTools ? 8 : 14);
           final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+          // The MonkeyMux navigator can have four actions, including a
+          // text button. Wrap them before they truncate the panel title.
+          final inlineWidth = views != null
+              ? (fourTools ? 368 : 330)
+              : (actions.length >= 4 ? 320 : 235);
           if (actions.isNotEmpty &&
-              constraints.maxWidth < (views == null ? 235 : 330) * scale) {
+              constraints.maxWidth < inlineWidth * scale) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -83,7 +89,9 @@ class PanelHeader extends StatelessWidget {
 /// 20px default so they share a phone's width with the panel's actions. Enlarged
 /// titles that don't fit take a line each.
 class _PanelViewSwitch extends StatelessWidget {
-  const _PanelViewSwitch(this.views);
+  const _PanelViewSwitch(this.views, {required this.gap});
+
+  final double gap;
 
   final PanelViews views;
 
@@ -103,7 +111,7 @@ class _PanelViewSwitch extends StatelessWidget {
             child: Container(
               constraints: const BoxConstraints(minHeight: 48),
               padding: EdgeInsetsDirectional.only(
-                end: index == views.names.length - 1 ? 0 : 14,
+                end: index == views.names.length - 1 ? 0 : gap,
               ),
               child: Align(
                 widthFactor: 1,

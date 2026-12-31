@@ -19,6 +19,43 @@ const _privateKeyFixture =
 /// Registers tests from key_add_screen_test.dart.
 void registerWidgetKeyAddScreenTests() {
   group('key_add_screen', () {
+    testWidgets('generates a hybrid key with the chosen passphrase', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(320, 720));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final service = _MockKeyService();
+      Future<SshKey?> submit() => service.generateKey(
+        name: 'Hybrid',
+        keyType: SshKeyType.mlDsa44Ed25519,
+        passphrase: 'test',
+      );
+      when(submit).thenAnswer((_) async => null);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [keyServiceProvider.overrideWithValue(service)],
+          child: const MaterialApp(home: KeyAddScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('ML-DSA'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('OpenSSH 10.6'), findsOneWidget);
+      expect(find.text('RSA Key Size'), findsNothing);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Key Name'),
+        'Hybrid',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Passphrase (optional)'),
+        'test',
+      );
+      await tester.tap(find.text('Generate Key'));
+      await tester.pumpAndSettle();
+      verify(submit).called(1);
+      expect(tester.takeException(), isNull);
+    });
+
     for (final importing in [false, true]) {
       for (final name in ['   ', 'x' * 256]) {
         testWidgets(
