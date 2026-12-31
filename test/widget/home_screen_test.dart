@@ -74,6 +74,7 @@ import '../support/fake_agent_worktree.dart';
 import '../support/settings_import_test_helpers.dart'
     show FakeAuthService, MockAuthStateNotifier;
 import '../helpers/tooltip_finder.dart';
+import 'home_screen_projects_cases.dart';
 
 MockMonkeyMuxService _homeMonkeyMuxService() {
   final service = MockMonkeyMuxService();
@@ -484,6 +485,8 @@ void main() {
     registerFallbackValue(MockSshSession());
     registerFallbackValue(MonetizationFeature.agentLaunchPresets);
   });
+
+  registerHomeProjectsCases();
 
   Widget buildMobileHomeScreen({
     required AppDatabase db,

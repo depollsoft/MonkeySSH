@@ -4,8 +4,10 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
@@ -405,6 +407,153 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           expect(transport.responseFor('write-1')['result'], isNull);
         });
       }
+
+      group('a write whose connection is lost', () {
+        const path = '/workspace/a.txt';
+        late Completer<void> gate;
+        late Future<void> outcome;
+
+        void ask() => transport.sendRequest('write-1', 'fs/write_text_file', {
+          'sessionId': 'session-1',
+          'path': path,
+          'content': 'edited',
+        });
+
+        void reconnect() {
+          transport = _ServerTransport();
+          client = AcpClient(AcpJsonRpcConnection(transport: transport));
+          service
+            ..attach(client)
+            ..takeOverWaitingRequests();
+        }
+
+        /// Approves a write, and closes the connection while [step] of it runs.
+        Future<void> loseDuring(
+          void Function(Future<void> gate) step, {
+          Exception failure = const AcpConnectionClosedException(),
+        }) async {
+          ask();
+          await _settle();
+          gate = Completer<void>();
+          step(gate.future);
+          outcome = expectLater(
+            service.approveWrite('s:write-1'),
+            throwsA(
+              isA<Exception>().having(
+                (error) => error.runtimeType,
+                'type',
+                failure.runtimeType,
+              ),
+            ),
+          );
+          await _settle();
+          await service.detach();
+          await client.close();
+          gate.complete();
+          await outcome;
+          expect(registry.requests, hasLength(1));
+          // Nor is the host asked for anything until the return.
+          files.canonicalizeGate = Future<void>.error(StateError('no host'))
+            ..ignore();
+          await expectLater(
+            service.approveWrite('s:write-1'),
+            throwsA(isA<AcpConnectionClosedException>()),
+          );
+          files.canonicalizeGate = null;
+          reconnect();
+        }
+
+        test('while its path is checked is made after the return', () async {
+          await loseDuring((gate) => files.canonicalizeGate = gate);
+          expect(files.writePaths, isEmpty);
+          await service.approveWrite('s:write-1');
+          expect(files.writePaths, [path]);
+          expect(transport.responseFor('write-1'), isNot(contains('error')));
+        });
+
+        for (final approved in [true, false]) {
+          Future<void> answer() => approved
+              ? service.approveWrite('s:write-1')
+              : service.rejectWrite('s:write-1');
+
+          test('while the file is written is made once and reported, '
+              'approved again: $approved', () async {
+            await loseDuring((gate) => files.writeGate = gate);
+            // Someone else edits and moves it before the user answers again,
+            // and the user no longer allows writes.
+            files.files[path] = Uint8List(1);
+            files.canonicalWritePaths[path] = '/workspace/b.txt';
+            service.setSessionPermissionPolicy(
+              'session-1',
+              AcpPermissionPolicy.readOnly,
+            );
+            await answer();
+            expect(files.writePaths, [path]);
+            expect(files.files[path], hasLength(1));
+            expect(transport.responseFor('write-1'), isNot(contains('error')));
+            expect(registry.requests, isEmpty);
+          });
+
+          test('while the file is written, which fails, is not made again, '
+              'approved again: $approved', () async {
+            files.writeFailure = const FormatException();
+            await loseDuring(
+              (gate) => files.writeGate = gate,
+              failure: const FormatException(),
+            );
+            files.writeFailure = null;
+            await expectLater(answer(), throwsFormatException);
+            expect(files.writePaths, [path]);
+            expect(transport.responseFor('write-1')['error'], {
+              'code': -32000,
+              'message': 'Remote operation failed',
+            });
+            expect(registry.requests, isEmpty);
+          });
+        }
+
+        test('and that outlasts its time limit is made once and reported', () {
+          final setUpService = service;
+          final setUpClient = client;
+          fakeAsync((async) {
+            transport = _ServerTransport();
+            client = AcpClient(AcpJsonRpcConnection(transport: transport));
+            service = AcpClientCapabilityService(
+              fileSystem: files,
+              terminalExecutor: terminals,
+              allowedRoots: const ['/workspace'],
+              registry: registry,
+            )..attach(client);
+            ask();
+            async.flushMicrotasks();
+            gate = Completer<void>();
+            files.writeGate = gate.future;
+            Object? failure;
+            unawaited(
+              service
+                  .approveWrite('s:write-1')
+                  .onError<Object>((error, _) => failure = error),
+            );
+            async.flushMicrotasks();
+            unawaited(client.connection.close());
+            async.elapse(const AcpClientCapabilityLimits().fileTimeout);
+            expect(failure, isA<TimeoutException>());
+
+            gate.complete();
+            async.flushMicrotasks();
+            reconnect();
+            unawaited(service.approveWrite('s:write-1'));
+            async.flushMicrotasks();
+            expect(files.writePaths, [path]);
+            expect(transport.responseFor('write-1'), isNot(contains('error')));
+            expect(registry.requests, isEmpty);
+            unawaited(client.connection.close());
+            async.flushMicrotasks();
+          });
+          service = setUpService;
+          client = setUpClient;
+        });
+      });
 
       test(
         'exact write replay at capacity preserves identity and byte budget',
