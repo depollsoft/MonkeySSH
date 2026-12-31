@@ -13,12 +13,16 @@ import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_saved_chat.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_agent_config_store.dart';
+import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/acp_saved_chat_store.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -66,6 +70,23 @@ List<Map<String, Object?>> _applyOptionChange(
     else
       option,
 ];
+
+class _SavedChat extends AcpSavedChatStore {
+  _SavedChat(this.state) : super(SecretEncryptionService.forTesting());
+
+  final AcpSessionState state;
+
+  @override
+  Future<AcpReopenedChat?> read(AcpSessionKey key) async => (
+    chat: AcpSavedChat(
+      state: state,
+      sequence: 0,
+      bridgeStartedAt: state.createdAt,
+    ),
+    timeline: AcpTimelineBuilder(),
+    bytes: 0,
+  );
+}
 
 void main() {
   group('AcpAgentConfigPreferences', () {
@@ -380,8 +401,12 @@ void main() {
       await db.close();
     });
 
-    AcpSessionManager buildManager(FakeAcpBridgeConnector connector) {
+    AcpSessionManager buildManager(
+      FakeAcpBridgeConnector connector, {
+      AcpSavedChatStore? savedChats,
+    }) {
       final manager = AcpSessionManager(
+        savedChats: savedChats,
         connector: connector,
         recentSessions: recents,
         agentConfig: configStore,
@@ -1788,11 +1813,18 @@ void main() {
 
       FakeAcpBridgeConnector connector({
         bool legacyOnly = false,
+        void Function(FakeAcpTransport, Object)? onEdits,
+        bool initialOptions = false,
       }) => FakeAcpBridgeConnector(
         workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
             '/repo',
         transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
           autoReplyPrompt: true,
+          agentCapabilities: {
+            'loadSession': true,
+            if (initialOptions)
+              'sessionCapabilities': {'options': <String, Object?>{}},
+          },
           onRequest: (wire, id, method, params) {
             if (method == 'session/set_mode') {
               wire.reply(id, const <String, Object?>{});
@@ -1800,11 +1832,19 @@ void main() {
             }
             if (method == 'session/new' || method == 'session/load') {
               // agy starts in Default even on a new process loading history.
+              final picks = params['configOptions'] as List?;
+              final current =
+                  picks
+                          ?.whereType<Map>()
+                          .where((p) => p['configId'] == 'mode')
+                          .firstOrNull?['value']
+                      as String? ??
+                  'default';
               wire.reply(id, {
                 'sessionId': 'agy',
-                if (!legacyOnly) 'configOptions': options('default'),
+                if (!legacyOnly) 'configOptions': options(current),
                 'modes': {
-                  'currentModeId': 'default',
+                  'currentModeId': current,
                   'availableModes': [
                     for (final mode in modes) {'id': mode, 'name': mode},
                   ],
@@ -1813,6 +1853,10 @@ void main() {
               return true;
             }
             if (method == 'session/set_config_option') {
+              if (params['value'] == 'accept-edits' && onEdits != null) {
+                onEdits(wire, id);
+                return true;
+              }
               wire.reply(id, {
                 'configOptions': options(params['value']! as String),
               });
@@ -1822,6 +1866,299 @@ void main() {
           },
         ),
       );
+
+      for (final legacy in [false, true]) {
+        test(
+          'does not trust another provider with identical modes (legacy $legacy)',
+          () async {
+            final manager = buildManager(connector(legacyOnly: legacy));
+            final key = await startNew(manager);
+            if (legacy) {
+              await manager.setMode(key, 'auto');
+            } else {
+              await manager.setConfigOption(
+                key,
+                configId: 'mode',
+                value: 'auto',
+              );
+            }
+            expect(
+              manager.state.byKeyValue(key.value)!.permissionPolicy,
+              AcpPermissionPolicy.ask,
+            );
+          },
+        );
+        test(
+          'a confirmed Default replaces Auto across APIs (legacy $legacy)',
+          () async {
+            final first = buildManager(connector(legacyOnly: legacy));
+            final key = await startNew(first, providerId: providerId);
+            if (legacy) {
+              await first.setMode(key, 'auto');
+            } else {
+              await first.setConfigOption(key, configId: 'mode', value: 'auto');
+            }
+            final second = buildManager(connector(legacyOnly: !legacy));
+            final next = await startNew(second, providerId: providerId);
+            expect(
+              second.state.byKeyValue(next.value)!.permissionPolicy,
+              AcpPermissionPolicy.autoAcceptEdits,
+            );
+            if (legacy) {
+              await second.setConfigOption(
+                next,
+                configId: 'mode',
+                value: 'default',
+              );
+            } else {
+              await second.setMode(next, 'default');
+            }
+            final last = await startNew(first, providerId: providerId);
+            expect(
+              first.state.byKeyValue(last.value)!.permissionPolicy,
+              AcpPermissionPolicy.ask,
+            );
+          },
+        );
+      }
+
+      for (final rpcError in [true, false]) {
+        test(
+          'refused Accept edits leaves Ask active (RPC error $rpcError)',
+          () async {
+            final bridge = connector(
+              onEdits: (wire, id) {
+                if (rpcError) {
+                  wire.replyError(id, -32602, 'Refused');
+                } else {
+                  wire.reply(id, {'configOptions': options('default')});
+                }
+              },
+            );
+            final manager = buildManager(bridge);
+            final key = await startNew(manager, providerId: providerId);
+            await expectLater(
+              manager.setPermissionPolicy(
+                key,
+                AcpPermissionPolicy.autoAcceptEdits,
+              ),
+              throwsA(rpcError ? isA<AcpRemoteException>() : isA<StateError>()),
+            );
+            expect(
+              manager.state.byKeyValue(key.value)!.permissionPolicy,
+              AcpPermissionPolicy.ask,
+            );
+            expect(
+              (await configStore.read(1, providerId)).permissionPolicy,
+              isNot(AcpPermissionPolicy.autoAcceptEdits),
+            );
+          },
+        );
+      }
+
+      test(
+        'Ask follows an outstanding edit request and is remembered last',
+        () async {
+          final pending = Completer<void Function()>();
+          final bridge = connector(
+            onEdits: (wire, id) => pending.complete(
+              () => wire.reply(id, {'configOptions': options('accept-edits')}),
+            ),
+          );
+          final manager = buildManager(bridge);
+          final key = await startNew(manager, providerId: providerId);
+          final edits = manager.setPermissionPolicy(
+            key,
+            AcpPermissionPolicy.autoAcceptEdits,
+          );
+          final confirm = await pending.future;
+          final before = manager.state.byKeyValue(key.value)!.permissionPolicy;
+          final ask = manager.setPermissionPolicy(key, AcpPermissionPolicy.ask);
+          await Future<void>.delayed(Duration.zero);
+          confirm();
+          await Future.wait([edits, ask]);
+          expect(before, AcpPermissionPolicy.ask);
+          expect(
+            manager.state.byKeyValue(key.value)!.permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+          expect(
+            (await configStore.read(1, providerId)).configOptions['mode'],
+            'default',
+          );
+          expect(
+            (await configStore.read(1, providerId)).permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+        },
+      );
+
+      test(
+        'Default clears local edit permission even when leaving Plan',
+        () async {
+          final manager = buildManager(connector());
+          final key = await startNew(manager, providerId: providerId);
+          await manager.setConfigOption(key, configId: 'mode', value: 'plan');
+          await manager.setPermissionPolicy(
+            key,
+            AcpPermissionPolicy.autoAcceptEdits,
+          );
+          await manager.setConfigOption(
+            key,
+            configId: 'mode',
+            value: 'default',
+          );
+          expect(
+            manager.state.byKeyValue(key.value)!.permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+          expect(
+            (await configStore.read(1, providerId)).permissionPolicy,
+            AcpPermissionPolicy.ask,
+          );
+        },
+      );
+
+      for (final initial in [false, true]) {
+        test(
+          'empty restart keeps Accept edits when another chat saved Auto (initial options $initial)',
+          () async {
+            final bridge = connector(initialOptions: initial);
+            final manager = buildManager(bridge);
+            final key = await startNew(manager, providerId: providerId);
+            await manager.setConfigOption(
+              key,
+              configId: 'mode',
+              value: 'accept-edits',
+            );
+            await configStore.saveConfigOption(
+              1,
+              providerId,
+              configId: 'mode',
+              value: 'auto',
+            );
+            final result = await manager.restartSession(key);
+            expect(result, isA<AcpSessionLaunchStarted>());
+            final wire = bridge.transportList.last;
+            expect(wire.methods, contains('session/new'));
+            final selections = initial
+                ? (wire.paramsFor('session/new').single['configOptions']!
+                          as List)
+                      .whereType<Map>()
+                : wire.paramsFor('session/set_config_option');
+            expect(selections.map((p) => p['value']), ['accept-edits']);
+            expect(
+              (await configStore.read(1, providerId)).configOptions['mode'],
+              'auto',
+            );
+          },
+        );
+      }
+      test(
+        'a saved chat can restore Auto after the app and bridge exit',
+        () async {
+          final first = buildManager(connector());
+          final key = await startNew(first, providerId: providerId);
+          await first.setConfigOption(key, configId: 'mode', value: 'auto');
+          final saved = _SavedChat(first.state.byKeyValue(key.value)!);
+          await configStore.saveConfigOption(
+            1,
+            providerId,
+            configId: 'mode',
+            value: 'default',
+          );
+          final bridge = connector();
+          final manager = buildManager(bridge, savedChats: saved);
+          final result = await manager.reconnectSession(
+            hostId: 1,
+            providerId: providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+          );
+          expect(result, isA<AcpSessionLaunchStarted>());
+          expect(
+            bridge.transportList.single
+                .paramsFor('session/set_config_option')
+                .map((p) => p['value']),
+            ['auto'],
+          );
+        },
+      );
+
+      test('mode restore timeout leaves the loaded chat available', () async {
+        var attempted = false;
+        final bridge = connector(
+          onEdits: (wire, id) {
+            if (wire.methods.contains('session/load')) {
+              attempted = true;
+              return;
+            }
+            wire.reply(id, {'configOptions': options('accept-edits')});
+          },
+        );
+        final manager = buildManager(bridge);
+        final key = await startNew(manager, providerId: providerId);
+        await manager.setConfigOption(
+          key,
+          configId: 'mode',
+          value: 'accept-edits',
+        );
+        await manager.prompt(key, const [AcpTextContent('Hello')]);
+        // Only the optional restore request will be left unanswered.
+        final result = await runZoned(
+          () => manager.restartSession(key),
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, duration, callback) =>
+                parent.createTimer(
+                  zone,
+                  duration == const Duration(seconds: 30)
+                      ? const Duration(milliseconds: 250)
+                      : duration,
+                  callback,
+                ),
+          ),
+        );
+        expect(attempted, isTrue);
+        expect(result, isA<AcpSessionLaunchStarted>());
+      });
+
+      for (final explicitAsk in [false, true]) {
+        test(
+          'reopening an expired chat honors its mode and caller overrides (Ask $explicitAsk)',
+          () async {
+            final bridge = connector();
+            final manager = buildManager(bridge);
+            final key = await startNew(manager, providerId: providerId);
+            await manager.setConfigOption(key, configId: 'mode', value: 'auto');
+            await manager.prompt(key, const [AcpTextContent('Hello')]);
+            await manager.detachSession(key);
+            bridge.availableBridges.clear();
+            final result = await manager.reconnectSession(
+              hostId: 1,
+              providerId: providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              cwd: '/repo',
+              permissionPolicy: explicitAsk ? AcpPermissionPolicy.ask : null,
+            );
+            expect(result, isA<AcpSessionLaunchStarted>());
+            final next = (result as AcpSessionLaunchStarted).key;
+            expect(
+              manager.state.byKeyValue(next.value)!.permissionPolicy,
+              explicitAsk
+                  ? AcpPermissionPolicy.ask
+                  : AcpPermissionPolicy.autoAcceptEdits,
+            );
+            expect(
+              bridge.transportList.last
+                  .paramsFor('session/set_config_option')
+                  .map((p) => p['value']),
+              explicitAsk ? <String>[] : ['auto'],
+            );
+          },
+        );
+      }
 
       test('Auto covers edits and can be turned off with Ask', () async {
         final bridge = connector();

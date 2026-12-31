@@ -6,26 +6,39 @@ import (
 	"time"
 )
 
+func TestAntigravityAutoDoesNotGrantOtherProvidersPermission(t *testing.T) {
+	snap := &orchestratorAcpOptionsSnapshot{Mode: "auto", AvailableModes: []orchestratorAcpOptionChoice{{ID: "auto"}, {ID: "accept-edits"}, {ID: "default"}}}
+	if got := effectiveOrchestratorPermissionPolicy("builtin:antigravity-acp", acpPermissionPolicyAsk, snap); got != acpPermissionPolicyAutoAcceptEdits {
+		t.Fatalf("Antigravity got policy %q", got)
+	}
+	if got := effectiveOrchestratorPermissionPolicy("custom:other", acpPermissionPolicyAsk, snap); got != acpPermissionPolicyAsk {
+		t.Fatalf("an unrelated provider got policy %q", got)
+	}
+}
+
 func TestAntigravityAutoPermissionMode(t *testing.T) {
 	mode := handoffConfigOption{
 		id: "mode", kind: "select", currentStr: "auto",
 		options: []handoffModelOption{{id: "default"}, {id: "accept-edits"}, {id: "auto"}, {id: "plan"}},
 	}
-	if got := inferHandoffPermissionPolicyFromOption(mode); got != acpPermissionPolicyAutoAcceptEdits {
+	if got := inferHandoffPermissionPolicyFromOption("custom:other", mode); got != "" {
+		t.Fatalf("inferred %q from a different provider", got)
+	}
+	if got := inferHandoffPermissionPolicyFromOption("builtin:antigravity-acp", mode); got != acpPermissionPolicyAutoAcceptEdits {
 		t.Errorf("Auto config policy = %q, want autoAcceptEdits", got)
 	}
 	spec := handoffSelectSpec{current: mode.currentStr, options: mode.options}
-	if got := inferHandoffPermissionPolicyFromModeSpec(spec); got != acpPermissionPolicyAutoAcceptEdits {
+	if got := inferHandoffPermissionPolicyFromModeSpec("builtin:antigravity-acp", spec); got != acpPermissionPolicyAutoAcceptEdits {
 		t.Errorf("Auto legacy mode policy = %q, want autoAcceptEdits", got)
 	}
 	if got, ok := selectHandoffPermissionOptionValue(mode, acpPermissionPolicyAutoAcceptEdits); !ok || got != "accept-edits" {
 		t.Errorf("inheriting edits only selected %v, want accept-edits", got)
 	}
-	if !handoffModeValueExceedsPolicy(spec, "auto", acpPermissionPolicyAsk) {
+	if !handoffModeValueExceedsPolicy("builtin:antigravity-acp", spec, "auto", acpPermissionPolicyAsk) {
 		t.Error("an Ask handoff must not be able to select Auto")
 	}
 	mode.options = []handoffModelOption{{id: "auto"}, {id: "plan"}}
-	if got := inferHandoffPermissionPolicyFromOption(mode); got != "" {
+	if got := inferHandoffPermissionPolicyFromOption("builtin:antigravity-acp", mode); got != "" {
 		t.Errorf("ambiguous Auto workflow policy = %q", got)
 	}
 }
@@ -73,7 +86,7 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}
 	claudeBypass := claudeMode
 	claudeBypass.currentStr = "bypassPermissions"
-	if got := inferHandoffPermissionPolicyFromOption(claudeBypass); got != acpPermissionPolicyYolo {
+	if got := inferHandoffPermissionPolicyFromOption("", claudeBypass); got != acpPermissionPolicyYolo {
 		t.Fatalf("infer Claude bypassPermissions = %q, want yolo", got)
 	}
 	if got, ok := selectHandoffPermissionOptionValue(claudeBypass, acpPermissionPolicyAsk); !ok || got != "default" {
@@ -81,7 +94,7 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}
 	claudeDontAsk := claudeMode
 	claudeDontAsk.currentStr = "dontAsk"
-	if got := inferHandoffPermissionPolicyFromOption(claudeDontAsk); got != acpPermissionPolicyAsk {
+	if got := inferHandoffPermissionPolicyFromOption("", claudeDontAsk); got != acpPermissionPolicyAsk {
 		t.Fatalf("infer Claude dontAsk = %q, want ask", got)
 	}
 	dontAskOnly := handoffConfigOption{
@@ -225,7 +238,7 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}
 
 	invertedBool := handoffConfigOption{id: "require_approval", name: "Require approval", category: "permissions", kind: "boolean", currentBool: true, hasBool: true}
-	if got := inferHandoffPermissionPolicyFromOption(invertedBool); got != acpPermissionPolicyAsk {
+	if got := inferHandoffPermissionPolicyFromOption("", invertedBool); got != acpPermissionPolicyAsk {
 		t.Fatalf("inverted bool true = %q, want ask", got)
 	}
 	if got, ok := selectHandoffPermissionOptionValue(invertedBool, acpPermissionPolicyYolo); !ok || got != false {
@@ -267,19 +280,19 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if _, ok := selectHandoffPermissionOptionValue(sandboxSelect, acpPermissionPolicyYolo); ok {
 		t.Fatal("sandbox select should not be mutated on yolo")
 	}
-	if !handoffConfigOptionValueExceedsPolicy(sandboxSelect, "workspace-write", acpPermissionPolicyReadOnly) {
+	if !handoffConfigOptionValueExceedsPolicy("", sandboxSelect, "workspace-write", acpPermissionPolicyReadOnly) {
 		t.Fatal("workspace-write sandbox must exceed readOnly")
 	}
-	if handoffConfigOptionValueExceedsPolicy(sandboxSelect, "read-only", acpPermissionPolicyReadOnly) {
+	if handoffConfigOptionValueExceedsPolicy("", sandboxSelect, "read-only", acpPermissionPolicyReadOnly) {
 		t.Fatal("read-only sandbox must be allowed under readOnly")
 	}
-	if !handoffConfigOptionValueExceedsPolicy(workflowMode, "code", acpPermissionPolicyReadOnly) {
+	if !handoffConfigOptionValueExceedsPolicy("", workflowMode, "code", acpPermissionPolicyReadOnly) {
 		t.Fatal("code workflow mode must exceed readOnly when plan is available")
 	}
-	if handoffConfigOptionValueExceedsPolicy(workflowMode, "plan", acpPermissionPolicyReadOnly) {
+	if handoffConfigOptionValueExceedsPolicy("", workflowMode, "plan", acpPermissionPolicyReadOnly) {
 		t.Fatal("plan workflow mode must be allowed under readOnly")
 	}
-	if got := effectiveOrchestratorPermissionPolicy(acpPermissionPolicyReadOnly, &orchestratorAcpOptionsSnapshot{
+	if got := effectiveOrchestratorPermissionPolicy("", acpPermissionPolicyReadOnly, &orchestratorAcpOptionsSnapshot{
 		Mode: "default",
 		AvailableModes: []orchestratorAcpOptionChoice{
 			{ID: "default"},
@@ -290,7 +303,7 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}
 	// Multiple dedicated permission controls take the highest inferred tier
 	// rather than letting a select option shadow an enabled boolean YOLO toggle.
-	if got := effectiveOrchestratorPermissionPolicy(acpPermissionPolicyAsk, &orchestratorAcpOptionsSnapshot{
+	if got := effectiveOrchestratorPermissionPolicy("", acpPermissionPolicyAsk, &orchestratorAcpOptionsSnapshot{
 		ConfigOptions: []orchestratorAcpConfigOptionInfo{
 			{
 				ID:           "approval_policy",
@@ -354,13 +367,13 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	if scopedResp.Options != nil {
 		t.Fatalf("scoped session without options leaked active options: %+v", scopedResp.Options)
 	}
-	if got := effectiveOrchestratorPermissionPolicy(scopedResp.Bridge.PermissionPolicy, scopedResp.Options); got != acpPermissionPolicyAsk {
+	if got := effectiveOrchestratorPermissionPolicy("", scopedResp.Bridge.PermissionPolicy, scopedResp.Options); got != acpPermissionPolicyAsk {
 		t.Fatalf("scoped fork effective policy = %q, want ask", got)
 	}
 
 	// Final session option reconciliation validation catches unreconciled
 	// permissive controls while allowing Codex auto mode under ask.
-	if msg := validateHandoffSessionOptionsForPolicy("Claude", handoffSessionOptions{
+	if msg := validateHandoffSessionOptionsForPolicy("", "Claude", handoffSessionOptions{
 		configOptions: []handoffConfigOption{{
 			id:          "yolo",
 			name:        "YOLO",
@@ -372,7 +385,7 @@ func TestAcpPermissionPolicyHelpers(t *testing.T) {
 	}, acpPermissionPolicyAsk); msg == "" {
 		t.Fatal("validateHandoffSessionOptionsForPolicy should fail when boolean yolo remains true under ask")
 	}
-	if msg := validateHandoffSessionOptionsForPolicy("Codex", handoffSessionOptions{
+	if msg := validateHandoffSessionOptionsForPolicy("", "Codex", handoffSessionOptions{
 		configOptions: []handoffConfigOption{codexMode},
 	}, acpPermissionPolicyAsk); msg != "" {
 		t.Fatalf("validateHandoffSessionOptionsForPolicy should allow Codex auto mode under ask, got %q", msg)

@@ -4675,6 +4675,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             });
         final edit = request('edit', {'Path': '/repo/file'});
         request('edit', {'path': '/repo/file', 'Path': '/outside/file'});
+        request('edit', {'Path': '/repo/file', 'path': '/repo/another'});
         request('execute', {'CommandLine': 'command'});
         request('execute', {'ServerName': 'test', 'ToolName': 'write'});
         await _pump();
@@ -4683,7 +4684,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         });
         expect(
           target.state.byKeyValue(key.value)!.pendingPermissions,
-          hasLength(3),
+          hasLength(4),
         );
       });
 

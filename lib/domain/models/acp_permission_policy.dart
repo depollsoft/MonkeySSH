@@ -219,7 +219,7 @@ abstract final class AcpPermissionPolicyEvaluator {
   ///   `add`/`delete`/`modify`/`copy`, or a patch-only diff without a checkable
   ///   path
   /// - `rawInput` carries a non-nullish `path`/`Path`/`filePath`/`file_path` that is
-  ///   not a checkable string
+  ///   not a checkable string, or the aliases disagree
   /// - total distinct paths exceed [kAcpMaxChangedPaths] (256)
   static List<String>? extractChangedPaths(
     AcpToolCallUpdate toolCall, {
@@ -271,12 +271,17 @@ abstract final class AcpPermissionPolicyEvaluator {
     // 3. rawInput path keys
     final rawInput = toolCall.rawInput;
     if (rawInput is Map) {
+      String? rawPath;
       for (final key in _rawInputPathKeys) {
         if (!rawInput.containsKey(key)) continue;
         final value = rawInput[key];
         if (value == null) continue;
-        if (!addPath(value)) return null;
+        if (value is! String || (rawPath != null && value != rawPath)) {
+          return null;
+        }
+        rawPath = value;
       }
+      if (rawPath != null && !addPath(rawPath)) return null;
     }
 
     return List<String>.unmodifiable(result);

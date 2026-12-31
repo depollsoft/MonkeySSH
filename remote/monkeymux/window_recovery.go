@@ -781,7 +781,7 @@ func (s *muxServer) enrichRecoveryNativePolicies(windows []recoveryWindow) {
 			bridgePolicy := bridge.hostPermissionPolicyForSessionLocked(sessionID)
 			optsSnap := bridge.snapshotOrchestratorOptionsLocked(sessionID)
 			bridge.mu.Unlock()
-			policy = effectiveOrchestratorPermissionPolicy(bridgePolicy, optsSnap)
+			policy = effectiveOrchestratorPermissionPolicy(bridge.providerID, bridgePolicy, optsSnap)
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			meta, err := acpBridgeTranscriptWithRequest(ctx, w.NativeAcpBridgeID, acpOrchestratorTranscriptRequest{
@@ -789,7 +789,7 @@ func (s *muxServer) enrichRecoveryNativePolicies(windows []recoveryWindow) {
 			})
 			cancel()
 			if err == nil && (w.NativeAcpSessionID == "" || meta.Bridge.SessionID == "" || meta.Bridge.SessionID == w.NativeAcpSessionID) {
-				policy = effectiveOrchestratorPermissionPolicy(
+				policy = effectiveOrchestratorPermissionPolicy(meta.Bridge.ProviderID,
 					normalizeAcpPermissionPolicy(meta.Bridge.PermissionPolicy),
 					meta.Options,
 				)

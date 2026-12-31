@@ -6024,6 +6024,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     unawaited(() async {
       try {
         final effectivePolicy = effectiveAcpPermissionPolicy(
+          providerId: session.key.providerId,
           localPolicy: session.permissionPolicy,
           configOptions: session.configOptions,
           modeState: session.modeState,
@@ -6156,6 +6157,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     AcpSessionLaunchResult result;
     try {
       final effectivePolicy = effectiveAcpPermissionPolicy(
+        providerId: session.key.providerId,
         localPolicy: session.permissionPolicy,
         configOptions: session.configOptions,
         modeState: session.modeState,

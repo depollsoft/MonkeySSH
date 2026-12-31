@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'acp_json.dart';
 import 'acp_permission_policy.dart';
 import 'acp_protocol.dart';
+import 'agent_catalog.dart';
 
 /// Maximum number of saved config options retained per host and agent.
 const kAcpAgentConfigMaxOptions = 64;
@@ -583,8 +584,9 @@ _AcpBooleanPermissionPolarity? _booleanPermissionPolarity(
 /// Infers MonkeySSH's [AcpPermissionPolicy] from a single [option] when it
 /// represents a provider permission selector or permission-bearing mode.
 AcpPermissionPolicy? inferAcpPermissionPolicyFromOption(
-  AcpSessionConfigOption option,
-) {
+  AcpSessionConfigOption option, {
+  String? providerId,
+}) {
   switch (option) {
     case AcpBooleanConfigOption(:final currentValue):
       return switch (_booleanPermissionPolarity(option)) {
@@ -603,7 +605,8 @@ AcpPermissionPolicy? inferAcpPermissionPolicyFromOption(
       if (!dedicated && !isAcpPermissionModeOption(option)) return null;
       // Antigravity's Auto mode includes workspace edits. Leave command
       // safety decisions to the provider, even though it offers no YOLO mode.
-      if (!dedicated &&
+      if (providerId == AcpBuiltinProviderIds.antigravity &&
+          !dedicated &&
           currentValue == 'auto' &&
           option.offers('accept-edits')) {
         return AcpPermissionPolicy.autoAcceptEdits;
@@ -637,10 +640,12 @@ AcpPermissionPolicy? inferAcpPermissionPolicyFromOption(
 /// Infers MonkeySSH's [AcpPermissionPolicy] from a legacy permission-bearing
 /// [modeState], or returns `null` when [modeState] does not carry permissions.
 AcpPermissionPolicy? inferAcpPermissionPolicyFromModeState(
-  AcpSessionModeState? modeState,
-) {
+  AcpSessionModeState? modeState, {
+  String? providerId,
+}) {
   if (modeState == null || !isAcpPermissionModeState(modeState)) return null;
-  if (modeState.currentModeId == 'auto' &&
+  if (providerId == AcpBuiltinProviderIds.antigravity &&
+      modeState.currentModeId == 'auto' &&
       modeState.availableModes.any((mode) => mode.id == 'accept-edits')) {
     return AcpPermissionPolicy.autoAcceptEdits;
   }
@@ -691,19 +696,24 @@ AcpPermissionPolicy? inferAcpDedicatedPermissionPolicy(
 /// or legacy [modeState], or `null` when none exists.
 AcpPermissionPolicy? inferAcpModePermissionPolicy(
   List<AcpSessionConfigOption> configOptions,
-  AcpSessionModeState? modeState,
-) {
+  AcpSessionModeState? modeState, {
+  String? providerId,
+}) {
   AcpPermissionPolicy? highest;
   for (final option in configOptions.whereType<AcpSelectConfigOption>()) {
     if (isAcpPermissionModeOption(option)) {
-      final inferred = inferAcpPermissionPolicyFromOption(option);
+      final inferred = inferAcpPermissionPolicyFromOption(
+        option,
+        providerId: providerId,
+      );
       if (inferred != null &&
           (highest == null || inferred.index > highest.index)) {
         highest = inferred;
       }
     }
   }
-  return highest ?? inferAcpPermissionPolicyFromModeState(modeState);
+  return highest ??
+      inferAcpPermissionPolicyFromModeState(modeState, providerId: providerId);
 }
 
 /// Whether [option] is a sandbox selector offering a read-only choice.
@@ -783,13 +793,18 @@ bool isAcpReadOnlyCapableModeState(AcpSessionModeState modeState) {
 AcpPermissionPolicy effectiveAcpPermissionPolicy({
   required AcpPermissionPolicy localPolicy,
   required List<AcpSessionConfigOption> configOptions,
+  String? providerId,
   AcpSessionModeState? modeState,
 }) {
   if (localPolicy == AcpPermissionPolicy.readOnly) {
     return AcpPermissionPolicy.readOnly;
   }
   final dedicated = inferAcpDedicatedPermissionPolicy(configOptions);
-  final modePolicy = inferAcpModePermissionPolicy(configOptions, modeState);
+  final modePolicy = inferAcpModePermissionPolicy(
+    configOptions,
+    modeState,
+    providerId: providerId,
+  );
   if (dedicated != null) {
     if (modePolicy != null && modePolicy.index > dedicated.index) {
       return modePolicy;

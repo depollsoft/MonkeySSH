@@ -320,7 +320,7 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 		if problem != "" {
 			return errors.New(problem)
 		}
-		exceedsReadOnly := handoffModeValueExceedsPolicy(spec, targetID, acpPermissionPolicyReadOnly)
+		exceedsReadOnly := handoffModeValueExceedsPolicy(b.providerID, spec, targetID, acpPermissionPolicyReadOnly)
 		if enforceLivePolicy && livePolicy == acpPermissionPolicyReadOnly && exceedsReadOnly {
 			return fmt.Errorf("mode %q exceeds the read-only permission limit", targetID)
 		}
@@ -396,7 +396,7 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 				if !ok {
 					return fmt.Errorf("config option %q expects a boolean", opt.id)
 				}
-				exceedsReadOnly := handoffConfigOptionValueExceedsPolicy(*opt, boolVal, acpPermissionPolicyReadOnly)
+				exceedsReadOnly := handoffConfigOptionValueExceedsPolicy(b.providerID, *opt, boolVal, acpPermissionPolicyReadOnly)
 				if enforceLivePolicy && livePolicy == acpPermissionPolicyReadOnly && exceedsReadOnly {
 					return fmt.Errorf("config option %q=%t exceeds the read-only permission limit", opt.id, boolVal)
 				}
@@ -461,7 +461,7 @@ func (b *acpBridge) applyOrchestratorSessionOptionsWithGuard(
 				if problem != "" {
 					return errors.New(problem)
 				}
-				exceedsReadOnly := handoffConfigOptionValueExceedsPolicy(*opt, targetID, acpPermissionPolicyReadOnly)
+				exceedsReadOnly := handoffConfigOptionValueExceedsPolicy(b.providerID, *opt, targetID, acpPermissionPolicyReadOnly)
 				if enforceLivePolicy && livePolicy == acpPermissionPolicyReadOnly && exceedsReadOnly {
 					return fmt.Errorf("config option %q=%q exceeds the read-only permission limit", opt.id, targetID)
 				}
@@ -530,8 +530,8 @@ func (b *acpBridge) reconcileOrchestratorHostPermissionPolicy(
 		return false
 	}
 
-	afterDedicated, afterMode := inferOrchestratorSnapshotPolicies(afterSnap)
-	_, prevMode := inferOrchestratorSnapshotPolicies(prevSnap)
+	afterDedicated, afterMode := inferOrchestratorSnapshotPolicies(b.providerID, afterSnap)
+	_, prevMode := inferOrchestratorSnapshotPolicies(b.providerID, prevSnap)
 	reconciled := currentHostPolicy
 	if afterDedicated != "" {
 		reconciled = afterDedicated
@@ -997,7 +997,7 @@ func (b *acpBridge) validateOrchestratorOptionsForPolicy(
 		if problem != "" {
 			return errors.New(problem)
 		}
-		if handoffModeValueExceedsPolicy(spec, targetID, allowedPolicy) {
+		if handoffModeValueExceedsPolicy(b.providerID, spec, targetID, allowedPolicy) {
 			return fmt.Errorf("cannot switch %s to mode %q because it exceeds this window's permission policy",
 				label, handoffClip(targetID, handoffMaxModelLabelClip))
 		}
@@ -1023,7 +1023,7 @@ func (b *acpBridge) validateOrchestratorOptionsForPolicy(
 			}
 			switch opt.kind {
 			case "boolean":
-				if bVal, ok := val.(bool); ok && handoffConfigOptionValueExceedsPolicy(*opt, bVal, allowedPolicy) {
+				if bVal, ok := val.(bool); ok && handoffConfigOptionValueExceedsPolicy(b.providerID, *opt, bVal, allowedPolicy) {
 					return fmt.Errorf("cannot set %s config option %q to %t because it exceeds this window's permission policy",
 						label, handoffClip(opt.id, handoffMaxModelLabelClip), bVal)
 				}
@@ -1034,7 +1034,7 @@ func (b *acpBridge) validateOrchestratorOptionsForPolicy(
 					if problem != "" {
 						return errors.New(problem)
 					}
-					if handoffConfigOptionValueExceedsPolicy(*opt, targetID, allowedPolicy) {
+					if handoffConfigOptionValueExceedsPolicy(b.providerID, *opt, targetID, allowedPolicy) {
 						return fmt.Errorf("cannot set %s config option %q to %q because it exceeds this window's permission policy",
 							label, handoffClip(opt.id, handoffMaxModelLabelClip), handoffClip(targetID, handoffMaxModelLabelClip))
 					}
@@ -1088,7 +1088,7 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 			if !found {
 				continue
 			}
-			currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
+			currentPolicy := inferHandoffPermissionPolicyFromOption(b.providerID, opt)
 			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
 			if pass > 0 && !isDowngrade {
 				continue
@@ -1127,7 +1127,7 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 		modeSpec := b.sessionOptions[sessionID].modeSpec()
 		b.mu.Unlock()
 		if modeSpec.optionID == "" && modeSpec.hasLegacy {
-			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
+			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(b.providerID, modeSpec)
 			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
 			if (pass == 0 || isDowngrade) && (!explicitMode || isDowngrade) {
 				desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
@@ -1158,7 +1158,7 @@ func (b *acpBridge) applyOrchestratorInheritedPermissions(
 	b.mu.Lock()
 	finalOpts := b.sessionOptions[sessionID].clone()
 	b.mu.Unlock()
-	if problem := validateHandoffSessionOptionsForPolicy("", finalOpts, targetPolicy); problem != "" {
+	if problem := validateHandoffSessionOptionsForPolicy(b.providerID, "", finalOpts, targetPolicy); problem != "" {
 		return errors.New(strings.TrimSuffix(problem, "."))
 	}
 	return nil

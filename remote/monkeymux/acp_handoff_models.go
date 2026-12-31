@@ -1132,11 +1132,11 @@ func (s *handoffBridgeState) applyHandoffModeOption(
 	if problem != "" {
 		return problem
 	}
-	if handoffModeValueExceedsPolicy(spec, targetID, allowedPolicy) {
+	if handoffModeValueExceedsPolicy(task.agent.ProviderID, spec, targetID, allowedPolicy) {
 		return fmt.Sprintf("Cannot switch %s to mode %q because it exceeds the task's permission policy.",
 			label, handoffClip(targetID, handoffMaxModelLabelClip))
 	}
-	requestedPolicy := classifyHandoffPermissionModeValue(spec, targetID)
+	requestedPolicy := classifyHandoffPermissionModeValue(task.agent.ProviderID, spec, targetID)
 	if requestedPolicy == "" && len(spec.options) == 0 {
 		requestedPolicy = classifyHandoffPermissionChoice(targetID, "", false, true)
 	}
@@ -1398,8 +1398,8 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 						currentBool: v,
 						hasBool:     true,
 					}
-					requestedPolicy = classifyHandoffPermissionOptionValue(temp, v)
-					if handoffConfigOptionValueExceedsPolicy(temp, v, allowedPolicy) {
+					requestedPolicy = classifyHandoffPermissionOptionValue(task.agent.ProviderID, temp, v)
+					if handoffConfigOptionValueExceedsPolicy(task.agent.ProviderID, temp, v, allowedPolicy) {
 						return fmt.Sprintf("Cannot set %s config option %q to %t because it exceeds the task's permission policy.",
 							label, handoffClip(key, handoffMaxModelLabelClip), v)
 					}
@@ -1416,7 +1416,7 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 			case string:
 				requestedPolicy := ""
 				if strings.EqualFold(key, "mode") {
-					if handoffModeValueExceedsPolicy(handoffSelectSpec{optionID: key}, v, allowedPolicy) {
+					if handoffModeValueExceedsPolicy(task.agent.ProviderID, handoffSelectSpec{optionID: key}, v, allowedPolicy) {
 						return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
 							label, handoffClip(key, handoffMaxModelLabelClip), handoffClip(v, handoffMaxModelLabelClip))
 					}
@@ -1476,8 +1476,8 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 			if !ok {
 				return fmt.Sprintf("%s config option %q expects a boolean value.", label, opt.id)
 			}
-			requestedPolicy := classifyHandoffPermissionOptionValue(*opt, bVal)
-			if handoffConfigOptionValueExceedsPolicy(*opt, bVal, allowedPolicy) {
+			requestedPolicy := classifyHandoffPermissionOptionValue(task.agent.ProviderID, *opt, bVal)
+			if handoffConfigOptionValueExceedsPolicy(task.agent.ProviderID, *opt, bVal, allowedPolicy) {
 				return fmt.Sprintf("Cannot set %s config option %q to %t because it exceeds the task's permission policy.",
 					label, handoffClip(opt.id, handoffMaxModelLabelClip), bVal)
 			}
@@ -1512,8 +1512,8 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 			if problem != "" {
 				return problem
 			}
-			requestedPolicy := classifyHandoffPermissionOptionValue(*opt, targetID)
-			if handoffConfigOptionValueExceedsPolicy(*opt, targetID, allowedPolicy) {
+			requestedPolicy := classifyHandoffPermissionOptionValue(task.agent.ProviderID, *opt, targetID)
+			if handoffConfigOptionValueExceedsPolicy(task.agent.ProviderID, *opt, targetID, allowedPolicy) {
 				return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
 					label, handoffClip(opt.id, handoffMaxModelLabelClip), handoffClip(targetID, handoffMaxModelLabelClip))
 			}
@@ -1597,7 +1597,7 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 			if acpPermissionPolicyRank(currentAllowed) < targetRank {
 				return "Permission settings changed while configuring the agent."
 			}
-			currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
+			currentPolicy := inferHandoffPermissionPolicyFromOption(task.agent.ProviderID, opt)
 			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
 			if pass > 0 && !isDowngrade {
 				continue
@@ -1625,7 +1625,7 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 				return handoffOptionSwitchProblem(label, opt.id, fmt.Sprintf("%v", desired), ctx.Err())
 			}
 
-			appliedPolicy := classifyHandoffPermissionOptionValue(opt, desired)
+			appliedPolicy := classifyHandoffPermissionOptionValue(task.agent.ProviderID, opt, desired)
 			recordedPolicy := appliedPolicy
 			if isDowngrade && acpPermissionPolicyRank(recordedPolicy) > targetRank {
 				recordedPolicy = targetPolicy
@@ -1688,7 +1688,7 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 			return "Permission settings changed while configuring the agent."
 		}
 		if modeSpec.optionID == "" && modeSpec.hasLegacy {
-			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
+			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(task.agent.ProviderID, modeSpec)
 			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank
 			if (pass == 0 || isDowngrade) && (!explicitMode || isDowngrade) {
 				desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
@@ -1701,7 +1701,7 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 					if ctx.Err() != nil {
 						return handoffOptionSwitchProblem(label, "mode", desiredMode, ctx.Err())
 					}
-					appliedPolicy := classifyHandoffPermissionModeValue(modeSpec, desiredMode)
+					appliedPolicy := classifyHandoffPermissionModeValue(task.agent.ProviderID, modeSpec, desiredMode)
 					recordedPolicy := appliedPolicy
 					if isDowngrade && acpPermissionPolicyRank(recordedPolicy) > targetRank {
 						recordedPolicy = targetPolicy
@@ -1739,7 +1739,7 @@ func (s *handoffBridgeState) applyHandoffInheritedPermissions(
 		s.mu.Unlock()
 		return "Permission settings changed while configuring the agent."
 	}
-	if problem := validateHandoffSessionOptionsForPolicy(label, finalOpts, targetPolicy); problem != "" {
+	if problem := validateHandoffSessionOptionsForPolicy(task.agent.ProviderID, label, finalOpts, targetPolicy); problem != "" {
 		s.mu.Unlock()
 		return problem
 	}
