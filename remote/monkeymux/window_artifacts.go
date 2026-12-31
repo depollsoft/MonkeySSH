@@ -609,49 +609,60 @@ func isActivePullRequestArtifact(a windowLinkedArtifact) bool {
 	return a.Status == "" || a.Status == "open" || a.Status == "draft"
 }
 
+func artifactEvictionTier(a windowLinkedArtifact) int {
+	if a.Pinned {
+		return 2
+	}
+	if isActivePullRequestArtifact(a) {
+		return 1
+	}
+	return 0
+}
+
+func minArtifactEvictionTier(artifacts []windowLinkedArtifact) int {
+	if len(artifacts) == 0 {
+		return 0
+	}
+	lowest := artifactEvictionTier(artifacts[0])
+	for _, a := range artifacts[1:] {
+		if tier := artifactEvictionTier(a); tier < lowest {
+			lowest = tier
+		}
+	}
+	return lowest
+}
+
 func evictOneWindowArtifact(artifacts []windowLinkedArtifact) []windowLinkedArtifact {
 	if len(artifacts) == 0 {
 		return artifacts
-	}
-	pickEvict := func(exclude func(windowLinkedArtifact) bool) int {
-		evictIdx := -1
-		for i, a := range artifacts {
-			if exclude != nil && exclude(a) {
-				continue
-			}
-			if evictIdx < 0 {
-				evictIdx = i
-				continue
-			}
-			if a.Order > 0 || artifacts[evictIdx].Order > 0 {
-				if a.Order > artifacts[evictIdx].Order ||
-					(a.Order == artifacts[evictIdx].Order && i > evictIdx) {
-					evictIdx = i
-				}
-			} else if a.UpdatedAt < artifacts[evictIdx].UpdatedAt {
-				evictIdx = i
-			}
-		}
-		return evictIdx
-	}
-	// Prefer evicting unpinned non-active-PR artifacts first, then unpinned
-	// artifacts, then pinned items only if every slot is pinned.
-	evictIdx := pickEvict(func(a windowLinkedArtifact) bool {
-		return a.Pinned || isActivePullRequestArtifact(a)
-	})
-	if evictIdx < 0 {
-		evictIdx = pickEvict(func(a windowLinkedArtifact) bool {
-			return a.Pinned
-		})
-	}
-	if evictIdx < 0 {
-		evictIdx = pickEvict(nil)
 	}
 	hasOrder := false
 	for _, a := range artifacts {
 		if a.Order > 0 {
 			hasOrder = true
 			break
+		}
+	}
+	evictIdx := 0
+	evictTier := artifactEvictionTier(artifacts[0])
+	for i := 1; i < len(artifacts); i++ {
+		a := artifacts[i]
+		tier := artifactEvictionTier(a)
+		if tier < evictTier {
+			evictIdx = i
+			evictTier = tier
+			continue
+		}
+		if tier > evictTier {
+			continue
+		}
+		if hasOrder {
+			if a.Order > artifacts[evictIdx].Order ||
+				(a.Order == artifacts[evictIdx].Order && i > evictIdx) {
+				evictIdx = i
+			}
+		} else if a.UpdatedAt < artifacts[evictIdx].UpdatedAt {
+			evictIdx = i
 		}
 	}
 	out := slices.Delete(artifacts, evictIdx, evictIdx+1)
@@ -960,6 +971,20 @@ func (s *muxServer) reportWindowArtifact(request controlMessage) (windowSnapshot
 			incoming.Pinned = isActivePullRequestArtifact(incoming)
 		}
 		if len(window.linkedArtifacts) >= maxWindowLinkedArtifacts {
+			minExistingTier := minArtifactEvictionTier(window.linkedArtifacts)
+			if minExistingTier > artifactEvictionTier(incoming) {
+				s.mu.Unlock()
+				if minExistingTier >= 2 {
+					return windowSnapshot{}, windowLinkedArtifact{}, false, fmt.Errorf(
+						"window already has %d pinned artifacts; unpin or remove one before adding an unpinned artifact",
+						maxWindowLinkedArtifacts,
+					)
+				}
+				return windowSnapshot{}, windowLinkedArtifact{}, false, fmt.Errorf(
+					"window already has %d active pull request artifacts; remove one before adding a lower-priority artifact",
+					maxWindowLinkedArtifacts,
+				)
+			}
 			window.linkedArtifacts = evictOneWindowArtifact(window.linkedArtifacts)
 		}
 

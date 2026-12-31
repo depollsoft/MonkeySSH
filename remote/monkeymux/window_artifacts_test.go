@@ -1078,4 +1078,72 @@ func TestWindowArtifactsOrderingPinningPlacementAndRestore(t *testing.T) {
 			t.Fatalf("expected tail unpinned item %q to be evicted, still present in %+v", tailPath, evicted)
 		}
 	}
+
+	// 16. At the 24-artifact cap, a lower-protection newcomer never evicts a
+	//     higher-protection artifact (e.g. an unpinned file cannot displace a pinned slot).
+	fullPinnedSrv := &muxServer{
+		session: "full-pinned-ws",
+		windows: []*muxWindow{{
+			id:       "@1",
+			index:    0,
+			cwd:      "/repo",
+			envToken: "tok-full",
+		}},
+	}
+	for i := 0; i < maxWindowLinkedArtifacts; i++ {
+		_, _, _, err := fullPinnedSrv.reportWindowArtifact(controlMessage{
+			Orchestrator:   true,
+			WindowToken:    "tok-full",
+			ArtifactPinned: boolPtr(true),
+			Artifact: &windowLinkedArtifact{
+				Kind: "file",
+				Path: "/repo/pinned-" + strings.Repeat("p", i+1) + ".md",
+			},
+		})
+		if err != nil {
+			t.Fatalf("seed pinned %d failed: %v", i, err)
+		}
+	}
+	if _, _, _, err := fullPinnedSrv.reportWindowArtifact(controlMessage{
+		Orchestrator:      true,
+		WindowToken:       "tok-full",
+		ArtifactPlacement: "back",
+		Artifact: &windowLinkedArtifact{
+			Kind: "file",
+			Path: "/repo/unpinned-bg.md",
+		},
+	}); err == nil {
+		t.Fatal("expected unpinned newcomer to be rejected when all 24 slots are pinned")
+	}
+	// An unpinned open PR (tier 1) is also rejected when all 24 slots are pinned (tier 2).
+	if _, _, _, err := fullPinnedSrv.reportWindowArtifact(controlMessage{
+		Orchestrator:   true,
+		WindowToken:    "tok-full",
+		ArtifactPinned: boolPtr(false),
+		Artifact: &windowLinkedArtifact{
+			Kind:   "pull_request",
+			URL:    "https://github.com/depollsoft/MonkeySSH/pull/901",
+			Status: "open",
+		},
+	}); err == nil {
+		t.Fatal("expected unpinned active PR to be rejected when all 24 slots are pinned")
+	}
+	// A pinned newcomer (tier 2) is admitted and evicts the tail pinned slot.
+	snap, addedPinned, changed, err := fullPinnedSrv.reportWindowArtifact(controlMessage{
+		Orchestrator:   true,
+		WindowToken:    "tok-full",
+		ArtifactPinned: boolPtr(true),
+		Artifact: &windowLinkedArtifact{
+			Kind: "file",
+			Path: "/repo/pinned-new.md",
+		},
+	})
+	if err != nil || !changed || !addedPinned.Pinned || addedPinned.Order != 1 || len(snap.LinkedArtifacts) != maxWindowLinkedArtifacts {
+		t.Fatalf("expected pinned newcomer to evict tail pinned slot: changed=%v err=%v art=%+v len=%d", changed, err, addedPinned, len(snap.LinkedArtifacts))
+	}
+	for _, a := range snap.LinkedArtifacts {
+		if a.Path == "/repo/pinned-p.md" {
+			t.Fatalf("expected oldest tail pinned item to be evicted, still present: %+v", a)
+		}
+	}
 }
