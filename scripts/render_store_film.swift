@@ -434,8 +434,9 @@ extension Composer {
             guard let discount = capture.area(red: 0x1F, green: 0x7A, blue: 0x4D).map({ place($0) }) else {
                 throw Problem("The shop on the preview page shows no discount")
             }
-            return [remark("Told you\nit was fixed", at: CGPoint(x: discount.minX - note * 4.3, y: discount.midY + note * 0.6),
-                           to: CGPoint(x: discount.minX - note * 0.5, y: discount.midY), bend: 0.3)]
+            // Keep the note between the label and the amount, clear of the total below.
+            return [remark("Fixed it.", at: CGPoint(x: discount.minX - note * 4.5, y: discount.midY),
+                           to: CGPoint(x: discount.minX - note * 0.5, y: discount.midY))]
         default:
             throw Problem("No notes are designed for \(beat) of the scene \(scene)")
         }
