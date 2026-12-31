@@ -2726,6 +2726,11 @@ final class MonkeyMuxAcpTransport
     _heldLoadOffer = (sessionId: sessionId, limitBytes: limitBytes);
   }
 
+  /// How much of a long conversation's end a fresh attach asks the bridge for,
+  /// if less than the bridge sends by itself. Set before this transport has
+  /// connected.
+  int? tailBytes;
+
   int? _takeHeldLoadOffer(AcpJsonMap message) {
     final offer = _heldLoadOffer;
     if (offer == null) return null;
@@ -3133,6 +3138,7 @@ final class MonkeyMuxAcpTransport
         'lastAck': _lastDeliveredSequence,
         if (_pendingOnlyHandshakeRequested)
           'replayMode': _heldLoadAnswer != null ? 'held' : 'adaptive',
+        if (_pendingOnlyHandshakeRequested) 'tailBytes': ?tailBytes,
         // Bridges without the writer lease ignore these fields.
         'capabilities': [
           monkeyMuxAcpWriterLeaseCapability,
@@ -5482,6 +5488,8 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
       isUtc: true,
     ),
     nextSequence: nextSequence,
+    recentFrom: _readNonNegativeInt(map['recentFrom']),
+    replacedAt: _readNonNegativeInt(map['replacedAt']),
     writer: writer is Map ? _parseLeaseHolder(writer) : null,
     permissionPolicy: _parseBridgePermissionPolicy(map['permissionPolicy']),
   );

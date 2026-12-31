@@ -400,12 +400,13 @@ class AcpChatHistory extends ChangeNotifier {
 
   /// Goes on with a live timeline that does not follow the pages as the one
   /// before did. A reader of the pages stays where they are, and the host is
-  /// asked which of the pages still are of the conversation.
-  void _liveReplaced() {
+  /// asked which of the pages still are of the conversation. A reader of the
+  /// newest messages, [readsLast], goes on with those.
+  void _liveReplaced({bool readsLast = false}) {
     if (_pages.isEmpty) return _restart(isCopy: true);
     if (_joined) {
       _leaveLive();
-      if (!_showsReader) return _restart();
+      if (readsLast || !_showsReader) return _restart();
     }
     _abandonRequests();
     _indexIsOld = true;
@@ -421,8 +422,18 @@ class AcpChatHistory extends ChangeNotifier {
             .any((row) => row.id == visible.$1 || row.id == visible.$2);
   }
 
+  /// Whether the last row on screen is the newest. An answer of the host may
+  /// have dropped the view since.
+  bool get _readsLast =>
+      _visible != null &&
+      _visible!.$2 == (_view ?? _compose(_session!)).entries.lastOrNull?.id;
+
   void _follow(AcpSessionState session) {
     final previous = _session?.timeline;
+    final readsLast =
+        previous != null &&
+        !identical(previous.source, session.timeline.source) &&
+        _readsLast;
     if (session.status == AcpConnectionStatus.ready &&
         _session?.status != AcpConnectionStatus.ready) {
       // What failed without a connection can work now.
@@ -437,7 +448,9 @@ class AcpChatHistory extends ChangeNotifier {
     _restedLive = null;
     if (before == null || identical(previous, live)) return;
     // A copy built anew numbers its entries afresh.
-    if (!identical(before.source, live.source)) return _liveReplaced();
+    if (!identical(before.source, live.source)) {
+      return _liveReplaced(readsLast: readsLast);
+    }
     if (before.rewinds != live.rewinds) {
       if (_pages.isEmpty) return _restart();
       // The pages still meet the live timeline if a part of it is left from

@@ -1861,6 +1861,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   void _publishScrollState() {
     if (!_scroll.hasClients) return;
+    ref
+        .read(acpSessionManagerProvider)
+        .setFollowsLatest(_key, follows: _autoScroll);
     widget.onScrollChanged?.call(
       _key,
       AcpChatScrollState(

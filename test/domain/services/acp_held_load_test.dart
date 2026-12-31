@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:fake_async/fake_async.dart';
@@ -17,17 +16,10 @@ import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
-import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
-import 'package:monkeyssh/domain/services/remote_file_service.dart';
-import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 
-import '../../helpers/acp_test_fakes.dart';
-import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../support/fake_acp_bridge.dart';
 import '../../support/fake_history_host.dart';
 import '../../support/memory_settings_service.dart';
 
@@ -37,47 +29,6 @@ const _bridgeIds = [
 ];
 const _sessionId = FakeHistoryHost.sessionId;
 const _limit = AcpSessionManager.defaultHeldReplayBytes;
-
-/// One connection of the app to the bridge.
-class _Channel {
-  _Channel(
-    this.bridgeId,
-    void Function(_Channel channel, Map<String, Object?> frame) onFrame,
-  ) {
-    when(() => session.done).thenAnswer((_) => _done.future);
-    when(() => session.stdout).thenAnswer((_) => _stdout.stream);
-    when(() => session.stderr).thenAnswer((_) => const Stream.empty());
-    when(() => session.write(any())).thenAnswer((invocation) {
-      final bytes = invocation.positionalArguments.single as Uint8List;
-      for (final line in const LineSplitter().convert(utf8.decode(bytes))) {
-        onFrame(this, jsonDecode(line) as Map<String, Object?>);
-      }
-    });
-    when(session.close).thenAnswer((_) => drop());
-  }
-
-  final String bridgeId;
-  final session = MockSessionWithChannel();
-  final _done = Completer<void>();
-  final _stdout = StreamController<Uint8List>();
-
-  bool get isOpen => !_done.isCompleted;
-
-  void send(Map<String, Object?> frame) {
-    if (!isOpen) return;
-    _stdout.add(
-      utf8.encode(
-        '${jsonEncode({'version': 1, 'bridgeId': bridgeId, ...frame})}\n',
-      ),
-    );
-  }
-
-  void drop() {
-    if (!isOpen) return;
-    _done.complete();
-    unawaited(_stdout.close());
-  }
-}
 
 /// A bridge that the app has just started for a saved chat, with an agent that
 /// replays the chat when it is asked to load it. It does what the helper does
@@ -107,7 +58,7 @@ class _Host {
             refusedAttaches--;
             throw StateError('no route to the host');
           }
-          return (channel = _Channel(bridgeId, _receive)).session;
+          return (channel = FakeAcpBridgeChannel(bridgeId, _receive)).session;
         });
   }
 
@@ -123,7 +74,7 @@ class _Host {
 
   /// What the bridge published, by sequence from 1.
   final _published = <Map<String, Object?>>[];
-  late _Channel channel;
+  late FakeAcpBridgeChannel channel;
 
   /// The last sequence the app had, at each attach.
   final attaches = <int>[];
@@ -279,7 +230,10 @@ class _Host {
     'nextSequence': _published.length,
   };
 
-  Future<void> _attach(_Channel channel, Map<String, Object?> hello) async {
+  Future<void> _attach(
+    FakeAcpBridgeChannel channel,
+    Map<String, Object?> hello,
+  ) async {
     final last = hello['lastAck'] as int? ?? 0;
     final mode = hello['replayMode'];
     final fresh = last == 0 || mode == 'held' && !endMissesSome;
@@ -355,7 +309,7 @@ class _Host {
     }
   }
 
-  void _receive(_Channel channel, Map<String, Object?> frame) {
+  void _receive(FakeAcpBridgeChannel channel, Map<String, Object?> frame) {
     switch (frame) {
       case {'type': 'hello'}:
         unawaited(_attach(channel, frame));
@@ -409,85 +363,6 @@ class _Host {
   }
 }
 
-class _Connector extends FakeAcpBridgeConnector {
-  _Connector(this._host, DiagnosticsLogger diagnostics) {
-    final session = SshSession(
-      connectionId: 1,
-      hostId: 1,
-      client: _host.client,
-      config: const SshConnectionConfig(
-        hostname: 'example.com',
-        port: 22,
-        username: 'demo',
-      ),
-    );
-    _real = MonkeyMuxAcpBridgeConnector(
-      bridgeService: MonkeyMuxAcpBridgeService(
-        installer: _Installer(),
-        diagnostics: diagnostics,
-      ),
-      sessionResolver: (_) async => session,
-    );
-  }
-
-  final _Host _host;
-  late final MonkeyMuxAcpBridgeConnector _real;
-
-  @override
-  Future<MonkeyMuxAcpBridgeStartResult> startBridge({
-    required int hostId,
-    required String providerId,
-    required String providerLabel,
-    required List<String> launchArgv,
-    required String cwd,
-    AcpWindowOrigin? origin,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-    String? resumeSessionId,
-    bool Function()? cancelled,
-  }) async {
-    final bridgeId = _host.start();
-    availableBridges.add(bridgeId);
-    return MonkeyMuxAcpBridgeStartResult(bridgeId: bridgeId);
-  }
-
-  @override
-  AcpBridgeSession connect({
-    required int hostId,
-    required String bridgeId,
-    required String providerId,
-    int lastAcknowledgedSequence = 0,
-    bool takeOver = false,
-  }) => _real.connect(
-    hostId: hostId,
-    bridgeId: bridgeId,
-    providerId: providerId,
-    lastAcknowledgedSequence: lastAcknowledgedSequence,
-    takeOver: takeOver,
-  );
-}
-
-class _Installer extends MonkeyMuxInstallerService {
-  _Installer()
-    : super(
-        manifestFuture: Future.value(
-          const MonkeyMuxManifest(version: 'test', entries: []),
-        ),
-        remoteFileService: const RemoteFileService(),
-      );
-
-  @override
-  Future<MonkeyMuxInstallation> ensureInstalled(
-    SshSession session, {
-    SshExecPriority priority = SshExecPriority.low,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-    MonkeyMuxInstallation? Function()? reuseInstallation,
-  }) async => const MonkeyMuxInstallation(
-    executablePath: '/helper',
-    platform: 'linux-amd64',
-    version: 'test',
-  );
-}
-
 void main() {
   setUpAll(() => registerFallbackValue(Uint8List(0)));
 
@@ -510,9 +385,16 @@ void main() {
     }
   }
 
+  RealTransportAcpBridgeConnector connectorOf(_Host host) =>
+      RealTransportAcpBridgeConnector(
+        client: host.client,
+        diagnostics: diagnostics,
+        startsBridge: host.start,
+      );
+
   AcpSessionManager managerOf(_Host host, {int heldReplayBytes = _limit}) {
     final manager = AcpSessionManager(
-      connector: _Connector(host, diagnostics),
+      connector: connectorOf(host),
       recentSessions: AcpRecentSessionsService(MemorySettingsService()),
       isProUnlocked: () => true,
       heldReplayBytes: heldReplayBytes,
@@ -737,7 +619,7 @@ void main() {
 
   test('an answer beside that of a held load comes once', () async {
     final host = _Host();
-    final bridge = _Connector(host, diagnostics).connect(
+    final bridge = connectorOf(host).connect(
       hostId: 1,
       bridgeId: host.start(),
       providerId: AcpBuiltinProviderIds.copilotCli,
@@ -778,7 +660,7 @@ void main() {
   group('what the app asks about the account beside a held load', () {
     /// Connects to [host], whose agent is ready for the load.
     Future<AcpBridgeSession> connect(_Host host) async {
-      final bridge = _Connector(host, diagnostics).connect(
+      final bridge = connectorOf(host).connect(
         hostId: 1,
         bridgeId: host.start(),
         providerId: AcpBuiltinProviderIds.copilotCli,

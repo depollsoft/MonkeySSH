@@ -1669,6 +1669,7 @@ final class AcpTimeline {
     Iterable<AcpMessageEntry> queuedPrompts = const [],
     this.overflowed = false,
     this.source,
+    this.endOf = const {},
     this.cursors = const AcpSessionCursors.empty(),
     this.userMessageAliases = const {},
     Map<String, AcpChildLabel> childLabels = const {},
@@ -1688,6 +1689,7 @@ final class AcpTimeline {
       queuedPrompts = const [],
       overflowed = false,
       source = null,
+      endOf = const {},
       cursors = const AcpSessionCursors.empty(),
       userMessageAliases = const <String, String>{},
       childLabels = const <String, AcpChildLabel>{},
@@ -1713,6 +1715,11 @@ final class AcpTimeline {
   /// A rebuilt timeline, such as one a reload replays from scratch, numbers
   /// its entries afresh. Not part of equality.
   final Object? source;
+
+  /// The [source] and [rewinds] of each copy that this one took the place of,
+  /// one after another, as the end of the conversation. Empty after a rewind,
+  /// which can leave what came before those. Not part of equality.
+  final Set<(Object?, int)> endOf;
 
   /// The root session's cursors, anchored to [entries]. A replay that
   /// rebuilds the timeline rebuilds them too.
@@ -2528,14 +2535,20 @@ class AcpTimelineBuilder {
   /// Creates a timeline builder bounded by [limits].
   ///
   /// Its first entry gets [firstOrder]. An earlier part of a conversation
-  /// that is built on its own counts from below the orders of the rest.
+  /// that is built on its own counts from below the orders of the rest. One
+  /// for the end of a conversation takes the place of [endOf].
   AcpTimelineBuilder({
     AcpTimelineLimits limits = const AcpTimelineLimits(),
     Map<String, AcpToolCallEntry> toolCallDefaults = const {},
     DateTime Function()? clock,
     bool recordTimestamps = true,
     int firstOrder = 0,
+    AcpTimelineBuilder? endOf,
   }) : _limits = limits,
+       _endOf = {
+         ...?endOf?._newerThan,
+         if (endOf != null) (endOf._source, endOf._rewinds),
+       },
        _toolCallDefaults = Map.of(toolCallDefaults),
        _clock = clock ?? DateTime.now,
        _recordTimestamps = recordTimestamps,
@@ -2546,6 +2559,8 @@ class AcpTimelineBuilder {
 
   final AcpTimelineLimits _limits;
   final Object _source = Object();
+  final Set<(Object?, int)> _endOf;
+  Set<(Object?, int)> get _newerThan => _rewinds == 0 ? _endOf : const {};
   final List<AcpTimelineEntry> _entries = <AcpTimelineEntry>[];
 
   /// How many entries were dropped from the start of [_entries] since
@@ -3785,6 +3800,7 @@ class AcpTimelineBuilder {
     queuedPrompts: _queuedPrompts.values,
     overflowed: _overflowed,
     source: _source,
+    endOf: _newerThan,
     cursors: _cursors.snapshot(),
     userMessageAliases: _cursors.snapshot().isEmpty
         ? const {}
@@ -4160,6 +4176,16 @@ class AcpTimelineBuilder {
       final queued = previous._queuedPrompts[id];
       if (queued != null) _queuedPrompts[id] = queued;
     }
+  }
+
+  /// Has the local prompts that wait to be sent as [other], the other copy of
+  /// this chat, has them.
+  void takeQueuedPromptsOf(AcpTimelineBuilder other) {
+    _queuedPrompts.clear();
+    retainPendingPromptsFrom(
+      other,
+      pendingMessageIds: other._queuedPrompts.keys.toSet(),
+    );
   }
 
   /// Whether the user message [messageId] is here.

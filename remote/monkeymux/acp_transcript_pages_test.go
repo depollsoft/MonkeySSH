@@ -102,10 +102,15 @@ type historyTestAttach struct {
 	request func(acpHistoryRequest) acpHistoryReply
 }
 
-func attachHistoryTest(t *testing.T, bridge *acpBridge) historyTestAttach {
+func attachHistoryTest(t *testing.T, bridge *acpBridge, tailBytes ...int) historyTestAttach {
 	t.Helper()
+	asked := 0
+	if len(tailBytes) > 0 {
+		asked = tailBytes[0]
+	}
 	peer, reader := attachTestClient(t, bridge, acpWireMessage{
 		ReplayMode:   "pending",
+		TailBytes:    asked,
 		Capabilities: []string{"transcript_tail", acpHistoryPagesCapability},
 	})
 	if hello := readTestAcpFrame(t, reader, peer); !slices.Contains(hello.Capabilities, acpHistoryPagesCapability) {

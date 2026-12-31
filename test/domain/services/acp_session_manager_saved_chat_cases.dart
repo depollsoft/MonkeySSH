@@ -56,6 +56,12 @@ class _Bridge {
   /// The first output still kept.
   int retainedFrom = 1;
 
+  /// The first output of the end that it sends if asked for a short one.
+  int? recentFrom;
+
+  /// Whether it has lost a part of the conversation before that end.
+  bool lossy = false;
+
   /// Another device that has the input to itself.
   MonkeyMuxAcpLeaseHolder? holder;
   int turnsInFlight = 0;
@@ -82,6 +88,7 @@ class _Bridge {
     lastActivity: DateTime(2026, 12, 24, 9),
     startedAt: startedAt,
     nextSequence: output.length,
+    recentFrom: recentFrom,
     sessionId: 'session-1',
     writer: holder,
   );
@@ -117,6 +124,9 @@ class _Attachment {
   final Object run;
   final int resumedFrom;
   int delivered;
+
+  /// How much of the end this device asked for.
+  int? tailBytes;
 
   /// What the bridge said of itself as it took this device in.
   MonkeyMuxAcpBridgeMetadata? greeting;
@@ -201,7 +211,9 @@ class _Attachment {
       sequence <= bridge.output.length;
       sequence++
     ) {
-      if (sequence >= bridge.retainedFrom) deliver(sequence);
+      if (sequence < bridge.retainedFrom) continue;
+      if (tailBytes != null && sequence < bridge.recentFrom!) continue;
+      deliver(sequence);
     }
     wire.notify(kAcpBridgeSessionSetupMethod, const {
       'sessionId': 'session-1',
@@ -284,7 +296,11 @@ class _Connector extends FakeAcpBridgeConnector {
       handshakeMetadata: () => attachment.greeting,
       lastDeliveredSequence: () => attachment.delivered,
       deliveredWholeConversation: (_) =>
-          attachment.resumedFrom == 0 && bridge.retainedFrom == 1,
+          attachment.resumedFrom == 0 &&
+          bridge.retainedFrom == 1 &&
+          attachment.tailBytes == null,
+      leftEarlierMessages: (_) => attachment.tailBytes != null && !bridge.lossy,
+      setTailBytes: (bytes) => attachment.tailBytes = bytes,
       agentHasOpen: (_) => bridge.sessionOpen,
       replayedBytes: (_) => replayedBytes,
       waitForReplay: () => attachment._attaching,
@@ -449,6 +465,103 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       expect(state().status, AcpConnectionStatus.ready);
       expect(state().usage?.used, 5);
       expect(state().providerLabel, 'Claude Code');
+    });
+
+    test('a copy that missed a lot gives way to the end of the chat', () async {
+      await saved();
+      bridge
+        ..says('Later', id: 'two')
+        ..says('The end', id: 'three')
+        ..recentFrom = 5;
+      await manager.loadSavedChats(1);
+      showSaved();
+      final shown = <String>{};
+      final changes = manager.states.listen(
+        (_) => shown.add(conversation().join('|')),
+      );
+      expect(await open(), isA<AcpSessionLaunchStarted>());
+      await changes.cancel();
+
+      expect(shown, {'agent: Hello there', 'agent: The end'});
+      expect(host.attachments.single.resumedFrom, 0);
+      expect(host.attachments.single.tailBytes, 128 * 1024);
+      expect(
+        host.attachments.single.wire.methods,
+        isNot(contains('session/load')),
+      );
+      expect(state().status, AcpConnectionStatus.ready);
+      expect(state().earlierMessages, AcpEarlierMessages.onHost);
+      expect(manager.state.selected?.key, key);
+
+      // The next one starts from there, and has missed only a little.
+      await restart();
+      bridge.says('More', id: 'four');
+      await open();
+      expect(host.attachments.single.resumedFrom, 5);
+      expect(conversation(), ['agent: The end', 'agent: More']);
+    });
+
+    test('a copy that gave way to an end with a part missing before it gets '
+        'all once the turn is over', () async {
+      await saved();
+      bridge
+        ..says('Later', id: 'two')
+        ..says('The end', id: 'three')
+        ..recentFrom = 5
+        ..lossy = true
+        ..turnsInFlight = 1;
+      expect(await open(), isA<AcpSessionLaunchStarted>());
+      final attachment = host.attachments.single;
+      expect(attachment.tailBytes, 128 * 1024);
+      expect(attachment.wire.methods, isNot(contains('session/load')));
+      expect(state().promptStatus, AcpPromptStatus.streaming);
+      expect(conversation(), ['agent: The end']);
+
+      bridge.turnsInFlight = 0;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await pumpAcpEventLoop();
+      expect(attachment.wire.methods, contains('session/load'));
+      expect(state().promptStatus, AcpPromptStatus.idle);
+      expect(conversation(), [
+        'agent: Hello there',
+        'agent: Later',
+        'agent: The end',
+      ]);
+    });
+
+    test('a copy with a message that waits to be sent goes on', () async {
+      await saved();
+      bridge
+        ..says('Later', id: 'two')
+        ..says('The end', id: 'three')
+        ..recentFrom = 5;
+      await manager.loadSavedChats(1);
+      showSaved();
+      final outcome = manager
+          .prompt(key, const [AcpTextContent('Do it')])
+          .then<Object?>((result) => result, onError: (Object error) => error);
+      await open();
+      expect(host.attachments.single.resumedFrom, 3);
+      expect(host.attachments.single.prompts, hasLength(1));
+      expect(conversation(), [
+        'agent: Hello there',
+        'agent: Later',
+        'agent: The end',
+        'user: Do it',
+      ]);
+      await manager.detachSession(key);
+      expect(await outcome, isNot(isA<AcpPromptNotSentException>()));
+    });
+
+    test('a copy that lacks nothing older goes on', () async {
+      await saved();
+      bridge
+        ..says('More', id: 'two')
+        ..recentFrom = 4;
+      await open();
+      expect(host.attachments.single.resumedFrom, 3);
+      expect(host.attachments.single.tailBytes, isNull);
+      expect(conversation(), ['agent: Hello there', 'agent: More']);
     });
 
     test('a copy of the end of a long chat still offers the rest', () async {

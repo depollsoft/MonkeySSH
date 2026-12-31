@@ -510,6 +510,17 @@ is gzipped JSON in base64. A page request carries the `epoch` of the index. A
 load that replaces the conversation or a rewind that shortens it starts a new
 epoch, and the bridge answers a request of an older one with `stale`.
 
+`"tailBytes":N` in the hello of such a client asks for a shorter end, down to
+about 64 KB. It is for a client that comes back after it missed a lot. The
+`bridge` of a status answer has `recentFrom` if the bridge has more than 1 MB of
+output and all of the conversation of its `sessionId`: a sequence from which on
+the output is at most 1 MB. A client whose `lastAck` is older than that can
+attach as a new one, with no `lastAck`, and get there with less to send. If the
+bridge has lost a part of the conversation in between, `earlierSessions` does not
+name it, and the client is better off with all that it missed. So it is with a
+`lastAck` before `replacedAt`, the sequence at which that conversation was last
+rewound or loaded again: the end does not say what is gone.
+
 A bridge whose hello advertises `history_rewinds` helps a client to follow a
 rewind without starting over:
 
