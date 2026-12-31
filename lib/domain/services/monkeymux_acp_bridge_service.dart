@@ -2349,6 +2349,7 @@ final class MonkeyMuxAcpTransport
   var _historyBytes = 0;
   var _mostHistoryBytes = 0;
   final _sinceHistoryGrew = clock.stopwatch();
+  final _sinceBytes = clock.stopwatch();
   static const _historyStall = Duration(seconds: 30);
   var _retryImmediatelyOnFailure = false;
   late int _lastDeliveredSequence;
@@ -2426,6 +2427,9 @@ final class MonkeyMuxAcpTransport
   }
 
   void _noteHistory(int bytes) {
+    _sinceBytes
+      ..reset()
+      ..start();
     if (!_awaitsHistory) return;
     _historyBytes += bytes;
     if (_historyBytes <= _mostHistoryBytes) return;
@@ -2651,8 +2655,8 @@ final class MonkeyMuxAcpTransport
   /// Asks the bridge for the list of a conversation's prompts or for a page of
   /// it, and completes with the body of the answer: gzipped JSON in base64.
   ///
-  /// Fails when the channel drops or the bridge does not answer. Asking again
-  /// does no harm.
+  /// Fails when the channel drops or the bridge falls silent. Asking again does
+  /// no harm, but the bridge then sends the whole answer once more.
   Future<String> requestHistory(Map<String, Object?> request) {
     if (!_connected || !_bridgePagesHistory || _closed || _terminalFailure) {
       return Future.error(
@@ -2670,12 +2674,34 @@ final class MonkeyMuxAcpTransport
     } on Object catch (error) {
       _handleChannelLoss(_generation, error);
     }
-    return answer.future
-        .timeout(_historyRequestTimeout)
-        .whenComplete(() => _historyRequests.remove(ref));
+    return _awaitHistory(
+      answer,
+      clock.stopwatch()..start(),
+      _historySilence,
+    ).whenComplete(() => _historyRequests.remove(ref));
   }
 
-  static const _historyRequestTimeout = Duration(seconds: 30);
+  Future<String> _awaitHistory(
+    Completer<String> answer,
+    Stopwatch asked,
+    Duration wait,
+  ) => answer.future.timeout(
+    wait,
+    onTimeout: () {
+      // A page with a picture can take a slow link minutes, and may be behind
+      // other output.
+      final left = _historySilence - _sinceBytes.elapsed;
+      if (left <= Duration.zero || asked.elapsed >= _historyLimit) {
+        throw TimeoutException('The bridge sent no history', asked.elapsed);
+      }
+      return _awaitHistory(answer, asked, left);
+    },
+  );
+
+  static const _historySilence = Duration(seconds: 30);
+
+  /// Ends the wait for an answer that never comes while the agent goes on.
+  static const _historyLimit = Duration(minutes: 10);
 
   void _handleHistory(Map<String, Object?> message) {
     final data = message['data'];
