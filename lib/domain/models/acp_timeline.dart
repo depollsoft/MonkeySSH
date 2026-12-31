@@ -1009,8 +1009,8 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
                 ...content,
                 ...later.content.skip(
                   _overlap(
-                    _asJson(content, picturesBySize: late),
-                    _asJson(later.content, picturesBySize: late),
+                    _asJson(content, picturesByHash: late),
+                    _asJson(later.content, picturesByHash: late),
                   ),
                 ),
               ],
@@ -1077,17 +1077,20 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     );
   }
 
-  /// What [content] is compared by. With [picturesBySize] that takes the size
-  /// of a picture for its data, which one of two copies can lack.
+  /// Keeps the block and image metadata when comparing a deferred picture
+  /// with an inline copy or a mark from another page.
   static List<String> _asJson(
     List<AcpToolContent> content, {
-    required bool picturesBySize,
+    required bool picturesByHash,
   }) => [
     for (final item in content)
       jsonEncode(switch (item) {
         AcpToolContentBlock(content: final AcpImageContent image)
-            when picturesBySize =>
-          [image.mimeType, image.uri, image.dataLength],
+            when picturesByHash =>
+          _extended(item, {
+            'type': item.type,
+            'content': image.comparisonJson(),
+          }),
         _ => _toolContentToJson(item),
       }),
   ];

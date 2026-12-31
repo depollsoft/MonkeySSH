@@ -1,4 +1,8 @@
+import 'dart:convert';
+
 import 'package:collection/collection.dart';
+import 'package:crypto/crypto.dart' as crypto;
+import 'package:flutter/foundation.dart' show compute;
 
 import 'acp_json.dart';
 import 'acp_late_picture.dart';
@@ -219,25 +223,38 @@ final class AcpImageContent extends AcpMediaContent {
   @override
   int get dataLength => latePicture?.size ?? super.dataLength;
 
-  /// Whether [other] is the same image. While the data of one is not here, its
-  /// length says so.
+  /// Hash of the base64 text, as it appears in a deferred picture mark.
+  static String hashData(String data) =>
+      crypto.sha256.convert(utf8.encode(data)).toString();
+
+  static final _hashes = Expando<String>('ACP picture hash');
+
+  String? get _knownHash => latePicture?.hash ?? _hashes[this];
+
+  /// Checks an inline picture for reuse without blocking the UI.
+  Future<String> pictureHash() async {
+    if (_knownHash case final hash?) return hash;
+    final hash = await compute(hashData, data);
+    _hashes[this] = hash;
+    return hash;
+  }
+
+  /// Compares pictures across history pages even when only one has its data.
+  /// Excludes the host's location and display hints from the comparison.
+  AcpJsonMap comparisonJson() => toJson()
+    ..remove(AcpLatePicture.field)
+    ..['data'] = [dataLength, _knownHash ?? (_hashes[this] = hashData(data))];
+
+  /// Whether [other] is the same image, including its metadata.
   bool matches(AcpImageContent other) {
-    final late = latePicture?.data == null && latePicture != null;
-    final otherLate =
-        other.latePicture?.data == null && other.latePicture != null;
-    if (!late && !otherLate) return _same(toJson(), other.toJson());
-    return dataLength == other.dataLength &&
-        (latePicture == null ||
-            other.latePicture == null ||
-            latePicture!.hash == other.latePicture!.hash) &&
-        _same(_withoutData(), other._withoutData());
+    if (dataLength != other.dataLength) return false;
+    if (latePicture == null && other.latePicture == null) {
+      return _same(toJson(), other.toJson());
+    }
+    return _same(comparisonJson(), other.comparisonJson());
   }
 
   static final _same = const DeepCollectionEquality().equals;
-
-  AcpJsonMap _withoutData() => toJson()
-    ..remove('data')
-    ..remove(AcpLatePicture.field);
 
   @override
   String get type => 'image';

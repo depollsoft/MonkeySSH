@@ -150,6 +150,25 @@ void main() {
           messageId: id,
         );
 
+    test('a distinct image of the same length is not a prompt echo', () {
+      final other = _image(data: _data.replaceRange(0, 1, 'x'));
+      final timeline = AcpTimelineBuilder()
+        ..apply(
+          chunk(_late(), id: 'monkeymux-input-1'),
+          recordTimestamps: false,
+        )
+        ..apply(chunk(other, id: 'agent-1'));
+      final images = timeline
+          .snapshot()
+          .entries
+          .whereType<AcpMessageEntry>()
+          .expand((entry) => entry.content)
+          .whereType<AcpImageContent>();
+      expect(images, hasLength(2));
+      expect(_late().matches(other), isFalse);
+      expect(other.matches(_late()), isFalse);
+    });
+
     test('a prompt shows once when its echo has the picture', () {
       // What the bridge kept of a prompt, and then what the agent sends back.
       final timeline = AcpTimelineBuilder()
@@ -179,6 +198,33 @@ void main() {
         prompts.single.content.whereType<AcpImageContent>().single.data,
         _data,
       );
+    });
+
+    test('partial tool results keep distinct images of the same length', () {
+      AcpToolCallEntry part(AcpImageContent image, {int index = 0}) =>
+          AcpToolCallEntry(
+            toolCallId: 'shot',
+            order: 0,
+            content: [
+              AcpToolContentBlock(content: image, meta: {'index': index}),
+            ],
+          );
+
+      final earlier = part(_late());
+      final different = _image(data: _data.replaceRange(0, 1, 'x'));
+      for (final later in [
+        part(_image(mark: {..._mark, 'hash': 'f' * 64})),
+        part(different),
+        part(_late(), index: 1),
+      ]) {
+        expect(later.hasWholeContent, isFalse);
+        expect(earlier.continuedBy(later).content, hasLength(2));
+        expect(later.continuedBy(earlier).content, hasLength(2));
+      }
+      for (final same in [part(_late()), part(_image(data: _data))]) {
+        expect(earlier.continuedBy(same).content, hasLength(1));
+        expect(same.continuedBy(earlier).content, hasLength(1));
+      }
     });
 
     test('a tool call that goes on has each picture once', () {

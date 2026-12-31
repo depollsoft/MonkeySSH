@@ -1,9 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:convert';
 import 'dart:math' as math;
 
-import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/foundation.dart';
 
 import '../models/acp_content.dart';
@@ -257,8 +255,6 @@ class AcpLatePictureLoader {
     if (identical(_resting, resting)) _resting = null;
   }
 
-  static final _hashes = Expando<String>('ACP picture hash');
-
   /// Takes pictures that this device has already, in another copy of the
   /// message.
   Future<void> _reuse() async {
@@ -275,9 +271,7 @@ class AcpLatePictureLoader {
       )) {
         continue;
       }
-      final hash =
-          image.latePicture?.hash ??
-          (_hashes[image] ??= await compute(_hashOf, data));
+      final hash = await image.pictureHash();
       if (_disposed) return;
       for (final picture in missing) {
         if (picture.isMissing && picture.hash == hash) picture.complete(data);
@@ -362,7 +356,7 @@ class AcpLatePictureLoader {
   /// Completes [picture], which is all here, wherever the chat shows it.
   Future<bool> _check(AcpLatePicture picture) async {
     final data = picture.join();
-    final right = await compute(_hashOf, data) == picture.hash;
+    final right = await compute(AcpImageContent.hashData, data) == picture.hash;
     if (!right) {
       // Another picture of this length must not take its place.
       _diagnostics.warning('acp.pictures', 'wrong_hash');
@@ -430,6 +424,3 @@ class AcpLatePictureLoader {
 typedef _Piece = ({String data, bool gone});
 
 typedef _Asked = ({AcpLatePicture picture, int offset, Future<_Piece?> answer});
-
-String _hashOf(String data) =>
-    crypto.sha256.convert(utf8.encode(data)).toString();
