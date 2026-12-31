@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -829,9 +830,15 @@ func TestAcpV2IdleBeforeAckWithoutRunning(t *testing.T) {
 	// 1. Short turn: state_update{idle} arrives before prompt ack with NO running.
 	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"instant"}]}}`)
 	_ = waitProviderLine(t, lines, 2*time.Second)
+	if refs := bridge.snapshot().WorkingSessionRefs; !slices.Equal(refs, []string{acpPushSessionIDRef("s1")}) {
+		t.Fatalf("working sessions = %v during the turn, want s1", refs)
+	}
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
 	if info := bridge.snapshot(); info.CompletedTurns != 1 || promptInFlight("s1") {
 		t.Fatalf("after idle-before-ack without running: completed=%d promptInFlight=%v, want 1/false", info.CompletedTurns, promptInFlight("s1"))
+	} else if info.InFlightTurn != 1 || info.WorkingSessionRefs == nil || len(info.WorkingSessionRefs) != 0 {
+		// The request is still unanswered, but the agent has stopped.
+		t.Fatalf("before the late ack: inFlight=%d working=%v, want 1 and an empty list", info.InFlightTurn, info.WorkingSessionRefs)
 	}
 	// Late prompt acknowledgment must NOT reactivate activeTurns.
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":3,"result":{"messageId":"m-fast"}}`), "", nil)
