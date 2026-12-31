@@ -1716,9 +1716,10 @@ final class AcpTimeline {
   /// its entries afresh. Not part of equality.
   final Object? source;
 
-  /// The [source] of each copy that this one took the place of, one after
-  /// another, as the end of the conversation. Not part of equality.
-  final Set<Object> endOf;
+  /// The [source] and [rewinds] of each copy that this one took the place of,
+  /// one after another, as the end of the conversation. Empty after a rewind,
+  /// which can leave what came before those. Not part of equality.
+  final Set<(Object?, int)> endOf;
 
   /// The root session's cursors, anchored to [entries]. A replay that
   /// rebuilds the timeline rebuilds them too.
@@ -2544,7 +2545,10 @@ class AcpTimelineBuilder {
     int firstOrder = 0,
     AcpTimelineBuilder? endOf,
   }) : _limits = limits,
-       _endOf = {...?endOf?._endOf, ?endOf?._source},
+       _endOf = {
+         ...?endOf?._newerThan,
+         if (endOf != null) (endOf._source, endOf._rewinds),
+       },
        _toolCallDefaults = Map.of(toolCallDefaults),
        _clock = clock ?? DateTime.now,
        _recordTimestamps = recordTimestamps,
@@ -2555,7 +2559,8 @@ class AcpTimelineBuilder {
 
   final AcpTimelineLimits _limits;
   final Object _source = Object();
-  final Set<Object> _endOf;
+  final Set<(Object?, int)> _endOf;
+  Set<(Object?, int)> get _newerThan => _rewinds == 0 ? _endOf : const {};
   final List<AcpTimelineEntry> _entries = <AcpTimelineEntry>[];
 
   /// How many entries were dropped from the start of [_entries] since
@@ -3795,7 +3800,7 @@ class AcpTimelineBuilder {
     queuedPrompts: _queuedPrompts.values,
     overflowed: _overflowed,
     source: _source,
-    endOf: _endOf,
+    endOf: _newerThan,
     cursors: _cursors.snapshot(),
     userMessageAliases: _cursors.snapshot().isEmpty
         ? const {}

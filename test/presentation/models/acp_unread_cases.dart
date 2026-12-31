@@ -50,7 +50,7 @@ d.AcpToolCallEntry _tool(
 d.AcpTimeline _timeline(
   List<d.AcpTimelineEntry> entries, {
   Object? source,
-  Set<Object> endOf = const {},
+  Set<(Object?, int)> endOf = const {},
   bool overflowed = false,
 }) => d.AcpTimeline(
   entries: entries,
@@ -434,7 +434,7 @@ void registerAcpUnreadTests() {
       ];
       final state = _unread(
         marker,
-        _timeline(end, source: Object(), endOf: {source, Object()}),
+        _timeline(end, source: Object(), endOf: {(source, 0), (Object(), 0)}),
       )!;
       expect(state.dividerEntryIndex, 0);
       expect(state.earlierHistoryUnavailable, isFalse);
@@ -448,17 +448,20 @@ void registerAcpUnreadTests() {
         _timeline(
           [_agent(0, 'Looking.'), _agent(1, 'Done')],
           source: Object(),
-          endOf: {source},
+          endOf: {(source, 0)},
         ),
       )!;
       expect(some.dividerEntryIndex, 1);
       expect(some.earlierHistoryUnavailable, isFalse);
       // Nothing is known if it took the place of another copy.
-      final unknown = _unread(
-        marker,
-        _timeline(end, source: Object(), endOf: {Object()}),
-      )!;
-      expect(unknown.digest, isNull);
+      // Or of one that was rewound after the user had seen it.
+      for (final other in [(Object(), 0), (source, 1)]) {
+        final unknown = _unread(
+          marker,
+          _timeline(end, source: Object(), endOf: {other}),
+        )!;
+        expect(unknown.digest, isNull);
+      }
     });
 
     for (final kind in ['compaction', 'message']) {

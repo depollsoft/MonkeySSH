@@ -36,6 +36,7 @@ final class AcpLastSeenMarker {
     required this.order,
     required this.newestOrder,
     required this.source,
+    required this.rewinds,
     required this.ordinal,
     required this.sessionErrorFingerprint,
     required Set<String> pendingRequestIds,
@@ -116,6 +117,7 @@ final class AcpLastSeenMarker {
         order: order,
         newestOrder: newestOrder,
         source: timeline.source,
+        rewinds: timeline.rewinds,
         ordinal: ordinal,
         sessionErrorFingerprint: sessionErrorFingerprint,
         pendingRequestIds: pendingRequestIds,
@@ -127,6 +129,7 @@ final class AcpLastSeenMarker {
         order: seen.order,
         newestOrder: newestOrder,
         source: timeline.source,
+        rewinds: timeline.rewinds,
         ordinal: ordinal,
         sessionErrorFingerprint: sessionErrorFingerprint,
         pendingRequestIds: pendingRequestIds,
@@ -140,6 +143,7 @@ final class AcpLastSeenMarker {
           order: order,
           newestOrder: newestOrder,
           source: timeline.source,
+          rewinds: timeline.rewinds,
           ordinal: ordinal,
           sessionErrorFingerprint: sessionErrorFingerprint,
           pendingRequestIds: pendingRequestIds,
@@ -153,6 +157,7 @@ final class AcpLastSeenMarker {
           order: order,
           newestOrder: newestOrder,
           source: timeline.source,
+          rewinds: timeline.rewinds,
           ordinal: ordinal,
           sessionErrorFingerprint: sessionErrorFingerprint,
           pendingRequestIds: pendingRequestIds,
@@ -184,6 +189,9 @@ final class AcpLastSeenMarker {
 
   /// The builder of that timeline; orders only compare within one source.
   final Object? source;
+
+  /// How often that timeline had been rewound.
+  final int rewinds;
 
   /// How many entries of the same kind (tool call, or message of the same
   /// role) came before the last seen one. Picks the nearest of several
@@ -603,7 +611,8 @@ AcpUnreadState? computeAcpUnreadState({
     trimmed = domainEntries.first.order > marker.order + 1;
   } else {
     anchor = marker.relocateIn(domainEntries);
-    if (anchor == null && timeline.endOf.contains(marker.source)) {
+    if (anchor == null &&
+        timeline.endOf.contains((marker.source, marker.rewinds))) {
       // So much came since that the end of it is all that was sent.
       anchor = domainEntries.first.order - 1;
       onlyEnd = true;

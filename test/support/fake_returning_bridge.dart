@@ -114,6 +114,9 @@ class FakeReturningBridge {
   /// Holds back the second half of a fresh attach until it completes.
   Completer<void>? tailGate;
 
+  /// What happens right before the next attach.
+  void Function()? beforeAttach;
+
   /// Connects the app to this bridge.
   RealTransportAcpBridgeConnector connector(DiagnosticsLogger diagnostics) =>
       RealTransportAcpBridgeConnector(
@@ -356,8 +359,10 @@ class FakeReturningBridge {
     hellos.add(hello);
     final last = hello['lastAck']! as int;
     final fresh = last == 0;
-    final published = _published.length;
     _attaching = true;
+    beforeAttach?.call();
+    beforeAttach = null;
+    final published = _published.length;
     _held.clear();
     channel
       ..send({
@@ -369,6 +374,7 @@ class FakeReturningBridge {
         'capabilities': [
           'transcript_tail',
           monkeyMuxAcpHistoryPagesCapability,
+          monkeyMuxAcpHistoryRewindsCapability,
           monkeyMuxAcpSharedAttachCapability,
           monkeyMuxAcpWriterLeaseCapability,
         ],

@@ -186,6 +186,22 @@ void main() {
       expect(shown(), _turns(110, 120));
     });
 
+    test('when another device goes back in it as the app attaches', () async {
+      final bridge = FakeReturningBridge();
+      await open(bridge);
+      await leave();
+      bridge
+        ..addTurns(40)
+        ..beforeAttach = () => bridge.rewindElsewhere(50);
+      expect(await comeBack(), {
+        _turns(30, 60).join('|'),
+        _turns(30, 50).join('|'),
+      });
+      expect(bridge.hellos, hasLength(3));
+      expectAllThatWasMissed(bridge);
+      expect(state().timeline.endOf, isEmpty);
+    });
+
     test('when the user had scrolled up', () async {
       final bridge = FakeReturningBridge();
       await open(bridge);
@@ -755,15 +771,26 @@ void main() {
     final bridge = FakeReturningBridge();
     await open(bridge);
     // Nobody looks at it in between.
-    final sources = <Object>{};
+    final sources = <(Object?, int)>{};
     for (var absence = 0; absence < 3; absence++) {
-      sources.add(state().timeline.source!);
+      sources.add((state().timeline.source, 0));
       await leave();
       bridge.addTurns(40);
       await comeBack();
       expect(sources, hasLength(absence + 1));
       expect(state().timeline.endOf, sources);
     }
+
+    // What a rewind leaves can be from before.
+    bridge.rewindElsewhere(50);
+    await until(() => shown().lastOrNull == 'Answer 129');
+    expect(state().timeline.endOf, isEmpty);
+    final rewound = state().timeline;
+    await leave();
+    bridge.addTurns(40);
+    await comeBack();
+    expectEnd(bridge);
+    expect(state().timeline.endOf, {(rewound.source, rewound.rewinds)});
   });
 
   test('what came with a gap is not all marked as unread', () async {

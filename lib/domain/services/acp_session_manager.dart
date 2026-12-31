@@ -20214,8 +20214,12 @@ class _SessionController {
         await _joinRunningTurn(cancelled);
       }
       // The user has gone up in the copy that was shown meanwhile, and would
-      // lose the place.
-      if (_beforeReopen?.historyGap == false && !followsLatest) {
+      // lose the place. Or another device went back after [_missedMuch].
+      if (_beforeReopen case final before?
+          when !before.historyGap &&
+              (!followsLatest ||
+                  before.acknowledged <
+                      (attachment.handshakeMetadata?.replacedAt ?? 0))) {
         _keepCopyOverShortTail();
       }
       _finishReopen();
