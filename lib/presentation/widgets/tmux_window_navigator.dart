@@ -3002,6 +3002,9 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     if (position == null) {
       unawaited(HapticFeedback.mediumImpact());
     }
+    // While the menu is open, the host can give this row's ID to another
+    // window. These act on the window that the menu was opened for.
+    final MuxWindowRow(:onOpenLinkedArtifacts, :onTogglePin, :onClose) = widget;
     final action = await showMuxWindowContextMenu(
       context: menuContext,
       globalPosition: position,
@@ -3032,9 +3035,9 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     if (!mounted || action == null) return;
     switch (action) {
       case MuxWindowContextAction.linkedArtifacts:
-        widget.onOpenLinkedArtifacts?.call();
+        onOpenLinkedArtifacts?.call();
       case MuxWindowContextAction.togglePin:
-        widget.onTogglePin?.call();
+        onTogglePin?.call();
       case MuxWindowContextAction.arrange:
         widget.onEnterArrange?.call();
       case MuxWindowContextAction.openInNativeChat:
@@ -3042,7 +3045,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       case MuxWindowContextAction.dropToTerminal:
         widget.onDropToTerminal?.call();
       case MuxWindowContextAction.close:
-        widget.onClose();
+        onClose();
     }
   }
 

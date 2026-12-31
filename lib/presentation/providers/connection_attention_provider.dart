@@ -1592,6 +1592,72 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   ], unavailable: unavailable.values);
 });
 
+/// Why agents wait in the workspaces open on [connectionIds], one reason for
+/// each window or chat, most urgent first.
+///
+/// Watching this starts [connectionBridgeMetadataProvider] polling.
+List<AttentionReason> watchWaitingWindows(
+  WidgetRef ref,
+  Iterable<int> connectionIds,
+) {
+  final ids = connectionIds.toSet();
+  final sessions = ref.read(activeSessionsProvider.notifier);
+  (int, String, String)? workspaceOf(int? id, String? name) {
+    final connection = id == null ? null : sessions.getActiveConnection(id);
+    final workspace = name?.trim() ?? '';
+    return connection == null || workspace.isEmpty
+        ? null
+        : (connection.hostId, connection.endpointKey, workspace);
+  }
+
+  // The list credits a workspace to its newest attachment, which can belong
+  // to another project, so match the workspace instead of the connection.
+  final secondary = ref.watch(secondaryMuxAttachmentsProvider);
+  final workspaces = <(int, String, String), (SshSession, String)>{};
+  for (final id in ids) {
+    final state = ref.watch(activeSessionsProvider.select((s) => s[id]));
+    if (state != SshConnectionState.connected) continue;
+    final session = sessions.getSession(id);
+    if (session == null || session.isClosing) continue;
+    final (backend, name, _) = ref.watch(_terminalSource(session));
+    final workspace = workspaceOf(id, name);
+    if (backend != RemoteMuxBackend.monkeyMux || workspace == null) continue;
+    if (!secondary.contains(id) || !workspaces.containsKey(workspace)) {
+      workspaces[workspace] = (session, name!);
+    }
+  }
+  final chats = <(int, String, String)>{
+    for (final source in workspaces.values)
+      for (final (bridge, provider)
+          in ref
+                  .watch(_workspaceAttention(source))
+                  .asData
+                  ?.value
+                  .nativeBridges ??
+              const <(String, String)>{})
+        (source.$1.hostId, bridge, provider),
+  };
+  final reasons = <Object, AttentionReason>{};
+  for (final item in ref.watch(waitingOnYouProvider).items) {
+    final (Object row, isHere) = switch (item) {
+      WaitingTerminal(:final target) => (
+        target,
+        target.tmuxSessionName == null
+            ? ids.contains(target.connectionId)
+            : workspaces.containsKey(
+                workspaceOf(target.connectionId, target.tmuxSessionName),
+              ),
+      ),
+      WaitingOnYouItem(:final key) => (
+        key,
+        chats.contains((key.hostId, key.bridgeId, key.providerId)),
+      ),
+    };
+    if (isHere) reasons.putIfAbsent(row, () => item.reason);
+  }
+  return [...reasons.values];
+}
+
 /// Resolves where Open should land for [item].
 ///
 /// A restored project's first shell needs the same workspace name that

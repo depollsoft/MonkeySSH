@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.372"
+	monkeyMuxVersion                  = "0.1.402"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1287,6 +1287,7 @@ type muxWindow struct {
 	terminalOutputForwarding   bool
 	kittyClipboard             kittyClipboardWindowState
 	lastActivity               time.Time
+	pushVisit                  pushWindowVisit
 	outputGeneration           uint64
 	lastProcessMetadataRefresh time.Time
 	metadataRefreshInFlight    bool
@@ -6416,12 +6417,10 @@ func (s *muxServer) createWindowWithStarter(
 	}
 	shouldActivate := !(options.background || options.activateOnlyIfNoActive) || s.activeID == ""
 	if shouldActivate {
-		if s.activeID != "" && s.activeID != window.id {
-			s.lastActiveID = s.activeID
-		}
-		s.activeID = window.id
+		s.switchActiveWindowLocked(window, time.Now())
+	} else {
+		s.refreshWindowVisibilityLocked()
 	}
-	s.refreshWindowVisibilityLocked()
 	// Seed the Kitty image cache from any restored history so an image shown
 	// before a server restart can still be replayed on the next reattach.
 	if window.observeKittyGraphicsLocked(window.history) {
@@ -7943,6 +7942,43 @@ func writeConnection(conn net.Conn, data []byte) error {
 		data = data[written:]
 	}
 	return nil
+}
+
+// clientStallTimeout is how long the app may need for the next 32 KB from a chat
+// or from the control connection before it is disconnected.
+//
+// Both end in a pipe to sshd, so what blocks a write is the phone's link, and
+// the writer sees little of its progress: on Linux a blocked unix socket is
+// writable again only once three quarters of its buffer, about 160 KB, have
+// drained. That takes 10 seconds at 128 kbit/s, and a phone that changes
+// networks pauses for seconds more. A chat that is cut off while it opens
+// starts over from nothing.
+const clientStallTimeout = 30 * time.Second
+
+// writeWhileTaken writes data in pieces and gives up once the peer needs longer
+// than stall for one of them. A peer that is only slow is not cut off: every
+// piece starts the time again, and one in 30 seconds is less than 9 kbit/s.
+//
+// A write that ran into its deadline is never continued. It does not say when
+// its last part got through, so the peer may have stopped long ago. On Windows
+// it reports that nothing was sent although the peer still gets all of it.
+func writeWhileTaken(conn net.Conn, data []byte, stall time.Duration) (int, error) {
+	total := 0
+	for total < len(data) {
+		if err := conn.SetWriteDeadline(time.Now().Add(stall)); err != nil {
+			return total, err
+		}
+		end := min(total+attachWriteChunkBytes, len(data))
+		written, err := conn.Write(data[total:end])
+		total += written
+		if err != nil {
+			return total, err
+		}
+		if written <= 0 {
+			return total, io.ErrUnexpectedEOF
+		}
+	}
+	return total, nil
 }
 
 func writeAttachConnection(conn net.Conn, data []byte) error {
@@ -9647,6 +9683,12 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		return
 	}
 	delete(s.attachClients, client.conn)
+	var detachedAt time.Time
+	var view pushServerView
+	if client.id != "" && s.pushNotifier().store.mayHaveDevices() && s.attachClientByIDLocked(client.id) == nil {
+		detachedAt = s.pushNotifier().now()
+		view = pushServerView{activeID: s.activeID, visits: s.pushWindowVisitsLocked()}
+	}
 	s.forgetClientVisibilityLocked(client.id)
 	s.refreshWindowVisibilityLocked()
 	// Its read loop has ended, so the replies it holds can only go down; its
@@ -9687,6 +9729,9 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 		width != s.publishedWidth ||
 			height != s.publishedHeight
 	s.mu.Unlock()
+	if !detachedAt.IsZero() {
+		s.pushNotifier().rememberDetachedVisits(client.id, view, detachedAt)
+	}
 	client.close()
 	if sizeChanged {
 		s.resizeWithRedraw(width, height, false, false, "")
@@ -10744,8 +10789,7 @@ func (c *controlClient) writeLoop() {
 		c.out = c.out[1:]
 		c.outBytes -= len(frame.data)
 		c.outMu.Unlock()
-		_ = c.conn.SetWriteDeadline(time.Now().Add(socketTimeout))
-		if err := writeConnection(c.conn, frame.data); err != nil {
+		if _, err := writeWhileTaken(c.conn, frame.data, clientStallTimeout); err != nil {
 			c.outMu.Lock()
 			c.out, c.outBytes, c.outClosed, c.writing = nil, 0, true, false
 			c.outMu.Unlock()
@@ -11801,6 +11845,23 @@ func (s *muxServer) acknowledgeWindowAlertsLocked(window *muxWindow) {
 	}
 }
 
+// Record both sides of the switch at the same instant. A status from
+// the previous window may still be waiting in the push queue.
+func (s *muxServer) switchActiveWindowLocked(window *muxWindow, now time.Time) {
+	if s.activeID == window.id {
+		return
+	}
+	if s.activeID != "" {
+		if previous := s.windowByIDLocked(s.activeID); previous != nil {
+			previous.pushVisit.left = now
+		}
+		s.lastActiveID = s.activeID
+	}
+	s.activeID = window.id
+	window.pushVisit.selected = now
+	s.refreshWindowVisibilityLocked()
+}
+
 func (s *muxServer) selectWindow(windowID string) error {
 	return s.selectWindowWithSkip(windowID, nil)
 }
@@ -11818,11 +11879,7 @@ func (s *muxServer) selectWindowWithoutReplay(windowID string) error {
 		s.attachMu.Unlock()
 		return fmt.Errorf("window %q not found", windowID)
 	}
-	if s.activeID != windowID {
-		s.lastActiveID = s.activeID
-		s.activeID = windowID
-		s.refreshWindowVisibilityLocked()
-	}
+	s.switchActiveWindowLocked(window, time.Now())
 	window.alert = false
 	window.notificationOscs = nil
 	s.bumpStateRevisionLocked()
@@ -11919,11 +11976,7 @@ func (s *muxServer) selectWindowWithSkip(
 	resetViewportParser :=
 		s.pendingFocusRefreshConn != nil ||
 			(s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0)
-	if s.activeID != windowID {
-		s.lastActiveID = s.activeID
-		s.activeID = windowID
-		s.refreshWindowVisibilityLocked()
-	}
+	s.switchActiveWindowLocked(window, time.Now())
 	if replayOnly {
 		s.clearVisibleTerminalAlertsLocked(window)
 	} else {
