@@ -15753,6 +15753,24 @@ class _SessionController {
             if (!_isActivelyLoadingSession && !notification.isReplay) {
               _sessionSetupChangeCount++;
               _currentModeUpdateCount++;
+              // Antigravity exposes the same control through both APIs.
+              // Reconcile from the live mode even when the config selector
+              // has not received a separate config_option_update.
+              if (_key.providerId == AcpBuiltinProviderIds.antigravity) {
+                final mode = _modeOption(next);
+                if (mode != null && mode.offers(modeId)) {
+                  _configOptionUpdateCount++;
+                  next = next.copyWith(
+                    configOptions: [
+                      for (final option in next.configOptions)
+                        if (identical(option, mode))
+                          mode.withCurrentValue(modeId)
+                        else
+                          option,
+                    ],
+                  );
+                }
+              }
             }
             final modes = next.modeState;
             if (modes != null) {

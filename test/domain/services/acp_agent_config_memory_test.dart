@@ -2399,40 +2399,53 @@ void main() {
         );
       });
 
-      test('remembers a delayed Default confirmation after Ask', () async {
-        final bridge = connector(
-          onDefault: (wire, id) =>
-              wire.reply(id, {'configOptions': options('auto')}),
-        );
-        final manager = buildManager(bridge);
-        final key = await startNew(manager, providerId: providerId);
-        await manager.setConfigOption(key, configId: 'mode', value: 'auto');
-        await expectLater(
-          manager.setPermissionPolicy(key, AcpPermissionPolicy.ask),
-          throwsStateError,
-        );
-        expect(
-          (await configStore.read(1, providerId)).configOptions['mode'],
-          'auto',
-        );
-        bridge.transportList.single.notify('session/update', {
-          'sessionId': 'agy',
-          'update': {
-            'sessionUpdate': 'config_option_update',
-            'configOptions': options('default'),
+      for (final legacy in [false, true]) {
+        test(
+          'remembers a delayed Default confirmation after Ask (legacy $legacy)',
+          () async {
+            final bridge = connector(
+              onDefault: (wire, id) =>
+                  wire.reply(id, {'configOptions': options('auto')}),
+            );
+            final manager = buildManager(bridge);
+            final key = await startNew(manager, providerId: providerId);
+            await manager.setConfigOption(key, configId: 'mode', value: 'auto');
+            await expectLater(
+              manager.setPermissionPolicy(key, AcpPermissionPolicy.ask),
+              throwsStateError,
+            );
+            expect(
+              (await configStore.read(1, providerId)).configOptions['mode'],
+              'auto',
+            );
+            bridge.transportList.single.notify('session/update', {
+              'sessionId': 'agy',
+              'update': legacy
+                  ? {
+                      'sessionUpdate': 'current_mode_update',
+                      'currentModeId': 'default',
+                    }
+                  : {
+                      'sessionUpdate': 'config_option_update',
+                      'configOptions': options('default'),
+                    },
+            });
+            await pumpEventQueue(times: 40);
+            final reported =
+                manager.state.byKeyValue(key.value)!.configOptions.single
+                    as AcpSelectConfigOption;
+            expect(reported.currentValue, 'default');
+            expect(
+              manager.state.byKeyValue(key.value)!.permissionPolicy,
+              AcpPermissionPolicy.ask,
+            );
+            expect(
+              (await configStore.read(1, providerId)).configOptions['mode'],
+              'default',
+            );
           },
-        });
-        await pumpEventQueue(times: 40);
-        expect(
-          manager.state.byKeyValue(key.value)!.permissionPolicy,
-          AcpPermissionPolicy.ask,
         );
-        expect(
-          (await configStore.read(1, providerId)).configOptions['mode'],
-          'default',
-        );
-      });
-
+      }
       for (final empty in [false, true]) {
         test(
           'rejects an edits-only handoff when the agent keeps Auto (empty $empty)',
