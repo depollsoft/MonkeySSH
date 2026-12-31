@@ -85,7 +85,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
     var loading = false;
     bool matchesWindow(ProjectHostEntry entry) {
       if (entry.connectionIds.isEmpty) return false;
-      final rows = _projectRows(ref, entry);
+      final rows = _projectRows(ref, entry, searching: true);
       final lists = <_ProjectWindowList>[];
       for (final list in rows.lists) {
         final id = list.session.connectionId;
@@ -95,9 +95,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
           _searchableWindows(list).select((snapshot) {
             if (snapshot == null) return null;
             return (
-              matches: snapshot.entries.any(
-                (entry) => _windowMatches(entry, query),
-              ),
+              matches: _matchingWindows(snapshot.entries, query).isNotEmpty,
               failed: snapshot.failed,
               serverId: snapshot.serverId,
             );
@@ -524,6 +522,7 @@ int? _leadConnection(Iterable<int> ids, Map<int, SshConnectionState> states) =>
 typedef _ProjectWindowList = ({
   SshSession session,
   String endpoint,
+  bool searchable,
   RemoteMuxBackend backend,
   String workspace,
   String? extraFlags,
@@ -532,7 +531,11 @@ typedef _ProjectWindowList = ({
 typedef _ProjectRows = ({List<int> shells, List<_ProjectWindowList> lists});
 
 /// Search and display must agree on which attachment owns each window list.
-_ProjectRows _projectRows(WidgetRef ref, ProjectHostEntry entry) {
+_ProjectRows _projectRows(
+  WidgetRef ref,
+  ProjectHostEntry entry, {
+  required bool searching,
+}) {
   final ids = entry.connectionIds;
   // Plain shells have no window list, so each connection is a window, even
   // once the user starts tmux inside one of them.
@@ -566,15 +569,19 @@ _ProjectRows _projectRows(WidgetRef ref, ProjectHostEntry entry) {
     if (live.connected && (backend != null || assignment == null)) {
       final session = sessions.getSession(id);
       if (session == null) continue;
+      final resolved =
+          backend ??
+          RemoteMuxBackendPresentation.fromStorageValue(
+            entry.host?.remoteMuxBackend,
+          ) ??
+          RemoteMuxBackend.tmux;
       lists[(live.endpoint, backend)] = (
         session: session,
         endpoint: live.endpoint,
-        backend:
-            backend ??
-            RemoteMuxBackendPresentation.fromStorageValue(
-              entry.host?.remoteMuxBackend,
-            ) ??
-            RemoteMuxBackend.tmux,
+        backend: resolved,
+        // Browsing tmux joins the terminal's normal lookup, which may use
+        // cached titles during backoff. Confirm once when search starts.
+        searchable: searching || resolved == RemoteMuxBackend.monkeyMux,
         extraFlags: entry.host?.tmuxExtraFlags,
         // A plain shell keeps its project while the multiplexer inside it
         // moves between workspaces.
@@ -591,14 +598,21 @@ _ProjectRows _projectRows(WidgetRef ref, ProjectHostEntry entry) {
 // single subscription for the two readers, independent of the search text.
 final _projectWindows = Provider.autoDispose
     .family<MuxBadgeController, _ProjectWindowList>((ref, list) {
-      final (:session, :backend, :workspace, :extraFlags, endpoint: _) = list;
+      final (
+        :session,
+        :backend,
+        :workspace,
+        :extraFlags,
+        :searchable,
+        endpoint: _,
+      ) = list;
       final controller = _createHomeBadge(
         sessions: ref.watch(activeSessionsProvider.notifier),
         tmux: ref.watch(tmuxServiceProvider),
         monkeyMux: ref.watch(monkeyMuxServiceProvider),
         holds: ref.watch(muxSessionEndHoldsProvider),
         connectionId: () => session.connectionId,
-        searchable: true,
+        searchable: searchable,
         resolveBackend: (_) =>
             backend == RemoteMuxBackend.auto ? RemoteMuxBackend.tmux : backend,
         resolveSessionName: (_, _) async => workspace,
@@ -668,25 +682,42 @@ final _searchableWindows = Provider.autoDispose
       return (failed: false, serverId: controller.serverId, entries: entries);
     });
 
-bool _windowMatches(ConnectionWindowEntry entry, String query) {
-  final window = entry.window;
-  // A bridge reports one session title even when it hosts several forks.
-  final sessionId =
-      entry.session?.key.acpSessionId ?? window?.nativeAcpSessionId;
-  return [
-    ?window?.name,
-    ?window?.paneTitle,
-    if (window?.nativeAcpSessionId?.isNotEmpty != true ||
-        entry.session == null ||
-        entry.session?.key.acpSessionId == window?.nativeAcpSessionId)
-      ?window?.listTitle,
-    ?entry.session?.title,
-    ?entry.session?.providerLabel,
-    if (sessionId == null ||
-        sessionId.isEmpty ||
-        entry.bridge?.sessionId == sessionId)
-      ?entry.bridge?.sessionTitle,
-  ].any((title) => title.toLowerCase().contains(query));
+// A fork can occupy the window row while the chat that owns its server
+// title appears on a separate row. Match that title to the chat either way.
+Iterable<ConnectionWindowEntry> _matchingWindows(
+  List<ConnectionWindowEntry> entries,
+  String query,
+) {
+  final titles = <(String?, String?, String?), String>{
+    for (final entry in entries)
+      if (entry.window case final window?
+          when window.isNativeAcp &&
+              window.nativeAcpSessionId?.isNotEmpty == true)
+        (
+          window.nativeAcpBridgeId,
+          window.nativeAcpProviderId,
+          window.nativeAcpSessionId,
+        ): ?window.agentSessionDisplayTitle,
+  };
+  return entries.where((entry) {
+    final window = entry.window;
+    final key = entry.session?.key;
+    final sessionId = key?.acpSessionId ?? window?.nativeAcpSessionId;
+    return [
+      ?window?.name,
+      ?window?.paneTitle,
+      if (key == null || window?.nativeAcpSessionId?.isNotEmpty != true)
+        ?window?.listTitle,
+      if (key != null)
+        ?titles[(key.bridgeId, key.providerId, key.acpSessionId)],
+      ?entry.session?.title,
+      ?entry.session?.providerLabel,
+      if (sessionId == null ||
+          sessionId.isEmpty ||
+          entry.bridge?.sessionId == sessionId)
+        ?entry.bridge?.sessionTitle,
+    ].any((title) => title.toLowerCase().contains(query));
+  });
 }
 
 /// A host inside an open project, with the project's windows below it.
@@ -706,7 +737,8 @@ class _ProjectHostSection extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final row = _ProjectHostRow(entry: entry);
     if (entry.project.name.isEmpty && hits == null) return row;
-    final (:shells, :lists) = hits ?? _projectRows(ref, entry);
+    final (:shells, :lists) =
+        hits ?? _projectRows(ref, entry, searching: query.isNotEmpty);
     if (shells.isEmpty && lists.isEmpty) return row;
     final backends = {for (final list in lists) list.backend};
     final filter = hits == null ? '' : query;

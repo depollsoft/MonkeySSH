@@ -1766,6 +1766,43 @@ void registerHomeProjectsCases() {
       },
     );
 
+    testWidgets('browsing shares tmux lists and search confirms them once', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        live: [
+          LiveProject(
+            1,
+            'app',
+            [_window(0, 'Cached logs')],
+            assigned: RemoteMuxBackend.tmux,
+            attached: RemoteMuxBackend.tmux,
+          ),
+        ],
+      );
+      final tmux = ProviderScope.containerOf(
+        tester.element(find.byType(HomeScreen)),
+        listen: false,
+      ).read(tmuxServiceProvider);
+      verify(() => tmux.listWindows(any(), 'app')).called(1);
+      verifyNever(() => tmux.freshWindows(any(), 'app'));
+      expect(find.text('Cached logs'), findsOneWidget);
+
+      when(() => tmux.freshWindows(any(), 'app'))
+          .thenAnswer((_) async => [_window(0, 'Confirmed logs')]);
+      await tester.tap(findTooltip('Search projects'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'logs');
+      await tester.pumpAndSettle();
+      expect(find.text('Cached logs'), findsNothing);
+      expect(find.text('Confirmed logs'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), 'confirmed');
+      await tester.pumpAndSettle();
+      verify(() => tmux.freshWindows(any(), 'app')).called(1);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('window search includes default workspaces under no project', (
       tester,
     ) async {
@@ -1828,19 +1865,21 @@ void registerHomeProjectsCases() {
       expect(find.text('No matching projects'), findsOneWidget);
 
       expect(viewers.contains(1), isTrue);
-      final shell = _window(0, 'shell');
-      changes.add(
-        TmuxWindowListEvent([
-          shell,
-          TmuxWindow(
-            id: '@1',
-            index: 1,
-            name: 'Deployment logs',
-            isActive: false,
-            currentPath: worktree.path,
-          ),
-        ]),
+      TmuxWindow inactive(String name) => TmuxWindow(
+        id: '@1',
+        index: 1,
+        name: name,
+        isActive: false,
+        currentPath: worktree.path,
       );
+      final logs = inactive('Deployment logs');
+      changes.add(TmuxWindowSnapshotEvent(logs));
+      await tester.pumpAndSettle();
+      expect(find.text('Deployment logs'), findsOneWidget);
+      changes.add(TmuxWindowSnapshotEvent(inactive('Archive')));
+      await tester.pumpAndSettle();
+      expect(find.text('No matching projects'), findsOneWidget);
+      changes.add(TmuxWindowSnapshotEvent(logs));
       final close = Completer<void>();
       when(() => mux.killWindow(any(), 'app', 1, windowId: '@1'))
           .thenAnswer((_) => close.future);
@@ -1850,7 +1889,7 @@ void registerHomeProjectsCases() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
       await tester.pumpAndSettle();
-      changes.add(TmuxWindowListEvent([shell]));
+      changes.add(TmuxWindowListEvent([_window(0, 'window 0')]));
       await tester.pumpAndSettle();
       expect(find.text('No matching projects'), findsOneWidget);
       close.complete();
@@ -1951,6 +1990,7 @@ void registerHomeProjectsCases() {
       expect(find.text('Other fork'), findsNothing);
       await tester.enterText(find.byType(TextField), 'original chat');
       await tester.pumpAndSettle();
+      expect(find.text('Prepare release'), findsOneWidget);
       expect(find.text('Other fork'), findsNothing);
       await tester.enterText(find.byType(TextField), 'work');
       await tester.pumpAndSettle();

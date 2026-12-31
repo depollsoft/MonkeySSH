@@ -4628,7 +4628,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final query = widget.windowQuery;
     final searching = query != null;
     final entries = query != null && query.isNotEmpty
-        ? allEntries.where((entry) => _windowMatches(entry, query)).toList()
+        ? _matchingWindows(allEntries, query).toList()
         : allEntries;
     if (entries.isEmpty) {
       return const SizedBox.shrink();
