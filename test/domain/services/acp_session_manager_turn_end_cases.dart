@@ -1262,24 +1262,26 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
           await nextTurnEnds();
         });
 
-        test(
-          'does not end $what that waits for the chat to catch up',
-          () async {
-            delivery = AcpInputDelivery.notSent;
-            final sent = await send();
-            link().replays = true;
-            state('running');
-            state('idle');
-            await _pump();
-            link().replays = false;
-            taken();
-            await _pump();
-            expect(statusOf(key), AcpPromptStatus.streaming);
-            state('running');
-            state('idle');
-            expect((await sent).stopReason, AcpStopReason.endTurn);
-          },
-        );
+        for (final replayed in [true, false]) {
+          test(
+            'does not end $what that waits for the chat to catch up (replay: $replayed)',
+            () async {
+              delivery = AcpInputDelivery.notSent;
+              final sent = await send();
+              link().replays = replayed;
+              state('running');
+              state('idle');
+              await _pump();
+              link().replays = false;
+              taken();
+              await _pump();
+              expect(statusOf(key), AcpPromptStatus.streaming);
+              state('running');
+              state('idle');
+              expect((await sent).stopReason, AcpStopReason.endTurn);
+            },
+          );
+        }
       }
 
       test('ends too when it was not sent from here', () async {

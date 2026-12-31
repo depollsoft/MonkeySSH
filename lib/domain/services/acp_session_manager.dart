@@ -14328,7 +14328,7 @@ class _SessionController {
     if (notification.sessionId == _key.acpSessionId && isLive) {
       _observeLiveRootSteerUpdate(notification.update);
       if (notification.update case final AcpStateUpdate stateUpdate) {
-        _onLiveRootStateUpdate(stateUpdate, replayed: notification.isReplay);
+        _onLiveRootStateUpdate(stateUpdate);
       }
     }
     final hadAgentTurnBeforeObserve = _backgroundWork.state.agentTurn;
@@ -14458,9 +14458,8 @@ class _SessionController {
     }
   }
 
-  /// Whether the agent had not taken the prompt of [turn] when the connection
-  /// was lost. It can still wait here for the chat to catch up, so an end that
-  /// the chat missed is that of another turn.
+  /// The transport can still be holding this prompt while the chat catches
+  /// up. Even a live idle after the replay boundary then ends an older turn.
   bool _wasUntaken(_PendingV2Turn turn) =>
       turn.attachment.promptDelivery(
         _key.acpSessionId,
@@ -14468,7 +14467,7 @@ class _SessionController {
       ) ==
       AcpInputDelivery.notSent;
 
-  void _onLiveRootStateUpdate(AcpStateUpdate update, {required bool replayed}) {
+  void _onLiveRootStateUpdate(AcpStateUpdate update) {
     _liveRootExecutionState = update.state;
     final pending = _pendingV2Turn;
     final matchesPending =
@@ -14556,7 +14555,7 @@ class _SessionController {
           // that earlier work and must not complete the newly queued prompt
           // awaiting insertion.
           pending.sawPriorForegroundIdle = true;
-        } else if (replayed && _wasUntaken(pending)) {
+        } else if (_wasUntaken(pending)) {
           // Another turn ended.
         } else {
           // Genuine fast idle after our prompt left the client (and after any
@@ -14576,8 +14575,7 @@ class _SessionController {
           // Earlier detached foreground work went idle before our steer prompt
           // started its own turn.
           pendingSteer.sawPriorForegroundIdle = true;
-        } else if (pendingSteer.sent &&
-            !(replayed && _wasUntaken(pendingSteer))) {
+        } else if (pendingSteer.sent && !_wasUntaken(pendingSteer)) {
           pendingSteer.bufferedFastIdleOutcome = outcome;
           return;
         }
