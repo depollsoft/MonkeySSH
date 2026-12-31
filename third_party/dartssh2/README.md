@@ -23,6 +23,8 @@ payload lives in `sftp_packet_ext.dart`.
 `SftpClient.withRequestTimeout` limits how long the requests of an operation
 wait for a silent server. The time starts again with each answer to a request
 in front, because a slow link can need minutes for the data sent before.
+`lib/src/utils/pending_requests.dart` tracks this order by registration, so
+the request counter can wrap without changing which deadlines advance.
 `requestWithTimeout` does the same and also covers test doubles.
 
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:

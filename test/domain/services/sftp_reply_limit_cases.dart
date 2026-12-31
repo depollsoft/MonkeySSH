@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/sftp/sftp_packet.dart';
+import 'package:dartssh2/src/sftp/sftp_request_id.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -56,6 +57,49 @@ List<({Object result, DateTime at})> _ask(
 
 void registerDomainServicesSftpReplyLimitTests() {
   group('the limit on a reply from an SFTP server', () {
+    test('answers before the ID wraps keep a later request alive', () {
+      fakeAsync((async) {
+        const chunks = 20;
+        // The open and the writes use the last IDs. The stat gets zero.
+        final server = SlowSftpServer(
+          DistantSftpClient(InMemorySftpClient()),
+          bytesPerSecond: _bytesPerSecond,
+          initialRequestId: SftpRequestId.max - chunks - 1,
+        );
+        late SftpFile file;
+        server.client.createPrivateFile('/home/demo/big').then((f) => file = f);
+        async.elapse(const Duration(seconds: 1));
+        unawaited(
+          file.writeBytes(
+            Uint8List(chunks * _bytesPerSecond),
+            chunkSize: _bytesPerSecond,
+            maxPendingRequests: chunks,
+          ),
+        );
+        async.flushMicrotasks();
+        final ended = _ask(server);
+        async.elapse(const Duration(seconds: 30));
+        expect(ended.single.result, isA<SftpFileAttrs>());
+      });
+    });
+
+    test('answers after the ID wraps cannot save a forgotten request', () {
+      fakeAsync((async) {
+        final server = SlowSftpServer(
+          DistantSftpClient(InMemorySftpClient()),
+          bytesPerSecond: _bytesPerSecond,
+          initialRequestId: SftpRequestId.max - 1,
+        )..forgets = (type) => type == SftpStatPacket.packetType;
+        async.elapse(const Duration(seconds: 1));
+        final ended = _ask(server);
+        async.elapse(const Duration(seconds: 6));
+        unawaited(server.client.absolute('.'));
+        async.elapse(const Duration(seconds: 5));
+        expect(ended, hasLength(1));
+        expect(ended.single.result, isA<TimeoutException>());
+      });
+    });
+
     test('does not count the wait behind the data of other files', () {
       fakeAsync((async) {
         final server = _BusyServer(async, seconds: 60);
