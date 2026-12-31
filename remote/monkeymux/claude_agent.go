@@ -35,14 +35,16 @@ func claudePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	// just moves in coarser steps, so leave that choice alone.
 	env := withDefaultAgentLaunchEnvironment(ctx.env, "CLAUDE_CODE_SCROLL_SPEED", "1")
 	var prefix []string
+	bundle := ctx.customInstructions()
 	if mcpPath, ok, err := ctx.claudeOrchestratorMcpConfigPath(); err != nil {
 		return nil, nil, err
 	} else if ok {
 		// Place --mcp-config before subsequent flags so Commander's variadic
 		// --mcp-config option stops before any trailing positional prompt.
 		prefix = append(prefix, "--mcp-config", mcpPath)
+		bundle = bundle.withTerminalTaskStatus(ctx.env)
 	}
-	if instArgs := claudeCustomInstructionsArgs(ctx.customInstructions(), ctx.args); len(instArgs) > 0 {
+	if instArgs := claudeCustomInstructionsArgs(bundle, ctx.args); len(instArgs) > 0 {
 		prefix = append(prefix, instArgs...)
 	}
 	prefix = append(prefix, "--settings", path)
