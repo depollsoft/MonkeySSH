@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/notification_navigation.dart';
 import 'package:monkeyssh/app/push_notification_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/swipe_snack_bar_messenger.dart';
@@ -72,6 +73,13 @@ class _ActivityNotifications extends LocalNotificationService {
 class _UnlockedAuth extends AuthStateNotifier {
   @override
   AuthState build() => AuthState.notConfigured;
+}
+
+class _LockedAuth extends AuthStateNotifier {
+  @override
+  AuthState build() => AuthState.locked;
+
+  void unlockForTest() => state = AuthState.unlocked;
 }
 
 class _Gateway implements PushMessagingGateway {
@@ -209,6 +217,7 @@ final _routerHolder = NotifierProvider<_RouterHolder, GoRouter>(
 Future<(_Gateway, _Controller, GoRouter)> _pump(
   WidgetTester tester, {
   bool available = true,
+  _LockedAuth? lockedAuth,
   PushRemoteMessage? initial,
   PushNavigationTarget? target,
   HostNotificationPrefs prefs = const HostNotificationPrefs(),
@@ -229,7 +238,7 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
         pushMessagingGatewayProvider.overrideWithValue(gateway),
         pushNotificationControllerProvider.overrideWith(() => controller),
         routerProvider.overrideWithValue(router),
-        authStateProvider.overrideWith(_UnlockedAuth.new),
+        authStateProvider.overrideWith(() => lockedAuth ?? _UnlockedAuth()),
         hostNotificationPrefsReaderProvider.overrideWithValue(
           readPrefs ?? (_) async => prefs,
         ),
@@ -342,6 +351,91 @@ void registerAppPushNotificationBridgeTests() {
       expect(find.text('home connections'), findsOneWidget);
     });
 
+    final sealedDigest = sha256.convert('sealed'.codeUnits).toString();
+
+    Future<void> tapActivity(WidgetTester tester, String path) async {
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        SystemChannels.navigation.name,
+        SystemChannels.navigation.codec.encodeMethodCall(
+          MethodCall('pushRouteInformation', <String, Object?>{
+            'location': 'monkeyssh://activity/$path',
+            'state': null,
+          }),
+        ),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets(
+      'a local waiting Live Activity opens Connections after unlock without push',
+      (tester) async {
+        final auth = _LockedAuth();
+        final (gateway, _, router) = await _pump(
+          tester,
+          available: false,
+          lockedAuth: auth,
+        );
+        await tapActivity(tester, 'waiting');
+        expect(find.text('home null'), findsOneWidget);
+        auth.unlockForTest();
+        await tester.pumpAndSettle();
+        expect(find.text('home connections'), findsOneWidget);
+        expect(router.state.extra, WaitingNavigation.openSingle);
+        expect(gateway.messages.hasListener, isFalse);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
+    testWidgets(
+      'a question Live Activity falls back to Connections after the alert is dismissed',
+      (tester) async {
+        final (_, _, router) = await _pump(
+          tester,
+          target: target,
+          notifications: _ActivityNotifications(),
+        );
+        await tapActivity(tester, 'waiting/$sealedDigest');
+        expect(router.state.uri.queryParameters['tab'], 'connections');
+        expect(router.state.extra, WaitingNavigation.showList);
+        expect(router.canPop(), isFalse);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
+    testWidgets(
+      'a question Live Activity opens its delivered chat above Connections',
+      (tester) async {
+        final notifications = _ActivityNotifications()
+          ..delivered = [
+            const DeliveredNotification.remote('collapse', 'sealed'),
+          ];
+        final chat = PushNavigationTarget(
+          hostId: 4,
+          kind: PushEventKind.input,
+          bridgeId: '0123456789abcdef0123456789abcdef',
+          acpSessionRef: 'a' * 64,
+          connectionId: 21,
+        );
+        final (_, _, router) = await _pump(
+          tester,
+          target: chat,
+          notifications: notifications,
+        );
+        await tapActivity(tester, 'waiting/$sealedDigest?hostId=42');
+        expect(router.state.uri.toString(), '/');
+        await tapActivity(tester, 'waiting/$sealedDigest');
+        expect(router.state.uri.queryParameters['b'], chat.bridgeId);
+        expect(router.state.uri.queryParameters['sr'], chat.acpSessionRef);
+        router.pop();
+        await tester.pumpAndSettle();
+        expect(find.text('home connections'), findsOneWidget);
+        await tapActivity(tester, 'waiting/$sealedDigest');
+        expect(router.state.uri.queryParameters['sr'], chat.acpSessionRef);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
     testWidgets('a Live Activity opens only a matching delivered push', (
       tester,
     ) async {
@@ -354,24 +448,12 @@ void registerAppPushNotificationBridgeTests() {
         target: target,
         notifications: notifications,
       );
-      Future<void> tap(String payload) async {
-        final digest = sha256.convert(payload.codeUnits);
-        await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
-          SystemChannels.navigation.name,
-          SystemChannels.navigation.codec.encodeMethodCall(
-            MethodCall('pushRouteInformation', <String, Object?>{
-              'location': 'monkeyssh://activity/$digest',
-              'state': null,
-            }),
-          ),
-          (_) {},
-        );
-        await tester.pumpAndSettle();
-      }
-
-      await tap('no-longer-delivered');
+      await tapActivity(
+        tester,
+        sha256.convert('no-longer-delivered'.codeUnits).toString(),
+      );
       expect(router.state.uri.toString(), '/');
-      await tap('sealed');
+      await tapActivity(tester, sealedDigest);
       expect(router.state.uri.queryParameters['tmuxWindowId'], '@3');
       expect(router.state.uri.queryParameters['connectionId'], '21');
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));

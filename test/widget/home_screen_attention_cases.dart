@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/notification_navigation.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -256,8 +257,11 @@ void registerWidgetHomeScreenAttentionTests() {
         routes: [
           GoRoute(
             path: '/',
-            builder: (context, state) =>
-                const HomeScreen(initialTab: HomeScreenTab.connections),
+            builder: (context, state) => HomeScreen(
+              initialTab: HomeScreenTab.connections,
+              navigationId: state.uri.queryParameters[homeNavigationQueryKey],
+              waitingNavigation: state.extra as WaitingNavigation?,
+            ),
           ),
           // Like the app's terminal route: not opaque, so Home keeps its
           // tickers underneath it.
@@ -761,6 +765,82 @@ void registerWidgetHomeScreenAttentionTests() {
             requestedAt: key == 'r-new' ? DateTime(2027) : DateTime(2026),
           ),
       ],
+    );
+
+    testWidgets('a local Live Activity reveals the only live question once', (
+      tester,
+    ) async {
+      final question = AcpPendingPermission(
+        requestKey: 'choice',
+        sessionId: 'session-1',
+        toolCallId: 'choose',
+        isInteraction: true,
+        options: const [],
+        requestedAt: DateTime(2026),
+      );
+      final chat = decisions([]).copyWith(pendingPermissions: [question]);
+      manager.emit(AcpSessionManagerState(sessions: [chat]));
+      await pumpHome(tester);
+      await tester.tap(find.text('Hosts'));
+      await tester.pumpAndSettle();
+
+      router.go(
+        buildTmuxAlertHomeLocation(),
+        extra: WaitingNavigation.openSingle,
+      );
+      await tester.pumpAndSettle();
+      expect(Uri.parse(opened.single).queryParameters['connectionId'], '9');
+      expect(extras.single, AcpRequestFocus.permission(question));
+      router.pop();
+      await tester.pumpAndSettle();
+      expect(find.text('waiting on you').hitTestable(), findsOneWidget);
+      expect(opened, hasLength(1));
+    });
+
+    testWidgets(
+      'a waiting Live Activity returns a scrolled list to the requests',
+      (tester) async {
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              decisions(['a', 'b']),
+            ],
+          ),
+        );
+        await pumpHome(tester, size: const Size(1170, 1650));
+        final heading = find.text('waiting on you').hitTestable();
+        expect(heading, findsOneWidget);
+        final scroll = Scrollable.of(tester.element(heading)).position;
+        scroll.jumpTo(scroll.maxScrollExtent);
+        await tester.pumpAndSettle();
+        expect(heading, findsNothing);
+        router.go(
+          buildTmuxAlertHomeLocation(),
+          extra: WaitingNavigation.openSingle,
+        );
+        await tester.pumpAndSettle();
+        expect(heading, findsOneWidget);
+        expect(opened, isEmpty);
+
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              decisions(['a']),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+        router.go(
+          buildTmuxAlertHomeLocation(),
+          extra: WaitingNavigation.showList,
+        );
+        await tester.pumpAndSettle();
+        expect(
+          opened,
+          isEmpty,
+          reason: 'An unmatched push must never open another request.',
+        );
+      },
     );
 
     testWidgets(

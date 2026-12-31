@@ -1225,11 +1225,18 @@ or be throttled, and the latest event may already have been answered.
 Returning to the foreground restores the local snapshot. A silent `clear`
 removes an event only if the window and timestamp match the existing rules.
 
-A tap carries only the SHA-256 digest of the encrypted payload in a
-`monkeyssh://activity/<digest>` URL. The app matches it against Notification
-Center before using the normal push tap route and app lock. A dismissed or
-replaced alert has no matching target. The URL cannot supply a command,
-host, window or payload.
+Tapping the local waiting count opens the top of the Connections queue
+after unlock, even on builds without push support. If there is just one
+live decision, the app opens its card. The link is
+`monkeyssh://activity/waiting` and contains no session or request data.
+
+For a question or approval the widget appends the SHA-256 digest of the
+encrypted payload to that link. Other events use
+`monkeyssh://activity/<digest>`. The app matches the digest against
+Notification Center before using the normal push tap route and app lock.
+If the question or approval alert has been dismissed or replaced, the app
+shows the queue without selecting a different request. The URL cannot
+supply a command, host, window or payload.
 
 For a release check, opt in on a signed iPhone, attach to MonkeyMux and
 background the app. Trigger a real approval from another device. Verify the

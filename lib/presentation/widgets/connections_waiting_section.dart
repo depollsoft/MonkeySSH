@@ -52,7 +52,7 @@ class ConnectionsWaitingSection extends ConsumerStatefulWidget {
 
   @override
   ConsumerState<ConnectionsWaitingSection> createState() =>
-      _ConnectionsWaitingSectionState();
+      ConnectionsWaitingSectionState();
 }
 
 // Native forks are separate conversations even when they share a bridge.
@@ -108,13 +108,28 @@ class _Conversation {
   }
 }
 
-class _ConnectionsWaitingSectionState
+/// Reveals the queue when an external navigation selects Connections.
+class ConnectionsWaitingSectionState
     extends ConsumerState<ConnectionsWaitingSection> {
   EngagementTimer? _ageTicker;
   WaitingOnYouSnapshot _snapshot = WaitingOnYouSnapshot.empty;
   Object? _opening;
   final _conversations = <Object, _Conversation>{};
   int _lastOrdinal = 0;
+
+  /// A previous visit may have left the list scrolled past the requests.
+  /// Only a single attached decision can be opened without choosing a row.
+  void reveal({required bool openSingle}) {
+    if (!attentionSurfaceVisible(context)) return;
+    final position = Scrollable.of(context).position;
+    position.jumpTo(position.minScrollExtent);
+    if (!openSingle || _snapshot.unavailable.isNotEmpty) return;
+    if (_snapshot.items case [final WaitingOnYouItem item]
+        when item.request != null &&
+            ref.read(backgroundWorkCountsProvider).waiting == 1) {
+      unawaited(_open(item));
+    }
+  }
 
   void _navigate(String location, {Object? extra}) {
     if (widget.onOpen case final open?) {
