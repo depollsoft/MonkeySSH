@@ -3036,6 +3036,7 @@ final class MonkeyMuxAcpTransport
           monkeyMuxAcpOpenUrlCapability,
           monkeyMuxAcpSessionSetupCapability,
           monkeyMuxAcpHistoryPagesCapability,
+          monkeyMuxAcpEditPatchesCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
         ],
         'deviceLabel': _deviceLabel,

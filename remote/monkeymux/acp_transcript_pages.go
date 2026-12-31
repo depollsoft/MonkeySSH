@@ -450,6 +450,11 @@ func (b *acpBridge) historyOp(client *acpBridgeClient, data json.RawMessage) {
 		b.mu.Unlock()
 	case "page":
 		reply = b.historyPage(request)
+		if client.editPatches {
+			for index, frame := range reply.Frames {
+				reply.Frames[index] = b.edits.patched(frame)
+			}
+		}
 	default:
 		return
 	}
