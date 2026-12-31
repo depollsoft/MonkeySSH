@@ -11,7 +11,8 @@ import (
 )
 
 // Some agents send a tool's whole card again with every piece of its output,
-// tens of kilobytes at a time. A client that says so in its hello gets such a
+// tens of kilobytes at a time, and Codex sends a plan that way while it writes
+// it, which is a card here too. A client that says so in its hello gets such a
 // card as what changed since the last one of the same call. Its transport puts
 // the line together again (lib/domain/services/acp_card_deltas.dart), so the
 // layers above it see what every other client is sent.
@@ -39,7 +40,7 @@ const (
 	acpCardFirstLines = 4
 )
 
-// acpCardOf says which call an event is the card of.
+// acpCardOf says which call an event is the card of, or which plan.
 type acpCardOf struct {
 	kind string
 	acpCardCall
@@ -67,12 +68,16 @@ type acpCardLines [acpCardSlots]struct {
 // nil if the update is not a card, does not name its call, or is not of a size
 // worth comparing.
 func parseAcpCardOf(kind string, params, data json.RawMessage) *acpCardOf {
-	if kind != "tool_call" && kind != "tool_call_update" ||
+	if kind != "tool_call" && kind != "tool_call_update" && kind != "plan_update" ||
 		len(data) < acpCardMinBytes || len(data) > acpCardMaxBytes {
 		return nil
 	}
 	fields := acpFields(params)
-	call := parseAcpCardCall(fields, acpFields(fields["update"]))
+	update := acpFields(fields["update"])
+	if kind == "plan_update" {
+		update = map[string]json.RawMessage{"toolCallId": acpFields(update["plan"])["planId"]}
+	}
+	call := parseAcpCardCall(fields, update)
 	if call == nil {
 		return nil
 	}

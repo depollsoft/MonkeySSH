@@ -378,6 +378,38 @@ func TestAcpCardDeltasSendTheLinesThatChanged(t *testing.T) {
 	}
 }
 
+// Codex sends all of a plan again several times a second while it writes it.
+func TestAcpCardDeltasSendAPlanOnce(t *testing.T) {
+	t.Parallel()
+	client := &acpBridgeClient{cards: new(acpCardLines)}
+	app := &cardTestApp{T: t}
+	var plan strings.Builder
+	for step := range 60 {
+		fmt.Fprintf(&plan, "### %d. Change module %d\n\nMove what reads the file into a class of its own, so that both screens can use it, and add a test for a file that is gone.\n\n- `lib/src/module_%d.dart`\n- `test/module_%d_test.dart`\n\n", step, step*7, step, step)
+	}
+	text := plan.String()
+	whole, steps := 0, 0
+	for end := 0; end < len(text); steps++ {
+		end = min(end+60, len(text))
+		content, _ := json.Marshal(text[:end])
+		message := cardTestMessage(uint64(steps+1), historyTestUpdate("root", "plan_update",
+			fmt.Sprintf(`"plan":{"type":"markdown","planId":"item_1","content":%s}`, content)))
+		var sent bytes.Buffer
+		if err := client.writeFrame(&sent, message); err != nil {
+			t.Fatal(err)
+		}
+		want := cardTestLine(t, message)
+		if app.restore(sent.String()) != want {
+			t.Fatalf("step %d changed", steps)
+		}
+		whole += len(want)
+	}
+	// The steps up to acpCardMinBytes go whole.
+	if got := app.parts + app.whole; app.deltas < steps*3/4 || got > whole/6 {
+		t.Fatalf("sent %d bytes of %d, with %d changes in %d steps", got, whole, app.deltas, steps)
+	}
+}
+
 // What a tool prints is not looked for in what it printed before: otherwise the
 // size of a packet would tell whether the two are alike.
 func TestAcpCardDeltasDoNotCompareNewOutputWithOld(t *testing.T) {
@@ -753,6 +785,41 @@ func TestAcpCardDeltasKeepCallsApart(t *testing.T) {
 		}
 		if got != test.want {
 			t.Errorf("%s: the second card was sent %s, want %s", name, got, test.want)
+		}
+	}
+
+	plan := func(fields string) string {
+		return historyTestUpdate("root", "plan_update", fmt.Sprintf(`"plan":{%s"type":"markdown","content":%s}`, fields, text))
+	}
+	for name, test := range map[string]struct {
+		second, want string
+	}{
+		"one plan":           {plan(`"planId":"a",`), change},
+		"two plans":          {plan(`"planId":"b",`), whole},
+		"a plan without ID":  {plan(""), unmarked},
+		"an ID out of place": {strings.Replace(plan(""), `"plan":{`, `"planId":"a","toolCallId":"a","plan":{`, 1), unmarked},
+	} {
+		client := &acpBridgeClient{cards: new(acpCardLines)}
+		app := &cardTestApp{T: t}
+		var sent bytes.Buffer
+		for index, frame := range []string{plan(`"planId":"a",`), test.second} {
+			sent.Reset()
+			message := cardTestMessage(uint64(index+1), frame)
+			if err := client.writeFrame(&sent, message); err != nil {
+				t.Fatal(err)
+			}
+			if app.restore(sent.String()) != cardTestLine(t, message) {
+				t.Fatalf("%s: frame %d changed", name, index)
+			}
+		}
+		got := whole
+		if app.deltas > 0 {
+			got = change
+		} else if !strings.HasPrefix(sent.String(), `{"card":`) {
+			got = unmarked
+		}
+		if got != test.want {
+			t.Errorf("%s: the second frame was sent %s, want %s", name, got, test.want)
 		}
 	}
 

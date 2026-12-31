@@ -449,8 +449,8 @@ func TestOrchestratorInitSessionSendsUnattendedCapabilitiesAndFallsBackToV1(t *t
 		t.Fatal("unattended initialize must not advertise client terminal capability")
 	}
 	meta, _ := v1Caps["_meta"].(map[string]any)
-	if meta == nil || meta["subagent-transcript"] != true || meta["steering"] == nil {
-		t.Fatalf("unattended clientCapabilities._meta = %+v, want steering and subagent-transcript", meta)
+	if meta == nil || meta["subagent-transcript"] != true || meta["steering"] == nil || meta["x.ai/incrementalBashOutput"] != true {
+		t.Fatalf("unattended clientCapabilities._meta = %+v, want steering, subagent-transcript and incremental output", meta)
 	}
 }
 

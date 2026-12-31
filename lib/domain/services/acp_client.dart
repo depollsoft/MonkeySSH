@@ -22,6 +22,11 @@ const int acpUnsupportedProtocolVersionErrorCode = -32022;
 /// clients.
 const String kAcpBridgeSessionSetupMethod = 'monkeyssh/session/setup';
 
+/// `_meta` capability for Grok Build. Without it, every step of a command
+/// brings all of the output a second time, as a list of byte values that the
+/// app does not read.
+const String kGrokIncrementalOutputCapability = 'x.ai/incrementalBashOutput';
+
 /// A requested operation is not advertised by the initialized ACP agent.
 final class AcpUnsupportedCapabilityException implements Exception {
   /// Creates an unsupported-capability error.
@@ -262,6 +267,7 @@ final class AcpClient {
       'steering': <String, Object?>{'supported': true},
       'subagent-transcript': true,
       'terminal_output': true,
+      kGrokIncrementalOutputCapability: true,
       kA2uiExtensionId: <String, Object?>{},
       kMcpUiExtensionId: <String, Object?>{
         'mimeTypes': <String>[kMcpUiHtmlMimeType],

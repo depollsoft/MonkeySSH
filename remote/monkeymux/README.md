@@ -547,9 +547,10 @@ input requests are pending right now. Push notifications use them; see below.
 ### Tool cards that are sent again and again
 
 Some agents send a tool's whole card again with every step, for example with
-all of a command's output so far for every new line. A client that lists
-`card_deltas` in its hello gets the sequenced `tool_call` and
-`tool_call_update` frames of 2 to 128 KB with a mark as their first field:
+all of a command's output so far for every new line. Codex sends a plan that
+way while it writes it. A client that lists `card_deltas` in its hello gets the
+sequenced `tool_call`, `tool_call_update` and `plan_update` frames of 2 to
+128 KB with a mark as their first field:
 
 - `"card":{"slot":N,"sequence":S}` is a whole frame. The client keeps the frame
   as it is without the mark in slot `N`, one of eight, for as long as the
@@ -564,14 +565,14 @@ all of a command's output so far for every new line. A client that lists
 A client that cannot make the frame drops the connection and attaches again
 from the last sequence it has, without `card_deltas`.
 
-The bridge takes only one thing from the last card of the same call: whole lines
-of a text. It compares the first string value of a card with the first one of the
-last card, the second with the second and so on, whatever the names of their
-fields are. The lines it takes are those that are still there after more was added
-at the end or removed at the beginning, or those that kept their place. That goes
-for every text with several lines, a title or the tool's input too. Everything
-else goes as text each time, also what did not change: texts of one line, numbers
-and field names.
+The bridge takes only one thing from the last card of the same call or plan:
+whole lines of a text. It compares the first string value of a card with the
+first one of the last card, the second with the second and so on, whatever the
+names of their fields are. The lines it takes are those that are still there
+after more was added at the end or removed at the beginning, or those that kept
+their place. That goes for every text with several lines, a title or the tool's
+input too. Everything else goes as text each time, also what did not change:
+texts of one line, numbers and field names.
 
 That keeps the size of a frame from telling too much to somebody who watches the
 connection. It depends only on how many values a card has and how long they are,
