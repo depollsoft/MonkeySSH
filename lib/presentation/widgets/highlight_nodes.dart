@@ -56,13 +56,17 @@ bool _isSpace(int unit) => unit == 0x20 || unit == 0x09;
 
 bool _isLineEnd(int unit) => unit == 0x0a || unit == 0x0d;
 
-/// Letters, digits and `_`. Emoji are not words, so no part ends inside one.
+/// Letters, digits and `_`, in any script. The quotes and line ends of other
+/// scripts (up to U+00BF and from U+2000 to U+206F) are marks. Emoji are not
+/// words either, so that no part ends inside one.
 bool _isWord(int unit) =>
     unit >= 0x61 && unit <= 0x7a ||
     unit >= 0x41 && unit <= 0x5a ||
     unit >= 0x30 && unit <= 0x39 ||
     unit == 0x5f ||
-    unit >= 0x80 && (unit < 0xd800 || unit > 0xdfff);
+    unit >= 0xc0 && unit < 0x2000 ||
+    unit > 0x206f && unit < 0xd800 ||
+    unit > 0xdfff;
 
 /// Whether YAML would read on over the mark at [i] in search of the colon that
 /// ends a key, as in `a/b-c:d. e: 1`.

@@ -230,6 +230,17 @@ void registerPresentationWidgetsHighlightNodesTests() {
       expect(_classesOf('return', java, 'java'), 'keyword');
     });
 
+    test('sees the line ends that only JavaScript has', () {
+      for (final lineEnd in ['\u2028', '\u2029']) {
+        final code = '// ${_words(5000)}$lineEnd${_words(5000)}';
+
+        final nodes = parseHighlightNodes(code, language: 'javascript')!;
+
+        expect(_classes(nodes).first, 'comment');
+        expect(_classes(nodes).last, isEmpty);
+      }
+    });
+
     test('makes no YAML key out of the two ends of a long run', () {
       final code = '${'a:' * 2000}b${' ' * 60}\nc: 1\n';
 
