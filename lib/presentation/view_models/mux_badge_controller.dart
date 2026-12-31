@@ -58,6 +58,7 @@ class MuxBadgeController extends ChangeNotifier {
     required this.onWindowsChanged,
     required this.disconnect,
     MuxSessionEndHolds? sessionEndHolds,
+    this.searchable = false,
     this.isAppForeground = isAppInForeground,
     this.retryInitialDelay = const Duration(seconds: 2),
     this.retryMaxDelay = const Duration(seconds: 60),
@@ -69,6 +70,13 @@ class MuxBadgeController extends ChangeNotifier {
   final RemoteMultiplexerService Function(RemoteMuxBackend) serviceForBackend;
   final String? Function() extraFlags;
   final void Function(List<TmuxWindow>?) onWindowsChanged;
+
+  /// Searchable lists must not use the tmux service's fallback cache.
+  final bool searchable;
+
+  /// A failed search lookup needs a fresh list, even if cached events arrive.
+  bool get windowLookupFailed => _windowLookupFailed;
+  bool _windowLookupFailed = false;
 
   /// Disconnects a session whose workspace ended. The callback tells whether
   /// it still should, as the terminal can attach elsewhere meanwhile.
@@ -161,7 +169,7 @@ class MuxBadgeController extends ChangeNotifier {
             extraFlags: _flagsFor(muxBackend),
             windows: windows,
           );
-    if (isListed) _restored = _heardEnd = false;
+    if (isListed) _restored = _heardEnd = _windowLookupFailed = false;
     _change(() {
       this.windows = windows;
       this.serverId = serverId;
@@ -179,6 +187,7 @@ class MuxBadgeController extends ChangeNotifier {
     required String? serverId,
   }) =>
       !_restored &&
+      !windowLookupFailed &&
       identical(windows, this.windows) &&
       this.serverId == serverId &&
       this.sessionName == sessionName &&
@@ -199,7 +208,7 @@ class MuxBadgeController extends ChangeNotifier {
     _negativeMuxIdentity = null;
     windows = null;
     serverId = null;
-    _restored = _heardEnd = false;
+    _restored = _heardEnd = _windowLookupFailed = false;
     sessionName = null;
     queried = false;
     loadingWindows = false;
@@ -275,10 +284,9 @@ class MuxBadgeController extends ChangeNotifier {
     });
   }
 
-  /// Events make another query unnecessary, unless restored windows still wait
-  /// for the host to list them.
+  /// A restored list or failed search still needs a server answer.
   void _cancelRetryAfterEvent() {
-    if (_restored) return;
+    if (_restored || windowLookupFailed) return;
     _tmuxRetryTimer?.cancel();
     _tmuxRetryTimer = null;
   }
@@ -420,13 +428,13 @@ class MuxBadgeController extends ChangeNotifier {
     loadingWindows = true;
     final reloadGeneration = ++_windowReloadGeneration;
     final snapshots = _snapshotsDuringReload = <TmuxWindowSnapshotEvent>[];
-    final confirmsRestored = _restored;
+    final confirmsRestored = _restored || windowLookupFailed;
     try {
       final mux = serviceForBackend(muxBackend);
       final extraFlags = _flagsFor(muxBackend);
       // An older request or tmux's cache cannot confirm restored windows.
       final listed = await switch (mux) {
-        TmuxService() when confirmsRestored => mux.freshWindows(
+        TmuxService() when confirmsRestored || searchable => mux.freshWindows(
           session,
           sessionName,
           extraFlags: extraFlags,
@@ -494,6 +502,7 @@ class MuxBadgeController extends ChangeNotifier {
       _scheduleTmuxRetry();
       _change(() {
         queried = true;
+        _windowLookupFailed = searchable;
       });
     } finally {
       loadingWindows = false;
