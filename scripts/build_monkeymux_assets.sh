@@ -235,7 +235,7 @@ build_target() {
   if [[ "$goos" == windows ]]; then
     go="$go_root/bin/go"
     flags+=(-overlay="$TMP_DIR/overlay.json" -modcacherw)
-    target_env+=(GOTOOLCHAIN=local GOROOT="$go_root" GOMODCACHE="$TMP_DIR/modcache" GOPROXY="$go_files,$go_proxy")
+    target_env+=(GOTOOLCHAIN=local GOROOT="$go_root" GOMODCACHE="$TMP_DIR/modcache" GOPROXY="$go_files,$go_proxy" GONOPROXY=none)
   fi
   local raw_output="$TMP_DIR/$platform/monkeymux"
   mkdir -p "$(dirname "$raw_output")"
