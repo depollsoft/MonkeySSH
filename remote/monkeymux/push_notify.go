@@ -1156,12 +1156,26 @@ func (n *pushNotifier) recordPresence(
 		presence.viewed[target] = now
 		if turned {
 			presence.turned[target] = now
-		} else if at := view.selected[target.windowID]; at.After(presence.turned[target]) {
-			presence.turned[target] = at
 		}
 	}
 	viewing := foreground && clientID != "" && view.attached[clientID]
 	wasViewing := presence.foreground && n.presentLocked(presence, view, now)
+	// A device can visit a window and switch away between polls. Remember
+	// those selections before a lock or a native chat ends the terminal view.
+	if wasViewing && presence.chat.BridgeID == "" {
+		for id, at := range view.selected {
+			if at.Before(presence.since) || now.Sub(at) > pushDeferWindow {
+				continue
+			}
+			target := pushViewedTarget{windowID: id}
+			if at.After(presence.turned[target]) {
+				presence.turned[target] = at
+			}
+			if at.After(presence.viewed[target]) {
+				presence.viewed[target] = at
+			}
+		}
+	}
 	if viewing {
 		turned := !wasViewing || chat != presence.chat
 		if turned {

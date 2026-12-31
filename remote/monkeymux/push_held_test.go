@@ -352,6 +352,23 @@ func TestPushAfterLockIsForgottenOnceSomebodyLooks(t *testing.T) {
 			h.clock.Advance(time.Second)
 			h.lock(tablet)
 		}, ""},
+		{"another device visits and leaves between polls, then locks", func(h *pushHeldTest, tablet pushTestDevice) {
+			h.selectWindow("@2")
+			h.look(tablet)
+			h.clock.Advance(time.Second)
+			h.selectWindow("@1")
+			h.clock.Advance(time.Second)
+			h.selectWindow("@2")
+			h.lock(tablet)
+		}, ""},
+		{"another device visits between polls and opens a chat", func(h *pushHeldTest, tablet pushTestDevice) {
+			h.selectWindow("@2")
+			h.look(tablet)
+			h.clock.Advance(time.Second)
+			h.selectWindow("@1")
+			h.clock.Advance(time.Second)
+			h.presenceReport(h.t, tablet, tablet.id, pushControlRequest{Foreground: true, pushNativeChat: pushHeldOtherChat})
+		}, ""},
 		{"nobody, but an agent chooses the window", func(h *pushHeldTest, _ pushTestDevice) {
 			h.selectWindow("@2")
 			h.after(5 * time.Second)
