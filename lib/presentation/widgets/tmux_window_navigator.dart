@@ -40,6 +40,7 @@ import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/tmux_service.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../shortcuts/app_shortcuts.dart';
+import 'acp_connection_support.dart' show prewarmAcpRemoteExecutables;
 import 'acp_mux_window_status_badge.dart';
 import 'acp_native_badge.dart';
 import 'acp_session_presentation.dart';
@@ -823,6 +824,16 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
   );
   if (!context.mounted || !ref.context.mounted) return null;
   final installedToolsFuture = tmuxService.detectInstalledAgentTools(session);
+  if (remoteMuxBackend == RemoteMuxBackend.monkeyMux) {
+    // Look the agents up while the user chooses, so that a changed PATH is
+    // known by the time a native chat starts.
+    unawaited(
+      prewarmAcpRemoteExecutables(
+        session,
+        monkeyMux: ref.read(monkeyMuxServiceProvider),
+      ),
+    );
+  }
   if (logTelemetry) {
     unawaited(
       installedToolsFuture

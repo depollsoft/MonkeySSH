@@ -357,6 +357,63 @@ void registerDomainServicesAcpBridgeConnectorTests() {
       });
     }
 
+    test('asks the host once for each folder', () async {
+      final asked = <String>[];
+      MockSshSession connection(String home) {
+        final sftp = MockSftpClient();
+        final session = MockSshSession();
+        when(session.sftp).thenAnswer((_) async => sftp);
+        when(() => session.remoteIsWindows).thenReturn(false);
+        when(() => sftp.absolute(any())).thenAnswer((call) async {
+          final path = call.positionalArguments.single as String;
+          asked.add(path);
+          return switch (path) {
+            '.' => home,
+            '/work/link' => '/work/target',
+            _ => path,
+          };
+        });
+        return session;
+      }
+
+      var session = connection('/home/dev');
+      final connector = MonkeyMuxAcpBridgeConnector(
+        bridgeService: _unusedBridgeService(),
+        sessionResolver: (_) async => session,
+      );
+      Future<(String, List<String>)> resolve(String cwd) async {
+        asked.clear();
+        final path = await connector.resolveWorkingDirectory(1, cwd);
+        return (path, asked.toList());
+      }
+
+      Matcher finds(String path, List<String> asked) =>
+          isA<(String, List<String>)>()
+              .having((result) => result.$1, 'path', path)
+              .having((result) => result.$2, 'asked', asked);
+
+      // Every launch resolves links again: they can change at any time.
+      expect(
+        await resolve('/work/link'),
+        finds('/work/target', ['/work/link']),
+      );
+      expect(
+        await resolve('/work/link'),
+        finds('/work/target', ['/work/link']),
+      );
+      expect(await resolve('~'), finds('/home/dev', ['.']));
+      expect(await resolve('~'), finds('/home/dev', []));
+      expect(await resolve('~/app'), finds('/home/dev/app', ['/home/dev/app']));
+      expect(await resolve('app'), finds('/home/dev/app', ['/home/dev/app']));
+
+      // Another connection of the host can belong to another user.
+      session = connection('/home/ops');
+      expect(
+        await resolve('~/app'),
+        finds('/home/ops/app', ['.', '/home/ops/app']),
+      );
+    });
+
     test(
       'trusts a stored absolute cwd on reconnect without opening SFTP',
       () async {

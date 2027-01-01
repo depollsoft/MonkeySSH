@@ -3,6 +3,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +13,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
@@ -1154,6 +1157,264 @@ void registerAcpConnectionSupportTests() {
       expect(executedCommands.single, contains('npx'));
     });
 
+    group('starting an agent found earlier', () {
+      late DateTime now;
+      late _LoginShellHost host;
+
+      setUp(() {
+        now = DateTime(2026);
+        host = _LoginShellHost();
+      });
+
+      Future<T> later<T>(Future<T> Function() body, {int seconds = 0}) {
+        now = now.add(Duration(seconds: seconds));
+        return withClock(Clock(() => now), body);
+      }
+
+      Future<Map<String, String>> launch({int seconds = 31}) => later(
+        () => loadAcpRemoteExecutables(
+          host.session,
+          launching: acpClaudeAgentProvider,
+        ),
+        seconds: seconds,
+      );
+
+      /// The first lookup, which nothing can spare.
+      Future<void> lookUp() async {
+        final first = launch(seconds: 0);
+        await pumpEventQueue();
+        host.answer({
+          'claude-agent-acp': '/a/claude-agent-acp',
+          'agent': '/a/agent',
+        });
+        expect(
+          await first,
+          containsPair('claude-agent-acp', '/a/claude-agent-acp'),
+        );
+        expect(host.stats, isEmpty);
+      }
+
+      test('does not wait for the login shell again', () async {
+        await lookUp();
+        // Within half a minute the lookup counts as it is.
+        await launch(seconds: 10);
+        expect(host.stats, isEmpty);
+        expect(host.shells, 1);
+
+        // The shell of this lookup never ends.
+        final found = await launch();
+        expect(found, containsPair('claude-agent-acp', '/a/claude-agent-acp'));
+        expect(host.stats, ['/a/claude-agent-acp']);
+        expect(host.shells, 2);
+
+        // A second chat shares the running lookup.
+        expect(
+          await launch(),
+          containsPair('claude-agent-acp', '/a/claude-agent-acp'),
+        );
+        expect(host.shells, 2);
+      });
+
+      for (final (change, apply) in <(String, void Function(_LoginShellHost))>[
+        ('is gone', (host) => host.files.remove('/a/claude-agent-acp')),
+        ('cannot run', (host) => host.files['/a/claude-agent-acp'] = 0x81a4),
+        (
+          'may be off limits to this user',
+          (host) => host.files['/a/claude-agent-acp'] = 0x81a1,
+        ),
+        (
+          'is a folder now',
+          (host) => host.files['/a/claude-agent-acp'] = 0x41ed,
+        ),
+        ('cannot be checked', (host) => host.sftpFails = true),
+      ]) {
+        test('looks again when it $change', () async {
+          await lookUp();
+          apply(host);
+          var done = false;
+          final found = launch().whenComplete(() => done = true);
+          await pumpEventQueue();
+          expect(done, isFalse);
+          host.answer({'claude-agent-acp': '/b/claude-agent-acp'});
+          expect(
+            await found,
+            containsPair('claude-agent-acp', '/b/claude-agent-acp'),
+          );
+        });
+      }
+
+      test('looks again when a program it needs is gone', () async {
+        Future<Map<String, String>> launchMuse(int seconds) => later(
+          () => loadAcpRemoteExecutables(
+            host.session,
+            launching: acpMuseCodeProvider,
+          ),
+          seconds: seconds,
+        );
+        final first = launchMuse(0);
+        await pumpEventQueue();
+        host.answer({'muse': '/a/muse', 'muse-code-acp': '/a/muse-code-acp'});
+        await first;
+        // The adapter is still there, but not the agent it runs.
+        final found = launchMuse(31);
+        await pumpEventQueue();
+        expect(host.stats, unorderedEquals(['/a/muse', '/a/muse-code-acp']));
+        host.answer({'muse-code-acp': '/a/muse-code-acp'});
+        expect(await found, {'muse-code-acp': '/a/muse-code-acp'});
+      });
+
+      testWidgets('asks to install an agent removed since', (tester) async {
+        final launches = <AcpLaunchCommand?>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () async => launches.add(
+                    (await resolveAcpRemoteProviderLaunch(
+                      context: context,
+                      session: host.session,
+                      provider: acpMuseCodeProvider,
+                      canUseTerminalCli: true,
+                      requireAgentManagementAccess: () async => true,
+                    ))?.override,
+                  ),
+                  child: const Text('Launch'),
+                ),
+              ),
+            ),
+          ),
+        );
+        host.files['/a/muse'] = 0x81ed;
+        await tester.tap(find.text('Launch'));
+        await tester.pump();
+        host.answer({'muse': '/a/muse', 'muse-code-acp': '/a/muse-code-acp'});
+        await tester.pumpAndSettle();
+        expect(launches.single!.argv, ['/a/muse-code-acp']);
+
+        await tester.pump(const Duration(seconds: 31));
+        await tester.tap(find.text('Launch'));
+        await tester.pumpAndSettle();
+        // This lookup is still running.
+        expect(host.shells, 2);
+        expect(launches, hasLength(2));
+        expect(launches.last!.argv, ['/a/muse-code-acp']);
+
+        host.files.remove('/a/muse');
+        await tester.tap(find.text('Launch'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+        host.answer({'muse-code-acp': '/a/muse-code-acp'});
+        await tester.pumpAndSettle();
+        expect(find.text('Muse Code unavailable'), findsOneWidget);
+        expect(find.textContaining('Install muse'), findsOneWidget);
+        await tester.tap(find.text('OK'));
+        await tester.pumpAndSettle();
+        expect(launches, hasLength(3));
+        expect(launches.last, isNull);
+      });
+
+      test('learns of a changed PATH in the background', () async {
+        await lookUp();
+        host.files['/b/claude-agent-acp'] = 0x81ed;
+        expect(
+          await launch(),
+          containsPair('claude-agent-acp', '/a/claude-agent-acp'),
+        );
+        host.answer({'claude-agent-acp': '/b/claude-agent-acp'});
+        await pumpEventQueue();
+        expect(
+          await launch(seconds: 1),
+          containsPair('claude-agent-acp', '/b/claude-agent-acp'),
+        );
+      });
+
+      test('takes the lookup when that ends before the check', () async {
+        await lookUp();
+        host.statGate = Completer<void>();
+        final found = launch();
+        await pumpEventQueue();
+        host.answer({'claude-agent-acp': '/b/claude-agent-acp'});
+        expect(
+          await found,
+          containsPair('claude-agent-acp', '/b/claude-agent-acp'),
+        );
+      });
+
+      test('keeps what it knows when a later lookup breaks off', () async {
+        await lookUp();
+        await launch();
+        host.answer({'npm': '/a/npm'}, complete: false);
+        await pumpEventQueue();
+        expect(
+          await launch(seconds: 1),
+          containsPair('claude-agent-acp', '/a/claude-agent-acp'),
+        );
+      });
+
+      test('looks again after an install or update', () async {
+        await lookUp();
+        invalidateAcpRemoteExecutables(host.session);
+        final found = launch();
+        await pumpEventQueue();
+        expect(host.stats, isEmpty);
+        host.answer({'claude-agent-acp': '/b/claude-agent-acp'});
+        expect(
+          await found,
+          containsPair('claude-agent-acp', '/b/claude-agent-acp'),
+        );
+      });
+
+      test('looks again for an agent it had not found', () async {
+        await lookUp();
+        final found = later(
+          () => loadAcpRemoteExecutables(
+            host.session,
+            launching: acpCodexProvider,
+          ),
+          seconds: 31,
+        );
+        await pumpEventQueue();
+        expect(host.stats, isEmpty);
+        host.answer({'codex': '/a/codex', 'codex-acp': '/a/codex-acp'});
+        expect(await found, containsPair('codex-acp', '/a/codex-acp'));
+      });
+
+      test('never uses what another connection found', () async {
+        await lookUp();
+        final other = _LoginShellHost(connectionId: 99);
+        final found = later(
+          () => loadAcpRemoteExecutables(
+            other.session,
+            launching: acpClaudeAgentProvider,
+          ),
+          seconds: 31,
+        );
+        await pumpEventQueue();
+        expect(other.stats, isEmpty);
+        other.answer({'claude-agent-acp': '/c/claude-agent-acp'});
+        expect(
+          await found,
+          containsPair('claude-agent-acp', '/c/claude-agent-acp'),
+        );
+      });
+
+      test('checks Windows programs without execute bits', () async {
+        host = _LoginShellHost(windows: true);
+        final first = launch(seconds: 0);
+        await pumpEventQueue();
+        host.answer({'claude-agent-acp': 'C:/npm/claude-agent-acp.cmd'});
+        await first;
+        // Windows need not report POSIX execute bits.
+        host.files['C:/npm/claude-agent-acp.cmd'] = 0x8000;
+        expect(
+          await launch(),
+          containsPair('claude-agent-acp', 'C:/npm/claude-agent-acp.cmd'),
+        );
+        expect(host.stats, ['C:/npm/claude-agent-acp.cmd']);
+      });
+    });
+
     test('handoff agent IDs come from the shared agent catalog', () {
       for (final provider in acpBuiltinProviders) {
         expect(
@@ -1653,4 +1914,80 @@ void registerAcpConnectionSupportTests() {
       );
     });
   });
+}
+
+/// A host whose executable lookups end when a test answers them.
+class _LoginShellHost {
+  _LoginShellHost({int connectionId = 98, bool windows = false}) {
+    when(() => _client.remoteVersion).thenReturn(
+      windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.6',
+    );
+    when(() => _client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async {
+          shells++;
+          _output = StreamController<Uint8List>();
+          final (stream, done) = (_output.stream, _output.done);
+          final channel = MockSSHSession();
+          when(() => channel.stdout).thenAnswer((_) => stream);
+          when(() => channel.stderr)
+              .thenAnswer((_) => const Stream<Uint8List>.empty());
+          when(() => channel.done).thenAnswer((_) => done);
+          when(() => channel.exitCode).thenReturn(0);
+          when(channel.close).thenReturn(null);
+          return channel;
+        });
+    when(_client.sftp).thenAnswer((_) async => _sftp);
+    when(() => _sftp.stat(any())).thenAnswer((call) async {
+      final path = call.positionalArguments.single as String;
+      stats.add(path);
+      await statGate?.future;
+      final mode = files[path];
+      if (sftpFails || mode == null) {
+        return Future.error(
+          SftpStatusError(SftpStatusCode.noSuchFile, 'No such file'),
+        );
+      }
+      return SftpFileAttrs(mode: SftpFileMode.value(mode));
+    });
+    session = SshSession(
+      connectionId: connectionId,
+      hostId: 3,
+      client: _client,
+      config: const SshConnectionConfig(
+        hostname: 'example.test',
+        port: 22,
+        username: 'dev',
+      ),
+    );
+  }
+
+  final _client = MockSshClient();
+  final _sftp = MockSftpClient();
+  late final SshSession session;
+  late StreamController<Uint8List> _output;
+
+  /// Modes by path: regular files anyone can run, unless a test says so.
+  final files = <String, int>{
+    '/a/claude-agent-acp': 0x81ed,
+    '/a/muse-code-acp': 0x81ed,
+  };
+  final stats = <String>[];
+  Completer<void>? statGate;
+  bool sftpFails = false;
+  int shells = 0;
+
+  /// Ends the running lookup with [found].
+  void answer(Map<String, String> found, {bool complete = true}) {
+    _output.add(
+      utf8.encode(
+        [
+          for (final MapEntry(:key, :value) in found.entries)
+            '$key\u001f$value',
+          if (complete) acpExecutableProbeCompleteMarker,
+          '',
+        ].join('\n'),
+      ),
+    );
+    unawaited(_output.close());
+  }
 }

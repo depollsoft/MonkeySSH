@@ -522,6 +522,9 @@ final class MonkeyMuxAcpBridgeConnector
   final Future<HostAgentFeatures> Function(int hostId)? _agentFeaturesReader;
   final HostOrchestratorPolicyCoordinator? _orchestratorPolicyCoordinator;
 
+  // The folder SFTP starts in, which does not move while a connection lasts.
+  final _homeDirectories = Expando<String>();
+
   /// Default per-request timeout applied to the ACP JSON-RPC connection.
   final Duration defaultRequestTimeout;
 
@@ -889,16 +892,26 @@ final class MonkeyMuxAcpBridgeConnector
     }
     final session = await _sessionResolver(hostId);
     final sftp = await session.sftp();
-    final homeDirectory = normalizeSftpAbsolutePath(await sftp.absolute('.'));
-    final candidate = resolveRequestedSftpPath(
-      cwd,
-      workingDirectory: homeDirectory,
-      homeDirectory: homeDirectory,
-    );
+    // An absolute path resolves without the home folder.
+    var candidate = resolveRequestedSftpPath(cwd);
+    String? homeDirectory;
+    if (candidate == null) {
+      homeDirectory = _homeDirectories[session] ??= normalizeSftpAbsolutePath(
+        await sftp.absolute('.'),
+      );
+      candidate = resolveRequestedSftpPath(
+        cwd,
+        workingDirectory: homeDirectory,
+        homeDirectory: homeDirectory,
+      );
+    }
     if (candidate == null) {
       throw const AcpWorkingDirectoryException();
     }
-    final canonical = normalizeSftpAbsolutePath(await sftp.absolute(candidate));
+    // The host already answered for the home folder with its real path.
+    final canonical = candidate == homeDirectory
+        ? homeDirectory
+        : normalizeSftpAbsolutePath(await sftp.absolute(candidate));
     if (canonical == null) {
       throw const AcpWorkingDirectoryException();
     }

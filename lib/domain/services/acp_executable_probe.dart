@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
 import 'package:collection/collection.dart';
 
 import '../models/acp_provider.dart';
@@ -7,6 +9,7 @@ import '../models/command_names.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_service.dart';
+import 'remote_file_service.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'windows_remote_powershell.dart';
@@ -16,6 +19,7 @@ const acpSupportCheckTimeout = Duration(seconds: 30);
 final _acpSupportedExecutables = Expando<Set<String>>('acp-supported');
 
 const _acpExecutableProbeCacheTtl = Duration(seconds: 30);
+const _acpInstalledFilesTimeout = Duration(seconds: 5);
 final _acpExecutableProbeCaches = Expando<_AcpExecutableProbeCache>(
   'acp-executable-probe',
 );
@@ -25,6 +29,13 @@ class _AcpExecutableProbeCache {
   bool completed = false;
   DateTime? loadedAt;
   Future<AcpExecutableProbeResult>? pending;
+
+  /// What the last lookup that ran to completion found, however old it is.
+  Map<String, String>? known;
+
+  bool get isFresh =>
+      value != null &&
+      clock.now().difference(loadedAt!) < _acpExecutableProbeCacheTtl;
 }
 
 Set<String> _allBuiltinAcpExecutableNames() => <String>{
@@ -51,16 +62,13 @@ Future<AcpExecutableProbeResult> loadAcpRemoteExecutableProbeResult(
 }) async {
   final cache = _acpExecutableProbeCaches[session] ??=
       _AcpExecutableProbeCache();
-  final now = DateTime.now();
-  if (cache.value case final value?
-      when cache.loadedAt != null &&
-          now.difference(cache.loadedAt!) < _acpExecutableProbeCacheTtl) {
+  if (cache.value case final value? when cache.isFresh) {
     DiagnosticsLogService.instance.debug(
       'acp.launch',
       'executable_probe_cache_hit',
       fields: {
         'connectionId': session.connectionId,
-        'ageMs': now.difference(cache.loadedAt!).inMilliseconds,
+        'ageMs': clock.now().difference(cache.loadedAt!).inMilliseconds,
       },
     );
     return value;
@@ -103,7 +111,8 @@ Future<AcpExecutableProbeResult> loadAcpRemoteExecutableProbeResult(
     final value = await future;
     cache
       ..value = value
-      ..loadedAt = DateTime.now();
+      ..loadedAt = clock.now();
+    if (cache.completed) cache.known = value.paths;
     DiagnosticsLogService.instance.debug(
       'acp.launch',
       'executable_probe_complete',
@@ -120,13 +129,97 @@ Future<AcpExecutableProbeResult> loadAcpRemoteExecutableProbeResult(
 }
 
 /// Finds installed ACP commands and shares concurrent lookups for this connection.
+///
+/// A lookup runs the user's login shell, which can take seconds. To start
+/// [launching], the last complete lookup of this connection is enough once the
+/// host confirms that the provider's programs are still in place. A new lookup
+/// then runs in the background for the next launch, and it is the one that
+/// counts if it ends first or a program is gone.
 Future<Map<String, String>> loadAcpRemoteExecutables(
   SshSession session, {
   MonkeyMuxService? monkeyMux,
-}) async => (await loadAcpRemoteExecutableProbeResult(
-  session,
-  monkeyMux: monkeyMux,
-)).paths;
+  AcpBuiltinProvider? launching,
+}) {
+  final cache = _acpExecutableProbeCaches[session];
+  final known = cache?.known;
+  final programs =
+      launching == null || known == null || (cache!.isFresh && cache.completed)
+      ? null
+      : _acpProviderPrograms(launching, known);
+  final lookup = loadAcpRemoteExecutableProbeResult(
+    session,
+    monkeyMux: monkeyMux,
+  ).then((result) => result.paths);
+  if (programs == null) return lookup;
+
+  final found = Completer<Map<String, String>>();
+  unawaited(
+    lookup.then((paths) {
+      if (cache!.completed && !found.isCompleted) found.complete(paths);
+    }, onError: (Object _) {}),
+  );
+  unawaited(
+    _areProgramsInstalled(session, programs).then((installed) {
+      if (found.isCompleted) return;
+      DiagnosticsLogService.instance.debug(
+        'acp.launch',
+        'executable_probe_known_paths',
+        fields: {'connectionId': session.connectionId, 'installed': installed},
+      );
+      found.complete(installed ? known : lookup);
+    }),
+  );
+  return found.future;
+}
+
+/// Every program [found] has for starting [provider], or `null` when it lacks
+/// one that a launch needs.
+Set<String>? _acpProviderPrograms(
+  AcpBuiltinProvider provider,
+  Map<String, String> found,
+) {
+  final probe = provider.executableProbe;
+  final candidates = [
+    for (final name in probe.candidateExecutableNames) ?found[name],
+  ];
+  if (candidates.isEmpty ||
+      !probe.requiredExecutableNames.every(found.containsKey)) {
+    return null;
+  }
+  return {
+    ...candidates,
+    for (final name in probe.requiredExecutableNames) found[name]!,
+  };
+}
+
+/// Whether [paths] are all still programs on the host. Any doubt is a no.
+Future<bool> _areProgramsInstalled(
+  SshSession session,
+  Set<String> paths,
+) async {
+  final windows = session.remoteIsWindows;
+  try {
+    return await () async {
+      final sftp = await session.sftp();
+      final files = await Future.wait([
+        for (final path in paths)
+          sftp.stat(windows ? normalizeSftpAbsolutePath(path)! : path),
+      ]);
+      return files.every((file) {
+        final mode = file.mode;
+        return file.isFile &&
+            (windows ||
+                (mode != null &&
+                    // Whose permissions apply to this user is not known.
+                    mode.userExecute &&
+                    mode.groupExecute &&
+                    mode.otherExecute));
+      });
+    }().timeout(_acpInstalledFilesTimeout);
+  } on Object {
+    return false;
+  }
+}
 
 /// Forgets the cached lookup for [session], so the next one sees a command
 /// installed since.
@@ -336,8 +429,8 @@ final class AcpProviderSupportUnavailable implements Exception {
   }
 }
 
-/// Finds the first installed executable for [provider] that satisfies its
-/// fail-closed [AcpBuiltinProvider.supportCheck] (if any).
+/// Finds the first installed executable for starting [provider] that satisfies
+/// its fail-closed [AcpBuiltinProvider.supportCheck] (if any).
 Future<String> resolveBuiltinAcpExecutable(
   SshSession session,
   AcpBuiltinProvider provider, {
@@ -349,7 +442,11 @@ Future<String> resolveBuiltinAcpExecutable(
     found = preloadedExecutables;
   } else {
     try {
-      found = await loadAcpRemoteExecutables(session, monkeyMux: monkeyMux);
+      found = await loadAcpRemoteExecutables(
+        session,
+        monkeyMux: monkeyMux,
+        launching: provider,
+      );
     } on Object {
       throw AcpProviderSupportUnavailable(
         provider: provider,

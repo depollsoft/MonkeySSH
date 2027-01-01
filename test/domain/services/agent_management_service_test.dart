@@ -14,16 +14,20 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/agent_usage_rings.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
+import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/agent_runtime_cache.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/agent_usage_posix_command.dart';
+import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart'
+    show acpExecutableProbeCompleteMarker;
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
@@ -5837,6 +5841,40 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
           script,
           contains(r'$__flMetaRs = if ($__flCustomNpmReg) { 4 } else { 12 };'),
         );
+      },
+    );
+
+    test(
+      'invalidateResolvedPath forgets where native chat agents were',
+      () async {
+        final client = MockSshClient();
+        final discovery = _MockDiscovery();
+        final session = _remoteSession(client, connectionId: 925);
+        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
+        when(() => discovery.invalidateSession(session)).thenReturn(null);
+        var folder = '/old/bin';
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
+          (_) async => _execOutput(
+            'claude-agent-acp\u001f$folder/claude-agent-acp\n'
+            '$acpExecutableProbeCompleteMarker\n',
+          ),
+        );
+        Future<Map<String, String>> launch() => loadAcpRemoteExecutables(
+          session,
+          launching: acpClaudeAgentProvider,
+        );
+
+        expect(await launch(), {
+          'claude-agent-acp': '/old/bin/claude-agent-acp',
+        });
+        folder = '/new/bin';
+        expect(await launch(), {
+          'claude-agent-acp': '/old/bin/claude-agent-acp',
+        });
+        _unlockedManagementService(discovery).invalidateResolvedPath(session);
+        expect(await launch(), {
+          'claude-agent-acp': '/new/bin/claude-agent-acp',
+        });
       },
     );
 

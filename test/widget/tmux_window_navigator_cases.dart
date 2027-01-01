@@ -41,6 +41,8 @@ import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart'
+    show acpExecutableProbeCompleteMarker;
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
@@ -4995,6 +4997,79 @@ void registerTmuxWindowNavigatorTests() {
             startInYoloMode: true,
           ),
         );
+      });
+
+      testWidgets('looks agents up while the new window picker is open', (
+        tester,
+      ) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        for (final (backend, lookups) in [
+          (RemoteMuxBackend.monkeyMux, 1),
+          (RemoteMuxBackend.tmux, 0),
+        ]) {
+          final client = MockSshClient();
+          final commands = <String>[];
+          when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((call) async {
+                commands.add(call.positionalArguments.single as String);
+                throw StateError('No channel');
+              });
+          final session = SshSession(
+            connectionId: backend == RemoteMuxBackend.tmux ? 303 : 304,
+            hostId: 1,
+            client: client,
+            config: const SshConnectionConfig(
+              hostname: 'example.com',
+              port: 22,
+              username: 'demo',
+            ),
+          );
+          final tmux = _MockTmuxService();
+          when(() => tmux.detectInstalledAgentTools(session))
+              .thenAnswer((_) async => const {});
+          await tester.pumpWidget(
+            ProviderScope(
+              key: ValueKey(backend),
+              overrides: [
+                hostAgentFeaturesReaderProvider.overrideWithValue(
+                  (_) async => const HostAgentFeatures(),
+                ),
+                databaseProvider.overrideWithValue(db),
+                tmuxServiceProvider.overrideWithValue(tmux),
+              ],
+              child: MaterialApp(
+                home: Scaffold(
+                  body: Consumer(
+                    builder: (context, ref, _) => TextButton(
+                      onPressed: () => pickTmuxNewWindowAction(
+                        context: context,
+                        ref: ref,
+                        session: session,
+                        remoteMuxBackend: backend,
+                        isProUser: true,
+                        startClisInYoloMode: false,
+                        agentWindowModePreference:
+                            AgentWindowModePreference.preferNative,
+                      ),
+                      child: const Text('Pick'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('Pick'));
+          await tester.pumpAndSettle();
+          expect(find.text('Empty terminal'), findsOneWidget);
+          expect(
+            commands.where(
+              (command) => command.contains(acpExecutableProbeCompleteMarker),
+            ),
+            hasLength(lookups),
+          );
+        }
       });
 
       testWidgets(
