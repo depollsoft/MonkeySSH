@@ -70,6 +70,7 @@ Host _host() => Host(
   agentHandoff: false,
   agentOrchestrator: false,
   connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 void main() {

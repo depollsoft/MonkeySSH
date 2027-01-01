@@ -396,7 +396,7 @@ func isHandoffPermissionModeSpec(spec handoffSelectSpec) bool {
 	return choicesCarryPermissions(spec.options)
 }
 
-func inferHandoffPermissionPolicyFromOption(opt handoffConfigOption) string {
+func inferHandoffPermissionPolicyFromOption(providerID string, opt handoffConfigOption) string {
 	switch opt.kind {
 	case "boolean":
 		if !isHandoffPermissionConfigOption(opt) || !opt.hasBool {
@@ -426,36 +426,42 @@ func inferHandoffPermissionPolicyFromOption(opt handoffConfigOption) string {
 		if !dedicated && !isHandoffPermissionModeOption(opt) {
 			return ""
 		}
-		hasExplicitYolo := choicesHaveExplicitYolo(opt.options, dedicated)
-		currentName := ""
-		for _, c := range opt.options {
-			if c.id == opt.currentStr {
-				currentName = c.name
-				break
-			}
-		}
-		return classifyHandoffPermissionChoice(opt.currentStr, currentName, dedicated, hasExplicitYolo)
+		return inferHandoffPermissionChoice(providerID, opt.currentStr, opt.options, dedicated)
 	default:
 		return ""
 	}
 }
 
-func inferHandoffPermissionPolicyFromModeSpec(spec handoffSelectSpec) string {
+func inferHandoffPermissionPolicyFromModeSpec(providerID string, spec handoffSelectSpec) string {
 	if !isHandoffPermissionModeSpec(spec) {
 		return ""
 	}
-	hasExplicitYolo := choicesHaveExplicitYolo(spec.options, false)
-	currentName := ""
-	for _, c := range spec.options {
-		if c.id == spec.current {
-			currentName = c.name
-			break
-		}
-	}
-	return classifyHandoffPermissionChoice(spec.current, currentName, false, hasExplicitYolo)
+	return inferHandoffPermissionChoice(providerID, spec.current, spec.options, false)
 }
 
-func classifyHandoffPermissionOptionValue(opt handoffConfigOption, value any) string {
+func inferHandoffPermissionChoice(providerID, current string, choices []handoffModelOption, dedicated bool) string {
+	currentName := ""
+	for _, c := range choices {
+		// Antigravity offers Auto alongside Accept edits, without a YOLO
+		// choice. The agent itself decides which commands are safe.
+		if !dedicated && isAntigravityAuto(providerID, current) && c.id == "accept-edits" {
+			return acpPermissionPolicyAutoAcceptEdits
+		}
+		if c.id == current {
+			currentName = c.name
+		}
+	}
+	return classifyHandoffPermissionChoice(current, currentName, dedicated, choicesHaveExplicitYolo(choices, dedicated))
+}
+
+// A mode selected by a child is tracked at the minimum parent tier
+// that permits it. This high-water mark can stop the child on a later
+// downgrade. It never grants permissions to the child or to local edits.
+func isAntigravityAuto(providerID, mode string) bool {
+	return providerID == "builtin:antigravity-acp" && mode == "auto"
+}
+
+func classifyHandoffPermissionOptionValue(providerID string, opt handoffConfigOption, value any) string {
 	switch opt.kind {
 	case "boolean":
 		if !isHandoffPermissionConfigOption(opt) {
@@ -468,11 +474,14 @@ func classifyHandoffPermissionOptionValue(opt handoffConfigOption, value any) st
 		temp := opt
 		temp.currentBool = bVal
 		temp.hasBool = true
-		return inferHandoffPermissionPolicyFromOption(temp)
+		return inferHandoffPermissionPolicyFromOption(providerID, temp)
 	case "select":
 		sVal, ok := value.(string)
 		if !ok {
 			return ""
+		}
+		if isHandoffModeSelectOption(opt) && isAntigravityAuto(providerID, sVal) {
+			return acpPermissionPolicyYolo
 		}
 		dedicated := isHandoffPermissionConfigOption(opt)
 		if !dedicated && !isHandoffPermissionModeOption(opt) {
@@ -480,19 +489,22 @@ func classifyHandoffPermissionOptionValue(opt handoffConfigOption, value any) st
 		}
 		temp := opt
 		temp.currentStr = sVal
-		return inferHandoffPermissionPolicyFromOption(temp)
+		return inferHandoffPermissionPolicyFromOption(providerID, temp)
 	default:
 		return ""
 	}
 }
 
-func classifyHandoffPermissionModeValue(spec handoffSelectSpec, value string) string {
+func classifyHandoffPermissionModeValue(providerID string, spec handoffSelectSpec, value string) string {
+	if isAntigravityAuto(providerID, value) {
+		return acpPermissionPolicyYolo
+	}
 	if !isHandoffPermissionModeSpec(spec) {
 		return ""
 	}
 	temp := spec
 	temp.current = value
-	return inferHandoffPermissionPolicyFromModeSpec(temp)
+	return inferHandoffPermissionPolicyFromModeSpec(providerID, temp)
 }
 
 func pickHandoffPermissionChoice(
@@ -691,8 +703,23 @@ func selectHandoffPermissionModeValue(spec handoffSelectSpec, targetPolicy strin
 	return pickHandoffPermissionChoice(spec.options, spec.current, false, targetPolicy)
 }
 
-func handoffModeValueExceedsPolicy(spec handoffSelectSpec, targetID string, allowedPolicy string) bool {
+// Auto can authorize commands inside Antigravity. Its local edit policy
+// describes what MonkeyMux may approve, not what a child may select.
+func antigravityAutoExceedsPolicy(providerID, mode, allowedPolicy string) bool {
+	return isAntigravityAuto(providerID, mode) &&
+		allowedPolicy != "" && allowedPolicy != acpPermissionPolicyYolo
+}
+
+func antigravityOptionExceedsPolicy(providerID string, opt handoffConfigOption, value any, allowedPolicy string) bool {
+	mode, ok := value.(string)
+	return ok && isHandoffModeSelectOption(opt) && antigravityAutoExceedsPolicy(providerID, mode, allowedPolicy)
+}
+
+func handoffModeValueExceedsPolicy(providerID string, spec handoffSelectSpec, targetID string, allowedPolicy string) bool {
 	allowedPolicy = normalizeAcpPermissionPolicy(allowedPolicy)
+	if antigravityAutoExceedsPolicy(providerID, targetID, allowedPolicy) {
+		return true
+	}
 	if allowedPolicy == "" {
 		return false
 	}
@@ -704,7 +731,7 @@ func handoffModeValueExceedsPolicy(spec handoffSelectSpec, targetID string, allo
 			return true
 		}
 		if isHandoffPermissionModeSpec(spec) {
-			requested := classifyHandoffPermissionModeValue(spec, targetID)
+			requested := classifyHandoffPermissionModeValue(providerID, spec, targetID)
 			return requested != acpPermissionPolicyAsk || acpPermissionPolicyRank(requested) > acpPermissionPolicyRank(acpPermissionPolicyAsk)
 		}
 		if len(spec.options) == 0 {
@@ -717,15 +744,18 @@ func handoffModeValueExceedsPolicy(spec handoffSelectSpec, targetID string, allo
 		}
 		return false
 	}
-	requestedPolicy := classifyHandoffPermissionModeValue(spec, targetID)
+	requestedPolicy := classifyHandoffPermissionModeValue(providerID, spec, targetID)
 	if requestedPolicy == "" && len(spec.options) == 0 {
 		requestedPolicy = classifyHandoffPermissionChoice(targetID, "", false, true)
 	}
 	return acpPermissionPolicyRank(requestedPolicy) > acpPermissionPolicyRank(allowedPolicy)
 }
 
-func handoffConfigOptionValueExceedsPolicy(opt handoffConfigOption, value any, allowedPolicy string) bool {
+func handoffConfigOptionValueExceedsPolicy(providerID string, opt handoffConfigOption, value any, allowedPolicy string) bool {
 	allowedPolicy = normalizeAcpPermissionPolicy(allowedPolicy)
+	if antigravityOptionExceedsPolicy(providerID, opt, value, allowedPolicy) {
+		return true
+	}
 	if allowedPolicy == "" {
 		return false
 	}
@@ -761,7 +791,7 @@ func handoffConfigOptionValueExceedsPolicy(opt handoffConfigOption, value any, a
 						return true
 					}
 				}
-				requested := classifyHandoffPermissionOptionValue(opt, sVal)
+				requested := classifyHandoffPermissionOptionValue(providerID, opt, sVal)
 				return acpPermissionPolicyRank(requested) > acpPermissionPolicyRank(acpPermissionPolicyAsk)
 			}
 			if isHandoffSandboxSelectOption(opt) {
@@ -773,14 +803,14 @@ func handoffConfigOptionValueExceedsPolicy(opt handoffConfigOption, value any, a
 					current:  opt.currentStr,
 					options:  opt.options,
 				}
-				return handoffModeValueExceedsPolicy(spec, sVal, allowedPolicy)
+				return handoffModeValueExceedsPolicy(providerID, spec, sVal, allowedPolicy)
 			}
 			return false
 		default:
 			return false
 		}
 	}
-	requestedPolicy := classifyHandoffPermissionOptionValue(opt, value)
+	requestedPolicy := classifyHandoffPermissionOptionValue(providerID, opt, value)
 	return acpPermissionPolicyRank(requestedPolicy) > acpPermissionPolicyRank(allowedPolicy)
 }
 
@@ -830,27 +860,27 @@ func orchestratorSnapshotToHandoffOptions(snap *orchestratorAcpOptionsSnapshot) 
 	return out
 }
 
-func inferOrchestratorSnapshotPolicies(snap *orchestratorAcpOptionsSnapshot) (dedicated string, modePolicy string) {
+func inferOrchestratorSnapshotPolicies(providerID string, snap *orchestratorAcpOptionsSnapshot) (dedicated string, modePolicy string) {
 	if snap == nil {
 		return "", ""
 	}
 	opts := orchestratorSnapshotToHandoffOptions(snap)
 	for _, opt := range opts.configOptions {
 		if (opt.kind == "select" || opt.kind == "boolean") && isHandoffPermissionConfigOption(opt) {
-			if policy := inferHandoffPermissionPolicyFromOption(opt); acpPermissionPolicyRank(policy) > acpPermissionPolicyRank(dedicated) {
+			if policy := inferHandoffPermissionPolicyFromOption(providerID, opt); acpPermissionPolicyRank(policy) > acpPermissionPolicyRank(dedicated) {
 				dedicated = policy
 			}
 		}
 	}
 	for _, opt := range opts.configOptions {
 		if isHandoffPermissionModeOption(opt) {
-			if policy := inferHandoffPermissionPolicyFromOption(opt); acpPermissionPolicyRank(policy) > acpPermissionPolicyRank(modePolicy) {
+			if policy := inferHandoffPermissionPolicyFromOption(providerID, opt); acpPermissionPolicyRank(policy) > acpPermissionPolicyRank(modePolicy) {
 				modePolicy = policy
 			}
 		}
 	}
 	if modePolicy == "" && opts.hasLegacyModes {
-		modePolicy = inferHandoffPermissionPolicyFromModeSpec(handoffSelectSpec{
+		modePolicy = inferHandoffPermissionPolicyFromModeSpec(providerID, handoffSelectSpec{
 			hasLegacy: true,
 			current:   opts.legacyMode,
 			options:   opts.legacyModes,
@@ -859,7 +889,7 @@ func inferOrchestratorSnapshotPolicies(snap *orchestratorAcpOptionsSnapshot) (de
 	return dedicated, modePolicy
 }
 
-func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestratorAcpOptionsSnapshot) string {
+func effectiveOrchestratorPermissionPolicy(providerID, bridgePolicy string, snap *orchestratorAcpOptionsSnapshot) string {
 	local := normalizeAcpPermissionPolicy(bridgePolicy)
 	if local == "" {
 		local = acpPermissionPolicyAsk
@@ -870,7 +900,7 @@ func effectiveOrchestratorPermissionPolicy(bridgePolicy string, snap *orchestrat
 	if snap == nil {
 		return local
 	}
-	dedicated, modePolicy := inferOrchestratorSnapshotPolicies(snap)
+	dedicated, modePolicy := inferOrchestratorSnapshotPolicies(providerID, snap)
 	if dedicated != "" {
 		if acpPermissionPolicyRank(modePolicy) > acpPermissionPolicyRank(dedicated) {
 			return modePolicy
@@ -899,7 +929,7 @@ func handoffConfigOptionMatchesValue(opt handoffConfigOption, desired any) bool 
 // validateHandoffSessionOptionsForPolicy verifies that no live permission
 // control or legacy mode in opts remains in a tier broader than targetPolicy
 // (or violates a selectable readOnly restriction) after inheritance setup.
-func validateHandoffSessionOptionsForPolicy(label string, opts handoffSessionOptions, targetPolicy string) string {
+func validateHandoffSessionOptionsForPolicy(providerID, label string, opts handoffSessionOptions, targetPolicy string) string {
 	targetPolicy = normalizeAcpPermissionPolicy(targetPolicy)
 	if targetPolicy == "" {
 		return ""
@@ -910,7 +940,10 @@ func validateHandoffSessionOptionsForPolicy(label string, opts handoffSessionOpt
 	}
 	targetRank := acpPermissionPolicyRank(targetPolicy)
 	for _, opt := range opts.configOptions {
-		currentPolicy := inferHandoffPermissionPolicyFromOption(opt)
+		if antigravityOptionExceedsPolicy(providerID, opt, opt.currentStr, targetPolicy) {
+			return prefix + "Antigravity Auto exceeds the inherited permission policy."
+		}
+		currentPolicy := inferHandoffPermissionPolicyFromOption(providerID, opt)
 		desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
 		if !ok {
 			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, isHandoffPermissionConfigOption(opt)) {
@@ -927,7 +960,10 @@ func validateHandoffSessionOptionsForPolicy(label string, opts handoffSessionOpt
 	}
 	modeSpec := opts.modeSpec()
 	if modeSpec.optionID == "" && modeSpec.hasLegacy {
-		currentPolicy := inferHandoffPermissionPolicyFromModeSpec(modeSpec)
+		if antigravityAutoExceedsPolicy(providerID, modeSpec.current, targetPolicy) {
+			return prefix + "Antigravity Auto exceeds the inherited permission policy."
+		}
+		currentPolicy := inferHandoffPermissionPolicyFromModeSpec(providerID, modeSpec)
 		desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
 		if !ok {
 			if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, false) {

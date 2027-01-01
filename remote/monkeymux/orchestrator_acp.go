@@ -117,14 +117,15 @@ type orchestratorAcpSubagentInfo struct {
 }
 
 type acpOrchestratorTranscriptResponse struct {
-	Bridge          acpBridgeInfo                   `json:"bridge"`
-	Items           []acpOrchestratorTranscriptItem `json:"items,omitempty"`
-	Truncated       bool                            `json:"truncated,omitempty"`
-	LastSeq         uint64                          `json:"lastSeq,omitempty"`
-	LastSerial      uint64                          `json:"lastSerial,omitempty"`
-	PendingRequests []orchestratorAcpPendingRequest `json:"pendingRequests,omitempty"`
-	Options         *orchestratorAcpOptionsSnapshot `json:"options,omitempty"`
-	Subagents       []orchestratorAcpSubagentInfo   `json:"subagents,omitempty"`
+	PendingRecoveryMode string                          `json:"pendingRecoveryMode,omitempty"`
+	Bridge              acpBridgeInfo                   `json:"bridge"`
+	Items               []acpOrchestratorTranscriptItem `json:"items,omitempty"`
+	Truncated           bool                            `json:"truncated,omitempty"`
+	LastSeq             uint64                          `json:"lastSeq,omitempty"`
+	LastSerial          uint64                          `json:"lastSerial,omitempty"`
+	PendingRequests     []orchestratorAcpPendingRequest `json:"pendingRequests,omitempty"`
+	Options             *orchestratorAcpOptionsSnapshot `json:"options,omitempty"`
+	Subagents           []orchestratorAcpSubagentInfo   `json:"subagents,omitempty"`
 }
 
 type acpOrchestratorPromptRequest struct {
@@ -367,29 +368,30 @@ func (b *acpBridge) offersOrchestratorMcp() bool {
 // entry into ACP session setup requests when the bridge belongs to a MonkeyMux
 // workspace and no "monkeymux" entry is already present.
 func (b *acpBridge) injectOrchestratorMcpServer(raw json.RawMessage) json.RawMessage {
-	return b.injectOrchestratorMcpServerForRequest(raw, "", "")
+	rewritten, _ := b.injectOrchestratorMcpServerForRequest(raw, "", "")
+	return rewritten
 }
 
 func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 	raw json.RawMessage,
 	method string,
 	requestID string,
-) json.RawMessage {
+) (json.RawMessage, bool) {
 	if !b.offersOrchestratorMcp() {
-		return raw
+		return raw, false
 	}
 	var msg map[string]json.RawMessage
 	if json.Unmarshal(raw, &msg) != nil {
-		return raw
+		return raw, false
 	}
 	var params map[string]json.RawMessage
 	if json.Unmarshal(msg["params"], &params) != nil || params == nil {
-		return raw
+		return raw, false
 	}
 	var servers []json.RawMessage
 	if rawServers, ok := params["mcpServers"]; ok && len(bytes.TrimSpace(rawServers)) > 0 && string(bytes.TrimSpace(rawServers)) != "null" {
 		if json.Unmarshal(rawServers, &servers) != nil {
-			return raw
+			return raw, false
 		}
 	}
 	for _, server := range servers {
@@ -397,13 +399,13 @@ func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 			Name string `json:"name"`
 		}
 		if json.Unmarshal(server, &entry) == nil && strings.EqualFold(strings.TrimSpace(entry.Name), orchestratorMcpServerName) {
-			return raw
+			return raw, false
 		}
 	}
 	session, socket, windowID, bridgeID := b.orchestratorContext()
 	exe, exeArgs, err := orchestratorMcpCommandSpec(socket, session, windowID, "", bridgeID)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	if method == "" {
 		_ = json.Unmarshal(msg["method"], &method)
@@ -425,29 +427,35 @@ func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 		"args":    exeArgs,
 		"env":     []any{},
 	}
+	// Some adapters give MCP subprocesses a minimal environment. The
+	// workspace socket is explicit, but the native bridge socket also
+	// needs the same runtime directory as the server.
+	if dir, ok := envLookupValue(osEnvironSlice(), "XDG_RUNTIME_DIR"); ok && dir != "" {
+		entry["env"] = []map[string]string{{"name": "XDG_RUNTIME_DIR", "value": dir}}
+	}
 	if b.isAcpV2() {
 		entry["type"] = "stdio"
 	}
 	encodedEntry, err := json.Marshal(entry)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	servers = append(servers, encodedEntry)
 	encodedServers, err := json.Marshal(servers)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	params["mcpServers"] = encodedServers
 	encodedParams, err := json.Marshal(params)
 	if err != nil {
-		return raw
+		return raw, false
 	}
 	msg["params"] = encodedParams
 	encoded, err := json.Marshal(msg)
 	if err != nil || len(encoded) > acpMaxFrameBytes {
-		return raw
+		return raw, false
 	}
-	return encoded
+	return encoded, true
 }
 
 func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message acpWireMessage) {
@@ -582,6 +590,7 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptionsChecked(
 	lastSerial := b.transcript.serial
 	pendingRequests := b.extractOrchestratorPendingRequestsLocked()
 	optionsSnap := b.snapshotOrchestratorOptionsLocked(targetSessionID)
+	pendingRecoveryMode := b.pendingRecoveryModeLocked(targetSessionID)
 	subagents := b.snapshotOrchestratorSubagentsLocked(b.clock())
 
 	type trackedItem struct {
@@ -665,12 +674,13 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptionsChecked(
 
 	if req.MetadataOnly {
 		return acpOrchestratorTranscriptResponse{
-			Bridge:          info,
-			LastSeq:         lastSeq,
-			LastSerial:      lastSerial,
-			PendingRequests: pendingRequests,
-			Options:         optionsSnap,
-			Subagents:       subagents,
+			PendingRecoveryMode: pendingRecoveryMode,
+			Bridge:              info,
+			LastSeq:             lastSeq,
+			LastSerial:          lastSerial,
+			PendingRequests:     pendingRequests,
+			Options:             optionsSnap,
+			Subagents:           subagents,
 		}, nil
 	}
 
@@ -766,6 +776,9 @@ func (b *acpBridge) observeSessionOptionsUpdateLocked(sessionID, kind string, pa
 		b.sessionOptions = map[string]handoffSessionOptions{}
 	}
 	opts := b.sessionOptions[sessionID]
+	if b.providerID == "builtin:antigravity-acp" {
+		defer b.noteAntigravityDowngradeLocked(sessionID, opts.modeSpec().current)
+	}
 	changed := false
 	switch kind {
 	case "current_model_update":

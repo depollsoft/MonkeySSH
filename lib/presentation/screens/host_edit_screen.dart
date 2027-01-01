@@ -144,6 +144,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   bool _startClisInYoloMode = false;
   bool _autoForwardPorts = false;
   bool _connectOnLaunch = false;
+  bool _requirePostQuantum = false;
   HostNotificationPrefs _notificationPrefs = const HostNotificationPrefs();
   HostAgentFeatures _agentFeatures = const HostAgentFeatures();
 
@@ -297,6 +298,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       _startClisInYoloMode = cliLaunchPreferences.startInYoloMode;
       _autoForwardPorts = host.autoForwardPorts;
       _connectOnLaunch = host.connectOnLaunch;
+      _requirePostQuantum = host.requirePostQuantum;
       _notificationPrefs = HostNotificationPrefs.fromHost(host);
       _agentFeatures = HostAgentFeatures.fromHost(host);
       _portProxyNameController.text = host.portProxyName ?? '';
@@ -417,6 +419,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     startClisInYoloMode: _startClisInYoloMode,
     autoForwardPorts: _autoForwardPorts,
     connectOnLaunch: _connectOnLaunch,
+    requirePostQuantum: _requirePostQuantum,
     notificationPrefs: _notificationPrefs,
     agentFeatures: _agentFeatures,
   );
@@ -672,11 +675,15 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                           children: [
                             TextFormField(
                               controller: _passwordController,
+                              enabled: !_requirePostQuantum,
                               decoration: InputDecoration(
-                                labelText: 'Password (optional)',
+                                labelText: _requirePostQuantum
+                                    ? 'Password (unused)'
+                                    : 'Password (optional)',
                                 hintText: 'Leave empty for key-only auth',
                                 helperText:
-                                    widget.hostId != null &&
+                                    !_requirePostQuantum &&
+                                        widget.hostId != null &&
                                         ref
                                             .read(hostRepositoryProvider)
                                             .hasUnreadablePassword(
@@ -736,10 +743,13 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                                     // ignore: deprecated_member_use
                                     value: validKeyId,
                                     isExpanded: true,
-                                    decoration: const InputDecoration(
-                                      labelText: 'SSH Key (optional)',
-
-                                      helperText: 'Auto tries up to 5 installed keys when password is empty',
+                                    decoration: InputDecoration(
+                                      labelText: _requirePostQuantum
+                                          ? 'Hybrid SSH key'
+                                          : 'SSH Key (optional)',
+                                      helperText: _requirePostQuantum
+                                          ? 'Auto tries up to 5 installed hybrid keys'
+                                          : 'Auto tries up to 5 installed keys when password is empty',
                                       helperMaxLines: _hostFieldHelperMaxLines,
                                     ),
                                     items: [
@@ -767,6 +777,21 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                           ],
                         ),
                         const SizedBox(height: 12),
+                        SwitchListTile.adaptive(
+                          key: const Key('host-require-pq-switch'),
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Require post-quantum SSH'),
+                          subtitle: Text(
+                            _requirePostQuantum
+                                ? 'Requires ML-KEM and hybrid ML-DSA keys for the server and your login. Password and keyboard-interactive login are off.'
+                                : 'Prefer hybrid keys when available. Allow older servers and other sign-in methods.',
+                          ),
+                          value: _requirePostQuantum,
+                          onChanged: (value) {
+                            setState(() => _requirePostQuantum = value);
+                            _updateDirtyState();
+                          },
+                        ),
                         SwitchListTile.adaptive(
                           key: const Key('host-connect-on-launch-switch'),
                           contentPadding: EdgeInsets.zero,
@@ -2287,6 +2312,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             ? null
             : _passwordController.text,
         keyId: _selectedKeyId,
+        requirePostQuantum: _requirePostQuantum,
         jumpHostId: _selectedJumpHostId,
         skipJumpHostOnSsids: encodeSkipJumpHostSsids(_skipJumpHostOnSsids),
         fromHostId: widget.hostId,

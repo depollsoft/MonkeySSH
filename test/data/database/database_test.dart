@@ -772,6 +772,39 @@ void main() {
       },
     );
 
+    test('v16 keeps existing hosts compatible and saves strict mode', () async {
+      final file = await createTestDbFile('pq-v15');
+      final old = AppDatabase.forTesting(NativeDatabase(file));
+      await old
+          .into(old.hosts)
+          .insert(
+            HostsCompanion.insert(
+              label: 'one',
+              hostname: 'one.example',
+              username: 'ops',
+            ),
+          );
+      await old.customStatement(
+        'ALTER TABLE hosts DROP COLUMN require_post_quantum',
+      );
+      await old.customStatement('PRAGMA user_version = 15');
+      await old.close();
+
+      final db = AppDatabase.forTesting(NativeDatabase(file));
+      addTearDown(db.close);
+      expect(
+        (await db.select(db.hosts).getSingle()).requirePostQuantum,
+        isFalse,
+      );
+      await db
+          .update(db.hosts)
+          .write(const HostsCompanion(requirePostQuantum: Value(true)));
+      expect(
+        (await db.select(db.hosts).getSingle()).requirePostQuantum,
+        isTrue,
+      );
+    });
+
     test('v15 adds connect on launch, off for existing hosts', () async {
       final file = await createTestDbFile('connect-on-launch-v14');
       final old = AppDatabase.forTesting(NativeDatabase(file));

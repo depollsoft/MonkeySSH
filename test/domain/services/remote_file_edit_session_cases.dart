@@ -1472,7 +1472,7 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         final upload = const RemoteFileService()
             .createFileBytes(
               sftp: stalled,
-              onPublishedCleanup: (future) => unawaited(
+              onCleanup: (future) => unawaited(
                 future.then((_) {
                   cleaned = true;
                 }),
@@ -1501,6 +1501,36 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(_text(stalled, newPath), 'report');
         expect(stalled.writes, hasLength(1));
       });
+
+      test(
+        'a failed share does not wait for the removal of its scratch folder',
+        () async {
+          final stalled = _StalledCleanupServer()
+            ..writeFailure = SftpStatusError(
+              SftpStatusCode.failure,
+              'disk full',
+            );
+          Future<void>? cleanup;
+          await expectLater(
+            const RemoteFileService().createFileBytes(
+              sftp: stalled,
+              remotePath: newPath,
+              bytes: _bytes('report'),
+              requireStaging: true,
+              onCleanup: (pending) => cleanup = pending,
+            ),
+            throwsA(isA<SftpStatusError>()),
+          );
+          expect(stalled.directories, contains(contains('.monkeyssh-save-')));
+          stalled.cleanup.complete();
+          await cleanup;
+          expect(stalled.files, isEmpty);
+          expect(
+            stalled.directories.where((d) => d.contains('.monkeyssh-save-')),
+            isEmpty,
+          );
+        },
+      );
 
       for (final (ancestor, owner) in <(int?, int?)>[
         (0x41FD, 1000), // group-writable ancestor

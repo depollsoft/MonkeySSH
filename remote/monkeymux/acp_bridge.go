@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -51,9 +52,9 @@ const (
 	// drains the retained replay, which it reads from the bridge's own event
 	// slice rather than a copy.
 	acpClientLiveQueueCapacity = 1024 + 4
-	// A client this many bytes behind is detached too, however few frames they
-	// are. It resumes from its last ACK, so the limit stays well below what the
-	// replay retains.
+	// Detach a client that has exhausted its byte budget, however few
+	// frames it has queued. See queueCost for a single large history update.
+	// It resumes from its last ACK, so stay well below what replay retains.
 	acpClientLiveQueueMaxBytes = 16 * 1024 * 1024
 	// While a history load runs, the provider's output is read only as fast as
 	// the clients take it: past this many queued frames, or before a frame that
@@ -144,6 +145,7 @@ type acpWireMessage struct {
 	Bridge            *acpBridgeInfo  `json:"bridge,omitempty"`
 	Bridges           []acpBridgeInfo `json:"bridges,omitempty"`
 	childAnnouncement bool            // marks a replay copy after its latest workspace snapshot is sent
+	loadUpdate        bool            // history update in a live send queue only
 	HistoricalChild   bool            `json:"historicalChild,omitempty"`
 	ProviderState     string          `json:"providerState,omitempty"`
 	ReplayMode        string          `json:"replayMode,omitempty"`
@@ -203,6 +205,9 @@ type acpWireMessage struct {
 // acpBridgeInfo contains only bounded bridge/session metadata. It excludes the
 // launch command, stderr, prompts, responses, and all other ACP payloads.
 type acpBridgeInfo struct {
+	TaskTracked bool   `json:"taskTracked,omitempty"`
+	TaskInput   uint64 `json:"taskInput,omitempty"`
+
 	// DrainingExit keeps a new watcher or an expiring hold from retiring the
 	// window early without hiding the provider's actual state from clients.
 	DrainingExit bool   `json:"drainingExit,omitempty"`
@@ -214,6 +219,7 @@ type acpBridgeInfo struct {
 	// clients show. HandoffChild marks the bridge of an agent another agent
 	// handed a task to. See acp_session_claim.go.
 	RecoveryPending  bool     `json:"recoveryPending,omitempty"`
+	RecoveryMode     string   `json:"recoveryMode,omitempty"`
 	OpenSessionIDs   []string `json:"openSessionIds,omitempty"`
 	HandoffChild     bool     `json:"handoffChild,omitempty"`
 	SessionTitle     string   `json:"sessionTitle,omitempty"`
@@ -234,6 +240,10 @@ type acpBridgeInfo struct {
 	// chat is not kept busy by another on the same bridge. It is null when
 	// there are too many to list, and from a bridge that predates it.
 	InFlightSessionRefs []string `json:"inFlightSessionRefs"`
+	// WorkingSessionRefs names in the same way the sessions whose prompt the
+	// agent or its subagents work on. It leaves out a prompt that has ended but
+	// is not answered yet, which an ACP v2 agent may do late.
+	WorkingSessionRefs []string `json:"workingSessionRefs"`
 	// Writer is the client holding the input lease, when one is attached.
 	Writer *acpWriterInfo `json:"writer,omitempty"`
 	// Push notification signals; see acp_bridge_push.go.
@@ -303,8 +313,8 @@ type acpBridgeClient struct {
 	// sendsQueue is the writer's own: it is through with the replay and sends
 	// what is in send.
 	sendsQueue bool
-	// queuedBytes is the Data of the frames in send, and of a frame that is
-	// being put there; see tryEnqueueAcpClient.
+	// queuedBytes is the sum of queueCost for frames in send and those
+	// being put there. See tryEnqueueAcpClient.
 	queuedBytes atomic.Int64
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
@@ -355,9 +365,20 @@ func (c *acpBridgeClient) cancel() {
 	})
 }
 
+// A history update can fill its half of the queue in one frame (up to
+// acpMaxFrameBytes). Leave the other half for requests and the load reply.
+// waitForLoadClients waits for this update to drain before sending another.
+func (m *acpWireMessage) queueCost() int64 {
+	size := int64(len(m.Data))
+	if m.loadUpdate {
+		return min(size, acpLoadQueueHighWaterBytes)
+	}
+	return size
+}
+
 // noteTaken records that the writer took message from send.
 func (c *acpBridgeClient) noteTaken(message acpWireMessage) {
-	c.queuedBytes.Add(-int64(len(message.Data)))
+	c.queuedBytes.Add(-message.queueCost())
 	c.noteRoom()
 }
 
@@ -560,10 +581,12 @@ type acpBridge struct {
 	handoffParent   string
 	// resumeSessionID is the session this bridge was started to load, until
 	// a session is set up on it; see acp_session_claim.go.
-	resumeSessionID string
-	recoveredChat   bool
-	recoverySetup   chan struct{} // guarded by mu, closed when the first load starts
-	recoveryOwner   string        // connection admitted to configure this adapter
+	resumeSessionID       string
+	recoveredChat         bool
+	recoveryMode          string
+	recoveryModeSessionID string        // opted-in restore interrupted between load and mode change
+	recoverySetup         chan struct{} // guarded by mu, closed when the first load starts
+	recoveryOwner         string        // connection admitted to configure this adapter
 	// handoffBusy holds the sessions with a handed-off task still running
 	// or a result still owed, which count as working like a subagent does.
 	handoffBusy map[string]bool
@@ -587,6 +610,8 @@ type acpBridge struct {
 	boolOptionReports           map[acpSessionOptionID]acpBoolOptionReport
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
+	taskTracked                 bool
+	taskInput                   uint64
 	customInstructions          *acpCustomInstructionsBridgeState
 	onSessionChange             func(sessionID string)
 	beginStopOnce               sync.Once
@@ -915,6 +940,10 @@ type acpBridgeCommandError struct {
 func (e *acpBridgeCommandError) Error() string { return e.message }
 
 func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
+	return requestIdleStop(id, sessionID, nil)
+}
+
+func requestIdleStop(id string, sessionID string, taskInput *uint64) error {
 	conn, err := dialAcpBridge(id)
 	if err != nil {
 		return err
@@ -923,12 +952,17 @@ func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
 	if err := conn.SetDeadline(time.Now().Add(acpRequestTimeout)); err != nil {
 		return err
 	}
-	if err := writeAcpWireFrame(conn, acpWireMessage{
+	msg := acpWireMessage{
 		Version:   acpBridgeProtocolVersion,
 		Type:      "command",
 		Command:   "stop-if-idle",
 		SessionID: strings.TrimSpace(sessionID),
-	}); err != nil {
+	}
+	if taskInput != nil {
+		// Older bridges must refuse rather than ignore the extra condition.
+		msg.Command, msg.Sequence = "stop-settled", *taskInput
+	}
+	if err := writeAcpWireFrame(conn, msg); err != nil {
 		return err
 	}
 	reply, err := readAcpWireFrame(bufio.NewReader(conn))
@@ -2704,6 +2738,73 @@ func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
 	return id, tracked
 }
 
+// The first client can disconnect after a successful history load, before
+// restoring the mode. Only retain an explicit request for the original mode
+// and chat. An older client or an explicit Ask leaves no retry behind.
+func (b *acpBridge) trackRecoveryModeLocked(clientID string, envelope acpEnvelope) {
+	if b.recoveryMode == "" {
+		return
+	}
+	session := acpSessionID(envelope.Params)
+	if session == "" || session != cmp.Or(b.recoveryModeSessionID, b.resumeSessionID) {
+		return
+	}
+	switch envelope.method {
+	case "session/load", "session/resume":
+		// Another device loading history cannot cancel the owner's intent.
+		if clientID == "" || (clientID != b.recoveryOwner &&
+			(len(b.clients) != 1 || b.writerClientID != clientID)) {
+			return
+		}
+		var params struct {
+			Meta struct {
+				MonkeySSH struct {
+					RestoreMode string
+				}
+			} `json:"_meta"`
+		}
+		if json.Unmarshal(envelope.Params, &params) == nil &&
+			params.Meta.MonkeySSH.RestoreMode == b.recoveryMode {
+			b.recoveryModeSessionID = session
+			b.recoveryOwner = clientID
+			return
+		}
+	case "session/set_config_option":
+		req, ok := parseAcpSessionOptionRequest(envelope.method, envelope.Params)
+		if !ok || req.configID != "mode" {
+			return
+		}
+		var value string
+		if json.Unmarshal(req.value, &value) == nil && value == b.recoveryMode {
+			return
+		}
+	case "session/set_mode", "session/prompt":
+	default:
+		return
+	}
+	b.recoveryMode = ""
+	b.recoveryModeSessionID = ""
+}
+
+// A joining peer never takes over a live client's pending permission
+// change. Only an interrupted, still-Default chat can advertise a retry.
+func (b *acpBridge) interruptedRecoveryModeLocked() string {
+	if b.clients[b.recoveryOwner] != nil || len(b.clients) > 1 {
+		return ""
+	}
+	return b.pendingRecoveryModeLocked(b.sessionID)
+}
+
+// A checkpoint must preserve the original choice even while the owner
+// is still connected. This does not authorize another client to apply it.
+func (b *acpBridge) pendingRecoveryModeLocked(sessionID string) string {
+	if b.recoveryModeSessionID == "" || b.recoveryModeSessionID != sessionID || sessionID != b.sessionID ||
+		b.sessionOptions[sessionID].modeSpec().current != "default" {
+		return ""
+	}
+	return recoveryAcpMode(b.providerID, b.hostPermissionPolicyForSessionLocked(b.sessionID), b.recoveryMode)
+}
+
 // A peer admitted during a load can still be here when that load fails.
 // Check ownership and reserve the request under one lock. Replies to
 // permission requests have no method and remain available to every peer.
@@ -2752,6 +2853,9 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	}
 	b.push.trackClientRequestAtLocked(envelope.method, id, envelope.Params, b.nextSequence)
 	b.noteConfigOptionRequestLocked(id, clientID, envelope)
+	if b.recoveryMode != "" {
+		b.trackRecoveryModeLocked(clientID, envelope)
+	}
 	if isAcpSessionSetupMethod(envelope.method) {
 		targetSessionID := acpSessionID(envelope.Params)
 		b.sessionSetupRequests[id] = targetSessionID
@@ -2770,6 +2874,9 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 				b.sessionOptionRequests = make(map[string]acpSessionOptionRequest)
 			}
 			req.observedSeq = b.sessionSetupObservedSeqLocked(req.sessionID, req.method, req.configID)
+			if b.providerID == "builtin:antigravity-acp" && req.method == acpSetConfigOptionMethod {
+				req.observedModeSeq = b.sessionSetupObservedSeqLocked(req.sessionID, "session/set_mode", "")
+			}
 			b.sessionOptionRequests[id] = req
 		}
 	}
@@ -2802,6 +2909,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		}
 	}
 	if envelope.method == acpPromptMethod || envelope.method == acpSteeringMethod {
+		b.resumeTaskLocked()
 		// The device that sent it must not miss the reply for another's
 		// load.
 		b.shareLoadsLocked(acpSessionID(envelope.Params))
@@ -3383,6 +3491,31 @@ func (b *acpBridge) publishRouted(
 		b.replayHostChildrenForLoad(providerResponseID)
 	}
 	b.mu.Lock()
+	// Reconcile before consuming the request. The original client, peer
+	// notices, host waiters and retained setup must see the same result.
+	if req, ok := b.sessionOptionRequests[providerResponseID]; ok && len(envelope.Error) == 0 {
+		if result, carried := b.reconcileConfigModeLocked(req, envelope.Result); carried {
+			var reply map[string]json.RawMessage
+			if json.Unmarshal(data, &reply) != nil {
+				b.mu.Unlock()
+				return false
+			}
+			reply["result"] = result
+			rewritten, err := json.Marshal(reply)
+			if err != nil || !acpWireFrameFits(acpWireMessage{
+				Version: acpBridgeProtocolVersion, Type: eventType, BridgeID: b.id,
+				Sequence: math.MaxUint64, Data: rewritten, State: state, ExitCode: exitCode,
+			}) {
+				b.mu.Unlock()
+				return false
+			}
+			data = rewritten
+			messageBytes = len(data) + acpReplayEventOverheadBytes
+			envelope.Result = result
+			req.carriedMode = true
+			b.sessionOptionRequests[providerResponseID] = req
+		}
+	}
 	if pendingID != "" && isAcpMcpOverAcpRequestMethod(envelope.method) && len(b.clients) == 0 && b.hostRelay == nil {
 		// No client is attached to serve MCP-over-ACP requests; fail fast so
 		// the agent degrades gracefully instead of blocking indefinitely.
@@ -3501,6 +3634,7 @@ func (b *acpBridge) publishRouted(
 		// A subagent asks in its parent's chat, which is the chat a client
 		// shows and the one a notification is about.
 		if request, waits := b.push.attention[pendingID]; waits {
+			b.resumeTaskLocked()
 			if session := acpSessionID(envelope.Params); b.childSessionLocked(session) {
 				request.sessionRef = acpPushSessionIDRef(b.rootSessionIDLocked(session))
 				b.push.attention[pendingID] = request
@@ -3638,12 +3772,18 @@ func (b *acpBridge) publishRouted(
 						b.recordStoppingSessionLocked(effectiveSessionID)
 					}
 					if effectiveSessionID != b.sessionID {
+						b.resumeTaskLocked()
 						onSessionChange = b.onSessionChange
 						changedSessionID = effectiveSessionID
 					}
 					b.sessionID = effectiveSessionID
 					b.noteSessionOpenLocked(providerResponseID, effectiveSessionID)
 					b.observeSessionOptionsSetupLocked(effectiveSessionID, envelope.Result)
+					if b.recoveryModeSessionID != "" && (b.recoveryModeSessionID != effectiveSessionID ||
+						b.sessionOptions[effectiveSessionID].modeSpec().current != "default") {
+						b.recoveryMode = ""
+						b.recoveryModeSessionID = ""
+					}
 					if frame, ok := b.recordSessionSetupLocked(effectiveSessionID, envelope.Result); ok && b.state == "running" {
 						sessionSetupFrame = frame
 						hasSessionSetup = true
@@ -3665,6 +3805,12 @@ func (b *acpBridge) publishRouted(
 			b.finishSessionSetupRequestLocked(providerResponseID)
 		}
 		if optReq, ok := b.sessionOptionRequests[providerResponseID]; ok {
+			if b.recoveryModeSessionID != "" && optReq.sessionID == b.recoveryModeSessionID &&
+				(optReq.configID == "mode" || optReq.method == "session/set_mode") {
+				// A refusal must not be retried as a new permission grant.
+				b.recoveryMode = ""
+				b.recoveryModeSessionID = ""
+			}
 			if len(envelope.Error) == 0 {
 				if frame, ok := b.applySessionOptionResponseLocked(optReq, envelope.Result); ok && b.state == "running" {
 					sessionSetupFrame = frame
@@ -3786,6 +3932,11 @@ func (b *acpBridge) publishRouted(
 			switch transcriptKind {
 			case "current_model_update", "current_mode_update", "config_option_update":
 				b.observeSessionOptionsUpdateLocked(transcriptSession, transcriptKind, envelope.Params)
+				if b.recoveryModeSessionID != "" && b.recoveryModeSessionID == transcriptSession &&
+					b.sessionOptions[transcriptSession].modeSpec().current == b.recoveryMode {
+					b.recoveryMode = ""
+					b.recoveryModeSessionID = ""
+				}
 				if frame, ok := b.observeSessionSetupUpdateLocked(transcriptSession, transcriptKind, envelope.Params); ok {
 					sessionSetupFrame = frame
 					hasSessionSetup = true
@@ -3811,6 +3962,7 @@ func (b *acpBridge) publishRouted(
 	if b.beforePublishVisible != nil {
 		b.beforePublishVisible(message)
 	}
+	message.loadUpdate = len(b.loadingSessions) > 0 && envelope.method == "session/update"
 	detached := make([]*acpBridgeClient, 0)
 	for _, client := range b.clients {
 		frame := message
@@ -3893,7 +4045,7 @@ func tryEnqueueAcpClient(client *acpBridgeClient, message acpWireMessage) bool {
 	}
 	// Counted first: the writer may take the frame, and take its bytes off
 	// again, before the send below has returned.
-	size := int64(len(message.Data))
+	size := message.queueCost()
 	if client.queuedBytes.Add(size)-size < acpClientLiveQueueMaxBytes {
 		select {
 		case <-client.done:
@@ -4120,8 +4272,12 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		})
 		_ = conn.Close()
 		b.stop()
+	case "task-context":
+		b.handleTaskContext(conn, message)
+	case "stop-settled":
+		b.handleIdleStop(conn, message.SessionID, &message.Sequence)
 	case "stop-if-idle":
-		b.handleStopIfIdleCommand(conn, message.SessionID)
+		b.handleIdleStop(conn, message.SessionID, nil)
 	default:
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
@@ -4621,16 +4777,11 @@ func (b *acpBridge) forwardInputInternal(
 		return nil
 	}
 	if isAcpSessionSetupMethod(envelope.method) {
-		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
-			b.injectOrchestratorMcpServerForRequest(
-				b.rewriteHandoffMcpServers(data, requestID),
-				envelope.method,
-				requestID,
-			),
-			envelope.method,
-			requestID,
+		setup, addedOrchestrator := b.injectOrchestratorMcpServerForRequest(
+			b.rewriteHandoffMcpServers(data, requestID), envelope.method, requestID,
 		)
-		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID)
+		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(setup, envelope.method, requestID)
+		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID, addedOrchestrator)
 		if b.claudeLaunch.chromeEnabled() {
 			providerData = withClaudeChrome(providerData)
 		}
@@ -5223,6 +5374,8 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	b.settleHeldTurnsLocked(now)
 	b.releaseStaleRewindsLocked()
 	info := acpBridgeInfo{
+		TaskTracked:      b.taskTracked,
+		TaskInput:        b.taskInput,
 		ID:               b.id,
 		ProviderID:       b.providerID,
 		SessionID:        b.sessionID,
@@ -5246,6 +5399,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		ActiveChildren:   b.activeSubagentCountLocked(now),
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
+		WorkingSessionRefs:  b.push.workingSessionRefsLocked(),
 
 		PermissionRequests: b.push.permissionRequests,
 		InputRequests:      b.push.inputRequests,
@@ -5258,6 +5412,11 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	info.PermissionSessionRef, info.InputSessionRef = pending.oldestPermission.sessionRef, pending.oldestInput.sessionRef
 	info.CompletedSessionRef, info.CompletedSessionSince = b.push.completedSessionRef, b.push.completedSessionSince
 	info.PushDelivered = b.push.deliveredSnapshotLocked()
+	if info.RecoveryPending {
+		info.RecoveryMode = recoveryAcpMode(b.providerID, info.PermissionPolicy, b.recoveryMode)
+	} else {
+		info.RecoveryMode = b.interruptedRecoveryModeLocked()
+	}
 	return info
 }
 
@@ -5321,8 +5480,18 @@ func (b *acpBridge) busyReasonLocked(now time.Time) string {
 	return ""
 }
 
-func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID string) {
+func (b *acpBridge) handleIdleStop(conn net.Conn, requestedSessionID string, taskInput *uint64) {
 	b.mu.Lock()
+	// Native chats can be visible while the shared terminal is hidden.
+	// Check attachment under the same lock as the stop decision.
+	if taskInput != nil && (!b.taskTracked || b.taskInput != *taskInput || requestedSessionID != b.sessionID ||
+		b.hasOrExpectsClientLocked() || len(b.openSessions) > 1 || b.taskPendingLocked()) {
+		b.mu.Unlock()
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion, Type: "error", Error: "conversation is no longer settled",
+		})
+		return
+	}
 	if b.state != "running" {
 		b.mu.Unlock()
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -5370,6 +5539,10 @@ func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID st
 	b.stop()
 }
 
+func (b *acpBridge) hasOrExpectsClientLocked() bool {
+	return len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil)
+}
+
 // claimUnattachedStop reports whether no client is attached or about to be,
 // and if so marks the bridge stopped at once: a client that attaches before
 // stop has run finds a bridge that is stopping, not an agent about to be
@@ -5377,7 +5550,7 @@ func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID st
 func (b *acpBridge) claimUnattachedStop() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil) {
+	if b.hasOrExpectsClientLocked() {
 		return false
 	}
 	b.snapshotStoppingSessionsLocked()

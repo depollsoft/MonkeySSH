@@ -73,6 +73,7 @@ void registerDomainServicesTerminalThemeServiceTests() {
               agentHandoff: false,
               agentOrchestrator: false,
               connectOnLaunch: false,
+              requirePostQuantum: false,
             );
 
             final theme = await themeService.getThemeForHost(
@@ -107,6 +108,7 @@ void registerDomainServicesTerminalThemeServiceTests() {
               agentHandoff: false,
               agentOrchestrator: false,
               connectOnLaunch: false,
+              requirePostQuantum: false,
             );
 
             final theme = await themeService.getThemeForHost(
