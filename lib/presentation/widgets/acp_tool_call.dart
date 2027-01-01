@@ -1464,7 +1464,13 @@ class _StructuredFailureOutputSection extends StatelessWidget {
         child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           child: richOutput
-              ? _RichToolResult(markdown: output, onTapLink: onTapLink)
+              // Scrolling moves the output instead of painting it again.
+              ? RepaintBoundary(
+                  child: _RichToolResult(
+                    markdown: output,
+                    onTapLink: onTapLink,
+                  ),
+                )
               : Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
