@@ -72,6 +72,10 @@ class SSHChannelController {
   /// MonkeySSH patch: completes when [_pendingOutputBytes] reaches zero.
   Completer<void>? _outputSent;
 
+  // An SSH session inside this channel needs to know if writes stop
+  // without an EOF from the peer, even before the first window grant.
+  Completer<void>? _writeHalfClosed;
+
   /// MonkeySSH patch: how much this channel may send before it asks whether
   /// the socket keeps up. More than typing or a small request ever is.
   static const _smallOutputBytes = 4 * 1024;
@@ -495,6 +499,7 @@ class SSHChannelController {
     if (_done.isCompleted) return;
     if (_hasSentEOF) return;
     _hasSentEOF = true;
+    if (!_remoteStream.isClosed) _writeHalfClosed?.complete();
     final turn = _outputTurn;
     if (turn != null && !turn.isCompleted) turn.complete();
 
@@ -662,6 +667,15 @@ class SSHChannel {
   /// MonkeySSH patch: bytes passed to [addData] that are still waiting for
   /// the peer to grant window. Data added through [sink] is not counted.
   int get pendingOutputBytes => _controller._pendingOutputBytes;
+
+  /// MonkeySSH patch: reports only a local write shutdown. For a full
+  /// close, the receiver must first drain the rest of its incoming stream.
+  Future<void> get writeHalfClosed {
+    if (_controller._hasSentEOF && !_controller._remoteStream.isClosed) {
+      return Future.value();
+    }
+    return (_controller._writeHalfClosed ??= Completer<void>()).future;
+  }
 
   /// MonkeySSH patch: counts [length] bytes that will reach [sink] shortly as
   /// [pendingOutputBytes].

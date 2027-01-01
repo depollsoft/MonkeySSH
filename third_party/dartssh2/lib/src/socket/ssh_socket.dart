@@ -42,12 +42,16 @@ abstract class SSHSocket {
 class SSHPacedSink implements StreamSink<List<int>> {
   /// Passes everything on to a plain sink. The second argument is what [drained]
   /// returns for this one, and [onAdd] is told the length of each [add].
-  SSHPacedSink(this._sink, this._drained, {void Function(int length)? onAdd})
+  SSHPacedSink(this._sink, this._drained,
+      {void Function(int length)? onAdd, this.writeHalfClosed})
       : _onAdd = onAdd;
 
   final StreamSink<List<int>> _sink;
   final Future<void>? Function() _drained;
   final void Function(int length)? _onAdd;
+
+  /// For SSH over a jump host, the local end closed only for writing.
+  final Future<void>? writeHalfClosed;
 
   /// Completes once everything given to [sink] has been passed on, and never if
   /// the connection ends first. Null if there is nothing to wait for, or if

@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:math' show max;
 import 'dart:typed_data';
 
-import 'package:dartssh2/src/forward/ssh_forward.dart' show SSHForwardChannel;
 import 'package:dartssh2/src/hostkey/hostkey_certificate.dart';
 import 'package:dartssh2/src/kex/kex_dh.dart';
 import 'package:dartssh2/src/kex/kex_mlkem768x25519.dart';
@@ -728,13 +727,13 @@ class SSHTransport {
     // A jump channel can stop accepting writes while its peer still sends
     // data. The inner SSH session cannot finish an upload or even reply to
     // that peer. End it without waiting for the peer to close its half.
-    if (socket is SSHForwardChannel) {
-      unawaited(socket.sink.done.then<void>((_) {
+    if (socket.sink case SSHPacedSink(:final writeHalfClosed?)) {
+      unawaited(writeHalfClosed.then<void>((_) {
         if (!isClosed) {
           closeWithError(
               SSHStateError('SSH forwarding channel closed for writes'));
         }
-      }, onError: _onSocketError));
+      }));
     }
   }
 

@@ -226,18 +226,34 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       expect(uncaught, isEmpty);
     });
 
-    test('a half-closed jump channel ends a blocked inner upload', () async {
-      final outer = _channel((_) {}, window: _packet).channel;
-      addTearDown(outer.destroy);
+    for (final wrapped in [false, true]) {
+      for (final window in [0, _packet]) {
+        test('a half-closed jump channel ends a blocked upload '
+            '(wrapped $wrapped, window $window)', () async {
+          final outer = _channel((_) {}, window: window).channel;
+          addTearDown(outer.destroy);
+          final tunnel = SSHForwardChannel(outer);
+          final client = _client(
+            wrapped ? HostKeyCapturingSshSocket(tunnel) : tunnel,
+          );
+          final upload = _open(client, 1)..addData(Uint8List(4 * _packet));
+          await _pause();
+          expect(outer.pendingOutputBytes, greaterThan(0));
+          expect(upload.pendingOutputBytes, greaterThan(0));
+          unawaited(tunnel.close());
+          await upload.done.timeout(const Duration(seconds: 2));
+          expect(client.isClosed, isTrue);
+        });
+      }
+    }
+
+    test('a full jump channel close still lets the read side finish', () async {
+      final outer = _channel((_) {}).channel;
       final tunnel = SSHForwardChannel(outer);
       final client = _client(tunnel);
-      final upload = _open(client, 1)..addData(Uint8List(4 * _packet));
       await _pause();
-      expect(outer.pendingOutputBytes, greaterThan(0));
-      expect(upload.pendingOutputBytes, greaterThan(0));
-      unawaited(tunnel.close());
-      await upload.done.timeout(const Duration(seconds: 2));
-      expect(client.isClosed, isTrue);
+      outer.destroy();
+      await client.done.timeout(const Duration(seconds: 2));
     });
 
     test('an upload stays behind during a key exchange', () async {

@@ -95,6 +95,7 @@ class SSHForwardChannel implements SSHSocket {
     _sinkController.sink,
     () => _channel.outputSent,
     onAdd: _channel.expectOutput,
+    writeHalfClosed: _channel.writeHalfClosed,
   );
 
   /// Close our end of the channel. Returns a future that waits for the
