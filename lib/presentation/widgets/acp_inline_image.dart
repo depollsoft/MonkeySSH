@@ -898,7 +898,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
     final onTap = widget.onTap;
     return ScrollAnchoredBox(
-      onPaintOffsetChanged: _pictureScroll == null
+      onPositionMayChange: _pictureScroll == null
           ? null
           : _checkPictureVisibility,
       child: Semantics(

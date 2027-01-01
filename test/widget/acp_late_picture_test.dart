@@ -18,6 +18,7 @@ import 'package:monkeyssh/presentation/models/acp_transcript_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_entry_actions.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
+import 'package:monkeyssh/presentation/widgets/scroll_anchoring_sliver_list.dart';
 
 import '../support/fake_acp_session_manager.dart';
 
@@ -282,6 +283,84 @@ void main() {
     await tester.pump();
     expect(picture.isShown, isFalse);
   });
+
+  for (final nested in [false, true]) {
+    final sibling = nested ? 'within a row' : 'between rows';
+    testWidgets('a cached picture follows a resize $sibling', (tester) async {
+      final picture = _picture();
+      final scroll = ScrollController();
+      final height = ValueNotifier<double>(420);
+      addTearDown(scroll.dispose);
+      addTearDown(height.dispose);
+      final changing = ValueListenableBuilder<double>(
+        valueListenable: height,
+        builder: (_, value, _) => SizedBox(height: value),
+      );
+      const spacer = SizedBox(height: 120);
+      final photo = AcpInlineImage(image: image(picture));
+      final row = Column(
+        children: [
+          if (nested) changing else spacer,
+          if (nested) RepaintBoundary(child: photo) else photo,
+        ],
+      );
+      final list = SizedBox(
+        width: 320,
+        height: 240,
+        child: CustomScrollView(
+          controller: scroll,
+          slivers: [
+            ScrollAnchoringSliverList(
+              delegate: SliverChildBuilderDelegate(
+                (_, index) => switch (index) {
+                  0 => nested ? spacer : changing,
+                  1 => row,
+                  _ => const SizedBox(height: 1200),
+                },
+                childCount: 3,
+              ),
+            ),
+          ],
+        ),
+      );
+
+      // Paint the row once, then leave it cached with the picture beyond
+      // the loading margin. The list can now move it without repainting.
+      await tester.pumpWidget(wrap(list));
+      scroll.jumpTo(420);
+      await tester.pumpAndSettle();
+      expect(picture.isShown, isTrue);
+      scroll.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(picture.isShown, isFalse);
+      expect(find.byType(AcpInlineImage, skipOffstage: false), findsOneWidget);
+
+      height.value = 20;
+      await tester.pump();
+      expect(scroll.offset, 0);
+      expect(
+        tester.getTopLeft(inline).dy -
+            tester.getTopLeft(find.byWidget(list)).dy,
+        140,
+      );
+      expect(picture.isShown, isTrue);
+      height.value = 420;
+      await tester.pump();
+      expect(picture.isShown, isFalse);
+
+      await tester.pumpWidget(wrap(list, onScreen: false));
+      height.value = 20;
+      await tester.pump();
+      expect(picture.isShown, isFalse);
+      await tester.pumpWidget(wrap(list));
+      expect(picture.isShown, isTrue);
+
+      // Remove the picture while a check from the scroll is pending.
+      scroll.jumpTo(1);
+      await tester.pumpWidget(wrap(const SizedBox.shrink()));
+      expect(picture.isShown, isFalse);
+    });
+  }
 
   testWidgets('a chat wants the pictures near its view', (tester) async {
     final pictures = [_picture(), _picture()];
