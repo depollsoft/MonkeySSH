@@ -150,6 +150,58 @@ void registerDomainServicesAcpPhotoCopiesTests() {
       );
     });
 
+    test('does not decode more pixels at full size than fit in '
+        'memory', () async {
+      // 64 million pixels in 8 MB, at one bit each.
+      const side = 8000;
+      final bitmap = Uint8List(62 + side * side ~/ 8);
+      ByteData.sublistView(bitmap)
+        ..setUint16(0, 0x424D)
+        ..setUint32(2, bitmap.length, Endian.little)
+        ..setUint32(10, 62, Endian.little)
+        ..setUint32(14, 40, Endian.little)
+        ..setInt32(18, side, Endian.little)
+        ..setInt32(22, side, Endian.little)
+        ..setUint16(26, 1, Endian.little)
+        ..setUint16(28, 1, Endian.little);
+      expect(await _copyOf(_pasted(bitmap)), isNull);
+
+      final folder = await Directory.systemTemp.createTemp('photo');
+      addTearDown(() => folder.delete(recursive: true));
+      // A JPEG that claims to be larger than it is. A second try shows that
+      // it was decoded as a progressive one, which fails.
+      Future<(bool, int)> decode(int frame) async {
+        final jpeg = img.encodeJpg(_picture(700, 700), quality: 98);
+        var at = 2;
+        while (jpeg[at + 1] != 0xC0) {
+          at += 2 + (jpeg[at + 2] << 8 | jpeg[at + 3]);
+        }
+        jpeg[at + 1] = frame;
+        ByteData.sublistView(jpeg)
+          ..setUint16(at + 5, side)
+          ..setUint16(at + 7, side);
+        final file = File('${folder.path}/$frame.jpg')..writeAsBytesSync(jpeg);
+        var reads = 0;
+        final photo = AcpAttachmentCandidate.localFile(
+          name: 'a.jpg',
+          openRead: () {
+            reads++;
+            return file.openRead();
+          },
+          sizeBytes: jpeg.length,
+          localPath: file.path,
+        );
+        await AcpPhotoCopies.make(photo);
+        AcpPhotoCopies.retryFailed(photo);
+        await AcpPhotoCopies.workOn(photo);
+        return (!identical(AcpPhotoCopies.current(photo), photo), reads);
+      }
+
+      expect(await decode(0xC2), (false, 1));
+      // A phone's photo of that size is decoded at a part of it.
+      expect(await decode(0xC0), (true, 1));
+    });
+
     group('a prompt', () {
       Future<List<AcpContentBlock>> prepare(
         AcpAttachmentCandidate photo, {

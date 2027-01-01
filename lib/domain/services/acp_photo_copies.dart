@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -94,6 +95,23 @@ abstract final class AcpPhotoCopies {
   return (width: (width * scale).round(), height: (height * scale).round());
 }
 
+/// The most pixels to decode at full size, at 4 bytes each or 8 for strong
+/// colours. iPhones take photos of up to 48.8 million.
+const _maxFullPixels = 50000000;
+
+/// Whether [jpeg] can be decoded at a part of its size from the start.
+///
+/// A progressive one needs memory for all of its pixels first.
+bool _isSequentialJpeg(Uint8List jpeg) {
+  for (var at = 2; at + 3 < jpeg.length && jpeg[at] == 0xFF;) {
+    final marker = jpeg[at + 1];
+    if (marker == 0xC0 || marker == 0xC1) return true;
+    if (marker == 0xC2 || marker == 0xDA) return false;
+    at += 2 + (jpeg[at + 2] << 8 | jpeg[at + 3]);
+  }
+  return false;
+}
+
 Future<AcpMemoryAttachmentCandidate?> _smallerCopy(
   AcpAttachmentCandidate photo,
 ) async {
@@ -143,6 +161,16 @@ Future<AcpMemoryAttachmentCandidate?> _smallerCopy(
   final int height;
   final ByteData? pixels;
   try {
+    // The size comes from the file and may be wrong, so check it before
+    // memory is set aside for the pixels.
+    if (picture.width * picture.height > _maxFullPixels) {
+      if (type != 'image/jpeg') return null;
+      final jpeg =
+          bytes ??
+          await File((photo as AcpLocalFileAttachmentCandidate).localPath!)
+              .readAsBytes();
+      if (!_isSequentialJpeg(jpeg)) return null;
+    }
     final target = isBitmap
         ? (width: picture.width, height: picture.height)
         : acpPhotoSize(picture.width, picture.height);
