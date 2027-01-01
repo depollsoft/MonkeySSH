@@ -1,5 +1,5 @@
 /// Installs a saved or freshly generated SSH public key into a remote
-/// `~/.ssh/authorized_keys`, and optionally verifies key-only login and
+/// authorized keys file, and optionally verifies key-only login and
 /// updates the saved host to select that key.
 library;
 
@@ -33,7 +33,7 @@ enum KeyInstallMode {
   hostKeyLogin,
 
   /// Active session flow from the overflow menu: install any key into
-  /// `~/.ssh/authorized_keys` and optionally update the saved host to use it.
+  /// the remote account and optionally update the saved host to use it.
   authorizedKey,
 }
 
@@ -93,7 +93,7 @@ SshKeyType _generationType(int selectedId) => selectedId == _generateHybridKey
 const _minPinnedFooterHeight = 420.0;
 
 /// Modal bottom sheet body for installing an SSH public key into
-/// `~/.ssh/authorized_keys` and optionally switching the saved host to it.
+/// the remote account and optionally switching the saved host to it.
 class KeyInstallSheet extends ConsumerStatefulWidget {
   /// Creates the install flow for [host].
   const KeyInstallSheet({
@@ -128,6 +128,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
   SshKey? _key;
   ({SshSession session, Host host})? _verifiedLogin;
   AuthorizedKeyInstallOutcome? _outcome;
+  var _file = AuthorizedKeyFile.posix;
   var _plannedUpdateHost = true;
   var _hostUpdated = false;
   var _passwordRemoved = false;
@@ -443,6 +444,30 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     }
   }
 
+  Future<bool> _confirmAdministratorAccess(SshKey key) async =>
+      await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Authorize all administrators?'),
+          content: Text(
+            'Windows uses a shared file on this host. Adding ${key.name} to '
+            '${AuthorizedKeyFile.administrators.path} allows anyone with the '
+            'private key to sign in as any administrator on this host.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Add Key'),
+            ),
+          ],
+        ),
+      ) ??
+      false;
+
   bool _isLiveSessionDisconnected(SshSession session) {
     final trackedState = ref.read(activeSessionsProvider)[session.connectionId];
     return trackedState != null
@@ -469,6 +494,9 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       _error = null;
       _errorDetail = null;
       _outcome = null;
+      _file = (liveSession?.remoteIsWindows ?? false)
+          ? AuthorizedKeyFile.windows
+          : AuthorizedKeyFile.posix;
       _plannedUpdateHost = updateHost;
       _replaceForKeyId = null;
       _hostUpdated = false;
@@ -615,19 +643,38 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
           }
         }
         session = resolvedSession;
+        if (session.remoteIsWindows) _file = AuthorizedKeyFile.windows;
         _setStage(KeyInstallStage.connect, _StageState.done);
       }
 
       stage = KeyInstallStage.install;
       _setStage(KeyInstallStage.install, _StageState.active);
-      final outcome = replace
+      var outcome = replace
           ? await service.replaceConnectionKey(session, key, verified: false)
           : await service.installKey(session, key);
+      if (_file == AuthorizedKeyFile.windows &&
+          outcome == AuthorizedKeyInstallOutcome.confirmAdministrators) {
+        if (!mounted) return;
+        _setStage(KeyInstallStage.install, _StageState.pending);
+        final confirmed = await _confirmAdministratorAccess(key);
+        if (!mounted) return;
+        if (!confirmed) {
+          setState(() => _phase = _Phase.choose);
+          return;
+        }
+        _setStage(KeyInstallStage.install, _StageState.active);
+        _file = AuthorizedKeyFile.administrators;
+        outcome = await service.installKey(
+          session,
+          key,
+          forAdministrators: true,
+        );
+      }
       _outcome = outcome;
       if (!authorizedKeyInstallSucceeded(outcome)) {
         _fail(
           KeyInstallStage.install,
-          describeAuthorizedKeyInstallOutcome(outcome),
+          describeAuthorizedKeyInstallOutcome(outcome, file: _file),
         );
         return;
       }
@@ -803,9 +850,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     final isAlreadyHostKey =
         selectedKey != null && liveHost.keyId == selectedKey.id;
     final canUpdateHost =
-        !isRemoteWindows &&
-        !isAlreadyHostKey &&
-        (liveSession == null || _sessionMatchesSavedHost);
+        !isAlreadyHostKey && (liveSession == null || _sessionMatchesSavedHost);
     final effectiveUpdateHost =
         widget.mode == KeyInstallMode.hostKeyLogin ||
         (canUpdateHost && _updateHostPreference);
@@ -972,13 +1017,12 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
         ),
         const SizedBox(height: FluttyTheme.spacingMd),
       ] else if (isRemoteWindows) ...[
-        const _StatusBanner(
-          icon: Icons.info_outline_rounded,
-          tone: _BannerTone.warning,
-          message:
-              'Windows hosts keep authorized keys outside '
-              '~/\u2060.ssh/\u2060authorized_keys. Select a key below to copy '
-              'or share its public key instead.',
+        Text(
+          'Adds a public key to your Windows account. If OpenSSH uses a '
+          'shared file for administrators, you’ll be asked before adding it.',
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: colorScheme.onSurfaceVariant,
+          ),
         ),
         const SizedBox(height: FluttyTheme.spacingMd),
       ] else ...[
@@ -1057,7 +1101,24 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
           ),
         ),
       ],
-      if (widget.mode == KeyInstallMode.authorizedKey && !isRemoteWindows) ...[
+      if (isRemoteWindows)
+        TextButton.icon(
+          onPressed: keysLoading || _busy
+              ? null
+              : () => unawaited(
+                  _shareSelectedKey(
+                    keys,
+                    liveHost,
+                    effectiveSelectedId: effectiveSelectedId,
+                    forWindowsHost: true,
+                  ),
+                ),
+          icon: const Icon(Icons.qr_code_2),
+          label: Text(
+            selectedKey == null ? 'Generate & Share Key' : 'Share Public Key',
+          ),
+        ),
+      if (widget.mode == KeyInstallMode.authorizedKey) ...[
         const SizedBox(height: FluttyTheme.spacingMd),
         const _SectionLabel('host sign-in'),
         const SizedBox(height: FluttyTheme.spacingSm),
@@ -1087,46 +1148,26 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       ],
     ];
 
-    final Widget footer;
-    if (isRemoteWindows) {
-      footer = FilledButton.icon(
-        onPressed: keysLoading || _busy
-            ? null
-            : () => unawaited(
-                _shareSelectedKey(
-                  keys,
-                  liveHost,
-                  effectiveSelectedId: effectiveSelectedId,
-                  forWindowsHost: isRemoteWindows,
-                ),
+    final actionLabel = replace
+        ? 'Replace & Use Key'
+        : widget.mode == KeyInstallMode.hostKeyLogin
+        ? 'Install Key'
+        : (effectiveUpdateHost ? 'Install & Use Key' : 'Install Key');
+    final footer = FilledButton.icon(
+      onPressed: keysLoading || isLiveSessionDisconnected || _busy
+          ? null
+          : () => unawaited(
+              _start(
+                keys,
+                liveHost,
+                updateHost: effectiveUpdateHost || replace,
+                replace: replace,
+                effectiveSelectedId: effectiveSelectedId,
               ),
-        icon: const Icon(Icons.qr_code_2),
-        label: Text(
-          selectedKey == null ? 'Generate & Share Key' : 'Share Public Key',
-        ),
-      );
-    } else {
-      final actionLabel = replace
-          ? 'Replace & Use Key'
-          : widget.mode == KeyInstallMode.hostKeyLogin
-          ? 'Install Key'
-          : (effectiveUpdateHost ? 'Install & Use Key' : 'Install Key');
-      footer = FilledButton.icon(
-        onPressed: keysLoading || isLiveSessionDisconnected || _busy
-            ? null
-            : () => unawaited(
-                _start(
-                  keys,
-                  liveHost,
-                  updateHost: effectiveUpdateHost || replace,
-                  replace: replace,
-                  effectiveSelectedId: effectiveSelectedId,
-                ),
-              ),
-        icon: const Icon(Icons.vpn_key_outlined),
-        label: Text(actionLabel),
-      );
-    }
+            ),
+      icon: const Icon(Icons.vpn_key_outlined),
+      label: Text(actionLabel),
+    );
 
     return (body, footer);
   }
@@ -1161,11 +1202,10 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
                 ],
               ]
             : [
-                const TextSpan(text: 'MonkeySSH adds a public key to '),
-                monoSpan,
                 const TextSpan(
                   text:
-                      ' on this host, then reconnects with only the key to '
+                      'MonkeySSH adds a public key to this host, then '
+                      'reconnects with only the key to '
                       'check it works. The saved password stays until you '
                       'choose to remove it.',
                 ),
@@ -1225,8 +1265,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      'Installing ensures this key is present in '
-                      '~/.ssh/authorized_keys.',
+                      'Installing ensures this key is authorized on the host.',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: colorScheme.onSurfaceVariant,
                       ),
@@ -1451,9 +1490,7 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
             onPressed: () => showPublicKeyShareSheet(
               context,
               key,
-              forWindowsHost:
-                  _outcome == AuthorizedKeyInstallOutcome.unsupportedPlatform ||
-                  (widget.session?.remoteIsWindows ?? false),
+              forWindowsHost: _file != AuthorizedKeyFile.posix,
             ),
             icon: const Icon(Icons.qr_code_2),
             label: const Text('Add the Key by Hand'),
@@ -1557,6 +1594,8 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
     } else {
       headline = alreadyPresent
           ? '$keyName is already authorized.'
+          : _file == AuthorizedKeyFile.administrators
+          ? '$keyName added for all administrators.'
           : '$keyName added to authorized_keys.';
       if (liveHost.keyId == key?.id) {
         detail = '${liveHost.label} is already configured to use this key.';
@@ -1624,8 +1663,8 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
                       _outcome == AuthorizedKeyInstallOutcome.replaced
                           ? 'replaced key in ~/.ssh/authorized_keys'
                           : alreadyPresent
-                          ? 'already in ~/.ssh/authorized_keys'
-                          : 'added to ~/.ssh/authorized_keys',
+                          ? 'already in ${_file.path}'
+                          : 'added to ${_file.path}',
                       style: FluttyTheme.monoStyle.copyWith(
                         fontSize: 12,
                         color: colorScheme.onPrimaryContainer,

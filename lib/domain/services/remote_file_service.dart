@@ -596,9 +596,19 @@ class RemoteFileDownloadCancelToken {
   void cancel() {
     if (_isCancelled) return;
     _isCancelled = true;
-    for (final callback in _callbacks) {
+    for (final callback in _callbacks.toList()) {
       callback();
     }
+  }
+
+  /// Runs [stop] when cancelled. Returns a callback to stop listening.
+  void Function() onCancel(void Function() stop) {
+    if (_isCancelled) {
+      stop();
+    } else {
+      _callbacks.add(stop);
+    }
+    return () => _callbacks.remove(stop);
   }
 
   /// Throws if cancellation has been requested.
@@ -818,7 +828,7 @@ class RemoteFileService {
         },
       ),
     );
-    cancelToken?._callbacks.add(cancel);
+    final stopListening = cancelToken?.onCancel(cancel);
     try {
       cancelToken?.throwIfCancelled();
       final localFile = await File(localPath).open(mode: FileMode.write);
@@ -840,7 +850,7 @@ class RemoteFileService {
         await localFile.close();
       }
     } finally {
-      cancelToken?._callbacks.remove(cancel);
+      stopListening?.call();
       await closeRemote();
     }
     cancelToken?.throwIfCancelled();

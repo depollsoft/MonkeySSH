@@ -161,7 +161,7 @@ class PublicKeyShareSheet extends StatelessWidget {
             forWindowsHost
                 ? 'Scan it from another device, or copy or share this key and '
                       r'add it to %USERPROFILE%\.ssh\authorized_keys (or '
-                      r'C:\ProgramData\ssh\administrators_authorized_keys '
+                      r'%ProgramData%\ssh\administrators_authorized_keys '
                       'for administrators) on the Windows host.'
                 : 'Scan it from another device, or send the install command '
                       'and paste it into a terminal on the server.',

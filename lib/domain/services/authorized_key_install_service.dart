@@ -1,4 +1,4 @@
-/// Installs a saved public key in a remote `~/.ssh/authorized_keys` over an
+/// Installs a saved public key on a remote host over an
 /// open SSH session, then proves key-only login works before the host stops
 /// using its saved password.
 ///
@@ -22,6 +22,7 @@ import 'ssh_exec_queue.dart';
 import 'ssh_identity_cache.dart';
 import 'ssh_service.dart';
 import 'ssh_wire.dart';
+import 'windows_authorized_keys.dart';
 
 /// Marker printed by the install script so login banners cannot confuse the
 /// result parser.
@@ -108,7 +109,7 @@ String buildAuthorizedKeyLine(String publicKey, {String? comment}) {
       : '$type $blob $trimmedComment';
 }
 
-/// The only command line sent to the server for an install.
+/// The only command line sent to a POSIX server for an install.
 ///
 /// sshd hands the exec command to the account's login shell, which may be
 /// fish or csh and would misread POSIX quoting. So the command line is this
@@ -314,6 +315,23 @@ String buildManualAuthorizedKeyCommand(String keyLine) {
       "printf \"\\n%s\\n\" \"$keyLine\" >> authorized_keys'";
 }
 
+/// Standard OpenSSH key files. Keep actual remote paths out of diagnostics.
+enum AuthorizedKeyFile {
+  /// Personal key file on POSIX hosts.
+  posix('~/.ssh/authorized_keys'),
+
+  /// Personal key file on Windows.
+  windows(r'%USERPROFILE%\.ssh\authorized_keys'),
+
+  /// Windows OpenSSH's shared key file for local administrators.
+  administrators(r'%ProgramData%\ssh\administrators_authorized_keys');
+
+  const AuthorizedKeyFile(this.path);
+
+  /// Display path using the host's environment variable syntax.
+  final String path;
+}
+
 /// What happened to `authorized_keys`.
 enum AuthorizedKeyInstallOutcome {
   /// The key line was added.
@@ -347,8 +365,11 @@ enum AuthorizedKeyInstallOutcome {
   /// `authorized_keys` could not be updated.
   fileNotWritable,
 
-  /// The host is Windows; its authorized keys live elsewhere.
-  unsupportedPlatform,
+  /// The server uses a shared administrators file. Nothing was written.
+  confirmAdministrators,
+
+  /// Windows OpenSSH uses a custom or changed AuthorizedKeysFile.
+  customFile,
 
   /// The script did not report a result (for example a restricted shell).
   unexpectedOutput,
@@ -361,6 +382,9 @@ AuthorizedKeyInstallOutcome parseAuthorizedKeyInstallOutput(String output) {
     multiLine: true,
   ).allMatches(output).lastOrNull;
   return switch (match?.group(1)) {
+    'confirm_administrators' =>
+      AuthorizedKeyInstallOutcome.confirmAdministrators,
+    'custom_file' => AuthorizedKeyInstallOutcome.customFile,
     'added' => AuthorizedKeyInstallOutcome.added,
     'present' => AuthorizedKeyInstallOutcome.alreadyPresent,
     'busy' => AuthorizedKeyInstallOutcome.busy,
@@ -378,9 +402,10 @@ AuthorizedKeyInstallOutcome parseAuthorizedKeyInstallOutput(String output) {
 
 /// User-facing text for an install outcome.
 String describeAuthorizedKeyInstallOutcome(
-  AuthorizedKeyInstallOutcome outcome,
-) => switch (outcome) {
-  AuthorizedKeyInstallOutcome.added => 'Key added to ~/.ssh/authorized_keys.',
+  AuthorizedKeyInstallOutcome outcome, {
+  AuthorizedKeyFile file = AuthorizedKeyFile.posix,
+}) => switch (outcome) {
+  AuthorizedKeyInstallOutcome.added => 'Key added to ${file.path}.',
   AuthorizedKeyInstallOutcome.replaced =>
     'Replaced the connection key in ~/.ssh/authorized_keys.',
   AuthorizedKeyInstallOutcome.cannotReplace =>
@@ -391,20 +416,23 @@ String describeAuthorizedKeyInstallOutcome(
   AuthorizedKeyInstallOutcome.lockUnavailable =>
     'The host needs flock or lockf to update authorized_keys safely.',
   AuthorizedKeyInstallOutcome.alreadyPresent =>
-    'The key was already in ~/.ssh/authorized_keys.',
+    'The key was already in ${file.path}.',
   AuthorizedKeyInstallOutcome.restrictedCopy =>
-    'This key is already in ~/.ssh/authorized_keys with restrictions (such '
+    'This key is already in ${file.path} with restrictions (such '
         'as command=, from= or restrict), so it can’t be used for a normal '
         'login. Generate a new key for MonkeySSH instead.',
   AuthorizedKeyInstallOutcome.noHomeDirectory =>
     'The server account has no home directory to hold authorized_keys.',
   AuthorizedKeyInstallOutcome.directoryNotWritable =>
-    'Couldn’t create ~/.ssh on the server.',
+    file == AuthorizedKeyFile.posix
+        ? 'Couldn’t create ~/.ssh on the server.'
+        : 'Couldn’t open the folder for ${file.path} on the server.',
   AuthorizedKeyInstallOutcome.fileNotWritable =>
-    'Couldn’t write ~/.ssh/authorized_keys on the server.',
-  AuthorizedKeyInstallOutcome.unsupportedPlatform =>
-    'Windows servers keep authorized keys elsewhere. Copy the public key '
-        'and add it there by hand.',
+    'Couldn’t write ${file.path} on the server.',
+  AuthorizedKeyInstallOutcome.confirmAdministrators =>
+    'This file authorizes keys for all administrator accounts on this host.',
+  AuthorizedKeyInstallOutcome.customFile =>
+    'Check the server’s AuthorizedKeysFile setting and add the key by hand.',
   AuthorizedKeyInstallOutcome.unexpectedOutput =>
     'The server didn’t run the install script. Its login shell may be '
         'restricted.',
@@ -448,16 +476,27 @@ class AuthorizedKeyInstallService {
   final KeyLoginConnector _connectKeyOnly;
   final DiagnosticsLogger _diagnostics;
 
-  /// Appends [key]'s public key to `~/.ssh/authorized_keys` over [session].
+  /// Appends [key]'s public key over [session]. Only pass [forAdministrators]
+  /// after the user has agreed to authorize the key for all administrators.
   Future<AuthorizedKeyInstallOutcome> installKey(
     SshSession session,
-    SshKey key,
-  ) => _runScript(
-    session,
-    buildAuthorizedKeyInstallScript(
-      buildAuthorizedKeyLine(key.publicKey, comment: key.name),
-    ),
-  );
+    SshKey key, {
+    bool forAdministrators = false,
+  }) {
+    final line = buildAuthorizedKeyLine(key.publicKey, comment: key.name);
+    if (session.remoteIsWindows) {
+      return _runScript(
+        session,
+        windowsAuthorizedKeyCommand(forAdministrators: forAdministrators),
+        '$line\n',
+      );
+    }
+    return _runScript(
+      session,
+      authorizedKeyInstallCommand,
+      buildAuthorizedKeyInstallScript(line),
+    );
+  }
 
   /// Stage the new key without removing access, or finish the replacement
   /// after a successful key-only login and saved host update.
@@ -466,10 +505,14 @@ class AuthorizedKeyInstallService {
     SshKey key, {
     required bool verified,
   }) async {
+    if (session.remoteIsWindows) {
+      return AuthorizedKeyInstallOutcome.cannotReplace;
+    }
     final current = session.authenticatedPublicKey;
     if (current == null) return AuthorizedKeyInstallOutcome.cannotReplace;
     return _runScript(
       session,
+      authorizedKeyInstallCommand,
       buildAuthorizedKeyReplacementScript(
         current,
         buildAuthorizedKeyLine(key.publicKey, comment: key.name),
@@ -480,17 +523,11 @@ class AuthorizedKeyInstallService {
 
   Future<AuthorizedKeyInstallOutcome> _runScript(
     SshSession session,
-    String script,
+    String command,
+    String input,
   ) async {
-    if (session.remoteIsWindows) {
-      _logOutcome(session, AuthorizedKeyInstallOutcome.unsupportedPlatform);
-      return AuthorizedKeyInstallOutcome.unsupportedPlatform;
-    }
     final output = await session.runQueuedExec(() async {
-      final exec = await openSshExec(
-        session.execute(authorizedKeyInstallCommand),
-        _installTimeout,
-      );
+      final exec = await openSshExec(session.execute(command), _installTimeout);
       var finished = false;
       try {
         final stdout = StringBuffer();
@@ -501,7 +538,7 @@ class AuthorizedKeyInstallService {
               .forEach(stdout.write),
           exec.stderr.drain<void>(),
         ]);
-        exec.stdin.add(Uint8List.fromList(utf8.encode(script)));
+        exec.stdin.add(Uint8List.fromList(utf8.encode(input)));
         await Future.wait<void>([reading, exec.stdin.close(), exec.done])
             .timeout(_installTimeout);
         finished = true;
@@ -645,8 +682,19 @@ class AuthorizedKeyInstallService {
         final output = await client
             .run('echo $keyLoginVerifiedMarker', runInPty: true, stderr: false)
             .timeout(_verifyCommandTimeout);
+        var text = utf8.decode(output, allowMalformed: true);
+        if (session.remoteIsWindows) {
+          // ConPTY can prefix the first line with a window title and cursor
+          // controls. Still require the marker to occupy a line by itself.
+          text = text.replaceAll(
+            RegExp(
+              r'\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])',
+            ),
+            '',
+          );
+        }
         shellWorks = const LineSplitter()
-            .convert(utf8.decode(output, allowMalformed: true))
+            .convert(text)
             .any((line) => line.trim() == keyLoginVerifiedMarker);
       } on Object catch (error) {
         _diagnostics.debug(
