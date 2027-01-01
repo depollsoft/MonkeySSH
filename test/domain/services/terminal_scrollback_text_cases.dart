@@ -145,6 +145,17 @@ void registerDomainServicesTerminalScrollbackTextTests() {
         );
       });
 
+      test('preserves internal padding across soft wraps', () async {
+        final line = 'before${' ' * 10000}after';
+        final terminal = Terminal()
+          ..resize(40, 8)
+          ..write('$line   \r\nnext  ');
+        expect(
+          await readTerminalBufferPlainText(terminal.buffer),
+          '$line\nnext\n',
+        );
+      });
+
       test('an empty buffer exports nothing', () async {
         final terminal = Terminal()..resize(10, 4);
         expect(await readTerminalBufferPlainText(terminal.buffer), '');

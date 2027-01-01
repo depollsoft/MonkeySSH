@@ -246,15 +246,23 @@ Future<String?> readTerminalBufferPlainText(
   return terminalTextLinesToPlainText(lines.map((line) => line.text));
 }
 
-final _trailingSpaces = RegExp(r' +$');
+/// Trims only the ASCII spaces at the end of a terminal line.
+///
+/// A soft-wrapped line can have thousands of spaces before more text. Start
+/// at the end so that run costs no more than any other part of the line.
+String trimTerminalLinePadding(String line) {
+  var end = line.length;
+  while (end > 0 && line.codeUnitAt(end - 1) == 0x20) {
+    end--;
+  }
+  return end == line.length ? line : line.substring(0, end);
+}
 
 /// Joins hard lines into export text: trailing spaces are trimmed from each
 /// line and trailing blank lines are dropped. Non-empty text ends with a
 /// newline.
 String terminalTextLinesToPlainText(Iterable<String> lines) {
-  final trimmed = [
-    for (final line in lines) line.replaceFirst(_trailingSpaces, ''),
-  ];
+  final trimmed = [for (final line in lines) trimTerminalLinePadding(line)];
   var end = trimmed.length;
   while (end > 0 && trimmed[end - 1].isEmpty) {
     end--;
