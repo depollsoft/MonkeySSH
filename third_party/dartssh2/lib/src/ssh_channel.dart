@@ -83,9 +83,14 @@ class SSHChannelController {
   /// never come if this side closes the channel or the connection is lost.
   Completer<void>? _outputTurn;
 
-  void _endOutputWait() {
-    _outputTurn?.complete();
-    _outputTurn = null;
+  // The socket can outlive a closed channel. Its listener only needs the
+  // signal for this turn, not the channel or any queued data.
+  static Completer<void> _waitForSocket(Future<void> drained) {
+    final turn = Completer<void>();
+    unawaited(drained.then((_) {
+      if (!turn.isCompleted) turn.complete();
+    }));
+    return turn;
   }
 
   /// A [StreamController] that receives data from the remote side.
@@ -490,7 +495,8 @@ class SSHChannelController {
     if (_done.isCompleted) return;
     if (_hasSentEOF) return;
     _hasSentEOF = true;
-    _endOutputWait();
+    final turn = _outputTurn;
+    if (turn != null && !turn.isCompleted) turn.complete();
 
     try {
       sendMessage(SSH_Message_Channel_EOF(recipientChannel: remoteId));
@@ -559,11 +565,9 @@ class SSHChannelController {
       if (_uncheckedOutputBytes >= _smallOutputBytes) {
         final drained = transportDrained?.call();
         if (drained != null && !_hasSentEOF) {
-          final turn = _outputTurn = Completer<void>();
-          unawaited(drained.then((_) {
-            if (identical(turn, _outputTurn)) _endOutputWait();
-          }));
+          final turn = _outputTurn = _waitForSocket(drained);
           await turn.future;
+          _outputTurn = null;
         }
         _uncheckedOutputBytes = 0;
       }

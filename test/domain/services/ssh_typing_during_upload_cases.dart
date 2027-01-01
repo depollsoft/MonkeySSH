@@ -254,6 +254,8 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       expect(upload.pendingOutputBytes, _bytes.length - _packet);
       hooks
         ..kexType = SSHKexType.x25519
+        ..hostkeyType = SSHHostkeyType.ed25519
+        ..clientCipherType = SSHCipherType.aes256gcm
         ..serverCipherType = SSHCipherType.aes256gcm
         ..sharedSecret = BigInt.one
         ..exchangeHash = Uint8List(32)
@@ -356,6 +358,15 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       }
       await _pause(20);
       expect(keys, 1024);
+    });
+
+    test('cancelling a partially sent buffer drops the unsent part', () async {
+      final consumer = SSHChannelDataConsumer(
+        Stream.value(SSHChannelData(Uint8List(2 * _packet))),
+      );
+      expect((await consumer.read(_packet))!.bytes.length, _packet);
+      await consumer.cancel();
+      expect(await consumer.read(_packet), isNull);
     });
 
     test('sends nothing more once it is closed', () async {
