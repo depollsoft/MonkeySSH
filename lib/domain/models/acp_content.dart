@@ -1,4 +1,11 @@
+import 'dart:convert';
+
+import 'package:collection/collection.dart';
+import 'package:crypto/crypto.dart' as crypto;
+import 'package:flutter/foundation.dart' show compute;
+
 import 'acp_json.dart';
+import 'acp_late_picture.dart';
 
 /// Display hints attached to ACP content.
 final class AcpAnnotations implements AcpExtensible {
@@ -141,6 +148,9 @@ sealed class AcpMediaContent extends AcpContentBlock {
   /// Base64-encoded media.
   final String data;
 
+  /// The length of [data], also while that is still to come.
+  int get dataLength => data.length;
+
   /// Media MIME type.
   final String mimeType;
 
@@ -172,6 +182,7 @@ final class AcpImageContent extends AcpMediaContent {
     required super.mimeType,
     super.annotations,
     this.uri,
+    this.latePicture,
     super.meta = const <String, Object?>{},
     super.extensions = const <String, Object?>{},
   });
@@ -184,6 +195,9 @@ final class AcpImageContent extends AcpMediaContent {
     data: AcpJson.string(json, 'data') ?? '',
     mimeType: AcpJson.string(json, 'mimeType') ?? '',
     uri: AcpJson.string(json, 'uri'),
+    latePicture: (AcpJson.string(json, 'data') ?? '').isEmpty
+        ? AcpLatePicture.fromJson(json[AcpLatePicture.field])
+        : null,
     annotations: annotations,
     meta: AcpJson.meta(json),
     extensions: AcpJson.extensions(json, const [
@@ -192,11 +206,55 @@ final class AcpImageContent extends AcpMediaContent {
       'mimeType',
       'uri',
       'annotations',
+      AcpLatePicture.field,
     ]),
   );
 
   /// Optional media URI.
   final String? uri;
+
+  /// The picture that the host sends after the words, or `null` when it came
+  /// with them. [data] is empty until it is here.
+  final AcpLatePicture? latePicture;
+
+  @override
+  String get data => latePicture?.data ?? super.data;
+
+  @override
+  int get dataLength => latePicture?.size ?? super.dataLength;
+
+  /// Hash of the base64 text, as it appears in a deferred picture mark.
+  static String hashData(String data) =>
+      crypto.sha256.convert(utf8.encode(data)).toString();
+
+  static final _hashes = Expando<String>('ACP picture hash');
+
+  String? get _knownHash => latePicture?.hash ?? _hashes[this];
+
+  /// Checks an inline picture for reuse without blocking the UI.
+  Future<String> pictureHash() async {
+    if (_knownHash case final hash?) return hash;
+    final hash = await compute(hashData, data);
+    _hashes[this] = hash;
+    return hash;
+  }
+
+  /// Compares pictures across history pages even when only one has its data.
+  /// Excludes the host's location and display hints from the comparison.
+  AcpJsonMap comparisonJson() => toJson()
+    ..remove(AcpLatePicture.field)
+    ..['data'] = [dataLength, _knownHash ?? (_hashes[this] = hashData(data))];
+
+  /// Whether [other] is the same image, including its metadata.
+  bool matches(AcpImageContent other) {
+    if (dataLength != other.dataLength) return false;
+    if (latePicture == null && other.latePicture == null) {
+      return _same(toJson(), other.toJson());
+    }
+    return _same(comparisonJson(), other.comparisonJson());
+  }
+
+  static final _same = const DeepCollectionEquality().equals;
 
   @override
   String get type => 'image';
@@ -205,6 +263,8 @@ final class AcpImageContent extends AcpMediaContent {
   AcpJsonMap toJson() => <String, Object?>{
     ...super.toJson(),
     if (uri != null) 'uri': uri,
+    if (latePicture case final picture? when picture.data == null)
+      AcpLatePicture.field: picture.toJson(),
   };
 }
 

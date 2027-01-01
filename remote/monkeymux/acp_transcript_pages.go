@@ -51,7 +51,7 @@ const (
 type acpHistoryRequest struct {
 	Ref       uint64 `json:"ref"`
 	SessionID string `json:"sessionId"`
-	// Op is "index" or "page".
+	// Op is "index", "page" or "picture".
 	Op    string `json:"op"`
 	Epoch uint64 `json:"epoch"`
 	// Anchors name, for an index, entries the view has, oldest first.
@@ -67,6 +67,8 @@ type acpHistoryRequest struct {
 	// Rewound asks for the page that ends where the last rewind to that cursor
 	// took place, without what came since, which the view was sent.
 	Rewound string `json:"rewound"`
+	// Picture asks for part of a picture that came as a mark.
+	Picture acpPictureRequest `json:"picture"`
 }
 
 // acpHistoryAnchor names a message or tool call by its ID, or a prompt by its
@@ -108,6 +110,8 @@ type acpHistoryReply struct {
 	// Children are all subagents of the conversation, wherever they started. It
 	// comes with what a rewind left, so that a view knows which it removed.
 	Children []string `json:"children,omitempty"`
+	// Picture answers a request for part of one.
+	Picture *acpPicturePiece `json:"picture,omitempty"`
 }
 
 // acpTranscriptEpoch is what began an epoch: a load that replaced the
@@ -449,11 +453,19 @@ func (b *acpBridge) historyOp(client *acpBridgeClient, data json.RawMessage) {
 		reply = b.historyIndexLocked(request)
 		b.mu.Unlock()
 	case "page":
-		reply = b.historyPage(request)
+		reply = b.historyPage(request, client.latePictures)
+	case "picture":
+		reply.Picture = b.picturePiece(client, request.SessionID, request.Picture)
 	default:
 		return
 	}
-	body, err := gzipAcpHistory(reply)
+	level := gzip.DefaultCompression
+	if reply.Picture != nil {
+		// Base64 of what is compressed already: all there is to gain is that a
+		// character needs six bits, which this finds as well, and much sooner.
+		level = gzip.HuffmanOnly
+	}
+	body, err := gzipAcpHistory(reply, level)
 	if err != nil {
 		return
 	}
@@ -472,9 +484,12 @@ func (b *acpBridge) historyOp(client *acpBridgeClient, data json.RawMessage) {
 	})
 }
 
-func gzipAcpHistory(reply acpHistoryReply) ([]byte, error) {
+func gzipAcpHistory(reply acpHistoryReply, level int) ([]byte, error) {
 	var packed bytes.Buffer
-	writer := gzip.NewWriter(&packed)
+	writer, err := gzip.NewWriterLevel(&packed, level)
+	if err != nil {
+		return nil, err
+	}
 	encoder := json.NewEncoder(writer)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(reply); err != nil {
@@ -604,7 +619,9 @@ type acpHistorySpan struct {
 	prompt  bool
 }
 
-func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
+// historyPage returns a page of a conversation, with a mark for each larger
+// picture if the view takes those late.
+func (b *acpBridge) historyPage(request acpHistoryRequest, latePictures bool) acpHistoryReply {
 	b.mu.Lock()
 	// What came from there on is left out.
 	end := b.transcript.serial
@@ -690,9 +707,10 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 
 	// The data of entries in a file is read without the lock.
 	type frame struct {
-		kind    string
-		data    json.RawMessage
-		spilled acpSpilledData
+		kind     string
+		data     json.RawMessage
+		spilled  acpSpilledData
+		sequence uint64
 	}
 	var frames []frame
 	heard := func(sessionID string) {
@@ -727,10 +745,10 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 		heard(entry.sessionID)
 		if file := entry.spilled.file; file != nil {
 			file.refs++
-			frames = append(frames, frame{kind: entry.kind, spilled: entry.spilled})
+			frames = append(frames, frame{kind: entry.kind, spilled: entry.spilled, sequence: entry.sequence})
 			continue
 		}
-		frames = append(frames, frame{kind: entry.kind, data: entry.encoded()})
+		frames = append(frames, frame{kind: entry.kind, data: entry.encoded(), sequence: entry.sequence})
 	}
 	announce(b.transcript.serial)
 	for _, cursor := range b.transcript.cursors {
@@ -750,7 +768,20 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 	left := acpHistoryPageMaxBytes
 	fits := make([]bool, len(frames))
 	for index := len(frames) - 1; index >= 0; index-- {
-		if size := len(frames[index].data) + frames[index].spilled.length; size <= left {
+		frame := &frames[index]
+		data := frame.data
+		size := len(data) + frame.spilled.length
+		if latePictures {
+			// Count the marks the view receives. A single message can hold
+			// more pictures than fit inline, and cannot span two pages.
+			if frame.spilled.file != nil {
+				data, _ = frame.spilled.read()
+			}
+			data = acpWithPicturesLate(data, frame.sequence, false)
+			size = len(data)
+		}
+		if size <= left {
+			frame.data = data
 			fits[index], left = true, left-size
 		}
 	}
@@ -758,7 +789,9 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 	noted := map[string]bool{}
 	standIns := 0
 	for index, frame := range frames {
-		if frame.spilled.file != nil {
+		// Keep only a page of file data in memory. For an oversized frame
+		// read it again here to make the stand-in in chronological order.
+		if frame.spilled.file != nil && (!latePictures || !fits[index]) {
 			frame.data, _ = frame.spilled.read()
 		}
 		if !fits[index] {

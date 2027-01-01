@@ -40,6 +40,10 @@ const monkeyMuxAcpHistoryPagesCapability = 'history_pages';
 /// what it has.
 const monkeyMuxAcpHistoryRewindsCapability = 'history_rewinds';
 
+/// Capability a bridge advertises when it can send the larger pictures of a
+/// conversation after the words, and a client when it asks for them.
+const monkeyMuxAcpLatePicturesCapability = 'late_pictures';
+
 /// Helper failure message for a locked Cursor Agent login keychain.
 ///
 /// Mirrors `errCursorAgentKeychainLocked` in `remote/monkeymux/acp_bridge.go`;

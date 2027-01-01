@@ -259,6 +259,14 @@ AcpHistoryIndex _readIndex(String body) {
   );
 }
 
+/// Reads the answer to a request for a part of a picture.
+({String data, bool gone}) readAcpHistoryPicture(String body) =>
+    switch (_unpack(body)['picture']) {
+      {'data': final String data} => (data: data, gone: false),
+      {'gone': true} => (data: '', gone: true),
+      _ => throw const FormatException('The bridge sent an invalid picture.'),
+    };
+
 /// How far apart the entries of two positions are numbered. One message or
 /// tool call makes far fewer entries.
 const _ordersPerPosition = 1024;

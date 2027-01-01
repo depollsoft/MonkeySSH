@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart' as domain;
+import 'package:monkeyssh/domain/services/acp_late_picture_loader.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_history.dart';
 import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
@@ -77,6 +78,7 @@ void main() {
   late domain.AcpTimelineBuilder live;
   late AcpChatHistory history;
   late AcpSessionState session;
+  final pages = <domain.AcpTimeline>[];
   var available = true;
 
   void start({
@@ -97,11 +99,13 @@ void main() {
       hasCursors: hasCursors,
     );
     then?.call(host);
+    pages.clear();
     live = host.live(turns: liveTurns, maxEntries: liveMaxEntries);
     available = true;
     history = AcpChatHistory(
       request: host.request,
       available: () => available,
+      onPage: pages.add,
       maxEntries: maxEntries,
       maxPagesBytes: maxPagesBytes,
       retryDelay: retryDelay,
@@ -185,6 +189,8 @@ void main() {
     await open(5);
     expect(history.isDetached, isTrue);
     final asked = host.pageRequests.length;
+    // Whoever gets the pictures of a page hears of it.
+    expect(pages, hasLength(asked));
     host.replace(turns: 3);
     live = host.live(turns: 3);
     session = FakeHistoryHost.session(
@@ -425,6 +431,37 @@ void main() {
     reads('Prompt 30', nearStart: true);
     await settle();
     expect(rowsOf(view()), turns(25, 48));
+  });
+
+  test('keeps a trimmed picture available as long as its row', () async {
+    start(liveMaxEntries: 15);
+    view();
+    await settle();
+    reads('Prompt 35', nearStart: true);
+    await settle();
+    expect(rowsOf(view()), turns(30, 40));
+    comes([
+      {
+        'sessionUpdate': 'agent_message_chunk',
+        'messageId': 'answer-39',
+        'content': {
+          'type': 'image',
+          'mimeType': 'image/png',
+          'data': '',
+          'latePicture': {'hash': 'a' * 64, 'size': 100000},
+        },
+      },
+    ]);
+    view();
+    final picture = acpTimelinePictures(session.timeline).single;
+    expect(picture.latePicture, isNotNull);
+    pages.clear();
+    for (var i = 0; i < 6; i++) {
+      liveTurn();
+      view();
+    }
+    expect(acpTimelinePictures(session.timeline), isEmpty);
+    expect(pages.expand(acpTimelinePictures), contains(same(picture)));
   });
 
   test('lists the prompts that the live timeline dropped', () async {

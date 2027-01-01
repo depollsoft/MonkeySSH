@@ -5,6 +5,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -14,6 +15,7 @@ import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_json.dart';
+import 'package:monkeyssh/domain/models/acp_late_picture.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -3830,6 +3832,61 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(state.warning, isNull);
           expect(state.permissionPolicy, AcpPermissionPolicy.yolo);
           await manager.prompt(key, const [AcpTextContent('next')]);
+        });
+
+        test('reopens from its end with the pictures it has', () async {
+          final data = base64Encode(
+            List.generate(30 * 1024, (index) => index * index % 256),
+          );
+          final connector = bridge();
+          final replay = connector.waitForReplay!;
+          connector.waitForReplay = (server) async {
+            final first =
+                connector.connectionAcknowledgements['bridge']!.length == 1;
+            server.pushUpdate(session, {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'shot',
+              'title': 'Shot',
+              'status': 'completed',
+              'content': [
+                {
+                  'type': 'content',
+                  'content': {
+                    'type': 'image',
+                    'mimeType': 'image/png',
+                    'data': first ? data : '',
+                    if (!first)
+                      AcpLatePicture.field: {
+                        'hash': sha256.convert(utf8.encode(data)).toString(),
+                        'size': data.length,
+                      },
+                  },
+                },
+              ],
+            });
+            await replay(server);
+          };
+          AcpImageContent picture(AcpSessionManager manager) =>
+              (stateOf(manager).timeline.entries
+                              .whereType<AcpToolCallEntry>()
+                              .single
+                              .content
+                              .single
+                          as AcpToolContentBlock)
+                      .content
+                  as AcpImageContent;
+
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          expect(picture(manager).latePicture, isNull);
+          losesOutput(connector);
+          await _pump();
+          await manager.detachSession(key);
+          await attach(manager);
+          expect(connector.connectionAcknowledgements['bridge'], [0, 0]);
+          expect(picture(manager).latePicture, isNotNull);
+          await _waitUntil(() => picture(manager).data.isNotEmpty);
+          expect(picture(manager).data, data);
         });
 
         test('reopens from its end when a reattach finds a gap', () async {

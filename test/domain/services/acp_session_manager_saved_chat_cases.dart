@@ -4,12 +4,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
+import 'package:monkeyssh/domain/models/acp_late_picture.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -234,6 +236,9 @@ class _Connector extends FakeAcpBridgeConnector {
   /// Answers requests for parts of the conversation, if the bridges take them.
   Future<String> Function()? history;
 
+  /// Answers requests for pictures, if the bridges hold them back.
+  Future<String> Function(Map<String, Object?> request)? pictures;
+
   /// Runs once the bridge was looked up and before the app attaches to it.
   void Function()? beforeConnect;
 
@@ -289,9 +294,11 @@ class _Connector extends FakeAcpBridgeConnector {
       replayedBytes: (_) => replayedBytes,
       waitForReplay: () => attachment._attaching,
       sharesAttach: () => shares,
-      pagesHistory: () => history != null,
+      pagesHistory: () => history != null || pictures != null,
       sendsRewoundHistory: () => history != null,
-      requestHistory: (_) => history!(),
+      sendsLatePictures: () => pictures != null,
+      requestHistory: (request) =>
+          request['op'] == 'picture' ? pictures!(request) : history!(),
       isTransportConnected: () => identical(bridge.attached, attachment),
       onClose: () async {
         if (identical(bridge.attached, attachment)) bridge.attached = null;
@@ -744,6 +751,233 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
         'agent: Lost',
         'agent: Kept',
       ]);
+    });
+
+    group('with a picture that comes after the words', () {
+      final data = base64Encode(List.generate(60 * 1024, (i) => i * i % 256));
+      final mark = {
+        'hash': sha256.convert(utf8.encode(data)).toString(),
+        'size': data.length,
+      };
+      final asked = <Map<String, Object?>>[];
+
+      Future<String> answer(Map<String, Object?> request) async {
+        final wanted = request['picture']! as Map<String, Object?>;
+        asked.add(wanted);
+        expect(request['sessionId'], 'session-1');
+        expect(wanted['hash'], mark['hash']);
+        final offset = wanted['offset']! as int;
+        return base64Encode(
+          gzip.encode(
+            utf8.encode(
+              jsonEncode({
+                'picture': {
+                  'data': data.substring(
+                    offset,
+                    offset + (wanted['limit']! as int),
+                  ),
+                },
+              }),
+            ),
+          ),
+        );
+      }
+
+      void sendsPicture() => bridge
+        ..update({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'shot',
+          'title': 'Take a screenshot',
+          'status': 'completed',
+          'content': [
+            {
+              'type': 'content',
+              'content': {
+                'type': 'image',
+                'mimeType': 'image/png',
+                'data': '',
+                AcpLatePicture.field: mark,
+              },
+            },
+          ],
+        })
+        ..says('There it is', id: 'one');
+
+      AcpImageContent image() {
+        final call = state().timeline.entries
+            .whereType<AcpToolCallEntry>()
+            .single;
+        return (call.content.single as AcpToolContentBlock).content
+            as AcpImageContent;
+      }
+
+      /// Has [image] on screen for the rest of the test.
+      AcpLatePicture show() {
+        final picture = image().latePicture!..show();
+        addTearDown(picture.hide);
+        return picture;
+      }
+
+      Future<void> until(bool Function() done) async {
+        for (var i = 0; i < 400 && !done(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+        expect(done(), isTrue);
+      }
+
+      setUp(asked.clear);
+
+      test('a copy says what it lacks, and gets it once attached', () async {
+        sendsPicture();
+        host.pictures = (_) => Completer<String>().future;
+        await open();
+        expect(conversation(), ['agent: There it is']);
+        final picture = show();
+        await until(() => picture.isComing);
+        await restart();
+        expect(picture.isComing, isFalse);
+
+        // Without a connection. Nothing waits for it, and what is there is no
+        // picture.
+        host.pictures = answer;
+        await manager.loadSavedChats(1);
+        expect(showSaved()?.key, key);
+        final copy = show();
+        await pumpAcpEventLoop();
+        expect(copy, isNot(same(picture)));
+        expect((copy.isMissing, copy.isComing), (true, false));
+        expect(image().data, isEmpty);
+        expect(image().toJson(), containsPair(AcpLatePicture.field, mark));
+        expect(asked, isEmpty);
+
+        await open();
+        await until(() => image().data.isNotEmpty);
+        expect(image().data, data);
+        expect(host.attachments.single.resumedFrom, 2);
+
+        // Now the copy has it.
+        await restart();
+        await manager.loadSavedChats(1);
+        expect(showSaved()?.key, key);
+        expect(image().data, data);
+        expect(image().latePicture, isNull);
+      });
+
+      test('a chat opened anew takes the one it has', () async {
+        sendsPicture();
+        host.pictures = answer;
+        await open();
+        show();
+        await until(() => image().data.isNotEmpty);
+        await restart();
+        await manager.loadSavedChats(1);
+        expect(showSaved()?.key, key);
+        host.pictures = answer;
+        asked.clear();
+        bridge
+          ..startedAt = DateTime(2026, 12, 25)
+          ..output.clear();
+        sendsPicture();
+        await open();
+        expect(host.attachments.last.resumedFrom, 0);
+        await until(() => image().data.isNotEmpty);
+        expect(image().data, data);
+        expect(asked, isEmpty);
+      });
+
+      test('keeps a cached picture past the first batch of replay', () async {
+        sendsPicture();
+        host.pictures = answer;
+        await open();
+        show();
+        await until(() => image().data.isNotEmpty);
+        await restart();
+        await manager.loadSavedChats(1);
+        expect(showSaved()?.key, key);
+        host.pictures = answer;
+        asked.clear();
+        bridge
+          ..startedAt = DateTime(2026, 12, 25)
+          ..output.clear();
+        // Replay yields several times before this tool result arrives.
+        for (var i = 0; i < 600; i++) {
+          bridge.says('Earlier message $i', id: 'earlier-$i');
+        }
+        sendsPicture();
+        await open();
+        expect(host.attachments.last.resumedFrom, 0);
+        await until(() => image().data.isNotEmpty);
+        expect(image().data, data);
+        expect(asked, isEmpty);
+      });
+
+      for (final restartBeforeOpening in [false, true]) {
+        test(
+          'recovers a picture after detaching during the '
+          '${restartBeforeOpening ? 'last piece and restarting' : 'first piece'}',
+          () async {
+            sendsPicture();
+            final paused = Completer<void>();
+            final release = Completer<void>();
+            host.pictures = (request) async {
+              final reply = await answer(request);
+              final wanted = request['picture']! as Map<String, Object?>;
+              final offset = wanted['offset']! as int;
+              final end = offset + (wanted['limit']! as int);
+              if (!paused.isCompleted &&
+                  (restartBeforeOpening ? end == data.length : offset == 0)) {
+                paused.complete();
+                await release.future;
+              }
+              return reply;
+            };
+            await open();
+            show();
+            await paused.future;
+            await manager.detachSession(key);
+            release.complete();
+
+            if (restartBeforeOpening) {
+              // A late answer can reach memory after the copy was saved.
+              await until(() => image().data.isNotEmpty);
+              await restart();
+              await manager.loadSavedChats(1);
+              expect(showSaved()?.key, key);
+              expect(conversation(), ['agent: There it is']);
+              if (image().data.isEmpty) show();
+            }
+            host.pictures = answer;
+            await open();
+            await until(() => image().data.isNotEmpty);
+            expect(image().data, data);
+            expect(conversation(), ['agent: There it is']);
+
+            // The next saved copy includes the recovered bytes.
+            await restart();
+            await manager.loadSavedChats(1);
+            expect(showSaved()?.key, key);
+            expect(image().data, data);
+          },
+        );
+      }
+
+      test('nothing is asked for in a chat that is not on screen', () async {
+        sendsPicture();
+        host.pictures = answer;
+        await open();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(asked, isEmpty);
+        expect(image().latePicture!.isMissing, isTrue);
+      });
+
+      test('an older bridge is asked for none', () async {
+        sendsPicture();
+        host.history = () async => '';
+        await open();
+        final picture = show();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect((picture.isMissing, picture.isComing), (true, false));
+      });
     });
 
     test('ignores the copy of a bridge that restarted', () async {

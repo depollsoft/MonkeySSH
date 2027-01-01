@@ -1009,6 +1009,8 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// update, so [later] can lack what only earlier updates said. The result
   /// has [order], or that of [later].
   AcpToolCallEntry continuedBy(AcpToolCallEntry later, {int? order}) {
+    final late =
+        content.any(_hasLatePicture) || later.content.any(_hasLatePicture);
     final merged = merge(
       AcpToolCallUpdate(
         toolCallId: toolCallId,
@@ -1024,7 +1026,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
             : [
                 ...content,
                 ...later.content.skip(
-                  _overlap(_asJson(content), _asJson(later.content)),
+                  _overlap(
+                    _asJson(content, picturesByHash: late),
+                    _asJson(later.content, picturesByHash: late),
+                  ),
                 ),
               ],
         locations: later.locations.isEmpty ? null : later.locations,
@@ -1096,9 +1101,28 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     );
   }
 
-  static List<String> _asJson(List<AcpToolContent> content) => [
-    for (final item in content) jsonEncode(_toolContentToJson(item)),
+  /// Keeps the block and image metadata when comparing a deferred picture
+  /// with an inline copy or a mark from another page.
+  static List<String> _asJson(
+    List<AcpToolContent> content, {
+    required bool picturesByHash,
+  }) => [
+    for (final item in content)
+      jsonEncode(switch (item) {
+        AcpToolContentBlock(content: final AcpImageContent image)
+            when picturesByHash =>
+          _extended(item, {
+            'type': item.type,
+            'content': image.comparisonJson(),
+          }),
+        _ => _toolContentToJson(item),
+      }),
   ];
+
+  static bool _hasLatePicture(AcpToolContent item) => switch (item) {
+    AcpToolContentBlock(content: AcpImageContent(latePicture: _?)) => true,
+    _ => false,
+  };
 
   /// Returns a copy synced with an ACP v2 agent-owned display terminal state.
   AcpToolCallEntry withDisplayTerminal(AcpDisplayTerminal terminal) =>
@@ -1973,7 +1997,7 @@ int approximateContentBlockBytes(AcpContentBlock block) {
     // Base64 image data is ASCII. Avoid materializing another multi-megabyte
     // JSON string solely to estimate images this timeline already retains.
     AcpImageContent() =>
-      block.data.length +
+      block.dataLength +
           _utf8ByteLength(block.mimeType) +
           _utf8ByteLength(block.uri ?? '') +
           _approximateJsonBytes(block.annotations?.toJson()) +
@@ -2441,6 +2465,9 @@ final class _PromptEcho {
           !block.text.startsWith(chunk.text, textOffset)) {
         return null;
       }
+    } else if (block is AcpImageContent && chunk is AcpImageContent) {
+      // What the bridge kept of the prompt can lack the picture.
+      if (!block.matches(chunk)) return null;
     } else if (!const DeepCollectionEquality().equals(
       block.toJson(),
       chunk.toJson(),
@@ -5398,7 +5425,7 @@ class AcpTimelineBuilder {
               : content.fold<int>(0, (sum, block) {
                   if (!protectedBlocks.contains(block)) return sum;
                   if (block is AcpMediaContent) {
-                    return sum + block.data.length;
+                    return sum + block.dataLength;
                   }
                   return sum + approximateContentBlockBytes(block);
                 })),
@@ -5478,8 +5505,11 @@ class AcpTimelineBuilder {
     var remaining = decodedByteBudget;
     final protected = <T>{};
     for (final block in content.reversed) {
-      if (block is! T || block.data.isEmpty) continue;
-      final decodedBytes = _approximateBase64DecodedBytes(block.data);
+      if (block is! T || block.dataLength == 0) continue;
+      final decodedBytes = switch (block) {
+        AcpImageContent(:final latePicture?) => latePicture.decodedSize,
+        _ => _approximateBase64DecodedBytes(block.data),
+      };
       if (decodedBytes <= 0 || decodedBytes > remaining) continue;
       protected.add(block);
       remaining -= decodedBytes;

@@ -86,14 +86,17 @@ class AcpChatHistory extends ChangeNotifier {
   AcpChatHistory({
     required Future<String> Function(AcpJsonMap request) request,
     required bool Function() available,
+    void Function(domain.AcpTimeline page)? onPage,
     this.maxEntries = 3000,
     this.maxPagesBytes = 24 * 1024 * 1024,
     this.retryDelay = const Duration(seconds: 2),
   }) : _request = request,
-       _available = available;
+       _available = available,
+       _onPage = onPage;
 
   final Future<String> Function(AcpJsonMap request) _request;
   final bool Function() _available;
+  final void Function(domain.AcpTimeline page)? _onPage;
 
   /// Most timeline entries kept in one run, unless they are all near the
   /// reader.
@@ -546,6 +549,9 @@ class AcpChatHistory extends ChangeNotifier {
     for (var i = 0; i < gone; i++) {
       _dropped.add((entry: previous[i], beforeJoin: i < start));
     }
+    // These rows are still part of the conversation the reader can see,
+    // but the loader can no longer find their pictures in the live timeline.
+    _onPage?.call(domain.AcpTimeline(entries: previous.sublist(0, gone)));
     if (start < gone) _liveFrom = first.order;
     _keepBounds(fromEnd: false);
     // A reader at the start of it all keeps their place, and the newest go.
@@ -746,6 +752,7 @@ class AcpChatHistory extends ChangeNotifier {
         'pages': _pages.length + 1,
       },
     );
+    _onPage?.call(page.timeline);
     return page;
   }
 
@@ -1526,6 +1533,7 @@ class AcpChatHistories {
         AcpChatHistory(
           request: (request) => _manager.requestHistory(key, request),
           available: () => _manager.pagesHistory(key),
+          onPage: (page) => _manager.loadPagePictures(key, page),
         );
     return _histories[key.value] = history;
   }

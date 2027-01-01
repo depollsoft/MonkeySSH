@@ -4,10 +4,12 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show compute, visibleForTesting;
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
+import '../../domain/models/acp_late_picture.dart';
 import '../models/acp_timeline.dart';
 import 'scroll_anchoring_sliver_list.dart';
 
@@ -190,6 +192,7 @@ final class _AcpInlineImageSizes {
         if (size != null) _byUri[uri] = size;
         return size;
       case AcpImageSourceKind.dataUri:
+      case AcpImageSourceKind.latePicture:
         return null;
     }
   }
@@ -209,6 +212,7 @@ final class _AcpInlineImageSizes {
           _byUri.remove(_byUri.keys.first);
         }
       case AcpImageSourceKind.dataUri:
+      case AcpImageSourceKind.latePicture:
         break;
     }
   }
@@ -311,7 +315,23 @@ class AcpInlineImage extends StatefulWidget {
   State<AcpInlineImage> createState() => _AcpInlineImageState();
 }
 
-enum _ImageState { loading, ready, needsResolver, error, tooLarge }
+enum _ImageState { waiting, loading, ready, needsResolver, error, tooLarge }
+
+/// The late pictures that are here by now, as images with their data.
+final _arrivedImages = Expando<AcpImageContent>('ACP arrived image');
+
+AcpImageContent _arrivedImage(AcpImageContent image, String data) =>
+    _arrivedImages[image] ??= AcpImageContent(
+      dataUri: data.startsWith('data:')
+          ? data
+          : 'data:${image.mimeType ?? 'application/octet-stream'}'
+                ';base64,$data',
+      uri: image.uri,
+      mimeType: image.mimeType,
+      label: image.label,
+      decodeWidth: image.decodeWidth,
+      decodeHeight: image.decodeHeight,
+    );
 
 /// Outcome of inspecting the encoded header and computing decode targets.
 enum _DecodeOutcome { ok, invalid, bomb }
@@ -323,7 +343,19 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
   int? _decodeHeight;
   AcpImageContent? _fallback;
 
-  /// The decode size of the image being loaded, when it loaded before, so the
+  /// The picture of the host that this image listens to, and the image with its
+  /// data once that is here.
+  AcpLatePicture? _latePicture;
+  AcpImageContent? _arrived;
+
+  /// Whether [_latePicture] knows that it is on screen here.
+  var _shows = false;
+  ScrollPosition? _pictureScroll;
+  var _visibilityPending = false;
+
+  AcpImageContent get _image => _arrived ?? widget.image;
+
+  /// The decode size from an earlier load or a late-picture mark, so the
   /// loading placeholder takes the size the image will have.
   (int, int)? _expectedSize;
 
@@ -348,6 +380,98 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     }
   }
 
+  @override
+  void dispose() {
+    _listenTo(null);
+    super.dispose();
+  }
+
+  void _listenTo(AcpLatePicture? picture) {
+    if (identical(picture, _latePicture)) return;
+    _pictureScroll?.removeListener(_checkPictureVisibility);
+    _pictureScroll = null;
+    _showLatePicture(shows: false);
+    _latePicture?.changes.removeListener(_onLatePicture);
+    _latePicture = picture?..changes.addListener(_onLatePicture);
+  }
+
+  void _watchPictureVisibility() {
+    final active =
+        _latePicture?.isMissing == true && TickerMode.valuesOf(context).enabled;
+    final scroll = active ? Scrollable.maybeOf(context)?.position : null;
+    if (scroll != _pictureScroll) {
+      _pictureScroll?.removeListener(_checkPictureVisibility);
+      _pictureScroll = scroll?..addListener(_checkPictureVisibility);
+    }
+    if (scroll == null) {
+      _showLatePicture(shows: active);
+    } else {
+      _checkPictureVisibility();
+    }
+  }
+
+  // A single tool row can contain many pictures. Check each missing picture
+  // after layout, including the same small margin that the chat list caches.
+  // Scrolling never has to rebuild the image to change which ones are wanted.
+  void _checkPictureVisibility() {
+    if (_visibilityPending) return;
+    _visibilityPending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _visibilityPending = false;
+      if (!mounted || _pictureScroll == null) return;
+      final box = context.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) {
+        _showLatePicture(shows: false);
+        return;
+      }
+      final viewport = RenderAbstractViewport.maybeOf(box);
+      _showLatePicture(
+        shows:
+            viewport == null ||
+            viewport.paintBounds
+                .inflate(RenderAbstractViewport.defaultCacheExtent)
+                .overlaps(
+                  MatrixUtils.transformRect(
+                    box.getTransformTo(viewport),
+                    box.paintBounds,
+                  ),
+                ),
+      );
+    });
+  }
+
+  void _showLatePicture({required bool shows}) {
+    final picture = _latePicture;
+    if (picture == null || shows == _shows) return;
+    _shows = shows;
+    shows ? picture.show() : picture.hide();
+  }
+
+  void _onLatePicture() {
+    final picture = _latePicture;
+    if (!mounted || picture == null) return;
+    if (picture.isMissing) {
+      _set(picture.isComing ? _ImageState.loading : _ImageState.waiting);
+    } else {
+      unawaited(_resolve());
+    }
+  }
+
+  /// Keeps the place of [picture], which is not here.
+  Future<void> _awaitLatePicture(AcpLatePicture picture, int generation) async {
+    if (picture.isGone) {
+      _expectedSize = null;
+      _set(_ImageState.error);
+      return _tryFallback(generation);
+    }
+    _set(_ImageState.loading);
+    // The chat hears in a moment that it is on screen, and says then whether it
+    // can get it.
+    scheduleMicrotask(() {
+      if (_isCurrent(generation)) _onLatePicture();
+    });
+  }
+
   bool _withinLimit(int byteLength) => byteLength <= widget.maxBytes;
 
   bool _isCurrent(int generation) => mounted && generation == _generation;
@@ -366,8 +490,13 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
   Future<void> _resolve() async {
     final generation = ++_generation;
-    final image = widget.image;
-    _fallback = null;
+    _fallback = _arrived = null;
+    final late = widget.image.latePicture;
+    _listenTo(late);
+    if (late?.data case final data?) {
+      _arrived = _arrivedImage(widget.image, data);
+    }
+    final image = _image;
 
     // Validate decode hints synchronously: hints must be positive.
     final hintW = image.decodeWidth;
@@ -376,11 +505,23 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       _set(_ImageState.error);
       return;
     }
-
+    // Keep the mark's dimensions while the arriving data URI decodes, too.
     final remembered = _acpInlineImageSizes.read(image);
-    _expectedSize = remembered == null
+    final size =
+        remembered ??
+        switch ((late?.width, late?.height)) {
+          (final width?, final height?)
+              when width * height <= kAcpMaxDecodableSourcePixels =>
+            (width, height),
+          _ => null,
+        };
+    _expectedSize = size == null
         ? null
-        : _targetDimensions(remembered.$1, remembered.$2, image);
+        : _targetDimensions(size.$1, size.$2, image);
+    if (late != null && _arrived == null) {
+      return _awaitLatePicture(late, generation);
+    }
+
     final bytes = image.sourceKind == AcpImageSourceKind.bytes
         ? image.bytes
         : null;
@@ -435,6 +576,8 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       case AcpImageSourceKind.fileUri:
       case AcpImageSourceKind.networkUri:
         resolvedBytes = await _resolveBytes(image, generation);
+      case AcpImageSourceKind.latePicture:
+        break;
     }
     if (!_isCurrent(generation) || resolvedBytes == null) {
       return;
@@ -447,10 +590,10 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
   }
 
   Future<void> _tryFallback(int generation) async {
-    final image = widget.image;
+    final image = _image;
     final uri = image.uri;
     if (_fallback != null ||
-        image.dataUri == null ||
+        (image.dataUri == null && image.latePicture == null) ||
         uri == null ||
         uri.isEmpty) {
       return;
@@ -678,12 +821,14 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
   @override
   Widget build(BuildContext context) {
+    if (_latePicture != null) _watchPictureVisibility();
     if (_state != _ImageState.ready) {
       if (widget.placeholder case final placeholder?) return placeholder;
     }
     final scheme = Theme.of(context).colorScheme;
     final child = switch (_state) {
       _ImageState.ready => _buildImage(scheme),
+      _ImageState.waiting => _buildWaiting(scheme),
       _ImageState.loading => _buildPlaceholder(
         scheme,
         label: _label,
@@ -728,7 +873,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     // collapse the box for a frame and then grow it.
     final reserved = switch (_state) {
       _ImageState.ready => (_decodeWidth!, _decodeHeight!),
-      _ImageState.loading => _expectedSize,
+      _ImageState.waiting || _ImageState.loading => _expectedSize,
       _ => null,
     };
     final constrained = reserved == null
@@ -753,6 +898,9 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
     final onTap = widget.onTap;
     return ScrollAnchoredBox(
+      onPositionMayChange: _pictureScroll == null
+          ? null
+          : _checkPictureVisibility,
       child: Semantics(
         label: _label,
         image: true,
@@ -791,13 +939,31 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
   void _failDecodeAfterFrame(int generation) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_isCurrent(generation) && _state == _ImageState.ready) {
-        final key = _imageCacheKey(widget.image);
+        final key = _imageCacheKey(_image);
         if (_fallback == null && key != null) _acpInlineImageCache.remove(key);
         _set(_ImageState.error);
         unawaited(_tryFallback(generation));
       }
     });
   }
+
+  /// The place of an image that is still on the host, which cannot be asked for
+  /// it now. It takes the size that the image will have.
+  Widget _buildWaiting(ColorScheme scheme) => ColoredBox(
+    color: scheme.outlineVariant,
+    child: SizedBox(
+      width: widget.maxWidth,
+      height: 120,
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: _buildPlaceholder(
+          scheme,
+          icon: Icons.image_not_supported_outlined,
+          label: 'Image not available',
+        ),
+      ),
+    ),
+  );
 
   Widget _buildPlaceholder(
     ColorScheme scheme, {

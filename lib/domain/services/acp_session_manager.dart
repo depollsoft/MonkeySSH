@@ -58,6 +58,7 @@ import 'acp_executable_probe.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_history_pages.dart';
 import 'acp_json_rpc_connection.dart';
+import 'acp_late_picture_loader.dart';
 import 'acp_mcp_over_acp_bridge.dart';
 import 'acp_mcp_server_service.dart';
 import 'acp_model_provider_store.dart';
@@ -1514,6 +1515,11 @@ class AcpSessionManager {
     }
     return controller.requestHistory(request);
   }
+
+  /// Gets the pictures that the host left out of [page], a page of the
+  /// conversation of [key].
+  void loadPagePictures(AcpSessionKey key, AcpTimeline page) =>
+      _controllerFor(key)?._latePictures.addPage(page);
 
   /// Body of [reconnectSession]. A [background] preload is one that does not
   /// select its session.
@@ -5966,6 +5972,9 @@ class AcpSessionManager {
     if (sharedAttachment == null && liveBridge != null) {
       controller._openedAttachment = attachment;
     }
+    if (replacing != null) {
+      controller._latePictures.continueFrom(replacing._latePictures);
+    }
     // Only a transport this open made is its own to pace; a shared one
     // carries other sessions.
     if (background != null &&
@@ -7856,6 +7865,10 @@ class _BridgeAttachment {
 
   /// Whether [requestHistory] also brings what a rewind left.
   bool get sendsRewoundHistory => _session.sendsRewoundHistory;
+
+  /// Whether [requestHistory] also brings the pictures left out of what came
+  /// with the attach and of pages.
+  bool get sendsLatePictures => _session.sendsLatePictures;
 
   /// Asks the bridge for a part of a conversation.
   Future<String> requestHistory(AcpJsonMap request) =>
@@ -9851,6 +9864,7 @@ class _SessionController {
       repeatsHistory: _repeatsHistory,
       messageIds: Map.of(_remoteToLocalUserMessageIds),
     );
+    _latePictures.keepPicturesOf(_timelineBuilder.snapshot());
     // Reserve the local message IDs, which the agent may still name.
     _timelineBuilder = AcpTimelineBuilder(clock: _clock)
       ..retainPendingPromptsFrom(_timelineBuilder, pendingMessageIds: const {});
@@ -13313,6 +13327,38 @@ class _SessionController {
   Future<String> requestHistory(AcpJsonMap request) =>
       attachment.requestHistory({...request, 'sessionId': _key.acpSessionId});
 
+  /// Gets the pictures that the host sends after the words.
+  late final _latePictures = AcpLatePictureLoader(
+    request: requestHistory,
+    available: () => pagesHistory && attachment.sendsLatePictures,
+    settled: ({required forReuse}) =>
+        forReuse ? _takeInReplay(null) : attachment.waitForReplay(),
+    timeline: () => _timelineBuilder.snapshot(),
+    // The copy saved meanwhile lacks them.
+    onLoaded: () {
+      _savedThrough = null;
+      _scheduleSave();
+    },
+    diagnostics: _diagnostics,
+  );
+
+  /// Whether [update] has a picture that comes later.
+  static bool _hasLatePicture(AcpSessionUpdate update) => switch (update) {
+    AcpContentChunkUpdate(content: AcpImageContent(latePicture: _?)) => true,
+    AcpMessageUpdate(:final content) => content.any(_isLate),
+    AcpToolCallUpdate(:final content?) => content.any(
+      (item) => item is AcpToolContentBlock && _isLate(item.content),
+    ),
+    AcpToolCallContentChunkUpdate(
+      content: AcpToolContentBlock(content: AcpImageContent(latePicture: _?)),
+    ) =>
+      true,
+    _ => false,
+  };
+
+  static bool _isLate(AcpContentBlock block) =>
+      block is AcpImageContent && block.latePicture != null;
+
   /// Loads the messages left on the host, once no turn runs.
   bool loadEarlierMessages() {
     if (_disposed ||
@@ -15688,6 +15734,7 @@ class _SessionController {
         notification,
         _loadingTimelineBuilder ?? _timelineBuilder,
       );
+      if (_hasLatePicture(update)) _latePictures.look();
     }
     final rewoundChildren = childrenBefore.isEmpty
         ? childrenBefore
@@ -16083,10 +16130,12 @@ class _SessionController {
       return;
     }
     final before = _childrenInTimeline(_timelineBuilder).union(known);
+    _latePictures.keepPicturesOf(_timelineBuilder.snapshot());
     _timelineBuilder.takeRewound(
       rest?.timeline ?? const AcpTimeline.empty(),
       children: children,
     );
+    _latePictures.attached();
     final left = _childrenInTimeline(_timelineBuilder).union(children);
     _rewoundChildren.removeAll(left);
     final gone = _withDescendants(before.difference(left));
@@ -21495,6 +21544,7 @@ class _SessionController {
     _recentPersistTimer?.cancel();
     _recentPersistTimer = null;
     _saveTimer?.cancel();
+    _latePictures.dispose();
     _endCatchUp();
     _backgroundWork.dispose();
     _stopDetachedTurnMonitor();
@@ -21678,6 +21728,10 @@ class _SessionController {
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);
     _state = transform(_state);
+    if (_state.status == AcpConnectionStatus.ready &&
+        previousStatus != AcpConnectionStatus.ready) {
+      _latePictures.attached();
+    }
     final isUrgentTransition =
         (_state.promptStatus == AcpPromptStatus.idle &&
             previousPromptStatus != AcpPromptStatus.idle) ||

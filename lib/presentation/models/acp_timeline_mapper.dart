@@ -2086,6 +2086,15 @@ AcpImageContent? _mapImage(d.AcpImageContent block) {
     }
   }
   AcpImageContent? image;
+  if (block.latePicture case final picture?
+      when picture.decodedSize <= kAcpAttachmentImageDisplayMaxBytes) {
+    // The widget waits for it, so the row stays as it is when it comes.
+    return _sharedMappedImages[block] = AcpImageContent(
+      latePicture: picture,
+      uri: uri,
+      mimeType: mimeType,
+    );
+  }
   // Preflight the decoded size from the base64 length before ever decoding, so
   // an oversized payload can never force an unbounded allocation into memory.
   if (data.isNotEmpty &&
@@ -2305,7 +2314,11 @@ AcpToolCallEntry _mapToolCall(
           outputBlocks.add(inner.text);
         } else if (inner is d.AcpImageContent) {
           final image = _mapImage(inner);
-          if (image != null && !images.contains(image)) {
+          final hash = inner.latePicture?.hash;
+          if (image != null &&
+              !images.contains(image) &&
+              (hash == null ||
+                  !images.any((other) => other.latePicture?.hash == hash))) {
             images.add(image);
           }
         } else if (inner is d.AcpAudioContent) {
@@ -2792,6 +2805,7 @@ List<AcpImageContent> _readImagePreviews(
           AcpImageContent(
             uri: resourceImageLinks.single.uri,
             dataUri: image.dataUri ?? source,
+            latePicture: image.latePicture,
             mimeType: image.mimeType ?? resourceImageLinks.single.mimeType,
           ),
         ];
@@ -2848,7 +2862,12 @@ List<AcpImageContent> _readImagePreviews(
       image?.dataUri ??
       (source != null && source.startsWith('data:') ? source : null);
   return [
-    AcpImageContent(uri: uri, dataUri: embedded, mimeType: image?.mimeType),
+    AcpImageContent(
+      uri: uri,
+      dataUri: embedded,
+      latePicture: image?.latePicture,
+      mimeType: image?.mimeType,
+    ),
   ];
 }
 

@@ -93,14 +93,39 @@ class ScrollAnchoringSliverList extends SliverList {
 /// out like its child.
 class ScrollAnchoredBox extends SingleChildRenderObjectWidget {
   /// Creates a box that reports its content-driven size changes.
-  const ScrollAnchoredBox({super.key, super.child});
+  const ScrollAnchoredBox({super.key, this.onPositionMayChange, super.child});
+
+  /// Called after the list lays out its rows and during paint when the box
+  /// moves within its own layer. Check its final position after the frame.
+  final VoidCallback? onPositionMayChange;
 
   @override
   RenderProxyBox createRenderObject(BuildContext context) =>
-      _RenderScrollAnchoredBox();
+      _RenderScrollAnchoredBox()..onPositionMayChange = onPositionMayChange;
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant RenderProxyBox renderObject,
+  ) {
+    (renderObject as _RenderScrollAnchoredBox).onPositionMayChange =
+        onPositionMayChange;
+  }
 }
 
 class _RenderScrollAnchoredBox extends RenderProxyBox {
+  VoidCallback? onPositionMayChange;
+  Offset? _lastPaintOffset;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (onPositionMayChange != null && offset != _lastPaintOffset) {
+      _lastPaintOffset = offset;
+      onPositionMayChange!();
+    }
+    super.paint(context, offset);
+  }
+
   BoxConstraints? _laidOutConstraints;
   Size? _laidOutSize;
 
@@ -670,6 +695,13 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
     } finally {
       _layingOut = false;
       _anchor = null;
+    }
+    // A sibling can move a cached row without repainting its contents.
+    // Missing pictures queue one visibility check after the frame.
+    if (_boxes.isNotEmpty && geometry?.scrollOffsetCorrection == null) {
+      for (final box in _boxes) {
+        box.onPositionMayChange?.call();
+      }
     }
     final shift = _anchorShift;
     _anchorShift = null;
