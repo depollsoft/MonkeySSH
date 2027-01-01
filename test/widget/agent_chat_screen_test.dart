@@ -101,10 +101,12 @@ import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handl
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
 import '../helpers/acp_test_fakes.dart' show FakeAcpTransport;
+import '../helpers/distant_sftp.dart';
 import '../helpers/in_memory_sftp.dart';
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
 import '../helpers/prompt_rail.dart';
+import '../helpers/slow_sftp_server.dart';
 import '../helpers/tap_selectable_text.dart';
 import '../helpers/test_png.dart';
 import '../helpers/test_slice.dart';
@@ -10890,6 +10892,14 @@ void registerAgentChatScreenTests({required int slice}) {
       final waiting = Completer<SftpClient>();
       final stale = InMemorySftpClient();
       final reopened = InMemorySftpClient();
+      // SshSession.sftp can return the client before the host sends VERSION.
+      final version = Completer<void>();
+      final server = SlowSftpServer(
+        DistantSftpClient(reopened),
+        bytesPerSecond: 1250000,
+      )..outage = version.future;
+      addTearDown(() => server.client.close().ignore());
+      if (!scenario.waitForVersion) version.complete();
       final other = InMemorySftpClient();
       MockSshSession connection(int id, Future<SftpClient> sftp) {
         final session = MockSshSession();
@@ -10928,6 +10938,11 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pumpAndSettle();
       // Replace the initial connection before Send. Its successor still
       // needs an SFTP channel when the user confirms Upload.
+      if (scenario.waitForVersion &&
+          scenario != _UploadReconnect.totalTimeout) {
+        // The app caches this client before the user approves the upload.
+        waiting.complete(server.client);
+      }
       final reconnect = connection(8, waiting.future);
       current = reconnect;
       await tester.tap(findTooltip('Send'));
@@ -10935,7 +10950,7 @@ void registerAgentChatScreenTests({required int slice}) {
       if (scenario == _UploadReconnect.textOnly ||
           scenario == _UploadReconnect.inlineAttachment) {
         expect(manager.sentPrompts, hasLength(1));
-        waiting.complete(reopened);
+        waiting.complete(server.client);
         await tester.pumpAndSettle();
         expect(reopened.files, isEmpty);
         return;
@@ -10957,17 +10972,20 @@ void registerAgentChatScreenTests({required int slice}) {
         expect(composer.isEditable, isFalse);
       }
       switch (scenario) {
+        case _UploadReconnect.versionReady:
         case _UploadReconnect.uploadsOnce:
         case _UploadReconnect.openError:
         case _UploadReconnect.textOnly:
         case _UploadReconnect.inlineAttachment:
         case _UploadReconnect.uploadDeclined:
           break;
+        case _UploadReconnect.stopBeforeVersion:
         case _UploadReconnect.stopped:
           await tester.tap(findTooltip('Stop active turn'));
           await tester.pump();
           expect(composer.isEditable, isTrue);
           expect(composer.error, isNull);
+        case _UploadReconnect.switchedBeforeVersion:
         case _UploadReconnect.otherConnection:
           current = connection(9, Future.value(other));
         case _UploadReconnect.sameIdDifferentSession:
@@ -10975,6 +10993,13 @@ void registerAgentChatScreenTests({required int slice}) {
         case _UploadReconnect.otherChat:
           final key = fakeAcpKey(acpSessionId: 'other');
           composer.rebindSession(key, session: fakeAcpSession(key: key));
+        case _UploadReconnect.totalTimeout:
+          await tester.pump(const Duration(seconds: 6));
+          waiting.complete(server.client);
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 5));
+          expect(composer.isEditable, isTrue);
+        case _UploadReconnect.versionTimeout:
         case _UploadReconnect.openTimeout:
           await tester.pump(const Duration(seconds: 11));
           expect(composer.isEditable, isTrue);
@@ -10982,13 +11007,18 @@ void registerAgentChatScreenTests({required int slice}) {
       // Even a late success must leave a canceled or superseded send alone.
       if (scenario == _UploadReconnect.openError) {
         waiting.completeError(StateError('SFTP closed'));
-      } else {
-        waiting.complete(reopened);
+      } else if (!waiting.isCompleted) {
+        waiting.complete(server.client);
       }
+      expect(server.client.isClosed, isFalse);
+      if (!version.isCompleted) version.complete();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
       await tester.pumpAndSettle();
       expect(stale.files, isEmpty);
       expect(other.files, isEmpty);
-      if (scenario == _UploadReconnect.uploadsOnce) {
+      if (scenario == _UploadReconnect.uploadsOnce ||
+          scenario == _UploadReconnect.versionReady) {
         expect(reopened.files.values.single, [65, 66, 67]);
         expect(manager.sentPrompts, hasLength(1));
         expect(composer.error, isNull);
@@ -10997,6 +11027,7 @@ void registerAgentChatScreenTests({required int slice}) {
         expect(manager.sentPrompts, isEmpty);
         expect(composer.text, 'Look at this');
         if (scenario != _UploadReconnect.uploadDeclined &&
+            scenario != _UploadReconnect.stopBeforeVersion &&
             scenario != _UploadReconnect.stopped) {
           expect(composer.error?.message, 'Remote upload is unavailable.');
         }
@@ -11016,6 +11047,15 @@ enum _UploadReconnect {
   textOnly,
   inlineAttachment,
   uploadDeclined,
+  versionReady(true),
+  versionTimeout(true),
+  stopBeforeVersion(true),
+  switchedBeforeVersion(true),
+  totalTimeout(true);
+
+  const _UploadReconnect([this.waitForVersion = false]);
+
+  final bool waitForVersion;
 }
 
 class _ArchiveAwareSessionManager extends FakeAcpSessionManager {
