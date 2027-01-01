@@ -19,19 +19,44 @@ function result($status) {
 # Use the effective Match rules when sshd can read its configuration and
 # host keys. Ordinary users usually cannot, so fall back to Windows defaults.
 function configuredKeysFile($account) {
-  $sshd = Join-Path ([Environment]::SystemDirectory) 'OpenSSH\sshd.exe'
+  # A separate inbox sshd can read different defaults from the service.
+  # Only probe known OpenSSH installations. Never evaluate the ImagePath or
+  # replay arbitrary service arguments. A custom -f must be readable by -T.
+  try {
+    $image = Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\sshd' -Name ImagePath
+  } catch { result custom_file }
+  if ($image.Trim() -notmatch '^(?:"([^"]+\.exe)"|([^"]+?\.exe))(?:\s+-f\s+(?:"([^"]+)"|(\S+)))?$') {
+    result custom_file
+  }
+  $sshd = $Matches[1] + $Matches[2]
+  $config = $Matches[3] + $Matches[4]
+  $programs = [Environment]::GetFolderPath('ProgramFiles')
+  $known = @(
+    (Join-Path ([Environment]::SystemDirectory) 'OpenSSH\sshd.exe'),
+    (Join-Path $programs 'OpenSSH\sshd.exe'),
+    (Join-Path $programs 'OpenSSH-Win64\sshd.exe')
+  )
+  if ($known -notcontains $sshd -or ![IO.File]::Exists($sshd)) { result custom_file }
+  $options = @()
+  if ($config) {
+    if ($config -notmatch '^[a-z]:[\\/]') { result custom_file }
+    $options = @('-f', $config)
+  }
   $peer = $env:SSH_CONNECTION -split ' '
-  if ($peer.Count -eq 4 -and [IO.File]::Exists($sshd)) {
+  if ($peer.Count -eq 4) {
     # USERDOMAIN can describe the launching environment rather than the
     # logged-in account. Match local users by name and keep domain prefixes.
     $domain, $name = $account.Split('\', 2)
     $user = if ($domain -eq [Environment]::MachineName) { $name } else { $account }
     $match = "user=$($user.ToLowerInvariant()),addr=$($peer[0]),host=$($peer[0]),laddr=$($peer[2]),lport=$($peer[3])"
-    $settings = try { & $sshd -T -C $match 2>$null } catch { $null }
+    $settings = try { & $sshd -T @options -C $match 2>$null } catch { $null }
     if ($settings -and $LASTEXITCODE -eq 0) {
-      return ($settings -like 'authorizedkeysfile *') -replace '^authorizedkeysfile ', ''
+      $entry = @($settings) -like 'authorizedkeysfile *'
+      if (!$entry) { result custom_file }
+      return $entry -replace '^authorizedkeysfile ', ''
     }
   }
+  if ($config) { result custom_file }
 }
 
 function keyScope($admin, $account) {

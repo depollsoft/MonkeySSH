@@ -989,6 +989,22 @@ void registerWidgetKeyInstallSheetTests() {
         );
       });
 
+      testWidgets(
+        'Windows keeps manual instructions when the saved login changed',
+        (tester) async {
+          await pumpAuthorizedKeySheet(tester, remoteIsWindows: true);
+          service.sessionMatchesOverride = (_, _) async => false;
+          await tapVisible(tester, find.text('Install & Use Key'));
+          expect(service.installedKeyIds, isEmpty);
+          await tapVisible(tester, find.text('Add the Key by Hand'));
+          expect(
+            find.textContaining('administrators_authorized_keys'),
+            findsOneWidget,
+          );
+          expect(find.text('Copy Command'), findsNothing);
+        },
+      );
+
       testWidgets('Windows install failures still offer manual sharing', (
         tester,
       ) async {

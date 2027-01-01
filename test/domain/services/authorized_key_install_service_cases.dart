@@ -758,17 +758,35 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
               RegExp(r'  \$admin = .*'),
               admin ? r'  $admin = $true' : r'  $admin = $false',
             );
-        if (configuredFile != null) {
-          script = script.replaceFirst(
-            r'$configured = configuredKeysFile $account',
-            '\$configured = ${powerShellSingleQuote(configuredFile)}',
-          );
-        }
+        // Stub only the registry and native executable. Exercise parsing of
+        // the service arguments, token identity and sshd -T response.
+        const config = r'C:\SSH settings\sshd_config';
+        final serviceArgs = configuredFile == null ? '' : ' -f "$config"';
+        final fixture =
+            '''
+\$env:SSH_CONNECTION = '127.0.0.1 12345 127.0.0.1 22'
+\$env:USERDOMAIN = 'unrelated'
+function Get-ItemPropertyValue {
+  return '"' + [Environment]::SystemDirectory + '\\OpenSSH\\sshd.exe"$serviceArgs'
+}
+function Test-Sshd {
+  if (\$args[1] -ne '-f' -or \$args[2] -ne '$config' -or \$args[4] -notlike 'user=operator,*') { throw 'wrong probe' }
+  \$global:LASTEXITCODE = 0
+  'authorizedkeysfile ${configuredFile ?? ''}'
+}
+''';
+        script = script
+            .replaceFirst(r'![IO.File]::Exists($sshd)', r'$false')
+            .replaceFirst(r'& $sshd -T', 'Test-Sshd -T')
+            .replaceFirst(
+              r'keyScope $admin $identity.Name',
+              r"keyScope $admin ([Environment]::MachineName + '\Operator')",
+            );
         final path = powerShellSingleQuote(root.path);
         final command = buildCompactWindowsPowerShellCommand(
           '\$env:USERPROFILE = $path\n'
           '\$env:ProgramData = $path\n'
-          '\$env:SSH_CONNECTION = \$null\n'
+          '$fixture\n'
           '$script',
         );
         final batch = File('${root.path}/install.cmd');

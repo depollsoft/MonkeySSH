@@ -494,7 +494,9 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
       _error = null;
       _errorDetail = null;
       _outcome = null;
-      _file = AuthorizedKeyFile.posix;
+      _file = (liveSession?.remoteIsWindows ?? false)
+          ? AuthorizedKeyFile.windows
+          : AuthorizedKeyFile.posix;
       _plannedUpdateHost = updateHost;
       _replaceForKeyId = null;
       _hostUpdated = false;
@@ -641,14 +643,12 @@ class _KeyInstallSheetState extends ConsumerState<KeyInstallSheet> {
           }
         }
         session = resolvedSession;
+        if (session.remoteIsWindows) _file = AuthorizedKeyFile.windows;
         _setStage(KeyInstallStage.connect, _StageState.done);
       }
 
       stage = KeyInstallStage.install;
       _setStage(KeyInstallStage.install, _StageState.active);
-      _file = session.remoteIsWindows
-          ? AuthorizedKeyFile.windows
-          : AuthorizedKeyFile.posix;
       var outcome = replace
           ? await service.replaceConnectionKey(session, key, verified: false)
           : await service.installKey(session, key);
