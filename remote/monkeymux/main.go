@@ -1559,6 +1559,9 @@ type controlClient struct {
 	// A peer can close its input and keep reading replies. Add is guarded
 	// by the server lock and !s.closed, like muxServer.closingTerminals.
 	closingTerminals sync.WaitGroup
+	// Window edits on this connection are serial. Each async close
+	// waits for this previous reply before sending its own.
+	lastCloseReply <-chan struct{}
 
 	commandsMu   sync.Mutex
 	commands     map[string]context.CancelFunc
@@ -10114,11 +10117,6 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 }
 
 func (s *muxServer) handleControlRequest(client *controlClient, request controlMessage) {
-	if request.Type == "close_window" || request.Type == "kill_window" {
-		// The last close can disconnect the app. Keep close replies in
-		// order without holding up a selection, ping or other request.
-		client.closingTerminals.Wait()
-	}
 	if s.stopControlRequests.Load() {
 		return
 	}
@@ -10453,9 +10451,11 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		// job, but the close reply can trigger removal of its worktree.
 		reply := terminalCloseReply{client: client, id: request.ID}
 		var afterExit *terminalCloseReply
-		if request.Type == "close_window" && request.ClientID != "" &&
+		if terminal && request.Type == "close_window" && request.ClientID != "" &&
 			!request.Orchestrator && !request.KeepRecovery {
 			afterExit = &reply
+		} else {
+			client.closingTerminals.Wait()
 		}
 		shouldShutdown, err := s.closeWindowAndHangup(id, request.KeepRecovery, nil, afterExit)
 		if err != nil {
@@ -12298,6 +12298,16 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 			openCount++
 		}
 	}
+	if afterExit != nil && afterExit.client.lastCloseReply != nil && nativeAcpBridgeID == "" &&
+		(openCount <= 1 || window.proc == nil) {
+		// Publishing an empty list can disconnect the app. Leave this
+		// window visible to shutdown while earlier replies finish, then
+		// recheck the ID through the ordinary synchronous close path.
+		s.mu.Unlock()
+		s.attachMu.Unlock()
+		afterExit.client.closingTerminals.Wait()
+		return s.closeWindowIfCurrent(windowID, handoff, expiry)
+	}
 	if s.activeID == windowID {
 		resetViewportParser =
 			s.pendingFocusRefreshConn != nil ||
@@ -12424,10 +12434,17 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 		_ = window.closePty(windowPty)
 	}
 	if afterExit != nil && afterExit.pending {
+		previous := afterExit.client.lastCloseReply
+		done := make(chan struct{})
+		afterExit.client.lastCloseReply = done
 		go func() {
 			defer s.closingTerminals.Done()
 			defer afterExit.client.closingTerminals.Done()
+			defer close(done)
 			killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
+			if previous != nil {
+				<-previous
+			}
 			afterExit.send()
 		}()
 	} else if foregroundGroups != nil {

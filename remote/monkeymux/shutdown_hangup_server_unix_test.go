@@ -125,18 +125,18 @@ while :; do sleep 0.01; done`},
 	server, phone := net.Pipe()
 	defer phone.Close()
 	// EOF immediately after the requests simulates a half-closed peer:
-	// the phone can still read both replies.
+	// the phone can still read the replies.
 	var commands bytes.Buffer
 	enc, dec := json.NewEncoder(&commands), json.NewDecoder(phone)
 	requests := []controlMessage{
 		{ID: "close", Type: "close_window", ClientID: "phone", WindowID: child.id},
-		{ID: "switch", Type: "select_window", ClientID: "phone", WindowID: target.id},
 	}
 	if closeRest {
-		requests = append(requests,
-			controlMessage{ID: "next", Type: "close_window", ClientID: "phone", WindowID: other.id},
-			controlMessage{ID: "last", Type: "close_window", ClientID: "phone", WindowID: target.id},
-		)
+		requests = append(requests, controlMessage{ID: "next", Type: "close_window", ClientID: "phone", WindowID: other.id})
+	}
+	requests = append(requests, controlMessage{ID: "switch", Type: "select_window", ClientID: "phone", WindowID: target.id})
+	if closeRest {
+		requests = append(requests, controlMessage{ID: "last", Type: "close_window", ClientID: "phone", WindowID: target.id})
 	}
 	for _, message := range requests {
 		if err := enc.Encode(message); err != nil {
@@ -148,9 +148,27 @@ while :; do sleep 0.01; done`},
 		defer close(done)
 		s.handleControl(server, bufio.NewReader(&commands))
 	}()
-	if got := readControlResponseByID(t, dec, phone, "switch", 3*time.Second); got.Type != "window_selected" {
-		t.Fatalf("select: %+v", got)
+	readReply := func(id, kind string) {
+		t.Helper()
+		_ = phone.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			var got controlResponse
+			if err := dec.Decode(&got); err != nil {
+				t.Fatalf("read %s: %v", id, err)
+			}
+			if got.Type == "window_list" && len(got.Windows) == 0 && id != "last" {
+				t.Fatalf("empty window list before %s", id)
+			}
+			if got.ID == "" {
+				continue
+			}
+			if got.ID != id || got.Type != kind {
+				t.Fatalf("expected %s %s, got %+v", id, kind, got)
+			}
+			return
+		}
 	}
+	readReply("switch", "window_selected")
 	if !closeRest {
 		// EOF releases the subscription, but shutdown must still drain
 		// this writer while the child finishes its cleanup.
@@ -165,18 +183,13 @@ while :; do sleep 0.01; done`},
 	if err := os.WriteFile(filepath.Join(dir, "selected"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got := readControlResponseByID(t, dec, phone, "close", 3*time.Second); got.Type != "window_closed" {
-		t.Fatalf("close: %+v", got)
-	}
+	readReply("close", "window_closed")
 	if _, err := os.Stat(filepath.Join(dir, "finished")); err != nil {
 		t.Fatal("close reply arrived before the child finished cleanup")
 	}
 	if closeRest {
-		for _, id := range []string{"next", "last"} {
-			if got := readControlResponseByID(t, dec, phone, id, 3*time.Second); got.Type != "window_closed" {
-				t.Fatalf("%s: %+v", id, got)
-			}
-		}
+		readReply("next", "window_closed")
+		readReply("last", "window_closed")
 	}
 	<-done
 	s.close()
