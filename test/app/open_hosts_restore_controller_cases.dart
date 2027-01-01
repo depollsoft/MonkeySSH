@@ -435,6 +435,7 @@ class _RestoreLab {
     SSHUserInfoRequestHandler? onUserInfoRequest,
     List<SSHKeyPair>? identities,
     Duration? keepAliveInterval,
+    bool requirePostQuantum = false,
   }) {
     final hostname = (socket as _LabSocket).hostname;
     handshakes[hostname] = async.elapsed;

@@ -1551,6 +1551,7 @@ Host _buildHost({
   agentHandoff: agentHandoff,
   agentOrchestrator: agentOrchestrator,
   connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 const _proMonetizationState = MonetizationState(
@@ -6909,10 +6910,26 @@ void registerTerminalScreenTests({
           ..devicePixelRatio = 1
           ..viewInsets = const FakeViewPadding(bottom: 336);
         addTearDown(tester.view.reset);
+        when(() => sshClient.negotiatedAlgorithms).thenReturn((
+          keyExchange: 'mlkem768x25519-sha256',
+          hostKey: 'ssh-mldsa44-ed25519',
+          clientCipher: 'aes256-gcm@openssh.com',
+          serverCipher: 'aes256-gcm@openssh.com',
+          clientMac: null,
+          serverMac: null,
+        ));
+        when(() => sshClient.authenticationMethods)
+            .thenReturn(['ssh-mldsa44-ed25519']);
         await pumpScreen(tester);
         await _settle(tester);
         await tester.tap(find.text('Terminal test host'));
         await _settle(tester);
+        expect(
+          find.text('Post-quantum key exchange and authentication'),
+          findsOneWidget,
+        );
+        expect(find.text('ssh-mldsa44-ed25519'), findsNWidgets(2));
+        expect(find.text('aes256-gcm@openssh.com'), findsOneWidget);
         final endpoint = find.byWidgetPredicate(
           (widget) =>
               widget is SelectableText &&
@@ -35954,13 +35971,17 @@ class _TerminalFakeAuthorizedKeyInstallService
   }) async => const KeyLoginVerification(success: true);
 
   @override
-  Future<void> switchHostToKey(
-    int hostId,
-    int keyId, {
-    required bool removePassword,
-  }) async => switches.add((
-    hostId: hostId,
-    keyId: keyId,
-    removePassword: removePassword,
-  ));
+  Future<bool> switchHostToKey(
+    SshSession session,
+    Host verified,
+    SshKey key, {
+    bool removePassword = false,
+  }) async {
+    switches.add((
+      hostId: verified.id,
+      keyId: key.id,
+      removePassword: removePassword,
+    ));
+    return true;
+  }
 }

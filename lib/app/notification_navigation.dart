@@ -11,6 +11,15 @@ const _connectionsTabQueryValue = 'connections';
 /// Query parameter that tells one navigation to home from the next.
 const homeNavigationQueryKey = 'nav';
 
+/// How a Live Activity tap should reveal the waiting section on Connections.
+enum WaitingNavigation {
+  /// A specific alert went away. Never guess which request replaced it.
+  showList,
+
+  /// The local count can open the sole live decision directly.
+  openSingle,
+}
+
 int _homeNavigations = 0;
 
 /// Builds a home route that selects [tab], such as `connections`.

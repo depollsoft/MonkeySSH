@@ -11,7 +11,10 @@
 library;
 
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../../domain/models/acp_active_model.dart';
 import '../../domain/models/acp_attachment.dart';
@@ -39,9 +42,23 @@ import 'acp_tool_presentation_mapper.dart';
 /// Maximum characters of formatted tool input/output surfaced by the mapper.
 const int kAcpMapperMaxToolTextChars = 16 * 1024;
 
-/// Maximum characters of diff source text retained per side before the diff
+/// Maximum characters of a change that are shown per side before the diff
 /// widget's own bounding takes over.
 const int kAcpMapperMaxDiffSourceChars = 128 * 1024;
+
+/// How often two texts have been compared, to count or to show their lines.
+@visibleForTesting
+int debugAcpDiffComparisons = 0;
+
+/// How many characters were compared to find which long line replaced another.
+@visibleForTesting
+int debugAcpPairComparisons = 0;
+
+/// What a diff says in place of a change that was too large to compare or keep.
+const String kAcpDiffLeftOutNotice = 'This change is too large to show here.';
+
+/// What a diff says after a change that it shows only a part of.
+const String kAcpDiffCutNotice = 'Not all of this change is shown.';
 
 /// Maximum characters of an embedded text resource kept for in-app viewing.
 const int kAcpMapperMaxResourceTextChars = 64 * 1024;
@@ -2229,6 +2246,7 @@ AcpToolCallEntry _mapToolCall(
   };
 
   final diffs = <AcpDiff>[];
+  final leftOutDiffs = <AcpDiff>[];
   final audio = <AcpAudioClip>[];
   final rawOutputForUser =
       entry.imageResults == d.AcpToolImageResults.restricted
@@ -2246,6 +2264,17 @@ AcpToolCallEntry _mapToolCall(
   final sessionLinks = <String, AcpSessionLink>{};
   for (final content in entry.content) {
     switch (content) {
+      case d.AcpToolDiff(isLeftOut: true, :final path, :final changes):
+        leftOutDiffs.addAll([
+          if (changes.isEmpty)
+            AcpDiff(path: path, unifiedDiff: _leftOutUnifiedDiff(path)),
+          for (final change in changes)
+            AcpDiff(
+              path: change.path,
+              unifiedDiff: _leftOutUnifiedDiff(change.path),
+              changes: List.unmodifiable([_mapDiffChange(change)]),
+            ),
+        ]);
       case d.AcpToolDiff():
         if (content.isV2) {
           diffs.addAll(_mapV2ToolDiff(content));
@@ -2483,7 +2512,20 @@ AcpToolCallEntry _mapToolCall(
   final textualDiffs = diffs.isEmpty && selectedRawOutput != null
       ? extractAcpDiffsFromText(selectedRawOutput)
       : const <AcpDiff>[];
-  if (textualDiffs.isNotEmpty) diffs.addAll(textualDiffs);
+  final coveredPaths = <String>{};
+  if (textualDiffs.isNotEmpty) {
+    diffs.addAll(textualDiffs);
+    // Image extraction can select a complete last text block from an
+    // envelope that lost earlier changes to the same file.
+    if (leftOutDiffs.isNotEmpty &&
+        !entry.contentTruncated &&
+        outputMap?['_truncated'] != true &&
+        rawOutputMap?['_truncated'] != true &&
+        asToolJsonMap(entry.rawOutput)?['_truncated'] != true &&
+        _completeTextPatch(selectedRawOutput!, textualDiffs)) {
+      coveredPaths.addAll(textualDiffs.map((diff) => diff.path));
+    }
+  }
   if (diffs.isEmpty) {
     final synthesized = synthesizeAcpDiffsFromRawInput(
       rawInput: entry.rawInput,
@@ -2493,7 +2535,21 @@ AcpToolCallEntry _mapToolCall(
       locations: mappedLocations,
       buildUnifiedDiff: _buildUnifiedDiff,
     );
-    if (synthesized.isNotEmpty) diffs.addAll(synthesized);
+    diffs.addAll(synthesized);
+    if (leftOutDiffs.isNotEmpty &&
+        !entry.contentTruncated &&
+        inputMap?['_truncated'] != true) {
+      final patch = acpRawInputPatch(inputMap);
+      if (patch == null || _completeTextPatch(patch, synthesized)) {
+        coveredPaths.addAll(synthesized.map((diff) => diff.path));
+      }
+    }
+  }
+  // Keep the notice unless a fallback covers that file.
+  diffs.addAll(leftOutDiffs.where((diff) => !coveredPaths.contains(diff.path)));
+  if (entry.hasUnlistedDiffs) {
+    const label = 'Unlisted changes';
+    diffs.add(AcpDiff(path: label, unifiedDiff: _leftOutUnifiedDiff(label)));
   }
   final textBeforeDiffs = textualDiffs.isEmpty
       ? ''
@@ -3106,17 +3162,18 @@ AcpPlan? _mapFilePlan(Map<String, Object?> fields) {
   return AcpPlan(path: path, uri: uri);
 }
 
+AcpDiffChange _mapDiffChange(d.AcpDiffChange change) => AcpDiffChange(
+  operation: change.operation,
+  path: change.path,
+  oldPath: change.oldPath,
+  fileType: change.fileType,
+  mimeType: change.mimeType,
+);
+
 List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
-  final changes = List<AcpDiffChange>.unmodifiable(<AcpDiffChange>[
-    for (final change in diff.changes)
-      AcpDiffChange(
-        operation: change.operation,
-        path: change.path,
-        oldPath: change.oldPath,
-        fileType: change.fileType,
-        mimeType: change.mimeType,
-      ),
-  ]);
+  final changes = List<AcpDiffChange>.unmodifiable(
+    diff.changes.map(_mapDiffChange),
+  );
   final fallbackPath = diff.path.isNotEmpty
       ? diff.path
       : (changes.isNotEmpty ? changes.first.path : 'changes');
@@ -3703,8 +3760,8 @@ final class _YamlLikeToolPayloadWriter {
   required String newText,
   String? oldText,
 }) {
-  final oldSource = _bound(oldText ?? '', kAcpMapperMaxDiffSourceChars);
-  final newSource = _bound(newText, kAcpMapperMaxDiffSourceChars);
+  final oldSource = oldText ?? '';
+  final newSource = newText;
   if (oldSource == newSource) return (added: 0, removed: 0);
   if (oldSource.isEmpty) {
     return (added: _countSplitLines(newSource), removed: 0);
@@ -3712,6 +3769,7 @@ final class _YamlLikeToolPayloadWriter {
   if (newSource.isEmpty) {
     return (added: 0, removed: _countSplitLines(oldSource));
   }
+  debugAcpDiffComparisons++;
   final trimmed = _trimCommonLineAffixes(oldSource, newSource);
   final oldMiddle = trimmed.oldMiddle;
   final newMiddle = trimmed.newMiddle;
@@ -3836,6 +3894,7 @@ int? _myersEditDistance(List<String> oldLines, List<String> newLines) {
   final frontier = Int32List(2 * distanceLimit + 3)
     ..fillRange(0, 2 * distanceLimit + 3, -1);
   frontier[offset + 1] = 0;
+  var comparisons = 0;
 
   for (var distance = 0; distance <= distanceLimit; distance++) {
     for (var diagonal = -distance; diagonal <= distance; diagonal += 2) {
@@ -3853,7 +3912,9 @@ int? _myersEditDistance(List<String> oldLines, List<String> newLines) {
           oldLines[oldIndex] == newLines[newIndex]) {
         oldIndex++;
         newIndex++;
+        comparisons++;
       }
+      if (comparisons > _maxLineComparisons) return null;
       frontier[offset + diagonal] = oldIndex;
       if (oldIndex >= oldLen && newIndex >= newLen) {
         return distance;
@@ -3863,35 +3924,124 @@ int? _myersEditDistance(List<String> oldLines, List<String> newLines) {
   return null;
 }
 
+// The text parser also accepts partial patches for display. Only a complete
+// replacement can stand in for a structured change that did not fit.
+bool _completeTextPatch(String source, List<AcpDiff> diffs) {
+  final text = source.trim();
+  if (text.startsWith('…') || text.endsWith('…') || text.contains('\n…\n')) {
+    return false;
+  }
+  // The display parser skips malformed sections. Count headers in the
+  // original source as well, including repeated edits of the same file.
+  int count(String pattern) =>
+      RegExp(pattern, multiLine: true).allMatches(text).length;
+  // Match the paired headers that the display parser uses for splitting.
+  // A single "--- comment" can be a deleted SQL comment inside a hunk.
+  final fileHeaders = count(r'^---[ \t].*\r?\n\+\+\+[ \t]');
+  final gitFiles = count(r'^diff --git[ \t]');
+  if (hasAcpCodexPatchHeader(text)) {
+    // Codex uses a closing marker instead of counted hunks.
+    return fileHeaders == 0 &&
+        gitFiles == 0 &&
+        count(r'^\*\*\* Begin Patch\r?$') == 1 &&
+        count(r'^\*\*\* End Patch\r?$') == 1 &&
+        text.endsWith('\n*** End Patch') &&
+        count(r'^\*\*\* (?:Update|Add|Delete) File:') == diffs.length;
+  }
+  return fileHeaders == diffs.length &&
+      (gitFiles == 0 || gitFiles == diffs.length) &&
+      diffs.every((diff) => _hasCompleteHunks(diff.unifiedDiff));
+}
+
+bool _hasCompleteHunks(String patch) {
+  final header = RegExp(r'^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@');
+  var found = false;
+  var oldLeft = 0;
+  var newLeft = 0;
+  for (final line in const LineSplitter().convert(patch)) {
+    if (line.startsWith('@@')) {
+      final match = header.firstMatch(line);
+      if (match == null || oldLeft != 0 || newLeft != 0) return false;
+      found = true;
+      oldLeft = int.tryParse(match[1] ?? '1') ?? -1;
+      newLeft = int.tryParse(match[2] ?? '1') ?? -1;
+    } else if (found) {
+      if (line.startsWith(r'\ No newline at end of file')) continue;
+      if (line.startsWith(' ')) {
+        oldLeft--;
+        newLeft--;
+      } else if (line.startsWith('-')) {
+        oldLeft--;
+      } else if (line.startsWith('+')) {
+        newLeft--;
+      } else {
+        return false;
+      }
+    }
+  }
+  return found && oldLeft == 0 && newLeft == 0;
+}
+
+String _leftOutUnifiedDiff(String path) =>
+    '--- a/$path\n+++ b/$path\n$kAcpDiffLeftOutNotice';
+
 String _buildUnifiedDiff({
   required String path,
   required String newText,
   String? oldText,
 }) {
-  final oldSource = _bound(oldText ?? '', kAcpMapperMaxDiffSourceChars);
-  final newSource = _bound(newText, kAcpMapperMaxDiffSourceChars);
+  var oldSource = oldText ?? '';
+  var newSource = newText;
+  if (oldSource.isEmpty || newSource.isEmpty) {
+    // Nothing to compare, so what is certain to be cut need not even be split.
+    oldSource = _bound(oldSource, kAcpMapperMaxDiffSourceChars + 1);
+    newSource = _bound(newSource, kAcpMapperMaxDiffSourceChars + 1);
+  }
   final oldLines = oldSource.isEmpty ? const <String>[] : oldSource.split('\n');
   final newLines = newSource.isEmpty ? const <String>[] : newSource.split('\n');
-  final lines = _buildDiffLines(oldLines, newLines);
-  final buffer = StringBuffer()
-    ..writeln('--- a/$path')
-    ..writeln('+++ b/$path');
-  for (final hunk in _buildDiffHunks(lines)) {
-    buffer.writeln(
-      '@@ -${hunk.oldStart},${hunk.oldCount} '
-      '+${hunk.newStart},${hunk.newCount} @@',
-    );
-    for (final line in hunk.lines) {
-      buffer
-        ..write(line.kind.prefix)
-        ..writeln(line.text);
-    }
+  if (oldLines.length + newLines.length > _maxComparedLines) {
+    return _leftOutUnifiedDiff(path);
   }
-  return buffer.toString().trimRight();
+  final allLines = _buildDiffLines(oldLines, newLines);
+  var room = kAcpMapperMaxDiffSourceChars;
+  while (true) {
+    final (lines, isCut: isCut) = _cutDiffLines(allLines, room);
+    final buffer = StringBuffer()
+      ..writeln('--- a/$path')
+      ..writeln('+++ b/$path');
+    for (final hunk in _buildDiffHunks(lines)) {
+      buffer.writeln(
+        '@@ -${hunk.oldStart},${hunk.oldCount} '
+        '+${hunk.newStart},${hunk.newCount} @@',
+      );
+      for (final line in hunk.lines) {
+        buffer
+          ..write(line.kind.prefix)
+          ..writeln(line.text);
+      }
+    }
+    if (isCut) buffer.writeln(kAcpDiffCutNotice);
+    // The view cuts off all that comes after the room for both sides, so the
+    // places and the lines around the changes have to fit in there too.
+    final over = buffer.length - 2 * kAcpMapperMaxDiffSourceChars;
+    if (over <= 0 || room < 1000) return buffer.toString().trimRight();
+    room = math.max(room ~/ 2, room - over ~/ 2 - 1);
+  }
 }
 
 const int _diffContextLines = 3;
 const int _maxMyersEditDistance = 256;
+
+/// More lines than this take too long to show, however short they are. Texts
+/// longer than [d.AcpTimelineLimits.maxEntryBytes] do not get here.
+const int _maxComparedLines = 256 * 1024;
+
+/// Ends the search for a short diff between long texts that repeat themselves,
+/// whose lines fit in many places.
+const int _maxLineComparisons = 500 * 1000;
+
+/// Ends the search for the long line that a long one replaced, in characters.
+const int _maxPairComparisons = 2 * 1000 * 1000;
 
 enum _DiffLineKind {
   context(' '),
@@ -3927,6 +4077,7 @@ final class _DiffHunk {
 }
 
 List<_DiffLine> _buildDiffLines(List<String> oldLines, List<String> newLines) {
+  debugAcpDiffComparisons++;
   var prefixLength = 0;
   while (prefixLength < oldLines.length &&
       prefixLength < newLines.length &&
@@ -3970,6 +4121,140 @@ List<_DiffLine> _buildDiffLines(List<String> oldLines, List<String> newLines) {
   ];
 }
 
+/// Leaves out what is more than [most] characters on one side of a change that
+/// was found in the whole texts, and whatever comes after that.
+(List<_DiffLine>, {bool isCut}) _cutDiffLines(List<_DiffLine> lines, int most) {
+  // For each kind of line. A text has one line feed less than it has lines.
+  final room = List.filled(_DiffLineKind.values.length, most + 1);
+  final shown = <_DiffLine>[];
+  var isCut = false;
+  // The long lines of the change that ends before changeEnd, by their kind, and
+  // how many of them the loop has passed.
+  final long = [for (final _ in _DiffLineKind.values) <String>[]];
+  final done = List.filled(_DiffLineKind.values.length, 0);
+  var changeEnd = 0;
+  // What it took to look through them, for _mostLike.
+  var compared = 0;
+  for (final (index, line) in lines.indexed) {
+    if (line.kind == _DiffLineKind.context) {
+      if (isCut && room.any((left) => left <= 1)) break;
+      // It must not take the room of what changed.
+      shown.add(
+        line.text.length <= most ~/ 8
+            ? line
+            : _DiffLine(line.kind, _partOfLine(line.text, '', most ~/ 8)),
+      );
+      continue;
+    }
+    if (index >= changeEnd) {
+      for (final kind in _DiffLineKind.values) {
+        long[kind.index].clear();
+        done[kind.index] = 0;
+      }
+      for (
+        changeEnd = index;
+        changeEnd < lines.length &&
+            lines[changeEnd].kind != _DiffLineKind.context;
+        changeEnd++
+      ) {
+        final _DiffLine(:kind, :text) = lines[changeEnd];
+        if (text.length >= _longLine) long[kind.index].add(text);
+      }
+    }
+    final left = room[line.kind.index];
+    var text = line.text;
+    final place = done[line.kind.index];
+    if (text.length >= _longLine) done[line.kind.index]++;
+    if (text.length >= left) {
+      isCut = true;
+      if (left <= 1) continue;
+      // A short line can be shown from its start.
+      var other = '';
+      if (text.length >= 2 * _longLine) {
+        final others = line.kind == _DiffLineKind.deletion
+            ? _DiffLineKind.addition
+            : _DiffLineKind.deletion;
+        (other, compared) = _mostLike(
+          text,
+          long[others.index],
+          place,
+          compared,
+        );
+      }
+      text = _partOfLine(text, other, left - 1);
+    }
+    shown.add(_DiffLine(line.kind, text));
+    room[line.kind.index] = left - text.length - 1;
+  }
+  return (shown, isCut: isCut);
+}
+
+/// A line that is not half as long as another is not taken for its counterpart.
+const int _longLine = 500;
+
+/// The one of [others] that has the most in common with [line], or nothing. It
+/// looks from [place] outwards, and once it has [compared] too many characters
+/// only there. Returns that number too.
+(String, int) _mostLike(
+  String line,
+  List<String> others,
+  int place,
+  int compared,
+) {
+  var found = '';
+  var most = 0;
+  var total = compared;
+  final middle = math.min(place, others.length - 1);
+  for (var step = 0; step < 2 * others.length; step++) {
+    if (step > 0 && total > _maxPairComparisons) break;
+    final at = middle + (step.isEven ? step ~/ 2 : -(step + 1) ~/ 2);
+    if (at < 0 || at >= others.length) continue;
+    final (before, after) = _sameEnds(line, others[at]);
+    total += before + after + 1;
+    debugAcpPairComparisons += before + after + 1;
+    if (before + after > most) {
+      most = before + after;
+      found = others[at];
+    }
+  }
+  return (found, total);
+}
+
+/// How many characters are the same at the beginning and at the end.
+(int, int) _sameEnds(String one, String other) {
+  final shorter = math.min(one.length, other.length);
+  var before = 0;
+  while (before < shorter &&
+      one.codeUnitAt(before) == other.codeUnitAt(before)) {
+    before++;
+  }
+  var after = 0;
+  while (after < shorter - before &&
+      one.codeUnitAt(one.length - 1 - after) ==
+          other.codeUnitAt(other.length - 1 - after)) {
+    after++;
+  }
+  return (before, after);
+}
+
+/// Up to [room] characters of a line that is too long to show: what is not as
+/// in [other], and a little around it.
+String _partOfLine(String line, String other, int room) {
+  final (before, after) = _sameEnds(line, other);
+  final around = math.min(200, room ~/ 2);
+  // Never between the two halves of one character.
+  int whole(int at) =>
+      at < line.length && (line.codeUnitAt(at) & 0xFC00) == 0xDC00
+      ? at - 1
+      : at;
+  final start = whole(math.max(0, before - around));
+  final end = whole(
+    math.min(start + room, math.min(line.length, line.length - after + around)),
+  );
+  return '${start > 0 ? '…' : ''}${line.substring(start, end)}'
+      '${end < line.length ? '…' : ''}';
+}
+
 List<_DiffLine>? _buildMyersDiff(List<String> oldLines, List<String> newLines) {
   if (oldLines.isEmpty) {
     return [
@@ -3990,6 +4275,7 @@ List<_DiffLine>? _buildMyersDiff(List<String> oldLines, List<String> newLines) {
   final frontier = Int32List(2 * distanceLimit + 3)
     ..fillRange(0, 2 * distanceLimit + 3, -1);
   frontier[offset + 1] = 0;
+  var comparisons = 0;
   final trace = <Int32List>[];
 
   for (var distance = 0; distance <= distanceLimit; distance++) {
@@ -4017,7 +4303,9 @@ List<_DiffLine>? _buildMyersDiff(List<String> oldLines, List<String> newLines) {
           oldLines[oldIndex] == newLines[newIndex]) {
         oldIndex++;
         newIndex++;
+        comparisons++;
       }
+      if (comparisons > _maxLineComparisons) return null;
       frontier[offset + diagonal] = oldIndex;
       if (oldIndex >= oldLines.length && newIndex >= newLines.length) {
         return _backtrackMyersDiff(trace, oldLines, newLines);

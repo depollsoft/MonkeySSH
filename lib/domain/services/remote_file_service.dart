@@ -114,7 +114,15 @@ Future<SftpFileAttrs?> _statOrNull(SftpClient sftp, String path) async {
   }
 }
 
-const _uploadReplyLimit = Duration(seconds: 12);
+const _uploadReplyLimit = Duration(seconds: 30);
+
+/// Runs [operation], whose requests fail once the server has been silent for
+/// half a minute. Replies to earlier requests show that it is still at work,
+/// so a slow link does not end an upload.
+Future<T> withUploadReplyLimit<T>(
+  SftpClient sftp,
+  Future<T> Function() operation,
+) => SftpClient.requestWithTimeout(sftp, _uploadReplyLimit, operation);
 
 /// Verify every directory entry that a path-based SFTP rename traverses.
 /// A private scratch folder cannot protect its own name from a writer in
@@ -134,10 +142,10 @@ Future<int?> _shareParentOwner(
   final parts = remotePath.substring(root.length).split('/');
   for (var i = 0; i < parts.length; i++) {
     checkCancelled?.call();
-    final lookup = _statOrNull(sftp, directory);
+    Future<SftpFileAttrs?> lookup() => _statOrNull(sftp, directory);
     final attrs = await (checkCancelled == null
-        ? lookup
-        : lookup.timeout(_uploadReplyLimit));
+        ? lookup()
+        : withUploadReplyLimit(sftp, lookup));
     final mode = attrs?.mode;
     final uid = attrs?.userID;
     if (mode == null ||
@@ -672,6 +680,9 @@ class RemoteFileService {
   }) : _maxInFlightUploadBytes = maxInFlightUploadBytes,
        _cancelDrainTimeout = cancelDrainTimeout;
 
+  /// Silence allowed on the dedicated channel for an incoming share.
+  static const shareTimeout = Duration(minutes: 2);
+
   final int _maxInFlightUploadBytes;
   final Duration _cancelDrainTimeout;
 
@@ -958,7 +969,7 @@ class RemoteFileService {
     FutureOr<void> Function(int uploadedBytes)? onProgress, {
     void Function()? beforeWrite,
     Future<void>? beforeClose,
-    bool batch = false,
+    SftpClient? batch,
   }) async {
     await _writeOrClose(
       remoteFile,
@@ -967,8 +978,9 @@ class RemoteFileService {
       beforeWrite: beforeWrite,
       beforeClose: beforeClose,
     );
-    final closed = remoteFile.close();
-    await (batch ? closed.timeout(_uploadReplyLimit) : closed);
+    await (batch == null
+        ? remoteFile.close()
+        : withUploadReplyLimit(batch, remoteFile.close));
   }
 
   /// Writes [stream] to [remoteFile] and leaves it open, or closes it if that
@@ -1296,14 +1308,18 @@ class RemoteFileService {
     if (createOnly) {
       final SftpFile file;
       try {
-        file = await sftp
-            .createPrivateFile(remotePath)
-            .timeout(_uploadReplyLimit);
+        file = await withUploadReplyLimit(
+          sftp,
+          () => sftp.createPrivateFile(remotePath),
+        );
       } on SftpStatusError {
         if (staging == null) {
           final bool taken;
           try {
-            taken = await exists(sftp, remotePath).timeout(_uploadReplyLimit);
+            taken = await withUploadReplyLimit(
+              sftp,
+              () => exists(sftp, remotePath),
+            );
           } on Object {
             throw const RemoteUploadUnconfirmed();
           }
@@ -1326,7 +1342,7 @@ class RemoteFileService {
         try {
           // A server may ignore the requested mode. Do not write any
           // content to a file that another user could already have open.
-          final attrs = await file.stat().timeout(_uploadReplyLimit);
+          final attrs = await withUploadReplyLimit(sftp, file.stat);
           if (staging != null && !verifiedParent) {
             if (attrs.userID != staging.owner) {
               throw const RemoteStagingOwnerMismatch();
@@ -1350,7 +1366,7 @@ class RemoteFileService {
           stream,
           onProgress,
           beforeWrite: beforeWrite,
-          batch: true,
+          batch: sftp,
         );
       } on Object {
         // SFTP cannot conditionally unlink by handle. Only our private
@@ -1526,12 +1542,12 @@ class RemoteFileService {
         final inTurn = (mode?.value ?? 0) & _setIdBits != 0;
         // Editors and non-batch uploads share this path. Keep their
         // existing save semantics when a slow host is still responding.
-        Future<void> closeOrSet(Future<void> reply) =>
-            replacing == null ? reply : reply.timeout(_uploadReplyLimit);
+        Future<void> closeOrSet(Future<void> Function() request) =>
+            replacing == null ? request() : withUploadReplyLimit(sftp, request);
         final replies = _sendTogether([
-          () => closeOrSet(temporaryFile.close()),
+          () => closeOrSet(temporaryFile.close),
           for (final attrs in access)
-            () => closeOrSet(sftp.setStat(temporaryPath, attrs)),
+            () => closeOrSet(() => sftp.setStat(temporaryPath, attrs)),
         ], inTurn: inTurn);
         // A failed close can mean a full disk, where writing in place would
         // destroy the original, so it counts before a refused owner or mode.
@@ -1588,7 +1604,10 @@ class RemoteFileService {
       try {
         if (replacing != null) {
           try {
-            await sftp.rename(temporaryPath, target).timeout(_uploadReplyLimit);
+            await withUploadReplyLimit(
+              sftp,
+              () => sftp.rename(temporaryPath, target),
+            );
           } on SftpStatusError {
             rethrow;
           } on Object {
@@ -1655,8 +1674,9 @@ class RemoteFileService {
   /// did not open the file with wider permissions than [newFileMode]. Throws
   /// [RemoteFileAlreadyExistsException] when an entry already exists.
   /// With [requireStaging], never leave an in-place partial file on failure.
-  /// [onPublishedCleanup] lets a dedicated channel outlive the receipt until
-  /// the bounded cleanup of the empty staging directory finishes.
+  /// With [onCleanup], the result does not wait for the removal of the staging
+  /// directory. A dedicated channel has to outlive the result until the future
+  /// it is called with completes.
   Future<void> createFileBytes({
     required SftpClient sftp,
     required String remotePath,
@@ -1664,7 +1684,7 @@ class RemoteFileService {
     SftpFileMode? newFileMode,
     int? newFileGroupID,
     bool requireStaging = false,
-    void Function(Future<void> cleanup)? onPublishedCleanup,
+    void Function(Future<void> cleanup)? onCleanup,
   }) async {
     final parentOwner = requireStaging
         ? await _shareParentOwner(sftp, remotePath)
@@ -1744,6 +1764,7 @@ class RemoteFileService {
     final temporaryPath = '$scratch/new';
     var temporaryExists = false;
     var published = false;
+    Future<SftpFile>? lateOpen;
     int? stagingOwner;
     try {
       if (requireStaging) {
@@ -1768,13 +1789,32 @@ class RemoteFileService {
           return await writeInPlace();
         }
       }
-      final temporaryFile = await sftp.open(
+      Future<SftpFile> openStaged() => sftp.open(
         temporaryPath,
         mode:
             SftpFileOpenMode.write |
             SftpFileOpenMode.create |
             SftpFileOpenMode.exclusive,
       );
+      final SftpFile temporaryFile;
+      if (requireStaging && onCleanup != null) {
+        // No other requests are outstanding on this dedicated channel.
+        // Give cleanup one more interval to receive proof of creation.
+        // A timed-out OPEN alone never authorizes removing a file.
+        final opening = SftpClient.requestWithTimeout(
+          sftp,
+          shareTimeout * 2,
+          openStaged,
+        );
+        try {
+          temporaryFile = await opening.timeout(shareTimeout);
+        } on TimeoutException {
+          lateOpen = opening;
+          rethrow;
+        }
+      } else {
+        temporaryFile = await openStaged();
+      }
       temporaryExists = true;
       var temporaryFileOpen = true;
       try {
@@ -1791,7 +1831,7 @@ class RemoteFileService {
           );
         } on SftpStatusError {
           temporaryFileOpen = false;
-          await _cleanUpQuietly(temporaryFile.close());
+          await _batchCleanup(temporaryFile.close);
           return await writeInPlace();
         }
         if (requireStaging) {
@@ -1818,7 +1858,7 @@ class RemoteFileService {
         );
       } finally {
         if (temporaryFileOpen) {
-          await _cleanUpQuietly(temporaryFile.close());
+          await _batchCleanup(temporaryFile.close);
         }
       }
 
@@ -1835,7 +1875,20 @@ class RemoteFileService {
       temporaryExists = false;
       published = true;
     } finally {
-      if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
+      Future<void> removeStaging() async {
+        if (lateOpen case final opening?) {
+          try {
+            final file = await opening;
+            temporaryExists = true;
+            await _batchCleanup(file.close);
+          } on Object {
+            // Creation was never confirmed. Only try the empty directory.
+          }
+        }
+        if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
+        await _cleanUpQuietly(sftp.rmdir(scratch));
+      }
+
       if (requireStaging && published) {
         // The no-replace rename has committed the share. A stalled or
         // failed removal of the empty directory cannot undo that receipt.
@@ -1844,9 +1897,14 @@ class RemoteFileService {
               .timeout(_cancelDrainTimeout),
           published: true,
         );
-        onPublishedCleanup?.call(cleanup);
+        onCleanup?.call(cleanup);
       } else {
-        await _cleanUpQuietly(sftp.rmdir(scratch));
+        final cleanup = removeStaging();
+        if (onCleanup == null) {
+          await cleanup;
+        } else {
+          onCleanup(cleanup);
+        }
       }
     }
   }

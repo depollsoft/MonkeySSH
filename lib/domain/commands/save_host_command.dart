@@ -27,6 +27,7 @@ class SaveHostInput {
     required this.isFavorite,
     this.autoForwardPorts = false,
     this.connectOnLaunch = false,
+    this.requirePostQuantum = false,
     this.password,
     this.tags,
     this.keyId,
@@ -116,6 +117,9 @@ class SaveHostInput {
 
   /// Whether the app connects to this host by itself when it opens.
   final bool connectOnLaunch;
+
+  /// Require hybrid key exchange and signatures on this host.
+  final bool requirePostQuantum;
 
   /// Optional custom prefix for this host's `.localhost` proxy domain.
   final String? portProxyName;
@@ -251,6 +255,7 @@ class SaveHostCommand {
           remoteMuxBackend: drift.Value(input.remoteMuxBackend?.storageValue),
           autoForwardPorts: input.autoForwardPorts,
           connectOnLaunch: input.connectOnLaunch,
+          requirePostQuantum: input.requirePostQuantum,
           portProxyName: drift.Value(input.portProxyName),
           isFavorite: input.isFavorite,
           notifyAgentAttention: input.notificationPrefs.agentAttention,
@@ -297,6 +302,7 @@ class SaveHostCommand {
           remoteMuxBackend: drift.Value(input.remoteMuxBackend?.storageValue),
           autoForwardPorts: drift.Value(input.autoForwardPorts),
           connectOnLaunch: drift.Value(input.connectOnLaunch),
+          requirePostQuantum: drift.Value(input.requirePostQuantum),
           portProxyName: drift.Value(input.portProxyName),
           isFavorite: drift.Value(input.isFavorite),
           notifyAgentAttention: drift.Value(

@@ -11,6 +11,9 @@ final class _Transport implements AcpTransport {
   final _incoming = StreamController<List<int>>();
   final messages = <Map<String, Object?>>[];
 
+  /// Holds back what is written.
+  Future<void>? gate;
+
   @override
   Stream<List<int>> get incoming => _incoming.stream;
 
@@ -41,6 +44,7 @@ final class _Transport implements AcpTransport {
 
   @override
   Future<void> write(List<int> bytes) async {
+    await gate;
     messages.add(
       (jsonDecode(utf8.decode(bytes).trim()) as Map).cast<String, Object?>(),
     );
@@ -149,6 +153,98 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
           await requests.single.respond();
           expect(() => requests.single.respond(), throwsStateError);
         });
+      });
+    });
+
+    group('a request from before the connection was lost', () {
+      late _Transport transport;
+      late AcpJsonRpcConnection connection;
+      late AcpJsonRpcServerRequest before;
+      final reported = <AcpJsonRpcServerRequest>[];
+
+      setUp(() async {
+        reported.clear();
+        final lost = _Transport();
+        final first = AcpJsonRpcConnection(transport: lost)
+          ..serverRequests.listen(reported.add);
+        lost.sendRequest(7, 'session/request_permission', {'sessionId': 's'});
+        await _settle();
+        before = reported.single;
+        await first.close();
+        reported.clear();
+        transport = _Transport();
+        connection = AcpJsonRpcConnection(transport: transport)
+          ..serverRequests.listen(reported.add);
+        addTearDown(connection.close);
+      });
+
+      test('stays unanswered when the answer cannot go out', () async {
+        await expectLater(
+          before.respond('yes'),
+          throwsA(isA<AcpConnectionClosedException>()),
+        );
+        await expectLater(
+          before.respondError(-32000, 'no'),
+          throwsA(isA<AcpConnectionClosedException>()),
+        );
+        expect(before.isAnswered, isFalse);
+      });
+
+      test('stays unanswered when the connection closes while the answer '
+          'waits behind other output', () async {
+        final gate = Completer<void>();
+        transport
+          ..gate = gate.future
+          ..sendRequest(8, 'session/request_permission');
+        await _settle();
+        final request = reported.single;
+        final before = connection.notify('session/cancel');
+        final answer = expectLater(
+          request.respond('yes'),
+          throwsA(isA<AcpConnectionClosedException>()),
+        );
+        expect(request.isAnswered, isTrue);
+        expect(() => request.respond('no'), throwsStateError);
+        await _settle();
+        unawaited(connection.close());
+        gate.complete();
+        await before;
+        await answer;
+        expect(transport.responsesFor(8), isEmpty);
+        expect(request.isAnswered, isFalse);
+        expect(request.isStranded, isTrue);
+      });
+
+      test('is answered on the next connection, once', () async {
+        final request = connection.adoptInboundRequest(before)!;
+        await _settle();
+        expect(reported, isEmpty);
+        expect(request.params, {'sessionId': 's'});
+        await request.respond('yes');
+        expect(transport.responsesFor(7), [
+          {'jsonrpc': '2.0', 'id': 7, 'result': 'yes'},
+        ]);
+        expect(() => request.respond('yes'), throwsStateError);
+      });
+
+      test('can be withdrawn like any other', () async {
+        final request = connection.adoptInboundRequest(before)!;
+        transport.sendCancel(7);
+        await _settle();
+        expect(request.isCancelled, isTrue);
+        await request.respond('yes');
+        expect(transport.responsesFor(7).single['error'], {
+          'code': -32800,
+          'message': 'Request cancelled',
+        });
+      });
+
+      test('is not taken over once the peer has used its id again', () async {
+        transport.sendRequest(7, 'fs/write_text_file');
+        await _settle();
+        expect(connection.adoptInboundRequest(before), isNull);
+        await reported.single.respond('written');
+        expect(transport.responsesFor(7).single['result'], 'written');
       });
     });
 

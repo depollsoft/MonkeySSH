@@ -245,8 +245,10 @@ class _AcpDiffViewState extends State<AcpDiffView> {
         removed++;
       }
     }
-    _addedLines = added;
-    _removedLines = removed;
+    // A diff that is cut knows how many lines the whole change has.
+    final counts = widget.diff.fastLineCounts;
+    _addedLines = counts?.added ?? added;
+    _removedLines = counts?.removed ?? removed;
     _visibleCount = _initialCount;
   }
 

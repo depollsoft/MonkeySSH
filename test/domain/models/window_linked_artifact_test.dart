@@ -94,6 +94,113 @@ void main() {
       );
     });
 
+    test('classifies file artifact types from extensions and filenames', () {
+      const cases = <(String, LinkedArtifactFileType)>[
+        ('/Users/dev/docs/spec.md', LinkedArtifactFileType.markdown),
+        ('/Users/dev/docs/README.MARKDOWN', LinkedArtifactFileType.markdown),
+        ('/Users/dev/docs/post.mdx', LinkedArtifactFileType.markdown),
+        ('/tmp/shots/hero-dark.png', LinkedArtifactFileType.image),
+        ('/tmp/shots/logo.SVG', LinkedArtifactFileType.image),
+        ('/tmp/shots/photo.heic', LinkedArtifactFileType.image),
+        ('/tmp/shots/banner.webp', LinkedArtifactFileType.image),
+        ('/tmp/captures/demo.mp4', LinkedArtifactFileType.video),
+        ('/tmp/captures/clip.MOV', LinkedArtifactFileType.video),
+        ('/tmp/captures/capture.webm', LinkedArtifactFileType.video),
+        ('/tmp/coverage/index.html', LinkedArtifactFileType.html),
+        ('/tmp/coverage/report.HTM', LinkedArtifactFileType.html),
+        (r'C:\Users\dev\Report.PDF', LinkedArtifactFileType.pdf),
+        ('/tmp/audio/voice-memo.m4a', LinkedArtifactFileType.audio),
+        ('/tmp/audio/sample.flac', LinkedArtifactFileType.audio),
+        ('/Users/dev/app/lib/main.dart', LinkedArtifactFileType.code),
+        ('/Users/dev/app/cmd/main.go', LinkedArtifactFileType.code),
+        ('/Users/dev/app/src/index.d.ts', LinkedArtifactFileType.code),
+        ('/Users/dev/app/Dockerfile', LinkedArtifactFileType.code),
+        ('/Users/dev/app/Dockerfile.prod', LinkedArtifactFileType.code),
+        ('/Users/dev/app/Makefile', LinkedArtifactFileType.code),
+        ('/Users/dev/app/CMakeLists.txt', LinkedArtifactFileType.code),
+        ('/Users/dev/app/config.json', LinkedArtifactFileType.data),
+        ('/Users/dev/app/pubspec.yaml', LinkedArtifactFileType.data),
+        ('/Users/dev/app/Cargo.toml', LinkedArtifactFileType.data),
+        ('/Users/dev/app/.env', LinkedArtifactFileType.data),
+        ('/Users/dev/app/.env.production', LinkedArtifactFileType.data),
+        ('/Users/dev/app/.gitignore', LinkedArtifactFileType.data),
+        (
+          '/Users/dev/reports/bench-2026.csv',
+          LinkedArtifactFileType.spreadsheet,
+        ),
+        ('/Users/dev/reports/metrics.xlsx', LinkedArtifactFileType.spreadsheet),
+        ('/Users/dev/scripts/deploy.sh', LinkedArtifactFileType.shell),
+        ('/Users/dev/scripts/build.ps1', LinkedArtifactFileType.shell),
+        ('/Users/dev/.zshrc', LinkedArtifactFileType.shell),
+        ('/Users/dev/changes/fix.patch', LinkedArtifactFileType.diff),
+        ('/Users/dev/changes/pr.diff', LinkedArtifactFileType.diff),
+        ('/Users/dev/dist/release.tar.gz', LinkedArtifactFileType.archive),
+        ('/Users/dev/dist/bundle.zip', LinkedArtifactFileType.archive),
+        ('/Users/dev/logs/session.log', LinkedArtifactFileType.text),
+        ('/Users/dev/notes.txt', LinkedArtifactFileType.text),
+        ('/Users/dev/repo/LICENSE', LinkedArtifactFileType.text),
+        ('/Users/dev/repo/README', LinkedArtifactFileType.text),
+        ('/Users/dev/build/output.bin', LinkedArtifactFileType.generic),
+        ('/Users/dev/build/artifact', LinkedArtifactFileType.generic),
+        ('/Users/dev/.unknown', LinkedArtifactFileType.generic),
+        ('/Users/dev/trailing.', LinkedArtifactFileType.generic),
+        (r'/tmp/reports/report\2026.md', LinkedArtifactFileType.markdown),
+        (r'/tmp/C:\README', LinkedArtifactFileType.generic),
+        ('/tmp/ README', LinkedArtifactFileType.generic),
+      ];
+
+      for (final (rawPath, expected) in cases) {
+        final artifact = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.file,
+          path: rawPath,
+        );
+        expect(
+          artifact.fileType,
+          expected,
+          reason: 'Expected $expected for $rawPath',
+        );
+        expect(
+          LinkedArtifactFileType.fromPath(rawPath),
+          expected,
+          reason: 'Expected fromPath($rawPath) == $expected',
+        );
+        expect(
+          LinkedArtifactFileType.fromFileName(artifact.fileName),
+          expected,
+          reason: 'Expected fromFileName(${artifact.fileName}) == $expected',
+        );
+        expect(artifact.categoryDisplayLabel, expected.displayLabel);
+        expect(artifact.referenceLabel, expected.displayLabel);
+      }
+
+      expect(
+        LinkedArtifactFileType.fromFileName(r'C:\README'),
+        LinkedArtifactFileType.generic,
+      );
+      expect(
+        LinkedArtifactFileType.fromFileName(' README'),
+        LinkedArtifactFileType.generic,
+      );
+      expect(
+        LinkedArtifactFileType.fromFileName('README'),
+        LinkedArtifactFileType.text,
+      );
+
+      const pr = WindowLinkedArtifact(
+        kind: LinkedArtifactKind.pullRequest,
+        url: 'https://github.com/depollsoft/MonkeySSH/pull/482',
+      );
+      expect(pr.fileType, isNull);
+      expect(pr.categoryDisplayLabel, 'Pull request');
+
+      const link = WindowLinkedArtifact(
+        kind: LinkedArtifactKind.link,
+        url: 'https://example.com/report.pdf',
+      );
+      expect(link.fileType, isNull);
+      expect(link.categoryDisplayLabel, 'Link');
+    });
+
     test('restricts direct-open URLs to recognized PR and issue paths', () {
       const recognized = [
         (
@@ -192,60 +299,147 @@ void main() {
   });
 
   group('Sorting and MonkeyMux snapshot parsing', () {
-    test('orders active PRs, open issues, local files, then closed/merged', () {
-      const file = WindowLinkedArtifact(
-        kind: LinkedArtifactKind.file,
-        path: '/Users/dev/MonkeySSH/docs/spec.md',
-        createdAtEpochSeconds: 300,
-      );
-      const mergedPr = WindowLinkedArtifact(
-        kind: LinkedArtifactKind.pullRequest,
-        url: 'https://github.com/depollsoft/MonkeySSH/pull/400',
-        number: 400,
-        status: LinkedArtifactStatus.merged,
-        createdAtEpochSeconds: 250,
-      );
-      const openIssue = WindowLinkedArtifact(
-        kind: LinkedArtifactKind.issue,
-        url: 'https://github.com/depollsoft/MonkeySSH/issues/87',
-        number: 87,
-        status: LinkedArtifactStatus.open,
-        createdAtEpochSeconds: 150,
-      );
-      const openPrOlder = WindowLinkedArtifact(
-        kind: LinkedArtifactKind.pullRequest,
-        url: 'https://github.com/depollsoft/MonkeySSH/pull/481',
-        number: 481,
-        status: LinkedArtifactStatus.open,
-        createdAtEpochSeconds: 100,
-      );
-      const draftPrNewer = WindowLinkedArtifact(
-        kind: LinkedArtifactKind.pullRequest,
-        url: 'https://github.com/depollsoft/MonkeySSH/pull/482',
-        number: 482,
-        status: LinkedArtifactStatus.draft,
-        createdAtEpochSeconds: 200,
-      );
+    test(
+      'fallback keeps active PRs first and sorts remaining items by recency',
+      () {
+        const file = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.file,
+          path: '/Users/dev/MonkeySSH/docs/spec.md',
+          createdAtEpochSeconds: 300,
+        );
+        const mergedPr = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.pullRequest,
+          url: 'https://github.com/depollsoft/MonkeySSH/pull/400',
+          number: 400,
+          status: LinkedArtifactStatus.merged,
+          createdAtEpochSeconds: 250,
+        );
+        const openIssue = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.issue,
+          url: 'https://github.com/depollsoft/MonkeySSH/issues/87',
+          number: 87,
+          status: LinkedArtifactStatus.open,
+          createdAtEpochSeconds: 150,
+        );
+        const openPrOlder = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.pullRequest,
+          url: 'https://github.com/depollsoft/MonkeySSH/pull/481',
+          number: 481,
+          status: LinkedArtifactStatus.open,
+          createdAtEpochSeconds: 100,
+        );
+        const draftPrNewer = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.pullRequest,
+          url: 'https://github.com/depollsoft/MonkeySSH/pull/482',
+          number: 482,
+          status: LinkedArtifactStatus.draft,
+          createdAtEpochSeconds: 200,
+        );
 
-      final summary = LinkedArtifactsSummary.from([
-        file,
-        mergedPr,
-        openIssue,
-        openPrOlder,
-        draftPrNewer,
-      ])!;
-      expect(summary.primary, draftPrNewer);
-      expect(summary.ordered, [
-        draftPrNewer,
-        openPrOlder,
-        openIssue,
-        file,
-        mergedPr,
-      ]);
-      expect(summary.extraCount, 4);
-      expect(summary.opensDirectly, isFalse);
-      expect(summary.isGenericCountOnly, isFalse);
-    });
+        final summary = LinkedArtifactsSummary.from([
+          file,
+          mergedPr,
+          openIssue,
+          openPrOlder,
+          draftPrNewer,
+        ])!;
+        expect(summary.primary, draftPrNewer);
+        expect(summary.ordered, [
+          draftPrNewer,
+          openPrOlder,
+          file,
+          mergedPr,
+          openIssue,
+        ]);
+        expect(summary.extraCount, 4);
+        expect(summary.opensDirectly, isFalse);
+        expect(summary.isGenericCountOnly, isFalse);
+      },
+    );
+
+    test(
+      'honors explicit MonkeyMux order and pinned overrides over timestamps',
+      () {
+        const pinnedSpec = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.file,
+          path: '/Users/dev/MonkeySSH/docs/spec.md',
+          pinned: true,
+          order: 1,
+          createdAtEpochSeconds: 100,
+        );
+        const primaryPr = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.pullRequest,
+          url: 'https://github.com/depollsoft/MonkeySSH/pull/482',
+          number: 482,
+          status: LinkedArtifactStatus.open,
+          pinned: true,
+          order: 2,
+          createdAtEpochSeconds: 150,
+        );
+        const secondaryPr = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.pullRequest,
+          url: 'https://github.com/depollsoft/MonkeySSH/pull/485',
+          number: 485,
+          status: LinkedArtifactStatus.open,
+          pinned: false,
+          order: 3,
+          createdAtEpochSeconds: 400,
+        );
+        const backgroundIssue = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.issue,
+          url: 'https://github.com/depollsoft/MonkeySSH/issues/12',
+          number: 12,
+          status: LinkedArtifactStatus.open,
+          pinned: false,
+          order: 4,
+          createdAtEpochSeconds: 500,
+        );
+
+        final summary = LinkedArtifactsSummary.from([
+          backgroundIssue,
+          secondaryPr,
+          primaryPr,
+          pinnedSpec,
+        ])!;
+        expect(summary.primary, pinnedSpec);
+        expect(summary.ordered, [
+          pinnedSpec,
+          primaryPr,
+          secondaryPr,
+          backgroundIssue,
+        ]);
+      },
+    );
+
+    test(
+      'respects explicit pinned flag in fallback sort when order is absent',
+      () {
+        const unpinnedOpenPr = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.pullRequest,
+          url: 'https://github.com/depollsoft/MonkeySSH/pull/485',
+          number: 485,
+          status: LinkedArtifactStatus.open,
+          pinned: false,
+          createdAtEpochSeconds: 300,
+        );
+        const pinnedFile = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.file,
+          path: '/Users/dev/MonkeySSH/docs/plan.md',
+          pinned: true,
+          createdAtEpochSeconds: 100,
+        );
+        const newerFile = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.file,
+          path: '/Users/dev/MonkeySSH/reports/bench.md',
+          createdAtEpochSeconds: 400,
+        );
+
+        expect(
+          sortWindowLinkedArtifacts([unpinnedOpenPr, pinnedFile, newerFile]),
+          [pinnedFile, newerFile, unpinnedOpenPr],
+        );
+      },
+    );
 
     test('parses PR, issue, and file linkedArtifacts from window JSON', () {
       final window = parseMonkeyMuxWindowSnapshotForTesting(<String, Object?>{
@@ -261,6 +455,8 @@ void main() {
             'repo': 'depollsoft/MonkeySSH',
             'number': 1447,
             'status': 'open',
+            'pinned': true,
+            'order': 1,
             'createdAt': 1700000100,
             'updatedAt': 1700000200,
           },
@@ -269,6 +465,7 @@ void main() {
             'path': '/Users/dev/MonkeySSH/docs/plan.md',
             'title': 'Implementation plan',
             'status': 'draft',
+            'order': 2,
             'createdAt': 1700000150,
           },
           {'kind': 'pull_request', 'url': 'javascript:alert(1)'},
@@ -284,35 +481,50 @@ void main() {
       expect(window!.linkedArtifacts, hasLength(3));
       expect(window.linkedArtifacts[0].kind, LinkedArtifactKind.pullRequest);
       expect(window.linkedArtifacts[0].number, 1447);
+      expect(window.linkedArtifacts[0].pinned, isTrue);
+      expect(window.linkedArtifacts[0].order, 1);
       expect(window.linkedArtifacts[1].kind, LinkedArtifactKind.file);
       expect(
         window.linkedArtifacts[1].path,
         '/Users/dev/MonkeySSH/docs/plan.md',
       );
       expect(window.linkedArtifacts[1].isLocalFile, isTrue);
-      // Forward-compatibility fallback for unknown future URL kind.
+      expect(window.linkedArtifacts[1].pinned, isFalse);
+      expect(window.linkedArtifacts[1].order, 2);
+      // Forward-compatibility fallback for unknown future URL kind without order.
       expect(window.linkedArtifacts[2].kind, LinkedArtifactKind.link);
       expect(window.linkedArtifacts[2].rawKind, 'future_kind');
+      expect(window.linkedArtifacts[2].pinned, isNull);
+      expect(window.linkedArtifacts[2].order, isNull);
     });
 
-    test('serializes enum-only status and sessionId in toJson', () {
-      const artifact = WindowLinkedArtifact(
-        kind: LinkedArtifactKind.pullRequest,
-        url: 'https://github.com/depollsoft/MonkeySSH/pull/482',
-        status: LinkedArtifactStatus.draft,
-        sessionId: 'sess-123',
-      );
-      final encoded = artifact.toJson();
-      expect(encoded['status'], 'draft');
-      expect(encoded['sessionId'], 'sess-123');
-      final decoded = WindowLinkedArtifact.fromJson(encoded);
-      expect(decoded, isNotNull);
-      expect(decoded!.kind, LinkedArtifactKind.pullRequest);
-      expect(decoded.url, artifact.url);
-      expect(decoded.status, LinkedArtifactStatus.draft);
-      expect(decoded.rawStatus, 'draft');
-      expect(decoded.sessionId, 'sess-123');
-    });
+    test(
+      'serializes enum-only status, pinned, order, and sessionId in toJson',
+      () {
+        const artifact = WindowLinkedArtifact(
+          kind: LinkedArtifactKind.pullRequest,
+          url: 'https://github.com/depollsoft/MonkeySSH/pull/482',
+          status: LinkedArtifactStatus.draft,
+          pinned: false,
+          order: 3,
+          sessionId: 'sess-123',
+        );
+        final encoded = artifact.toJson();
+        expect(encoded['status'], 'draft');
+        expect(encoded['pinned'], isFalse);
+        expect(encoded['order'], 3);
+        expect(encoded['sessionId'], 'sess-123');
+        final decoded = WindowLinkedArtifact.fromJson(encoded);
+        expect(decoded, isNotNull);
+        expect(decoded!.kind, LinkedArtifactKind.pullRequest);
+        expect(decoded.url, artifact.url);
+        expect(decoded.status, LinkedArtifactStatus.draft);
+        expect(decoded.rawStatus, 'draft');
+        expect(decoded.pinned, isFalse);
+        expect(decoded.order, 3);
+        expect(decoded.sessionId, 'sess-123');
+      },
+    );
 
     test('windowOwnsAcpSession scopes bridge ownership to acpSessionId', () {
       const window = TmuxWindow(

@@ -47,6 +47,7 @@ type recoveryWindow struct {
 	NativeAcpProviderID        string   `json:"nativeAcpProviderId,omitempty"`
 	NativeAcpSessionID         string   `json:"nativeAcpSessionId,omitempty"`
 	NativeAcpPermissionPolicy  string   `json:"nativeAcpPermissionPolicy,omitempty"`
+	NativeAcpMode              string   `json:"nativeAcpMode,omitempty"`
 	// Unrestored marks a window that an accepted Restore could not bring
 	// back. It is not open, but the next Restore tries it again.
 	Unrestored bool `json:"unrestored,omitempty"`
@@ -104,6 +105,7 @@ func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
 			window.NativeAcpProviderID = w.nativeAcpProviderID
 			window.NativeAcpSessionID = w.nativeAcpSessionID
 			window.NativeAcpPermissionPolicy = normalizeAcpPermissionPolicy(w.nativeAcpPermissionPolicy)
+			window.NativeAcpMode = w.nativeAcpMode
 			if window.nativeTool() == "" {
 				// An unavailable chat is not a terminal. Leave it to recents.
 				continue
@@ -189,6 +191,7 @@ func (s *muxServer) keepUnrestoredWindow(state restoreWindowState, preceding []s
 		NativeAcpBridgeID: state.NativeAcpBridgeID, NativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
 		NativeAcpProviderID: state.NativeAcpProviderID, NativeAcpSessionID: state.NativeAcpSessionID,
 		NativeAcpPermissionPolicy: normalizeAcpPermissionPolicy(state.NativeAcpPermissionPolicy),
+		NativeAcpMode:             recoveryAcpMode(state.NativeAcpProviderID, state.NativeAcpPermissionPolicy, state.NativeAcpMode),
 		Unrestored:                true, Preceding: slices.Clone(preceding),
 	})
 }
@@ -239,6 +242,7 @@ func (r windowRecovery) restore() *serverRestore {
 			state.NativeAcpProviderID = saved.NativeAcpProviderID
 			state.NativeAcpSessionID = saved.NativeAcpSessionID
 			state.NativeAcpPermissionPolicy = normalizeAcpPermissionPolicy(saved.NativeAcpPermissionPolicy)
+			state.NativeAcpMode = recoveryAcpMode(state.NativeAcpProviderID, state.NativeAcpPermissionPolicy, saved.NativeAcpMode)
 			state.NativeAcpDefaultStore = true
 		} else if tool := saved.AgentTool; agentToolRelaunchable(tool) {
 			state.AgentTool = tool
@@ -505,6 +509,7 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 	bridge, err := startAcpBridgeWithAbort(ctx, providerID, label, command, state.Cwd, func(b *acpBridge) {
 		acpBridgeForChat(state.NativeAcpSessionID)(b)
 		b.recoveredChat = true
+		b.recoveryMode = recoveryAcpMode(providerID, restoredPolicy, state.NativeAcpMode)
 		b.recoverySetup = make(chan struct{})
 		if restoredPolicy != "" {
 			b.hostPermissionPolicy = restoredPolicy
@@ -764,6 +769,23 @@ func (s *muxServer) startRecoveryWriter() {
 	}()
 }
 
+// Antigravity forgets the provider mode when a new process loads a chat.
+// Only persist known modes consistent with the recovered permission policy.
+func recoveryAcpMode(providerID, policy, mode string) string {
+	if providerID != "builtin:antigravity-acp" {
+		return ""
+	}
+	switch mode {
+	case "auto", "accept-edits":
+		if policy == acpPermissionPolicyAutoAcceptEdits {
+			return mode
+		}
+	case "default", "plan":
+		return mode
+	}
+	return ""
+}
+
 // enrichRecoveryNativePolicies fills each native ACP recovery entry's effective
 // permission policy from its live bridge without holding s.mu and b.mu together,
 // and caches the observed policy back onto the matching window so subsequent
@@ -775,13 +797,23 @@ func (s *muxServer) enrichRecoveryNativePolicies(windows []recoveryWindow) {
 			continue
 		}
 		policy := ""
+		mode := ""
 		if bridge := s.inProcessBridgeRef(w.NativeAcpBridgeID); bridge != nil {
 			bridge.mu.Lock()
 			sessionID := cmp.Or(w.NativeAcpSessionID, bridge.sessionID)
 			bridgePolicy := bridge.hostPermissionPolicyForSessionLocked(sessionID)
 			optsSnap := bridge.snapshotOrchestratorOptionsLocked(sessionID)
+			if bridge.providerID == w.NativeAcpProviderID {
+				if pending := bridge.pendingRecoveryModeLocked(sessionID); pending != "" {
+					mode = pending
+				} else if optsSnap != nil {
+					mode = optsSnap.Mode
+				} else if bridge.recoveredChat && bridge.sessionID == "" && bridge.resumeSessionID == sessionID {
+					mode = bridge.recoveryMode
+				}
+			}
 			bridge.mu.Unlock()
-			policy = effectiveOrchestratorPermissionPolicy(bridgePolicy, optsSnap)
+			policy = effectiveOrchestratorPermissionPolicy(bridge.providerID, bridgePolicy, optsSnap)
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			meta, err := acpBridgeTranscriptWithRequest(ctx, w.NativeAcpBridgeID, acpOrchestratorTranscriptRequest{
@@ -789,7 +821,13 @@ func (s *muxServer) enrichRecoveryNativePolicies(windows []recoveryWindow) {
 			})
 			cancel()
 			if err == nil && (w.NativeAcpSessionID == "" || meta.Bridge.SessionID == "" || meta.Bridge.SessionID == w.NativeAcpSessionID) {
-				policy = effectiveOrchestratorPermissionPolicy(
+				if meta.Bridge.ProviderID == w.NativeAcpProviderID {
+					mode = cmp.Or(meta.PendingRecoveryMode, meta.Bridge.RecoveryMode)
+					if mode == "" && meta.Options != nil {
+						mode = meta.Options.Mode
+					}
+				}
+				policy = effectiveOrchestratorPermissionPolicy(meta.Bridge.ProviderID,
 					normalizeAcpPermissionPolicy(meta.Bridge.PermissionPolicy),
 					meta.Options,
 				)
@@ -799,9 +837,11 @@ func (s *muxServer) enrichRecoveryNativePolicies(windows []recoveryWindow) {
 			continue
 		}
 		w.NativeAcpPermissionPolicy = policy
+		w.NativeAcpMode = recoveryAcpMode(w.NativeAcpProviderID, policy, mode)
 		s.mu.Lock()
-		if live := s.windowByIDLocked(w.ID); live != nil && live.nativeAcpBridgeID == w.NativeAcpBridgeID {
+		if live := s.windowByIDLocked(w.ID); live != nil && live.nativeAcpBridgeID == w.NativeAcpBridgeID && live.nativeAcpSessionID == w.NativeAcpSessionID {
 			live.nativeAcpPermissionPolicy = policy
+			live.nativeAcpMode = w.NativeAcpMode
 		}
 		s.mu.Unlock()
 	}

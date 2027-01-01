@@ -58,6 +58,7 @@ import 'ssh_agent_forwarding.dart';
 import 'ssh_error_policy.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_identity_cache.dart';
+import 'ssh_security.dart';
 import 'ssh_wire.dart';
 import 'telemetry_service.dart';
 import 'terminal_command_mark_tracker.dart';
@@ -1221,6 +1222,7 @@ class SshConnectionConfig {
     required this.port,
     required this.username,
     this.hostLabel,
+    this.requirePostQuantum = false,
     this.password,
     this.privateKey,
     this.passphrase,
@@ -1241,9 +1243,10 @@ class SshConnectionConfig {
   }) => SshConnectionConfig(
     hostname: host.hostname,
     hostLabel: host.label,
+    requirePostQuantum: host.requirePostQuantum,
     port: host.port,
     username: host.username,
-    password: host.password,
+    password: host.requirePostQuantum ? null : host.password,
     privateKey: key?.privateKey,
     passphrase: key?.passphrase,
     identityKeys: identityKeys,
@@ -1257,6 +1260,7 @@ class SshConnectionConfig {
       hostname == other.hostname &&
       port == other.port &&
       username == other.username &&
+      requirePostQuantum == other.requirePostQuantum &&
       password == other.password &&
       privateKey == other.privateKey &&
       passphrase == other.passphrase &&
@@ -1295,6 +1299,9 @@ class SshConnectionConfig {
   /// Username for authentication.
   final String username;
 
+  /// Require hybrid key exchange, server verification and user signatures.
+  final bool requirePostQuantum;
+
   /// Password for authentication (if using password auth).
   final String? password;
 
@@ -1304,7 +1311,7 @@ class SshConnectionConfig {
   /// Passphrase for private key (if encrypted).
   final String? passphrase;
 
-  /// Candidate keys to try automatically, ordered by key ID.
+  /// Candidate keys to try automatically, hybrid first and then by ID.
   final List<SshKey>? identityKeys;
 
   /// Jump host configuration for proxy connections.
@@ -1532,6 +1539,7 @@ String computeOpenHostRestoreIdentity(Host host) => sha256
           host.username,
           host.keyId,
           host.jumpHostId,
+          if (host.requirePostQuantum) true,
         ]),
       ),
     )
@@ -1739,6 +1747,7 @@ typedef SshClientFactory = SSHClient Function(
   SSHUserInfoRequestHandler? onUserInfoRequest,
   List<SSHKeyPair>? identities,
   Duration? keepAliveInterval,
+  bool requirePostQuantum,
 });
 
 /// Exposes the raw SSH host key bytes observed during the handshake.
@@ -1913,10 +1922,10 @@ class SshService {
            identityCache ?? (SshIdentityCache()..setLocked(locked: true)),
        wifiNetworkService = wifiNetworkService ?? WifiNetworkService(),
        _socketConnector = socketConnector ?? _connectWithKeepAlive,
-       _clientFactory = clientFactory ?? _defaultClientFactory,
+       _clientFactory = clientFactory ?? createSshClient,
        _agentForwardingResolver = agentForwardingResolver,
        _agentForwardingClientFactory =
-           agentForwardingClientFactory ?? createAgentForwardingSshClient;
+           agentForwardingClientFactory ?? createSshClient;
 
   /// Number of key identities to try per SSH authentication attempt.
   ///
@@ -2185,7 +2194,7 @@ class SshService {
       // Get SSH key if explicitly selected, otherwise use auto keys.
       final (:key, :identityKeys) = await _resolveKeyCredentials(
         keyId: host.keyId,
-        password: host.password,
+        password: host.requirePostQuantum ? null : host.password,
         loadAutoKeys: loadAutoKeys,
         setPhase: (phase) => preflightPhase = phase,
         keyLoadPhase: 'load_host_key',
@@ -2521,7 +2530,16 @@ class SshService {
     if (keys.isEmpty) {
       return null;
     }
-    final sortedKeys = [...keys]..sort((a, b) => a.id.compareTo(b.id));
+    // Prefer hybrid identities before applying the server lockout cap.
+    // The actual parsed key type is checked separately for strict hosts.
+    final hybrid = SSHHostkeyType.mlDsa44Ed25519.name;
+    final sortedKeys = [...keys]
+      ..sort((a, b) {
+        if ((a.keyType == hybrid) != (b.keyType == hybrid)) {
+          return a.keyType == hybrid ? -1 : 1;
+        }
+        return a.id.compareTo(b.id);
+      });
     return sortedKeys.length > _maxAutoKeysPerAttempt
         ? sortedKeys.take(_maxAutoKeysPerAttempt).toList(growable: false)
         : sortedKeys;
@@ -2543,6 +2561,7 @@ class SshService {
     int? jumpHostId,
     String? skipJumpHostOnSsids,
     int? fromHostId,
+    bool requirePostQuantum = false,
   }) async {
     final effectivePassword = (password == null || password.isEmpty)
         ? null
@@ -2559,7 +2578,7 @@ class SshService {
 
     final (:key, :identityKeys) = await _resolveKeyCredentials(
       keyId: keyId,
-      password: effectivePassword,
+      password: requirePostQuantum ? null : effectivePassword,
       loadAutoKeys: loadAutoKeys,
       setPhase: (_) {},
       keyLoadPhase: 'load_host_key',
@@ -2582,7 +2601,8 @@ class SshService {
       hostname: hostname,
       port: port,
       username: username,
-      password: effectivePassword,
+      password: requirePostQuantum ? null : effectivePassword,
+      requirePostQuantum: requirePostQuantum,
       privateKey: key?.privateKey,
       passphrase: key?.passphrase,
       identityKeys: identityKeys,
@@ -2762,7 +2782,7 @@ class SshService {
       identityKeys: jumpIdentityKeys,
     ) = await _resolveKeyCredentials(
       keyId: jumpHost.keyId,
-      password: jumpHost.password,
+      password: jumpHost.requirePostQuantum ? null : jumpHost.password,
       loadAutoKeys: context.loadAutoKeys,
       setPhase: context.setPhase,
       keyLoadPhase: 'load_jump_host_key',
@@ -2960,7 +2980,18 @@ class SshService {
       // An explicitly selected single key must be verified before opening any
       // network socket so a missing/incorrect passphrase fails locally. It
       // still overlaps with the known-hosts database lookup above.
-      if (parsedIdentities == null &&
+      List<SSHKeyPair>? hybridIdentities;
+      if (config.requirePostQuantum) {
+        hybridIdentities = (await guard(identitiesFuture))
+            ?.where((key) => key.type == SSHHostkeyType.mlDsa44Ed25519.name)
+            .toList(growable: false);
+        if (hybridIdentities == null || hybridIdentities.isEmpty) {
+          throw const FormatException(
+            'Post-quantum SSH requires an ML-DSA-44 + Ed25519 login key. '
+            'Install and select one for this host.',
+          );
+        }
+      } else if (parsedIdentities == null &&
           config.privateKey != null &&
           (config.identityKeys?.isEmpty ?? true)) {
         await guard(identitiesFuture);
@@ -3092,7 +3123,7 @@ class SshService {
         }
 
         unownedSocket = socket;
-        final identities = await guard(identitiesFuture);
+        final identities = hybridIdentities ?? await guard(identitiesFuture);
         report(
           SshConnectionState.authenticating,
           isJumpHost ? 'Authenticating with jump host…' : 'Authenticating…',
@@ -3102,6 +3133,7 @@ class SshService {
             ? _clientFactory(
                 socket,
                 username: config.username,
+                requirePostQuantum: config.requirePostQuantum,
                 onVerifyHostKey: verifyAndNote,
                 onPasswordRequest: authHandlers.onPasswordRequest,
                 onUserInfoRequest: authHandlers.onUserInfoRequest,
@@ -3112,6 +3144,7 @@ class SshService {
                 socket,
                 username: config.username,
                 agentHandler: agentForwarding,
+                requirePostQuantum: config.requirePostQuantum,
                 onVerifyHostKey: verifyAndNote,
                 onPasswordRequest: authHandlers.onPasswordRequest,
                 onUserInfoRequest: authHandlers.onUserInfoRequest,
@@ -3129,6 +3162,12 @@ class SshService {
             isJumpHost: isJumpHost,
             cancellationToken: cancellationToken,
           );
+          if (config.requirePostQuantum &&
+              sshSecurityOf(createdClient)?.isPostQuantum != true) {
+            throw const FormatException(
+              'Post-quantum SSH authentication was not confirmed.',
+            );
+          }
           gate.forgetTypedPassword();
         } on SSHAuthAbortError catch (error) {
           // A Mac unlocked over SSH after a restart (FileVault) drops the
@@ -3363,6 +3402,14 @@ class SshService {
         SSHAuthAbortError(
           reason: SSHHostkeyError(:final message),
         ) => 'Host key verification failed: $message',
+        SSHAuthAbortError(
+          reason: SSHInternalError(error: StateError(:final message)),
+        )
+            when config.requirePostQuantum &&
+                (message == 'No matching key exchange algorithm' ||
+                    message == 'No matching host key algorithm') =>
+          _postQuantumServerError,
+        SSHAuthFailError() when config.requirePostQuantum => 'Post-quantum login failed. Check the installed hybrid key and whether the server requires another sign-in method.',
         SSHAuthFailError(:final message) => 'Authentication failed: $message',
         SSHChannelOpenError() => 'The SSH server refused the tunnel to the destination. Check forwarding permissions and the destination address.',
         SSHError() => 'The SSH connection failed. Reconnect to try again.',
@@ -3422,6 +3469,7 @@ class SshService {
     SshConnectionCancellationToken? cancellationToken, {
     bool allowInteractivePrompts = true,
   }) {
+    if (config.requirePostQuantum) return const _InteractiveAuthHandlers();
     final staticPassword = config.password;
     final promptHandler = allowInteractivePrompts
         ? interactiveAuthPromptHandler
@@ -3710,6 +3758,9 @@ class SshService {
     );
   }
 
+  static const _postQuantumServerError =
+      'Post-quantum SSH requires ML-KEM key exchange and an ML-DSA-44 + Ed25519 server key.';
+
   Future<VerifiedHostKey> _probeHostKey(
     SSHSocket socket, {
     required SshConnectionConfig config,
@@ -3726,6 +3777,7 @@ class SshService {
         probeClient = _clientFactory(
           verificationSocket.socket,
           username: config.username,
+          requirePostQuantum: config.requirePostQuantum,
           onVerifyHostKey: (type, fingerprint) {
             callbackKeyType = type;
             callbackFingerprint = _formatCallbackHostKeyFingerprint(
@@ -3734,7 +3786,22 @@ class SshService {
             return true;
           },
         );
-        probeAuthentication = _drainHostKeyProbeAuthentication(probeClient);
+        if (config.requirePostQuantum) {
+          // Without a matching KEX or host key no key blob arrives. Observe
+          // the negotiation failure instead of timing out on capture.
+          final probe = probeClient.authenticated.timeout(
+            config.connectionTimeout,
+          );
+          try {
+            await (cancellationToken?.guard(probe) ?? probe);
+          } on SSHAuthFailError {
+            // Only a rejected credential-free login is expected. Let the
+            // connection handler distinguish negotiation, signature and I/O errors.
+            if (callbackKeyType == null) rethrow;
+          }
+        } else {
+          probeAuthentication = _drainHostKeyProbeAuthentication(probeClient);
+        }
       }
 
       final presentedHostKey = await _readPresentedHostKey(
@@ -3743,6 +3810,11 @@ class SshService {
         keyType: callbackKeyType,
         cancellationToken: cancellationToken,
       );
+      if (config.requirePostQuantum &&
+          presentedHostKey.trustedKeyType !=
+              SSHHostkeyType.mlDsa44Ed25519.name) {
+        throw const HostKeyVerificationException(_postQuantumServerError);
+      }
       _confirmCapturedHostKeyMatchesCallback(
         presentedHostKey,
         callbackFingerprint,
@@ -3924,26 +3996,6 @@ class SshService {
       'The selected SSH key is invalid or its passphrase is incorrect.',
     );
   }
-
-  static SSHClient _defaultClientFactory(
-    SSHSocket socket, {
-    required String username,
-    SSHHostkeyVerifyHandler? onVerifyHostKey,
-    SSHPasswordRequestHandler? onPasswordRequest,
-    SSHUserInfoRequestHandler? onUserInfoRequest,
-    List<SSHKeyPair>? identities,
-    Duration? keepAliveInterval,
-  }) => SSHClient(
-    socket,
-    username: username,
-    onVerifyHostKey: onVerifyHostKey,
-    onPasswordRequest: onPasswordRequest,
-    onUserInfoRequest: onUserInfoRequest,
-    identities: identities,
-    keepAliveInterval: keepAliveInterval,
-    currentKeepAliveInterval: sshKeepAliveIntervalNow(keepAliveInterval),
-    pipelineChannelRequests: true,
-  );
 
   /// Connects a TCP socket with OS-level keepalive enabled so the connection
   /// survives brief periods in the background without the OS tearing it down.
@@ -4814,6 +4866,14 @@ String _sshEndpointKey(SshConnectionConfig config) {
 /// the window it paints (`remote/monkeymux` `monkeyMuxReplayWindowOSC`).
 const monkeyMuxReplayWindowOsc = '7502';
 
+final _givenUpSftpClients = Expando<bool>();
+
+/// Tells holders of a shared client when to ask [SshSession.sftp] again.
+extension SharedSftpClient on SftpClient {
+  /// Whether it is closed, or only there for transfers that already use it.
+  bool get isGivenUp => isClosed || (_givenUpSftpClients[this] ?? false);
+}
+
 /// An active SSH session.
 class SshSession {
   /// Creates a new [SshSession].
@@ -4853,6 +4913,13 @@ class SshSession {
     Duration(milliseconds: 250),
     Duration(milliseconds: 750),
   ];
+
+  /// A server that answered this recently is at work and not stuck.
+  static const _sftpRecentAnswer = Duration(seconds: 2);
+
+  /// How long a server may be silent before its transfers are given up.
+  static const _sftpSilenceLimit = Duration(seconds: 30);
+
   static const _previewLineCount = 17;
   static const _previewMaxChars = 1700;
   static final _monkeyMuxClientIdRandom = math.Random.secure();
@@ -4959,6 +5026,15 @@ class SshSession {
 
   /// The SSH client.
   final SSHClient client;
+
+  /// OpenSSH public key that completed login, independent of saved host edits
+  /// and the other identities tried during automatic authentication.
+  String? get authenticatedPublicKey {
+    final blob = client.authenticatedPublicKey;
+    return blob == null
+        ? null
+        : '${SSHHostKey.getType(blob)} ${base64Encode(blob)}';
+  }
 
   /// The SSH server identification string reported during the handshake, e.g.
   /// `SSH-2.0-OpenSSH_for_Windows_9.5`. Null until the handshake completes.
@@ -5262,6 +5338,9 @@ class SshSession {
   bool _muxProgramStatusReporter = false;
   SftpClient? _sftpClient;
   Future<SftpClient>? _sftpClientFuture;
+
+  /// Discarded clients that a transfer may still use, until they close.
+  final _retiredSftpClients = <SftpClient, Timer>{};
 
   /// The persistent terminal for this session. Created on first shell open.
   Terminal? get terminal => _runtime.terminal;
@@ -7560,7 +7639,7 @@ class SshSession {
     }
     // Also release a client that finished opening just before timeout cleanup.
     // Superseded opens close their own late client and reject this callback.
-    open.then(discardSftpClient).ignore();
+    open.then((client) => discardSftpClient(client, timedOut: true)).ignore();
   }
 
   /// Discard only the supplied SFTP client. A null client is a no-op.
@@ -7569,22 +7648,48 @@ class SshSession {
   /// have left pending requests behind. For an open that timed out before
   /// returning a client, use [discardSftpOpen]. Normal consumers should leave
   /// the session-owned client open so future SFTP work can reuse the channel.
-  void discardSftpClient(SftpClient? sftpClient) {
-    if (sftpClient == null) {
+  ///
+  /// The next [sftp] opens a new client. Someone else's transfer may be under
+  /// way on this one, so it closes only once the server has been silent for
+  /// [_sftpSilenceLimit]. After an operation that [timedOut], the client even
+  /// stays if the server has just answered something else: it was only slow.
+  void discardSftpClient(SftpClient? sftpClient, {bool timedOut = false}) {
+    if (sftpClient == null || _retiredSftpClients.containsKey(sftpClient)) {
       return;
     }
-    final cachedSftp = _sftpClient;
-    if (!identical(sftpClient, cachedSftp)) {
+    if (!identical(sftpClient, _sftpClient)) {
       // A late timeout callback must release its client without invalidating
       // a newer cached client or an in-flight replacement.
       _closeSftpClientBestEffort(sftpClient);
       return;
     }
+    final silence = _isClosing || sftpClient.isClosed
+        ? null
+        : SftpClient.silenceOf(sftpClient);
+    if (timedOut && silence != null && silence < _sftpRecentAnswer) return;
     _sftpClient = null;
     _sftpClientFuture = null;
-    if (cachedSftp != null) {
-      _closeSftpClientBestEffort(cachedSftp);
+    if (silence == null) {
+      _closeSftpClientBestEffort(sftpClient);
+    } else {
+      _givenUpSftpClients[sftpClient] = true;
+      _closeOnceSilent(sftpClient, silence);
     }
+  }
+
+  void _closeOnceSilent(SftpClient sftpClient, Duration silence) {
+    if (silence >= _sftpSilenceLimit) {
+      _retiredSftpClients.remove(sftpClient);
+      _closeSftpClientBestEffort(sftpClient);
+      return;
+    }
+    _retiredSftpClients[sftpClient] = Timer(
+      _sftpSilenceLimit - silence,
+      () => _closeOnceSilent(
+        sftpClient,
+        SftpClient.silenceOf(sftpClient) ?? _sftpSilenceLimit,
+      ),
+    );
   }
 
   void _closeSftpClientBestEffort(SftpClient sftpClient) {
@@ -8500,6 +8605,12 @@ class SshSession {
       kittyClipboard.dispose();
       _sftpClientFuture = null;
       discardSftpClient(_sftpClient);
+      _retiredSftpClients
+        ..forEach((sftpClient, timer) {
+          timer.cancel();
+          _closeSftpClientBestEffort(sftpClient);
+        })
+        ..clear();
       await _portForwardChanges.close();
       await _connectionHealthFailures.close();
       await _terminalNotifications.close();

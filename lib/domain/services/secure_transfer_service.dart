@@ -261,6 +261,7 @@ class SecureTransferService {
     ..._billingSettings,
     SettingKeys.desktopAutoUpdate,
     SettingKeys.desktopLastUpdateCheck,
+    SettingKeys.muxInboxView,
   };
 
   /// Settings that stay on this device and never travel. The MonkeyMux offer
@@ -963,6 +964,7 @@ class SecureTransferService {
     ),
     agentOrchestrator: Value((item['agentOrchestrator'] as bool?) ?? false),
     connectOnLaunch: Value(connectOnLaunch),
+    requirePostQuantum: Value((item['requirePostQuantum'] as bool?) ?? false),
     sortOrder: sortOrder,
   );
 

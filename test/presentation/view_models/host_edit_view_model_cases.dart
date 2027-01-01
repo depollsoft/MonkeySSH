@@ -82,6 +82,7 @@ HostEditDraft _draft({
   startClisInYoloMode: false,
   autoForwardPorts: autoForwardPorts,
   connectOnLaunch: false,
+  requirePostQuantum: false,
   notificationPrefs: const HostNotificationPrefs(),
   agentFeatures: agentFeatures,
 );

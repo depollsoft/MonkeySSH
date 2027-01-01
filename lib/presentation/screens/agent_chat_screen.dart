@@ -4201,6 +4201,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           hasLater: view.hasLater,
           waitsForConnection:
               !session.attached || session.status != AcpConnectionStatus.ready,
+          onAskAgain: view.stopped ? _history.askAgain : null,
           opened: view.opened,
           onOpenPrompt: _history.open,
           onCancelOpen: _history.cancelOpen,
@@ -6024,6 +6025,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     unawaited(() async {
       try {
         final effectivePolicy = effectiveAcpPermissionPolicy(
+          providerId: session.key.providerId,
           localPolicy: session.permissionPolicy,
           configOptions: session.configOptions,
           modeState: session.modeState,
@@ -6156,6 +6158,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     AcpSessionLaunchResult result;
     try {
       final effectivePolicy = effectiveAcpPermissionPolicy(
+        providerId: session.key.providerId,
         localPolicy: session.permissionPolicy,
         configOptions: session.configOptions,
         modeState: session.modeState,

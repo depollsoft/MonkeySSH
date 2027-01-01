@@ -344,6 +344,7 @@ Host secret-alias
             agentHandoff: false,
             agentOrchestrator: false,
             connectOnLaunch: false,
+            requirePostQuantum: false,
           );
       final plan = _plan('''
 Host nouser
