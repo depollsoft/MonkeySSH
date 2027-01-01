@@ -3,6 +3,11 @@
 package main
 
 import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -74,5 +79,70 @@ func checkHangupIgnoringWindow(t *testing.T, individual bool) {
 	}
 	if elapsed > 1800*time.Millisecond {
 		t.Fatalf("server close took %v, want under the replacement's exit wait", elapsed)
+	}
+}
+
+func TestSwitchWhileClosedTerminalCleansUp(t *testing.T) {
+	t.Parallel()
+	s := newMuxServer("closing-terminal")
+	t.Cleanup(s.close)
+	dir := t.TempDir()
+	// This child can finish its cleanup only once the same client has
+	// selected another window. Waiting for it in the command loop would
+	// force a kill at the end of the grace period.
+	child, err := s.createWindow(createWindowOptions{
+		cwd: dir,
+		args: []string{"/bin/sh", "-c", `
+trap 'trap "" HUP; while [ ! -f selected ]; do sleep 0.01; done; echo done > finished; exit' HUP
+echo ready > ready
+while :; do sleep 0.01; done`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := child.proc.Pid()
+	waitUntil(t, 3*time.Second, time.Millisecond, func() bool {
+		_, err := os.Stat(filepath.Join(dir, "ready"))
+		return err == nil
+	}, func() { t.Fatal("child did not start") })
+
+	target, err := s.createWindow(createWindowOptions{cwd: dir, args: []string{"/bin/cat"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.createWindow(createWindowOptions{cwd: dir, args: []string{"/bin/cat"}}); err != nil {
+		t.Fatal(err)
+	}
+	registerTestAttachClient(t, s, &recordingConn{}, "phone", 80, 24)
+	server, phone := net.Pipe()
+	defer phone.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handleControl(server, bufio.NewReader(server))
+	}()
+	enc, dec := json.NewEncoder(phone), json.NewDecoder(phone)
+	for _, message := range []controlMessage{
+		{ID: "close", Type: "close_window", ClientID: "phone", WindowID: child.id},
+		{ID: "switch", Type: "select_window", ClientID: "phone", WindowID: target.id},
+	} {
+		if err := enc.Encode(message); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readControlResponseByID(t, dec, phone, "switch", 3*time.Second); got.Type != "window_selected" {
+		t.Fatalf("select: %+v", got)
+	}
+	_ = phone.Close()
+	<-done
+	if err := os.WriteFile(filepath.Join(dir, "selected"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.close()
+	if _, err := os.Stat(filepath.Join(dir, "finished")); err != nil {
+		t.Fatal("child was killed before it could finish cleanup")
+	}
+	if processIDAlive(pid) {
+		t.Fatal("closed child survived shutdown")
 	}
 }

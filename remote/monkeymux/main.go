@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.407"
+	monkeyMuxVersion                  = "0.1.415"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1156,6 +1156,9 @@ type muxServer struct {
 	// closeWindow so close() waits for their providers to exit before returning.
 	// Add is guarded by s.mu and !s.closed.
 	closingBridges sync.WaitGroup
+	// closingTerminals tracks grace periods for terminals already removed
+	// from windows. Like closingBridges, Add requires s.mu and !s.closed.
+	closingTerminals sync.WaitGroup
 	// socketRepublishers tracks the path-healing goroutine so close cannot
 	// return while it still owns a replacement listener with unlink disabled.
 	socketRepublishers sync.WaitGroup
@@ -10425,7 +10428,11 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if terminal {
 			s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		}
-		shouldShutdown, err := s.closeWindowWithHandoff(id, request.KeepRecovery)
+		// The app sends the next window selection on this same connection.
+		// Once the terminal is gone, let it proceed while the old job exits.
+		background := request.Type == "close_window" && request.ClientID != "" &&
+			!request.Orchestrator && !request.KeepRecovery
+		shouldShutdown, err := s.closeWindowAndHangup(id, request.KeepRecovery, nil, background)
 		if err != nil {
 			client.sendError(request, err)
 			return
@@ -12124,6 +12131,10 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 }
 
 func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *taskExpiry) (bool, error) {
+	return s.closeWindowAndHangup(windowID, handoff, expiry, false)
+}
+
+func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *taskExpiry, background bool) (bool, error) {
 	var replay []byte
 	var imageFollowUp []byte
 	var activeChanged bool
@@ -12303,6 +12314,11 @@ func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *
 	stateRevision := s.stateRevisionLocked()
 	snapshots = s.snapshotsLocked()
 	shouldShutdown = openCount <= 1 || len(snapshots) == 0
+	waitInBackground := background && foregroundGroups != nil && nativeAcpBridgeID == "" &&
+		!shouldShutdown && !s.closed
+	if waitInBackground {
+		s.closingTerminals.Add(1)
+	}
 	s.mu.Unlock()
 	if activeChanged {
 		// The redraw owns delivering the geometry so the replacement window's
@@ -12356,7 +12372,14 @@ func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *
 	if windowPty != nil {
 		_ = window.closePty(windowPty)
 	}
-	if foregroundGroups != nil {
+	if waitInBackground {
+		// Hangup and PTY close are synchronous. Only the grace period and
+		// escalation outlive the reply, even if the phone disconnects.
+		go func() {
+			defer s.closingTerminals.Done()
+			killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
+		}()
+	} else if foregroundGroups != nil {
 		killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
 	}
 	startBackgroundBridgeWait()
@@ -21170,6 +21193,7 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 		}
 		teardowns.Wait()
 		s.closingBridges.Wait()
+		s.closingTerminals.Wait()
 		// Closing the ptys ends the reader goroutines and the hangup above ends the
 		// child processes, so the watchers finish promptly. Wait for them so no
 		// goroutine mutates server state after close returns. The wait is bounded
