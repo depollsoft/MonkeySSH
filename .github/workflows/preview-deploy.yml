@@ -52,6 +52,8 @@ on:
 
 concurrency:
   group: deploy-private
+  # Shared with deploy-private.yml, which explains the queue.
+  queue: max
   cancel-in-progress: false
 
 permissions:
