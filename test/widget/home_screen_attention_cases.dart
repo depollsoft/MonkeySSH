@@ -87,6 +87,11 @@ class _Sessions extends ActiveSessionsNotifier {
     );
   }
 
+  void addSession(SshSession session) {
+    sessions.add(session);
+    state = {...state, session.connectionId: SshConnectionState.connected};
+  }
+
   @override
   Future<void> disconnect(int connectionId) async {
     state = {...state}..remove(connectionId);
@@ -577,6 +582,48 @@ void registerWidgetHomeScreenAttentionTests() {
         expect(find.text('$_workspace · 1 window'), findsNWidgets(2));
       },
     );
+
+    testWidgets('shows a restored host request before the next poll', (
+      tester,
+    ) async {
+      final restored = SshSession(
+        connectionId: 9,
+        hostId: 2,
+        client: sessions[2].client,
+        config: sessions[2].config,
+        project: const HostProject(name: 'side', directory: '/side'),
+        projectBackend: RemoteMuxBackend.monkeyMux,
+        isAutoRestored: true,
+      );
+      sessions[2] = restored;
+      final chat = fakeAcpSession(
+        key: fakeAcpKey(
+          hostId: 2,
+          providerId: 'builtin:claude-code',
+          bridgeId: 'bridge-b',
+        ),
+        status: AcpConnectionStatus.detached,
+      );
+      manager.emit(AcpSessionManagerState(sessions: [chat]));
+      hostBPending = 1;
+      await pumpHome(tester, connections: [sessions.first]);
+      expect(find.byType(WaitingOnYouRow), findsNothing);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(HomeScreen)),
+      );
+      (container.read(activeSessionsProvider.notifier) as _Sessions).addSession(
+        restored,
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byType(WaitingOnYouRow), findsOneWidget);
+      expect(listCalls, 2, reason: 'One read for each host.');
+      await tester.tap(find.byType(WaitingOnYouRow));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(Uri.parse(opened.single).path, '/terminal/2');
+    });
 
     testWidgets(
       'a request on another host reaches the top within one poll and opens '

@@ -241,6 +241,7 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
   bool _backgrounded = false;
   int _generation = 0;
   bool _pollScheduled = false;
+  Set<int> _lastTargets = const {};
 
   /// Connections with a list in flight, and the failure backoff of each.
   /// Keyed by connection, not host, so a request stuck on a dropped
@@ -286,6 +287,19 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
         _release?.cancel();
         _lifecycle?.dispose();
       });
+    // Home may already be showing a different host when another connects.
+    // Check the new target without moving the timer or retrying the others.
+    ref.listen(_connectedIds, (_, _) {
+      if (_timer == null || _backgrounded || _pollScheduled) return;
+      scheduleMicrotask(() {
+        if (ref.mounted &&
+            _timer != null &&
+            !_pollScheduled &&
+            _pause == null) {
+          unawaited(poll(newTargetsOnly: true));
+        }
+      });
+    });
     _lifecycle = AppLifecycleListener(onStateChange: _onLifecycle);
     _backgrounded = !_appVisible(WidgetsBinding.instance.lifecycleState);
     _startTimer();
@@ -386,9 +400,10 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
     return targets;
   }
 
-  /// Polls every target host once. Exposed for tests.
+  /// Polls each host once. With [newTargetsOnly], skip the connections
+  /// already selected at the previous poll, including those backing off.
   @visibleForTesting
-  Future<void> poll() async {
+  Future<void> poll({bool newTargetsOnly = false}) async {
     if (!ref.mounted || _backgrounded) return;
     final targets = _targets();
     var next = state;
@@ -396,13 +411,16 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
       if (!targets.containsKey(hostId)) next = next.withHost(hostId, null);
     }
     final polled = {for (final session in targets.values) session.connectionId};
+    final previous = _lastTargets;
+    _lastTargets = polled;
     _failures.removeWhere((connectionId, _) => !polled.contains(connectionId));
     _skipPolls.removeWhere((connectionId, _) => !polled.contains(connectionId));
     state = next;
     final lister = ref.read(connectionBridgeListerProvider);
     await Future.wait([
       for (final MapEntry(key: hostId, value: session) in targets.entries)
-        if (!_backingOff(session.connectionId))
+        if ((!newTargetsOnly || !previous.contains(session.connectionId)) &&
+            !_backingOff(session.connectionId))
           _pollHost(lister, hostId, session),
     ]);
   }
@@ -1504,6 +1522,13 @@ final class _ConnectedConnectionIds {
   int get hashCode => Object.hashAll(ids);
 }
 
+final _connectedIds = activeSessionsProvider.select(
+  (states) => _ConnectedConnectionIds([
+    for (final entry in states.entries)
+      if (entry.value == SshConnectionState.connected) entry.key,
+  ]),
+);
+
 /// Native decisions and explicitly blocked terminals across connected hosts.
 ///
 /// Watching this starts [connectionBridgeMetadataProvider] polling.
@@ -1519,14 +1544,7 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   final sessions =
       ref.read(acpSessionManagerStateProvider).asData?.value.sessions ??
       manager.state.sessions;
-  final connectedIds = ref.watch(
-    activeSessionsProvider.select(
-      (states) => _ConnectedConnectionIds([
-        for (final entry in states.entries)
-          if (entry.value == SshConnectionState.connected) entry.key,
-      ]),
-    ),
-  );
+  final connectedIds = ref.watch(_connectedIds);
   final activeSessions = ref.read(activeSessionsProvider.notifier);
   final connections = {
     for (final connectionId in connectedIds.ids)
