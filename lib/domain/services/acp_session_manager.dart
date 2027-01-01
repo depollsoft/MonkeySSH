@@ -55,6 +55,7 @@ import 'acp_client_capability_service.dart';
 import 'acp_concurrency_policy.dart';
 import 'acp_copilot_event_bridge.dart';
 import 'acp_executable_probe.dart';
+import 'acp_handoff_history.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_history_pages.dart';
 import 'acp_json_rpc_connection.dart';
@@ -579,6 +580,7 @@ class AcpSessionManager {
             !identical(liveSessionLease(key), lease),
         requireSavedRouting: true,
       ),
+      loadContext: handoffContext,
       onClose: () => _sideChats.remove(chat),
       connect: (cancelled) async {
         final connector = _connector;
@@ -1514,6 +1516,17 @@ class AcpSessionManager {
     }
     return controller.requestHistory(request);
   }
+
+  /// The note that tells another agent about the conversation of [session],
+  /// with earlier messages that the chat has not loaded.
+  Future<AcpPendingHandoffContext?> handoffContext(AcpSessionState session) =>
+      loadAcpHandoffContext(
+        session,
+        request: pagesHistory(session.key)
+            ? (request) => requestHistory(session.key, request)
+            : null,
+        current: () => state.byKeyValue(session.key.value),
+      );
 
   /// Body of [reconnectSession]. A [background] preload is one that does not
   /// select its session.

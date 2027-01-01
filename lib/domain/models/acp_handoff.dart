@@ -279,6 +279,11 @@ const kAcpHandoffFreshSlashCommands = <String>{'clear', 'new', 'reset'};
 
 final _leadingSlashCommandPattern = RegExp(r'^\s*/([^\s/]+)(?:\s|$)');
 
+/// Whether the user starts a new conversation with [prompt], so that nothing
+/// from before it may be handed over.
+bool acpStartsOver(List<AcpContentBlock> prompt) =>
+    kAcpHandoffFreshSlashCommands.contains(acpLeadingSlashCommand(prompt));
+
 /// Returns the lowercased leading slash command name in [content], or `null`
 /// when [content] does not open with a slash command.
 String? acpLeadingSlashCommand(List<AcpContentBlock> content) {
@@ -505,8 +510,10 @@ String _sanitizeHandoffBody(String text) => text
 String _clipUtf8Bytes(String text, int maxBytes) {
   final bytes = utf8.encode(text);
   if (bytes.length <= maxBytes) return text;
-  final headBytes = (maxBytes * 2) ~/ 3;
-  final tailBytes = maxBytes ~/ 3;
+  String notice(int chars) => '\n[... $chars characters left out ...]\n';
+  final room = math.max(0, maxBytes - utf8.encode(notice(text.length)).length);
+  final headBytes = (room * 2) ~/ 3;
+  final tailBytes = room ~/ 3;
 
   var headEnd = 0;
   var acc = 0;
@@ -532,8 +539,8 @@ String _clipUtf8Bytes(String text, int maxBytes) {
   }
   if (tailStart <= headEnd) return text;
   final omittedChars = text.substring(headEnd, tailStart).runes.length;
-  return '${text.substring(0, headEnd)}\n'
-      '[... $omittedChars characters left out ...]\n'
+  return '${text.substring(0, headEnd)}'
+      '${notice(omittedChars)}'
       '${text.substring(tailStart)}';
 }
 
@@ -634,6 +641,16 @@ final _handoffOmittedLinePattern = RegExp(
 // A label may itself hold a colon, as in the model name `llama3:8b`.
 final _handoffItemHeaderPattern = RegExp(r'(?:^|\n\n)#\d+ · ([^\n]+):\n');
 
+/// Stands where messages are missing that could not be read.
+const _missingMessages = AcpHandoffItem(
+  kind: AcpHandoffItemKind.priorContext,
+  who: 'Missing messages',
+  body: 'The chat has more messages here. They are not in this note.',
+);
+
+/// Whether [item] is [_missingMessages], also one from an earlier note.
+bool _saysMissing(AcpHandoffItem item) => item.who == _missingMessages.who;
+
 AcpHandoffItemKind _handoffItemKindForWho(String who) {
   if (who == 'User') return AcpHandoffItemKind.user;
   if (who.endsWith(' ran a command')) return AcpHandoffItemKind.command;
@@ -642,6 +659,7 @@ AcpHandoffItemKind _handoffItemKindForWho(String who) {
     return AcpHandoffItemKind.files;
   }
   if (who.endsWith("'s plan")) return AcpHandoffItemKind.plan;
+  if (who == _missingMessages.who) return AcpHandoffItemKind.priorContext;
   return AcpHandoffItemKind.agent;
 }
 
@@ -721,6 +739,9 @@ List<AcpHandoffItem> _flattenPriorHandoffItems(
 /// skipped so cleared context is never resurrected. Returns [previousHandoff]
 /// unchanged when [timeline] has no recorded turns yet (and was not reset), or
 /// `null` when there is no conversation context to carry over.
+///
+/// When [timeline] lacks messages before the entry with the order
+/// [missingBefore], the note says so in that place.
 AcpPendingHandoffContext? buildAcpHandoffContext({
   required AcpTimeline timeline,
   required String sourceAgentLabel,
@@ -728,6 +749,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
   List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
   AcpPendingHandoffContext? previousHandoff,
   int? resetAfterOrder,
+  int? missingBefore,
   int budgetBytes = kAcpHandoffContextBudgetBytes,
 }) {
   final cleanAgent = sourceAgentLabel.trim().isEmpty
@@ -745,19 +767,20 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
   var sawDeliveredHandoff = false;
   var sawReset = resetAfterOrder != null;
   var awaitingPostResetTurn = false;
+  var toldMissing = missingBefore == null;
 
   for (final entry in timeline.entries) {
     if (resetAfterOrder != null && entry.order <= resetAfterOrder) continue;
+    if (toldMissing case false when entry.order >= missingBefore!) {
+      toldMissing = true;
+      items.add(_missingMessages);
+    }
     if (entry is AcpMessageEntry) {
       if (entry.queued || entry.parentToolCallId != null) continue;
       switch (entry.role) {
         case AcpMessageRole.user:
           final parsedHandoff = parseAcpHandoffContextBlocks(entry.content);
-          final effectiveUserBlocks =
-              parsedHandoff?.userBlocks ?? entry.content;
-          final slashCommand = acpLeadingSlashCommand(effectiveUserBlocks);
-          if (slashCommand != null &&
-              kAcpHandoffFreshSlashCommands.contains(slashCommand)) {
+          if (acpStartsOver(parsedHandoff?.userBlocks ?? entry.content)) {
             items.clear();
             sawDeliveredHandoff = false;
             sawReset = true;
@@ -890,6 +913,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
     }
   }
 
+  if (items.every(_saysMissing)) items.clear();
+
   if (plan.isNotEmpty && (!sawReset || items.isNotEmpty)) {
     final planLines = [
       for (final entry in plan)
@@ -968,8 +993,11 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
     return -1;
   }
 
-  // Prioritize the latest user message, latest agent answer, first user
-  // message, then the newest of everything else.
+  // Prioritize the word of missing messages, the latest user message, latest
+  // agent answer, first user message, then the newest of everything else.
+  for (final (index, item) in items.indexed) {
+    if (_saysMissing(item)) take(index);
+  }
   take(lastOf(AcpHandoffItemKind.user));
   take(lastOf(AcpHandoffItemKind.agent));
   take(items.indexWhere((item) => item.kind == AcpHandoffItemKind.user));
@@ -979,17 +1007,15 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
 
   // If even the newest single item exceeded the budget, clip it so we still
   // carry meaningful context rather than dropping everything.
-  if (!chosen.any((picked) => picked)) {
+  if (!items.indexed.any((item) => chosen[item.$1] && !_saysMissing(item.$2))) {
     final fallbackIndex = math.max(
       0,
       lastOf(AcpHandoffItemKind.agent) >= 0
           ? lastOf(AcpHandoffItemKind.agent)
-          : items.length - 1,
+          : items.lastIndexWhere((item) => !_saysMissing(item)),
     );
-    final clipped = _clipUtf8Bytes(
-      formatted[fallbackIndex],
-      math.max(256, remaining - 2),
-    );
+    final clipped = _clipUtf8Bytes(formatted[fallbackIndex], remaining - 2);
+    if (utf8.encode(clipped).length > remaining - 2) return null;
     formatted[fallbackIndex] = clipped;
     chosen[fallbackIndex] = true;
   }

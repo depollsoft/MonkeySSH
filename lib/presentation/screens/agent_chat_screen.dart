@@ -6117,15 +6117,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final router = GoRouter.maybeOf(context);
     final openEmbedded = widget.embedded ? widget.onSessionChanged : null;
     final previous = _key;
-    final pendingHandoff = buildAcpHandoffContext(
-      timeline: session.timeline,
-      sourceAgentLabel: session.providerLabel,
-      sourceModelLabel:
-          session.activeModel?.routedModel?.label ?? session.activeModel?.label,
-      plan: session.plan,
-      previousHandoff: session.pendingHandoffContext,
-      resetAfterOrder: session.handoffContextResetAfterOrder,
-    );
     AcpSessionKey? publishedKey;
     var providerCommandRequested = false;
     AcpTerminalAuthLaunch? terminalSignIn;
@@ -6169,6 +6160,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         agent: agent,
         autoApprovePermissions: effectiveYolo,
       );
+      final pendingHandoff = await manager.handoffContext(session);
       if (!mounted) return;
       result = await manager.handOffSession(
         previous,

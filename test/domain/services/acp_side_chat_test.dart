@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
@@ -37,6 +38,22 @@ class _Connector extends FakeAcpBridgeConnector
   }
 }
 
+class _Manager extends AcpSessionManager {
+  _Manager({
+    required super.connector,
+    required super.recentSessions,
+    required super.isProUnlocked,
+  });
+
+  @override
+  Future<AcpPendingHandoffContext?> handoffContext(
+    AcpSessionState session,
+  ) async => AcpPendingHandoffContext(
+    sourceAgentLabel: session.providerLabel,
+    note: 'What was said in ${session.key.acpSessionId}',
+  );
+}
+
 void _say(FakeAcpTransport agent, String text, {String? id}) =>
     agent.notify('session/update', {
       'sessionId': id ?? 'side-1',
@@ -65,7 +82,7 @@ void main() {
     () async {
       final connector = _Connector()
         ..isTransportConnectedByBridge['bridge-1'] = true;
-      final manager = AcpSessionManager(
+      final manager = _Manager(
         connector: connector,
         recentSessions: AcpRecentSessionsService(MemorySettingsService()),
         isProUnlocked: () => true,
@@ -98,6 +115,10 @@ void main() {
       expect(
         connector.side.paramsFor('session/prompt').single['sessionId'],
         'side-1',
+      );
+      expect(
+        connector.side.paramsFor('session/prompt').single['prompt'],
+        contains(containsPair('text', 'What was said in ${key.acpSessionId}')),
       );
       expect(connector.started, hasLength(1));
       expect(manager.state.selectedKey, key.value);

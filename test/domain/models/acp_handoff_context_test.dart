@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
@@ -255,6 +257,132 @@ void main() {
       expect(handoff.note, contains('User message 6'));
       expect(handoff.note, contains('Agent reply 6'));
       expect(handoff.note, isNot(contains('User message 3')));
+    });
+
+    test('says where messages are missing, however little it has room for', () {
+      AcpTimeline timeline(List<String> prompts) {
+        final builder = AcpTimelineBuilder();
+        for (final (index, text) in prompts.indexed) {
+          builder.apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'u$index',
+              'content': {'type': 'text', 'text': text},
+            }),
+          );
+        }
+        return builder.snapshot();
+      }
+
+      List<String> itemsOf(AcpTimeline timeline, {int budgetBytes = 1200}) => [
+        for (final item in acpHandoffTranscript(
+          parseAcpHandoffContextBlocks([
+            AcpTextContent(
+              buildAcpHandoffContext(
+                timeline: timeline,
+                sourceAgentLabel: 'Claude Code',
+                missingBefore: timeline.entries[1].order,
+                budgetBytes: budgetBytes,
+              )!.note,
+            ),
+          ])!,
+        ).items)
+          if (item.who == 'User') item.body else item.who,
+      ];
+
+      expect(itemsOf(timeline(['One', 'Two', 'Three'])), [
+        'One',
+        'Missing messages',
+        'Two',
+        'Three',
+      ]);
+      expect(
+        itemsOf(timeline(['One', for (var i = 0; i < 50; i++) 'x' * 100])),
+        containsAllInOrder(['One', 'Missing messages', 'x' * 100]),
+      );
+      // The latest message is shortened when it has no room.
+      expect(itemsOf(timeline(['y' * 2000, 'x' * 2000])), [
+        'Missing messages',
+        startsWith('x' * 300),
+      ]);
+      // The next agent hands it on.
+      final next = AcpTimelineBuilder();
+      for (final (index, text) in [
+        '${buildAcpHandoffContext(timeline: timeline(['One', 'Two']), sourceAgentLabel: 'Claude Code', missingBefore: timeline(['One', 'Two']).entries[1].order)!.note}\n\nThree',
+        for (var i = 0; i < 50; i++) 'x' * 100,
+      ].indexed) {
+        next.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'n$index',
+            'content': {'type': 'text', 'text': text},
+          }),
+        );
+      }
+      expect(
+        buildAcpHandoffContext(
+          timeline: next.snapshot(),
+          sourceAgentLabel: 'Codex',
+          budgetBytes: 1200,
+        )!.note,
+        allOf(contains('Missing messages'), contains('One'), contains('Left')),
+      );
+      // Nothing from before is missing in a chat that started over.
+      expect(itemsOf(timeline(['One', 'Two', '/clear', 'Three'])), ['Three']);
+
+      final empty = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_thought_chunk',
+            'content': {'type': 'text', 'text': 'Hm'},
+          }),
+        );
+      expect(
+        buildAcpHandoffContext(
+          timeline: empty.snapshot(),
+          sourceAgentLabel: 'Claude Code',
+          missingBefore: 0,
+        ),
+        isNull,
+      );
+    });
+
+    test('keeps a shortened message within the limit', () {
+      final builder = AcpTimelineBuilder();
+      for (final (id, kind, text) in [
+        ('u', 'user_message_chunk', 'é' * 35 * 1024),
+        ('a', 'agent_message_chunk', '🙂é.' * 10 * 1024),
+      ]) {
+        builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': kind,
+            'messageId': id,
+            'content': {'type': 'text', 'text': text},
+          }),
+        );
+      }
+      final timeline = builder.snapshot();
+      for (final missingBefore in [null, timeline.entries.first.order]) {
+        String? note(int budgetBytes) => buildAcpHandoffContext(
+          timeline: timeline,
+          sourceAgentLabel: 'Claude Code',
+          missingBefore: missingBefore,
+          budgetBytes: budgetBytes,
+        )?.note;
+
+        expect(note(100), isNull);
+        for (final budget in [
+          for (var i = 300; i < 1000; i += 7) i,
+          kAcpHandoffContextBudgetBytes,
+        ]) {
+          final bytes = utf8.encode(note(budget) ?? '').length;
+          expect(bytes, lessThanOrEqualTo(budget));
+          if (budget == kAcpHandoffContextBudgetBytes) {
+            expect(bytes, greaterThan(budget - 32));
+          }
+        }
+        expect(note(1000), contains('characters left out'));
+      }
     });
 
     test('flattens large prior handoffs into separately budgeted items on multi-hop switch', () {

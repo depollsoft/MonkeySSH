@@ -252,12 +252,16 @@ AcpHistoryIndex _readIndex(String body) {
               AcpHistoryPrompt(
                 start: start,
                 text: text.startsWith(kAcpHandoffContextHeaderPrefix)
-                    ? 'Handed-off chat'
+                    ? acpHandedOffPrompt
                     : text,
               ),
     ]),
   );
 }
+
+/// How an index lists a prompt that came with a handoff note, in place of what
+/// the user said.
+const acpHandedOffPrompt = 'Handed-off chat';
 
 /// How far apart the entries of two positions are numbered. One message or
 /// tool call makes far fewer entries.

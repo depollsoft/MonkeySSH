@@ -12,6 +12,7 @@ import '../models/acp_timeline.dart';
 import '../models/acp_tool_meta.dart';
 import '../models/acp_updates.dart';
 import 'acp_client.dart';
+import 'acp_handoff_history.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_model_provider_store.dart';
 
@@ -23,6 +24,7 @@ final class AcpSideChat {
     required AcpSessionState? Function() currentSource,
     required Future<AcpClient> Function(bool Function() cancelled) connect,
     this.applyProviders,
+    this.loadContext = _loadedContext,
     this.onClose,
   }) : _currentSource = currentSource,
        _connect = connect;
@@ -32,6 +34,14 @@ final class AcpSideChat {
 
   /// Applies saved model provider routing before session setup.
   final Future<int> Function(AcpClient client)? applyProviders;
+
+  /// Builds the note that tells the side chat about the conversation.
+  final Future<AcpPendingHandoffContext?> Function(AcpSessionState source)
+  loadContext;
+
+  static Future<AcpPendingHandoffContext?> _loadedContext(
+    AcpSessionState source,
+  ) => loadAcpHandoffContext(source, request: null);
 
   /// Releases the session manager's reference when the sheet or app closes.
   final VoidCallback? onClose;
@@ -154,18 +164,8 @@ final class AcpSideChat {
       final first = _sessionId == null;
       if (first) await _open(source);
       if (_cancelled) throw const AcpConnectionClosedException();
-      final context = first
-          ? buildAcpHandoffContext(
-              timeline: source.timeline,
-              sourceAgentLabel: source.providerLabel,
-              sourceModelLabel:
-                  source.activeModel?.routedModel?.label ??
-                  source.activeModel?.label,
-              plan: source.plan,
-              previousHandoff: source.pendingHandoffContext,
-              resetAfterOrder: source.handoffContextResetAfterOrder,
-            )
-          : null;
+      final context = first ? await loadContext(source) : null;
+      if (_cancelled) throw const AcpConnectionClosedException();
       await _prompt([
         if (context != null) AcpTextContent(context.note),
         AcpTextContent(

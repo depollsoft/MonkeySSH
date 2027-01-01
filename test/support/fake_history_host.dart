@@ -54,6 +54,9 @@ class FakeHistoryHost {
   /// Whether the bridge has the conversation from its first message.
   bool complete = true;
 
+  /// Most prompts in an index, the newest.
+  int? listedPrompts;
+
   /// Whether requests fail.
   bool fails = false;
 
@@ -287,20 +290,29 @@ class FakeHistoryHost {
     int? start;
     final anchors = request['anchors']! as List<Object?>;
     for (final (index, anchor) in anchors.indexed) {
-      final position = _updates.indexWhere(
-        (update) => switch (anchor! as Map<String, Object?>) {
-          {'entity': 'tool_call', 'id': final id} =>
-            update?['toolCallId'] == id,
-          {'entity': 'agent_message', 'id': final id} =>
-            update?['messageId'] == id,
-          {'prompt': final prompt} => _promptOf(update) == prompt,
-          _ => false,
-        },
-      );
+      bool isAnchor(Map<String, Object?>? update) => switch (anchor!
+          as Map<String, Object?>) {
+        {'entity': 'tool_call', 'id': final id} => update?['toolCallId'] == id,
+        {'entity': 'agent_message', 'id': final id} =>
+          update?['messageId'] == id,
+        {'prompt': final prompt} => _promptOf(update) == prompt,
+        _ => false,
+      };
+      final position = _updates.indexWhere(isAnchor);
       if (position < 0) continue;
+      // A prompt that the user sent twice is not in one place.
+      if ((anchor! as Map).containsKey('prompt') &&
+          _updates.lastIndexWhere(isAnchor) != position) {
+        continue;
+      }
       (found, start) = (index, position);
       break;
     }
+    final prompts = [
+      for (final (position, update) in _updates.indexed.skip(_left))
+        if (_promptOf(update) case final text?)
+          {'start': position, 'text': text},
+    ];
     return {
       'epoch': epoch,
       if (complete) 'complete': true,
@@ -313,11 +325,9 @@ class FakeHistoryHost {
             ),
       'anchor': ?found,
       if (start != null && start > 0) 'anchorStart': start,
-      'prompts': [
-        for (final (position, update) in _updates.indexed.skip(_left))
-          if (_promptOf(update) case final text?)
-            {'start': position, 'text': text},
-      ],
+      'prompts': prompts.sublist(
+        math.max(0, prompts.length - (listedPrompts ?? prompts.length)),
+      ),
     };
   }
 
