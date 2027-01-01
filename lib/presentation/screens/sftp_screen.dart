@@ -2379,6 +2379,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final request = _directoryRequest;
     final tap = _entryTap;
     final path = joinRemotePath(directory, link.filename);
+    if (_isPendingImage(path)) return;
+    _cancelImagePreview();
     var isDirectory = false;
     try {
       isDirectory = (await withSftpOperationTimeout(sftp.stat(path)))
@@ -2445,8 +2447,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
     }
 
-    // A link that is still being looked up must not change the folder now.
+    // A late link lookup or image must not replace or cover the menu.
     _entryTap++;
+    _cancelImagePreview();
     _clearHighlightedFile();
     final previewKind = resolveSftpPreviewKind(
       isDirectory: file.attr.isDirectory,
@@ -3787,6 +3790,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
   }
 
+  bool _isPendingImage(String path) {
+    final image = _pendingImage;
+    return image != null && image.path == path && _isCurrentImage(image);
+  }
+
   void _cancelImagePreview() {
     _pendingImage?.close().ignore();
     _pendingImage = null;
@@ -3804,12 +3812,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     final remotePath = joinRemotePath(directory ?? _currentPath, file.filename);
-    final previous = _pendingImage;
-    if (previous != null &&
-        previous.path == remotePath &&
-        _isCurrentImage(previous)) {
-      return;
-    }
+    if (_isPendingImage(remotePath)) return;
     _cancelImagePreview();
 
     final preflightMessage = resolveSftpImagePreviewBlockMessage(
