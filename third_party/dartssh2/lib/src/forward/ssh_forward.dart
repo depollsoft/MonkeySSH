@@ -87,8 +87,16 @@ class SSHForwardChannel implements SSHSocket {
   Stream<Uint8List> get stream => _channel.stream.map((data) => data.bytes);
 
   /// Write to this sink to send data to the remote host.
+  ///
+  /// MonkeySSH patch: tells when the channel has sent what it was given, for a
+  /// connection that runs through this one, as over a jump host.
   @override
-  StreamSink<List<int>> get sink => _sinkController.sink;
+  late final StreamSink<List<int>> sink = SSHPacedSink(
+    _sinkController.sink,
+    () => _channel.outputSent,
+    onAdd: _channel.expectOutput,
+    writeHalfClosed: _channel.writeHalfClosed,
+  );
 
   /// Close our end of the channel. Returns a future that waits for the
   /// other side to close.

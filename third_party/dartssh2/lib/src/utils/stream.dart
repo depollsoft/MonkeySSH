@@ -102,6 +102,9 @@ abstract class StreamConsumerBase<T> {
 
   /// Dispose the consumer and cancel the underlying stream.
   Future<void> cancel() async {
+    // A closed SSH channel can still be waiting for the socket to drain.
+    // Drop the rest of a partly sent upload buffer immediately.
+    _currentChunk = null;
     await _stream.cancel();
   }
 }

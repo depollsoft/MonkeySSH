@@ -38,6 +38,10 @@ class SSHChannelController {
 
   final Future<void> Function()? onFlush;
 
+  /// MonkeySSH patch: completes once what was sent before has left this
+  /// process, and never if the connection ends first. Null if it already has.
+  final Future<void>? Function()? transportDrained;
+
   SSHChannelController({
     required this.localId,
     required this.localMaximumPacketSize,
@@ -47,6 +51,7 @@ class SSHChannelController {
     required this.remoteMaximumPacketSize,
     required this.sendMessage,
     this.onFlush,
+    this.transportDrained,
     this.printDebug,
   }) {
     if (remoteInitialWindowSize > 0) {
@@ -63,6 +68,34 @@ class SSHChannelController {
   // MonkeySSH patch: bytes given to [SSHChannel.addData] that the upload loop
   // has not sent yet, so a caller can tell when the peer stops reading.
   var _pendingOutputBytes = 0;
+
+  /// MonkeySSH patch: completes when [_pendingOutputBytes] reaches zero.
+  Completer<void>? _outputSent;
+
+  // An SSH session inside this channel needs to know if writes stop
+  // without an EOF from the peer, even before the first window grant.
+  Completer<void>? _writeHalfClosed;
+
+  /// MonkeySSH patch: how much this channel may send before it asks whether
+  /// the socket keeps up. More than typing or a small request ever is.
+  static const _smallOutputBytes = 4 * 1024;
+
+  /// Bytes sent since the socket was last seen to keep up.
+  var _uncheckedOutputBytes = 0;
+
+  /// MonkeySSH patch: ends the upload loop's wait for the socket, which may
+  /// never come if this side closes the channel or the connection is lost.
+  Completer<void>? _outputTurn;
+
+  // The socket can outlive a closed channel. Its listener only needs the
+  // signal for this turn, not the channel or any queued data.
+  static Completer<void> _waitForSocket(Future<void> drained) {
+    final turn = Completer<void>();
+    unawaited(drained.then((_) {
+      if (!turn.isCompleted) turn.complete();
+    }));
+    return turn;
+  }
 
   /// A [StreamController] that receives data from the remote side.
   ///
@@ -466,6 +499,9 @@ class SSHChannelController {
     if (_done.isCompleted) return;
     if (_hasSentEOF) return;
     _hasSentEOF = true;
+    if (!_remoteStream.isClosed) _writeHalfClosed?.complete();
+    final turn = _outputTurn;
+    if (turn != null && !turn.isCompleted) turn.complete();
 
     try {
       sendMessage(SSH_Message_Channel_EOF(recipientChannel: remoteId));
@@ -527,6 +563,24 @@ class SSHChannelController {
 
   late final _uploadLoop = OnceSimultaneously(() async {
     while (true) {
+      // MonkeySSH patch: a channel with a lot to send leaves the rest here
+      // until the socket has taken the last packet. What other channels send
+      // meanwhile, such as a typed key, then waits for that packet only and
+      // not for the whole window.
+      if (_uncheckedOutputBytes >= _smallOutputBytes) {
+        final drained = transportDrained?.call();
+        if (drained != null && !_hasSentEOF) {
+          final turn = _outputTurn = _waitForSocket(drained);
+          await turn.future;
+          _outputTurn = null;
+        }
+        _uncheckedOutputBytes = 0;
+      }
+      if (_pendingOutputBytes == 0) {
+        _outputSent?.complete();
+        _outputSent = null;
+      }
+
       if (_remoteWindow <= 0) {
         return;
       }
@@ -546,6 +600,8 @@ class SSHChannelController {
       if (_hasSentEOF) {
         return;
       }
+
+      _uncheckedOutputBytes += data.bytes.length;
 
       printDebug?.call('SSHChannel._uploadLoop: len=${data.bytes.length}');
 
@@ -611,6 +667,25 @@ class SSHChannel {
   /// MonkeySSH patch: bytes passed to [addData] that are still waiting for
   /// the peer to grant window. Data added through [sink] is not counted.
   int get pendingOutputBytes => _controller._pendingOutputBytes;
+
+  /// MonkeySSH patch: reports only a local write shutdown. For a full
+  /// close, the receiver must first drain the rest of its incoming stream.
+  Future<void> get writeHalfClosed {
+    if (_controller._hasSentEOF && !_controller._remoteStream.isClosed) {
+      return Future.value();
+    }
+    return (_controller._writeHalfClosed ??= Completer<void>()).future;
+  }
+
+  /// MonkeySSH patch: counts [length] bytes that will reach [sink] shortly as
+  /// [pendingOutputBytes].
+  void expectOutput(int length) => _controller._pendingOutputBytes += length;
+
+  /// MonkeySSH patch: completes once [pendingOutputBytes] is zero, and never if
+  /// the channel ends first. Null if it is zero now.
+  Future<void>? get outputSent => pendingOutputBytes == 0
+      ? null
+      : (_controller._outputSent ??= Completer<void>()).future;
 
   /// Force flush any buffered outgoing data on this channel to the socket.
   Future<void> flush() => _controller.flush();

@@ -8,6 +8,9 @@ import 'dart:typed_data';
 import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
+// The barrel leaves it out because it needs dart:io.
+// ignore: implementation_imports
+import 'package:dartssh2/src/socket/ssh_socket_io.dart' show SSHNativeSocket;
 // SSHSession.channel returns this type, but the dartssh2 barrel omits it.
 // ignore: implementation_imports
 import 'package:dartssh2/src/ssh_channel.dart' show SSHChannel;
@@ -3991,7 +3994,7 @@ class SshService {
     int port, {
     Duration? timeout,
   }) async {
-    // ignore: close_sinks — socket is closed via _KeepAliveSSHSocket.close()
+    // ignore: close_sinks — socket is closed via SSHNativeSocket.close()
     final socket = await Socket.connect(host, port, timeout: timeout);
     socket.setOption(SocketOption.tcpNoDelay, true);
     try {
@@ -3999,7 +4002,7 @@ class SshService {
     } on Exception {
       // Fallback: not all platforms support raw socket options.
     }
-    return _KeepAliveSSHSocket(socket);
+    return SSHNativeSocket(socket);
   }
 
   /// Enables TCP keepalive so the OS probes a silent socket after two minutes
@@ -4063,31 +4066,6 @@ void _enableTcpNoDelayBestEffort(Socket socket) {
   } on SocketException {
     // Ignore on platforms/sockets that do not support TCP_NODELAY.
   }
-}
-
-/// SSHSocket wrapper that enables TCP keepalive on the underlying socket.
-class _KeepAliveSSHSocket implements SSHSocket {
-  _KeepAliveSSHSocket(this._socket);
-
-  final Socket _socket;
-
-  @override
-  Stream<Uint8List> get stream => _socket;
-
-  @override
-  StreamSink<List<int>> get sink => _socket;
-
-  @override
-  Future<void> close() async => _socket.close();
-
-  @override
-  Future<void> flush() => _socket.flush();
-
-  @override
-  Future<void> get done => _socket.done;
-
-  @override
-  void destroy() => _socket.destroy();
 }
 
 class _PreparedHostKeySocket {

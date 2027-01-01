@@ -2495,6 +2495,7 @@ class SSHClient {
       remoteMaximumPacketSize: remoteMaximumPacketSize,
       sendMessage: _sendMessage,
       onFlush: flush,
+      transportDrained: () => _transport.drained,
       printDebug: printDebug,
     );
 

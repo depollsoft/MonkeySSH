@@ -724,6 +724,17 @@ class SSHTransport {
     );
 
     socket.done.catchError(_onSocketError);
+    // A jump channel can stop accepting writes while its peer still sends
+    // data. The inner SSH session cannot finish an upload or even reply to
+    // that peer. End it without waiting for the peer to close its half.
+    if (socket.sink case SSHPacedSink(:final writeHalfClosed?)) {
+      unawaited(writeHalfClosed.then<void>((_) {
+        if (!isClosed) {
+          closeWithError(
+              SSHStateError('SSH forwarding channel closed for writes'));
+        }
+      }));
+    }
   }
 
   /// Callback triggered when new raw bytes are received from the socket.
@@ -2303,6 +2314,23 @@ class SSHTransport {
     completer.future.catchError((_) {});
 
     return completer.future;
+  }
+
+  /// MonkeySSH patch: completes once a packet given to [sendPacket] would go
+  /// straight out, and never if the connection ends first. Null if it would
+  /// now. Packets wait here during a key exchange, and otherwise in the socket.
+  Future<void>? get drained => _kexInProgress && !isClosed
+      ? _drainedAfterKeyExchange()
+      : SSHPacedSink.drained(socket.sink);
+
+  Future<void> _drainedAfterKeyExchange() async {
+    try {
+      await _waitForNewKeys();
+    } catch (_) {
+      return Completer<void>().future;
+    }
+    // The packets that waited for the exchange may have filled the socket.
+    await SSHPacedSink.drained(socket.sink);
   }
 
   /// Fails a [rekey] future that will never see its NEW_KEYS because the
