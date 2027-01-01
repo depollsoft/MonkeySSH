@@ -108,6 +108,10 @@ patch; that would need backpressure on the transport's socket writes.
   clearing its in-flight future on error (`lib/src/forward/socket_tunnel_io.dart`),
   callers can retry `close()` until the server accepts or the connection ends.
 
+- `answersPings` tells whether the server has answered a `ping` on this
+  connection, and `learnAnswersPings` finds out with one. MonkeyMux commands
+  use it to tell a link that stands still from a helper that hangs.
+
 `lib/src/forward/socket_tunnel_io.dart`:
 
 - `joinSocket` observes `socket.done` with `.ignore()` so a peer reset during a

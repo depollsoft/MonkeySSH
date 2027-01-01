@@ -696,6 +696,42 @@ void registerDomainServicesSshTransportPerfTests() {
           expect(socket.keepAliveRequestsSent, 1);
         });
       });
+
+      test('SSHClient knows that a server answers pings once it has', () {
+        fakeAsync((async) {
+          final socket = _SilentSshSocket();
+          final client = SSHClient(
+            socket,
+            username: 'tester',
+            disableHostkeyVerification: true,
+            keepAliveInterval: null,
+          );
+          client.authenticated.ignore();
+          client.done.ignore();
+          final hooks = clientTestHooks(client);
+          transportTestHooks(hooks.transport)
+            ..remoteVersion = 'SSH-2.0-TestServer'
+            ..kexInProgress = false;
+          hooks.handleTransportReady();
+          hooks.transport.onMessage!(Uint8List.fromList([52]));
+
+          client
+            ..learnAnswersPings()
+            ..learnAnswersPings();
+          async.elapse(const Duration(minutes: 1));
+          expect(socket.keepAliveRequestsSent, 1);
+          expect(client.answersPings, isFalse);
+
+          // OpenSSH knows no such request and says so: SSH_MSG_REQUEST_FAILURE.
+          hooks.transport.onMessage!(Uint8List.fromList([82]));
+          async.flushMicrotasks();
+          expect(client.answersPings, isTrue);
+
+          client.learnAnswersPings();
+          async.elapse(const Duration(minutes: 1));
+          expect(socket.keepAliveRequestsSent, 1);
+        });
+      });
     });
 
     group('authenticated public key', () {
