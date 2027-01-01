@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -139,6 +140,7 @@ class ShellCompletionService {
     this.timeout = const Duration(milliseconds: 1500),
     this.interactiveZshTimeout = const Duration(milliseconds: 1000),
     this.historyTimeout = const Duration(milliseconds: 800),
+    this.historyLoadTimeout = const Duration(seconds: 10),
     this.maxOutputChars = 12000,
     this.maxHistoryOutputChars = 80000,
     this.cacheTtl = const Duration(seconds: 2),
@@ -154,8 +156,13 @@ class ShellCompletionService {
   /// Maximum time to wait for the PTY-backed zsh completion attempt.
   final Duration interactiveZshTimeout;
 
-  /// Maximum time to wait while loading shell history.
+  /// Maximum time a completion waits for shell history that is still loading.
   final Duration historyTimeout;
+
+  /// Maximum time to load shell history, for all completions that need it. A
+  /// load that ended with [historyTimeout] would never succeed on a slow link:
+  /// each typed key would start it again, and wait behind it.
+  final Duration historyLoadTimeout;
 
   /// Maximum stdout characters to buffer from the remote helper.
   final int maxOutputChars;
@@ -321,7 +328,10 @@ class ShellCompletionService {
     ShellCompletionInvocation invocation,
   ) async {
     try {
-      final history = await _loadShellHistory(session, invocation);
+      final history = await _loadShellHistory(
+        session,
+        invocation,
+      ).timeout(historyTimeout);
       return _buildPreparedShellHistorySuggestions(history, invocation);
     } on Object catch (error) {
       DiagnosticsLogService.instance.debug(
@@ -484,20 +494,24 @@ class ShellCompletionService {
               session,
               workspace,
               command,
-              timeout: historyTimeout,
+              timeout: historyLoadTimeout,
             )
-            .timeout(historyTimeout);
+            .timeout(historyLoadTimeout);
         final output = result.output.length > maxHistoryOutputChars
             ? result.output.substring(0, maxHistoryOutputChars)
             : result.output;
         return parseShellHistoryOutput(output);
       }
-      final exec = await openSshExec(session.execute(command), historyTimeout);
+      final elapsed = clock.stopwatch()..start();
+      final exec = await openSshExec(
+        session.execute(command),
+        historyLoadTimeout,
+      );
       return parseShellHistoryOutput(
         await _collectStdout(
           exec,
           outputLimit: maxHistoryOutputChars,
-          timeout: historyTimeout,
+          timeout: historyLoadTimeout - elapsed.elapsed,
         ),
       );
     } on TimeoutException {
@@ -506,7 +520,7 @@ class ShellCompletionService {
         'history_timeout',
         fields: {
           'connectionId': session.connectionId,
-          'timeoutMs': historyTimeout.inMilliseconds,
+          'timeoutMs': historyLoadTimeout.inMilliseconds,
         },
       );
       rethrow;
@@ -1915,11 +1929,16 @@ bool _containsInteractiveZshCompletionDoneMarker(String output) {
 }
 
 /// Builds the remote command that reads recent shell history.
+///
+/// `sed` writes in blocks. A shell loop that prints line by line makes an SSH
+/// packet of each line, four times the bytes of the compressed blocks. It drops
+/// the first line, which is what the byte limit left of a command, or the empty
+/// line in front of a history that fits.
 @visibleForTesting
 String buildShellHistoryRemoteCommand(ShellCompletionInvocation invocation) {
   final preferredShell = invocation.shellCommand?.trim() ?? '';
   return '''
-export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8; export FLUTTY_PREFERRED_SHELL=${shellEscapePosix(preferredShell)}; flutty_shell=\${FLUTTY_PREFERRED_SHELL:-\${SHELL:-}}; flutty_shell_name=\${flutty_shell##*/}; emit_history_file() { flutty_source=\$1; flutty_path=\$2; [ -r "\$flutty_path" ] || return 0; tail -n 1200 "\$flutty_path" 2>/dev/null | while IFS= read -r flutty_line; do printf '%s\\t%s\\n' "\$flutty_source" "\$flutty_line"; done; }; printf '__FLUTTY_HISTORY_START__\\n'; case "\$flutty_shell_name" in zsh) emit_history_file zsh "\${HISTFILE:-\$HOME/.zsh_history}";; bash) emit_history_file bash "\${HISTFILE:-\$HOME/.bash_history}";; fish) emit_history_file fish "\${XDG_DATA_HOME:-\$HOME/.local/share}/fish/fish_history";; *) emit_history_file zsh "\$HOME/.zsh_history"; emit_history_file bash "\$HOME/.bash_history"; emit_history_file fish "\${XDG_DATA_HOME:-\$HOME/.local/share}/fish/fish_history";; esac; printf '$_shellHistoryDoneMarker\\n'
+export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8; export FLUTTY_PREFERRED_SHELL=${shellEscapePosix(preferredShell)}; flutty_shell=\${FLUTTY_PREFERRED_SHELL:-\${SHELL:-}}; flutty_shell_name=\${flutty_shell##*/}; emit_history_file() { flutty_source=\$1; flutty_path=\$2; [ -r "\$flutty_path" ] || return 0; { echo; tail -n 1200 "\$flutty_path" 2>/dev/null; } | tail -c 72000 | LC_ALL=C sed "1d;s/^/\$flutty_source\$(printf '\\t')/"; echo; }; printf '__FLUTTY_HISTORY_START__\\n'; case "\$flutty_shell_name" in zsh) emit_history_file zsh "\${HISTFILE:-\$HOME/.zsh_history}";; bash) emit_history_file bash "\${HISTFILE:-\$HOME/.bash_history}";; fish) emit_history_file fish "\${XDG_DATA_HOME:-\$HOME/.local/share}/fish/fish_history";; *) emit_history_file zsh "\$HOME/.zsh_history"; emit_history_file bash "\$HOME/.bash_history"; emit_history_file fish "\${XDG_DATA_HOME:-\$HOME/.local/share}/fish/fish_history";; esac; printf '$_shellHistoryDoneMarker\\n'
 ''';
 }
 
