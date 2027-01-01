@@ -4608,7 +4608,9 @@ void registerAgentChatScreenTests({required int slice}) {
       when(() => sftp.stat(path))
           .thenAnswer((_) async => SftpFileAttrs(size: png.length));
       when(() => sftp.open(path)).thenAnswer((_) async => file);
-      when(file.read).thenAnswer((_) => Stream.value(png));
+      when(file.stat).thenAnswer((_) async => SftpFileAttrs(size: png.length));
+      when(() => file.read(length: png.length))
+          .thenAnswer((_) => Stream.value(png));
       when(file.close).thenAnswer((_) async {});
 
       await tester.pumpWidget(
@@ -4667,7 +4669,9 @@ void registerAgentChatScreenTests({required int slice}) {
       when(() => sftp.stat(path))
           .thenAnswer((_) async => SftpFileAttrs(size: png.length));
       when(() => sftp.open(path)).thenAnswer((_) async => file);
-      when(file.read).thenAnswer((_) => Stream.value(png));
+      when(file.stat).thenAnswer((_) async => SftpFileAttrs(size: png.length));
+      when(() => file.read(length: png.length))
+          .thenAnswer((_) => Stream.value(png));
       when(file.close).thenAnswer((_) async {});
 
       await tester.pumpWidget(
@@ -4782,7 +4786,9 @@ void registerAgentChatScreenTests({required int slice}) {
         when(() => sftp.stat(path))
             .thenAnswer((_) async => SftpFileAttrs(size: png.length));
         when(() => sftp.open(path)).thenAnswer((_) async => file);
-        when(file.read).thenAnswer((_) => chunks());
+        when(file.stat)
+            .thenAnswer((_) async => SftpFileAttrs(size: png.length));
+        when(() => file.read(length: png.length)).thenAnswer((_) => chunks());
         when(file.close).thenAnswer((_) async {});
         final session = fakeAcpSession(
           timeline: AcpTimeline(
@@ -4807,7 +4813,7 @@ void registerAgentChatScreenTests({required int slice}) {
         );
         await tester.pumpWidget(host(showChat: true));
         await tester.pump();
-        verify(file.read).called(1);
+        verify(() => file.read(length: png.length)).called(1);
         if (viewer) {
           await tester.tap(find.byType(AcpInlineImage));
           await tester.pump();
@@ -4846,7 +4852,9 @@ void registerAgentChatScreenTests({required int slice}) {
     when(() => sftp.stat(path))
         .thenAnswer((_) async => SftpFileAttrs(size: png.length));
     when(() => sftp.open(path)).thenAnswer((_) async => file);
-    when(file.read).thenAnswer((_) => Stream.value(png));
+    when(file.stat).thenAnswer((_) async => SftpFileAttrs(size: png.length));
+    when(() => file.read(length: png.length))
+        .thenAnswer((_) => Stream.value(png));
     when(file.close).thenAnswer((_) async {});
     final session = fakeAcpSession(
       timeline: AcpTimeline(

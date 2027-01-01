@@ -116,7 +116,16 @@ class AcpRemoteImageCache {
     final builder = BytesBuilder(copy: false);
     try {
       if (_disposed) return null;
-      await for (final chunk in file.read()) {
+      // Do the handle lookup that read() would otherwise do internally.
+      // The chat can close while it is pending, before any reads are queued.
+      final size = (await file.stat()).size;
+      if (_disposed || size == null || size > maxBytes) return null;
+      // As in SftpFile.read, a reported zero may be a virtual file. Read
+      // sequentially to EOF, stopping at the first byte beyond the limit.
+      final chunks = size == 0
+          ? file.read(length: maxBytes + 1, maxPendingRequests: 1)
+          : file.read(length: size);
+      await for (final chunk in chunks) {
         if (_disposed) return null;
         builder.add(chunk);
         // The reported size can be missing or wrong.

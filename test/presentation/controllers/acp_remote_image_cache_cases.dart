@@ -14,6 +14,8 @@ class _Host extends Fake implements SftpClient {
   final List<String> downloads = [];
   int stats = 0;
   bool failReads = false;
+  Completer<SftpFileAttrs>? handleStat;
+  late _HostHandle handle;
 
   /// Holds back the downloads started while it is set.
   Completer<void>? gate;
@@ -44,20 +46,28 @@ class _Host extends Fake implements SftpClient {
     SftpFileOpenMode mode = SftpFileOpenMode.read,
   }) async {
     downloads.add(filename);
-    return _HostHandle(
+    return handle = _HostHandle(
       files[filename]!.bytes,
       fail: failReads,
       gate: gate?.future,
+      handleStat: handleStat?.future,
     );
   }
 }
 
 class _HostHandle extends Fake implements SftpFile {
-  _HostHandle(this._bytes, {required this.fail, this.gate});
+  _HostHandle(this._bytes, {required this.fail, this.gate, this.handleStat});
 
   final Uint8List _bytes;
   final bool fail;
   final Future<void>? gate;
+  final Future<SftpFileAttrs>? handleStat;
+  int reads = 0;
+  bool closed = false;
+
+  @override
+  Future<SftpFileAttrs> stat() async =>
+      handleStat ?? SftpFileAttrs(size: _bytes.length);
 
   @override
   Stream<Uint8List> read({
@@ -67,6 +77,10 @@ class _HostHandle extends Fake implements SftpFile {
     int chunkSize = 0,
     int maxPendingRequests = 0,
   }) async* {
+    // Like SftpFile.read, look up the size when the caller omits it.
+    length ??= (await stat()).size;
+    if (length == 0) return;
+    reads++;
     await gate;
     for (var at = 0; at < _bytes.length; at += 10) {
       if (fail && at > 0) throw StateError('connection closed');
@@ -76,7 +90,9 @@ class _HostHandle extends Fake implements SftpFile {
   }
 
   @override
-  Future<void> close() async {}
+  Future<void> close() async {
+    closed = true;
+  }
 }
 
 /// Registers the remote chat image cache tests.
@@ -99,6 +115,28 @@ void registerPresentationControllersAcpRemoteImageCacheTests() {
       expect(await read('/a'), isNull);
       expect(host.stats, 1);
       expect(host.downloads, isEmpty);
+    });
+
+    test('closing during handle stat prevents the first read', () async {
+      host.write('/a', 40);
+      final stat = host.handleStat = Completer<SftpFileAttrs>();
+      final loading = read('/a');
+      await Future<void>.delayed(Duration.zero);
+      expect(host.handle.closed, isFalse);
+      cache.dispose();
+      stat.complete(SftpFileAttrs(size: 40));
+      expect(await loading, isNull);
+      expect(host.handle.reads, 0);
+      expect(host.handle.closed, isTrue);
+    });
+
+    test('a handle reporting zero size can still supply bytes', () async {
+      final zero = Completer<SftpFileAttrs>()..complete(SftpFileAttrs(size: 0));
+      host
+        ..write('/a', 40)
+        ..handleStat = zero;
+      expect(await read('/a'), hasLength(40));
+      expect(host.handle.closed, isTrue);
     });
 
     test('downloads an unchanged image once', () async {
