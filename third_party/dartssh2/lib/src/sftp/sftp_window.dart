@@ -20,6 +20,9 @@ class _Transfer {
   /// Whether it was sent as a piece of a long transfer that leaves room.
   var _isPiece = false;
 
+  /// How long this request can wait without progress, including in the queue.
+  Duration? _timeout;
+
   late final void Function() _send;
 
   /// When it was sent, what the window had delivered until then, and, for a
@@ -298,6 +301,13 @@ class _TransferWindow {
               _bytesUnderWay + bytes <=
                   (leavesRoom ? min(_smallLimit, _limit) : _limit);
       if (!hasRoom) return;
+      // Another timeout can free room before this request's own timer
+      // runs. Leave it for that timer to remove instead of sending it
+      // or giving the remainder a new timeout.
+      if (transfer._timeout case final limit?) {
+        final at = file._client._movedUpAt[transfer.id];
+        if (at == null || _clock.elapsed - at >= limit) return;
+      }
       waiting.removeFirst();
       _waiting.remove(file);
       if (waiting.isNotEmpty) _waiting[file] = waiting;

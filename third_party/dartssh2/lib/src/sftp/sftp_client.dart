@@ -537,8 +537,13 @@ class SftpClient {
   ) async {
     transfer.file._mustNotBeClosed();
     final id = transfer.id;
-    if (_movedUpAt[transfer.restOf] case final at?) _movedUpAt[id] = at;
     final reply = _waitReply(id);
+    if (timeout != null) {
+      // Adding a request can immediately cut it into several pieces.
+      // Start its clock first so even those pieces inherit its progress.
+      transfer._timeout = timeout;
+      _movedUpAt[id] = _movedUpAt[transfer.restOf] ?? _clock.elapsed;
+    }
     window.add(transfer, () => _sendOrFail(request()));
     try {
       final answer =
