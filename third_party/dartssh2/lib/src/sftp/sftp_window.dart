@@ -154,6 +154,12 @@ class _TransferWindow {
       // The link may have stood still while it was measured.
       _roundTrip = took;
     }
+    // A fast transfer may have slowed down during a long interaction.
+    // Do not fill the old window as soon as the user stops touching the app.
+    if (_roundTrip case final trip?) {
+      final enough = (_bestRate * (trip + _late).inMicroseconds).round();
+      _limit = min(_limit, max(_least, enough));
+    }
   }
 
   /// Calls [send] once there is room for [transfer].
@@ -204,8 +210,8 @@ class _TransferWindow {
     var before = _before;
     if (before != null && rate > before.rate * 1.25) before = _before = null;
     final quickest = _quickest;
-    var best = _quickest =
-        quickest == null || took < quickest ? took : quickest;
+    var best =
+        _quickest = quickest == null || took < quickest ? took : quickest;
     if (took - best < _late) {
       _lastQuick = now;
       _limit = min(_most, _limit + transfer.bytes);

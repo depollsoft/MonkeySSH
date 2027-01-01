@@ -816,6 +816,27 @@ void registerDomainServicesSftpTransferWindowTests() {
         });
       });
 
+      test('uses the slower rate when touches stop during the same file', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 4 * _mib,
+            downloadsLeaveRoom: () => isUsed,
+            size: 32 * _mib,
+          );
+          server.download('big').ignore();
+          async.elapse(const Duration(seconds: 3));
+          server.slowDown(128 * _kib);
+          async.elapse(const Duration(seconds: 18));
+          isUsed = false;
+          async.elapse(const Duration(milliseconds: 350));
+          expect(
+            server.time(() => server.client.stat('/home/demo')),
+            lessThan(const Duration(seconds: 3)),
+          );
+        });
+      });
+
       test('is no more than ever once nobody uses the app', () {
         fakeAsync((async) {
           final server = _Server(
