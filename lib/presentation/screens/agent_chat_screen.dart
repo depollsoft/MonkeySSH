@@ -7003,6 +7003,8 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
   /// The group the user opened in a sectioned menu, `''` once they closed
   /// every group, or `null` to show the current value's group.
   String? _openGroup;
+  // Keep the focused header when expanding a group switches list layouts.
+  final _groupKeys = <String, GlobalKey>{};
   AcpComposerSelectorScope? _selectorScope;
 
   AcpQuickSelectorData get selector => widget.selector;
@@ -7044,6 +7046,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     if (!_menuOpen) return;
     _menuOpen = false;
     _openGroup = null;
+    _groupKeys.clear();
     _selectorScope?.onSelectorClosed();
   }
 
@@ -7093,6 +7096,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     ButtonStyle itemStyle, {
     required bool open,
   }) => TextFieldTapRegion(
+    key: _groupKeys.putIfAbsent(group, GlobalKey.new),
     child: MenuItemButton(
       key: ValueKey<String>('acp-quick-selector-group-$group'),
       closeOnActivate: false,

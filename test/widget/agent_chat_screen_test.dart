@@ -3202,6 +3202,19 @@ void registerAgentChatScreenTests({required int slice}) {
         isSemantics(hasExpandedState: true, isExpanded: true),
       );
       expect(find.text('Codex model 100', skipOffstage: false), findsNothing);
+      // Collapsing and reopening the same group changes the list layout.
+      final header = find.text('Codex');
+      Focus.of(tester.element(header)).requestFocus();
+      await tester.pumpAndSettle();
+      for (final open in [false, true]) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Codex model 3'),
+          open ? findsOneWidget : findsNothing,
+        );
+        expect(Focus.of(tester.element(header)).hasFocus, isTrue);
+      }
       await tester.tap(find.text('Codex model 3'));
       await tester.pumpAndSettle();
       expect(manager.configOptionSets, [('model', 'codex/m3')]);

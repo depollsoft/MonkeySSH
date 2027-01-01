@@ -52,10 +52,17 @@ class _AcpChoiceListState extends State<AcpChoiceList> {
                 row is RadioListTile<String> &&
                 row.value == widget.selectedRadio,
           );
-    Widget section(int start, int end) => SliverList.builder(
-      itemCount: end - start,
-      semanticIndexOffset: start,
-      itemBuilder: (_, index) => rows[start + index],
+    var count = 0;
+    final indices = [
+      for (final row in rows)
+        if (row is Divider) null else count++,
+    ];
+    Widget section(int start, int end) => SliverList(
+      delegate: SliverChildBuilderDelegate(
+        (_, index) => rows[start + index],
+        childCount: end - start,
+        semanticIndexCallback: (_, index) => indices[start + index],
+      ),
     );
     return Focus(
       canRequestFocus: false,
@@ -63,7 +70,7 @@ class _AcpChoiceListState extends State<AcpChoiceList> {
       child: CustomScrollView(
         primary: false,
         shrinkWrap: true,
-        semanticChildCount: rows.length,
+        semanticChildCount: count,
         scrollCacheExtent:
             _hasFocus || MediaQuery.accessibleNavigationOf(context)
             ? _allRows
@@ -74,7 +81,10 @@ class _AcpChoiceListState extends State<AcpChoiceList> {
           else ...[
             if (selected > 0) section(0, selected),
             SliverToBoxAdapter(
-              child: IndexedSemantics(index: selected, child: rows[selected]),
+              child: IndexedSemantics(
+                index: indices[selected]!,
+                child: rows[selected],
+              ),
             ),
             if (selected + 1 < rows.length) section(selected + 1, rows.length),
           ],

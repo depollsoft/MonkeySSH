@@ -514,6 +514,8 @@ class _AcpSelectOptionPickerSheet extends StatefulWidget {
 class _AcpSelectOptionPickerSheetState
     extends State<_AcpSelectOptionPickerSheet> {
   String? _openGroup;
+  // Keep the focused header when expanding a group switches list layouts.
+  final _groupKeys = <String, GlobalKey>{};
 
   Widget _buildRadioTile(
     AcpQuickChoice choice, {
@@ -588,6 +590,7 @@ class _AcpSelectOptionPickerSheetState
         if (sections.collapsible)
           for (final group in sections.groups) ...[
             Semantics(
+              key: _groupKeys.putIfAbsent(group.name, GlobalKey.new),
               expanded: group.name == openGroup,
               child: ListTile(
                 key: ValueKey<String>('acp-config-group-${group.name}'),

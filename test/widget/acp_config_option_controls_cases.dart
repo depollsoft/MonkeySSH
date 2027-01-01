@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/presentation/widgets/acp_choice_list.dart';
 import 'package:monkeyssh/presentation/widgets/acp_config_option_controls.dart';
 
 import '../support/fake_acp_session_manager.dart';
@@ -535,6 +536,37 @@ void registerAcpConfigOptionControlsTests() {
       },
     );
 
+    testWidgets('large model lists skip dividers in the announced order', (
+      tester,
+    ) async {
+      await _pump(
+        tester,
+        const AcpChoiceList(
+          selectedRadio: '2',
+          rows: [
+            Text('First'),
+            Divider(),
+            RadioListTile<String>(value: '2', title: Text('Selected')),
+            Divider(),
+            Text('Last'),
+          ],
+        ),
+      );
+      final list = find.byType(CustomScrollView);
+      expect(tester.widget<CustomScrollView>(list).semanticChildCount, 3);
+      expect(
+        tester
+            .widgetList<IndexedSemantics>(
+              find.descendant(
+                of: list,
+                matching: find.byType(IndexedSemantics),
+              ),
+            )
+            .map((row) => row.index),
+        [0, 1, 2],
+      );
+    });
+
     testWidgets('collapses large multi-group select pickers consistently', (
       tester,
     ) async {
@@ -614,6 +646,19 @@ void registerAcpConfigOptionControlsTests() {
           find.text('Anthropic model 100', skipOffstage: false),
           findsNothing,
         );
+        // Collapsing and reopening the same group changes the list layout.
+        final header = find.text('Anthropic');
+        Focus.of(tester.element(header)).requestFocus();
+        await tester.pumpAndSettle();
+        for (final open in [false, true]) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+          await tester.pumpAndSettle();
+          expect(
+            find.text('Anthropic model 3'),
+            open ? findsOneWidget : findsNothing,
+          );
+          expect(Focus.of(tester.element(header)).hasFocus, isTrue);
+        }
         await tester.tap(find.text('Anthropic model 3'));
         await tester.pumpAndSettle();
         expect(calls, [('model', 'anthropic/m3')]);
