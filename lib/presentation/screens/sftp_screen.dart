@@ -356,6 +356,7 @@ class SftpScreen extends ConsumerStatefulWidget {
 
 class _SftpScreenState extends ConsumerState<SftpScreen> {
   SftpClient? _sftp;
+  _PendingImagePreview? _pendingImage;
   int? _connectionId;
   final ScrollController _breadcrumbScrollController = ScrollController();
   final ScrollController _fileListScrollController = ScrollController();
@@ -496,7 +497,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     // Work started here stops with the browser rather than running on with
     // no progress, Cancel or results.
     _connectionAttempt?.cancel();
-    _stopOpeningEditor();
+    _cancelPendingOpen();
     _shareReceipt?.dispose();
     _batchProgress?.cancel();
     _flushPendingFilterSave();
@@ -849,7 +850,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     bool showRefreshProgress = true,
   }) async {
     final request = requestGeneration ?? ++_directoryRequest;
-    if (request == _directoryRequest) _stopOpeningEditor();
+    if (request == _directoryRequest) _cancelPendingOpen();
     // Every path, including a reconnect started here, ends by clearing the
     // refresh bar if this is still the latest request.
     try {
@@ -2373,6 +2374,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       _stopOpeningEditor();
     }
     _entryTap++;
+    if (_selectionActive || _movingFiles != null) _cancelImagePreview();
     // A batch selection takes the link itself. A file picker can open folders.
     if (file.attr.isSymbolicLink && (_isSelectionMode || !_selectionActive)) {
       unawaited(_openSymbolicLink(file, directory: directory ?? _currentPath));
@@ -2393,6 +2395,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final request = _directoryRequest;
     final tap = _entryTap;
     final path = joinRemotePath(directory, link.filename);
+    if (_isPendingImage(path)) return;
+    _cancelImagePreview();
     var isDirectory = false;
     try {
       isDirectory = (await withSftpOperationTimeout(sftp.stat(path)))
@@ -2422,10 +2426,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     final targetDirectory = directory ?? _currentPath;
-    switch (resolveSftpFileTapIntent(
+    final intent = resolveSftpFileTapIntent(
       isDirectory: file.attr.isDirectory,
       filename: file.filename,
-    )) {
+    );
+    if (intent != SftpFileTapIntent.preview) _cancelImagePreview();
+    switch (intent) {
       case SftpFileTapIntent.navigate:
         unawaited(_navigateTo(joinRemotePath(targetDirectory, file.filename)));
       case SftpFileTapIntent.preview:
@@ -3654,12 +3660,19 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
   }
 
-  Future<Uint8List> _readFileBytes(String remotePath, int length) async {
+  Future<Uint8List> _readFileBytes(
+    String remotePath,
+    int length, {
+    _PendingImagePreview? image,
+  }) async {
     final file = await _sftp!.open(remotePath);
+    image?.handle = file;
     try {
+      // The user may have moved on before the server returned a handle.
+      if (image != null && !_isCurrentImage(image)) return Uint8List(0);
       return await file.readBytes(length: length);
     } finally {
-      await file.close();
+      await (image?.close() ?? file.close());
     }
   }
 
@@ -3798,10 +3811,30 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
   }
 
+  bool _isPendingImage(String path) {
+    final image = _pendingImage;
+    return image != null && image.path == path && _isCurrentImage(image);
+  }
+
+  void _cancelImagePreview() {
+    _pendingImage?.close().ignore();
+    _pendingImage = null;
+  }
+
+  bool _isCurrentImage(_PendingImagePreview image) =>
+      identical(image, _pendingImage) &&
+      identical(image.sftp, _sftp) &&
+      image.directoryRequest == _directoryRequest;
+
   Future<void> _previewImageFile(SftpName file, {String? directory}) async {
-    if (_sftp == null) {
+    final sftp = _sftp;
+    if (sftp == null) {
       return;
     }
+
+    final remotePath = joinRemotePath(directory ?? _currentPath, file.filename);
+    if (_isPendingImage(remotePath)) return;
+    _cancelImagePreview();
 
     final preflightMessage = resolveSftpImagePreviewBlockMessage(
       byteCount: file.attr.size ?? 0,
@@ -3811,9 +3844,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
 
-    final remotePath = joinRemotePath(directory ?? _currentPath, file.filename);
+    final image = _PendingImagePreview(sftp, remotePath, _directoryRequest);
+    _pendingImage = image;
     try {
-      final bytes = await _readFileBytes(remotePath, maxSftpPreviewBytes + 1);
+      final bytes = await _readFileBytes(
+        remotePath,
+        maxSftpPreviewBytes + 1,
+        image: image,
+      );
+      if (!mounted || !_isCurrentImage(image)) return;
 
       final loadedMessage = resolveSftpImagePreviewBlockMessage(
         byteCount: bytes.length,
@@ -3826,15 +3865,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       final isSvg = isSvgFileName(file.filename);
       // A small file can declare a bitmap too big to decode in one piece.
       final pixelSize = isSvg ? null : await readEncodedImageSize(bytes);
+      if (!mounted || !_isCurrentImage(image)) return;
       final decodeSize = pixelSize == null
           ? null
           : boundedImageDecodeSize(pixelSize);
       if (pixelSize != null && decodeSize == null) {
         _showMessage('Image is too large to preview here');
-        return;
-      }
-
-      if (!mounted) {
         return;
       }
 
@@ -3853,7 +3889,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (e is! Exception && !isExpectedSshOperationError(e)) {
         rethrow;
       }
-      if (!mounted) {
+      if (!mounted || !_isCurrentImage(image)) {
         return;
       }
       _showSftpFailureSnackBar(
@@ -3861,6 +3897,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         eventName: 'preview_failed',
         error: e,
       );
+    } finally {
+      if (identical(_pendingImage, image)) _pendingImage = null;
     }
   }
 
@@ -4117,8 +4155,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
   }
 
+  // A link lookup can still be waiting to start either kind of read.
   void _cancelPendingOpen() {
     _entryTap++;
+    _cancelImagePreview();
     _stopOpeningEditor();
   }
 
@@ -5451,6 +5491,23 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
   String _playbackErrorMessage(Object _) =>
       'This platform could not decode or play the video. Try saving or '
       'opening the cached copy in another app.';
+}
+
+class _PendingImagePreview {
+  _PendingImagePreview(this.sftp, this.path, this.directoryRequest);
+
+  final SftpClient sftp;
+  final String path;
+  final int directoryRequest;
+  SftpFile? handle;
+
+  // Closing this handle stops readBytes from scheduling more chunks.
+  // Leave the shared SFTP channel open for the next action.
+  Future<void> close() async {
+    final file = handle;
+    handle = null;
+    await file?.close();
+  }
 }
 
 class _RemoteImageViewerScreen extends StatelessWidget {

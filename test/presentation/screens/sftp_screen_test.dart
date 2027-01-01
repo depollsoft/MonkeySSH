@@ -992,6 +992,38 @@ void main() {
       expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
     });
 
+    testWidgets('an image replaces a pending editor on the same client', (
+      tester,
+    ) async {
+      const picture = '/home/demo/picture.png';
+      final host = await _pumpMarkdownBrowser(tester);
+      host
+        ..directory('/home/demo', [
+          _fileEntry('notes.txt'),
+          _fileEntry('picture.png'),
+        ])
+        ..file(picture, _onePixelPngBytes);
+      await tester.tap(findTooltip('Refresh'));
+      await tester.pumpAndSettle();
+
+      final bytes = Completer<Uint8List>();
+      final file = slowFile(bytes);
+      when(() => host.sftp.open(path)).thenAnswer((_) async => file);
+      await tester.tap(find.text('notes.txt'));
+      await tester.pump();
+      await tester.tap(find.text('picture.png'));
+      await tester.pumpAndSettle();
+      verify(file.close).called(1);
+      bytes.complete(utf8.encode('late'));
+      await tester.pumpAndSettle();
+
+      verifyNever(file.close);
+      verify(() => host.sftp.open(picture)).called(1);
+      expect(find.text(picture), findsOneWidget);
+      expect(editors, findsNothing);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
     testWidgets('a late read cannot cover a different editor', (tester) async {
       final host = await _pumpMarkdownBrowser(tester, extraFiles: 1);
       final bytes = Completer<Uint8List>();
@@ -1848,6 +1880,312 @@ void main() {
       expect(find.text('/home/demo/picture.png'), findsOneWidget);
       expect(find.byType(ZoomableImageViewer), findsOneWidget);
       verify(() => sftp.open('/home/demo/picture.png')).called(1);
+    });
+
+    group('pending image preview', () {
+      const picture = '/home/demo/picture.png';
+      const other = '/home/demo/other.png';
+
+      MockSftpFile image(Future<Uint8List> bytes) {
+        final file = MockSftpFile();
+        when(() => file.readBytes(length: any(named: 'length')))
+            .thenAnswer((_) => bytes);
+        when(file.close).thenAnswer((_) async {});
+        return file;
+      }
+
+      Future<_MockSftpClient> showFiles(WidgetTester tester) =>
+          _pumpCrashlyticsBrowser(
+            tester,
+            entries: [_fileEntry('picture.png'), _fileEntry('other.png')],
+          );
+
+      testWidgets('repeat taps open and show one image', (tester) async {
+        final sftp = await showFiles(tester);
+        final bytes = Completer<Uint8List>();
+        final file = image(bytes.future);
+        when(() => sftp.open(picture)).thenAnswer((_) async => file);
+        await tester.tap(find.text('picture.png'));
+        await tester.pump();
+        await tester.tap(find.text('picture.png'));
+        bytes.complete(_onePixelPngBytes);
+        await tester.pumpAndSettle();
+        verify(() => sftp.open(picture)).called(1);
+        verify(file.close).called(1);
+        expect(find.text(picture, skipOffstage: false), findsOneWidget);
+      });
+
+      testWidgets('a different image stays visible after a late read', (
+        tester,
+      ) async {
+        final sftp = await showFiles(tester);
+        final bytes = Completer<Uint8List>();
+        final old = image(bytes.future);
+        final next = image(Future.value(_onePixelPngBytes));
+        when(() => sftp.open(picture)).thenAnswer((_) async => old);
+        when(() => sftp.open(other)).thenAnswer((_) async => next);
+        await tester.tap(find.text('picture.png'));
+        await tester.pump();
+        await tester.tap(find.text('other.png'));
+        await tester.pumpAndSettle();
+        verify(old.close).called(1);
+        bytes.complete(_onePixelPngBytes);
+        await tester.pumpAndSettle();
+        verifyNever(old.close);
+        expect(find.text(other), findsOneWidget);
+        expect(find.text(picture, skipOffstage: false), findsNothing);
+      });
+
+      for (final menu in [false, true]) {
+        testWidgets(
+          'a late image cannot cover text opened by ${menu ? 'menu' : 'tap'}',
+          (tester) async {
+            final host = await _pumpMarkdownBrowser(tester);
+            host.directory('/home/demo', [
+              _fileEntry('picture.png'),
+              _fileEntry('notes.txt'),
+            ]);
+            await tester.tap(findTooltip('Refresh'));
+            await tester.pumpAndSettle();
+            final bytes = Completer<Uint8List>();
+            final file = image(bytes.future);
+            when(() => host.sftp.open(picture)).thenAnswer((_) async => file);
+            await tester.tap(find.text('picture.png'));
+            await tester.pump();
+            if (menu) {
+              await tester.longPress(find.text('notes.txt'));
+              await tester.pumpAndSettle();
+              verify(file.close).called(1);
+              await tester.tap(find.text('Edit'));
+            } else {
+              await tester.tap(find.text('notes.txt'));
+            }
+            await tester.pumpAndSettle();
+            bytes.complete(_onePixelPngBytes);
+            await tester.pumpAndSettle();
+            expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+            expect(find.text(picture), findsNothing);
+            await _tearDownMarkdownBrowser(tester);
+          },
+        );
+      }
+
+      testWidgets(
+        'a link lookup replaces a pending image and yields to a newer tap',
+        (tester) async {
+          final sftp = await _pumpCrashlyticsBrowser(
+            tester,
+            entries: [_fileEntry('picture.png'), _linkEntry('other.png')],
+          );
+          final bytes = Completer<Uint8List>();
+          final old = image(bytes.future);
+          final next = image(Future.value(_onePixelPngBytes));
+          final lookup = Completer<SftpFileAttrs>();
+          when(() => sftp.open(picture)).thenAnswer((_) async => old);
+          when(() => sftp.stat(other)).thenAnswer((_) => lookup.future);
+          await tester.tap(find.text('picture.png'));
+          await tester.pump();
+          await tester.tap(find.text('other.png'));
+          await tester.pump();
+          verify(() => sftp.stat(other)).called(1);
+          verify(old.close).called(1);
+          bytes.complete(_onePixelPngBytes);
+          await tester.pumpAndSettle();
+          expect(find.text(picture), findsNothing);
+          when(() => sftp.open(picture)).thenAnswer((_) async => next);
+          await tester.tap(find.text('picture.png'));
+          lookup.complete(_fileEntry('other.png').attr);
+          await tester.pumpAndSettle();
+          verifyNever(() => sftp.open(other));
+          expect(find.text(picture), findsOneWidget);
+        },
+      );
+
+      testWidgets('tapping a linked image during its read reuses it', (
+        tester,
+      ) async {
+        final sftp = await _pumpCrashlyticsBrowser(
+          tester,
+          entries: [_linkEntry('picture.png')],
+        );
+        final bytes = Completer<Uint8List>();
+        final file = image(bytes.future);
+        when(() => sftp.stat(picture))
+            .thenAnswer((_) async => _fileEntry('picture.png').attr);
+        when(() => sftp.open(picture)).thenAnswer((_) async => file);
+        await tester.tap(find.text('picture.png'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('picture.png'));
+        bytes.complete(_onePixelPngBytes);
+        await tester.pumpAndSettle();
+        verify(() => sftp.stat(picture)).called(1);
+        verify(() => sftp.open(picture)).called(1);
+        expect(find.text(picture), findsOneWidget);
+      });
+
+      Future<_MockSftpClient> openRoute(
+        WidgetTester tester,
+        SftpName entry,
+      ) async {
+        final sftp = _MockSftpClient();
+        when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+        when(() => sftp.stat('/home/demo'))
+            .thenAnswer((_) async => _directoryAttrs());
+        when(() => sftp.listdir('/home/demo')).thenAnswer((_) async => [entry]);
+        await _openFilesAt(tester, sftp, ValueNotifier('/home/demo'));
+        await tester.pumpAndSettle();
+        return sftp;
+      }
+
+      testWidgets('Back stops a link lookup from opening an image during pop', (
+        tester,
+      ) async {
+        final sftp = await openRoute(tester, _linkEntry('picture.png'));
+        final lookup = Completer<SftpFileAttrs>();
+        when(() => sftp.stat(picture)).thenAnswer((_) => lookup.future);
+        when(() => sftp.open(picture))
+            .thenAnswer((_) async => image(Future.value(_onePixelPngBytes)));
+        await tester.tap(find.text('picture.png'));
+        await tester.pump();
+        verify(() => sftp.stat(picture)).called(1);
+        await tester.binding.handlePopRoute();
+        lookup.complete(_fileEntry('picture.png').attr);
+        await tester.pumpAndSettle();
+        verifyNever(() => sftp.open(picture));
+        expect(find.text('Open Files'), findsOneWidget);
+        expect(find.text(picture), findsNothing);
+      });
+
+      testWidgets(
+        'starting selection from Folder options stops a pending image',
+        (tester) async {
+          final sftp = await showFiles(tester);
+          final bytes = Completer<Uint8List>();
+          final file = image(bytes.future);
+          when(() => sftp.open(picture)).thenAnswer((_) async => file);
+          await tester.tap(find.text('picture.png'));
+          await tester.pump();
+          await tester.tap(findTooltip('Folder options'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Select files'));
+          await tester.pumpAndSettle();
+          verify(file.close).called(1);
+          await tester.tap(find.text('other.png'));
+          bytes.complete(_onePixelPngBytes);
+          await tester.pumpAndSettle();
+          expect(find.text('1 file selected'), findsOneWidget);
+          expect(find.text(picture), findsNothing);
+        },
+      );
+
+      testWidgets('Back stops a read before the route finishes closing', (
+        tester,
+      ) async {
+        final sftp = await openRoute(tester, _fileEntry('picture.png'));
+        final bytes = Completer<Uint8List>();
+        final file = image(bytes.future);
+        when(() => sftp.open(picture)).thenAnswer((_) async => file);
+        await tester.tap(find.text('picture.png'));
+        await tester.pump();
+        await tester.binding.handlePopRoute();
+        verify(file.close).called(1);
+        bytes.complete(_onePixelPngBytes);
+        await tester.pumpAndSettle();
+        expect(find.text('Open Files'), findsOneWidget);
+        expect(find.text(picture), findsNothing);
+      });
+
+      testWidgets('leaving stops a read and ignores its failure', (
+        tester,
+      ) async {
+        final sftp = await showFiles(tester);
+        final bytes = Completer<Uint8List>();
+        final file = image(bytes.future);
+        when(() => sftp.open(picture)).thenAnswer((_) async => file);
+        await tester.tap(find.text('picture.png'));
+        await tester.pump();
+        await tester.pumpWidget(const SizedBox.shrink());
+        verify(file.close).called(1);
+        bytes.completeError(SftpError('File is closed'));
+        await tester.pump();
+        verifyNever(file.close);
+        expect(tester.takeException(), isNull);
+      });
+
+      testWidgets(
+        'leaving before open returns closes the handle without reading',
+        (tester) async {
+          final sftp = await showFiles(tester);
+          final opening = Completer<SftpFile>();
+          final file = image(Future.value(_onePixelPngBytes));
+          when(() => sftp.open(picture)).thenAnswer((_) => opening.future);
+          await tester.tap(find.text('picture.png'));
+          await tester.pump();
+          await tester.pumpWidget(const SizedBox.shrink());
+          opening.complete(file);
+          await tester.pump();
+          verify(file.close).called(1);
+          verifyNever(() => file.readBytes(length: any(named: 'length')));
+        },
+      );
+
+      testWidgets('a failed read can be retried', (tester) async {
+        final sftp = await showFiles(tester);
+        final bytes = Completer<Uint8List>();
+        final file = image(bytes.future);
+        when(() => sftp.open(picture)).thenAnswer((_) async => file);
+        await tester.tap(find.text('picture.png'));
+        await tester.pump();
+        bytes.completeError(SftpError('Gone'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Preview failed'), findsOneWidget);
+        final retry = image(Future.value(_onePixelPngBytes));
+        when(() => sftp.open(picture)).thenAnswer((_) async => retry);
+        await tester.tap(find.text('picture.png'));
+        await tester.pumpAndSettle();
+        expect(find.text(picture), findsOneWidget);
+      });
+
+      testWidgets('a new SFTP client can reopen the same path', (tester) async {
+        final ssh = ClosableMockSshClient();
+        final session = _sftpSession(ssh);
+        addTearDown(session.close);
+        final first = _MockSftpClient();
+        final next = _MockSftpClient();
+        var opens = 0;
+        when(ssh.sftp).thenAnswer((_) async => opens++ == 0 ? first : next);
+        for (final sftp in [first, next]) {
+          when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+          when(() => sftp.listdir('/home/demo'))
+              .thenAnswer((_) async => [_fileEntry('picture.png')]);
+        }
+        final bytes = Completer<Uint8List>();
+        final old = image(bytes.future);
+        final retry = image(Future.value(_onePixelPngBytes));
+        when(() => first.open(picture)).thenAnswer((_) async => old);
+        when(() => next.open(picture)).thenAnswer((_) async => retry);
+        await tester.pumpWidget(
+          _buildSftpTestApp(
+            session: session,
+            child: const SftpScreen(hostId: 1, connectionId: 7),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('picture.png'));
+        await tester.pump();
+        when(() => first.listdir('/home/demo'))
+            .thenThrow(TimeoutException('listing stalled'));
+        await tester.tap(findTooltip('Refresh'));
+        await tester.pumpAndSettle();
+        expect(opens, 2);
+        await tester.tap(find.text('picture.png'));
+        await tester.pumpAndSettle();
+        expect(find.text(picture), findsOneWidget);
+        bytes.complete(_onePixelPngBytes);
+        await tester.pumpAndSettle();
+        expect(find.text(picture, skipOffstage: false), findsOneWidget);
+        verify(() => next.open(picture)).called(1);
+      });
     });
 
     testWidgets('normal mode shows 0 B for files with unknown size', (
