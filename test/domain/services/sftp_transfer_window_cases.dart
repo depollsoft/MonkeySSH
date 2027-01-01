@@ -319,17 +319,18 @@ void registerDomainServicesSftpTransferWindowTests() {
           server.client.open('/home/demo/picture').then((f) => picture = f);
           server.client.open('/home/demo/empty').then((f) => idle = f);
           async.elapse(const Duration(seconds: 1));
-          // Fill the first window with a read whose reply never arrives.
+          // Fill the first window with reads whose replies never arrive.
           server.forgets = (type) => type == SftpReadPacket.packetType;
-          stuck.readChunk(_mib).ignore();
+          stuck.readBytes(length: 4 * _mib).ignore();
+          stuck.readBytes(offset: 4 * _mib, length: 4 * _mib).ignore();
           async.elapse(const Duration(milliseconds: 200));
           server.forgets = null;
           Object? result;
           SftpClient.withRequestTimeout(
             const Duration(seconds: 1),
-            () => picture.readChunk(_kib),
+            () => picture.readBytes(length: _kib),
           ).then<void>(
-            (bytes) => result = bytes?.length,
+            (bytes) => result = bytes.length,
             onError: (Object error) => result = error,
           );
           // The close is confirmed at 950 ms. A newly sent read needs
