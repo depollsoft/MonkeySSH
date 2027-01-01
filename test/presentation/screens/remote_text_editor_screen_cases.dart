@@ -36,12 +36,15 @@ Widget _buildRemoteEditorWithKeyboardInset({
 class _WideTokenController extends TextEditingController {
   _WideTokenController({required super.text});
 
+  int measurements = 0;
+
   @override
   TextSpan buildTextSpan({
     required BuildContext context,
     required bool withComposing,
     TextStyle? style,
   }) {
+    if (!withComposing) measurements++;
     const plainPrefix = 'plain ';
     final baseStyle = style ?? const TextStyle();
     return TextSpan(
@@ -297,6 +300,117 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
 
         expect(painters, isNotEmpty);
         expect(painters.where((painter) => !painter.debugDisposed), isEmpty);
+      });
+
+      testWidgets('caret moves reuse the layout of the focused editor', (
+        tester,
+      ) async {
+        final controller = _WideTokenController(
+          text: 'plain ${'report ' * 300}',
+        );
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(buildEditor(controller: controller));
+        final field = tester.state<EditableTextState>(
+          find.byType(EditableText),
+        );
+        field.widget.focusNode.requestFocus();
+        await tester.pumpAndSettle();
+
+        // The focused field builds its spans with composing enabled. The
+        // extra width measurements ask for another copy with it disabled.
+        expect(controller.measurements, greaterThan(0));
+        controller.measurements = 0;
+        final end = controller.text.length;
+        for (final selection in [
+          TextSelection.collapsed(offset: end),
+          TextSelection.collapsed(offset: end - 1),
+          TextSelection(baseOffset: end - 1, extentOffset: end - 3),
+        ]) {
+          controller.selection = selection;
+          await tester.pump();
+        }
+        expect(controller.measurements, 0);
+      });
+
+      testWidgets('mixed text scrolls to the actual selection extent', (
+        tester,
+      ) async {
+        final text = 'plain ${'report ' * 180}café e\u0301🐒 日本語 אבג tail\nend';
+        final controller = _WideTokenController(text: text);
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(buildEditor(controller: controller));
+        final field = tester.state<EditableTextState>(
+          find.byType(EditableText),
+        );
+        field.widget.focusNode.requestFocus();
+        await tester.pumpAndSettle();
+        final state = tester.state(
+          find.byType(RemoteTextEditorScreen),
+        ) as State<RemoteTextEditorScreen>;
+        final viewport = find.byKey(
+          const ValueKey<String>('remoteTextEditorNowrapViewport'),
+        );
+        for (final offset in [
+          text.indexOf('日'),
+          text.indexOf('ב'),
+          text.length,
+          text.indexOf('🐒'),
+          1,
+        ]) {
+          controller.selection = TextSelection(
+            baseOffset: text.indexOf('tail'),
+            extentOffset: offset,
+          );
+          await tester.pump();
+          await tester.pump();
+          final render = field.renderEditable;
+          final caret = render.getLocalRectForCaret(
+            controller.selection.extent,
+          );
+          expect(
+            cachedRemoteEditorSelectionCaretX(state),
+            closeTo(caret.left, 1),
+          );
+          final bounds = tester.getRect(viewport);
+          expect(
+            render.localToGlobal(caret.center).dx,
+            inInclusiveRange(bounds.left, bounds.right),
+          );
+        }
+      });
+
+      testWidgets('caret follows affinity at a bidirectional boundary', (
+        tester,
+      ) async {
+        const text = 'hello אבג world';
+        final controller = TextEditingController(text: text);
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(buildEditor(controller: controller));
+        final field = tester.state<EditableTextState>(
+          find.byType(EditableText),
+        );
+        field.widget.focusNode.requestFocus();
+        await tester.pumpAndSettle();
+        final state = tester.state(
+          find.byType(RemoteTextEditorScreen),
+        ) as State<RemoteTextEditorScreen>;
+        final positions = <double>{};
+        for (final affinity in TextAffinity.values) {
+          controller.selection = TextSelection.collapsed(
+            offset: text.indexOf('א'),
+            affinity: affinity,
+          );
+          await tester.pump();
+          final caret = field.renderEditable.getLocalRectForCaret(
+            controller.selection.extent,
+          );
+          positions.add(caret.left);
+          expect(
+            cachedRemoteEditorSelectionCaretX(state),
+            closeTo(caret.left, 1),
+          );
+        }
+        expect(positions, hasLength(2));
       });
 
       testWidgets('cache miss: caretX updates when extent offset changes', (
