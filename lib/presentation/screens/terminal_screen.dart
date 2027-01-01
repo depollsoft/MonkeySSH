@@ -14763,11 +14763,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       observedWorkingDirectory: _tmuxWorkingDirectory ?? _workingDirectoryPath,
     );
     if (backend.remoteMuxBackend == RemoteMuxBackend.monkeyMux) {
-      await _syncActiveMonkeyMuxTerminalSize(
+      final resized = _syncActiveMonkeyMuxTerminalSize(
         session,
         refreshVisibleTerminal: true,
       );
-      if (!mounted) return;
+      // An open control channel keeps commands in order, so the window still
+      // starts at the new size when both are sent together. Without one, each
+      // command can open an SSH channel of its own and overtake the other.
+      if (_monkeyMuxService.hasLiveControlChannel(session, sessionName)) {
+        unawaited(resized);
+      } else {
+        await resized;
+        if (!mounted) return;
+      }
     }
     final tool = agentTool ?? agentLaunchToolForCommandText(command);
     await backend.createWindow(

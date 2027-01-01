@@ -800,6 +800,7 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   );
   final imageReplayFutures = <Future<MonkeyMuxImageReplayResult>>[];
   final controlOperations = <String>[];
+  Completer<void>? resizeGate;
   final resizeTerminalCalls =
       <({String sessionName, int columns, int rows, bool redraw})>[];
   final focusClientCalls = <({String sessionName, int columns, int rows})>[];
@@ -889,6 +890,7 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
       rows: rows,
       redraw: redraw,
     ));
+    await resizeGate?.future;
   }
 
   @override
@@ -15696,6 +15698,96 @@ void registerTerminalScreenTests({
           expect(session.activeNativeAcpSessionKey, namedKey);
         },
       );
+
+      for (final live in [true, false]) {
+        testWidgets(
+          live
+              ? 'a new window follows its resize on one control channel'
+              : 'a new window waits for its resize without a control channel',
+          (tester) async {
+            await tester.binding.setSurfaceSize(const Size(1100, 800));
+            addTearDown(() => tester.binding.setSurfaceSize(null));
+            final tmuxService = _MockTmuxService();
+            final monkeyMuxService = _MockMonkeyMuxService();
+            const window = TmuxWindow(
+              index: 0,
+              id: '@1',
+              name: 'shell',
+              isActive: true,
+            );
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: 'work',
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            session
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = 'work';
+            when(() => tmuxService.prefetchInstalledAgentTools(session))
+                .thenAnswer((_) async {});
+            when(() => tmuxService.detectInstalledAgentTools(session))
+                .thenAnswer((_) async => <AgentLaunchTool>{});
+            when(
+              () =>
+                  monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+            ).thenAnswer((_) async => true);
+            when(() => monkeyMuxService.listWindows(session, 'work'))
+                .thenAnswer((_) async => const [window]);
+            when(
+              () => monkeyMuxService.currentPanePath(
+                session,
+                'work',
+                extraFlags: any(named: 'extraFlags'),
+              ),
+            ).thenAnswer((_) async => null);
+            when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+                .thenAnswer((_) => const Stream.empty());
+            when(
+              () => monkeyMuxService.createWindow(
+                session,
+                'work',
+                command: any(named: 'command'),
+                name: any(named: 'name'),
+                workingDirectory: any(named: 'workingDirectory'),
+                extraFlags: any(named: 'extraFlags'),
+              ),
+            ).thenAnswer((_) async {
+              monkeyMuxService.controlOperations.add('create');
+            });
+            await pumpScreen(
+              tester,
+              tmuxService: tmuxService,
+              monkeyMuxService: monkeyMuxService,
+            );
+            await _settle(tester);
+            await tester.tap(
+              find.byKey(const ValueKey('tmux-sidebar-new-window')),
+            );
+            await _settle(tester);
+
+            final resized = Completer<void>();
+            monkeyMuxService
+              ..hasLiveControlChannelValue = live
+              ..resizeGate = resized
+              ..controlOperations.clear();
+            await tester.tap(find.text('Empty terminal'));
+            await _settle(tester);
+            expect(monkeyMuxService.controlOperations, [
+              'resize:redraw',
+              if (live) 'create',
+            ]);
+
+            resized.complete();
+            await tester.pump();
+            await tester.pump();
+            expect(monkeyMuxService.controlOperations.take(2), [
+              'resize:redraw',
+              'create',
+            ]);
+            await _settle(tester);
+          },
+        );
+      }
 
       testWidgets(
         'a delayed new-window action does not hide a newer native chat',
