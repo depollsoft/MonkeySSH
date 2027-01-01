@@ -128,18 +128,18 @@ class SftpClient {
 
   final SftpServerTraits _server;
 
-  final bool Function()? _downloadsLeaveRoom;
+  final bool Function()? _transfersLeaveRoom;
 
   SftpClient(
     this._channel, {
     this.printDebug,
     this.printTrace,
     SftpServerTraits? server,
-    bool Function()? downloadsLeaveRoom,
+    bool Function()? transfersLeaveRoom,
     int initialRequestId = 0,
   })  : _requestId = SftpRequestId(initial: initialRequestId),
         _server = server ?? SftpServerTraits(),
-        _downloadsLeaveRoom = downloadsLeaveRoom {
+        _transfersLeaveRoom = transfersLeaveRoom {
     _liveStates[this] = _terminalState;
     _handshake.future.ignore();
     _channel.stream.listen(
@@ -179,10 +179,17 @@ class SftpClient {
     terminalState: _terminalState,
   );
 
-  late final _uploads = _TransferWindow(_clock, 2 * 1024 * 1024);
+  // Somebody often goes on typing right after sending a picture. The small start
+  // costs no time, because TCP itself starts with less after a pause.
+  late final _uploads = _TransferWindow(
+    _clock,
+    2 * 1024 * 1024,
+    _transfersLeaveRoom,
+    small: 64 * 1024,
+  );
 
   late final _downloads =
-      _TransferWindow(_clock, 8 * 1024 * 1024, _downloadsLeaveRoom);
+      _TransferWindow(_clock, 8 * 1024 * 1024, _transfersLeaveRoom);
 
   Future<void>? _closeFuture;
 
@@ -519,8 +526,9 @@ class SftpClient {
 
   /// Sends the [request] for [transfer] when it is its turn.
   ///
-  /// The limit on its reply already runs while it waits. It is in the queue once
-  /// this returns, so that the rest of a read follows its first piece.
+  /// The limit on its reply already runs while it waits, and goes on for the
+  /// rest of a request that is cut. It is in the queue once this returns, so that
+  /// the rest follows its first piece.
   Future<SftpResponsePacket> _sendInTurn(
     _Transfer transfer,
     _TransferWindow window,
@@ -646,6 +654,46 @@ class SftpClient {
     return await _sendRequest(request, timeout: timeout);
   }
 
+  /// Sends a read or write of [length] bytes, in pieces if [window] asks for
+  /// less.
+  ///
+  /// The result has the answer to each piece by its offset. It grows until the
+  /// last of them is there.
+  Map<int, Future<SftpResponsePacket>> _sendPieces(
+    _TransferWindow window,
+    SftpFile file,
+    int offset,
+    int length,
+    Duration? timeout,
+    SftpRequestPacket Function(int id, int offset, int length) request,
+  ) {
+    final zone = Zone.current;
+    // A synchronous cut can add the rest before the first piece. Keep
+    // replies in file order even then, so the earliest refusal wins.
+    final pieces = SplayTreeMap<int, Future<SftpResponsePacket>>();
+    void send(int offset, int length, {int? restOf}) {
+      final id = _requestId.next;
+      final transfer = _Transfer(
+        id,
+        file,
+        length,
+        (bytes) => zone.run(
+          () => send(offset + bytes, length - bytes, restOf: id),
+        ),
+        restOf: restOf,
+      );
+      pieces[offset] = _sendInTurn(
+        transfer,
+        window,
+        timeout,
+        () => request(id, offset, transfer.bytes),
+      )..ignore();
+    }
+
+    send(offset, length);
+    return pieces;
+  }
+
   Future<SftpResponsePacket> _sendRead(
     SftpFile file,
     int offset,
@@ -653,34 +701,19 @@ class SftpClient {
   ) async {
     final timeout = Zone.current[_requestTimeoutKey] as Duration?;
     await _handshakeWithin(timeout);
-    final zone = Zone.current;
-    // By offset. There are several if [_downloads] asks for less.
-    final pieces = <int, Future<SftpResponsePacket>>{};
-    void send(int offset, int length, {int? restOf}) {
-      final id = _requestId.next;
-      final transfer = _Transfer(
-        id,
-        file,
-        length,
-        restOf: restOf,
-        onCut: (bytes) => zone.run(
-          () => send(offset + bytes, length - bytes, restOf: id),
-        ),
-      );
-      pieces[offset] = _sendInTurn(
-        transfer,
-        _downloads,
-        timeout,
-        () => SftpReadPacket(
-          requestId: transfer.id,
-          handle: file._handle,
-          offset: offset,
-          length: transfer.bytes,
-        ),
-      )..ignore();
-    }
-
-    send(offset, length);
+    final pieces = _sendPieces(
+      _downloads,
+      file,
+      offset,
+      length,
+      timeout,
+      (id, offset, length) => SftpReadPacket(
+        requestId: id,
+        handle: file._handle,
+        offset: offset,
+        length: length,
+      ),
+    );
     final data = BytesBuilder(copy: false);
     SftpResponsePacket reply;
     do {
@@ -692,7 +725,7 @@ class SftpClient {
         break;
       }
       data.add(reply.data);
-      file._received += reply.data.length;
+      file._moved += reply.data.length;
       // The caller asks again for what a short answer leaves out.
     } while (pieces.containsKey(offset + data.length));
     return SftpDataPacket(reply.requestId, data.takeBytes());
@@ -705,18 +738,33 @@ class SftpClient {
   ) async {
     final timeout = Zone.current[_requestTimeoutKey] as Duration?;
     await _handshakeWithin(timeout);
-    final transfer = _Transfer(_requestId.next, file, data.length);
-    return await _sendInTurn(
-      transfer,
+    final pieces = _sendPieces(
       _uploads,
+      file,
+      offset,
+      data.length,
       timeout,
-      () => SftpWritePacket(
-        requestId: transfer.id,
+      (id, at, length) => SftpWritePacket(
+        requestId: id,
         handle: file._handle,
-        offset: offset,
-        data: data,
+        offset: at,
+        data: Uint8List.sublistView(data, at - offset, at - offset + length),
       ),
     );
+    final replies = <SftpResponsePacket>[];
+    // None may be under way any more when an error is reported.
+    for (var i = 0; i < pieces.length; i++) {
+      await pieces.values.elementAt(i).then<void>(replies.add, onError: (_) {});
+    }
+    for (final reply in replies) {
+      if (reply is! SftpStatusPacket || reply.code != SftpStatusCode.ok) {
+        return reply;
+      }
+    }
+    // A refusal says more than that another piece got no answer.
+    await Future.wait(pieces.values);
+    file._moved += data.length;
+    return replies.last;
   }
 
   Future<SftpResponsePacket> _sendLStat(String path) async {

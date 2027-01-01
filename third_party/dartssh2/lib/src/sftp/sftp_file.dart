@@ -22,8 +22,8 @@ class SftpFile {
 
   var _isClosed = false;
 
-  /// How much of it has arrived.
-  var _received = 0;
+  /// How much of it has arrived, here or at the server.
+  var _moved = 0;
 
   /// Whether this file handle has been closed.
   bool get isClosed => _isClosed;
@@ -346,7 +346,8 @@ class SftpFile {
   ///
   /// At most [maxPendingRequests] writes are sent without an acknowledgement.
   /// If a write fails, no new requests are sent and all requests already in
-  /// flight are drained before the first error is reported.
+  /// flight are drained before the first error is reported. A write that is cut
+  /// into pieces for [SSHClient.transfersLeaveRoom] counts as one.
   Future<void> writeBytes(
     Uint8List data, {
     int offset = 0,

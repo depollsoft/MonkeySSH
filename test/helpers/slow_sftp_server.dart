@@ -24,7 +24,7 @@ class SlowSftpServer {
     this.disk, {
     required int bytesPerSecond,
     this.delay = const Duration(milliseconds: 25),
-    bool Function()? downloadsLeaveRoom,
+    bool Function()? transfersLeaveRoom,
     int initialRequestId = 0,
   }) {
     _up = _SlowLink(bytesPerSecond);
@@ -43,7 +43,7 @@ class SlowSftpServer {
     );
     client = SftpClient(
       _channel.channel,
-      downloadsLeaveRoom: downloadsLeaveRoom,
+      transfersLeaveRoom: transfersLeaveRoom,
       initialRequestId: initialRequestId,
     );
   }
@@ -68,6 +68,9 @@ class SlowSftpServer {
   /// Answers a read in place of [disk].
   SftpPacket Function(SftpReadPacket request)? answersRead;
 
+  /// Answers a write in place of [disk], or returns null to leave it to that.
+  SftpPacket? Function(SftpWritePacket request)? answersWrite;
+
   /// How long the server works on each read and write, one after the other.
   Duration? worksFor;
 
@@ -83,8 +86,11 @@ class SlowSftpServer {
     _down.bytesPerSecond = bytesPerSecond;
   }
 
-  /// What the server sends from now on waits for [time] longer.
-  void standStill(Duration time) => _down.standStill(time);
+  /// What is sent from now on, either way, waits for [time] longer.
+  void standStill(Duration time) {
+    _up.standStill(time);
+    _down.standStill(time);
+  }
 
   /// Sends a success for request [id], whether it has arrived or not.
   void confirm(int id) => _reply(_status(id, SftpStatusCode.ok));
@@ -181,6 +187,7 @@ class SlowSftpServer {
             : SftpDataPacket(id, bytes);
       case SftpWritePacket.packetType:
         final request = SftpWritePacket.decode(packet);
+        if (answersWrite?.call(request) case final answer?) return answer;
         await _file(request.handle)
             .writeBytes(request.data, offset: request.offset);
       case SftpClosePacket.packetType:

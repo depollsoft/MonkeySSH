@@ -9,6 +9,7 @@ import 'package:dartssh2/src/sftp/sftp_packet.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/services/remote_file_service.dart';
 
 import '../../helpers/distant_sftp.dart';
 import '../../helpers/in_memory_sftp.dart';
@@ -17,13 +18,16 @@ import '../../helpers/slow_sftp_server.dart';
 const _kib = 1024;
 const _mib = 1024 * _kib;
 
+/// The size of a whole write.
+const _chunk = 32 * _kib - 128;
+
 /// A server with a file of [size] bytes, for tests on the clock of [_async].
 class _Server extends SlowSftpServer {
   _Server(
     this._async, {
     required super.bytesPerSecond,
     super.delay,
-    super.downloadsLeaveRoom,
+    super.transfersLeaveRoom,
     int size = 8 * _mib,
   }) : super(
          DistantSftpClient(
@@ -41,8 +45,8 @@ class _Server extends SlowSftpServer {
     return (await file.readBytes()).length;
   }
 
-  Future<void> upload(int size) async {
-    final file = await client.createPrivateFile('/home/demo/new');
+  Future<void> upload(int size, {String name = 'new'}) async {
+    final file = await client.createPrivateFile('/home/demo/$name');
     await file.writeBytes(Uint8List(size));
   }
 
@@ -76,7 +80,7 @@ void _readAtRandom(
     async,
     bytesPerSecond: between(100, 8000) * 1000,
     delay: Duration(milliseconds: between(1, 100)),
-    downloadsLeaveRoom: () => isUsed,
+    transfersLeaveRoom: () => isUsed,
   );
   final shortReplies = random.nextInt(3) * 0.2;
   server.answersRead = (request) {
@@ -164,6 +168,112 @@ void _readAtRandom(
     read(refuses: random.nextInt(4) == 0);
   }
   read(closes: true);
+});
+
+SftpPacket _status(int id, int code) =>
+    SftpStatusPacket(requestId: id, code: code, message: '');
+
+SftpPacket _accept(SftpWritePacket request) =>
+    _status(request.requestId, SftpStatusCode.ok);
+
+/// Writes parts of a file that is a long upload already, while the user comes
+/// and goes. The server refuses some writes, and may answer in any order.
+///
+/// Each write must arrive exactly, or bring an error. Either way nothing of it
+/// may arrive any more once it has ended.
+void _writeAtRandom(Random random, {required String reason}) => fakeAsync((
+  async,
+) {
+  int between(int least, int most) => least + random.nextInt(most - least + 1);
+  var isUsed = true;
+  var isClosed = false;
+  int? refused;
+  final server = _Server(
+    async,
+    bytesPerSecond: between(100, 8000) * 1000,
+    delay: Duration(milliseconds: between(1, 100)),
+    transfersLeaveRoom: () => isUsed,
+  );
+  final arrived = Uint8List(8 * _mib);
+  final ended = <({int start, int end})>[];
+  // The server may use the handle of a closed file for another one.
+  server
+    ..forgets = (packetType) {
+      isClosed |= packetType == SftpClosePacket.packetType;
+      expect(isClosed && packetType == SftpWritePacket.packetType, isFalse);
+      return false;
+    }
+    ..answersWrite = (request) {
+      final SftpWritePacket(:requestId, :offset, :data) = request;
+      final end = offset + data.length;
+      for (final part in ended) {
+        expect(part.start < end && offset < part.end, isFalse, reason: reason);
+      }
+      if (refused != null && offset <= refused && refused < end) {
+        return _status(requestId, SftpStatusCode.failure);
+      }
+      arrived.setAll(offset, data);
+      return _status(requestId, SftpStatusCode.ok);
+    };
+  if (random.nextBool()) {
+    server.holdsBack = () => Duration(milliseconds: random.nextInt(50));
+  }
+  Timer.periodic(Duration(milliseconds: between(20, 2000)), (_) {
+    isUsed = random.nextBool();
+  });
+
+  late final SftpFile file;
+  server.client.createPrivateFile('/home/demo/new').then((opened) {
+    file = opened;
+    // It is a long upload from here on.
+    return opened.writeBytes(Uint8List(_mib));
+  });
+  async.elapse(const Duration(minutes: 1));
+  var at = _mib;
+  for (var i = 0; i < 12; i++) {
+    final closes = i == 11;
+    var pending = 0;
+    refused = null;
+    for (var part = random.nextInt(3); part >= 0; part--) {
+      final data = Uint8List(between(1, 200 * _kib));
+      for (var i = 0; i < data.length; i++) {
+        data[i] = random.nextInt(256);
+      }
+      final start = at;
+      final end = at += data.length;
+      if (random.nextInt(4) == 0) {
+        refused ??= start + random.nextInt(data.length);
+      }
+      final isRefused = refused != null && start <= refused && refused < end;
+      pending++;
+      file
+          .writeBytes(data, offset: start)
+          .then<void>(
+            (_) {
+              expect(isRefused, isFalse, reason: reason);
+              expect(
+                listEquals(Uint8List.sublistView(arrived, start, end), data),
+                isTrue,
+                reason: reason,
+              );
+            },
+            onError: (Object error) {
+              expect(error, isA<SftpError>(), reason: reason);
+              expect(isRefused || closes, isTrue, reason: '$reason: $error');
+            },
+          )
+          .whenComplete(() {
+            pending--;
+            if (!closes) ended.add((start: start, end: end));
+          });
+    }
+    if (closes) {
+      async.elapse(Duration(milliseconds: random.nextInt(1500)));
+      file.close().ignore();
+    }
+    async.elapse(const Duration(minutes: 1));
+    expect(pending, 0, reason: reason);
+  }
 });
 
 void registerDomainServicesSftpTransferWindowTests() {
@@ -280,17 +390,73 @@ void registerDomainServicesSftpTransferWindowTests() {
       });
     });
 
-    group('of a long download', () {
+    group('while somebody uses the app', () {
       late bool isUsed;
       setUp(() => isUsed = true);
 
-      /// How long a small request takes during a download from [server], and
-      /// how many bytes a second of that arrive meanwhile.
-      ({Duration stat, double rate}) during(FakeAsync async, _Server server) {
-        var got = 0;
-        server.client.open('/home/demo/big').then((file) {
-          file.read(onProgress: (bytes) => got = bytes).drain<void>();
+      test('is little when an upload starts, also after another', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 128 * _kib,
+            transfersLeaveRoom: () => isUsed,
+          );
+          for (var i = 0; i < 3; i++) {
+            var isDone = false;
+            server.upload(768 * _kib, name: '$i').then((_) => isDone = true);
+            async.elapse(const Duration(milliseconds: 500));
+            for (var i = 0; i < 4; i++) {
+              expect(
+                server.time(() => server.client.stat('/home/demo')),
+                lessThan(const Duration(seconds: 1)),
+              );
+            }
+            expect(isDone, isFalse);
+            async.elapse(const Duration(seconds: 15));
+            expect(isDone, isTrue);
+          }
         });
+      });
+
+      test('grows soon, and only once for one small file after another', () {
+        Duration time() => fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 2 * _mib,
+            delay: const Duration(milliseconds: 100),
+            transfersLeaveRoom: () => isUsed,
+          );
+          return server.time(() async {
+            for (var i = 0; i < 12; i++) {
+              await server.upload(256 * _kib, name: '$i');
+            }
+          });
+        });
+        final used = time();
+        isUsed = false;
+        expect(used - time(), lessThan(const Duration(milliseconds: 500)));
+      });
+
+      /// How long a small request takes during an upload to [server], or a
+      /// download, and how many bytes a second of that arrive meanwhile.
+      ({Duration stat, double rate}) during(
+        FakeAsync async,
+        _Server server, {
+        int? uploads,
+      }) {
+        var got = 0;
+        if (uploads != null) {
+          server
+            ..answersWrite = (request) {
+              got += request.data.length;
+              return _status(request.requestId, SftpStatusCode.ok);
+            }
+            ..upload(uploads);
+        } else {
+          server.client.open('/home/demo/big').then((file) {
+            file.read(onProgress: (bytes) => got = bytes).drain<void>();
+          });
+        }
         async.elapse(const Duration(seconds: 25));
         final before = got;
         final start = async.elapsed;
@@ -310,26 +476,30 @@ void registerDomainServicesSftpTransferWindowTests() {
         ('a fast link', 2 * _mib, 5, 112 * _mib),
         ('a distant server', _mib, 150, 56 * _mib),
       ]) {
-        test('is only what keeps $link busy', () {
-          fakeAsync((async) {
-            final delays = Duration(milliseconds: delay);
-            final (:stat, :rate) = during(
-              async,
-              _Server(
+        for (final uploads in [null, size]) {
+          final direction = uploads == null ? 'down' : 'up';
+          test('is only what keeps $link busy on the way $direction', () {
+            fakeAsync((async) {
+              final delays = Duration(milliseconds: delay);
+              final (:stat, :rate) = during(
                 async,
-                downloadsLeaveRoom: () => isUsed,
-                bytesPerSecond: bytesPerSecond,
-                delay: delays,
-                size: size,
-              ),
-            );
-            expect(
-              stat,
-              lessThan(delays * 2 + const Duration(milliseconds: 250)),
-            );
-            expect(rate, greaterThan(bytesPerSecond * 0.95));
+                _Server(
+                  async,
+                  transfersLeaveRoom: () => isUsed,
+                  bytesPerSecond: bytesPerSecond,
+                  delay: delays,
+                  size: size,
+                ),
+                uploads: uploads,
+              );
+              expect(
+                stat,
+                lessThan(delays * 2 + const Duration(milliseconds: 250)),
+              );
+              expect(rate, greaterThan(bytesPerSecond * 0.95));
+            });
           });
-        });
+        }
       }
 
       test('keeps any link busy, but no more than that', () {
@@ -341,7 +511,7 @@ void registerDomainServicesSftpTransferWindowTests() {
                 async,
                 _Server(
                   async,
-                  downloadsLeaveRoom: () => isUsed,
+                  transfersLeaveRoom: () => isUsed,
                   bytesPerSecond: bytesPerSecond,
                   delay: Duration(milliseconds: delay),
                   size: 60 * bytesPerSecond,
@@ -374,7 +544,7 @@ void registerDomainServicesSftpTransferWindowTests() {
           final server = _Server(
             async,
             bytesPerSecond: 128 * _kib,
-            downloadsLeaveRoom: () => isUsed,
+            transfersLeaveRoom: () => isUsed,
           );
           server.download('big').ignore();
           async.elapse(const Duration(seconds: 20));
@@ -395,7 +565,7 @@ void registerDomainServicesSftpTransferWindowTests() {
           final server = _Server(
             async,
             bytesPerSecond: 8 * _mib,
-            downloadsLeaveRoom: () => isUsed,
+            transfersLeaveRoom: () => isUsed,
           );
           server
             ..time(() => server.download('big'))
@@ -417,7 +587,7 @@ void registerDomainServicesSftpTransferWindowTests() {
         fakeAsync((async) {
           final server = _Server(
             async,
-            downloadsLeaveRoom: () => isUsed,
+            transfersLeaveRoom: () => isUsed,
             bytesPerSecond: 256 * _kib,
             size: 32 * _mib,
           );
@@ -461,37 +631,180 @@ void registerDomainServicesSftpTransferWindowTests() {
         ('a fast', 6 * _mib, 100, 8, 350, 1.05),
         ('a fast', 6 * _mib, 500, 40, 1200, 1.15),
       ]) {
-        test(
-          'is enough on $link link for a server that needs $work ms for each '
-          'request',
-          () {
-            Duration time({required bool isTouched}) => fakeAsync((async) {
-              isUsed = isTouched;
+        for (final (direction, start) in [
+          ('down', (_Server server) => server.download('big')),
+          ('up', (_Server server) => server.upload(8 * _mib)),
+        ]) {
+          test(
+            'is enough on $link link on the way $direction for a server that '
+            'needs $work ms for each request',
+            () {
+              Duration time({required bool isTouched}) => fakeAsync((async) {
+                isUsed = isTouched;
+                final server =
+                    _Server(
+                        async,
+                        bytesPerSecond: bytesPerSecond,
+                        transfersLeaveRoom: () => isUsed,
+                      )
+                      ..worksFor = Duration(milliseconds: work)
+                      ..answersWrite = _accept;
+                Duration? latency;
+                if (isTouched) {
+                  Timer(Duration(seconds: probe), () async {
+                    final start = async.elapsed;
+                    await server.client.stat('/home/demo');
+                    latency = async.elapsed - start;
+                  });
+                }
+                final elapsed = server.time(() => start(server));
+                if (isTouched) {
+                  expect(latency, isNotNull);
+                  expect(latency, lessThan(Duration(milliseconds: stat)));
+                }
+                return elapsed;
+              });
+              final untouched = time(isTouched: false);
+              expect(time(isTouched: true), lessThan(untouched * limit));
+            },
+          );
+        }
+      }
+
+      test('asks for the same as ever while nobody does', () {
+        List<(int, int, Duration)> requests(bool Function()? leavesRoom) =>
+            fakeAsync((async) {
+              final sent = <(int, int, Duration)>[];
               final server = _Server(
                 async,
-                bytesPerSecond: bytesPerSecond,
-                downloadsLeaveRoom: () => isUsed,
-              )..worksFor = Duration(milliseconds: work);
-              Duration? latency;
-              if (isTouched) {
-                Timer(Duration(seconds: probe), () async {
-                  final start = async.elapsed;
-                  await server.client.stat('/home/demo');
-                  latency = async.elapsed - start;
-                });
-              }
-              final elapsed = server.time(() => server.download('big'));
-              if (isTouched) {
-                expect(latency, isNotNull);
-                expect(latency, lessThan(Duration(milliseconds: stat)));
-              }
-              return elapsed;
+                bytesPerSecond: 2 * _mib,
+                delay: const Duration(milliseconds: 150),
+                transfersLeaveRoom: leavesRoom,
+              );
+              server
+                ..answersWrite = (request) {
+                  sent.add((
+                    request.offset,
+                    request.data.length,
+                    async.elapsed,
+                  ));
+                  return null;
+                }
+                ..time(() => server.upload(3 * _mib));
+              return sent;
             });
-            final untouched = time(isTouched: false);
-            expect(time(isTouched: true), lessThan(untouched * limit));
-          },
+
+        final sent = requests(() => false);
+        expect(sent, requests(null));
+        expect(
+          [for (final (offset, length, _) in sent) (offset, length)],
+          [
+            for (var at = 0; at < 3 * _mib; at += _chunk)
+              (at, min(_chunk, 3 * _mib - at)),
+          ],
         );
-      }
+        // The first MiB leaves without waiting for an answer.
+        final firstMib = sent[_mib ~/ _chunk - 1].$3 - sent.first.$3;
+        expect(firstMib, lessThan(const Duration(milliseconds: 550)));
+      });
+
+      test('ends an upload in no outage that it would have survived', () {
+        for (final bytesPerSecond in [64 * _kib, 512 * _kib]) {
+          Duration longestOutage() {
+            for (var seconds = 20.0; ; seconds -= 0.25) {
+              final outage = Duration(milliseconds: (seconds * 1000).round());
+              Object? result;
+              fakeAsync((async) {
+                final server = _Server(
+                  async,
+                  bytesPerSecond: bytesPerSecond,
+                  transfersLeaveRoom: () => isUsed,
+                )..answersWrite = _accept;
+                SftpClient.withRequestTimeout(
+                  const Duration(seconds: 10),
+                  () => server.upload(40 * bytesPerSecond),
+                ).then<void>(
+                  (_) => result = 'done',
+                  onError: (Object error) => result = error,
+                );
+                async.elapse(const Duration(seconds: 25));
+                server.standStill(outage);
+                async.elapse(const Duration(minutes: 2));
+              });
+              if (result == 'done') return outage;
+              expect(result, isA<TimeoutException>());
+            }
+          }
+
+          isUsed = false;
+          final before = longestOutage();
+          isUsed = true;
+          expect(longestOutage(), greaterThanOrEqualTo(before));
+        }
+      });
+
+      test('fails an upload as ever when the server refuses a piece', () {
+        const refused = 1300 * _kib + 1;
+        (String, Map<String, int>, int) upload() => fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 128 * _kib,
+            transfersLeaveRoom: () => isUsed,
+          );
+          var offset = 0;
+          server.answersWrite = (request) {
+            final end = request.offset + request.data.length;
+            if (refused < request.offset || end <= refused) return null;
+            offset = request.offset;
+            return SftpStatusPacket(
+              requestId: request.requestId,
+              code: SftpStatusCode.failure,
+              message: 'No space left on device',
+            );
+          };
+          // Other than that of Stream.value, its end comes on the fake clock.
+          Stream<List<int>> content() async* {
+            yield Uint8List(3 * _mib);
+          }
+
+          Object? result;
+          const RemoteFileService()
+              .uploadStream(
+                sftp: server.client,
+                remotePath: '/home/demo/picture',
+                stream: content(),
+              )
+              .then<void>(
+                (_) => result = 'done',
+                onError: (Object error) => result = error,
+              );
+          async.elapse(const Duration(minutes: 2));
+          expect(result, isA<SftpStatusError>());
+          return (
+            '$result',
+            server.disk.host.files.map(
+              (path, bytes) => MapEntry(path, bytes.length),
+            ),
+            offset,
+          );
+        });
+
+        final (error, files, offset) = upload();
+        isUsed = false;
+        final (errorBefore, filesBefore, start) = upload();
+        expect(offset, greaterThan(start), reason: 'not the first piece');
+        expect(error, errorBefore);
+        expect(files, filesBefore);
+        expect(
+          files.keys,
+          unorderedEquals([
+            '/home/demo/big',
+            '/home/demo/picture',
+            '/home/demo/empty',
+          ]),
+        );
+        expect(files['/home/demo/picture'], 128 * _kib);
+      });
 
       test('is as much as ever once nobody uses the app', () {
         fakeAsync((async) {
@@ -500,7 +813,7 @@ void registerDomainServicesSftpTransferWindowTests() {
             bytesPerSecond: 8 * _mib,
             delay: const Duration(milliseconds: 250),
             size: 32 * _mib,
-            downloadsLeaveRoom: () => isUsed,
+            transfersLeaveRoom: () => isUsed,
           );
           Timer(const Duration(seconds: 3), () => isUsed = false);
           expect(
@@ -516,7 +829,7 @@ void registerDomainServicesSftpTransferWindowTests() {
           final server = _Server(
             async,
             bytesPerSecond: 128 * _mib,
-            downloadsLeaveRoom: () => isUsed,
+            transfersLeaveRoom: () => isUsed,
           );
           late SftpFile first;
           late SftpFile second;
@@ -552,7 +865,7 @@ void registerDomainServicesSftpTransferWindowTests() {
           final server = _Server(
             async,
             bytesPerSecond: 4 * _mib,
-            downloadsLeaveRoom: () => isUsed,
+            transfersLeaveRoom: () => isUsed,
             size: 32 * _mib,
           );
           server.download('big').ignore();
@@ -573,7 +886,7 @@ void registerDomainServicesSftpTransferWindowTests() {
           final server = _Server(
             async,
             bytesPerSecond: 128 * _kib,
-            downloadsLeaveRoom: () => isUsed,
+            transfersLeaveRoom: () => isUsed,
           );
           server.download('big').ignore();
           async.elapse(const Duration(seconds: 40));
@@ -583,6 +896,74 @@ void registerDomainServicesSftpTransferWindowTests() {
             server.time(() => server.client.stat('/home/demo')),
             lessThan(const Duration(seconds: 4)),
           );
+        });
+      });
+
+      test('learns after a pause that the way has become longer', () {
+        Duration time({required bool hasChanged}) => fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 2 * _mib,
+            delay: Duration(milliseconds: hasChanged ? 25 : 150),
+            transfersLeaveRoom: () => isUsed,
+          );
+          Future<void> upload(String name) =>
+              server.upload(_mib - _kib, name: name);
+          server
+            ..time(() => upload('first'))
+            ..delay = const Duration(milliseconds: 150);
+          async.elapse(const Duration(seconds: 10));
+          return server.time(() => upload('second'));
+        });
+
+        expect(time(hasChanged: true), lessThan(time(hasChanged: false) * 1.1));
+      });
+
+      test('does not try for more soon after the last touch', () {
+        for (var pause = 1; pause <= 12; pause++) {
+          fakeAsync((async) {
+            isUsed = true;
+            final server = _Server(
+              async,
+              bytesPerSecond: 128 * _kib,
+              transfersLeaveRoom: () => isUsed,
+            )..answersWrite = _accept;
+            server.upload(32 * _mib).ignore();
+            async.elapse(const Duration(seconds: 25));
+            isUsed = false;
+            async.elapse(const Duration(seconds: 12));
+            isUsed = true;
+            async.elapse(const Duration(seconds: 40));
+            isUsed = false;
+            async.elapse(Duration(seconds: pause));
+            isUsed = true;
+            expect(
+              server.time(() => server.client.stat('/home/demo')),
+              lessThan(const Duration(seconds: 2)),
+              reason: 'after $pause s',
+            );
+          });
+        }
+      });
+
+      test('does not try for more behind many small files either', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 64 * _kib,
+            transfersLeaveRoom: () => isUsed,
+          )..answersWrite = _accept;
+          for (var i = 0; i < 40; i++) {
+            server.upload(512 * _kib, name: 'new$i').ignore();
+          }
+          async.elapse(const Duration(seconds: 20));
+          while (async.elapsed < const Duration(minutes: 2)) {
+            expect(
+              server.time(() => server.client.stat('/home/demo')),
+              lessThan(const Duration(seconds: 4)),
+              reason: 'at ${async.elapsed}',
+            );
+          }
         });
       });
 
@@ -598,7 +979,7 @@ void registerDomainServicesSftpTransferWindowTests() {
               bytesPerSecond: bytesPerSecond,
               delay: Duration(milliseconds: delay),
               size: size,
-              downloadsLeaveRoom: () => isUsed,
+              transfersLeaveRoom: () => isUsed,
             );
             Timer(const Duration(seconds: 15), () => isUsed = isTouched);
             Timer(const Duration(seconds: 16), () => isUsed = false);
@@ -619,7 +1000,7 @@ void registerDomainServicesSftpTransferWindowTests() {
             bytesPerSecond: _mib,
             delay: const Duration(milliseconds: 150),
             size: 128 * _mib,
-            downloadsLeaveRoom: () => isUsed,
+            transfersLeaveRoom: () => isUsed,
           );
           var got = 0;
           server.client.open('/home/demo/big').then((file) {
@@ -644,6 +1025,113 @@ void registerDomainServicesSftpTransferWindowTests() {
         }
         for (var seed = 0; seed < 40; seed++) {
           _readAtRandom(Random(seed), contents, reason: 'seed $seed');
+        }
+      });
+
+      test('does not split a fast upload into ever smaller writes when the '
+          'server takes 50 ms per write on a local link', () {
+        Duration time(bool touched) => fakeAsync((async) {
+          final server =
+              _Server(
+                  async,
+                  bytesPerSecond: 6 * _mib,
+                  delay: const Duration(milliseconds: 1),
+                  transfersLeaveRoom: () => touched,
+                )
+                ..worksFor = const Duration(milliseconds: 50)
+                ..answersWrite = _accept;
+          return server.time(() => server.upload(12 * _mib));
+        });
+        expect(time(true), lessThan(time(false) * 1.05));
+      });
+
+      test('reports the first of two distinct refusals in file order', () {
+        fakeAsync((async) {
+          const start = 2 * _mib;
+          var refusals = 0;
+          final server =
+              _Server(
+                  async,
+                  bytesPerSecond: 128 * _kib,
+                  transfersLeaveRoom: () => isUsed,
+                )
+                ..answersWrite = (request) {
+                  if (request.offset < start) return null;
+                  refusals++;
+                  return _status(
+                    request.requestId,
+                    request.offset == start
+                        ? SftpStatusCode.permissionDenied
+                        : SftpStatusCode.failure,
+                  );
+                };
+          Object? result;
+          Future<void> write() async {
+            final file = await server.client.createPrivateFile('/home/demo/a');
+            await file.writeBytes(Uint8List(start));
+            await file.writeBytes(Uint8List(_chunk), offset: start);
+          }
+
+          write().then<void>((_) {}, onError: (Object error) => result = error);
+          async.elapse(const Duration(minutes: 1));
+          expect(refusals, greaterThan(1));
+          expect(
+            result,
+            isA<SftpStatusError>().having(
+              (error) => error.code,
+              'code',
+              SftpStatusCode.permissionDenied,
+            ),
+          );
+        });
+      });
+
+      for (final (which, isFirst) in [('first', true), ('last', false)]) {
+        test('reports the refusal of the $which piece, not that another got no '
+            'answer', () {
+          fakeAsync((async) {
+            const start = 2 * _mib;
+            var pieces = 0;
+            late final _Server server;
+            server =
+                _Server(
+                    async,
+                    bytesPerSecond: 128 * _kib,
+                    transfersLeaveRoom: () => isUsed,
+                  )
+                  ..answersWrite = (request) {
+                    final SftpWritePacket(:requestId, :offset, :data) = request;
+                    if (offset < start) return null;
+                    pieces++;
+                    final isRefused = isFirst
+                        ? offset == start
+                        : offset + data.length == start + _chunk;
+                    server.forgets = (_) => isFirst != (offset == start);
+                    return isRefused
+                        ? _status(requestId, SftpStatusCode.failure)
+                        : null;
+                  };
+            Object? result;
+            SftpClient.withRequestTimeout(
+              const Duration(seconds: 10),
+              () async {
+                final file = await server.client.createPrivateFile(
+                  '/home/demo/a',
+                );
+                await file.writeBytes(Uint8List(start));
+                await file.writeBytes(Uint8List(_chunk), offset: start);
+              },
+            ).then<void>((_) {}, onError: (Object error) => result = error);
+            async.elapse(const Duration(minutes: 1));
+            expect(pieces, greaterThan(1));
+            expect(result, isA<SftpStatusError>());
+          });
+        });
+      }
+
+      test('arrives right whatever server and user do', () {
+        for (var seed = 0; seed < 40; seed++) {
+          _writeAtRandom(Random(seed), reason: 'seed $seed');
         }
       });
 
@@ -672,7 +1160,7 @@ void registerDomainServicesSftpTransferWindowTests() {
             final server = _Server(
               async,
               bytesPerSecond: 256 * _kib,
-              downloadsLeaveRoom: () => isUsed,
+              transfersLeaveRoom: () => isUsed,
             );
             var times = 0;
             server.answersRead = (request) {
@@ -704,7 +1192,7 @@ void registerDomainServicesSftpTransferWindowTests() {
           final server = _Server(
             async,
             bytesPerSecond: 512 * _kib,
-            downloadsLeaveRoom: () => true,
+            transfersLeaveRoom: () => true,
           );
           late final SftpFile file;
           server.time(() async {
@@ -758,112 +1246,186 @@ void registerDomainServicesSftpTransferWindowTests() {
       });
 
       test('starts once its first MiB has arrived, not once asked for', () {
-        fakeAsync((async) {
+        const most = 30000;
+        List<int> lengths({required bool isTouched}) => fakeAsync((async) {
+          isUsed = isTouched;
           final server = _Server(
             async,
             bytesPerSecond: 256 * _kib,
-            downloadsLeaveRoom: () => isUsed,
+            transfersLeaveRoom: () => isUsed,
           );
-          var arrived = 0;
-          final cut = <int>[];
-          server.answersRead = (request) {
-            final SftpReadPacket(:requestId, :length) = request;
-            final bytes = min(length, 5000);
-            // Whole reads ask for 64 KiB, for what is left of that after some
-            // answers, or for as much as an answer brings.
-            final isWhole = length == 5000 || (64 * _kib - length) % 5000 == 0;
-            if (arrived < _mib && !isWhole) cut.add(length);
-            arrived += bytes;
-            return SftpDataPacket(requestId, Uint8List(bytes));
-          };
-          server.download('big').ignore();
-          async.elapse(const Duration(seconds: 60));
-          expect(arrived, greaterThan(_mib));
-          expect(cut, isEmpty);
+          final asked = <int>[];
+          server
+            ..answersRead = (request) {
+              final SftpReadPacket(:requestId, :length) = request;
+              asked.add(length);
+              return SftpDataPacket(requestId, Uint8List(min(length, most)));
+            }
+            ..time(() => server.download('big'));
+          return asked;
         });
+
+        final untouched = lengths(isTouched: false);
+        final touched = lengths(isTouched: true);
+        var arrived = 0;
+        for (var i = 0; touched[i] == untouched[i]; i++) {
+          arrived += min(touched[i], most);
+        }
+        expect(arrived, inInclusiveRange(_mib, 1.3 * _mib));
       });
 
-      test('ends once the server has been silent for the limit', () {
-        for (var moment = 0; moment < 10; moment++) {
+      for (final (what, start) in [
+        ('upload', (_Server server) => server.upload(_mib)),
+        ('download', (_Server server) => server.download('big')),
+      ]) {
+        test('cuts nothing in the $what of a file of 1 MiB', () {
+          List<(int, int)> requests({required bool isTouched}) =>
+              fakeAsync((async) {
+                isUsed = isTouched;
+                final server = _Server(
+                  async,
+                  bytesPerSecond: 128 * _kib,
+                  size: _mib,
+                  transfersLeaveRoom: () => isUsed,
+                );
+                final contents = Uint8List(_mib);
+                final asked = <(int, int)>[];
+                server
+                  ..answersWrite = (request) {
+                    asked.add((request.offset, request.data.length));
+                    return null;
+                  }
+                  ..answersRead = (request) {
+                    final SftpReadPacket(:offset, :length) = request;
+                    asked.add((offset, length));
+                    return offset < _mib
+                        ? SftpDataPacket(
+                            request.requestId,
+                            Uint8List.sublistView(
+                              contents,
+                              offset,
+                              min(offset + length, _mib),
+                            ),
+                          )
+                        : _status(request.requestId, SftpStatusCode.eof);
+                  }
+                  ..time(() => start(server));
+                return asked;
+              });
+
+          final asked = requests(isTouched: true);
+          expect(asked.length, greaterThanOrEqualTo(16));
+          expect(asked, requests(isTouched: false));
+        });
+      }
+
+      for (final (what, start) in [
+        ('upload', (_Server server) => server.upload(8 * _mib)),
+        ('download', (_Server server) => server.download('big')),
+      ]) {
+        test(
+          'ends the $what once the server has been silent for the limit',
+          () {
+            for (var moment = 0; moment < 10; moment++) {
+              fakeAsync((async) {
+                const limit = Duration(seconds: 10);
+                final server = _Server(
+                  async,
+                  bytesPerSecond: 64 * _kib,
+                  transfersLeaveRoom: () => isUsed,
+                );
+                Duration? endedAt;
+                SftpClient.withRequestTimeout(
+                  limit,
+                  () => start(server),
+                ).then<void>(
+                  (_) {},
+                  onError: (Object error) {
+                    expect(error, isA<TimeoutException>());
+                    endedAt = async.elapsed;
+                  },
+                );
+                async.elapse(Duration(seconds: 45, milliseconds: 37 * moment));
+                expect(endedAt, isNull);
+                server.silent = true;
+                final silentAt = async.elapsed;
+                async.elapse(limit * 2);
+                expect(endedAt! - silentAt, greaterThan(limit * 0.95));
+                // The last pieces were still on their way.
+                expect(endedAt! - silentAt, lessThan(limit * 1.1));
+              });
+            }
+          },
+        );
+      }
+
+      for (final upload in [false, true]) {
+        final direction = upload ? 'write' : 'read';
+        test('does not send the rest of an expired split $direction', () {
           fakeAsync((async) {
-            const limit = Duration(seconds: 10);
+            const limit = Duration(seconds: 5);
+            const chunk = 256 * _kib;
             final server = _Server(
               async,
-              bytesPerSecond: 64 * _kib,
-              downloadsLeaveRoom: () => isUsed,
-            );
-            Duration? endedAt;
-            SftpClient.withRequestTimeout(
-              limit,
-              () => server.download('big'),
-            ).then<void>(
-              (_) {},
+              bytesPerSecond: 512 * _kib,
+              transfersLeaveRoom: () => true,
+            )..answersWrite = _accept;
+            late final SftpFile file;
+            server.time(() async {
+              if (upload) {
+                file = await server.client.createPrivateFile('/home/demo/new');
+                await file.writeBytes(Uint8List(2 * _mib));
+              } else {
+                file = await server.client.open('/home/demo/big');
+                await file.readBytes(length: 2 * _mib);
+              }
+            });
+            Future<void> transfer(int offset, int length) => upload
+                ? file.writeBytes(
+                    Uint8List(length),
+                    offset: offset,
+                    chunkSize: chunk,
+                  )
+                : file
+                      .read(offset: offset, length: length, chunkSize: chunk)
+                      .drain<void>();
+
+            var packets = 0;
+            server.forgets = (_) {
+              packets++;
+              return true;
+            };
+            // Free enough room at the deadline to cut a queued request
+            // several times in the same turn.
+            Object? result;
+            Duration? ended;
+            final start = async.elapsed;
+            SftpClient.withRequestTimeout(limit, () {
+              transfer(2 * _mib, 64 * _kib).ignore();
+              return transfer(3 * _mib, chunk);
+            }).then<void>(
+              (_) => result = 'success',
               onError: (Object error) {
-                expect(error, isA<TimeoutException>());
-                endedAt = async.elapsed;
+                result = error;
+                ended = async.elapsed - start;
               },
             );
-            async.elapse(Duration(seconds: 45, milliseconds: 37 * moment));
-            expect(endedAt, isNull);
-            server.silent = true;
-            final silentAt = async.elapsed;
+            async.elapse(limit - const Duration(milliseconds: 1));
+            final initial = packets;
+            expect(result, isNull);
+            expect(initial, greaterThan(0));
             async.elapse(limit * 2);
-            expect(endedAt! - silentAt, greaterThan(limit * 0.95));
-            // The last pieces were still on their way.
-            expect(endedAt! - silentAt, lessThan(limit * 1.1));
+            expect(result, isA<TimeoutException>());
+            expect(ended, limit);
+            expect(packets, initial);
+            server.forgets = null;
+            expect(
+              server.time(() => transfer(4 * _mib, _kib)),
+              lessThan(limit),
+            );
           });
-        }
-      });
-
-      test('does not send the rest of an expired split read', () {
-        fakeAsync((async) {
-          const limit = Duration(seconds: 5);
-          const chunk = 256 * _kib;
-          final server = _Server(
-            async,
-            bytesPerSecond: 512 * _kib,
-            downloadsLeaveRoom: () => true,
-          );
-          late final SftpFile file;
-          server.time(() async {
-            file = await server.client.open('/home/demo/big');
-            await file.readBytes(length: 2 * _mib);
-          });
-          Future<void> transfer(int offset, int length) => file
-              .read(offset: offset, length: length, chunkSize: chunk)
-              .drain<void>();
-          var packets = 0;
-          server.forgets = (_) {
-            packets++;
-            return true;
-          };
-          // Free enough room at the deadline to cut a queued request
-          // several times in the same turn.
-          Object? result;
-          Duration? ended;
-          final start = async.elapsed;
-          SftpClient.withRequestTimeout(limit, () {
-            transfer(2 * _mib, 64 * _kib).ignore();
-            return transfer(3 * _mib, chunk);
-          }).then<void>(
-            (_) => result = 'success',
-            onError: (Object error) {
-              result = error;
-              ended = async.elapsed - start;
-            },
-          );
-          async.elapse(limit - const Duration(milliseconds: 1));
-          final initial = packets;
-          expect(result, isNull);
-          expect(initial, greaterThan(0));
-          async.elapse(limit * 2);
-          expect(result, isA<TimeoutException>());
-          expect(ended, limit);
-          expect(packets, initial);
-          server.forgets = null;
-          expect(server.time(() => transfer(4 * _mib, _kib)), lessThan(limit));
         });
-      });
+      }
 
       test('ends with its file, in the middle of a read', () {
         for (var moment = 0; moment < 10; moment++) {
@@ -871,7 +1433,7 @@ void registerDomainServicesSftpTransferWindowTests() {
             final server = _Server(
               async,
               bytesPerSecond: 64 * _kib,
-              downloadsLeaveRoom: () => isUsed,
+              transfersLeaveRoom: () => isUsed,
             );
             late final SftpFile file;
             Object? result;

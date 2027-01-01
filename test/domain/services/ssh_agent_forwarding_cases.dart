@@ -196,7 +196,7 @@ void registerDomainServicesSshAgentForwardingTests() {
       expect(client.currentKeepAliveInterval!(), const Duration(seconds: 60));
     });
 
-    test('downloads leave room only while somebody uses the app', () {
+    test('transfers leave room only while somebody uses the app', () {
       final level = UserEngagementMonitor.instance.level;
       addTearDown(() => level.value = UserEngagement.interacting);
       for (final handler in [null, _MockAgentHandler()]) {
@@ -207,10 +207,10 @@ void registerDomainServicesSshAgentForwardingTests() {
         );
         addTearDown(client.close);
         level.value = UserEngagement.interacting;
-        expect(client.downloadsLeaveRoom!(), isTrue);
+        expect(client.transfersLeaveRoom!(), isTrue);
         for (final other in [UserEngagement.watching, UserEngagement.away]) {
           level.value = other;
-          expect(client.downloadsLeaveRoom!(), isFalse);
+          expect(client.transfersLeaveRoom!(), isFalse);
         }
       }
     });
