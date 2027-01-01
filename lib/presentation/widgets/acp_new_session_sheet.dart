@@ -1537,25 +1537,36 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                             ),
                           );
                         }
+                        final items = <DropdownMenuItem<int>>[
+                          for (final host in hosts)
+                            DropdownMenuItem<int>(
+                              value: host.id,
+                              child: Text(
+                                host.label,
+                                style: FluttyTheme.monoStyle.copyWith(
+                                  fontSize: 14,
+                                  color: colorScheme.onSurface,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                        ];
                         return DropdownButtonFormField<int>(
                           initialValue: _hostId,
                           isExpanded: true,
                           decoration: const InputDecoration(
                             hintText: 'Choose a host',
                           ),
-                          items: [
-                            for (final host in hosts)
-                              DropdownMenuItem<int>(
-                                value: host.id,
-                                child: Text(
-                                  host.label,
-                                  style: FluttyTheme.monoStyle.copyWith(
-                                    fontSize: 14,
-                                    color: colorScheme.onSurface,
-                                  ),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
+                          items: items,
+                          // The closed field lays out an IndexedStack with
+                          // one child per host. Its width is fixed, so only
+                          // the selected label needs to be measured.
+                          selectedItemBuilder: (context) => [
+                            for (final item in items)
+                              if (item.value == _hostId)
+                                item
+                              else
+                                const SizedBox.shrink(),
                           ],
                           onChanged: controlsDisabled
                               ? null
