@@ -872,6 +872,36 @@ func (s *terminalScreen) resizeMainRows(g *vtGrid, width, height int) {
 	g.cursorRow += restore
 }
 
+// fitsWithoutReflow accepts a single row of printable ASCII and SGR
+// attributes. Each glyph takes one cell. Leave cursor movement, wide
+// glyphs and anything else to the normal decoder.
+func (l *vtScrollbackLine) fitsWithoutReflow(width int) bool {
+	if len(l.sem) > width {
+		return false
+	}
+	for i := 0; i < len(l.text); i++ {
+		c := l.text[i]
+		if c >= 0x20 && c < 0x7f {
+			width--
+			if width < 0 {
+				return false
+			}
+			continue
+		}
+		if c != 0x1b || i+1 >= len(l.text) || l.text[i+1] != '[' {
+			return false
+		}
+		i += 2
+		for i < len(l.text) && ((l.text[i] >= '0' && l.text[i] <= '9') || l.text[i] == ';') {
+			i++
+		}
+		if i == len(l.text) || l.text[i] != 'm' {
+			return false
+		}
+	}
+	return true
+}
+
 // reflowMain rewraps the main screen and its scrollback to a new width as the
 // client's Buffer.resize does once it has changed the height: every logical
 // line, a row and the soft-wrapped rows under it, is joined and split again at
@@ -886,17 +916,45 @@ func (s *terminalScreen) resizeMainRows(g *vtGrid, width, height int) {
 // model on the next switch back erased the transcript lines above the prompt.
 func (s *terminalScreen) reflowMain(width, height, cursorX int, cursorFollowsText bool) {
 	g := &s.main
-	history := s.scrollback.len()
-	lines := make([]vtLine, 0, history+len(g.rows))
+	// Keep a copy of the row headers while we refill the ring below.
+	// An independent line that fits still has the same rendered bytes.
+	// Image placements need their cell anchors even on such a line.
+	old := s.scrollback.clone()
+	history := old.len()
+	lines := make([]vtLine, history, history+len(g.rows))
+	decode := history
+	if len(s.kittyDirect) == 0 {
+		continues := g.wrapped[0]
+		for i := history - 1; i >= 0; i-- {
+			line := old.at(i)
+			if !line.wrapped && !continues && line.fitsWithoutReflow(min(s.width, width)) {
+				lines[i].stored = line
+				decode--
+			}
+			continues = line.wrapped
+		}
+	}
+	// A shared decode slab saves allocations on a large reflow. For a
+	// few rows, allocating each costs less than copying the entire grid
+	// to detach it from the slab afterwards.
 	var backing []vtCell
-	if history > 0 {
-		backing = make([]vtCell, history*s.width)
+	if decode > height {
+		backing = make([]vtCell, decode*s.width)
 	}
 	var decoder vtLineDecoder
 	for i := range history {
-		line := s.scrollback.at(i)
-		dst := backing[i*s.width : (i+1)*s.width : (i+1)*s.width]
-		lines = append(lines, vtLine{cells: line.decodeInto(&decoder, s.width, dst), wrapped: line.wrapped, prompt: line.prompt})
+		if lines[i].stored != nil {
+			continue
+		}
+		line := old.at(i)
+		var cells []vtCell
+		if backing == nil {
+			cells = line.decode(&decoder, s.width)
+		} else {
+			cells = line.decodeInto(&decoder, s.width, backing[:s.width:s.width])
+			backing = backing[s.width:]
+		}
+		lines[i] = vtLine{cells: cells, wrapped: line.wrapped, prompt: line.prompt}
 	}
 	for i, row := range g.rows {
 		lines = append(lines, vtLine{cells: row, wrapped: g.wrapped[i], prompt: g.prompt[i]})
@@ -909,10 +967,15 @@ func (s *terminalScreen) reflowMain(width, height, cursorX int, cursorFollowsTex
 		lines = append(lines, vtLine{cells: newVTRow(width)})
 	}
 	screenStart := len(lines) - height
-	// The old lines are decoded into lines above; drop them from the ring's
-	// storage too, or rows a widening no longer needs stay allocated there.
 	s.scrollback.clear()
 	for _, line := range lines[:screenStart] {
+		if line.stored != nil {
+			// Repack the bytes so sparse changes cannot keep old slabs alive.
+			kept := *line.stored
+			kept.text = s.scrollback.copyBytes(kept.text)
+			s.scrollback.push(kept)
+			continue
+		}
 		s.appendScrollback(line.cells, line.wrapped, line.prompt)
 	}
 	s.trimScrollback()
@@ -920,7 +983,13 @@ func (s *terminalScreen) reflowMain(width, height, cursorX int, cursorFollowsTex
 	g.wrapped = make([]bool, height)
 	g.prompt = make([]uint8, height)
 	for i, line := range lines[screenStart:] {
-		if history > 0 {
+		if line.stored != nil {
+			// Joining wrapped lines below can bring this row onto the screen.
+			g.rows[i] = line.stored.decode(&decoder, width)
+			g.prompt[i] = line.stored.prompt
+			continue
+		}
+		if backing != nil {
 			// Detach live grid rows from the temporary decode slab so it is
 			// eligible for collection as soon as reflowMain returns.
 			g.rows[i] = cloneVTRow(line.cells)
