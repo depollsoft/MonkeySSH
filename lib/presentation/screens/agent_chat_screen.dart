@@ -1596,20 +1596,34 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         .read(sshServiceProvider)
         .getSessionsForHost(widget.hostId)
         .firstOrNull;
-    final connectionId = session?.connectionId;
-    final client = _sftpCache.clientForConnection(connectionId);
-    // Never upload through a client owned by a stale SSH connection: if the
-    // host reconnected under a new connectionId, the cache returns null here
-    // and we kick off a reopen so the next attempt uses the live connection.
-    if (client == null) {
-      _sftpCache.invalidateIfStale(connectionId);
-      unawaited(_ensureSftpClient());
+    if (session == null) {
+      _sftpCache.invalidateIfStale(null);
       return null;
     }
-    return SftpAcpAttachmentUploader(
-      sftp: client,
-      remoteIsWindows: session?.remoteIsWindows ?? false,
+    final connectionId = session.connectionId;
+    final target = _key;
+    final opening = _sftpCache.ensure(
+      connectionId: connectionId,
+      open: session.sftp,
     );
+    return _OpeningSftpUploader(opening, (ready) {
+      if (!mounted || _key != target || _composer.sessionKey != target) {
+        return null;
+      }
+      final current = ref
+          .read(sshServiceProvider)
+          .getSessionsForHost(widget.hostId)
+          .firstOrNull;
+      if (!identical(current, session) ||
+          current?.connectionId != connectionId ||
+          !identical(ready, _sftpCache.clientForConnection(connectionId))) {
+        return null;
+      }
+      return SftpAcpAttachmentUploader(
+        sftp: ready,
+        remoteIsWindows: session.remoteIsWindows,
+      );
+    });
   }
 
   int? _currentConnectionId() => ref
@@ -8351,4 +8365,65 @@ enum _ChatAction {
   account,
   usageLimits,
   modelProviders,
+}
+
+/// Waits for SFTP only when attachment preparation calls for an upload.
+/// Even a cached client may still be waiting for the server's version.
+class _OpeningSftpUploader implements AcpAttachmentUploader {
+  _OpeningSftpUploader(this.opening, this.forClient);
+
+  final Future<SftpClient?> opening;
+  final AcpAttachmentUploader? Function(SftpClient) forClient;
+
+  Future<SftpClient?> _ready() async {
+    try {
+      final client = await opening;
+      if (client != null) await client.handshake;
+      return client;
+    } on Object {
+      return null;
+    }
+  }
+
+  @override
+  Future<AcpUploadedAttachment> upload({
+    required String originalName,
+    required String mimeType,
+    required Stream<List<int>> stream,
+    required int? totalBytes,
+    required int maxBytes,
+    required int attachmentIndex,
+    required int attachmentCount,
+    required AcpAttachmentCancellationToken cancellationToken,
+    void Function(AcpAttachmentUploadProgress progress)? onProgress,
+  }) async {
+    final client = await Future.any<SftpClient?>([
+      _ready(),
+      cancellationToken.whenCancelled.then((_) => null),
+    ]).timeout(const Duration(seconds: 10), onTimeout: () => null);
+    if (cancellationToken.isCancelled) {
+      throw const AcpAttachmentException(
+        AcpAttachmentFailure.cancelled,
+        'Attachment preparation was cancelled.',
+      );
+    }
+    final uploader = client == null ? null : forClient(client);
+    if (uploader == null) {
+      throw const AcpAttachmentException(
+        AcpAttachmentFailure.uploadUnavailable,
+        'Remote upload is unavailable.',
+      );
+    }
+    return uploader.upload(
+      originalName: originalName,
+      mimeType: mimeType,
+      stream: stream,
+      totalBytes: totalBytes,
+      maxBytes: maxBytes,
+      attachmentIndex: attachmentIndex,
+      attachmentCount: attachmentCount,
+      cancellationToken: cancellationToken,
+      onProgress: onProgress,
+    );
+  }
 }

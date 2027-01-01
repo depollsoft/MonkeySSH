@@ -20,12 +20,22 @@ const _defaultMimeType = 'application/octet-stream';
 /// Mutable cancellation signal shared with attachment preparation.
 final class AcpAttachmentCancellationToken {
   bool _isCancelled = false;
+  Completer<void>? _onCancel;
+
+  /// Ends a wait for a shared connection without cancelling the connection.
+  Future<void> get whenCancelled => _isCancelled
+      ? Future<void>.value()
+      : (_onCancel ??= Completer<void>()).future;
 
   /// Whether cancellation was requested.
   bool get isCancelled => _isCancelled;
 
   /// Requests cancellation.
-  void cancel() => _isCancelled = true;
+  void cancel() {
+    if (_isCancelled) return;
+    _isCancelled = true;
+    _onCancel?.complete();
+  }
 
   void _throwIfCancelled() {
     if (_isCancelled) {
