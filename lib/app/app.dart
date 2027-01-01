@@ -520,8 +520,8 @@ class _BackgroundLifecycleBridgeState
     if (probe) {
       try {
         await ref
-            .read(activeSessionsProvider.notifier)
-            .probeActiveSessionsOnResume();
+            .read(openHostsRestoreControllerProvider)
+            .probeOnReturn(() => mounted && generation == _lifecycleGeneration);
       } on Object {
         // Best effort: what is known to be lost still reconnects.
       }

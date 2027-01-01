@@ -70,7 +70,7 @@ class _LostHost {
   final connections = <_TrackedConnection>[];
 
   /// Whether to bring them back now. False while the app is away and until the
-  /// surviving connections have been checked.
+  /// host's surviving connections have been checked.
   bool ready = false;
 
   /// Whether the host is set to connect when the app opens. That holds even
@@ -291,6 +291,39 @@ class OpenHostsRestoreController {
         ..retry = null
         ..failures = 0;
     }
+  }
+
+  /// Check the surviving connections. A silent host can take seconds, so
+  /// bring each lost host back as soon as all its own projects are checked.
+  /// [settleAfterReturn] still handles later losses and an explicit reopen.
+  Future<void> probeOnReturn(bool Function() isCurrent) {
+    final sessions = _ref.read(activeSessionsProvider.notifier);
+    final checks = sessions.probeActiveSessionsOnResume();
+    if (_trackedHostOrder.length < 2 || _isReopening) return checks;
+
+    Future<void> restoreWhenChecked(int hostId) async {
+      await sessions.waitForResumeLivenessProbe(hostId: hostId);
+      if (!_lost.containsKey(hostId)) return;
+      // If the whole pass finishes together, let the usual sweep run
+      // first, in order of most recently opened hosts.
+      await Future<void>.delayed(Duration.zero);
+      if (_disposed ||
+          _isOffScreen ||
+          _isExplicitExit ||
+          !isCurrent() ||
+          !sessions.isAway) {
+        return;
+      }
+      final lost = _lost[hostId];
+      if (lost == null || lost.ready) return;
+      lost.ready = true;
+      _restoreLost(hostId);
+    }
+
+    for (final hostId in _trackedHostOrder) {
+      unawaited(restoreWhenChecked(hostId));
+    }
+    return checks;
   }
 
   /// Starts to bring back the connections that dropped while the app was away.
@@ -957,14 +990,19 @@ class OpenHostsRestoreController {
     _LostHost lost, {
     required SshConnectionPacer pacer,
   }) async {
-    lost.queued = false;
-    if (!_canRestore(hostId, lost)) return;
-
-    // Validate immediately before connecting so a host edited while queued
-    // behind slower workers is skipped before opening any socket. The token
-    // also carries expectedHostIdentity so SshService.connectToHost rechecks
-    // the exact row it loads.
-    final host = await _ref.read(hostRepositoryProvider).getById(hostId);
+    final Host? host;
+    try {
+      if (!_canRestore(hostId, lost)) return;
+      // Validate immediately before connecting so a host edited while queued
+      // behind slower workers is skipped before opening any socket. The token
+      // also carries expectedHostIdentity so SshService.connectToHost rechecks
+      // the exact row it loads.
+      host = await _ref.read(hostRepositoryProvider).getById(hostId);
+    } finally {
+      // The last probe can finish during this read. Keep our place in the
+      // queue until now so the final sweep cannot start another lookup.
+      lost.queued = false;
+    }
     if (!_canRestore(hostId, lost)) return;
     if (host == null || isAppReviewDemoHost(host)) {
       _forgetLost(hostId);
