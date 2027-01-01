@@ -354,10 +354,94 @@ final class KeyboardPanelRefresherTests: XCTestCase {
   private func makeRefresher(
     reloading succeeds: Bool = true, reloadWindow: TimeInterval = 10
   ) -> KeyboardPanelRefresher {
-    KeyboardPanelRefresher(delay: 0.02, reloadWindow: reloadWindow) { [weak self] in
+    KeyboardPanelRefresher(delay: 0.02, reloadWindow: reloadWindow) { [weak self] _ in
       self?.reloads += 1
       return succeeds
     }
+  }
+
+  private final class RecordingInput: UITextView, UITextInputDelegate {
+    var events: [String] = []
+
+    override func reloadInputViews() { events.append("reload") }
+    func selectionWillChange(_ textInput: UITextInput?) { events.append("will") }
+    func selectionDidChange(_ textInput: UITextInput?) { events.append("did") }
+    func textWillChange(_ textInput: UITextInput?) { events.append("text") }
+    func textDidChange(_ textInput: UITextInput?) { events.append("text") }
+    @available(iOS 18.4, *)
+    func conversationContext(_ context: UIConversationContext?, didChange textInput: UITextInput?) {
+    }
+  }
+
+  @available(iOS 27.0, *)
+  func testFirstFrameRefreshesOnNextMainQueueTurnAndDebouncesLaterChanges() async {
+    var refreshes: [Bool] = []
+    let refresher = KeyboardPanelRefresher(delay: 60) { refreshSelection in
+      refreshes.append(refreshSelection)
+      return true
+    }
+    func drainQueue() async {
+      await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+      }
+    }
+
+    post(UIResponder.keyboardDidShowNotification, frame: banded)
+    post(UIResponder.keyboardDidChangeFrameNotification, frame: banded)
+    XCTAssertTrue(refreshes.isEmpty)
+    await drainQueue()
+    XCTAssertEqual(refreshes, [true])
+
+    post(UIResponder.keyboardDidChangeFrameNotification, frame: short)
+    await drainQueue()
+    XCTAssertEqual(refreshes, [true])
+
+    post(UIResponder.keyboardDidHideNotification)
+    post(UIResponder.keyboardDidShowNotification, frame: short)
+    await drainQueue()
+    XCTAssertEqual(refreshes, [true, true])
+    withExtendedLifetime(refresher) {}
+  }
+
+  @available(iOS 27.0, *)
+  func testRefreshesSelectionBeforeReloadingTheClipboardStrip() async {
+    let input = RecordingInput()
+    input.inputDelegate = input
+    let refresher = KeyboardPanelRefresher(delay: 0.02) { refreshSelection in
+      KeyboardPanelRefresher.reload(input, refreshSelection: refreshSelection)
+    }
+
+    post(UIResponder.keyboardDidShowNotification, frame: banded)
+    await settle()
+    XCTAssertEqual(input.events, ["will", "did", "reload"])
+    XCTAssertTrue(input.text.isEmpty)
+
+    // The corrected frame and the keyboard's size adjustments shouldn't
+    // keep reporting selection changes while the user types.
+    post(UIResponder.keyboardDidChangeFrameNotification, frame: short)
+    await settle()
+    XCTAssertEqual(input.events, ["will", "did", "reload", "reload"])
+
+    // Typing can start before the first reload of the next presentation.
+    post(UIResponder.keyboardDidHideNotification)
+    input.text = "draft"
+    input.selectedRange = NSRange(location: 2, length: 0)
+    input.events = []
+    post(UIResponder.keyboardDidShowNotification, frame: banded)
+    await settle()
+    XCTAssertEqual(input.events, ["will", "did", "reload"])
+    XCTAssertEqual(input.text, "draft")
+    XCTAssertEqual(input.selectedRange, NSRange(location: 2, length: 0))
+    withExtendedLifetime(refresher) {}
+  }
+
+  func testSkipsSelectionRefreshForSecureInput() {
+    let input = RecordingInput()
+    input.isSecureTextEntry = true
+    input.inputDelegate = input
+    input.events = []
+    XCTAssertTrue(KeyboardPanelRefresher.reload(input, refreshSelection: true))
+    XCTAssertEqual(input.events, ["reload"])
   }
 
   func testReloadsOncePerSettledFrameAndNotForItsOwnNotifications() async {
