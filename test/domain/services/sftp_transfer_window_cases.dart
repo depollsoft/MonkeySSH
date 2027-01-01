@@ -453,42 +453,44 @@ void registerDomainServicesSftpTransferWindowTests() {
         });
       });
 
-      for (final (link, bytesPerSecond, stat) in [
-        ('a fast', 6 * _mib, 250),
-        ('a slow', 128 * _kib, 300),
+      // Probe once the file has passed its first MiB, while even the
+      // faster of the two transfers is still busy.
+      for (final (link, bytesPerSecond, work, probe, stat, limit) in [
+        ('a fast', 6 * _mib, 50, 4, 250, 1.05),
+        ('a slow', 128 * _kib, 50, 12, 300, 1.05),
+        ('a fast', 6 * _mib, 100, 8, 350, 1.05),
+        ('a fast', 6 * _mib, 500, 40, 1200, 1.15),
       ]) {
-        test('is enough on $link link for a server that needs 50 ms for each '
-            'request', () {
-          Duration time({required bool isTouched}) => fakeAsync((async) {
-            isUsed = isTouched;
-            final server = _Server(
-              async,
-              bytesPerSecond: bytesPerSecond,
-              downloadsLeaveRoom: () => isUsed,
-            )..worksFor = const Duration(milliseconds: 50);
-            Duration? latency;
-            if (isTouched) {
-              // The fast download can finish before the slow one has
-              // delivered its first MiB. Probe while each is still busy.
-              Timer(
-                Duration(seconds: bytesPerSecond >= _mib ? 4 : 12),
-                () async {
+        test(
+          'is enough on $link link for a server that needs $work ms for each '
+          'request',
+          () {
+            Duration time({required bool isTouched}) => fakeAsync((async) {
+              isUsed = isTouched;
+              final server = _Server(
+                async,
+                bytesPerSecond: bytesPerSecond,
+                downloadsLeaveRoom: () => isUsed,
+              )..worksFor = Duration(milliseconds: work);
+              Duration? latency;
+              if (isTouched) {
+                Timer(Duration(seconds: probe), () async {
                   final start = async.elapsed;
                   await server.client.stat('/home/demo');
                   latency = async.elapsed - start;
-                },
-              );
-            }
-            final elapsed = server.time(() => server.download('big'));
-            if (isTouched) {
-              expect(latency, isNotNull);
-              expect(latency, lessThan(Duration(milliseconds: stat)));
-            }
-            return elapsed;
-          });
-          final untouched = time(isTouched: false);
-          expect(time(isTouched: true), lessThan(untouched * 1.05));
-        });
+                });
+              }
+              final elapsed = server.time(() => server.download('big'));
+              if (isTouched) {
+                expect(latency, isNotNull);
+                expect(latency, lessThan(Duration(milliseconds: stat)));
+              }
+              return elapsed;
+            });
+            final untouched = time(isTouched: false);
+            expect(time(isTouched: true), lessThan(untouched * limit));
+          },
+        );
       }
 
       test('is as much as ever once nobody uses the app', () {
