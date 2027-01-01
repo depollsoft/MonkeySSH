@@ -317,6 +317,7 @@ class AcpComposerController extends ChangeNotifier {
 
   var _sendState = _SendState.idle;
   AcpAttachmentCancellationToken? _cancellation;
+  Completer<void>? _stopAttachment;
   AcpSessionKey? _preparingExpectedSessionKey;
   AcpComposerError? _error;
   var _turnGeneration = 0;
@@ -502,6 +503,7 @@ class AcpComposerController extends ChangeNotifier {
           shellCommandText.trim().isNotEmpty;
     }
     return hasContent &&
+        (_attachments.isEmpty || _stopAttachment == null) &&
         (isSessionReady ||
             (queuesUntilReady &&
                 (_attachments.isEmpty || _session!.initialization != null)));
@@ -1415,15 +1417,16 @@ class AcpComposerController extends ChangeNotifier {
 
     List<AcpContentBlock> content;
     try {
-      final prepared = draft.items.isEmpty
-          ? const <AcpContentBlock>[]
-          : await _preparationService.prepare(
+      final preparation = draft.items.isEmpty
+          ? null
+          : _preparationService.prepare(
               draft: draft,
               capabilities: promptCapabilities,
               uploader: _uploaderBuilder?.call(),
               cancellationToken: cancellation,
               onUploadProgress: (progress) {
-                if ((editingMessageId != null &&
+                if (cancellation.isCancelled ||
+                    (editingMessageId != null &&
                         _editingQueuedMessageId != editingMessageId) ||
                     abortedByTransition()) {
                   return;
@@ -1431,6 +1434,11 @@ class AcpComposerController extends ChangeNotifier {
                 _onUploadProgress(progress);
               },
             );
+      final prepared = preparation == null
+          ? const <AcpContentBlock>[]
+          : await (snapshotAttachments.isEmpty
+                ? preparation
+                : _waitForAttachment(preparation));
       content = preservedBlocks.isEmpty
           ? prepared
           : <AcpContentBlock>[...prepared, ...preservedBlocks];
@@ -2103,6 +2111,27 @@ class AcpComposerController extends ChangeNotifier {
     }
   }
 
+  // Stop releases the draft at once, even if the file reader or SFTP
+  // server has not answered. Wait for cleanup before preparing another
+  // attachment, but allow text messages meanwhile.
+  Future<List<AcpContentBlock>> _waitForAttachment(
+    Future<List<AcpContentBlock>> preparation,
+  ) {
+    final stop = _stopAttachment = Completer<void>();
+    return Future.any([
+      preparation.whenComplete(() {
+        _stopAttachment = null;
+        if (stop.isCompleted && !_disposed) notifyListeners();
+      }),
+      stop.future.then(
+        (_) => throw const AcpAttachmentException(
+          AcpAttachmentFailure.cancelled,
+          'Attachment preparation was cancelled.',
+        ),
+      ),
+    ]);
+  }
+
   /// Cancels the in-flight preparation or streaming turn.
   Future<void> cancel() async {
     if (_disposed) {
@@ -2110,8 +2139,12 @@ class AcpComposerController extends ChangeNotifier {
     }
     if (_sendState == _SendState.preparing) {
       _cancellation?.cancel();
+      if (_stopAttachment case final stop? when !stop.isCompleted) {
+        stop.complete();
+      }
       return;
     }
+    if (_stopAttachment != null && !canCancel) return;
     await _manager.cancelPrompt(sessionKey);
   }
 
