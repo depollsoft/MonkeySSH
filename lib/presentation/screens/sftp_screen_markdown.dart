@@ -106,26 +106,35 @@ extension _SftpScreenMarkdown on _SftpScreenState {
     String? fragment,
     bool fromLink = false,
   }) async {
-    if (_sftp == null) {
-      return;
-    }
+    final sftp = _sftp;
+    if (sftp == null) return;
+    final tap = _entryTap;
+    final request = _directoryRequest;
+    // A late fallback to the editor would cancel the newer file's read.
+    bool current() =>
+        mounted &&
+        tap == _entryTap &&
+        request == _directoryRequest &&
+        identical(sftp, _sftp);
+
     final folder = directory ?? _currentPath;
     final remotePath = joinRemotePath(folder, file.filename);
     final String text;
     try {
       text = await _readMarkdownText(remotePath, knownSize: file.attr.size);
     } on _MarkdownTooLarge {
-      if (mounted) {
+      if (current()) {
         await _editTextFile(file, directory: folder);
       }
       return;
     } on RemoteMarkdownReadException catch (error) {
-      _showMessage(error.message);
+      if (current()) _showMessage(error.message);
       return;
     } on Object catch (error) {
       if (error is! Exception && !isExpectedSshOperationError(error)) {
         rethrow;
       }
+      if (!current()) return;
       _showSftpFailureSnackBar(
         message:
             'Could not open "${file.filename}". Check the connection and '
@@ -135,9 +144,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       );
       return;
     }
-    if (!mounted) {
-      return;
-    }
+    if (!current()) return;
     _markdownSessionCount++;
     var view = _MarkdownView();
     await _showDocument(

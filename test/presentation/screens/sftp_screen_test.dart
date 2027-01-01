@@ -900,6 +900,35 @@ void main() {
       expect(editors, findsOneWidget);
     });
 
+    testWidgets('a late Markdown fallback cannot cancel a newer editor', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(tester);
+      final markdown = Completer<Uint8List>();
+      final notes = Completer<Uint8List>();
+      final readme = slowFile(markdown);
+      final file = slowFile(notes);
+      when(() => host.sftp.open('/home/demo/README.md'))
+          .thenAnswer((_) async => readme);
+      when(() => host.sftp.open(path)).thenAnswer((_) async => file);
+
+      await tester.tap(find.text('README.md'));
+      await tester.pump();
+      await tester.tap(find.text('notes.txt'));
+      await tester.pump();
+      // The README grew beyond the viewer limit since the directory listing.
+      markdown.complete(utf8.encode('x' * (1024 * 1024 + 1)));
+      await tester.pump();
+      verifyNever(file.close);
+      notes.complete(utf8.encode('new'));
+      await tester.pumpAndSettle();
+      verify(() => host.sftp.open('/home/demo/README.md')).called(1);
+      expect(
+        tester.widget<RemoteTextEditorScreen>(editors).fileName,
+        'notes.txt',
+      );
+    });
+
     testWidgets('a late read cannot cover a different editor', (tester) async {
       final host = await _pumpMarkdownBrowser(tester, extraFiles: 1);
       final bytes = Completer<Uint8List>();
