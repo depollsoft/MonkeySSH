@@ -6,7 +6,7 @@ import 'dart:typed_data';
 import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/sftp/sftp_packet.dart'
-    show SftpFStatPacket, SftpLStatPacket;
+    show SftpClosePacket, SftpFStatPacket, SftpLStatPacket, SftpReadPacket;
 import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/rendering.dart';
@@ -694,6 +694,7 @@ Future<SlowSftpServer> _pumpSlowMarkdownBrowser(
   WidgetTester tester,
   InMemorySftpClient host, {
   bool edit = false,
+  void Function(SlowSftpServer server)? afterListing,
 }) async {
   final server = SlowSftpServer(
     DistantSftpClient(host),
@@ -713,6 +714,7 @@ Future<SlowSftpServer> _pumpSlowMarkdownBrowser(
     ),
   );
   await _settleSlowly(tester);
+  afterListing?.call(server);
   if (edit) {
     await tester.tap(findTooltip('More actions for README.md'));
     await _settleSlowly(tester);
@@ -5232,6 +5234,80 @@ void main() {
       await tester.pump(const Duration(seconds: 30));
       await tester.pump();
       expect(host.opened, contains(shot));
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a listed small image takes two reads including EOF', (
+      tester,
+    ) async {
+      final host = InMemorySftpClient()
+        ..writeFile('/home/demo/shot.png', _picture(5))
+        ..writeFile('/home/demo/README.md', utf8.encode('![screen](shot.png)'));
+      var closedReadme = false;
+      var reads = 0;
+      await _pumpSlowMarkdownBrowser(
+        tester,
+        host,
+        afterListing: (server) {
+          server.forgets = (type) {
+            if (type == SftpClosePacket.packetType) closedReadme = true;
+            if (closedReadme && type == SftpReadPacket.packetType) reads++;
+            return false;
+          };
+        },
+      );
+      expect(find.byType(Image), findsOneWidget);
+      expect(reads, 2);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    for (final size in [1, 67]) {
+      testWidgets('a listed 5 KiB image changed to $size KiB before opening', (
+        tester,
+      ) async {
+        const file = '/home/demo/shot.png';
+        final host = InMemorySftpClient()
+          ..writeFile(file, _picture(5))
+          ..writeFile(
+            '/home/demo/README.md',
+            utf8.encode('![screen](shot.png)'),
+          );
+        final current = _picture(size);
+        await _pumpSlowMarkdownBrowser(
+          tester,
+          host,
+          afterListing: (_) {
+            host.writeFile(file, current);
+          },
+        );
+        await _settleSlowly(tester);
+        final image = tester.widget<Image>(find.byType(Image)).image;
+        final provider = image is ResizeImage ? image.imageProvider : image;
+        expect((provider as MemoryImage).bytes, orderedEquals(current));
+        await _tearDownMarkdownBrowser(tester);
+      });
+    }
+
+    testWidgets('a listed image that grew past 10 MiB is rejected', (
+      tester,
+    ) async {
+      const file = '/home/demo/shot.png';
+      final host = InMemorySftpClient()
+        ..writeFile(file, _picture(5))
+        ..writeFile('/home/demo/README.md', utf8.encode('![screen](shot.png)'));
+      final oversized = Uint8List(10 * 1024 * 1024 + 1)
+        ..setAll(0, _decodablePngBytes);
+      await _pumpSlowMarkdownBrowser(
+        tester,
+        host,
+        afterListing: (_) {
+          host.writeFile(file, oversized);
+        },
+      );
+      await tester.pump(const Duration(seconds: 170));
+      await tester.pump();
+      expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+      expect(find.byType(Image), findsNothing);
       await _tearDownMarkdownBrowser(tester);
     });
 

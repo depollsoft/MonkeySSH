@@ -334,6 +334,16 @@ extension _SftpScreenMarkdown on _SftpScreenState {
     }
   });
 
+  int? _listedMarkdownImageSize(String remotePath) {
+    if (parentSftpPath(remotePath) != _currentPath) return null;
+    final name = path.posix.basename(remotePath);
+    // A hint is not worth scanning a large directory for each image.
+    for (final file in _files.take(512)) {
+      if (file.filename == name && file.attr.isFile) return file.attr.size;
+    }
+    return null;
+  }
+
   Future<Uint8List?> _readMarkdownRemoteImage(
     MarkdownRemoteImageSource source,
     bool Function() wanted,
@@ -350,10 +360,28 @@ extension _SftpScreenMarkdown on _SftpScreenState {
         try {
           if (!wanted()) return null;
           final bytes = BytesBuilder(copy: false);
-          // What was asked for still arrives once nobody wants the image any
-          // more, so ask for less ahead than a file normally does.
+          // Keep at most 16 requests in flight. Replies still arrive after
+          // the reader leaves. Avoid filling the queue with reads past EOF
+          // when we already have the image's size from the directory.
+          final size = _listedMarkdownImageSize(remotePath);
+          if (size != null && size > 0 && size <= maxSftpPreviewBytes) {
+            // Check one byte beyond the listing. For a small image that
+            // request travels alongside the one for its contents.
+            await for (final chunk in file.read(
+              length: size + 1,
+              chunkSize: size.clamp(1, 64 * 1024),
+              maxPendingRequests: 16,
+            )) {
+              if (!wanted()) return null;
+              bytes.add(chunk);
+            }
+            if (bytes.length <= size) return bytes.takeBytes();
+            if (bytes.length > maxSftpPreviewBytes) return null;
+          }
+          // The file grew or we had no size. Keep the extra byte, if any.
           await for (final chunk in file.read(
-            length: maxSftpPreviewBytes + 1,
+            offset: bytes.length,
+            length: maxSftpPreviewBytes + 1 - bytes.length,
             maxPendingRequests: 16,
           )) {
             if (!wanted()) return null;
