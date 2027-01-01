@@ -750,6 +750,8 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
         bool powershell = false,
         String key = _ed25519,
         String? configuredFile,
+        bool domainAccount = false,
+        bool queryFails = false,
       }) async {
         var script =
             decodeEncodedPowerShell(
@@ -758,10 +760,11 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
               RegExp(r'  \$admin = .*'),
               admin ? r'  $admin = $true' : r'  $admin = $false',
             );
-        // Stub only the registry and native executable. Exercise parsing of
+        // Stub the registry and native executable. Exercise parsing of
         // the service arguments, token identity and sshd -T response.
         const config = r'C:\SSH settings\sshd_config';
         final serviceArgs = configuredFile == null ? '' : ' -f "$config"';
+        final user = domainAccount ? r'example\operator' : 'operator';
         final fixture =
             '''
 \$env:SSH_CONNECTION = '127.0.0.1 12345 127.0.0.1 22'
@@ -770,8 +773,9 @@ function Get-ItemPropertyValue {
   return '"' + [Environment]::SystemDirectory + '\\OpenSSH\\sshd.exe"$serviceArgs'
 }
 function Test-Sshd {
-  if (\$args[1] -ne '-f' -or \$args[2] -ne '$config' -or \$args[4] -notlike 'user=operator,*') { throw 'wrong probe' }
-  \$global:LASTEXITCODE = 0
+  if (\$args.Count -eq 3) { throw 'default configuration unavailable' }
+  if (\$args[1] -ne '-f' -or \$args[2] -ne '$config' -or \$args[4] -cnotlike 'user=$user,*') { exit 2 }
+  \$global:LASTEXITCODE = ${queryFails ? 1 : 0}
   'authorizedkeysfile ${configuredFile ?? ''}'
 }
 ''';
@@ -780,7 +784,7 @@ function Test-Sshd {
             .replaceFirst(r'& $sshd -T', 'Test-Sshd -T')
             .replaceFirst(
               r'keyScope $admin $identity.Name',
-              r"keyScope $admin ([Environment]::MachineName + '\Operator')",
+              domainAccount ? r"keyScope $admin 'EXAMPLE\Operator'" : r"keyScope $admin ([Environment]::MachineName + '\Operator')",
             );
         final path = powerShellSingleQuote(root.path);
         final command = buildCompactWindowsPowerShellCommand(
@@ -863,6 +867,27 @@ function Test-Sshd {
             AuthorizedKeyInstallOutcome.added,
           );
           expect(personal.readAsStringSync(), '$_ed25519 Phone-key\r\n');
+          expect(shared.existsSync(), isFalse);
+        },
+        tags: ['windows-ci'],
+      );
+
+      test(
+        'keeps the domain in Match and fails closed if -f cannot be read',
+        () async {
+          expect(
+            await run(
+              domainAccount: true,
+              configuredFile:
+                  '__PROGRAMDATA__/ssh/administrators_authorized_keys',
+            ),
+            AuthorizedKeyInstallOutcome.confirmAdministrators,
+          );
+          expect(
+            await run(configuredFile: '.ssh/authorized_keys', queryFails: true),
+            AuthorizedKeyInstallOutcome.customFile,
+          );
+          expect(personal.existsSync(), isFalse);
           expect(shared.existsSync(), isFalse);
         },
         tags: ['windows-ci'],
