@@ -67,6 +67,77 @@ func vtScrollbackTexts(s *terminalScreen) []string {
 	return out
 }
 
+// A width change can leave a short line in the ring, join the two
+// rows below it and then split them differently on a second resize.
+func TestVTScreenReflowKeepsShortScrollbackRows(t *testing.T) {
+	t.Parallel()
+	s := newTerminalScreen(8, 2)
+	s.Write([]byte("\x1b[32mOK\x1b[0m\r\nABCDEFGHIJK\r\ngo\r\n$ "))
+	for _, step := range []struct {
+		width int
+		want  []string
+	}{
+		{12, []string{"OK", "ABCDEFGHIJK"}},
+		{6, []string{"OK", "ABCDEF", "GHIJK"}},
+	} {
+		s.Resize(step.width, 2)
+		if got := vtScrollbackTexts(s); !slices.Equal(got, step.want) {
+			t.Fatalf("width %d: scrollback = %q, want %q", step.width, got, step.want)
+		}
+		vtRoundTrip(t, s)
+	}
+}
+
+// Joining the two rows of digits brings the unchanged row back on screen.
+func TestVTScreenReflowRestoresShortRowAboveWrappedText(t *testing.T) {
+	t.Parallel()
+	output := []byte("\x1b[31mA\x1b[0m\r\n12345678\r\n$ ")
+	s := newTerminalScreen(4, 3)
+	s.Write(output)
+	s.Resize(8, 3)
+	want := newTerminalScreen(8, 3)
+	want.Write(output)
+	if !slices.Equal(s.RenderFrame(), want.RenderFrame()) {
+		t.Fatalf("widened frame = %q, want %q", s.RenderFrame(), want.RenderFrame())
+	}
+}
+
+// Widening hundreds of independent rows needs a few slabs for the
+// retained text. Decoding and widening a cell grid for each one adds at
+// least one allocation per row.
+func TestVTScreenReflowAvoidsPerRowAllocations(t *testing.T) {
+	const rows = 500
+	s := newTerminalScreen(20, 3)
+	s.Write([]byte(strings.Repeat("\x1b[32mOK\x1b[0m\r\n", rows+2)))
+	if got := s.scrollback.len(); got != rows {
+		t.Fatalf("before resizing: %d saved rows, want %d", got, rows)
+	}
+	allocs := testing.AllocsPerRun(3, func() {
+		s.Resize(21, 3)
+		s.Resize(20, 3)
+	})
+	if allocs >= rows {
+		t.Fatalf("two resizes allocated %.0f objects for %d unchanged rows", allocs, rows)
+	}
+}
+
+func TestVTScreenReflowClipsStoredCellsAndMarksAtOldWidth(t *testing.T) {
+	t.Parallel()
+	s := newTerminalScreen(4, 2)
+	s.scrollback.push(vtScrollbackLine{text: []byte("abcde")})
+	s.scrollback.push(vtScrollbackLine{
+		text: []byte("ab"),
+		sem:  []uint8{vtSemPrompt, vtSemInput, vtSemOutput, vtSemOutput, vtSemInput},
+	})
+	s.Resize(8, 2)
+	if got := vtScrollbackTexts(s); !slices.Equal(got, []string{"abcd", "ab"}) {
+		t.Fatalf("restored text past the old edge: %q", got)
+	}
+	if got := s.scrollback.at(1).sem; !slices.Equal(got, []uint8{vtSemPrompt, vtSemInput}) {
+		t.Fatalf("restored cell marks past the old edge: %v", got)
+	}
+}
+
 func TestVTScreenReflowKeepsLogicalLines(t *testing.T) {
 	t.Parallel()
 	s := newTerminalScreen(10, 3)

@@ -3,6 +3,8 @@ package main
 // vtLine is a main-screen line while it is reflowed: its cells, whether it
 // continues the line above it, and the anchors on it.
 type vtLine struct {
+	// A complete unchanged scrollback row stays encoded in place of cells.
+	stored  *vtScrollbackLine
 	cells   []vtCell
 	wrapped bool
 	anchors []vtReflowAnchor
@@ -47,6 +49,10 @@ func vtStartsPrompt(mark uint8) bool {
 func vtReflow(lines []vtLine, oldWidth, newWidth int) []vtLine {
 	out := make([]vtLine, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
+		if lines[i].stored != nil {
+			out = append(out, lines[i])
+			continue
+		}
 		r := vtLineReflow{oldWidth: oldWidth, newWidth: newWidth}
 		first := lines[i].prompt
 		marked := first != vtPromptNone
@@ -86,6 +92,9 @@ func vtReflow(lines []vtLine, oldWidth, newWidth int) []vtLine {
 		out = append(out, reflowed...)
 	}
 	for i := range out {
+		if out[i].stored != nil {
+			continue
+		}
 		out[i].cells = resizeVTRow(out[i].cells, newWidth)
 		vtClampAnchors(out[i].anchors, newWidth)
 	}
