@@ -264,8 +264,11 @@ class _TransferWindow {
       // the link moves a whole request in that time and within the reserve,
       // splitting could lower the rate and make the next piece smaller still.
       final trip = _roundTrip;
-      final split = isPiece && (trip == null || transfer.bytes >
-          _bestRate * min(trip.inMicroseconds, _reserve.inMicroseconds));
+      final split = isPiece &&
+          (trip == null ||
+              transfer.bytes >
+                  _bestRate *
+                      min(trip.inMicroseconds, _reserve.inMicroseconds));
       // Equal parts, because a small rest can take as long as a whole piece.
       final parts = split ? (transfer.bytes / _piece).round() : 1;
       final bytes = transfer.bytes ~/ max(1, parts);
