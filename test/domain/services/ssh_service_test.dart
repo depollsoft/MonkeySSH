@@ -9034,6 +9034,118 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
     }
 
+    group('remote tunnel shutdown', () {
+      late MockSshClient client;
+      late _CapturingSshService service;
+      late int hostId;
+      late Completer<bool> reply;
+      late SSHRemoteForward remote;
+      var closed = false;
+
+      Future<SshSession> open(String? project) async {
+        final result = await service.connectToHost(
+          hostId,
+          cancellationToken: SshConnectionCancellationToken(
+            projectName: project,
+          ),
+        );
+        return service.getSession(result.connectionId!)!;
+      }
+
+      Future<void> forward(SshSession session) async {
+        expect(
+          await session.startRemoteForward(
+            portForwardId: 5,
+            remoteHost: '127.0.0.1',
+            remotePort: 8022,
+            localHost: '127.0.0.1',
+            localPort: 3000,
+          ),
+          isTrue,
+        );
+      }
+
+      setUp(() {
+        final host = _automaticForwardHost(enabled: false).copyWith(
+          projectDirectories: Value(
+            encodeHostProjects([
+              for (final name in ['app', 'api'])
+                HostProject(name: name, directory: '/$name'),
+            ]),
+          ),
+        );
+        hostId = host.id;
+        final repository = MockHostRepository();
+        when(() => repository.getById(hostId)).thenAnswer((_) async => host);
+        when(() => repository.updateLastConnected(hostId))
+            .thenAnswer((_) async => true);
+
+        closed = false;
+        client = MockSshClient();
+        when(() => client.isClosed).thenAnswer((_) => closed);
+        when(client.close).thenAnswer((_) async {
+          closed = true;
+        });
+        service = _CapturingSshService(
+          hostRepository: repository,
+          keyRepository: null,
+        )..result = SshConnectionResult(success: true, client: client);
+        addTearDown(service.disconnectAll);
+        remote = SSHRemoteForward(client, '127.0.0.1', 8022, null);
+        when(() => client.forwardRemote(host: remote.host, port: remote.port))
+            .thenAnswer((_) async => remote);
+        reply = Completer<bool>();
+        when(() => client.cancelForwardRemote(remote))
+            .thenAnswer((_) => reply.future);
+      });
+
+      for (final project in [null, 'app']) {
+        test(
+          'closing the ${project == null ? 'dedicated transport' : 'last project'} '
+          'sends cancellation without waiting for a reply',
+          () async {
+            final session = await open(project);
+            await forward(session);
+            final pending = service.disconnect(session.connectionId);
+            await Future<void>.delayed(Duration.zero);
+            final closedBeforeReply = closed;
+            if (project == null) {
+              reply.complete(false);
+            } else {
+              reply.completeError(SSHStateError('client closed'));
+            }
+            await pending;
+            verify(() => client.cancelForwardRemote(remote)).called(1);
+            expect(closedBeforeReply, isTrue);
+            expect(session.activeTunnels, isEmpty);
+          },
+        );
+      }
+
+      test(
+        'a sibling project keeps the transport and waits for cancellation',
+        () async {
+          final session = await open('app');
+          final sibling = await open('api');
+          await forward(session);
+          var disconnected = false;
+          final pending = service.disconnect(session.connectionId).then((_) {
+            disconnected = true;
+          });
+          await Future<void>.delayed(Duration.zero);
+          final disconnectedBeforeReply = disconnected;
+          reply.complete(true);
+          await pending;
+          verify(() => client.cancelForwardRemote(remote)).called(1);
+          expect(disconnectedBeforeReply, isFalse);
+          expect(service.getSession(sibling.connectionId), same(sibling));
+          expect(closed, isFalse);
+          await service.disconnect(sibling.connectionId);
+          expect(closed, isTrue);
+        },
+      );
+    });
+
     test(
       'sibling projects share exec capacity until the transport closes',
       () async {
