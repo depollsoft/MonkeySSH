@@ -355,7 +355,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
   AcpImageContent get _image => _arrived ?? widget.image;
 
-  /// The decode size of the image being loaded, when it loaded before, so the
+  /// The decode size from an earlier load or a late-picture mark, so the
   /// loading placeholder takes the size the image will have.
   (int, int)? _expectedSize;
 
@@ -464,12 +464,6 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       _set(_ImageState.error);
       return _tryFallback(generation);
     }
-    _expectedSize = switch ((picture.width, picture.height)) {
-      (final width?, final height?)
-          when width * height <= kAcpMaxDecodableSourcePixels =>
-        _targetDimensions(width, height, widget.image),
-      _ => null,
-    };
     _set(_ImageState.loading);
     // The chat hears in a moment that it is on screen, and says then whether it
     // can get it.
@@ -511,14 +505,23 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       _set(_ImageState.error);
       return;
     }
+    // Keep the mark's dimensions while the arriving data URI decodes, too.
+    final remembered = _acpInlineImageSizes.read(image);
+    final size =
+        remembered ??
+        switch ((late?.width, late?.height)) {
+          (final width?, final height?)
+              when width * height <= kAcpMaxDecodableSourcePixels =>
+            (width, height),
+          _ => null,
+        };
+    _expectedSize = size == null
+        ? null
+        : _targetDimensions(size.$1, size.$2, image);
     if (late != null && _arrived == null) {
       return _awaitLatePicture(late, generation);
     }
 
-    final remembered = _acpInlineImageSizes.read(image);
-    _expectedSize = remembered == null
-        ? null
-        : _targetDimensions(remembered.$1, remembered.$2, image);
     final bytes = image.sourceKind == AcpImageSourceKind.bytes
         ? image.bytes
         : null;

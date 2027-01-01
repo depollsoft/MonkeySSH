@@ -103,7 +103,16 @@ void main() {
 
   testWidgets('a picture takes its place before it comes', (tester) async {
     final picture = _picture();
-    await tester.pumpWidget(wrap(AcpInlineImage(image: image(picture))));
+    final content = image(picture);
+    Widget row({bool arriving = false}) => wrap(
+      Builder(
+        builder: (context) {
+          if (arriving && picture.isMissing) picture.complete(_data);
+          return AcpInlineImage(image: content);
+        },
+      ),
+    );
+    await tester.pumpWidget(row());
     await tester.pump();
     // Nobody can ask the host for it: no wait without an end.
     expect(missing, findsOneWidget);
@@ -121,7 +130,10 @@ void main() {
     await tester.pump();
     expect(missing, findsOneWidget);
 
-    picture.complete(_data);
+    // Deliver during the rebuild so the frame precedes the async decode.
+    await tester.pumpWidget(row(arriving: true));
+    expect(find.byType(Image), findsNothing);
+    expect(tester.getSize(inline), size);
     await settle(tester);
     expect(find.byType(Image), findsOneWidget);
     expect(missing, findsNothing);
