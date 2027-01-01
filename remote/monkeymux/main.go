@@ -1552,6 +1552,10 @@ type controlClient struct {
 	finishOnce sync.Once
 	finished   chan struct{}
 
+	// A peer can close its input and keep reading replies. Add is guarded
+	// by the server lock and !s.closed, like muxServer.closingTerminals.
+	closingTerminals sync.WaitGroup
+
 	commandsMu   sync.Mutex
 	commands     map[string]context.CancelFunc
 	closed       bool
@@ -10054,6 +10058,7 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 			close(windowOps)
 			worker.Wait()
 		}
+		client.closingTerminals.Wait()
 		client.closeOutput()
 	}()
 
@@ -10428,16 +10433,22 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if terminal {
 			s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		}
-		// The app sends the next window selection on this same connection.
-		// Once the terminal is gone, let it proceed while the old job exits.
-		background := request.Type == "close_window" && request.ClientID != "" &&
-			!request.Orchestrator && !request.KeepRecovery
-		shouldShutdown, err := s.closeWindowAndHangup(id, request.KeepRecovery, nil, background)
+		// A new selection on this connection need not wait for a closed
+		// job, but the close reply can trigger removal of its worktree.
+		reply := terminalCloseReply{client: client, id: request.ID}
+		var afterExit *terminalCloseReply
+		if request.Type == "close_window" && request.ClientID != "" &&
+			!request.Orchestrator && !request.KeepRecovery {
+			afterExit = &reply
+		}
+		shouldShutdown, err := s.closeWindowAndHangup(id, request.KeepRecovery, nil, afterExit)
 		if err != nil {
 			client.sendError(request, err)
 			return
 		}
-		client.send(controlResponse{ID: request.ID, Type: "window_closed", Status: "ok"})
+		if !reply.pending {
+			reply.send()
+		}
 		if shouldShutdown {
 			go s.closeIfIdle()
 		}
@@ -12131,10 +12142,20 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 }
 
 func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *taskExpiry) (bool, error) {
-	return s.closeWindowAndHangup(windowID, handoff, expiry, false)
+	return s.closeWindowAndHangup(windowID, handoff, expiry, nil)
 }
 
-func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *taskExpiry, background bool) (bool, error) {
+type terminalCloseReply struct {
+	client  *controlClient
+	id      string
+	pending bool
+}
+
+func (r *terminalCloseReply) send() {
+	r.client.send(controlResponse{ID: r.id, Type: "window_closed", Status: "ok"})
+}
+
+func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *taskExpiry, afterExit *terminalCloseReply) (bool, error) {
 	var replay []byte
 	var imageFollowUp []byte
 	var activeChanged bool
@@ -12314,9 +12335,10 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 	stateRevision := s.stateRevisionLocked()
 	snapshots = s.snapshotsLocked()
 	shouldShutdown = openCount <= 1 || len(snapshots) == 0
-	waitInBackground := background && foregroundGroups != nil && nativeAcpBridgeID == "" &&
-		!shouldShutdown && !s.closed
-	if waitInBackground {
+	if afterExit != nil && foregroundGroups != nil && nativeAcpBridgeID == "" &&
+		!shouldShutdown && !s.closed {
+		afterExit.pending = true
+		afterExit.client.closingTerminals.Add(1)
 		s.closingTerminals.Add(1)
 	}
 	s.mu.Unlock()
@@ -12372,12 +12394,12 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 	if windowPty != nil {
 		_ = window.closePty(windowPty)
 	}
-	if waitInBackground {
-		// Hangup and PTY close are synchronous. Only the grace period and
-		// escalation outlive the reply, even if the phone disconnects.
+	if afterExit != nil && afterExit.pending {
 		go func() {
 			defer s.closingTerminals.Done()
+			defer afterExit.client.closingTerminals.Done()
 			killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
+			afterExit.send()
 		}()
 	} else if foregroundGroups != nil {
 		killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
@@ -21146,11 +21168,14 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 				client.close()
 			}
 		}
+		var teardowns sync.WaitGroup
 		for _, control := range controls {
-			control.closeOutput()
+			teardowns.Go(func() {
+				control.closingTerminals.Wait()
+				control.closeOutput()
+			})
 		}
 		shutdownDeadline := time.Now().Add(windowWatcherShutdownTimeout)
-		var teardowns sync.WaitGroup
 		var otherWindows []*muxWindow
 		for _, window := range windows {
 			if shutdown := gracefulShutdowns[window]; shutdown != nil {

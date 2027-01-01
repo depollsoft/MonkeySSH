@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"net"
 	"os"
@@ -116,12 +117,10 @@ while :; do sleep 0.01; done`},
 	registerTestAttachClient(t, s, &recordingConn{}, "phone", 80, 24)
 	server, phone := net.Pipe()
 	defer phone.Close()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		s.handleControl(server, bufio.NewReader(server))
-	}()
-	enc, dec := json.NewEncoder(phone), json.NewDecoder(phone)
+	// EOF immediately after the requests simulates a half-closed peer:
+	// the phone can still read both replies.
+	var commands bytes.Buffer
+	enc, dec := json.NewEncoder(&commands), json.NewDecoder(phone)
 	for _, message := range []controlMessage{
 		{ID: "close", Type: "close_window", ClientID: "phone", WindowID: child.id},
 		{ID: "switch", Type: "select_window", ClientID: "phone", WindowID: target.id},
@@ -130,18 +129,25 @@ while :; do sleep 0.01; done`},
 			t.Fatal(err)
 		}
 	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handleControl(server, bufio.NewReader(&commands))
+	}()
 	if got := readControlResponseByID(t, dec, phone, "switch", 3*time.Second); got.Type != "window_selected" {
 		t.Fatalf("select: %+v", got)
 	}
-	_ = phone.Close()
-	<-done
 	if err := os.WriteFile(filepath.Join(dir, "selected"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	s.close()
-	if _, err := os.Stat(filepath.Join(dir, "finished")); err != nil {
-		t.Fatal("child was killed before it could finish cleanup")
+	if got := readControlResponseByID(t, dec, phone, "close", 3*time.Second); got.Type != "window_closed" {
+		t.Fatalf("close: %+v", got)
 	}
+	if _, err := os.Stat(filepath.Join(dir, "finished")); err != nil {
+		t.Fatal("close reply arrived before the child finished cleanup")
+	}
+	<-done
+	s.close()
 	if processIDAlive(pid) {
 		t.Fatal("closed child survived shutdown")
 	}
