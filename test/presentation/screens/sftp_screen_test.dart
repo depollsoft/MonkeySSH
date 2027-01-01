@@ -1672,6 +1672,30 @@ void main() {
         expect(find.text(picture, skipOffstage: false), findsNothing);
       });
 
+      testWidgets('a late image cannot cover a text file opened next', (
+        tester,
+      ) async {
+        final host = await _pumpMarkdownBrowser(tester);
+        host.directory('/home/demo', [
+          _fileEntry('picture.png'),
+          _fileEntry('notes.txt'),
+        ]);
+        await tester.tap(findTooltip('Refresh'));
+        await tester.pumpAndSettle();
+        final bytes = Completer<Uint8List>();
+        final file = image(bytes.future);
+        when(() => host.sftp.open(picture)).thenAnswer((_) async => file);
+        await tester.tap(find.text('picture.png'));
+        await tester.pump();
+        await tester.tap(find.text('notes.txt'));
+        await tester.pumpAndSettle();
+        bytes.complete(_onePixelPngBytes);
+        await tester.pumpAndSettle();
+        expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+        expect(find.text(picture), findsNothing);
+        await _tearDownMarkdownBrowser(tester);
+      });
+
       testWidgets('Back stops a read before the route finishes closing', (
         tester,
       ) async {

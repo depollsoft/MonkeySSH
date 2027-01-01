@@ -2408,10 +2408,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     final targetDirectory = directory ?? _currentPath;
-    switch (resolveSftpFileTapIntent(
+    final intent = resolveSftpFileTapIntent(
       isDirectory: file.attr.isDirectory,
       filename: file.filename,
-    )) {
+    );
+    if (intent != SftpFileTapIntent.preview) _cancelImagePreview();
+    switch (intent) {
       case SftpFileTapIntent.navigate:
         unawaited(_navigateTo(joinRemotePath(targetDirectory, file.filename)));
       case SftpFileTapIntent.preview:
