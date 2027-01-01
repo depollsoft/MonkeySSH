@@ -5094,8 +5094,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return true;
       }
 
-      // Start port forwards
-      await _startPortForwards(session);
+      // A MonkeyMux attach already ran as the shell command. Selecting
+      // its requested terminal window can overlap tunnel setup. Keep the
+      // original order for commands and presets that might need a tunnel.
+      var detectingWindow = false;
+      await _startPortForwards(
+        session,
+        onStarting: () {
+          if (startupCommand != null &&
+              _pendingInitialTmuxWindowTarget != null &&
+              _pendingInitialNativeAcpSessionKey == null &&
+              _pendingInitialNativeAcpBridgeId == null &&
+              _pendingPresetAgentWindow == null &&
+              _suppressRemoteMuxDetectionConnectionId != session.connectionId &&
+              stillOwnsSession()) {
+            detectingWindow = true;
+            unawaited(_detectTmux(session));
+          }
+        },
+      );
       if (!stillOwnsSession()) {
         _completePendingOrchestratorAttach(connectionId: session.connectionId);
         return false;
@@ -5120,7 +5137,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _suppressRemoteMuxDetectionConnectionId = null;
         _completePendingOrchestratorAttach(connectionId: session.connectionId);
         _activateWindowlessInitialNativeTargetIfNeeded(session);
-      } else {
+      } else if (!detectingWindow) {
         final hasExpectedMuxSession =
             _preferredTmuxSessionName(_host) != null ||
             session.remoteMuxSessionName != null;
@@ -6670,6 +6687,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<void> _startPortForwards(
     SshSession session, {
     bool confirmed = false,
+    VoidCallback? onStarting,
   }) async {
     final portForwardRepo = ref.read(portForwardRepositoryProvider);
     final forwards = await portForwardRepo.getByHostId(widget.hostId);
@@ -6680,6 +6698,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // A link never opens tunnels on its own; _offerLinkPortForwards asks.
     if (_holdsLinkPortForwards(session.connectionId) && !confirmed) return;
 
+    onStarting?.call();
     var startedCount = 0;
     final failedNames = <String>[];
     for (final forward in autoStartForwards) {

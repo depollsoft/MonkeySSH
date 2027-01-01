@@ -8410,6 +8410,172 @@ void registerTerminalScreenTests({
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
+      group('auto-start tunnel', () {
+        late _MockPortForwardRepository forwards;
+        late Completer<SSHRemoteForward?> reply;
+        void holdForwardReply() {
+          session = SshSession(
+            connectionId: session.connectionId,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
+          final forward = PortForward(
+            id: 41,
+            hostId: host.id,
+            name: 'db',
+            localHost: '127.0.0.1',
+            localPort: 5432,
+            remoteHost: '127.0.0.1',
+            remotePort: 5432,
+            forwardType: 'remote',
+            autoStart: true,
+            createdAt: DateTime(2026),
+          );
+          forwards = _MockPortForwardRepository();
+          when(() => forwards.getByHostId(host.id))
+              .thenAnswer((_) async => [forward]);
+          when(() => forwards.getById(41)).thenAnswer((_) async => forward);
+          reply = Completer<SSHRemoteForward?>();
+          when(() => sshClient.forwardRemote(host: '127.0.0.1', port: 5432))
+              .thenAnswer((_) => reply.future);
+        }
+
+        testWidgets('a saved shell command waits for the reply', (
+          tester,
+        ) async {
+          holdForwardReply();
+          host = _buildHost(id: host.id, autoConnectCommand: 'echo ready');
+          await pumpScreen(
+            tester,
+            resolveConnection: true,
+            overrides: [
+              portForwardRepositoryProvider.overrideWithValue(forwards),
+            ],
+          );
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(session.isPortForwardStarting(41), isTrue);
+          expect(
+            shellWrites.map(utf8.decode).join(),
+            isNot(contains('echo ready')),
+          );
+          reply.complete(null);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(shellWrites.map(utf8.decode).join(), contains('echo ready'));
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(seconds: 1));
+        });
+
+        for (final fails in [false, true]) {
+          testWidgets(
+            'notification window selection ${fails ? 'fails' : 'succeeds'} '
+            'before the tunnel reply and runs once',
+            (tester) async {
+              holdForwardReply();
+              host = _buildHost(
+                id: host.id,
+                tmuxSessionName: 'work',
+                remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+              );
+              final installer = _MockMonkeyMuxInstallerService();
+              when(
+                () => installer.ensureInstalled(
+                  session,
+                  priority: any(named: 'priority'),
+                  confirmInstall: any(named: 'confirmInstall'),
+                  reuseInstallation: any(named: 'reuseInstallation'),
+                ),
+              ).thenAnswer(
+                (_) async => const MonkeyMuxInstallation(
+                  executablePath: '/tmp/monkeymux',
+                  platform: 'darwin-arm64',
+                  version: '1.0.0',
+                ),
+              );
+              when(() => sshClient.execute(any(), pty: _interactivePty()))
+                  .thenAnswer((_) async => shellChannel);
+              final tmux = _MockTmuxService();
+              final mux = _MockMonkeyMuxService();
+              final fixture = createMuxFixture(tmux, mux, 'work')
+                ..stubPrefetch()
+                ..stubForegroundClient()
+                ..stubWindows(
+                  () => const [
+                    TmuxWindow(
+                      index: 0,
+                      id: '@0',
+                      name: 'shell',
+                      isActive: true,
+                    ),
+                    TmuxWindow(
+                      index: 1,
+                      id: '@1',
+                      name: 'editor',
+                      isActive: false,
+                    ),
+                  ],
+                )
+                ..stubWindowEvents()
+                ..stubPaneContext()
+                ..stubThemeRefresh();
+              addTearDown(fixture.dispose);
+              var attempts = 0;
+              when(
+                () => mux.selectWindow(
+                  session,
+                  'work',
+                  1,
+                  windowId: '@1',
+                  extraFlags: any(named: 'extraFlags'),
+                  suppressReplay: any(named: 'suppressReplay'),
+                  clientImageSignatures: any(named: 'clientImageSignatures'),
+                ),
+              ).thenAnswer((_) async {
+                attempts++;
+                if (fails) throw Exception('selection failed');
+              });
+
+              await pumpScreen(
+                tester,
+                openedFromNotification: true,
+                initialTmuxSessionName: 'work',
+                initialTmuxWindowIndex: 0,
+                initialTmuxWindowId: '@1',
+                initialTmuxWindowRequiresVisibleSession: true,
+                tmuxService: tmux,
+                monkeyMuxService: mux,
+                overrides: [
+                  monkeyMuxInstallerServiceProvider.overrideWithValue(
+                    installer,
+                  ),
+                  portForwardRepositoryProvider.overrideWithValue(forwards),
+                ],
+              );
+              expect(session.isPortForwardStarting(41), isTrue);
+              final beforeReply = attempts;
+              reply.complete(null);
+              await tester.pump();
+              await tester.pump();
+              expect(beforeReply, 1);
+              if (fails) {
+                expect(
+                  find.textContaining('tmux action failed'),
+                  findsOneWidget,
+                );
+              }
+              expect(session.isPortForwardStarting(41), isFalse);
+              expect(attempts, 1);
+              if (!fails) {
+                expect(find.textContaining('failed: db'), findsOneWidget);
+              }
+              await tester.pumpWidget(const SizedBox.shrink());
+              await tester.pump(const Duration(seconds: 1));
+            },
+          );
+        }
+      });
+
       testWidgets('MonkeyMux attach opens as the shell startup command', (
         tester,
       ) async {
