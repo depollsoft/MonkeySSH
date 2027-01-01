@@ -39,9 +39,21 @@ payload lives in `sftp_packet_ext.dart`.
 `SftpClient.withRequestTimeout` limits how long the requests of an operation
 wait for a silent server. The time starts again with each answer to a request
 in front, because a slow link can need minutes for the data sent before.
-`lib/src/utils/pending_requests.dart` tracks this order by registration, so
-the request counter can wrap without changing which deadlines advance.
+The client notes the order in which requests are sent, so the request counter
+can wrap without changing which deadlines advance.
 `requestWithTimeout` does the same and also covers test doubles.
+
+`lib/src/sftp/sftp_window.dart` limits the file data under way on a client, to
+2 MiB of writes and 8 MiB of reads at most. A server answers the requests of a
+client in order, so on a slow link a folder listing sent behind a transfer
+waited for all of that. The window starts at 1 MiB, grows while answers come
+within 200 ms of the quickest one, and shrinks to what the link delivers in
+that time, but not below 192 KiB. If answers are late even then, it grows again
+in case the way has become longer, and goes back if that brings no more speed.
+Data that waits for room keeps the limit it has under `withRequestTimeout`,
+takes turns with the data of other files, and is dropped when its file is
+closed. `SftpFile.writeBytes`, `read` and the downloads go through it without a
+change to their own limits.
 
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:
 

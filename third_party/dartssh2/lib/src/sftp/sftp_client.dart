@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -24,6 +25,7 @@ import 'package:dartssh2/src/utils/terminal_state.dart';
 
 part 'sftp_file.dart';
 part 'sftp_listing.dart';
+part 'sftp_window.dart';
 
 const _kVersion = 3;
 // EOF terminates reads but never confirms a mutation.
@@ -159,12 +161,23 @@ class SftpClient {
   final _clock = clock.stopwatch()..start();
 
   /// When each request with a limit was sent, or the server last answered one
-  /// in front of it.
+  /// in front of it. File data that waits for its turn is here as well.
   final _movedUpAt = <int, Duration>{};
+
+  /// The order in which the unanswered requests were sent. It is not the order
+  /// of their IDs, as file data gets one before it waits for its turn, and IDs
+  /// wrap on long-lived connections.
+  final _places = <int, int>{};
+
+  var _sent = 0;
 
   late final _replyWaiters = PendingRequests<int, SftpResponsePacket>(
     terminalState: _terminalState,
   );
+
+  late final _uploads = _TransferWindow(_clock, 2 * 1024 * 1024);
+
+  late final _downloads = _TransferWindow(_clock, 8 * 1024 * 1024);
 
   Future<void>? _closeFuture;
 
@@ -411,6 +424,7 @@ class SftpClient {
     if (!didTerminate) return;
 
     _buffer.clear();
+    _places.clear();
     if (!_handshake.isCompleted) {
       _handshake.completeError(_terminalState.error, _terminalState.stackTrace);
     }
@@ -471,6 +485,7 @@ class SftpClient {
     final writer = SSHMessageWriter();
     writer.writeUint32(data.length);
     writer.writeBytes(data);
+    if (packet is SftpRequestPacket) _places[packet.requestId] = _sent++;
     _channel.addData(writer.takeBytes());
   }
 
@@ -481,16 +496,76 @@ class SftpClient {
     timeout ??= Zone.current[_requestTimeoutKey] as Duration?;
     await _handshakeWithin(timeout);
     final reply = _waitReply(request.requestId);
+    _sendOrFail(request);
+    if (timeout == null) {
+      return await reply;
+    }
+    return await _replyWithin(timeout, request.requestId, reply);
+  }
+
+  void _sendOrFail(SftpRequestPacket request) {
     try {
       _sendPacket(request);
     } catch (error, stackTrace) {
       _replyWaiters.fail(request.requestId, error, stackTrace);
       _closeError(error, stackTrace);
     }
-    if (timeout == null) {
-      return await reply;
+  }
+
+  /// Sends the [request] for [transfer] when it is its turn.
+  ///
+  /// The limit on its reply already runs while it waits.
+  Future<SftpResponsePacket> _sendInTurn(
+    SftpRequestPacket request,
+    _TransferWindow window,
+    SftpFile file,
+    int bytes,
+  ) async {
+    final timeout = Zone.current[_requestTimeoutKey] as Duration?;
+    await _handshakeWithin(timeout);
+    file._mustNotBeClosed();
+    final id = request.requestId;
+    final reply = _waitReply(id);
+    final transfer = _Transfer(id, file, bytes);
+    window.add(transfer, () => _sendOrFail(request));
+    try {
+      final answer =
+          await (timeout == null ? reply : _replyWithin(timeout, id, reply));
+      // A read can bring less than it asked for, or only the end of the file.
+      final moved = identical(window, _uploads)
+          ? bytes
+          : answer is SftpDataPacket
+              ? answer.data.length
+              : 0;
+      window.answered(transfer, moved);
+      return answer;
+    } finally {
+      window.remove(transfer);
+      _forget(id);
     }
-    return await _replyWithin(timeout, request.requestId, reply);
+  }
+
+  /// Ends the reads and writes of a closed [file] that still wait for their
+  /// turn, as the server may give its handle to another file.
+  ///
+  /// Once the server [confirmed] that the file is closed, those without an
+  /// answer end as well. They would take up room for good.
+  void _endTransfers(SftpFile file, {required bool confirmed}) {
+    for (final window in [_uploads, _downloads]) {
+      for (final transfer in window.dropWaiting(file)) {
+        _replyWaiters.fail(transfer.id, SftpError('File is closed'));
+      }
+      if (!confirmed) continue;
+      var freedRoom = false;
+      for (final transfer in window.underWay(file).toList()) {
+        if (_replyWaiters.fail(transfer.id, SftpError('File is closed'))) {
+          freedRoom = true;
+        }
+      }
+      // CLOSE can be the only reply we get for these transfers. It was
+      // sent after them, so _dispatchReply may not count it as progress.
+      if (freedRoom) _advanceWaiting(window, _clock.elapsed);
+    }
   }
 
   /// Waits for the handshake, for as long as a request may take.
@@ -531,9 +606,15 @@ class SftpClient {
         if (answer != null) return answer;
       }
     } finally {
-      _movedUpAt.remove(id);
-      _replyWaiters.cancel(id);
+      _forget(id);
     }
+  }
+
+  /// Stops waiting for the reply to request [id].
+  void _forget(int id) {
+    _movedUpAt.remove(id);
+    _places.remove(id);
+    _replyWaiters.cancel(id);
   }
 
   Future<SftpResponsePacket> _sendOpen(
@@ -554,31 +635,31 @@ class SftpClient {
   }
 
   Future<SftpResponsePacket> _sendRead(
-    Uint8List handle,
+    SftpFile file,
     int offset,
     int length,
   ) async {
     final request = SftpReadPacket(
       requestId: _requestId.next,
-      handle: handle,
+      handle: file._handle,
       offset: offset,
       length: length,
     );
-    return await _sendRequest(request);
+    return await _sendInTurn(request, _downloads, file, length);
   }
 
   Future<SftpResponsePacket> _sendWrite(
-    Uint8List handle,
+    SftpFile file,
     int offset,
     Uint8List data,
   ) async {
     final request = SftpWritePacket(
       requestId: _requestId.next,
-      handle: handle,
+      handle: file._handle,
       offset: offset,
       data: data,
     );
-    return await _sendRequest(request);
+    return await _sendInTurn(request, _uploads, file, data.length);
   }
 
   Future<SftpResponsePacket> _sendLStat(String path) async {
@@ -677,15 +758,24 @@ class SftpClient {
     return await _sendRequest(request);
   }
 
-  bool _dispatchReply(SftpResponsePacket packet) {
-    // IDs wrap on long-lived connections. Only a reply to an earlier
-    // outstanding request shows that a later one is making progress.
-    if (_movedUpAt.isNotEmpty) {
-      final now = _clock.elapsed;
-      _replyWaiters.forEachAfter(packet.requestId, (id) {
-        if (_movedUpAt.containsKey(id)) _movedUpAt[id] = now;
-      });
+  void _advanceWaiting(_TransferWindow window, Duration now) {
+    for (final id in window.waitingIds) {
+      if (_movedUpAt.containsKey(id)) _movedUpAt[id] = now;
     }
+  }
+
+  bool _dispatchReply(SftpResponsePacket packet) {
+    final place = _places[packet.requestId];
+    // Nobody waits for it any more, or it was not even sent.
+    if (place == null) return false;
+    final now = _clock.elapsed;
+    _movedUpAt.updateAll((id, at) => (_places[id] ?? 0) > place ? now : at);
+    for (final window in [_uploads, _downloads]) {
+      // What waits for room moves up with the data under way.
+      if ((_places[window.newestId] ?? -1) < place) continue;
+      _advanceWaiting(window, now);
+    }
+    _places.remove(packet.requestId);
     return _replyWaiters.complete(packet.requestId, packet);
   }
 

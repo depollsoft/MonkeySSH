@@ -21,20 +21,25 @@ const _bytesPerSecond = 32 * 1024;
 class _BusyServer extends SlowSftpServer {
   _BusyServer(this._async, {required int seconds})
     : super(
-        DistantSftpClient(InMemorySftpClient()),
+        DistantSftpClient(
+          InMemorySftpClient()..writeFile('/home/demo/old', Uint8List(1 << 20)),
+        ),
         bytesPerSecond: _bytesPerSecond,
       ) {
-    client.createPrivateFile('/home/demo/big').then((file) => _file = file);
+    client.open('/home/demo/old').then((file) => _old = file);
+    client.createPrivateFile('/home/demo/new').then((file) => _new = file);
     _async.elapse(const Duration(seconds: 1));
-    sendData(seconds: seconds);
+    _new.writeBytes(Uint8List(seconds * _bytesPerSecond)).ignore();
+    _async.flushMicrotasks();
   }
 
   final FakeAsync _async;
-  late final SftpFile _file;
+  late final SftpFile _old;
+  late final SftpFile _new;
 
-  /// Sends as much data as the link carries in [seconds].
-  void sendData({required int seconds}) {
-    _file.writeBytes(Uint8List(seconds * _bytesPerSecond)).ignore();
+  /// Asks for as much data as the link carries in [seconds].
+  void readData({required int seconds}) {
+    _old.readBytes(length: seconds * _bytesPerSecond).ignore();
     _async.flushMicrotasks();
   }
 }
@@ -107,7 +112,7 @@ void registerDomainServicesSftpReplyLimitTests() {
         final ended = _ask(server);
         async.elapse(const Duration(seconds: 90));
         expect(ended.single.result, isA<SftpFileAttrs>());
-        expect(ended.single.at.difference(asked), greaterThan(_limit * 5));
+        expect(ended.single.at.difference(asked), greaterThan(_limit * 3));
       });
     });
 
@@ -141,11 +146,11 @@ void registerDomainServicesSftpReplyLimitTests() {
         async.flushMicrotasks();
         // This is in front of the requests for the names, which are only sent
         // once the folder is open.
-        server.sendData(seconds: 30);
-        async.elapse(const Duration(seconds: 50));
+        server.readData(seconds: 30);
+        async.elapse(const Duration(seconds: 45));
         expect(result, isNull);
-        async.elapse(const Duration(seconds: 20));
-        expect(result, hasLength(1));
+        async.elapse(const Duration(seconds: 25));
+        expect(result, hasLength(2));
       });
     });
 
