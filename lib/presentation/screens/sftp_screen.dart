@@ -405,6 +405,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     SftpBrowserViewSettings settings,
     String filter,
     String? alwaysShow,
+    List<SftpName>? sorted,
     List<SftpName> visible,
   })?
   _visibleFilesCache;
@@ -917,6 +918,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         // keeping them would hide the empty state and skew scroll offsets.
         // Sorting is performed once in `_visibleFiles` (`applySftpBrowserView`)
         // according to `_viewSettings`, avoiding a redundant O(N log N) pass.
+        _visibleFilesCache = null;
         _files = items
           ..removeWhere((e) => e.filename == '.' || e.filename == '..');
         if (nextHistory != null) {
@@ -1920,11 +1922,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               Builder(
                 builder: (context) {
                   final filterCounts = !_isLoading && _error == null
-                      ? countSftpFilterMatches(
-                          _files,
-                          _viewSettings,
-                          _filterQuery,
-                        )
+                      ? _filterCountsForToolbar()
                       : null;
                   return SftpBrowserToolbar(
                     key: ValueKey(_currentPath),
@@ -2209,9 +2207,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     final visibleFiles = _visibleFiles;
-    final hiddenCount = _files
-        .where((file) => isHiddenSftpName(file.filename))
-        .length;
+    final hiddenCount = _viewSettings.showHidden
+        ? 0
+        : _files.where((file) => isHiddenSftpName(file.filename)).length;
     if (visibleFiles.isEmpty) {
       final query = _filterQuery.trim();
       final filterCounts = countSftpFilterMatches(

@@ -23,27 +23,67 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         ? _highlightedFileName
         : null;
     final cache = _visibleFilesCache;
-    if (cache != null &&
+    final sameView =
+        cache != null &&
         identical(cache.files, _files) &&
         cache.settings == _viewSettings &&
-        cache.filter == filter &&
-        cache.alwaysShow == alwaysShow) {
-      return cache.visible;
-    }
-    final visible = applySftpBrowserView(
-      _files,
-      _viewSettings,
-      filter: filter,
-      alwaysShow: alwaysShow,
-    );
+        cache.alwaysShow == alwaysShow;
+    if (sameView && cache.filter == filter) return cache.visible;
+
+    // Changing just the query preserves the order of the remaining rows.
+    // If we opened with a saved filter, sort only the matching rows until
+    // the full listing is actually needed.
+    final sorted = sameView ? cache.sorted : null;
+    final visible = sorted == null
+        ? applySftpBrowserView(
+            _files,
+            _viewSettings,
+            filter: filter,
+            alwaysShow: alwaysShow,
+          )
+        : _filterSortedFiles(sorted, filter, alwaysShow);
     _visibleFilesCache = (
       files: _files,
       settings: _viewSettings,
       filter: filter,
       alwaysShow: alwaysShow,
+      sorted: filter.trim().isEmpty ? visible : sorted,
       visible: visible,
     );
     return visible;
+  }
+
+  List<SftpName> _filterSortedFiles(
+    List<SftpName> sorted,
+    String filter,
+    String? alwaysShow,
+  ) {
+    final query = filter.trim().toLowerCase();
+    if (query.isEmpty) return sorted;
+
+    // Common prefixes can match the whole folder. Only copy references
+    // once the first row drops out.
+    List<SftpName>? matches;
+    for (var i = 0; i < sorted.length; i++) {
+      final entry = sorted[i];
+      if (entry.filename == alwaysShow ||
+          entry.filename.toLowerCase().contains(query)) {
+        matches?.add(entry);
+      } else {
+        matches ??= sorted.sublist(0, i);
+      }
+    }
+    return matches ?? sorted;
+  }
+
+  ({int matched, int total}) _filterCountsForToolbar() {
+    // A highlighted file can stay visible despite not matching. Hidden
+    // files also affect the total, so use the full count in either case.
+    if (_viewSettings.showHidden && _highlightedFileName == null) {
+      return (matched: _visibleFiles.length, total: _files.length);
+    }
+    final counts = countSftpFilterMatches(_files, _viewSettings, _filterQuery);
+    return (matched: counts.matched, total: counts.total);
   }
 
   Future<void> _loadViewSettings() async {

@@ -90,6 +90,19 @@ class _MockSftpClient extends Mock implements SftpClient {
   }
 }
 
+/// An offscreen file whose attributes only sorting needs to read.
+class _CountingFileAttrs extends SftpFileAttrs {
+  _CountingFileAttrs() : super(mode: const SftpFileMode.value(1 << 15));
+
+  int directoryChecks = 0;
+
+  @override
+  bool get isDirectory {
+    directoryChecks++;
+    return super.isDirectory;
+  }
+}
+
 class _ControlledDownloadService extends RemoteFileService {
   final started = Completer<void>();
   final completion = Completer<void>();
@@ -1264,9 +1277,73 @@ void main() {
           ),
         );
         expect(tile.tileColor, isNotNull);
+        await tester.tap(findTooltip('Show filter bar'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('sftpFilterField')),
+          'absent',
+        );
+        await tester.pump();
+        expect(find.text('picture.png'), findsOneWidget);
+        final bar = tester.widget<SftpBrowserToolbar>(
+          find.byType(SftpBrowserToolbar),
+        );
+        expect(bar.matchCount, 0);
+        expect(bar.totalCount, 1);
+        await tester.pumpWidget(const SizedBox.shrink());
         verify(() => sftp.open('/home/demo/picture.png')).called(1);
       },
     );
+
+    testWidgets('editing the filter reuses the displayed directory order', (
+      tester,
+    ) async {
+      final ssh = ClosableMockSshClient();
+      final sftp = _MockSftpClient();
+      final session = _sftpSession(ssh);
+      addTearDown(session.close);
+      final last = _CountingFileAttrs();
+      when(ssh.sftp).thenAnswer((_) async => sftp);
+      when(() => sftp.absolute(any())).thenAnswer((_) async => '/home/demo');
+      when(() => sftp.stat('/home/demo', followLink: any(named: 'followLink')))
+          .thenAnswer((_) async => _directoryAttrs());
+      when(() => sftp.listdir(any())).thenAnswer(
+        (_) async => [
+          SftpName(filename: 'z.log', longname: '', attr: last),
+          for (var i = 99; i >= 0; i--) _fileEntry('report-$i.log'),
+          _fileEntry('other.txt'),
+        ],
+      );
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Show filter bar'));
+      await tester.pumpAndSettle();
+      expect(last.directoryChecks, greaterThan(0));
+      expect(find.text('z.log'), findsNothing);
+      last.directoryChecks = 0;
+      final field = find.byKey(const ValueKey('sftpFilterField'));
+      for (final (query, matches) in [
+        ('.LOG', 101),
+        ('report', 100),
+        ('log', 101),
+        ('', 102),
+      ]) {
+        await tester.enterText(field, query);
+        await tester.pump();
+        final bar = tester.widget<SftpBrowserToolbar>(
+          find.byType(SftpBrowserToolbar),
+        );
+        expect(bar.totalCount, 102);
+        expect(bar.matchCount, matches);
+      }
+      expect(last.directoryChecks, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
 
     testWidgets('closing the browser stops the listing it was waiting for', (
       tester,
