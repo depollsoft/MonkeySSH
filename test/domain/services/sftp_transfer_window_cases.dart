@@ -698,6 +698,65 @@ void registerDomainServicesSftpTransferWindowTests() {
         });
       }
 
+      test('rejects an oversized reply to one piece of a split read', () {
+        fakeAsync((async) {
+          const length = 64 * _kib;
+          final server = _Server(
+            async,
+            bytesPerSecond: 512 * _kib,
+            downloadsLeaveRoom: () => true,
+          );
+          late final SftpFile file;
+          server.time(() async {
+            file = await server.client.open('/home/demo/big');
+            await file.readBytes(length: 2 * _mib);
+          });
+
+          final pieces = <int>[];
+          server.answersRead = (request) {
+            pieces.add(request.length);
+            // The first answer would fill the whole read and hide the
+            // failure of the next piece if only the total were checked.
+            if (request.offset == 2 * _mib) {
+              return SftpDataPacket(request.requestId, Uint8List(length));
+            }
+            return SftpStatusPacket(
+              requestId: request.requestId,
+              code: SftpStatusCode.failure,
+              message: '',
+            );
+          };
+          Object? result;
+          file
+              .readBytes(offset: 2 * _mib, length: length)
+              .then<void>(
+                (bytes) => result = bytes.length,
+                onError: (Object error) => result = error,
+              );
+          async.elapse(const Duration(seconds: 5));
+          expect(pieces.length, greaterThan(1));
+          expect(pieces.first, lessThan(length));
+          expect(
+            result,
+            isA<SftpError>().having(
+              (error) => error.message,
+              'message',
+              'Received $length bytes for a ${pieces.first}-byte read',
+            ),
+          );
+
+          server
+            ..answersRead = null
+            ..time(() async {
+              final next = await file.readBytes(
+                offset: 3 * _mib,
+                length: length,
+              );
+              expect(next.length, length);
+            });
+        });
+      });
+
       test('starts once its first MiB has arrived, not once asked for', () {
         fakeAsync((async) {
           final server = _Server(
