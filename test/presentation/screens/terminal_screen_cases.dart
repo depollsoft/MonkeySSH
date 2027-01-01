@@ -681,6 +681,24 @@ class _FakeRemoteAdbCommandRunner implements RemoteAdbCommandRunner {
 
 class _FakeSshSession extends Fake implements SshSession {}
 
+/// Says whether a startup command went through the session.
+class _StartupCommandSession extends SshSession {
+  _StartupCommandSession({
+    required super.connectionId,
+    required super.hostId,
+    required super.client,
+    required super.config,
+  });
+
+  bool typed = false;
+
+  @override
+  void typeStartupCommand(SSHSession shell, String text) {
+    typed = true;
+    super.typeStartupCommand(shell, text);
+  }
+}
+
 /// A clipboard whose program reads or paste snapshot wait until [release].
 class _BlockingKittyClipboardPlatform implements KittyClipboardPlatform {
   _BlockingKittyClipboardPlatform({this.image});
@@ -8271,7 +8289,7 @@ void registerTerminalScreenTests({
                   : host.projects.last,
               projectBackend: host.projectBackend,
             );
-            session = SshSession(
+            final started = session = _StartupCommandSession(
               connectionId: 8,
               hostId: host.id,
               client: sshClient,
@@ -8309,6 +8327,7 @@ void registerTerminalScreenTests({
             final written = utf8.decode(
               shellWrites.expand((chunk) => chunk).toList(),
             );
+            expect(started.typed, isTrue);
             expect(written, isNot(contains('codex')));
             expect(written, isNot(contains('/old')));
             expect(
@@ -27891,7 +27910,7 @@ void registerTerminalScreenTests({
                     ],
                   ];
             host = _buildHost(id: host.id, autoConnectCommand: 'codex');
-            session = SshSession(
+            final started = session = _StartupCommandSession(
               connectionId: 7,
               hostId: host.id,
               client: sshClient,
@@ -27943,6 +27962,7 @@ void registerTerminalScreenTests({
             );
             expect(worktrees.created, hasLength(1));
             // A line kill first drops anything typed during the setup.
+            expect(started.typed, isTrue);
             expect(written, contains("\x15tmux new-session -A -s 'agents'"));
             expect(written, contains("-c '/work/project.worktrees/agent'"));
             if (agentStays) {
@@ -27970,7 +27990,7 @@ void registerTerminalScreenTests({
               ['/work/project'],
             ];
           host = _buildHost(id: host.id, autoConnectCommand: 'codex');
-          session = SshSession(
+          final started = session = _StartupCommandSession(
             connectionId: 7,
             hostId: host.id,
             client: sshClient,
@@ -28013,6 +28033,7 @@ void registerTerminalScreenTests({
             shellWrites.expand((chunk) => chunk).toList(growable: false),
           );
           expect(worktrees.created, isEmpty);
+          expect(started.typed, isTrue);
           // Attach only: if the session ended after the probe, creating it
           // would start the agent in the shared checkout.
           expect(written, contains("\x15tmux attach-session -t '=agents'"));
@@ -30034,7 +30055,7 @@ void registerTerminalScreenTests({
               autoConnectCommand: command,
               autoConnectRequiresConfirmation: imported,
             );
-            session = SshSession(
+            final started = session = _StartupCommandSession(
               connectionId: 7,
               hostId: host.id,
               client: sshClient,
@@ -30058,6 +30079,7 @@ void registerTerminalScreenTests({
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 300));
 
+            expect(started.typed, runOnce);
             final written = shellWrites.map(utf8.decode).join();
             expect(
               written,

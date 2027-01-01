@@ -1345,6 +1345,7 @@ class SshConnectionResult {
     this.cancelled = false,
     this.unreachable = false,
     this.dependentClients = const <SSHClient>[],
+    this.hostKeyFingerprint,
   }) : _releaseSession = releaseSession;
 
   /// A result describing a connection attempt the user cancelled.
@@ -1358,6 +1359,7 @@ class SshConnectionResult {
       _releaseSession = null,
       cancelled = true,
       unreachable = false,
+      hostKeyFingerprint = null,
       dependentClients = const <SSHClient>[];
 
   final Future<void> Function()? _releaseSession;
@@ -1393,6 +1395,9 @@ class SshConnectionResult {
 
   /// Additional SSH clients that must be closed with [client].
   final List<SSHClient> dependentClients;
+
+  /// Fingerprint of the host key that [client] was verified with.
+  final String? hostKeyFingerprint;
 
   /// Releases this session, closing its transport when the last user leaves.
   Future<void> closeAll() =>
@@ -2380,6 +2385,7 @@ class SshService {
             client: result.client!,
             config: transport?.config ?? config,
             dependentClients: result.dependentClients,
+            hostKeyFingerprint: result.hostKeyFingerprint,
             terminalThemeLightId: lightTheme(entry),
             terminalThemeDarkId: darkTheme(entry),
             connectedHostIdentity: connectedHostIdentity,
@@ -3105,11 +3111,17 @@ class SshService {
 
       var reconnectedAfterDrop = false;
       var reconnectedAfterTimeout = false;
+      String? hostKeyFingerprint;
 
       Future<void> authenticate(
         SSHSocket socket,
         SSHHostkeyVerifyHandler verify,
       ) async {
+        FutureOr<bool> verifyAndNote(String type, Uint8List fingerprint) {
+          hostKeyFingerprint = _formatCallbackHostKeyFingerprint(fingerprint);
+          return verify(type, fingerprint);
+        }
+
         unownedSocket = socket;
         final identities = hybridIdentities ?? await guard(identitiesFuture);
         report(
@@ -3122,7 +3134,7 @@ class SshService {
                 socket,
                 username: config.username,
                 requirePostQuantum: config.requirePostQuantum,
-                onVerifyHostKey: verify,
+                onVerifyHostKey: verifyAndNote,
                 onPasswordRequest: authHandlers.onPasswordRequest,
                 onUserInfoRequest: authHandlers.onUserInfoRequest,
                 identities: identities,
@@ -3133,7 +3145,7 @@ class SshService {
                 username: config.username,
                 agentHandler: agentForwarding,
                 requirePostQuantum: config.requirePostQuantum,
-                onVerifyHostKey: verify,
+                onVerifyHostKey: verifyAndNote,
                 onPasswordRequest: authHandlers.onPasswordRequest,
                 onUserInfoRequest: authHandlers.onUserInfoRequest,
                 identities: identities,
@@ -3367,6 +3379,7 @@ class SshService {
         success: true,
         client: client,
         dependentClients: dependentClients,
+        hostKeyFingerprint: hostKeyFingerprint,
       );
     } on SshConnectionCancelledException {
       DiagnosticsLogService.instance.info(
@@ -4874,6 +4887,7 @@ class SshSession {
     this.terminalThemeDarkId,
     this.terminalFontSize,
     this.connectedHostIdentity,
+    this.hostKeyFingerprint,
     HostProject? project,
     RemoteMuxBackend? projectBackend,
     this.isAutoRestored = false,
@@ -4930,6 +4944,10 @@ class SshSession {
   /// Opaque identity digest of the saved host row used to establish this
   /// connection, or `null` for synthetic/test sessions.
   final String? connectedHostIdentity;
+
+  /// Fingerprint of the host key this connection was verified with, or `null`
+  /// for synthetic/test sessions.
+  final String? hostKeyFingerprint;
 
   /// Whether the app brought this connection back by itself (without an
   /// attached terminal or shell yet).
@@ -5841,6 +5859,11 @@ class SshSession {
 
   /// Writes text to the currently active shell channel.
   void writeToShell(String data) => _runtime.writeToShell(data);
+
+  /// Types a startup command into [shell], or into the shell that took its
+  /// place if it did not start.
+  void typeStartupCommand(SSHSession shell, String text) =>
+      _runtime.typeStartupCommand(shell, text);
 
   /// Records a successfully displayed Kitty notification.
   void markTerminalNotificationPresented(TerminalNotificationRequest request) {

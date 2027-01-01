@@ -2,6 +2,21 @@ part of 'ssh_service.dart';
 
 enum _WindowsShellKind { cmd, powershell, pwsh }
 
+/// The shells of Windows hosts that refuse the environment variables of a
+/// terminal, by endpoint. There a terminal starts its shell by name, and asking
+/// the host for that name takes longer than starting it. An entry counts for
+/// one host key and server version, and is gone when the app ends.
+final _knownWindowsShells =
+    <String, ({String server, _WindowsShellKind kind})>{};
+
+/// The connections over which a host was asked for its shell.
+final _askedForWindowsShell = Expando<bool>('asked-for-windows-shell');
+
+/// What a terminal sends by itself: answers to queries, and focus reports.
+final _terminalReport = RegExp(
+  r'^\x1b(?:\[(?:[IO]$|[?>]|[\d;]+(?:[Rnt]|\$y))|[\]P_].)',
+);
+
 class _SshSessionRuntime {
   _SshSessionRuntime(this._session);
 
@@ -21,6 +36,11 @@ class _SshSessionRuntime {
   SSHPtyConfig _shellPty = const SSHPtyConfig();
   bool _shellHasPty = true;
   bool _returnToLoginShell = false;
+  ({SSHSession shell, Stopwatch open})? _shellFromMemory;
+  bool _typedIntoShell = false;
+
+  /// The remembered shell that did not start, until the terminal is closed.
+  SSHSession? _failedShell;
   bool _isReplacingShell = false;
   int _shellGeneration = 0;
   Future<void>? _shellReplacement;
@@ -175,6 +195,10 @@ class _SshSessionRuntime {
   }
 
   static const _windowsShellDetectionTimeout = Duration(seconds: 2);
+
+  /// A remembered shell that ends this soon may be gone from the host. Its exit
+  /// code does not tell: OpenSSH for Windows reports 0 for a missing program.
+  static const _windowsShellStartWindow = Duration(seconds: 5);
   static const _windowsShellDetectionCommand = r'''
 $ErrorActionPreference='SilentlyContinue'
 function __flNormalizeShellName([string]$value){
@@ -271,10 +295,15 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   void writeToShell(String data) {
+    final report = _terminalReport.hasMatch(data);
+    if (!report) _typedIntoShell = true;
     final output = utf8.encode(_encodeForWin32InputModeIfNeeded(data));
     _recordShellIo(stdinChars: output.length);
     if (_isReplacingShell) {
-      _pendingReplacementInput.addAll(output);
+      // Nobody waits for the answers to a shell that did not start.
+      if (!report || _failedShell == null) {
+        _pendingReplacementInput.addAll(output);
+      }
       return;
     }
     final shell = _shell;
@@ -504,27 +533,41 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   Future<SSHSession> _openWindowsCapabilityShell(SSHPtyConfig ptyConfig) async {
-    if (_session.loginDirectory case final directory?) {
+    final known = _knownWindowsShells[_windowsShellKey];
+    if (known != null &&
+        known.server == _windowsServer &&
+        _failedShell == null) {
+      // Input may already wait for this shell.
+      _typedIntoShell = _pendingReplacementInput.isNotEmpty;
+      final generation = _shellGeneration;
+      try {
+        final shell = await _session.client.execute(
+          _windowsShellCommand(known.kind),
+          pty: ptyConfig,
+        );
+        // The terminal may have been closed meanwhile, and opened again.
+        if (generation == _shellGeneration) {
+          _shellFromMemory = (shell: shell, open: clock.stopwatch()..start());
+        }
+        DiagnosticsLogService.instance.info(
+          'ssh.shell',
+          'windows_known_shell',
+          fields: {
+            'connectionId': _session.connectionId,
+            'hostId': _session.hostId,
+            'shellKind': known.kind.name,
+          },
+        );
+        unawaited(_checkKnownWindowsShell());
+        return shell;
+      } on SSHChannelRequestError {
+        _forgetWindowsShell();
+      }
+    }
+    if (_session.loginDirectory != null) {
       final kind = await _detectWindowsShellKind();
-      final shell = switch (kind) {
-        _WindowsShellKind.cmd => 'cmd.exe /d',
-        _WindowsShellKind.powershell => 'powershell.exe -NoLogo',
-        _WindowsShellKind.pwsh => 'pwsh.exe -NoLogo',
-      };
-      final path =
-          directory == '~' ||
-              directory.startsWith('~/') ||
-              directory.startsWith(r'~\')
-          ? '(\$HOME + ${powerShellSingleQuote(directory.substring(1))})'
-          : powerShellSingleQuote(directory);
-      final script = [
-        _windowsCapabilityEnvironmentScript,
-        'Set-Location -LiteralPath $path -ErrorAction Stop',
-        r'[Environment]::CurrentDirectory = $PWD.ProviderPath',
-        '& $shell',
-      ].join(';');
       return _session.client.execute(
-        buildWindowsPowerShellCommand(script),
+        _windowsShellCommand(kind ?? _WindowsShellKind.cmd),
         pty: ptyConfig,
       );
     }
@@ -558,10 +601,12 @@ if(!$__flResolved){$__flResolved='cmd'}
       );
     }
 
-    final shellKind = await _detectWindowsShellKind();
-    final command = _windowsCapabilityShellCommand(shellKind);
+    final detected = await _detectWindowsShellKind();
+    final shellKind = detected ?? _WindowsShellKind.cmd;
+    final command = _windowsShellCommand(shellKind);
     try {
       final shell = await _session.client.execute(command, pty: ptyConfig);
+      if (detected != null) _rememberWindowsShell(detected);
       DiagnosticsLogService.instance.info(
         'ssh.shell',
         'windows_prefixed_shell',
@@ -586,7 +631,101 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
   }
 
-  Future<_WindowsShellKind> _detectWindowsShellKind() async {
+  String get _windowsShellKey => _sshEndpointKey(_session.config);
+
+  /// The server that [_knownWindowsShells] knows a shell of, or null for a
+  /// connection without a verified host key.
+  String? get _windowsServer {
+    final hostKey = _session.hostKeyFingerprint;
+    return hostKey == null
+        ? null
+        : '$hostKey ${_session.remoteSoftwareVersion}';
+  }
+
+  void _rememberWindowsShell(_WindowsShellKind kind) {
+    _askedForWindowsShell[_session.client] = true;
+    final server = _windowsServer;
+    if (server == null) return;
+    _knownWindowsShells[_windowsShellKey] = (server: server, kind: kind);
+  }
+
+  void _forgetWindowsShell() {
+    _knownWindowsShells.remove(_windowsShellKey);
+    DiagnosticsLogService.instance.warning(
+      'ssh.shell',
+      'windows_known_shell_failed',
+      fields: {
+        'connectionId': _session.connectionId,
+        'hostId': _session.hostId,
+      },
+    );
+  }
+
+  /// Asks the host for its shell while a remembered one is already in use, once
+  /// per connection. The answer counts from the next terminal on.
+  Future<void> _checkKnownWindowsShell() async {
+    if (_askedForWindowsShell[_session.client] ?? false) return;
+    _askedForWindowsShell[_session.client] = true;
+    final known = _knownWindowsShells[_windowsShellKey];
+    try {
+      final kind = await _session.runQueuedExec(
+        _detectWindowsShellKind,
+        priority: SshExecPriority.low,
+      );
+      // A shell that failed meanwhile was asked for anew.
+      if (kind != null && _knownWindowsShells[_windowsShellKey] == known) {
+        _rememberWindowsShell(kind);
+      }
+    } on Object catch (error) {
+      DiagnosticsLogService.instance.debug(
+        'ssh.shell',
+        'windows_shell_check_failed',
+        fields: {
+          'connectionId': _session.connectionId,
+          'errorType': error.runtimeType,
+        },
+      );
+    }
+  }
+
+  /// Whether [shell] was started from memory and ended before anyone used it,
+  /// for example because it was removed from the host. The next terminal then
+  /// asks the host again, also when something was typed and nobody can tell why
+  /// the shell ended.
+  bool _failedFromMemory(SSHSession shell) {
+    final started = _shellFromMemory;
+    if (started == null || !identical(started.shell, shell)) return false;
+    _shellFromMemory = null;
+    if (started.open.elapsed > _windowsShellStartWindow ||
+        _session.isTransportClosed) {
+      return false;
+    }
+    _forgetWindowsShell();
+    if (_typedIntoShell) return false;
+    _failedShell = shell;
+    return true;
+  }
+
+  /// Types a startup command into [shell]. If that is a remembered shell that
+  /// did not start, the command goes to the one that takes its place.
+  void typeStartupCommand(SSHSession shell, String text) {
+    _typedIntoShell = true;
+    final input = utf8.encode(text);
+    if (!identical(shell, _failedShell)) {
+      shell.write(input);
+      return;
+    }
+    unawaited(
+      (_shellReplacement ?? Future<void>.value()).then((_) {
+        if (identical(shell, _failedShell) && !identical(shell, _shell)) {
+          _shell?.write(input);
+        }
+      }),
+    );
+  }
+
+  /// The default shell of the host, or null when it does not say.
+  Future<_WindowsShellKind?> _detectWindowsShellKind() async {
     final command = buildWindowsPowerShellCommand(
       _windowsShellDetectionCommand,
     );
@@ -612,7 +751,7 @@ if(!$__flResolved){$__flResolved='cmd'}
           'hostId': _session.hostId,
         },
       );
-      return _WindowsShellKind.cmd;
+      return null;
     } on TimeoutException {
       DiagnosticsLogService.instance.warning(
         'ssh.shell',
@@ -622,7 +761,7 @@ if(!$__flResolved){$__flResolved='cmd'}
           'hostId': _session.hostId,
         },
       );
-      return _WindowsShellKind.cmd;
+      return null;
     } finally {
       final sessionToClose = detectionSession;
       if (sessionToClose != null) {
@@ -649,16 +788,33 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
   }
 
-  _WindowsShellKind _parseWindowsShellKind(String output) {
-    final normalized = output.trim().toLowerCase();
-    return switch (normalized) {
-      'powershell' => _WindowsShellKind.powershell,
-      'pwsh' => _WindowsShellKind.pwsh,
-      _ => _WindowsShellKind.cmd,
-    };
-  }
+  _WindowsShellKind? _parseWindowsShellKind(String output) =>
+      _WindowsShellKind.values.asNameMap()[output.trim().toLowerCase()];
 
-  String _windowsCapabilityShellCommand(_WindowsShellKind shellKind) {
+  /// Starts a [shellKind] shell with the environment of a terminal, in the
+  /// session's login directory if it has one.
+  String _windowsShellCommand(_WindowsShellKind shellKind) {
+    if (_session.loginDirectory case final directory?) {
+      final shell = switch (shellKind) {
+        _WindowsShellKind.cmd => 'cmd.exe /d',
+        _WindowsShellKind.powershell => 'powershell.exe -NoLogo',
+        _WindowsShellKind.pwsh => 'pwsh.exe -NoLogo',
+      };
+      final path =
+          directory == '~' ||
+              directory.startsWith('~/') ||
+              directory.startsWith(r'~\')
+          ? '(\$HOME + ${powerShellSingleQuote(directory.substring(1))})'
+          : powerShellSingleQuote(directory);
+      return buildWindowsPowerShellCommand(
+        [
+          _windowsCapabilityEnvironmentScript,
+          'Set-Location -LiteralPath $path -ErrorAction Stop',
+          r'[Environment]::CurrentDirectory = $PWD.ProviderPath',
+          '& $shell',
+        ].join(';'),
+      );
+    }
     switch (shellKind) {
       case _WindowsShellKind.cmd:
         return 'cmd.exe /d /k "set COLORTERM=truecolor&& '
@@ -790,6 +946,7 @@ if(!$__flResolved){$__flResolved='cmd'}
       _closeShellBestEffort(shell);
     }
     _shell = null;
+    _failedShell = null;
     _shellPty = const SSHPtyConfig();
     _shellHasPty = true;
     _syncKittyGraphicsAvailability();
@@ -937,7 +1094,9 @@ if(!$__flResolved){$__flResolved='cmd'}
       (_) {
         final isCurrentShell = identical(_shell, shell);
         if (isCurrentShell) _openShellId = null;
-        final returnToLoginShell = isCurrentShell && _returnToLoginShell;
+        final failedToStart = isCurrentShell && _failedFromMemory(shell);
+        final returnToLoginShell =
+            failedToStart || (isCurrentShell && _returnToLoginShell);
         if (isCurrentShell) {
           _drainingCompletedShell = true;
           _syncShellOutputBackpressure();
@@ -960,7 +1119,10 @@ if(!$__flResolved){$__flResolved='cmd'}
         if (returnToLoginShell) {
           _returnToLoginShell = false;
           _isReplacingShell = true;
-          final replacement = _replaceCompletedCommandWithLoginShell(shell);
+          final replacement = _replaceCompletedCommandWithLoginShell(
+            shell,
+            failedToStart: failedToStart,
+          );
           _shellReplacement = replacement;
           unawaited(
             replacement.whenComplete(() {
@@ -1030,8 +1192,9 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   Future<void> _replaceCompletedCommandWithLoginShell(
-    SSHSession completedShell,
-  ) async {
+    SSHSession completedShell, {
+    required bool failedToStart,
+  }) async {
     final generation = _shellGeneration;
     DiagnosticsLogService.instance.info(
       'ssh.shell',
@@ -1058,8 +1221,9 @@ if(!$__flResolved){$__flResolved='cmd'}
     // replies are waiting here for the login shell. The modes the command left
     // on have no owner either: the screen drops focus on this transition, and
     // with focus reporting still on the shell would read `^[[O`.
-    _pendingReplacementInput.clear();
+    if (!failedToStart) _pendingReplacementInput.clear();
     _terminal?.resetForNextProgram();
+    if (failedToStart) _terminal?.write('\x1b[2J\x1b[H');
     _resetShellChannelState();
     final completedController = _shellCommandCompletedController;
     if (completedController != null && !completedController.isClosed) {
