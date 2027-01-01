@@ -85,6 +85,10 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state) => HomeScreen(
           initialTab: _homeScreenTabFromRoute(state.uri.queryParameters['tab']),
           navigationId: state.uri.queryParameters[homeNavigationQueryKey],
+          waitingNavigation: switch (state.extra) {
+            final WaitingNavigation waiting => waiting,
+            _ => null,
+          },
         ),
       ),
       GoRoute(

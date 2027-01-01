@@ -1986,11 +1986,16 @@ void main() {
     Future<bool> afterSync(int changed, HostsCompanion change) async {
       await b.hosts.updateFields(
         id,
-        const HostsCompanion(connectOnLaunch: Value(true)),
+        const HostsCompanion(
+          connectOnLaunch: Value(true),
+          requirePostQuantum: Value(true),
+        ),
       );
       await a.hosts.updateFields(changed, change);
       await _exchange(a, b);
-      return (await b.hosts.getById(id))!.connectOnLaunch;
+      final edited = (await b.hosts.getById(id))!;
+      expect(edited.requirePostQuantum, isTrue);
+      return edited.connectOnLaunch;
     }
 
     expect(

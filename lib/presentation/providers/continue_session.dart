@@ -54,6 +54,7 @@ String _identity(Host host) => _digest(
     host.username,
     host.keyId,
     host.jumpHostId,
+    if (host.requirePostQuantum) true,
     host.tmuxExtraFlags,
   ]),
 );
@@ -65,6 +66,7 @@ bool matchesContinueHost(Host host, SshSession session) =>
     session.config.hostname == host.hostname &&
     session.config.port == host.port &&
     session.config.username == host.username &&
+    session.config.requirePostQuantum == host.requirePostQuantum &&
     !session.isClosing;
 
 // The window reports the bridge's latest setup, which can be a fork

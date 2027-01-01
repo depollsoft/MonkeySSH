@@ -19,6 +19,7 @@ import 'package:monkeyssh/domain/services/remote_file_service.dart'
     show shellEscapePosix;
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
+import 'package:monkeyssh/domain/services/ssh_security.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 // Runs the app's agent forwarding against a private OpenSSH sshd that the test
@@ -156,6 +157,159 @@ void main() {
     expect(_daemonAllowsHybrid('$host-cert\n$user'), isFalse);
     expect(_daemonAllowsHybrid(''), isFalse);
   });
+
+  // Separate from forwarding so this never creates sockets under ~/.ssh.
+  test(
+    'strict SSH checks the negotiated host, exchange and accepted login key',
+    () async {
+      expect(await _supportsHybrid(), isTrue, reason: 'Requires OpenSSH 10.6+');
+      final dir = await Directory.systemTemp.createTemp('monkeyssh-pq-');
+      addTearDown(() => dir.delete(recursive: true));
+      String path(String name) => '${dir.path}/$name';
+      await _keygen(path('host'), _hybrid);
+      await _keygen(path('classical'), 'ed25519');
+      await _keygen(path('login'), _hybrid);
+      await _keygen(path('other'), 'ed25519');
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final trusted = KnownHostsRepository(db);
+      final service = SshService(
+        knownHostsRepository: trusted,
+        hostKeyPromptHandler: (request) async => HostKeyTrustDecision.trust,
+      );
+      final hybridKey = await File(path('login')).readAsString();
+      final oldKey = await File(path('other')).readAsString();
+      Future<int> start(String name, String hostKey, String options) async {
+        final port = await _freePort();
+        final config = path('$name.conf');
+        await File(config).writeAsString('''
+Port $port
+ListenAddress 127.0.0.1
+HostKey ${path(hostKey)}
+AuthorizedKeysFile ${path('login.pub')} ${path('other.pub')}
+PidFile ${path('$name.pid')}
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+StrictModes no
+AllowAgentForwarding no
+$options
+''');
+        final daemon = await Process.start(_sshd, ['-D', '-e', '-f', config]);
+        addTearDown(() async {
+          daemon.kill();
+          await daemon.exitCode;
+        });
+        unawaited(daemon.stdout.drain<void>());
+        unawaited(daemon.stderr.drain<void>());
+        await _waitForPort(port);
+        return port;
+      }
+
+      Future<SshConnectionResult> connect(
+        int port, {
+        bool strict = true,
+        String? key,
+        List<SshKey>? candidates,
+      }) => service.connect(
+        SshConnectionConfig(
+          hostname: '127.0.0.1',
+          port: port,
+          username: Platform.environment['USER']!,
+          requirePostQuantum: strict,
+          privateKey: candidates == null ? key ?? hybridKey : null,
+          identityKeys: candidates,
+          connectionTimeout: const Duration(seconds: 5),
+        ),
+      );
+
+      final port = await start('hybrid', 'host', '');
+      final ok = await connect(port);
+      expect(ok.success, isTrue, reason: ok.error);
+      final client = ok.client!;
+      addTearDown(client.close);
+      final security = sshSecurityOf(client)!;
+      expect(security.isPostQuantum, isTrue);
+      expect(security.authentication, [_hybrid]);
+      expect(security.transport.clientCipher, 'aes256-gcm@openssh.com');
+      expect(security.transport.serverCipher, 'aes256-gcm@openssh.com');
+      expect(security.transport.clientMac, isNull);
+      await client.rekey();
+      expect(sshSecurityOf(client)!.isPostQuantum, isTrue);
+
+      final wrongLogin = await connect(port, key: oldKey);
+      expect(wrongLogin.success, isFalse);
+      expect(wrongLogin.error, contains('login key'));
+      final oldPort = await start('legacy', 'classical', '');
+      final wrongHost = await connect(oldPort);
+      expect(wrongHost.success, isFalse);
+      expect(wrongHost.error, contains('server key'));
+      expect(await trusted.getByHost('127.0.0.1', oldPort), isNull);
+      final legacy = await connect(oldPort, strict: false, key: oldKey);
+      expect(legacy.success, isTrue, reason: legacy.error);
+      addTearDown(legacy.client!.close);
+      final actual = sshSecurityOf(legacy.client!)!;
+      expect(actual.isPostQuantum, isFalse);
+      expect(actual.authentication, ['ssh-ed25519']);
+      expect(actual.transport.hostKey, 'ssh-ed25519');
+      expect((await connect(oldPort)).success, isFalse);
+
+      final oldKex = await start(
+        'kex',
+        'host',
+        'KexAlgorithms curve25519-sha256',
+      );
+      expect((await connect(oldKex)).success, isFalse);
+      final oldLogin = await start(
+        'user',
+        'host',
+        'PubkeyAcceptedAlgorithms ssh-ed25519',
+      );
+      final candidates = [
+        for (final (id, type, key) in [
+          (1, _hybrid, hybridKey),
+          (2, 'ssh-ed25519', oldKey),
+        ])
+          SshKey(
+            id: id,
+            name: type,
+            keyType: type,
+            publicKey: '',
+            privateKey: key,
+            createdAt: DateTime(2026),
+          ),
+      ];
+      // The second key would work, but only in compatibility mode.
+      expect(
+        (await connect(oldLogin, candidates: candidates)).success,
+        isFalse,
+      );
+      final fallback = await connect(
+        oldLogin,
+        strict: false,
+        candidates: candidates,
+      );
+      expect(fallback.success, isTrue, reason: fallback.error);
+      addTearDown(fallback.client!.close);
+      expect(sshSecurityOf(fallback.client!)!.authentication, ['ssh-ed25519']);
+
+      // Only accepted signatures count, including partial successes.
+      final multi = await start(
+        'multi',
+        'host',
+        'AuthenticationMethods publickey,publickey',
+      );
+      final both = await connect(multi, strict: false, candidates: candidates);
+      expect(both.success, isTrue, reason: both.error);
+      addTearDown(both.client!.close);
+      final factors = sshSecurityOf(both.client!)!;
+      expect(factors.authentication, [_hybrid, 'ssh-ed25519']);
+      expect(factors.isPostQuantum, isFalse);
+    },
+    skip: Platform.environment['MONKEYSSH_PQ_E2E'] == '1'
+        ? false
+        : 'Set MONKEYSSH_PQ_E2E=1 on a machine with OpenSSH 10.6+.',
+  );
 
   test(
     'a host authenticates onward with forwarded phone keys',

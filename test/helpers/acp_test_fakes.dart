@@ -289,6 +289,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     this.metadataBuilder,
     this.capabilityBinding,
     this.promptDelivery,
+    this.promptDeliveryByRequestId,
     this.listAvailableBridges = true,
     this.syncTransportStates = false,
     this.defaultProviderLabel = 'Copilot CLI',
@@ -327,6 +328,10 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
 
   /// Optional prompt delivery resolver forwarded to [AcpBridgeSession].
   final AcpInputDelivery Function(String sessionId)? promptDelivery;
+
+  /// The same for one request.
+  final AcpInputDelivery Function(String sessionId, Object requestId)?
+  promptDeliveryByRequestId;
 
   /// Optional history-load worker starter forwarded to [AcpBridgeSession].
   AcpHistoryLoadStarter? beginHistoryLoad;
@@ -499,6 +504,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
       transportStates: states.stream,
       transportErrors: errors.stream,
       promptDelivery: promptDelivery,
+      promptDeliveryByRequestId: promptDeliveryByRequestId,
       sharesQueue: () => sharesQueue,
       sendQueueOp: (op) {
         if (!writesQueueOps) return false;

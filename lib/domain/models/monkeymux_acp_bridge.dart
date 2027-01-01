@@ -87,6 +87,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.sessionId,
     this.openSessionIds = const {},
     this.recoveryPending = false,
+    this.recoveryMode,
     this.drainingExit = false,
     this.sessionTitle,
     this.cwd,
@@ -109,6 +110,10 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// The helper restarted this adapter but has yet to load its saved chat.
   final bool recoveryPending;
+
+  /// Provider mode to restore on the first load, or after that loader
+  /// disconnected before it could finish setting the mode.
+  final String? recoveryMode;
 
   /// Most recent setup on the bridge. It can belong to a sibling fork.
   final String? sessionId;

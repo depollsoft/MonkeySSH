@@ -7,6 +7,18 @@ import Foundation
 // against the shared vectors. The wire format is docs/push-notifications.md
 // ("Payload"); the Dart app builds the same strings on Android.
 
+/// Live Activity links never supply a host, command or push payload. A
+/// waiting link can still show the queue if its alert has been dismissed.
+enum LiveActivityLink {
+  static let waiting = URL(string: "monkeyssh://activity/waiting")
+
+  static func event(_ kind: PushEventKind, payload: String) -> URL? {
+    let digest = SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+    let prefix = kind == .input || kind == .permission ? "waiting/" : ""
+    return URL(string: "monkeyssh://activity/\(prefix)\(digest)")
+  }
+}
+
 /// The text a decrypted push replaces the generic notification text with.
 struct PushNotificationPresentation: Equatable {
   let title: String

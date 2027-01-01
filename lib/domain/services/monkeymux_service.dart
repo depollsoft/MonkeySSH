@@ -1710,6 +1710,7 @@ class MonkeyMuxService
       'windowId': trimmedId,
       if (effectiveSessionId != null && effectiveSessionId.isNotEmpty)
         'agentSessionId': effectiveSessionId,
+      if (artifact.pinned != null) 'artifactPinned': artifact.pinned,
       'artifact': artifact.toJson(),
     });
     DiagnosticsLogService.instance.info(

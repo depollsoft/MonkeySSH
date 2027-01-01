@@ -802,12 +802,17 @@ Tools exposed by `monkeymux mcp`:
   prompt when matched or timed out), and `notify_user` (explicit E2EE push
   notification to registered MonkeySSH devices, respecting per-device
   preferences, attendance suppression, and rate budgets).
-- `report_artifact` and `remove_artifact` to attach, update, or remove durable
-  artifacts (`pull_request`, `issue`, or remote `file` on disk) on the caller's
-  own MonkeyMux window (`window-artifacts-v1`). Artifacts upsert idempotently by
-  canonical HTTPS URL or normalized remote path, persist across helper upgrades
-  and terminal/native chat conversions, clear on ACP session switches, and
-  surface in `list_windows` and MonkeySSH's top floating pills and sheet.
+- `report_artifact` and `remove_artifact` to attach, update, reorder, or remove
+  durable artifacts (`pull_request`, `issue`, or remote `file` on disk) on the
+  caller's own MonkeyMux window (`window-artifacts-v1`). Artifacts upsert
+  idempotently by canonical HTTPS URL or normalized remote path. The server
+  maintains display order (`order` and `pinned`, controlled via `pinned` and
+  `placement`). By default, active PRs stay pinned and newer items appear first.
+  Links keep their pins and order across helper upgrades, terminal/native chat
+  conversions, and “Hand off to” in the same window. A handoff binds the links
+  to the new agent's first session. Switching conversations or explicitly
+  resuming another chat clears them. Links appear in `list_windows` and
+  MonkeySSH's top floating pills and sheet.
 
 When workspace controls are on, MonkeyMux asks agents in new native chats
 and wrapped terminal windows to report task changes automatically. No

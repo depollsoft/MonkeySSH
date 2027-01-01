@@ -130,6 +130,13 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 		if _, exists := descriptions[tool.Name]; exists {
 			t.Fatalf("duplicate tool name %q", tool.Name)
 		}
+		wantReadOnly := slices.Contains([]string{
+			"list_workspaces", "list_available_agents", "list_recent_sessions",
+			"list_windows", "read_window", "wait_for_windows",
+		}, tool.Name)
+		if got := tool.Annotations["readOnlyHint"]; got != wantReadOnly {
+			t.Errorf("%s readOnlyHint = %t, want %t", tool.Name, got, wantReadOnly)
+		}
 		descriptions[tool.Name] = tool.Description
 		props := tool.InputSchema["properties"].(map[string]any)
 		switch tool.Name {
@@ -168,6 +175,10 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 	setWorktreeProps := orchestratorToolProperties("set_worktree")
 	if setWorktreeProps["path"] == nil || setWorktreeProps["action"] == nil || setWorktreeProps["clear"] == nil || setWorktreeProps["window"] == nil {
 		t.Fatalf("unexpected set_worktree properties: %v", setWorktreeProps)
+	}
+	reportArtifactProps := orchestratorToolProperties("report_artifact")
+	if reportArtifactProps["pinned"] == nil || reportArtifactProps["placement"] == nil {
+		t.Fatalf("unexpected report_artifact ordering properties: %v", reportArtifactProps)
 	}
 	for source, guidance := range map[string]string{
 		"initialize":       initResult.Instructions,

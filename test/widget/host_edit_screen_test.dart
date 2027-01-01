@@ -85,6 +85,7 @@ Host _testHost({
   agentHandoff: false,
   agentOrchestrator: false,
   connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 Snippet _testSnippet({
@@ -568,6 +569,31 @@ void main() {
         },
       );
     }
+
+    testWidgets('post-quantum SSH is opt-in and saved with the host', (
+      tester,
+    ) async {
+      final harness = await _pumpHostCreateScreen(tester);
+      await _fillRequiredHostFields(tester);
+      final toggle = find.byKey(const Key('host-require-pq-switch'));
+      await tester.scrollUntilVisible(
+        toggle,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+      await tester.tap(toggle);
+      await tester.pump();
+      expect(
+        find.textContaining('keyboard-interactive login are off'),
+        findsOneWidget,
+      );
+      await _tapBottomSave(tester);
+      expect(
+        harness.hostRepository.insertedHost!.requirePostQuantum.value,
+        isTrue,
+      );
+    });
 
     testWidgets('saves connect when the app opens', (tester) async {
       final harness = await _pumpHostCreateScreen(tester);

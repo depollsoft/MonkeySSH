@@ -4,9 +4,22 @@ part of 'sftp_screen.dart';
 /// `/`-rooted link names a missing host path.
 const _markdownRepositoryRootSearchDepth = 16;
 
-/// How long one image read over SFTP may take before it gives up its load
-/// slot, so a stalled read cannot hold back the images after it.
+/// How long the server may be silent before one image read over SFTP gives up
+/// its load slot, so a stalled read cannot hold back the images after it. A
+/// slow link can need longer for an image.
 const _markdownImageReadTimeout = Duration(seconds: 30);
+
+/// A document on screen, as last read, that images load for.
+class _MarkdownView {
+  /// Whether it was closed or read again, so nobody waits for its images.
+  bool gone = false;
+
+  /// The editor can hide the preview without closing the document.
+  GlobalKey? previewKey;
+
+  bool get wantsImages =>
+      !gone && (previewKey == null || previewKey!.currentContext != null);
+}
 
 /// On initial open we can fall back to source. Refreshing an existing
 /// rendered view instead reports the limit and preserves the previous view.
@@ -17,23 +30,32 @@ class _MarkdownTooLarge extends RemoteMarkdownReadException {
 /// Rendered Markdown documents: opening one, following its links, loading its
 /// images, and the editor's preview of one.
 extension _SftpScreenMarkdown on _SftpScreenState {
-  RemoteMarkdownDocumentActions get _markdownDocumentActions =>
-      RemoteMarkdownDocumentActions(
-        loadImage: _loadMarkdownImage,
-        openRemotePath: _openMarkdownLink,
-        openImage: _openMarkdownImage,
-        describeDirectory: _describeMarkdownDirectory,
-      );
+  RemoteMarkdownDocumentActions _markdownDocumentActions(
+    _MarkdownView Function() view,
+  ) => RemoteMarkdownDocumentActions(
+    loadImage: (source) => _loadMarkdownImage(source, view()),
+    openRemotePath: _openMarkdownLink,
+    openImage: _openMarkdownImage,
+    describeDirectory: _describeMarkdownDirectory,
+  );
 
   /// Renders the unsaved text of a Markdown file the editor has open.
-  RemoteEditorPreviewBuilder? _markdownPreviewBuilder(String remotePath) =>
-      isMarkdownFileName(remotePath)
-      ? (context, text) => RemoteMarkdownDocumentBody(
-          remotePath: remotePath,
-          text: text,
-          actions: _markdownDocumentActions,
-        )
-      : null;
+  RemoteEditorPreviewBuilder? _markdownPreviewBuilder(
+    String remotePath,
+    _MarkdownView view,
+  ) {
+    if (!isMarkdownFileName(remotePath)) {
+      return null;
+    }
+    final actions = _markdownDocumentActions(() => view);
+    final key = view.previewKey = GlobalKey();
+    return (context, text) => RemoteMarkdownDocumentBody(
+      key: key,
+      remotePath: remotePath,
+      text: text,
+      actions: actions,
+    );
+  }
 
   String _describeMarkdownDirectory(String directory) {
     final home = _homeDirectoryPath;
@@ -117,6 +139,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       return;
     }
     _markdownSessionCount++;
+    var view = _MarkdownView();
     await _showDocument(
       directory: folder,
       fileName: file.filename,
@@ -124,12 +147,15 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       document: RemoteMarkdownViewerScreen(
         remotePath: remotePath,
         initialText: text,
-        actions: _markdownDocumentActions,
+        actions: _markdownDocumentActions(() => view),
         // A refresh also reloads images: the files behind them may have
         // changed even when the document's text has not.
-        reload: () {
+        reload: () async {
+          final text = await _readMarkdownText(remotePath);
+          view.gone = true;
+          view = _MarkdownView();
           _markdownImageCache.clear();
-          return _readMarkdownText(remotePath);
+          return text;
         },
         // The size the listing reported goes stale once the file is
         // edited; the editor checks what it reads.
@@ -145,11 +171,13 @@ extension _SftpScreenMarkdown on _SftpScreenState {
         closeButton: !fromLink,
       ),
     );
-    _endMarkdownSession();
+    _endMarkdownSession(view);
   }
 
-  /// Forgets loaded images once no document or preview is left to show them.
-  void _endMarkdownSession() {
+  /// Stops loading images for [view], and forgets those that were loaded once
+  /// no document or preview is left to show them.
+  void _endMarkdownSession(_MarkdownView view) {
+    view.gone = true;
     _markdownSessionCount--;
     if (_markdownSessionCount <= 0) {
       _markdownSessionCount = 0;
@@ -288,42 +316,64 @@ extension _SftpScreenMarkdown on _SftpScreenState {
     return null;
   }
 
-  Future<Uint8List?> _loadMarkdownImage(MarkdownImageSource source) =>
-      _markdownImageCache.load(source.cacheKey, () async {
-        switch (source) {
-          case MarkdownRemoteImageSource():
-            return _readMarkdownRemoteImage(source);
-          case MarkdownWebImageSource(:final uri):
-            return fetchWebImageBytes(uri);
-          case MarkdownDataImageSource(:final uri):
-            try {
-              return uri.data?.contentAsBytes();
-            } on FormatException {
-              return null;
-            }
+  Future<Uint8List?> _loadMarkdownImage(
+    MarkdownImageSource source,
+    _MarkdownView view,
+  ) => _markdownImageCache.load(source.cacheKey, view, (wanted) async {
+    switch (source) {
+      case MarkdownRemoteImageSource():
+        return _readMarkdownRemoteImage(source, wanted);
+      case MarkdownWebImageSource(:final uri):
+        return fetchWebImageBytes(uri);
+      case MarkdownDataImageSource(:final uri):
+        try {
+          return uri.data?.contentAsBytes();
+        } on FormatException {
+          return null;
         }
-      });
+    }
+  });
 
   Future<Uint8List?> _readMarkdownRemoteImage(
     MarkdownRemoteImageSource source,
+    bool Function() wanted,
   ) async {
     final sftp = _sftp;
     if (sftp == null) {
       return null;
     }
-    Future<Uint8List?> read(String remotePath) async {
-      final bytes = await withSftpOperationTimeout(
-        _readFileBytes(remotePath, maxSftpPreviewBytes + 1),
-        timeout: _markdownImageReadTimeout,
-      );
-      return bytes.length > maxSftpPreviewBytes ? null : bytes;
-    }
+    Future<Uint8List?> read(String remotePath) => SftpClient.requestWithTimeout(
+      sftp,
+      _markdownImageReadTimeout,
+      () async {
+        final file = await sftp.open(remotePath);
+        try {
+          if (!wanted()) return null;
+          final bytes = BytesBuilder(copy: false);
+          // What was asked for still arrives once nobody wants the image any
+          // more, so ask for less ahead than a file normally does.
+          await for (final chunk in file.read(
+            length: maxSftpPreviewBytes + 1,
+            maxPendingRequests: 16,
+          )) {
+            if (!wanted()) return null;
+            bytes.add(chunk);
+          }
+          return bytes.length > maxSftpPreviewBytes ? null : bytes.takeBytes();
+        } finally {
+          // A silent server must not hold the load slot any longer.
+          file.close().ignore();
+        }
+      },
+    );
 
     try {
       return await read(source.path);
     } on SftpStatusError catch (error) {
       final from = source.rootRelativeFrom;
-      if (error.code != SftpStatusCode.noSuchFile || from == null) {
+      if (!wanted() ||
+          error.code != SftpStatusCode.noSuchFile ||
+          from == null) {
         return null;
       }
       final fromRoot = await _repositoryRootPath(
@@ -331,7 +381,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
         source.path,
         documentPath: from,
       );
-      return fromRoot == null ? null : await read(fromRoot);
+      return fromRoot == null || !wanted() ? null : await read(fromRoot);
     } on Object catch (error) {
       if (error is! Exception && !isExpectedSshOperationError(error)) {
         rethrow;
@@ -384,7 +434,8 @@ class _MarkdownImageCache {
   /// taken this much, further images show their alt text instead.
   static const _deliveredBudgetBytes = 96 * 1024 * 1024;
 
-  final _entries = <String, Future<Uint8List?>>{};
+  final _entries =
+      <String, ({Future<Uint8List?> image, Set<_MarkdownView> views})>{};
   final _sizes = <String, int>{};
   final _waiting = Queue<Completer<void>>();
   var _retainedBytes = 0;
@@ -392,13 +443,23 @@ class _MarkdownImageCache {
   var _activeLoads = 0;
   var _generation = 0;
 
-  Future<Uint8List?> load(String key, Future<Uint8List?> Function() fetch) {
+  /// Loads the image [key] for [view], unless it is there or on its way.
+  ///
+  /// [fetch] is given a function that tells whether anyone still waits.
+  Future<Uint8List?> load(
+    String key,
+    _MarkdownView view,
+    Future<Uint8List?> Function(bool Function() wanted) fetch,
+  ) {
     final existing = _entries[key];
     if (existing != null) {
-      return existing;
+      existing.views.add(view);
+      return existing.image;
     }
     final generation = _generation;
-    final future = _limited(fetch, generation).then<Uint8List?>(
+    final views = {view};
+    bool wanted() => views.any((view) => view.wantsImages);
+    final future = _limited(fetch, wanted).then<Uint8List?>(
       (bytes) {
         if (generation != _generation) {
           return bytes;
@@ -425,12 +486,12 @@ class _MarkdownImageCache {
         return null;
       },
     );
-    _entries[key] = future;
+    _entries[key] = (image: future, views: views);
     return future;
   }
 
-  /// Forgets every image. Loads still waiting for a slot give up instead of
-  /// fetching for a document that is gone.
+  /// Forgets every image. Loads still waiting for a slot give up if their
+  /// document is gone.
   void clear() {
     _generation++;
     _entries.clear();
@@ -457,11 +518,11 @@ class _MarkdownImageCache {
   }
 
   Future<Uint8List?> _limited(
-    Future<Uint8List?> Function() fetch,
-    int generation,
+    Future<Uint8List?> Function(bool Function() wanted) fetch,
+    bool Function() wanted,
   ) async {
     while (true) {
-      if (generation != _generation) {
+      if (!wanted()) {
         _wakeNext();
         return null;
       }
@@ -474,7 +535,7 @@ class _MarkdownImageCache {
     }
     _activeLoads++;
     try {
-      return await fetch();
+      return await fetch(wanted);
     } finally {
       _activeLoads--;
       _wakeNext();

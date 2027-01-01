@@ -156,6 +156,7 @@ typedef HostEditDraft = ({
   bool startClisInYoloMode,
   bool autoForwardPorts,
   bool connectOnLaunch,
+  bool requirePostQuantum,
   HostNotificationPrefs notificationPrefs,
   HostAgentFeatures agentFeatures,
 });
@@ -650,6 +651,7 @@ class HostEditViewModel extends Notifier<HostEditState> {
       remoteMuxBackend: normalizedRemoteMuxBackend,
       autoForwardPorts: draft.autoForwardPorts,
       connectOnLaunch: draft.connectOnLaunch,
+      requirePostQuantum: draft.requirePostQuantum,
       portProxyName: portProxyName,
       isFavorite: draft.isFavorite,
       notificationPrefs: draft.notificationPrefs,

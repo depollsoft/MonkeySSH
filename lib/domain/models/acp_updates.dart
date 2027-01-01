@@ -807,6 +807,9 @@ final class AcpDiffPatch implements AcpExtensible {
   );
 }
 
+/// The [AcpDiffPatch.format] of [AcpToolDiff.leftOut].
+const kAcpLeftOutDiffFormat = 'monkeymux_left_out';
+
 /// A file diff attached to a tool call (supports both v1 `path`/`oldText`/
 /// `newText` and v2 `changes` + optional `patch`).
 @immutable
@@ -821,6 +824,25 @@ final class AcpToolDiff extends AcpToolContent {
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
+
+  /// Stands for a diff of the file at [path], or of all in [changes], that is
+  /// too large to keep.
+  factory AcpToolDiff.leftOut(
+    String path, {
+    List<AcpDiffChange> changes = const [],
+  }) => AcpToolDiff(
+    path: path,
+    newText: '',
+    patch: const AcpDiffPatch(format: kAcpLeftOutDiffFormat, text: ''),
+    changes: List.unmodifiable([
+      for (final change in changes)
+        AcpDiffChange(
+          operation: change.operation,
+          path: change.path,
+          oldPath: change.oldPath,
+        ),
+    ]),
+  );
 
   /// Parses a tool diff.
   factory AcpToolDiff.fromJson(AcpJsonMap json) {
@@ -869,6 +891,9 @@ final class AcpToolDiff extends AcpToolContent {
 
   /// Whether this diff carries ACP v2 structured `changes` or `patch`.
   bool get isV2 => changes.isNotEmpty || patch != null;
+
+  /// Whether this is an [AcpToolDiff.leftOut].
+  bool get isLeftOut => patch?.format == kAcpLeftOutDiffFormat;
 
   @override
   final AcpJsonMap meta;

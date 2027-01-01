@@ -42,14 +42,49 @@ func TestOrchestratorMcpToolReportAndRemoveArtifact(t *testing.T) {
 	if reportRes.IsError {
 		t.Fatalf("report_artifact failed: %s", reportRes.Text)
 	}
+	if !strings.Contains(reportRes.Text, `"pinned": true`) || !strings.Contains(reportRes.Text, `"order": 1`) {
+		t.Fatalf("expected active PR report to default to pinned order 1: %s", reportRes.Text)
+	}
+
+	// Report a newer file and a background issue; PR should stick first, file second, issue last.
+	fileRes := client.callTool(ctx, "report_artifact", json.RawMessage(`{
+		"kind": "file",
+		"path": "/tmp/report.md",
+		"title": "Summary report"
+	}`))
+	if fileRes.IsError || !strings.Contains(fileRes.Text, `"order": 2`) {
+		t.Fatalf("file report_artifact failed: %+v", fileRes)
+	}
+
+	issueRes := client.callTool(ctx, "report_artifact", json.RawMessage(`{
+		"kind": "issue",
+		"url": "https://github.com/depollsoft/MonkeySSH/issues/99",
+		"title": "Context issue",
+		"placement": "back"
+	}`))
+	if issueRes.IsError || !strings.Contains(issueRes.Text, `"order": 3`) {
+		t.Fatalf("issue report_artifact failed: %+v", issueRes)
+	}
+
+	badPlacement := client.callTool(ctx, "report_artifact", json.RawMessage(`{
+		"kind": "file",
+		"path": "/tmp/report.md",
+		"placement": "sideways"
+	}`))
+	if !badPlacement.IsError {
+		t.Fatalf("expected invalid placement to fail: %+v", badPlacement)
+	}
 
 	listRes := client.callTool(ctx, "list_windows", json.RawMessage(`{}`))
 	if listRes.IsError {
 		t.Fatalf("list_windows failed: %s", listRes.Text)
 	}
-	if !strings.Contains(listRes.Text, "https://github.com/depollsoft/MonkeySSH/pull/1447") ||
+	prPos := strings.Index(listRes.Text, "https://github.com/depollsoft/MonkeySSH/pull/1447")
+	filePos := strings.Index(listRes.Text, "/tmp/report.md")
+	issuePos := strings.Index(listRes.Text, "https://github.com/depollsoft/MonkeySSH/issues/99")
+	if prPos < 0 || filePos < 0 || issuePos < 0 || !(prPos < filePos && filePos < issuePos) ||
 		!strings.Contains(listRes.Text, `"number": 1447`) {
-		t.Fatalf("list_windows missing reported artifact: %s", listRes.Text)
+		t.Fatalf("list_windows missing ordered artifacts: %s", listRes.Text)
 	}
 
 	removeRes := client.callTool(ctx, "remove_artifact", json.RawMessage(`{

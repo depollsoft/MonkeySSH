@@ -105,6 +105,7 @@ import '../../domain/services/settings_service.dart';
 import '../../domain/services/shell_completion_service.dart';
 import '../../domain/services/ssh_error_policy.dart';
 import '../../domain/services/ssh_exec_queue.dart';
+import '../../domain/services/ssh_security.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/terminal_command_mark_tracker.dart';
@@ -169,6 +170,7 @@ import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';
 import '../widgets/snippet_key_sender.dart';
+import '../widgets/ssh_security_details.dart';
 import '../widgets/system_bottom_inset.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_command_blocks_sheet.dart';
@@ -16160,7 +16162,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             child: InkWell(
               borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
               onTap: () => unawaited(
-                _showConnectionDetails(connectionLabel, titleSubtitle()),
+                _showConnectionDetails(
+                  connectionLabel,
+                  titleSubtitle(),
+                  connectionState == SshConnectionState.connected
+                      ? _observedSession ?? activeSession
+                      : null,
+                ),
               ),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 48),
@@ -16219,59 +16227,69 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   /// The compact title elides long account, session and program names.
   /// Reveal the same identity without taking a row away from the terminal.
-  Future<void> _showConnectionDetails(String status, String subtitle) =>
-      showModalBottomSheet<void>(
-        context: context,
-        requestFocus: terminalOverlayRouteRequestFocus(context),
-        isScrollControlled: true,
-        useSafeArea: true,
-        showDragHandle: true,
-        builder: (context) {
-          final theme = Theme.of(context);
-          return SafeArea(
-            top: false,
-            minimum: EdgeInsets.only(
-              bottom: MediaQuery.viewInsetsOf(context).bottom,
-            ),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
+  Future<void> _showConnectionDetails(
+    String status,
+    String subtitle,
+    SshSession? session,
+  ) => showModalBottomSheet<void>(
+    context: context,
+    requestFocus: terminalOverlayRouteRequestFocus(context),
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (context) {
+      final theme = Theme.of(context);
+      return SafeArea(
+        top: false,
+        minimum: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
                 children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          _host?.label ?? 'Terminal',
-                          style: FluttyTheme.displayMono(
-                            color: theme.colorScheme.onSurface,
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Close connection details',
-                        icon: const Icon(Icons.close),
-                        onPressed: () => Navigator.pop(context),
-                      ),
-                    ],
-                  ),
-                  Text(status, style: theme.textTheme.bodyMedium),
-                  if (subtitle.isNotEmpty) ...[
-                    const SizedBox(height: 16),
-                    SelectableText(
-                      subtitle,
-                      style: FluttyTheme.monoStyle.copyWith(
+                  Expanded(
+                    child: Text(
+                      _host?.label ?? 'Terminal',
+                      style: FluttyTheme.displayMono(
                         color: theme.colorScheme.onSurface,
                       ),
                     ),
-                  ],
+                  ),
+                  IconButton(
+                    tooltip: 'Close connection details',
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.pop(context),
+                  ),
                 ],
               ),
-            ),
-          );
-        },
+              Text(status, style: theme.textTheme.bodyMedium),
+              if (subtitle.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                SelectableText(
+                  subtitle,
+                  style: FluttyTheme.monoStyle.copyWith(
+                    color: theme.colorScheme.onSurface,
+                  ),
+                ),
+              ],
+              if (session != null && !isAppReviewDemoSession(session)) ...[
+                if (sshSecurityOf(session.client) case final security?)
+                  SshSecurityDetails(security: security),
+                for (final (index, client) in session.dependentClients.indexed)
+                  if (sshSecurityOf(client) case final security?)
+                    SshSecurityDetails(security: security, jump: index + 1),
+              ],
+            ],
+          ),
+        ),
       );
+    },
+  );
 
   PreferredSizeWidget? _buildTerminalAppBarBottom({
     required bool showsNativeAgent,

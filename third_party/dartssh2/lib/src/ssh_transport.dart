@@ -39,6 +39,17 @@ import '../dartssh2.dart';
 
 typedef SSHPrintHandler = void Function(String?);
 
+/// Algorithm names from a completed key exchange. A null MAC means that
+/// integrity is built into the cipher (AEAD).
+typedef SSHNegotiatedAlgorithms = ({
+  String keyExchange,
+  String hostKey,
+  String clientCipher,
+  String serverCipher,
+  String? clientMac,
+  String? serverMac,
+});
+
 /// Function called when host key is received.
 /// [type] is the host key algorithm that was negotiated, for example
 /// `ssh-ed25519` or `rsa-sha2-512`. For an RSA key it names the signature
@@ -224,6 +235,10 @@ class SSHTransport {
   /// Payload of the [SSH_Message_KexInit] sent by the other side. Kept to
   /// compute the exchange hash.
   late Uint8List _remoteKexInit;
+
+  /// Published on NEWKEYS, so an in-progress rekey does not expose proposals.
+  SSHNegotiatedAlgorithms? get negotiatedAlgorithms => _negotiatedAlgorithms;
+  SSHNegotiatedAlgorithms? _negotiatedAlgorithms;
 
   /// The selected key exchange algorithm type negotiated between the parties.
   SSHKexType? _kexType;
@@ -2201,6 +2216,14 @@ class SSHTransport {
     printTrace?.call('<- $socket: SSH_Message_NewKeys');
 
     _applyRemoteKeys();
+    _negotiatedAlgorithms = (
+      keyExchange: _kexType!.name,
+      hostKey: _hostkeyType!.name,
+      clientCipher: _clientCipherType!.name,
+      serverCipher: _serverCipherType!.name,
+      clientMac: _clientCipherType!.isAead ? null : _clientMacType!.name,
+      serverMac: _serverCipherType!.isAead ? null : _serverMacType!.name,
+    );
 
     // Key exchange round finished.
     _kexInProgress = false;
