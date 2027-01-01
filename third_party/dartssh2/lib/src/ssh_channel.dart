@@ -525,6 +525,21 @@ class SSHChannelController {
     );
   }
 
+  /// MonkeySSH patch: maximum bytes sent in one event-loop turn before
+  /// yielding to frame rendering and user input, as the transport does for
+  /// received packets.
+  static const _uploadByteBudget = 128 * 1024;
+
+  /// MonkeySSH patch: maximum time spent sending in one event-loop turn before
+  /// yielding. Sending compresses and encrypts, which is slow on old phones.
+  static const _uploadTimeBudgetMicros = 4000;
+
+  // MonkeySSH patch: what was sent since the last yield. It outlives a run of
+  // [_uploadLoop], which ends whenever the window is used up: on a fast link
+  // the window adjustment that starts the next run arrives in the same turn.
+  var _uploadedSinceYield = 0;
+  final _uploadStopwatch = Stopwatch();
+
   late final _uploadLoop = OnceSimultaneously(() async {
     while (true) {
       if (_remoteWindow <= 0) {
@@ -560,10 +575,20 @@ class SSHChannelController {
               data: data.bytes,
             );
 
+      _uploadStopwatch.start();
       sendMessage(message);
+      _uploadStopwatch.stop();
 
       _remoteWindow -= data.bytes.length;
       _pendingOutputBytes = max(0, _pendingOutputBytes - data.bytes.length);
+
+      _uploadedSinceYield += data.bytes.length;
+      if (_uploadedSinceYield >= _uploadByteBudget ||
+          _uploadStopwatch.elapsedMicroseconds >= _uploadTimeBudgetMicros) {
+        await Future<void>.delayed(Duration.zero);
+        _uploadedSinceYield = 0;
+        _uploadStopwatch.reset();
+      }
     }
   });
 
