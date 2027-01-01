@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -127,10 +128,12 @@ Future<T> withUploadReplyLimit<T>(
 /// Verify every directory entry that a path-based SFTP rename traverses.
 /// A private scratch folder cannot protect its own name from a writer in
 /// its parent. Only root and the staging account may control this chain.
+/// With [allowOwnGroup], a group that has no other member may write to it.
 Future<int?> _shareParentOwner(
   SftpClient sftp,
   String remotePath, {
   void Function()? checkCancelled,
+  bool allowOwnGroup = false,
 }) async {
   const refused = RemoteFileRefusedException(
     'Cannot verify a private upload path.',
@@ -139,6 +142,7 @@ Future<int?> _shareParentOwner(
   final root = _splitSftpWindowsDriveRoot(remotePath)?.root ?? '/';
   var directory = root;
   int? owner;
+  final writingGroups = <int?>{};
   final parts = remotePath.substring(root.length).split('/');
   for (var i = 0; i < parts.length; i++) {
     checkCancelled?.call();
@@ -150,18 +154,156 @@ Future<int?> _shareParentOwner(
     final uid = attrs?.userID;
     if (mode == null ||
         mode.type != SftpFileType.directory ||
-        mode.groupWrite ||
+        (mode.groupWrite && !allowOwnGroup) ||
         mode.otherWrite ||
         uid == null) {
       throw refused;
     }
+    if (mode.groupWrite) writingGroups.add(attrs?.groupID);
     if (uid != 0) {
       if (owner != null && owner != uid) throw refused;
       owner = uid;
     }
     if (i + 1 < parts.length) directory = joinRemotePath(directory, parts[i]);
   }
+  if (writingGroups.isNotEmpty) {
+    checkCancelled?.call();
+    final gid = writingGroups.singleOrNull;
+    if (owner == null ||
+        gid == null ||
+        !await _isAloneInGroup(sftp, uid: owner, gid: gid)) {
+      throw refused;
+    }
+  }
   return owner;
+}
+
+/// Whether the host's own lists show the account [uid], and nobody else, in
+/// the group [gid].
+///
+/// Ubuntu, Debian and others give each user such a group and let it write to
+/// new folders. Equal numbers alone would not show it, as an administrator can
+/// add others. Anything unclear counts as shared.
+Future<bool> _isAloneInGroup(
+  SftpClient sftp, {
+  required int uid,
+  required int gid,
+}) async {
+  // The group of `nobody`, whom systemd knows without any list.
+  if (gid == 65534) return false;
+  // Null stands for anything unclear. Systems read odd lines in their own ways:
+  // they end a name at a zero byte, skip spaces or cut large numbers short. So
+  // each line must have the plain form that leaves no doubt.
+  const maxBytes = 256 * 1024;
+  const name = r'[A-Za-z0-9_][A-Za-z0-9_.@$-]*';
+  const number = r'0|[1-9]\d{0,8}';
+  Future<List<RegExpMatch>?> read(String path, String form) async {
+    final file = await sftp.open(path);
+    try {
+      final bytes = await file.readBytes(length: maxBytes);
+      // Unlike UTF-8, this takes any bytes. Real names can be in any encoding.
+      final text = latin1.decode(bytes);
+      if (bytes.length >= maxBytes ||
+          !text.endsWith('\n') ||
+          text.contains(RegExp(r'[\x00-\x08\x0B-\x1F\x7F]'))) {
+        return null;
+      }
+      final plain = RegExp('^$form\$');
+      final lines = [
+        for (final line in text.split('\n'))
+          if (line.isNotEmpty && !line.startsWith('#')) plain.firstMatch(line),
+      ];
+      return lines.contains(null) ? null : lines.nonNulls.toList();
+    } finally {
+      unawaited(file.close().then<void>((_) {}, onError: (_) {}));
+    }
+  }
+
+  // The source `systemd` can find more members in files, or ask services. These
+  // services only know accounts that they made up, or what is checked here.
+  const services = {
+    '.',
+    '..',
+    'io.systemd.DropIn',
+    'io.systemd.DynamicUser',
+    'io.systemd.Machine',
+    'io.systemd.Multiplexer',
+    'io.systemd.NameServiceSwitch',
+    'io.systemd.NamespaceResource',
+  };
+  Future<List<RegExpMatch>?> find(String path) async =>
+      await RemoteFileService.exists(sftp, path) ? null : const [];
+  Future<List<RegExpMatch>?> findServices(String path) async {
+    try {
+      final entries = await sftp.listdir(path);
+      return entries.every((entry) => services.contains(entry.filename))
+          ? const []
+          : null;
+    } on SftpStatusError catch (error) {
+      if (error.code == SftpStatusCode.noSuchFile) return const [];
+      rethrow;
+    }
+  }
+
+  final List<List<RegExpMatch>?> lists;
+  try {
+    lists = await SftpClient.withRequestTimeout(
+      _uploadReplyLimit,
+      () => Future.wait([
+        read(
+          '/etc/passwd',
+          '($name):[^:]*:($number):($number):[^:]*:[^:]*:[^:]*',
+        ),
+        // With a password in the second field, others could join the group.
+        read('/etc/group', '($name):[x*!]*:($number):((?:$name(?:,$name)*)?)'),
+        read('/etc/nsswitch.conf', r'([a-z_]+):([\t -~]*)'),
+        read('/proc/self/mountinfo', '(?:[^ ]+ ){4}([^ ]+) .+'),
+        find('/etc/userdb'),
+        find('/run/userdb'),
+        find('/run/host/userdb'),
+        find('/usr/local/lib/userdb'),
+        find('/usr/lib/userdb'),
+        findServices('/run/systemd/userdb'),
+      ]),
+    ).timeout(_uploadReplyLimit);
+  } on SftpError {
+    return false;
+  } on TimeoutException {
+    return false;
+  }
+  if (lists.contains(null)) return false;
+  final [accounts, groups, sources, mounts, ...] = lists.nonNulls.toList();
+  // Without a mount at `/`, this is only a folder that the server shows as `/`.
+  // Its lists can be copies that leave out other members.
+  if (!mounts.any((mount) => mount[1] == '/')) return false;
+  // A directory service could put others in the group.
+  final lookups = sources.where(
+    (line) => const {'passwd', 'group', 'initgroups'}.contains(line[1]),
+  );
+  if (!{for (final line in lookups) line[1]}
+          .containsAll(const {'passwd', 'group'}) ||
+      !lookups
+          .expand((line) => line[2]!.trim().split(RegExp(r'\s+')))
+          .every(const {'files', 'systemd'}.contains)) {
+    return false;
+  }
+  final own = {
+    for (final account in accounts)
+      if (account[2] == '$uid') account[1],
+  };
+  // A name that is listed twice can also belong to another account.
+  for (final account in accounts) {
+    if (account[2] != '$uid') own.remove(account[1]);
+  }
+  final entries = groups.where((group) => group[2] == '$gid');
+  final members = {
+    for (final account in accounts)
+      if (account[3] == '$gid') account[1],
+    for (final group in entries)
+      for (final member in group[3]!.split(','))
+        if (member.isNotEmpty) member,
+  };
+  return entries.isNotEmpty && members.isNotEmpty && own.containsAll(members);
 }
 
 /// Attributes of a file just created through [file] at [path], from the
@@ -865,6 +1007,7 @@ class RemoteFileService {
 
   /// Check the directory chain once before staging a batch. A null owner
   /// means every directory belongs to root. An unverified path is refused.
+  /// The owner's own group may write to it, if nobody else is in that group.
   static Future<int?> batchStagingOwner(
     SftpClient sftp,
     String destination, {
@@ -873,6 +1016,7 @@ class RemoteFileService {
     sftp,
     joinRemotePath(destination, '.monkeyssh-upload'),
     checkCancelled: checkCancelled,
+    allowOwnGroup: true,
   );
 
   /// Uploads a stream into a remote file path.

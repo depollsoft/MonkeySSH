@@ -1258,6 +1258,288 @@ void registerPresentationScreensSftpBatchPoolTests() {
       },
     );
 
+    group('into a folder that its group can write to', () {
+      const u = 'u:x:1000:1000::/home/u:/bin/sh';
+      // With its comment, this makes a list of 256 KB, one byte too long.
+      final full = 'u:x:1000:\n#${'\ng:x:1:' * 37446}';
+      SftpFileAttrs folder(int mode, {int user = 1000, int group = 1000}) =>
+          SftpFileAttrs(
+            mode: SftpFileMode.value(0x4000 | mode),
+            userID: user,
+            groupID: group,
+          );
+
+      /// A host with the account `u`, whose folder `/to` has mode 0775.
+      DistantSftpClient server({
+        String? passwd = u,
+        String? group = 'u:x:1000:',
+        String? nsswitch = 'passwd: files systemd\ngroup:  files systemd',
+        String? mounts = '29 1 8:1 / / rw,noatime shared:1 - ext4 /dev/sda1 rw',
+        SftpFileAttrs? to,
+      }) {
+        final host = emptyHost()..directories.add('/to/sub');
+        void list(String path, String? lines) {
+          if (lines == null) return;
+          host.writeFile(path, '# comment\n$lines\n'.codeUnits);
+        }
+
+        list('/etc/passwd', passwd);
+        list('/etc/group', group);
+        list('/etc/nsswitch.conf', nsswitch);
+        list('/proc/self/mountinfo', mounts);
+        return DistantSftpClient(host)
+          ..folders['/'] = folder(0x1ED, user: 0, group: 0)
+          ..folders['/to'] = to ?? folder(0x1FD)
+          ..folders['/to/sub'] = folder(0x1FD);
+      }
+
+      Future<int?> owner(DistantSftpClient sftp, [String to = '/to']) =>
+          RemoteFileService.batchStagingOwner(sftp, to, checkCancelled: () {});
+
+      Future<DistantSftpClient> uploaded(DistantSftpClient sftp) async {
+        final names = [for (var i = 0; i < 40; i++) '$i.txt'];
+        final report = await upload(sftp, [
+          for (final name in names) local(name, name),
+        ]);
+        expect(report.allDone, isTrue);
+        expect(report.warning, isNull);
+        expect(
+          contentOf(sftp.host)
+            ..removeWhere((path, _) => path.startsWith(RegExp('/(etc|proc)/'))),
+          {for (final name in names) '/to/$name': name},
+        );
+        return sftp;
+      }
+
+      test('many files at once if nobody else is in it', () async {
+        final sftp = await uploaded(server());
+        expect(sftp.mostOpenFiles, sftpBatchWidth);
+        expect(sftp.linksAttempted, 40);
+      });
+
+      test('one at a time if somebody else is in it', () async {
+        final sftp = await uploaded(server(group: 'u:x:1000:www-data'));
+        expect(sftp.linksAttempted, 0);
+        // The lists are read together, before the first file.
+        expect(sftp.mostOpenFiles, 4);
+      });
+
+      test('one at a time if the lists cannot be read in time', () {
+        fakeAsync((clock) {
+          final sftp = server()..hangingFiles.add('/etc/group');
+          var ended = false;
+          unawaited(uploaded(sftp).then((_) => ended = true));
+          clock.elapse(const Duration(minutes: 5));
+          expect(ended, isTrue);
+          expect(sftp.linksAttempted, 0);
+        });
+      });
+
+      test('the numbers of the account and its group may differ', () async {
+        final sftp = server(
+          passwd: 'root:x:0:0::/root:/bin/sh\nu:x:1000:1234::/home/u:/bin/sh',
+          group: 'docker:x:1000:other\nu:x:1234:u',
+          nsswitch: 'passwd:\tfiles\tsystemd\ngroup:\tfiles',
+          to: folder(0x1FD, group: 1234),
+        )..folders['/to/sub'] = folder(0x1ED, group: 1234);
+        // Every host that systemd runs has this one.
+        const services = '/run/systemd/userdb';
+        sftp.host
+          ..directories.add(services)
+          ..writeFile('$services/io.systemd.DynamicUser', const []);
+        expect(await owner(sftp, '/to/sub'), 1000);
+      });
+
+      test('the lists have the usual system accounts', () async {
+        final sftp = server(
+          passwd:
+              'root:x:0:0:root:/root:/bin/bash\n'
+              'nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n'
+              '_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n'
+              'systemd-network:!*:998:998:Network Management:/:/sbin/nologin\n'
+              'Debian-exim:x:101:103::/var/spool/exim4:/usr/sbin/nologin\n'
+              'pc\$:x:1001:1001:A computer:/dev/null:/bin/false\n'
+              'first.last@example.com:x:1002:1002::/:\n'
+              'u:x:1000:1000:J\xc3\xbcrgen,Room 1,,:/home/u:/bin/zsh\n',
+          group:
+              'root:x:0:\n'
+              'sudo:x:27:u,first.last@example.com\n'
+              'systemd-journal:!*:999:\n'
+              'sync:*:4:\n\n'
+              'nogroup:x:65534:\n'
+              'u:x:1000:u',
+          nsswitch:
+              '#\tThe order matters.\n\n'
+              'passwd:         files systemd\n'
+              'group:          files systemd \n'
+              'hosts:  mymachines resolve [!UNAVAIL=return] files dns\n'
+              'netgroup:       nis',
+          mounts:
+              '22 29 0:20 / /proc rw,nosuid - proc proc rw\n'
+              '29 1 0:25 /@ / rw,relatime shared:1 - btrfs /dev/sda2 rw\n'
+              '70 29 7:1 / /media/a\\040b\xc3\xa0 ro - squashfs /dev/loop1 ro',
+        );
+        expect(await owner(sftp), 1000);
+      });
+
+      test('a list of just under 256 KB is read', () async {
+        final sftp = server(group: full.replaceFirst('#', ''));
+        expect(await owner(sftp), 1000);
+      });
+
+      final others = {
+        'another account has it as its main group': server(
+          passwd: '$u\nv:x:1001:1000::/home/v:/bin/sh',
+        ),
+        'it is a shared group': server(
+          group: 'u:x:1000:\ndevs:x:2000:u,v',
+          to: folder(0x5FD, group: 2000),
+        ),
+        'the owner is not in it': server(
+          group: 'u:x:1000:\ndevs:x:2000:',
+          to: folder(0x1FD, group: 2000),
+        ),
+        'it is not in the list': server(group: 'root:x:0:'),
+        'accounts also come from a directory service': server(
+          nsswitch: 'passwd: files sss\ngroup: files',
+        ),
+        'groups also come from a directory service': server(
+          nsswitch: 'passwd: files\ngroup: files [SUCCESS=merge] ldap',
+        ),
+        'memberships also come from a directory service': server(
+          nsswitch: 'passwd: files\ngroup: files\ninitgroups: files sss',
+        ),
+        'systemd may know other members': server()
+          ..host.directories.add('/etc/userdb'),
+        'another service may know other members': server()
+          ..host.directories.add('/run/systemd/userdb')
+          ..host.writeFile('/run/systemd/userdb/io.systemd.Home', const []),
+        'two names differ only in a space at the end': server(
+          passwd: '$u\nu\xa0:x:1001:1001::/:/bin/sh',
+          group: 'u:x:1000:u,u\xa0',
+        ),
+        'another account has the same name': server(
+          passwd: '$u\nv:x:1001:1000::/:/bin/sh\nv:x:1000:2000::/:/bin/sh',
+        ),
+        'two names differ only in bytes that are no text': server(
+          passwd: 'u\xff:x:1000:1000::/:/bin/sh\nu\xfe:x:1001:1000::/:/bin/sh',
+        ),
+        'the lists may include others': server(
+          nsswitch: 'passwd: compat\ngroup: compat',
+        ),
+        'it is the group of nobody': server(
+          passwd: 'u:x:1000:65534::/:/bin/sh',
+          group: 'u:x:65534:',
+          to: folder(0x1FD, group: 65534),
+        ),
+        'systemd may know other members from the administrator': server()
+          ..host.directories.add('/usr/local/lib/userdb'),
+        'a list includes another': server(passwd: '$u\n+::::::'),
+        'there is no list of accounts': server(passwd: null),
+        'there is no list of groups': server(group: null),
+        'the sources cannot be read': server(nsswitch: null),
+        'the server shows a folder of its own as the root': server(
+          mounts: '30 29 0:20 / /proc rw - proc proc rw',
+        ),
+        'the mounts cannot be read': server(mounts: null),
+        'the sources are not named': server(nsswitch: 'hosts: files dns'),
+        'a list makes no sense': server(group: 'u:x:1000:\nu'),
+        'a list is too long to read': server(group: '$full\nw:x:1000:v'),
+        'a list is just as long as may be read': server(group: full),
+        'a list ends within a line': server()
+          ..host.writeFile('/etc/group', 'u:x:1000:'.codeUnits),
+        // Systems end the name of a member there, and see `v`.
+        'a zero byte hides another member': server(
+          passwd:
+              '$u\nv:x:1001:2000::/:/bin/sh\n'
+              'v\x00w:x:1000:2000::/:/bin/sh',
+          group: 'u:x:1000:u,v\x00w',
+        ),
+        // Systems end a line there, and see the number 1000.
+        'the accounts have a zero byte': server(
+          passwd: '$u\nv:x:1001:1000\x00:/:/bin/sh',
+        ),
+        'the groups have a zero byte': server(group: 'u:x:1000:\nv:x:1\x00:'),
+        'the sources have a zero byte': server(
+          nsswitch: 'passwd: files\ngroup: files\ninitgroups\x00: files',
+        ),
+        'a comment about an account has a zero byte': server(
+          passwd: 'u:x:1000:1000:U\x00:/home/u:/bin/sh',
+        ),
+        // Only a line feed ends a line.
+        'a carriage return hides another member': server(
+          group: 'u:x:1000:\r#,v',
+        ),
+        'a number has a control character': server(
+          passwd: '$u\nv:x:1001:1000\x01::/:/bin/sh',
+        ),
+        // Some systems keep only the lower 32 bits, which are 1000.
+        'a number is too large': server(
+          passwd: '$u\nv:x:1001:${0x100000000 + 1000}::/:/bin/sh',
+        ),
+        for (final number in ['0x3e8', '+1000', ' 1000', '1000 ', '01000'])
+          'a number is written as "$number"': server(
+            passwd: '$u\nv:x:$number:2000::/:/bin/sh',
+            group: 'u:x:1000:v',
+          ),
+        'the number of a group starts with a zero': server(
+          passwd: '$u\nv:x:1001:01000::/:/bin/sh',
+        ),
+        // Systems also take a space for the colon.
+        'the sources have no colon': server(
+          nsswitch: 'passwd: files\ngroup: files\ninitgroups sss',
+        ),
+        'others can join it with a password': server(
+          group: r'u:$6$salt$hash:1000:',
+        ),
+        'everybody can write to it': server(to: folder(0x1FF)),
+        'everybody can write to it, but remove only their own': server(
+          to: folder(0x3FF),
+        ),
+        'it belongs to root': server(
+          passwd: 'root:x:0:0::/root:/bin/sh',
+          group: 'root:x:0:',
+          to: folder(0x1FD, user: 0, group: 0),
+        ),
+        'a folder above has another group': server(
+          to: folder(0x1FD, group: 2000),
+        ),
+        'a folder above has the own group, but not this one': server()
+          ..folders['/to/sub'] = folder(0x1FD, group: 2000),
+      };
+      for (final MapEntry(key: reason, value: sftp) in others.entries) {
+        test('not at once if $reason', () async {
+          await expectLater(
+            owner(
+              sftp,
+              reason.startsWith('a folder above') ? '/to/sub' : '/to',
+            ),
+            throwsA(isA<RemoteFileRefusedException>()),
+          );
+        });
+      }
+
+      test('a share still needs a folder that nobody else can write '
+          'to', () async {
+        final sftp = server();
+        await expectLater(
+          const RemoteFileService().createFileBytes(
+            sftp: sftp,
+            remotePath: '/to/shared.txt',
+            bytes: Uint8List(1),
+            requireStaging: true,
+          ),
+          throwsA(
+            isA<RemoteFileRefusedException>().having(
+              (error) => error.message,
+              'message',
+              'Cannot verify a private upload path.',
+            ),
+          ),
+        );
+      });
+    });
+
     test(
       'cancelling a direct upload never deletes a concurrent replacement',
       () async {

@@ -42,6 +42,12 @@ class DistantSftpClient extends Fake implements SftpClient {
   /// are all that is used on a host without posix-rename.
   bool plainRenameReplaces = false;
 
+  /// Attributes of folders by path, instead of the usual ones.
+  final folders = <String, SftpFileAttrs>{};
+
+  /// Files whose requests to open them are never answered.
+  final hangingFiles = <String>{};
+
   /// Answers plain renames with this error when set.
   SftpStatusError? plainRenameFailure;
 
@@ -160,6 +166,7 @@ class DistantSftpClient extends Fake implements SftpClient {
           );
         }
         if (!attr.isDirectory) return attr;
+        if (folders[path] case final attrs?) return attrs;
         return SftpFileAttrs(
           mode: shared && path == '/to'
               ? const SftpFileMode.value(0x41ff)
@@ -171,6 +178,10 @@ class DistantSftpClient extends Fake implements SftpClient {
   @override
   Future<void> setStat(String path, SftpFileAttrs attrs) =>
       _request(path, () => host.setStat(_found(path), attrs));
+
+  @override
+  Future<List<SftpName>> listdir(String path) =>
+      _request(path, () => host.listdir(path));
 
   @override
   Future<void> mkdir(String path, [SftpFileAttrs? attrs]) =>
@@ -268,6 +279,7 @@ class DistantSftpClient extends Fake implements SftpClient {
     String path, {
     SftpFileOpenMode mode = SftpFileOpenMode.read,
   }) => _request(path, () async {
+    if (hangingFiles.contains(path)) await Completer<void>().future;
     if (openFiles >= (maxOpenFiles ?? openFiles + 1)) {
       // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.failure, 'Failure');
