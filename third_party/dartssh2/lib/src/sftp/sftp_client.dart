@@ -554,6 +554,16 @@ class SftpClient {
           : answer is SftpDataPacket
               ? answer.data.length
               : 0;
+      // A piece larger than requested could skip the next piece and its
+      // error while still fitting in the original read.
+      if (moved > transfer.bytes) {
+        Error.throwWithStackTrace(
+          SftpError(
+            'Received $moved bytes for a ${transfer.bytes}-byte read',
+          ),
+          StackTrace.current,
+        );
+      }
       window.answered(transfer, moved);
       return answer;
     } finally {
