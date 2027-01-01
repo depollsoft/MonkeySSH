@@ -63,6 +63,7 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
   KeyLoginVerification verification = const KeyLoginVerification(success: true);
   Object? installError;
   Future<bool> Function(SshSession session, Host host)? sessionMatchesOverride;
+  bool sharedFile = false;
   final installedKeyIds = <int>[];
   final verifiedKeyIds = <int>[];
   final switches = <({int hostId, int keyId, bool removePassword})>[];
@@ -77,8 +78,13 @@ class _FakeInstallService extends AuthorizedKeyInstallService {
   @override
   Future<AuthorizedKeyInstallOutcome> installKey(
     SshSession session,
-    SshKey key,
-  ) async {
+    SshKey key, {
+    bool forAdministrators = false,
+  }) async {
+    if (sharedFile && !forAdministrators) {
+      return AuthorizedKeyInstallOutcome.confirmAdministrators;
+    }
+    expect(forAdministrators, sharedFile);
     installedKeyIds.add(key.id);
     // dartssh2's SSHError types are neither Exception nor Error, which is
     // exactly what this fake must reproduce.
@@ -242,6 +248,7 @@ void registerWidgetKeyInstallSheetTests() {
       session = MockSshSession();
       when(() => session.connectionId).thenReturn(1);
       when(() => session.hostId).thenReturn(5);
+      when(() => session.remoteIsWindows).thenReturn(false);
       keyService = _CountingKeyService(KeyRepository(db, secrets));
     });
 
@@ -341,6 +348,39 @@ void registerWidgetKeyInstallSheetTests() {
       );
       expect(find.text('No password is saved for it.'), findsOneWidget);
     });
+
+    testWidgets(
+      'Windows setup asks before granting shared administrator access',
+      (tester) async {
+        when(() => session.remoteIsWindows).thenReturn(true);
+        service.sharedFile = true;
+        await pumpSheet(tester);
+        await tester.tap(find.text('Install Key'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('any administrator'), findsOneWidget);
+        expect(service.installedKeyIds, isEmpty);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(service.installedKeyIds, isEmpty);
+        expect(service.verifiedKeyIds, isEmpty);
+        expect(service.switches, isEmpty);
+
+        await tester.tap(find.text('Install Key'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Add Key'));
+        await tester.pumpAndSettle();
+        expect(service.installedKeyIds, [9]);
+        expect(service.verifiedKeyIds, [9]);
+        await tester.tap(find.text('Keep Password'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+            r'added to %ProgramData%\ssh\administrators_authorized_keys',
+          ),
+          findsOneWidget,
+        );
+      },
+    );
 
     testWidgets('keeping the password leaves it as a fallback', (tester) async {
       await pumpSheet(tester);
@@ -910,29 +950,7 @@ void registerWidgetKeyInstallSheetTests() {
       );
 
       testWidgets(
-        'Windows session offers manual public key share instead of install',
-        (tester) async {
-          await pumpAuthorizedKeySheet(tester, remoteIsWindows: true);
-
-          expect(
-            find.textContaining('Windows hosts keep authorized keys outside'),
-            findsOneWidget,
-          );
-          expect(find.text('Share Public Key'), findsOneWidget);
-          expect(find.text('Install & Use Key'), findsNothing);
-
-          await tester.tap(find.text('Share Public Key'));
-          await tester.pumpAndSettle();
-
-          expect(find.byType(PublicKeyShareSheet), findsOneWidget);
-          expect(find.text('Share Install Command'), findsNothing);
-          expect(find.text('Copy Command'), findsNothing);
-          expect(service.installedKeyIds, isEmpty);
-        },
-      );
-
-      testWidgets(
-        'Windows Generate & Share Key catches errors and stays retryable',
+        'Windows Generate & Share Key stays retryable after an error',
         (tester) async {
           keyService.generateError = StateError('keychain unavailable');
           await pumpAuthorizedKeySheet(
@@ -940,21 +958,70 @@ void registerWidgetKeyInstallSheetTests() {
             remoteIsWindows: true,
             keys: const [],
           );
-
-          expect(find.text('Generate & Share Key'), findsOneWidget);
-          await tester.tap(find.text('Generate & Share Key'));
-          await tester.pumpAndSettle();
-
+          await tapVisible(tester, find.text('Generate & Share Key'));
           expect(
             find.text('Couldn’t generate a key. Try again.'),
             findsOneWidget,
           );
-          final button = tester.widget<FilledButton>(
-            find.byType(FilledButton).first,
+          expect(
+            tester
+                .widget<FilledButton>(find.byType(FilledButton).first)
+                .onPressed,
+            isNotNull,
           );
-          expect(button.onPressed, isNotNull);
         },
       );
+
+      testWidgets('Windows sessions can install and verify a key', (
+        tester,
+      ) async {
+        when(() => session.authenticatedPublicKey).thenReturn(_secondPublicKey);
+        await pumpAuthorizedKeySheet(tester, remoteIsWindows: true);
+        expect(updateSwitch, findsOneWidget);
+        expect(replaceSwitch, findsNothing);
+        await tapVisible(tester, find.text('Install & Use Key'));
+        expect(service.installedKeyIds, [9]);
+        expect(service.verifiedKeyIds, [9]);
+        expect(service.switches.single.keyId, 9);
+        expect(
+          find.text(r'added to %USERPROFILE%\.ssh\authorized_keys'),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets(
+        'Windows keeps manual instructions when the saved login changed',
+        (tester) async {
+          await pumpAuthorizedKeySheet(tester, remoteIsWindows: true);
+          service.sessionMatchesOverride = (_, _) async => false;
+          await tapVisible(tester, find.text('Install & Use Key'));
+          expect(service.installedKeyIds, isEmpty);
+          await tapVisible(tester, find.text('Add the Key by Hand'));
+          expect(
+            find.textContaining('administrators_authorized_keys'),
+            findsOneWidget,
+          );
+          expect(find.text('Copy Command'), findsNothing);
+        },
+      );
+
+      testWidgets('Windows install failures still offer manual sharing', (
+        tester,
+      ) async {
+        service.outcome = AuthorizedKeyInstallOutcome.fileNotWritable;
+        await pumpAuthorizedKeySheet(tester, remoteIsWindows: true);
+        await tapVisible(tester, updateSwitch);
+        await tapVisible(tester, find.text('Install Key'));
+        expect(
+          find.textContaining(r'%USERPROFILE%\.ssh\authorized_keys'),
+          findsOneWidget,
+        );
+        expect(service.verifiedKeyIds, isEmpty);
+        await tapVisible(tester, find.text('Add the Key by Hand'));
+        expect(find.byType(PublicKeyShareSheet), findsOneWidget);
+        expect(find.text('Share Install Command'), findsNothing);
+        expect(find.text('Copy Command'), findsNothing);
+      });
 
       testWidgets(
         'stale jump-host match result cannot overwrite a newer direct match',
