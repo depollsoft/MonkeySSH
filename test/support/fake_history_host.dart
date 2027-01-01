@@ -57,6 +57,9 @@ class FakeHistoryHost {
   /// Whether requests fail.
   bool fails = false;
 
+  /// Whether requests for a page fail.
+  bool failsPages = false;
+
   /// Holds back every answer until it completes.
   Completer<void>? gate;
 
@@ -273,7 +276,9 @@ class FakeHistoryHost {
     final answer = request['op'] == 'index' ? _index(request) : _page(request);
     // On its way.
     await gate?.future;
-    if (fails) throw const SocketException('gone');
+    if (fails || failsPages && request['op'] == 'page') {
+      throw const SocketException('gone');
+    }
     return base64Encode(gzip.encode(utf8.encode(jsonEncode(answer))));
   }
 

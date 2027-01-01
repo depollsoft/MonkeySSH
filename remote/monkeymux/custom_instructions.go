@@ -51,12 +51,34 @@ func (b customInstructionsBundle) HasInstructions() bool {
 	return strings.TrimSpace(b.Combined) != ""
 }
 
+// Many agents see the tool schema but never act on MCP initialize instructions.
+// Deliver this rule through their own instruction channel alongside any files.
+const taskStatusGuidance = "When your MonkeyMux workspace provides report_task_status, call it at the start of each assignment and whenever the task changes phase. " +
+	"Use in_progress before doing work, watching while waiting for a check or review, and needs_input immediately before asking the user to decide. " +
+	"If you verified that the whole assignment is complete and all changes actually merged, with no monitoring or action left for you or the user, " +
+	"make your final tool call report_task_status with status settled, complete true, merged true and no_follow_up true. " +
+	"An open PR, a queued merge, or an idle turn does not qualify. Only report your own work. " +
+	"If the tool is missing, unavailable or denied, continue the task normally."
+
+func (b customInstructionsBundle) withTaskStatus(env []string) customInstructionsBundle {
+	if !customInstructionsEnabled(env) || strings.Contains(b.Combined, taskStatusGuidance) {
+		return b
+	}
+	return b.withBuiltinInstruction("# MonkeyMux task status\n\n" + taskStatusGuidance)
+}
+
 // Many agents see an MCP tool schema without acting on initialize instructions.
 // Deliver this rule through their native instruction channel alongside any
 // custom instruction files when MonkeyMux MCP is enabled.
+const linkedArtifactOrderingGuidance = "Order artifacts thoughtfully with `pinned` and `placement` (`\"front\"`, `\"back\"`, or `\"keep\"`), because MonkeySSH shows the first few as quick-jump pills. " +
+	"Generally put newer artifacts first while keeping the pull request you are actively working on pinned first (`pinned: true`, the default for new open or draft PRs). " +
+	"Use good judgment: pass `pinned: false` for secondary or reference PRs, unpin an older PR when focus shifts, use `placement: \"back\"` for background context, and pin or promote a file or issue when that is what the user needs to open first. " +
+	"Merging or closing an artifact unpins it automatically."
+
 const linkedArtifactGuidance = "When your MonkeyMux workspace provides `report_artifact`, call it immediately after creating a pull request or issue with its canonical HTTPS URL, title, repository, number, and current status (`draft` or `open`). " +
 	"Call `report_artifact` again with the same URL when you observe a status change (`draft`, `open`, `merged`, or `closed`). " +
 	"Also report durable local files you create specifically for the user to inspect (such as specs, plans, reports, or generated images) with `kind: \"file\"` and `path`, not routine source edits. " +
+	linkedArtifactOrderingGuidance + " " +
 	"Do not report incidental links, repeat unchanged reports, or poll solely to refresh artifacts. Call `remove_artifact` if you reported an artifact in error."
 
 func (b customInstructionsBundle) withLinkedArtifacts(env []string) customInstructionsBundle {
@@ -74,6 +96,16 @@ func (b customInstructionsBundle) withTerminalLinkedArtifacts(env []string) cust
 		return b
 	}
 	return b.withLinkedArtifacts(env)
+}
+
+// Only a terminal launched with a MonkeyMux window token can report task status
+// for its own window.
+func (b customInstructionsBundle) withTerminalTaskStatus(env []string) customInstructionsBundle {
+	token, _ := envLookupValue(env, orchestratorWindowTokenEnvVar)
+	if strings.TrimSpace(token) == "" {
+		return b
+	}
+	return b.withTaskStatus(env)
 }
 
 func (b customInstructionsBundle) userBody() string {

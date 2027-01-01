@@ -43,6 +43,9 @@ import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
+import 'package:monkeyssh/presentation/models/acp_timeline.dart'
+    as presentation;
+import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 
 import '../../helpers/acp_background_probe.dart';
 
@@ -4628,9 +4631,128 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(entries, hasLength(1));
         expect(entries.single.status, AcpToolStatus.inProgress);
       });
+
+      final lines = [for (var i = 0; i < 9000; i++) 'line $i of this file'];
+      final file = lines.join('\n');
+      final edited = ([...lines]..[8990] = 'the new line').join('\n');
+      for (final (name, oldText, newText, shown) in [
+        ('an edit far down in a long file', file, edited, '+the new line'),
+        ('a long new file', null, file, kAcpDiffCutNotice),
+        (
+          'one long line',
+          'a' * 200000,
+          '${'a' * 199999}b',
+          RegExp(r'\+….*b\n'),
+        ),
+        (
+          'a new file of one long line',
+          null,
+          'a' * 200000,
+          '\n+${'a' * 100000}',
+        ),
+        (
+          'a file too large to keep',
+          file * 9,
+          edited * 9,
+          kAcpDiffLeftOutNotice,
+        ),
+      ]) {
+        test('a request to allow $name says what changes', () async {
+          final key = await startCopilot();
+          connector.servers[key.bridgeId]!.pushServerRequest(
+            'session/request_permission',
+            {
+              'sessionId': key.acpSessionId,
+              'toolCall': {
+                'toolCallId': 'edit-1',
+                'title': 'Edit main.dart',
+                'kind': 'edit',
+                'status': 'pending',
+                'content': [
+                  {
+                    'type': 'diff',
+                    'path': '/work/lib/main.dart',
+                    'oldText': oldText,
+                    'newText': newText,
+                  },
+                ],
+              },
+              'options': [
+                {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+              ],
+            },
+          );
+          await _pump();
+          final state = manager.state.byKeyValue(key.value)!;
+          expect(state.pendingPermissions, hasLength(1));
+          final card = mapAcpSessionTimeline(state)
+              .whereType<presentation.AcpToolCallEntry>()
+              .single
+              .toolCall;
+          expect('${card.diffs.single.unifiedDiff}\n', contains(shown));
+          expect(card.diffs.single.path, '/work/lib/main.dart');
+        });
+      }
     });
 
     group('capability wiring', () {
+      test('Antigravity Auto handles workspace edits but leaves command and MCP decisions to the agent', () async {
+        final capableConnector = _FakeConnector(
+          capabilityBinding: AcpHostCapabilityBinding(
+            fileSystem: _FakeCapabilityFileSystem(),
+            terminalExecutor: _FakeCapabilityTerminalExecutor(),
+          ),
+        );
+        final target = buildManagerWith(capableConnector);
+        final result = await target.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.antigravity,
+          cwd: '/repo',
+        );
+        final key = (result as AcpSessionLaunchStarted).key;
+        final server = capableConnector.servers[key.bridgeId]!
+          ..configOptionsAnswer = [
+            {
+              'type': 'select',
+              'id': 'mode',
+              'category': 'mode',
+              'name': 'Mode',
+              'currentValue': 'auto',
+              'options': [
+                for (final mode in ['default', 'accept-edits', 'auto', 'plan'])
+                  {'value': mode, 'name': mode},
+              ],
+            },
+          ];
+        await target.setConfigOption(key, configId: 'mode', value: 'auto');
+        Object request(String kind, Map<String, Object?> input) =>
+            server.pushServerRequest('session/request_permission', {
+              'sessionId': key.acpSessionId,
+              'toolCall': {
+                'toolCallId': input.keys.first,
+                'kind': kind,
+                'rawInput': input,
+              },
+              'options': [
+                {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+                {'optionId': 'deny', 'name': 'Deny', 'kind': 'reject_once'},
+              ],
+            });
+        final edit = request('edit', {'Path': '/repo/file'});
+        request('edit', {'path': '/repo/file', 'Path': '/outside/file'});
+        request('edit', {'Path': '/repo/file', 'path': '/repo/another'});
+        request('execute', {'CommandLine': 'command'});
+        request('execute', {'ServerName': 'test', 'ToolName': 'write'});
+        await _pump();
+        expect(server.permissionResponses[edit], {
+          'outcome': {'outcome': 'selected', 'optionId': 'allow'},
+        });
+        expect(
+          target.state.byKeyValue(key.value)!.pendingPermissions,
+          hasLength(4),
+        );
+      });
+
       test('routes fs/read_text_file through the resolved binding instead of '
           'leaving it unanswered', () async {
         final fileSystem = _FakeCapabilityFileSystem()

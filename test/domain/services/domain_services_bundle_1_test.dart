@@ -17,6 +17,7 @@ import 'port_forward_runtime_service_cases.dart';
 import 'remote_file_edit_session_cases.dart';
 import 'secure_transfer_custom_agents_cases.dart';
 import 'serial_task_queue_cases.dart';
+import 'session_sftp_client_cases.dart';
 import 'settings_service_cases.dart';
 import 'sftp_listing_cases.dart';
 import 'sftp_reply_limit_cases.dart';
@@ -44,6 +45,7 @@ void main() {
   registerDomainServicesRemoteFileEditSessionTests();
   registerDomainServicesSecureTransferCustomAgentsTests();
   registerDomainServicesSerialTaskQueueTests();
+  registerDomainServicesSessionSftpClientTests();
   registerDomainServicesSettingsServiceTests();
   registerDomainServicesSftpListingTests();
   registerDomainServicesSftpReplyLimitTests();

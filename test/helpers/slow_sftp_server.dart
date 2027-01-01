@@ -62,6 +62,9 @@ class SlowSftpServer {
   /// Whether the server has stopped and does nothing any more.
   bool silent = false;
 
+  /// Ends an outage: the server only gets on with its work after this.
+  Future<void>? outage;
+
   /// Answers a read in place of [disk].
   SftpPacket Function(SftpReadPacket request)? answersRead;
 
@@ -116,6 +119,7 @@ class SlowSftpServer {
   }
 
   Future<void> _carryOut(Uint8List packet) async {
+    await outage;
     if (silent) return;
     if (packet[0] == SftpInitPacket.packetType) {
       return _reply(
@@ -211,6 +215,8 @@ class SlowSftpServer {
         await disk.mkdir(reader.readUtf8());
       case SftpRmdirPacket.packetType:
         await disk.rmdir(reader.readUtf8());
+      case SftpRenamePacket.packetType:
+        await disk.renameNoReplace(reader.readUtf8(), reader.readUtf8());
       case SftpOpenDirPacket.packetType:
         final names = await disk.host.listdir(reader.readUtf8());
         final handle = '${++_opened}';

@@ -174,12 +174,14 @@ func openCodePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) 
 		return nil, nil, err
 	}
 	env = withAgentLaunchEnvironment(env, "OPENCODE_CLI_CONFIG_CONTENT", string(v2Content))
+	bundle := ctx.customInstructions()
 	if mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand(); ok {
-		if mergedEnv, err := withOpenCodeOrchestratorMcpEnv(env, mcpCmd, mcpArgs); err == nil {
+		if mergedEnv, added, err := withOpenCodeOrchestratorMcpEnv(env, mcpCmd, mcpArgs); err == nil && added {
 			env = mergedEnv
+			bundle = bundle.withTerminalTaskStatus(ctx.env)
 		}
 	}
-	if mergedEnv, err := withOpenCodeCustomInstructionsEnv(env, directory, ctx.customInstructions()); err == nil {
+	if mergedEnv, err := withOpenCodeCustomInstructionsEnv(env, directory, bundle); err == nil {
 		env = mergedEnv
 	}
 	return nil, env, nil

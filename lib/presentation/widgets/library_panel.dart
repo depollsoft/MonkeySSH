@@ -18,6 +18,7 @@ class LibraryPanel extends StatefulWidget {
     this.secondary,
     this.canArrange = false,
     this.views,
+    this.viewAction,
     super.key,
   });
 
@@ -38,6 +39,9 @@ class LibraryPanel extends StatefulWidget {
 
   /// Ways to view the collection, shown in place of [title].
   final PanelViews? views;
+
+  /// Optional toggle for the selected view, next to the search action.
+  final Widget? viewAction;
 
   /// Builds the list with a normalized query and the active editing mode.
   final Widget Function(String query, bool arranging) builder;
@@ -126,7 +130,9 @@ class _LibraryPanelState extends State<LibraryPanel> {
       );
     }
     final width =
-        bounds.maxWidth * 14 / MediaQuery.textScalerOf(context).scale(14);
+        (bounds.maxWidth - (widget.viewAction == null ? 0 : 48)) *
+        14 /
+        MediaQuery.textScalerOf(context).scale(14);
     // A second title takes the room of the labels on narrow panels.
     final views = widget.views;
     final compact = width < (views == null ? 600 : 660);
@@ -148,6 +154,7 @@ class _LibraryPanelState extends State<LibraryPanel> {
       title: widget.title,
       views: views,
       actions: [
+        ?widget.viewAction,
         if (widget.count > 0)
           IconButton(
             tooltip: 'Search ${widget.title}',

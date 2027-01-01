@@ -319,6 +319,16 @@ do {
       now: Date(timeIntervalSince1970: seconds)
     )?.text
   }
+  let digest = SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+  equal(LiveActivityLink.waiting?.absoluteString, "monkeyssh://activity/waiting", "local queue")
+  for kind in [PushEventKind.input, .permission] {
+    equal(LiveActivityLink.event(kind, payload: payload)?.absoluteString,
+          "monkeyssh://activity/waiting/\(digest)", "request with queue fallback")
+  }
+  for kind in [PushEventKind.finished, .alert] {
+    equal(LiveActivityLink.event(kind, payload: payload)?.absoluteString,
+          "monkeyssh://activity/\(digest)", "ordinary event")
+  }
   equal(activity("permission")?.title, "Codex needs approval", "activity title")
   equal(activity("input")?.body, "Task · Box", "activity detail")
   equal(activity("finished")?.title, "Codex finished", "activity completion")

@@ -6,6 +6,8 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart' as crypto;
 import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/hostkey/hostkey_certificate.dart'
+    show verifySSHSignature;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
@@ -158,8 +160,26 @@ bool _verifyRsa(
 /// Registers tests from ssh_agent_forwarding_test.dart.
 void registerDomainServicesSshAgentForwardingTests() {
   group('ssh_agent_forwarding', () {
+    test(
+      'strict negotiation is identical with and without a forwarded agent',
+      () {
+        for (final handler in [null, _MockAgentHandler()]) {
+          final client = createSshClient(
+            _IdleSocket(),
+            username: 'demo',
+            requirePostQuantum: true,
+            agentHandler: handler,
+          );
+          addTearDown(client.close);
+          expect(client.algorithms.kex, [SSHKexType.mlkem768x25519]);
+          expect(client.algorithms.hostkey, [SSHHostkeyType.mlDsa44Ed25519]);
+          expect(client.preferredAuthMethods, [SSHAuthMethod.publicKey]);
+        }
+      },
+    );
+
     test('sends keepalives half as often while the app is off screen', () {
-      final client = createAgentForwardingSshClient(
+      final client = createSshClient(
         _IdleSocket(),
         username: 'demo',
         agentHandler: _MockAgentHandler(),
@@ -177,21 +197,21 @@ void registerDomainServicesSshAgentForwardingTests() {
     });
 
     test('transfers leave room only while somebody uses the app', () {
-      final client = createAgentForwardingSshClient(
-        _IdleSocket(),
-        username: 'demo',
-        agentHandler: _MockAgentHandler(),
-      );
       final level = UserEngagementMonitor.instance.level;
-      addTearDown(() {
+      addTearDown(() => level.value = UserEngagement.interacting);
+      for (final handler in [null, _MockAgentHandler()]) {
+        final client = createSshClient(
+          _IdleSocket(),
+          username: 'demo',
+          agentHandler: handler,
+        );
+        addTearDown(client.close);
         level.value = UserEngagement.interacting;
-        client.close();
-      });
-
-      expect(client.transfersLeaveRoom!(), isTrue);
-      for (final other in [UserEngagement.watching, UserEngagement.away]) {
-        level.value = other;
-        expect(client.transfersLeaveRoom!(), isFalse);
+        expect(client.transfersLeaveRoom!(), isTrue);
+        for (final other in [UserEngagement.watching, UserEngagement.away]) {
+          level.value = other;
+          expect(client.transfersLeaveRoom!(), isFalse);
+        }
       }
     });
 
@@ -280,6 +300,39 @@ void registerDomainServicesSshAgentForwardingTests() {
     });
 
     group('signing', () {
+      test('forwards a hybrid key and requires both signatures', () async {
+        final key = OpenSSHMlDsa44Ed25519KeyPair.generate('hybrid');
+        final agent = forwarding(
+          keys: [SshAgentKey(label: 'test', identity: key)],
+        );
+        final blob = _readIdentities(
+          await agent.handleRequest(_requestIdentities),
+        ).single.blob;
+        expect(blob, key.toPublicKey().encode());
+        expect(looksLikeSshHostKeyBlob(blob), isTrue);
+        final data = _userauthData(keyBlob: blob, algorithm: key.type);
+        final response = await agent.handleRequest(_signRequest(blob, data));
+        final decoded = _readSignResponse(response);
+        expect(decoded.algorithm, 'ssh-mldsa44-ed25519');
+        expect(decoded.signature, hasLength(2420 + 64));
+        final signature = readSshString(response, 1)!;
+        expect(verifySSHSignature(blob, signature, data), isTrue);
+        expect(verifySSHSignature(blob, signature, Uint8List(0)), isFalse);
+        for (final offset in [signature.length - 65, signature.length - 1]) {
+          final changed = Uint8List.fromList(signature);
+          changed[offset] ^= 1;
+          expect(verifySSHSignature(blob, changed, data), isFalse);
+        }
+        expect(
+          verifySSHSignature(blob, Uint8List.fromList([...signature, 0]), data),
+          isFalse,
+        );
+        expect(
+          verifySSHSignature(blob.sublist(0, blob.length - 1), signature, data),
+          isFalse,
+        );
+      });
+
       test('signs a user-auth request with an Ed25519 key', () async {
         final agent = forwarding();
         final blob = ed25519.toPublicKey().encode();
