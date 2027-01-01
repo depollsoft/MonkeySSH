@@ -211,6 +211,7 @@ extension _SftpScreenBatchActions on _SftpScreenState {
   }
 
   void _startBatchSelection([SftpName? file]) {
+    _cancelPendingOpen();
     _filterFocus.unfocus();
     _clearHighlightedFile();
     _update(() {

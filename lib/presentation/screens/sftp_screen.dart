@@ -362,6 +362,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   String _currentPath = '/';
   int _directoryRequest = 0;
   int _entryTap = 0;
+  // Only the initial load belongs to Files. An open editor owns its
+  // own saves, reloads and unsaved changes.
+  ({String path, SftpClient sftp, RemoteFileDownloadCancelToken token})?
+  _openingEditor;
   final _folderRevision = ValueNotifier<int>(0);
   ({String path, Route<Object?> route})? _folderPreview;
   List<SftpName> _files = [];
@@ -492,6 +496,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     // Work started here stops with the browser rather than running on with
     // no progress, Cancel or results.
     _connectionAttempt?.cancel();
+    _stopOpeningEditor();
     _shareReceipt?.dispose();
     _batchProgress?.cancel();
     _flushPendingFilterSave();
@@ -844,6 +849,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     bool showRefreshProgress = true,
   }) async {
     final request = requestGeneration ?? ++_directoryRequest;
+    if (request == _directoryRequest) _stopOpeningEditor();
     // Every path, including a reconnect started here, ends by clearing the
     // refresh bar if this is still the latest request.
     try {
@@ -1810,6 +1816,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         !_batchRunning,
     onPopInvokedWithResult: (didPop, _) {
       if (didPop) {
+        _cancelPendingOpen();
         return;
       }
       // Back walks folder history first, also while selecting or choosing
@@ -2354,6 +2361,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   void _handleFileTap(SftpName file, {String? directory}) {
     _clearHighlightedFile();
+    final pending = _openingEditor;
+    if (pending != null) {
+      if (!_selectionActive &&
+          _movingFiles == null &&
+          identical(pending.sftp, _sftp) &&
+          pending.path ==
+              joinRemotePath(directory ?? _currentPath, file.filename)) {
+        return;
+      }
+      _stopOpeningEditor();
+    }
     _entryTap++;
     // A batch selection takes the link itself. A file picker can open folders.
     if (file.attr.isSymbolicLink && (_isSelectionMode || !_selectionActive)) {
@@ -2439,8 +2457,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
     }
 
-    // A link that is still being looked up must not change the folder now.
-    _entryTap++;
+    _cancelPendingOpen();
     _clearHighlightedFile();
     final previewKind = resolveSftpPreviewKind(
       isDirectory: file.attr.isDirectory,
@@ -3658,6 +3675,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
     final request = _directoryRequest;
+    final tap = _entryTap;
+    final client = _sftp;
     var preview = false;
     try {
       preview = await ref
@@ -3666,7 +3685,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     } on Exception {
       // A failed preference read must not opt the user into running scripts.
     }
-    if (!mounted || request != _directoryRequest) return;
+    if (!mounted ||
+        request != _directoryRequest ||
+        _entryTap != tap ||
+        !identical(_sftp, client)) {
+      return;
+    }
     if (preview) {
       await _openHtmlFile(file, directory: directory, fragment: fragment);
       return;
@@ -4093,6 +4117,16 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
   }
 
+  void _cancelPendingOpen() {
+    _entryTap++;
+    _stopOpeningEditor();
+  }
+
+  void _stopOpeningEditor() {
+    _openingEditor?.token.cancel();
+    _openingEditor = null;
+  }
+
   /// Opens [file] in the editor and returns whether it saved, over the
   /// file or as a copy. [directory] defaults to the browser's folder.
   Future<bool> _editTextFile(
@@ -4132,11 +4166,27 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       remotePath: remotePath,
       service: ref.read(remoteFileServiceProvider),
     );
+    _stopOpeningEditor();
+    // A file opened from the browser must not cover a newer route. Links
+    // inside a document can also open the editor while Files is offstage.
+    final browser = ModalRoute.of(context);
+    final fromBrowser = browser?.isCurrent ?? false;
+    final opening = _openingEditor = (
+      path: remotePath,
+      sftp: _sftp!,
+      token: RemoteFileDownloadCancelToken(),
+    );
+    bool current() =>
+        _openingEditor == opening &&
+        identical(_sftp, opening.sftp) &&
+        (!fromBrowser || browser!.isCurrent);
     try {
       final snapshot = await editSession.read(
-        _sftp!,
+        opening.sftp,
         maxBytes: maxSftpEditableBytes + 1,
+        cancelToken: opening.token,
       );
+      if (!mounted || !current()) return false;
       final bytes = snapshot.bytes;
 
       final loadedMessage = resolveSftpTextEditBlockMessage(
@@ -4154,6 +4204,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       editSession.accept(snapshot);
 
       return await _openRemoteTextEditor(
+        claimOpen: () {
+          if (!current()) return false;
+          _openingEditor = null;
+          return true;
+        },
         previewBuilder: previewBuilder,
         fileName: file.filename,
         directory: directory,
@@ -4167,12 +4222,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (e is! Exception && !isExpectedSshOperationError(e)) {
         rethrow;
       }
+      if (!mounted || !current()) return false;
       _showSftpFailureSnackBar(
         message: 'Could not open file. Check permissions and try again.',
         eventName: 'edit_failed',
         error: e,
       );
       return false;
+    } finally {
+      if (_openingEditor == opening) _openingEditor = null;
     }
   }
 
@@ -4185,8 +4243,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required RemoteFileEditSession editSession,
     required bool isNewFile,
     RemoteEditorPreviewBuilder? previewBuilder,
+    bool Function()? claimOpen,
   }) async =>
       (await _openRemoteTextEditorWithMessage(
+        claimOpen: claimOpen,
         previewBuilder: previewBuilder,
         fileName: fileName,
         directory: directory,
@@ -4207,6 +4267,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required RemoteFileEditSession editSession,
     required bool isNewFile,
     RemoteEditorPreviewBuilder? previewBuilder,
+    bool Function()? claimOpen,
     bool ensureParentDirectoryBeforeSave = false,
     bool showSavedMessage = true,
     bool refreshDirectoryAfterSave = true,
@@ -4225,6 +4286,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       final host = await ref
           .read(hostRepositoryProvider)
           .getById(widget.hostId);
+      // Another tap can arrive even after the bytes have all been read.
+      if (!mounted || claimOpen?.call() == false) return null;
       final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
       final preferredConnectionId =
           widget.connectionId ??
