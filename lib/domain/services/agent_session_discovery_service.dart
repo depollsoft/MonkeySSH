@@ -61,6 +61,12 @@ int snapshotSegmentMaxBytes(int fileCount, {required bool withTail}) =>
     math.min(_snapshotFileMaxBytes, _snapshotBatchMaxBytes ~/ fileCount) ~/
     (withTail ? 2 : 1);
 
+/// How much a filtered Windows batch sends before each further segment stops
+/// at [_posixSnapshotSegmentMaxBytes], which keeps [_remoteFileSnapshotBatchSize]
+/// files under [_snapshotBatchMaxBytes]. Filtered transcripts come nowhere near
+/// it, so each file keeps the whole window a small batch would give it.
+const _windowsFilteredBatchBytes = 3 * 1024 * 1024;
+
 /// The most file content one POSIX snapshot command returns before base64,
 /// which keeps its output near 1 MB on a phone network. Files are split into
 /// as many commands as that takes.
@@ -282,6 +288,16 @@ String? parseProfileEnvironmentCapture(String output) {
 /// reads sit at the start of a record; the rest is a prompt or tool payload
 /// of which a label needs only the opening.
 const _transcriptSnapshotMaxLineBytes = 2048;
+
+/// Transcript fields a parser takes from the first record that has them, of
+/// whatever kind. A filtered Windows read keeps that record too, so it finds
+/// what whole lines would show.
+const _transcriptFirstRecordMarkers = <String>[
+  '"cwd":"',
+  '"isSidechain":true',
+  '"parent_thread_id":"',
+  '"subagent',
+];
 
 /// Zone key of the [_ToolDiscoveryRun] a tool's discovery commands report to.
 final Object _toolDiscoveryRunZoneKey = Object();
@@ -2016,12 +2032,12 @@ class AgentSessionDiscoveryService {
   /// Windows shells cannot evaluate the POSIX command layer, so Windows-specific
   /// discovery builds a PowerShell script (see [windows_remote_powershell]) that
   /// emits the same output format the POSIX parsers expect. The script is wrapped
-  /// in a single `powershell -EncodedCommand` invocation, which is valid whether
+  /// in a single `powershell` invocation, compressed when long, which is valid whether
   /// it runs through a plain SSH exec channel or the MonkeyMux control channel.
   /// No POSIX profile prefix or done marker is added: the plain-exec reader
   /// returns on stream EOF and the control channel returns on process exit.
   Future<String> _execWindowsPowerShell(SshSession session, String script) {
-    final command = buildWindowsPowerShellCommand(script);
+    final command = buildCompactWindowsPowerShellCommand(script);
     final controlChannelBackend = _controlChannelCommandBackend(session);
     if (controlChannelBackend != null) {
       return controlChannelBackend
@@ -2270,8 +2286,7 @@ class AgentSessionDiscoveryService {
   /// [_posixSnapshotBatchMaxBytes] of content, so the files are split across
   /// as many concurrent commands as that takes. Each line-limited segment
   /// stops at [segmentMaxBytes]. Three options keep a transcript's bulk on
-  /// the remote and the work there small; a Windows remote ignores them and
-  /// reads whole lines within [snapshotSegmentMaxBytes]:
+  /// the remote and the work there small:
   ///
   /// * [scanBytes] looks only at the first and last N bytes of each file, so
   ///   a record of megabytes costs nothing. The line the window splits
@@ -2282,6 +2297,10 @@ class AgentSessionDiscoveryService {
   ///
   /// A parser of cut lines must accept a cut record (see
   /// [decodeTruncatedJsonObject]).
+  ///
+  /// A Windows remote filters too, but searches the larger window of
+  /// [snapshotSegmentMaxBytes] and cuts long strings inside a record instead
+  /// of the record (see [windowsFileSnapshotScript]).
   Future<Map<String, _RemoteFileSnapshot>> _readRemoteFileSnapshots(
     SshSession session,
     Iterable<String> paths, {
@@ -2319,34 +2338,43 @@ class AgentSessionDiscoveryService {
       'Only line reads window, filter or cut lines',
     );
     if (session.remoteIsWindows) {
-      int? lineCeiling(int fileCount) => lineRead
-          ? snapshotSegmentMaxBytes(fileCount, withTail: tailLines != null)
-          : null;
-      for (final batchPaths in windowsSnapshotPathBatches(
-        uniquePaths,
+      final filtersLines =
+          lineFilter.isNotEmpty || lineCompoundFilters.isNotEmpty;
+      String script(List<String> batchPaths) => windowsFileSnapshotScript(
+        batchPaths,
         maxLines: maxLines,
         maxBytes: maxBytes,
         tailLines: tailLines,
-      )) {
-        final ceiling = lineCeiling(batchPaths.length);
-        final output = await _execWindowsPowerShell(
-          session,
-          windowsFileSnapshotScript(
-            batchPaths,
-            maxLines: maxLines,
-            maxBytes: maxBytes,
-            tailLines: tailLines,
+        lineFilter: lineFilter,
+        lineCompoundFilters: lineCompoundFilters,
+        maxStringBytes: maxLineBytes ?? _transcriptSnapshotMaxLineBytes,
+      );
+      final batches = await Future.wait([
+        for (final batchPaths in windowsSnapshotPathBatches(
+          uniquePaths,
+          script,
+          // Whole lines at both ends can fill a file's share of the batch, so
+          // these reads stay few enough to have the full share.
+          maxFiles: tailLines != null && !filtersLines
+              ? _snapshotBatchMaxBytes ~/ _snapshotFileMaxBytes
+              : _remoteFileSnapshotBatchSize,
+        ))
+          _execWindowsPowerShell(session, script(batchPaths)).then(
+            (output) => _parseRemoteFileSnapshotOutput(
+              output,
+              // A filtered read sends complete records only.
+              lineRead && !filtersLines
+                  ? snapshotSegmentMaxBytes(
+                      batchPaths.length,
+                      withTail: tailLines != null,
+                    )
+                  : null,
+              // A byte limit can fall inside a multi-byte character.
+              allowMalformed: maxBytes != null || filtersLines,
+            ),
           ),
-        );
-        snapshots.addAll(
-          await _parseRemoteFileSnapshotOutput(
-            output,
-            ceiling,
-            // A byte limit can fall inside a multi-byte character.
-            allowMalformed: maxBytes != null,
-          ),
-        );
-      }
+      ]);
+      batches.forEach(snapshots.addAll);
       return snapshots;
     }
 
@@ -2409,7 +2437,7 @@ class AgentSessionDiscoveryService {
   }
 
   /// Remembers [metadata] for [file]. A listing without the file's mtime and
-  /// size (a Windows remote) cannot tell a later change, so nothing is kept.
+  /// size cannot tell a later change, so nothing is kept.
   void _cacheTranscriptMetadata(
     _AgentSessionDiscoveryScopeKey identity,
     _ListedFile file,
@@ -2932,8 +2960,11 @@ String posixListNewestFilesCommand(
 /// more Windows user roots that match any of [includeGlobs], newest first,
 /// limited to [limit].
 ///
-/// Emits one `<epoch seconds>\t<forward-slash path>` line per file, mirroring
-/// [posixListNewestFilesCommand]. When
+/// Emits one `<epoch seconds>\t[<bytes>\t]<forward-slash path>` line per file,
+/// mirroring [posixListNewestFilesCommand]. The size is read from the file
+/// itself, because Windows brings a directory's copy up to date only when the
+/// writer closes the file, and left out when it is 0, as it is for a symbolic
+/// link whose target may change. When
 /// [pathLikeFilters] is non-empty only files whose forward-slash path matches at
 /// least one `-like` pattern are emitted (mirroring `find ... -path <pattern>`).
 /// [pathRegexFilter] optionally restricts full paths before sorting and limiting.
@@ -3035,6 +3066,8 @@ String windowsListNewestFilesScript({
     ..write(r'[void]$__flOut.Append([string][int64](')
     ..write(r'($__flF.LastWriteTimeUtc-$__flEpoch).TotalSeconds));')
     ..write(r'[void]$__flOut.Append([char]9);')
+    ..write(r'$__flF.Refresh();if($__flF.Length -gt 0){')
+    ..write(r'[void]$__flOut.Append($__flF.Length).Append([char]9)};')
     ..write(r'[void]$__flOut.Append($__flPath);')
     ..write(r'[void]$__flOut.Append([char]10)}');
   return powerShellUtf8OutputScript(body.toString());
@@ -3207,44 +3240,29 @@ String posixFileSnapshotCommand(
   return command.toString();
 }
 
-/// Splits [paths] into snapshot batches whose [windowsFileSnapshotScript],
-/// with the same options, stays within [windowsCommandMaxLength] once wrapped
-/// as `powershell -EncodedCommand`. Base64 of the UTF-16LE script is about
-/// 8/3 of its length, and a tail read roughly doubles the per-file script, so
-/// each batch is measured as built. Each batch also respects
-/// [_remoteFileSnapshotBatchSize], and a path too long to share a batch gets
-/// one of its own.
+/// Splits [paths] into snapshot batches of at most [maxFiles] whose [script]
+/// stays within [windowsCommandMaxLength] once wrapped by
+/// [buildCompactWindowsPowerShellCommand]. Each batch is measured as built, and
+/// a path too long to share a batch gets one of its own.
 @visibleForTesting
 List<List<String>> windowsSnapshotPathBatches(
-  List<String> paths, {
-  int? maxLines,
-  int? maxBytes,
-  int? tailLines,
+  List<String> paths,
+  String Function(List<String> batch) script, {
+  int maxFiles = _remoteFileSnapshotBatchSize,
 }) {
-  bool fits(List<String> batch) =>
-      windowsPowerShellCommandLength(
-        windowsFileSnapshotScript(
-          batch,
-          maxLines: maxLines,
-          maxBytes: maxBytes,
-          tailLines: tailLines,
-        ),
-      ) <=
-      windowsCommandMaxLength;
   final batches = <List<String>>[];
-  var current = <String>[];
-  for (final path in paths) {
-    final candidate = [...current, path];
-    if (current.isNotEmpty &&
-        (current.length >= _remoteFileSnapshotBatchSize || !fits(candidate))) {
-      batches.add(current);
-      current = [path];
-    } else {
-      current = candidate;
+  var start = 0;
+  while (start < paths.length) {
+    var end = math.min(start + maxFiles, paths.length);
+    // Compressed, a full batch nearly always fits at the first try.
+    while (end - start > 1 &&
+        buildCompactWindowsPowerShellCommand(script(paths.sublist(start, end)))
+                .length >
+            windowsCommandMaxLength) {
+      end = start + (end - start) * 3 ~/ 4;
     }
-  }
-  if (current.isNotEmpty) {
-    batches.add(current);
+    batches.add(paths.sublist(start, end));
+    start = end;
   }
   return batches;
 }
@@ -3257,13 +3275,34 @@ List<List<String>> windowsSnapshotPathBatches(
 /// [maxLines] lines are read; [tailLines] appends the last N lines as a second
 /// field. Line reads stop at [snapshotSegmentMaxBytes]. Paths are echoed
 /// verbatim so they match the map keys the callers pass in.
+///
+/// With a [lineFilter] or [lineCompoundFilters], a line read searches the same
+/// lines a whole-line read of one file sends, and sends those that match, the
+/// file's first line, and the first with each of
+/// [_transcriptFirstRecordMarkers]. A string value longer than
+/// [maxStringBytes] is cut inside its quotes, so that a record with a pasted
+/// log or an image stays complete and gives the same title.
 @visibleForTesting
 String windowsFileSnapshotScript(
   List<String> paths, {
   int? maxLines,
   int? maxBytes,
   int? tailLines,
+  List<String> lineFilter = const <String>[],
+  List<({List<String> require, List<String> exclude})> lineCompoundFilters =
+      const <({List<String> require, List<String> exclude})>[],
+  int maxStringBytes = _transcriptSnapshotMaxLineBytes,
 }) {
+  if (lineFilter.isNotEmpty || lineCompoundFilters.isNotEmpty) {
+    return _windowsFilteredSnapshotScript(
+      paths,
+      maxLines: maxLines!,
+      tailLines: tailLines,
+      lineFilter: lineFilter,
+      lineCompoundFilters: lineCompoundFilters,
+      maxStringBytes: maxStringBytes,
+    );
+  }
   final ceiling = snapshotSegmentMaxBytes(
     paths.length,
     withTail: tailLines != null,
@@ -3276,7 +3315,7 @@ String windowsFileSnapshotScript(
     ..write(r'if(-not (Test-Path -LiteralPath $p -PathType Leaf)){continue}');
   if (maxBytes != null) {
     body
-      ..write(r'$fs=[System.IO.File]::OpenRead($p);')
+      ..write(_windowsOpenSnapshotFile)
       ..write('\$buf=New-Object byte[] $maxBytes;')
       ..write(r'$read=$fs.Read($buf,0,$buf.Length);$fs.Dispose();')
       ..write(r'if($read -lt 0){$read=0};')
@@ -3321,8 +3360,99 @@ String windowsFileSnapshotScript(
       ..write(r'$buf,$start,$read-$start));');
   }
   body
-    ..write(r'[void]$__flOut.Append([char]10);')
+    ..write(_windowsSendSnapshotRecord)
     ..write('}catch{}}');
+  return powerShellUtf8OutputScript(body.toString());
+}
+
+/// Opens `$p` as `$fs`, also while an agent holds the file open to append to
+/// it, which `OpenRead` refuses.
+const _windowsOpenSnapshotFile =
+    r"$fs=[System.IO.File]::Open($p,'Open','Read','ReadWrite,Delete');";
+
+/// Ends a file's record and sends it, so that a batch on a slow disk is not
+/// taken for a command whose output stalled.
+const _windowsSendSnapshotRecord =
+    r'[void]$__flOut.Append([char]10);'
+    '$powerShellUtf8OutputEpilogue'
+    r'[void]$__flOut.Clear()';
+
+/// The filtered line read of [windowsFileSnapshotScript].
+///
+/// It works on bytes, one character each in Latin-1, so what it sends is what
+/// the file holds.
+String _windowsFilteredSnapshotScript(
+  List<String> paths, {
+  required int maxLines,
+  required int? tailLines,
+  required List<String> lineFilter,
+  required List<({List<String> require, List<String> exclude})>
+  lineCompoundFilters,
+  required int maxStringBytes,
+}) {
+  final window = snapshotSegmentMaxBytes(1, withTail: tailLines != null);
+  String contains(String text) =>
+      '\$l.Contains(${powerShellSingleQuote(text)})';
+  final matches = [
+    ...lineFilter.map(contains),
+    for (final compound in lineCompoundFilters)
+      '(${[for (final text in compound.require) contains(text), for (final text in compound.exclude) '!${contains(text)}'].join(' -and ')})',
+  ].join(' -or ');
+  final body = StringBuffer()
+    ..write(r'$SEP=[char]0x1f;$__flSent=0;')
+    ..write(r'$__flLatin=[Text.Encoding]::GetEncoding(28591);')
+    // Any string value: what to keep of it, up to the end of a character, also
+    // of one written as two `\u` escapes, then the rest and its closing quote.
+    // It matches every string, short ones and one that a half-written line
+    // leaves open too, so that no search starts inside a string: one per
+    // escaped quote would take minutes for a long one.
+    ..write(r'''$__flString=[regex]'"((?>(?:[^"\\]|\\u.{4}|\\.){0,''')
+    ..write('$maxStringBytes')
+    ..write(r'''}[\x80-\xBF]*(?:\\u[dD][c-fC-F]..)?))''')
+    ..write(r'''(?>(?:[^"\\]+|\\.)*)\\?("|$)';''')
+    ..write('foreach(\$p in @(${_windowsPowerShellArrayLiteral(paths)})){')
+    ..write(r'$fs=$null;try{')
+    ..write(r'if(-not (Test-Path -LiteralPath $p -PathType Leaf)){continue};')
+    ..write(_windowsOpenSnapshotFile)
+    ..write(r'$__flLine=$p;$__flFirst=[Collections.ArrayList]@(')
+    ..write(_windowsPowerShellArrayLiteral(_transcriptFirstRecordMarkers))
+    ..write(');')
+    ..write(
+      'foreach(\$tail in ${tailLines == null ? r'@($false)' : r'@($false,$true)'}){',
+    )
+    ..write('\$take=[int][Math]::Min(\$fs.Length,$window);')
+    ..write(r'if($tail){[void]$fs.Seek(-$take,[IO.SeekOrigin]::End)};')
+    ..write(r'$buf=New-Object byte[] $take;$read=$fs.Read($buf,0,$take);')
+    ..write(r'$ls=$__flLatin.GetString($buf,0,$read).Split([char]10);')
+    // Lines $i up to $end, without a record that the window's edge splits.
+    ..write(r'$i=0;$end=$ls.Length;if($ls[$end-1].Length -eq 0){$end--};')
+    ..write(
+      'if(\$tail){if(\$end -gt ${tailLines ?? 0}){\$i=\$end-${tailLines ?? 0}}',
+    )
+    ..write('elseif(\$read -ge $window){\$i=1}}')
+    ..write('elseif(\$end -gt $maxLines){\$end=$maxLines}')
+    ..write('elseif(\$read -ge $window -and \$end -eq \$ls.Length){\$end--};')
+    ..write('\$max=if(\$__flSent -lt $_windowsFilteredBatchBytes){$window}')
+    ..write('else{$_posixSnapshotSegmentMaxBytes};')
+    ..write(r'$size=0;$kept=New-Object Collections.Generic.List[string];')
+    ..write(r'for(;$i -lt $end;$i++){$l=$ls[$i];')
+    ..write('\$keep=(!\$tail -and \$i -eq 0) -or $matches;')
+    ..write(r'for($n=$__flFirst.Count-1;$n -ge 0;$n--){')
+    ..write(r'if($l.Contains($__flFirst[$n])){')
+    ..write(r'$__flFirst.RemoveAt($n);$keep=$true}};')
+    ..write(r'if(!$keep){continue};')
+    ..write('if(\$l.Length -gt $maxStringBytes)')
+    ..write(r'''{$l=$__flString.Replace($l,'"$1$2')};''')
+    ..write(r'if(!$tail -and $size+$l.Length -ge $max){break};')
+    ..write(r'$kept.Add($l);$size+=$l.Length+1};')
+    // The records at the very end carry the current title.
+    ..write(r'while($size -gt $max){$size-=$kept[0].Length+1;')
+    ..write(r'$kept.RemoveAt(0)};$__flSent+=$size;$kept.Add("");')
+    ..write(r'$__flLine+=$SEP+[Convert]::ToBase64String($__flLatin.GetBytes(')
+    ..write(r'[string]::Join([string][char]10,$kept.ToArray())))};')
+    ..write(r'[void]$__flOut.Append($__flLine);')
+    ..write(_windowsSendSnapshotRecord)
+    ..write(r'}catch{}finally{if($fs){$fs.Dispose()}}};');
   return powerShellUtf8OutputScript(body.toString());
 }
 
