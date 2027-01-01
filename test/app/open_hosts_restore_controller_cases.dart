@@ -73,6 +73,25 @@ class _GatedHostRepository extends HostRepository {
   }
 }
 
+class _SlowHostLookup extends HostRepository {
+  _SlowHostLookup(AppDatabase db, this.hostId)
+    : super(db, SecretEncryptionService.forTesting());
+
+  final int hostId;
+  final gate = Completer<void>();
+  int reads = 0;
+  bool block = false;
+
+  @override
+  Future<Host?> getById(int id) async {
+    if (block && id == hostId && !gate.isCompleted) {
+      reads++;
+      await gate.future;
+    }
+    return super.getById(id);
+  }
+}
+
 class _FailingDeleteSettingsService extends SettingsService {
   _FailingDeleteSettingsService(super.db);
 
@@ -107,6 +126,24 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
   /// One entry per attempt, as a manual one can start while a restore ends.
   final List<int> _inFlightHostIds = [];
   int _nextConnectionId = 1;
+
+  final probes = <int, Completer<void>>{};
+
+  @override
+  Future<void> probeActiveSessionsOnResume({
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    await Future.wait(probes.values.map((probe) => probe.future));
+  }
+
+  @override
+  Future<void> waitForResumeLivenessProbe({
+    required int hostId,
+    int? connectionId,
+  }) async {
+    expect(connectionId, isNull);
+    await probes[hostId]?.future;
+  }
 
   @override
   bool isForwardingHeldForConnection(int hostId, int connectionId) =>
@@ -795,6 +832,129 @@ void registerOpenHostsRestoreControllerTests() {
         return id;
       }
 
+      test('restores both projects once their host is checked, before the other host', () async {
+        final a = await insertHost(label: 'A', hostname: 'a.local');
+        final b = await insertHost(label: 'B', hostname: 'b.local');
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        final first = await open(run, a, project: '1' * 64);
+        final second = await open(run, a, project: '2' * 64);
+        final other = await open(run, b);
+        final checks = run.sessions.probes;
+        checks[a.id] = Completer<void>();
+        checks[b.id] = Completer<void>();
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+        run.sessions.simulateDisconnect(a.id, first, explicit: false);
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+        final probing = run.controller.probeOnReturn(() => true);
+        await pumpEventQueue();
+        expect(run.sessions.connectCalls, isEmpty);
+        run.sessions.simulateDisconnect(a.id, second, explicit: false);
+        checks[a.id]!.complete();
+        await pumpEventQueue();
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls, hasLength(1));
+        final call = run.sessions.connectCalls.single;
+        expect(call.hostId, a.id);
+        expect(call.cancellationToken!.restoreProjects, {'1' * 64, '2' * 64});
+        expect(run.sessions.isAway, isTrue);
+
+        run.sessions.simulateDisconnect(b.id, other, explicit: false);
+        checks[b.id]!.complete();
+        await probing;
+        run.controller.settleAfterReturn();
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls.map((call) => call.hostId), [
+          a.id,
+          b.id,
+        ]);
+        expect(run.sessions.isAway, isFalse);
+      });
+
+      test('the final check does not queue a second host lookup', () async {
+        final a = await insertHost(label: 'A', hostname: 'a.local');
+        final b = await insertHost(label: 'B', hostname: 'b.local');
+        final repo = _SlowHostLookup(db, a.id);
+        hostRepo = repo;
+        final run = createHarness();
+        addTearDown(run.container.dispose);
+        await run.controller.flushForTesting();
+        final id = await open(run, a);
+        await open(run, b);
+        repo.block = true;
+        final other = Completer<void>();
+        run.sessions.probes[b.id] = other;
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+        run.sessions.simulateDisconnect(a.id, id, explicit: false);
+        run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+        final probing = run.controller.probeOnReturn(() => true);
+        await pumpEventQueue();
+        expect(repo.reads, 1);
+        other.complete();
+        await probing;
+        run.controller.settleAfterReturn();
+        expect(repo.reads, 1);
+        repo.gate.complete();
+        await run.controller.flushForTesting();
+        expect(run.sessions.connectCalls.single.hostId, a.id);
+      });
+
+      for (final change in [
+        'locked',
+        'paused',
+        'superseded',
+        'replaced',
+        'disabled',
+      ]) {
+        test('a host check does not start a reconnect when $change', () async {
+          final a = await insertHost(label: 'A', hostname: 'a.local');
+          final b = await insertHost(label: 'B', hostname: 'b.local');
+          if (change == 'disabled') {
+            await settings.setBool(
+              SettingKeys.autoReconnectOpenHosts,
+              value: false,
+            );
+          }
+          final run = createHarness();
+          addTearDown(run.container.dispose);
+          await run.controller.flushForTesting();
+          final id = await open(run, a);
+          await open(run, b);
+          final checks = run.sessions.probes;
+          checks[a.id] = Completer<void>();
+          checks[b.id] = Completer<void>();
+          run.controller.handleLifecycleStateChanged(AppLifecycleState.paused);
+          run.sessions.simulateDisconnect(a.id, id, explicit: false);
+          run.controller.handleLifecycleStateChanged(AppLifecycleState.resumed);
+          var current = true;
+          final probing = run.controller.probeOnReturn(() => current);
+          if (change == 'locked') run.auth.authState = AuthState.locked;
+          if (change == 'paused') {
+            run.controller.handleLifecycleStateChanged(
+              AppLifecycleState.paused,
+            );
+          }
+          if (change == 'superseded') current = false;
+          if (change == 'replaced') await open(run, a);
+          checks[a.id]!.complete();
+          await pumpEventQueue();
+          await run.controller.flushForTesting();
+          expect(run.sessions.connectCalls, isEmpty);
+          checks[b.id]!.complete();
+          await probing;
+          if (!current) return;
+          run.controller.settleAfterReturn();
+          await run.controller.flushForTesting();
+          expect(run.sessions.connectCalls, isEmpty);
+          if (change == 'locked') {
+            run.auth.authState = AuthState.unlocked;
+            await run.controller.flushForTesting();
+            expect(run.sessions.connectCalls.single.hostId, a.id);
+          }
+        });
+      }
+
       test('reconnects what dropped, the last used host first', () async {
         final hosts = [
           for (final name in ['a', 'b', 'c'])
@@ -812,6 +972,7 @@ void registerOpenHostsRestoreControllerTests() {
           ..handleLifecycleStateChanged(AppLifecycleState.resumed);
         // The probe finds that the system had closed this one's socket.
         run.sessions.simulateDisconnect(hosts[2].id, ids[2], explicit: false);
+        await run.controller.probeOnReturn(() => true);
         run.controller.settleAfterReturn();
         await run.controller.flushForTesting();
 
