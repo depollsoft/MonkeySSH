@@ -101,6 +101,7 @@ import '../widgets/acp_agent_work_sheet.dart';
 import '../widgets/acp_auth_accounts.dart';
 import '../widgets/acp_auth_method_sheet.dart';
 import '../widgets/acp_chat_typography.dart';
+import '../widgets/acp_choice_list.dart';
 import '../widgets/acp_composer.dart';
 import '../widgets/acp_concurrency_choice.dart';
 import '../widgets/acp_config_option_controls.dart';
@@ -7218,6 +7219,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
       TerminalMenuStyles.screenMargin +
           math.max(mediaQuery.padding.bottom, mediaQuery.viewInsets.bottom),
     );
+    final menuHeight = mediaQuery.size.height - reservedPadding.vertical;
     // Ink paints on its nearest Material, clipped only to that Material. A
     // Material of the pill's own keeps the background and splash inside the
     // selector row's viewport; with the screen's, a pill scrolled out of view
@@ -7238,7 +7240,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
           minimumSize: Size(minMenuWidth, 0),
           maximumSize: Size(maxMenuWidth, double.infinity),
         ).copyWith(alignment: AlignmentDirectional.bottomStart),
-        menuChildren: <Widget>[
+        menuChildren: _menuRows(maxMenuWidth, menuHeight, <Widget>[
           TextFieldTapRegion(
             child: Padding(
               padding: EdgeInsets.fromLTRB(
@@ -7374,7 +7376,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                 ),
               ),
           ],
-        ],
+        ]),
         builder: (context, menuController, _) => _buildPill(
           context,
           theme,
@@ -7386,6 +7388,19 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
         ),
       ),
     );
+  }
+
+  // MenuAnchor lays out its children in a single column, even when most
+  // are off screen. Give a long menu one bounded viewport instead.
+  List<Widget> _menuRows(double width, double height, List<Widget> rows) {
+    if (rows.length <= kAcpLongChoiceList) return rows;
+    return [
+      SizedBox(
+        width: width,
+        height: height.clamp(0, rows.length * TerminalMenuStyles.itemHeight),
+        child: AcpChoiceList(rows: rows),
+      ),
+    ];
   }
 
   Widget _buildPill(

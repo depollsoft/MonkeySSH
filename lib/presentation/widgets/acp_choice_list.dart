@@ -1,0 +1,85 @@
+import 'package:material_ui/material_ui.dart';
+
+/// Short pickers keep the standard menu and bottom sheet layouts.
+const int kAcpLongChoiceList = 48;
+
+/// Builds just the visible part of a long agent choice list.
+///
+/// Keep the selected radio mounted so tabbing into the group can find it.
+/// Once focus enters the list, let the framework traverse the complete
+/// set of controls, including arrow-key wrapping at either end.
+class AcpChoiceList extends StatefulWidget {
+  /// Creates a scrolling list of choices and their section headings.
+  const AcpChoiceList({required this.rows, this.selectedRadio, super.key});
+
+  /// The rows in display order.
+  final List<Widget> rows;
+
+  /// The value Tab should focus in a settings picker, if one is selected.
+  final String? selectedRadio;
+
+  @override
+  State<AcpChoiceList> createState() => _AcpChoiceListState();
+}
+
+class _AcpChoiceListState extends State<AcpChoiceList> {
+  // The viewport doubles the cache extent and subtracts one side again.
+  // Keep that arithmetic finite when we need every row for traversal.
+  static const _allRows = ScrollCacheExtent.pixels(double.maxFinite / 2);
+  bool _hasFocus = false;
+
+  void _onFocusChange(bool focused) {
+    setState(() => _hasFocus = focused);
+    if (!focused || widget.selectedRadio == null) return;
+
+    // Tab may have scrolled to an estimate of the selected radio's position.
+    // Reveal it again once the rows above it have their actual heights.
+    final target = FocusManager.instance.primaryFocus;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && target != null && target.hasPrimaryFocus) {
+        target.context?.findRenderObject()?.showOnScreen();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rows = widget.rows;
+    final selected = widget.selectedRadio == null
+        ? -1
+        : rows.indexWhere(
+            (row) =>
+                row is RadioListTile<String> &&
+                row.value == widget.selectedRadio,
+          );
+    Widget section(int start, int end) => SliverList.builder(
+      itemCount: end - start,
+      semanticIndexOffset: start,
+      itemBuilder: (_, index) => rows[start + index],
+    );
+    return Focus(
+      canRequestFocus: false,
+      onFocusChange: _onFocusChange,
+      child: CustomScrollView(
+        primary: false,
+        shrinkWrap: true,
+        semanticChildCount: rows.length,
+        scrollCacheExtent:
+            _hasFocus || MediaQuery.accessibleNavigationOf(context)
+            ? _allRows
+            : null,
+        slivers: [
+          if (selected < 0)
+            section(0, rows.length)
+          else ...[
+            if (selected > 0) section(0, selected),
+            SliverToBoxAdapter(
+              child: IndexedSemantics(index: selected, child: rows[selected]),
+            ),
+            if (selected + 1 < rows.length) section(selected + 1, rows.length),
+          ],
+        ],
+      ),
+    );
+  }
+}

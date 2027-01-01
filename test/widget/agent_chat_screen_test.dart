@@ -7,7 +7,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart' show SystemChannels;
+import 'package:flutter/services.dart' show LogicalKeyboardKey, SystemChannels;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -2988,22 +2988,27 @@ void registerAgentChatScreenTests({required int slice}) {
         fakeAcpSession(
           key: key,
           providerLabel: 'Pi',
-          configOptions: const [
+          configOptions: [
             AcpSelectConfigOption(
               id: 'model',
               name: 'Model',
               category: 'model',
               currentValue: 'anthropic/claude-sonnet',
               options: [
-                AcpConfigValue(
+                const AcpConfigValue(
                   value: 'anthropic/claude-sonnet',
                   name: 'anthropic/Claude Sonnet',
                 ),
-                AcpConfigValue(value: 'openai/gpt-5', name: 'openai/GPT-5'),
-                AcpConfigValue(
+                const AcpConfigValue(
+                  value: 'openai/gpt-5',
+                  name: 'openai/GPT-5',
+                ),
+                const AcpConfigValue(
                   value: 'google/gemini-pro',
                   name: 'google/Gemini Pro',
                 ),
+                for (var i = 0; i < 75; i++)
+                  AcpConfigValue(value: 'more/$i', name: 'Extra variant $i'),
               ],
             ),
           ],
@@ -3036,6 +3041,99 @@ void registerAgentChatScreenTests({required int slice}) {
     expect(find.text('anthropic/Claude Sonnet'), findsNWidgets(2));
     expect(find.text('openai/GPT-5'), findsOneWidget);
     expect(find.text('google/Gemini Pro'), findsOneWidget);
+    expect(find.text('Extra variant 74', skipOffstage: false), findsNothing);
+    final state = Scrollable.of(tester.element(find.text('All models')));
+    await tester.scrollUntilVisible(
+      find.text('Show scoped models'),
+      420,
+      scrollable: find.byElementPredicate((e) => e == state.context),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show scoped models'));
+    await tester.pump();
+    expect(find.text('Extra variant 40', skipOffstage: false), findsNothing);
+    await tester.pumpAndSettle();
+    expect(find.text('Scoped models'), findsOneWidget);
+    expect(find.text('openai/GPT-5'), findsNothing);
+  });
+
+  Future<FakeAcpSessionManager> openLargeModelMenu(WidgetTester tester) async {
+    final key = fakeAcpKey(providerId: AcpBuiltinProviderIds.openCode);
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          key: key,
+          providerLabel: 'OpenCode',
+          configOptions: [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: '0',
+              options: [
+                for (var i = 0; i < 100; i++)
+                  AcpConfigValue(value: '$i', name: 'Variant $i'),
+              ],
+            ),
+          ],
+        ),
+      ],
+    );
+    await tester.pumpWidget(_wrap(manager, routeKey: key));
+    await tester.pumpAndSettle();
+    await _openComposer(tester);
+    final editor = tester.widget<TextField>(
+      find.descendant(
+        of: find.byType(AcpComposer),
+        matching: find.byType(TextField),
+      ),
+    );
+    expect(editor.focusNode!.hasFocus, isTrue);
+    await tester.tap(findTooltip('Change model'));
+    await tester.pumpAndSettle();
+    expect(editor.focusNode!.hasFocus, isTrue);
+    return manager;
+  }
+
+  testWidgets(
+    'large model menu builds only nearby choices and can select the last',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 830);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 260);
+      addTearDown(tester.view.reset);
+      final manager = await openLargeModelMenu(tester);
+      expect(find.text('Variant 1'), findsOneWidget);
+      expect(find.text('Variant 99', skipOffstage: false), findsNothing);
+      final state = Scrollable.of(tester.element(find.text('Variant 1')));
+      await tester.scrollUntilVisible(
+        find.text('Variant 99'),
+        420,
+        scrollable: find.byElementPredicate((e) => e == state.context),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Variant 99'));
+      await tester.pump();
+      expect(find.text('Variant 50', skipOffstage: false), findsNothing);
+      await tester.pumpAndSettle();
+      expect(manager.configOptionSets, [('model', '99')]);
+    },
+  );
+
+  testWidgets('large model menu can move keyboard focus across the viewport', (
+    tester,
+  ) async {
+    final manager = await openLargeModelMenu(tester);
+    Focus.of(tester.element(find.text('Variant 1'))).requestFocus();
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 22; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('Variant 23').hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(manager.configOptionSets, [('model', '23')]);
   });
 
   testWidgets('a model menu with many grouped models opens one group at a '
@@ -3044,7 +3142,7 @@ void registerAgentChatScreenTests({required int slice}) {
       id: id,
       name: name,
       options: [
-        for (var index = 1; index <= 7; index++)
+        for (var index = 1; index <= (id == 'codex' ? 100 : 7); index++)
           AcpConfigValue(value: '$id/m$index', name: '$name model $index'),
       ],
     );
@@ -3103,6 +3201,7 @@ void registerAgentChatScreenTests({required int slice}) {
         ),
         isSemantics(hasExpandedState: true, isExpanded: true),
       );
+      expect(find.text('Codex model 100', skipOffstage: false), findsNothing);
       await tester.tap(find.text('Codex model 3'));
       await tester.pumpAndSettle();
       expect(manager.configOptionSets, [('model', 'codex/m3')]);
