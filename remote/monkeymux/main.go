@@ -1099,7 +1099,6 @@ type muxServer struct {
 	// redraw. Reset wherever pendingResizeSyntheticRedraw is.
 	pendingResizeThemeWindowID string
 	controls                   map[*controlClient]struct{}
-	drainingControls           map[*controlClient]struct{} // unsubscribed at EOF, still writing replies
 	themeHint                  []byte
 	// capabilityHint holds the attached client's replies to static terminal
 	// capability queries (device attributes, XTVERSION, DSR), keyed by query.
@@ -1109,9 +1108,6 @@ type muxServer struct {
 	capabilityHint []byte
 	closed         bool
 	closeDone      chan struct{}
-	// Mirror closed for commands such as ping and cancel that need no
-	// server lock, even when another window is slow.
-	stopControlRequests atomic.Bool
 
 	// Single-flight background process metadata refresh state so attach,
 	// control connect, and window switches never stall on synchronous ps/lsof.
@@ -1160,9 +1156,6 @@ type muxServer struct {
 	// closeWindow so close() waits for their providers to exit before returning.
 	// Add is guarded by s.mu and !s.closed.
 	closingBridges sync.WaitGroup
-	// closingTerminals tracks grace periods for terminals already removed
-	// from windows. Like closingBridges, Add requires s.mu and !s.closed.
-	closingTerminals sync.WaitGroup
 	// socketRepublishers tracks the path-healing goroutine so close cannot
 	// return while it still owns a replacement listener with unlink disabled.
 	socketRepublishers sync.WaitGroup
@@ -1555,15 +1548,6 @@ type controlClient struct {
 	outClosed  bool
 	finishOnce sync.Once
 	finished   chan struct{}
-
-	// A peer can close its input and keep reading replies. Add is guarded
-	// by the server lock and !s.closed, like muxServer.closingTerminals.
-	closingTerminals sync.WaitGroup
-	// Overlapping closes can share a worktree. No close reply should
-	// allow its removal while another job is exiting. Guarded by s.mu.
-	cleaningTerminals int
-	closeReplies      []*terminalCloseReply
-	closeBatchUntil   time.Time
 
 	commandsMu   sync.Mutex
 	commands     map[string]context.CancelFunc
@@ -10058,6 +10042,7 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 	var windowOps chan controlMessage
 	var pendingWindowOps atomic.Int32
 	var worker sync.WaitGroup
+	var closing pendingTerminalClose
 	defer func() {
 		// Release subscriptions and cancel commands immediately, even if a
 		// pending launch is blocked. A half-closed peer can still read replies.
@@ -10067,25 +10052,31 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 			close(windowOps)
 			worker.Wait()
 		}
-		client.closingTerminals.Wait()
 		client.closeOutput()
-		<-client.finished
-		s.mu.Lock()
-		delete(s.drainingControls, client)
-		s.mu.Unlock()
 	}()
+	defer closing.wait()
 
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 0, 64*1024), controlMaxFrameBytes)
 	for scanner.Scan() {
 		var request controlMessage
 		if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+			closing.wait()
 			client.send(controlResponse{
 				Type:   "error",
 				Status: "error",
 				Error:  err.Error(),
 			})
 			continue
+		}
+		// Only a selection by stable ID on this attachment can pass a
+		// pending close. All other commands still wait for cleanup and reply.
+		if closing.done != nil {
+			_, byID := parseWindowIDNumber(request.WindowID)
+			if request.Type != "select_window" || !byID || request.ID == "" ||
+				request.Orchestrator || request.ClientID != closing.clientID {
+				closing.wait()
+			}
 		}
 		// Starting a PTY may wait on the filesystem or on activation.
 		// Serialize launches and subsequent window edits on this connection
@@ -10114,14 +10105,29 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 				continue
 			}
 		}
-		s.handleControlRequest(client, request)
+		s.handleControlWithClose(client, request, &closing)
+	}
+}
+
+// Only the control reader uses this slot. Queued launches and their edits
+// keep running in order on their existing worker.
+type pendingTerminalClose struct {
+	clientID string
+	done     <-chan struct{}
+}
+
+func (c *pendingTerminalClose) wait() {
+	if c.done != nil {
+		<-c.done
+		c.done = nil
 	}
 }
 
 func (s *muxServer) handleControlRequest(client *controlClient, request controlMessage) {
-	if s.stopControlRequests.Load() {
-		return
-	}
+	s.handleControlWithClose(client, request, nil)
+}
+
+func (s *muxServer) handleControlWithClose(client *controlClient, request controlMessage, closing *pendingTerminalClose) {
 	if request.Orchestrator {
 		if err := s.orchestratorAccess(); err != nil {
 			client.sendError(request, err)
@@ -10449,24 +10455,29 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if terminal {
 			s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		}
-		// A new selection on this connection need not wait for a closed
-		// job, but the close reply can trigger removal of its worktree.
-		reply := terminalCloseReply{client: client, id: request.ID}
-		var afterExit *terminalCloseReply
-		if terminal && request.Type == "close_window" && request.ClientID != "" &&
-			!request.Orchestrator && !request.KeepRecovery {
-			afterExit = &reply
-		} else {
-			client.closingTerminals.Wait()
+		var wait func()
+		var allowSelect *func()
+		if closing != nil && terminal && request.Type == "close_window" &&
+			request.ClientID != "" && request.ID != "" && !request.Orchestrator && !request.KeepRecovery {
+			allowSelect = &wait
 		}
-		shouldShutdown, err := s.closeWindowAndHangup(id, request.KeepRecovery, nil, afterExit)
+		shouldShutdown, err := s.closeWindowAndHangup(id, request.KeepRecovery, nil, allowSelect)
 		if err != nil {
 			client.sendError(request, err)
 			return
 		}
-		if !reply.pending {
-			reply.send()
+		reply := controlResponse{ID: request.ID, Type: "window_closed", Status: "ok"}
+		if wait != nil {
+			done := make(chan struct{})
+			closing.clientID, closing.done = request.ClientID, done
+			go func() {
+				defer close(done)
+				wait()
+				client.send(reply)
+			}()
+			return
 		}
+		client.send(reply)
 		if shouldShutdown {
 			go s.closeIfIdle()
 		}
@@ -10717,17 +10728,10 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		}
 	case "shutdown":
 		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			return
-		}
 		s.discardRecovery = !request.KeepRecovery
-		// Stop admitting commands before the peer can see the reply,
-		// even if pending closes keep its output connection open.
-		teardown := s.beginShutdownLocked(false)
 		s.mu.Unlock()
 		client.send(controlResponse{ID: request.ID, Type: "shutdown", Status: "ok"})
-		go teardown()
+		go s.close()
 	case "push_register", "push_unregister", "push_presence", "push_test", "push_test_targeted", "push_orchestrator_notify":
 		s.handlePushControl(client, request)
 	default:
@@ -10739,12 +10743,6 @@ func (s *muxServer) removeControl(client *controlClient) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.controls, client)
-	if !s.closed && client.conn != nil {
-		if s.drainingControls == nil {
-			s.drainingControls = make(map[*controlClient]struct{})
-		}
-		s.drainingControls[client] = struct{}{}
-	}
 	s.releaseClientVisibilityLocked(client)
 	s.releaseClientPacesLocked(client)
 }
@@ -12176,40 +12174,7 @@ func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *
 	return s.closeWindowAndHangup(windowID, handoff, expiry, nil)
 }
 
-type terminalCloseReply struct {
-	client  *controlClient
-	id      string
-	pending bool
-}
-
-func (r *terminalCloseReply) send() {
-	r.client.send(controlResponse{ID: r.id, Type: "window_closed", Status: "ok"})
-}
-
-// Bound both the replies retained and the time the first one waits.
-// Staggered closes must not keep extending a batch until the app times out.
-const maxPendingTerminalCloses = 16
-
-func (c *controlClient) closeBatchFull(now time.Time) bool {
-	return len(c.closeReplies) >= maxPendingTerminalCloses || !now.Before(c.closeBatchUntil)
-}
-
-func (s *muxServer) terminalCleanedUp(client *controlClient) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	client.cleaningTerminals--
-	if client.cleaningTerminals != 0 {
-		return
-	}
-	for _, reply := range client.closeReplies {
-		reply.send()
-	}
-	client.closeReplies = nil
-	client.closingTerminals.Done()
-	s.closingTerminals.Done()
-}
-
-func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *taskExpiry, afterExit *terminalCloseReply) (bool, error) {
+func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *taskExpiry, allowSelect *func()) (bool, error) {
 	var replay []byte
 	var imageFollowUp []byte
 	var activeChanged bool
@@ -12323,16 +12288,6 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 			openCount++
 		}
 	}
-	if afterExit != nil && afterExit.client.cleaningTerminals > 0 && nativeAcpBridgeID == "" &&
-		(openCount <= 1 || window.proc == nil || afterExit.client.closeBatchFull(time.Now())) {
-		// Publishing an empty list can disconnect the app. Leave this
-		// window visible to shutdown while earlier replies finish, then
-		// recheck the ID through the ordinary synchronous close path.
-		s.mu.Unlock()
-		s.attachMu.Unlock()
-		afterExit.client.closingTerminals.Wait()
-		return s.closeWindowIfCurrent(windowID, handoff, expiry)
-	}
 	if s.activeID == windowID {
 		resetViewportParser =
 			s.pendingFocusRefreshConn != nil ||
@@ -12399,18 +12354,6 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 	stateRevision := s.stateRevisionLocked()
 	snapshots = s.snapshotsLocked()
 	shouldShutdown = openCount <= 1 || len(snapshots) == 0
-	if afterExit != nil && foregroundGroups != nil && nativeAcpBridgeID == "" &&
-		!shouldShutdown && !s.closed {
-		afterExit.pending = true
-		client := afterExit.client
-		if client.cleaningTerminals == 0 {
-			client.closeBatchUntil = time.Now().Add(windowHangupGrace)
-			client.closingTerminals.Add(1)
-			s.closingTerminals.Add(1)
-		}
-		client.cleaningTerminals++
-		client.closeReplies = append(client.closeReplies, afterExit)
-	}
 	s.mu.Unlock()
 	if activeChanged {
 		// The redraw owns delivering the geometry so the replacement window's
@@ -12464,13 +12407,15 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 	if windowPty != nil {
 		_ = window.closePty(windowPty)
 	}
-	if afterExit != nil && afterExit.pending {
-		go func() {
+	if foregroundGroups != nil {
+		wait := func() {
 			killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
-			s.terminalCleanedUp(afterExit.client)
-		}()
-	} else if foregroundGroups != nil {
-		killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
+		}
+		if allowSelect != nil && !shouldShutdown && nativeAcpBridgeID == "" {
+			*allowSelect = wait
+		} else {
+			wait()
+		}
 	}
 	startBackgroundBridgeWait()
 	return shouldShutdown, nil
@@ -21157,7 +21102,6 @@ func (s *muxServer) beginIdleShutdownLocked() func() {
 // for attach clients reach them before they close, for a session that ends
 // because its last window did.
 func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
-	s.stopControlRequests.Store(true)
 	s.closed = true
 	// A reboot may deliver SIGTERM before taking down the PTYs. Capture
 	// their final state before teardown marks them all closed. Explicit
@@ -21186,11 +21130,8 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 	}
 	s.attachConn = nil
 	s.attachClients = map[net.Conn]*attachClient{}
-	controls := make([]*controlClient, 0, len(s.controls)+len(s.drainingControls))
+	controls := make([]*controlClient, 0, len(s.controls))
 	for control := range s.controls {
-		controls = append(controls, control)
-	}
-	for control := range s.drainingControls {
 		controls = append(controls, control)
 	}
 	windows := append([]*muxWindow(nil), s.windows...)
@@ -21240,14 +21181,11 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 				client.close()
 			}
 		}
-		var teardowns sync.WaitGroup
 		for _, control := range controls {
-			teardowns.Go(func() {
-				control.closingTerminals.Wait()
-				control.closeOutput()
-			})
+			control.closeOutput()
 		}
 		shutdownDeadline := time.Now().Add(windowWatcherShutdownTimeout)
+		var teardowns sync.WaitGroup
 		var otherWindows []*muxWindow
 		for _, window := range windows {
 			if shutdown := gracefulShutdowns[window]; shutdown != nil {
@@ -21290,7 +21228,6 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 		}
 		teardowns.Wait()
 		s.closingBridges.Wait()
-		s.closingTerminals.Wait()
 		// Closing the ptys ends the reader goroutines and the hangup above ends the
 		// child processes, so the watchers finish promptly. Wait for them so no
 		// goroutine mutates server state after close returns. The wait is bounded
