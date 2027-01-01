@@ -1992,6 +1992,49 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         });
       });
 
+      test(
+        'a new host leaves the others on their polling and retry schedule',
+        () {
+          fakeAsync((async) {
+            final a = _session(connectionId: 10, hostId: 1);
+            final b = _session(connectionId: 20, hostId: 2);
+            final sessions = _Sessions([a]);
+            final manager = FakeAcpSessionManager();
+            final calls = <int>[];
+            final container = _container(
+              sessions: sessions,
+              manager: manager,
+              lister: (session) async {
+                calls.add(session.connectionId);
+                if (identical(session, a)) throw StateError('closed');
+                return [];
+              },
+            );
+            final subscription = container.listen(
+              connectionBridgeMetadataProvider,
+              (_, _) {},
+            );
+            async
+              ..flushMicrotasks()
+              ..elapse(connectionAttentionPollInterval);
+            expect(calls, [10, 10]);
+            sessions.replace([a, b]);
+            async.flushMicrotasks();
+            expect(calls, [10, 10, 20]);
+            sessions.replace([a, b, _session(connectionId: 21, hostId: 2)]);
+            async.flushMicrotasks();
+            expect(calls, [10, 10, 20], reason: 'One target per host.');
+            async.elapse(connectionAttentionPollInterval);
+            expect(calls, [10, 10, 20, 20], reason: 'A is backing off.');
+            async.elapse(connectionAttentionPollInterval);
+            expect(calls, [10, 10, 20, 20, 10, 20]);
+            subscription.close();
+            container.dispose();
+            unawaited(manager.dispose());
+          });
+        },
+      );
+
       test('a replacement connection does not inherit the backoff', () {
         fakeAsync((async) {
           final sessions = _Sessions([_session(connectionId: 10, hostId: 1)]);
@@ -2020,11 +2063,11 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           expect(calls, [10, 10, 10, 10]);
 
           sessions.replace([_session(connectionId: 11, hostId: 1)]);
-          async.elapse(connectionAttentionPollInterval);
+          async.flushMicrotasks();
           expect(
             calls.last,
             11,
-            reason: 'The new connection is polled at the next interval.',
+            reason: 'The new connection is polled immediately.',
           );
           expect(_read(container).hosts[1]?.connectionId, 11);
 
@@ -2058,7 +2101,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           async.flushMicrotasks();
 
           sessions.replace([_session(connectionId: 11, hostId: 1)]);
-          async.elapse(connectionAttentionPollInterval);
+          async.flushMicrotasks();
           expect(_read(container).hosts[1]?.connectionId, 11);
 
           oldList.completeError(StateError('channel closed'));
@@ -2196,6 +2239,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         isEmpty,
         reason: 'Stale counts are dropped.',
       );
+      sessions.replace([_session(connectionId: 11, hostId: 1)]);
       await tester.pump(connectionAttentionPollInterval * 3);
       expect(calls, 2);
 
@@ -2217,6 +2261,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
       // With nothing watching, returning does not run an unwatched poll.
       subscription.close();
       await tester.pump(const Duration(seconds: 2));
+      sessions.replace([_session(connectionId: 12, hostId: 1)]);
+      await tester.pump();
+      expect(calls, 3);
       for (final state in [
         AppLifecycleState.inactive,
         AppLifecycleState.hidden,
