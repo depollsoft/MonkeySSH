@@ -14857,6 +14857,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       await _handleMuxSessionEnded(session, sessionName);
     }
 
+    final activeWindowEventsBeforeClose = _monkeyMuxActiveWindowChangeEvents;
     try {
       try {
         await _activeTerminalConnectionBackend(session)
@@ -14889,6 +14890,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       releaseSessionEnd();
     }
     final isMonkeyMux = _activeMuxBackend == RemoteMuxBackend.monkeyMux;
+    // The active-window event already prepared the new terminal. Repeating
+    // it when the old job exits can stop a snippet started in the meantime.
+    if (isMonkeyMux &&
+        _monkeyMuxActiveWindowChangeEvents != activeWindowEventsBeforeClose) {
+      return;
+    }
     _prepareTerminalForMuxWindowChange(clearTerminalProgress: !isMonkeyMux);
     if (isMonkeyMux) {
       _refreshTerminalAfterMonkeyMuxWindowChange(session);
