@@ -294,6 +294,14 @@ void registerTerminalScreenSelectionTests() {
         expect(trimTerminalFilePathCandidate('/www/HTML5:3'), '/www/HTML5');
       });
 
+      test('only the final line range counts in a long wrapped path', () {
+        final stem = '/files/${'L12' * 1024}/${'0' * 4096}';
+        expect(trimTerminalFilePathCandidate('$stem.logL12:34'), '$stem.log');
+        expect(trimTerminalFilePathCandidate('${stem}L12:34'), '${stem}L12');
+        expect(trimTerminalFilePathCandidate('$stem.log)12'), '$stem.log');
+        expect(trimTerminalFilePathCandidate('$stem(1)12'), '$stem(1)12');
+      });
+
       test('drops trailing shell operators from file paths', () {
         expect(
           trimTerminalFilePathCandidate(
