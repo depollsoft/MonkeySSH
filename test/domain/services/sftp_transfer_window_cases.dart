@@ -821,7 +821,7 @@ void registerDomainServicesSftpTransferWindowTests() {
           final server = _Server(
             async,
             bytesPerSecond: 4 * _mib,
-            downloadsLeaveRoom: () => isUsed,
+            transfersLeaveRoom: () => isUsed,
             size: 32 * _mib,
           );
           server.download('big').ignore();
