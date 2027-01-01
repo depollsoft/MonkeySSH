@@ -285,7 +285,7 @@ void registerDomainServicesSshTypingDuringUploadTests() {
                 onUserInfoRequest,
                 identities,
                 keepAliveInterval,
-                requirePostQuantum,
+                requirePostQuantum = false,
               }) {
                 if (!opened.isCompleted) opened.complete(socket);
                 return _client(socket);
