@@ -8851,18 +8851,25 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('waitForResumeLivenessProbe awaits only matching host or connection probes', () async {
       final notifier = container.read(activeSessionsProvider.notifier);
       final targetResult = await notifier.connect(51, forceNew: true);
+      final sibling = await notifier.connect(51, forceNew: true);
       final otherResult = await notifier.connect(52, forceNew: true);
       final targetId = targetResult.connectionId!;
       final otherId = otherResult.connectionId!;
 
       final targetClient =
           fakeSshService.getSession(targetId)!.client as MockSshClient;
+      final siblingClient =
+          fakeSshService.getSession(sibling.connectionId!)!.client
+              as MockSshClient;
       final otherClient =
           fakeSshService.getSession(otherId)!.client as MockSshClient;
       when(() => targetClient.isClosed).thenReturn(false);
+      when(() => siblingClient.isClosed).thenReturn(false);
       when(() => otherClient.isClosed).thenReturn(false);
 
       final targetPing = Completer<void>();
+      final siblingPing = Completer<void>();
+      when(siblingClient.ping).thenAnswer((_) => siblingPing.future);
       final otherPing = Completer<void>();
       when(targetClient.ping).thenAnswer((_) => targetPing.future);
       when(otherClient.ping).thenAnswer((_) => otherPing.future);
@@ -8873,6 +8880,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final targetWait = notifier
           .waitForResumeLivenessProbe(hostId: 51, connectionId: targetId)
           .then((_) => targetWaitCompleted = true);
+      var hostWaitCompleted = false;
+      final hostWait = notifier
+          .waitForResumeLivenessProbe(hostId: 51)
+          .then((_) => hostWaitCompleted = true);
       var unrelatedWaitCompleted = false;
       final unrelatedWait = notifier
           .waitForResumeLivenessProbe(hostId: 99)
@@ -8882,14 +8893,21 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(unrelatedWaitCompleted, isTrue);
       expect(targetWaitCompleted, isFalse);
 
-      // Completing target host's ping unblocks its waiter even while another
-      // host's probe is still pending.
+      // Only the selected connection has answered. A host-wide choice
+      // still has to wait for the second connection to the same host.
       targetPing.complete();
-      await targetWait;
+      await Future<void>.delayed(Duration.zero);
       expect(targetWaitCompleted, isTrue);
+      expect(hostWaitCompleted, isFalse);
+
+      siblingPing.completeError(StateError('closed'));
+      await hostWait;
+      expect(fakeSshService.getSession(sibling.connectionId!), isNull);
+      expect(fakeSshService.getSession(targetId), isNotNull);
+      verify(siblingClient.ping).called(1);
 
       otherPing.complete();
-      await Future.wait([probe, unrelatedWait]);
+      await Future.wait([probe, targetWait, unrelatedWait]);
     });
   });
 

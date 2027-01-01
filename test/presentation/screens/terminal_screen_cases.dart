@@ -16311,6 +16311,35 @@ void registerTerminalScreenTests({
       );
 
       testWidgets(
+        'a failed selected probe waits for other connections before fallback',
+        (tester) async {
+          final otherProbe = Completer<void>();
+          final waited = <int?>[];
+          late final _TestActiveSessionsNotifier sessions;
+          sessions = _TestActiveSessionsNotifier(
+            session,
+            onWaitForResumeLivenessProbe:
+                ({required hostId, connectionId}) async {
+                  waited.add(connectionId);
+                  if (connectionId == null) {
+                    await otherProbe.future;
+                  } else {
+                    await sessions.disconnect(connectionId);
+                  }
+                },
+          );
+          await pumpScreen(tester, activeSessions: sessions);
+          await _settle(tester);
+          expect(waited, [session.connectionId, null]);
+          expect(sessions.connectForceNewValues, isEmpty);
+
+          otherProbe.complete();
+          await _settle(tester);
+          expect(sessions.connectForceNewValues, [false]);
+        },
+      );
+
+      testWidgets(
         'notification tap waits for resume liveness probe and opens a fresh '
         'connection when the probed session disconnects',
         (tester) async {

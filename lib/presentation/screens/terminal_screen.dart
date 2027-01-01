@@ -4295,7 +4295,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         : null;
     await sessions.waitForResumeLivenessProbe(
       hostId: widget.hostId,
-      connectionId: validWidgetConnectionId,
+      connectionId: widget.continueTarget == null
+          ? validWidgetConnectionId
+          : null,
     );
     if (!mounted) return;
     if (widget.continueTarget case final target?) {
@@ -4321,6 +4323,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       if (preferredSession == null ||
           !isReusableLiveSession(preferredSession)) {
+        // Falling back can select a different connection to this host.
+        // Its resume probe may still be running.
+        await sessions.waitForResumeLivenessProbe(hostId: widget.hostId);
+        if (!mounted) return;
         connectionId = null;
       }
     }
