@@ -18,6 +18,7 @@ import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'windows_remote_powershell.dart';
+import 'yielding_upload.dart';
 
 /// Asset path for the bundled MonkeyMux binary manifest.
 const monkeyMuxManifestAssetPath = 'assets/monkeymux/manifest.json';
@@ -339,6 +340,10 @@ class MonkeyMuxInstallerService {
   static final _hostHelperGenerations = <int, int>{};
   static final _uploadProgress =
       ValueNotifier<Map<int, MonkeyMuxInstallProgress>>(const {});
+  static final _updates = <int, Object>{};
+  static final _updateGate = KeyedTaskGate<SSHClient>();
+  static final _readyUpdates = ValueNotifier<Map<int, String>>(const {});
+  static final _failedUpdateHosts = <int>{};
 
   /// Helper upload progress for installs in flight, keyed by connection ID.
   ///
@@ -348,6 +353,78 @@ class MonkeyMuxInstallerService {
   /// approved and is removed when the upload is verified or fails.
   ValueListenable<Map<int, MonkeyMuxInstallProgress>> get uploadProgress =>
       _uploadProgress;
+
+  /// Versions installed by [updateInBackground] that wait for a restart of
+  /// the workspace, keyed by connection ID.
+  ValueListenable<Map<int, String>> get readyUpdates => _readyUpdates;
+
+  /// Whether the helper can be updated on [session]'s host while the workspace
+  /// stays in use. False once that failed on a working connection: the host
+  /// may allow too few channels, so the next update runs before connecting.
+  bool canUpdateInBackground(SshSession session) =>
+      !_failedUpdateHosts.contains(session.hostId);
+
+  /// Installs the bundled helper while the workspace keeps running with the
+  /// one this connection uses, which stays in use until the next connection.
+  ///
+  /// Call this only after the user agreed to the upload. It gives way to the
+  /// terminal, adds the version to [readyUpdates] when verified, and stops
+  /// with the connection. Returns false if it failed on a working connection.
+  Future<bool> updateInBackground(SshSession session) async {
+    final connectionId = session.connectionId;
+    if (_updates.containsKey(connectionId)) return true;
+    final update = _updates[connectionId] = Object();
+    bool isCurrent() => identical(_updates[connectionId], update);
+    try {
+      // Workspaces of one host can share a login. The second to ask waits and
+      // then finds the helper that the first one installed.
+      final installation = await _updateGate.run(
+        session.client,
+        () => _ensureInstalled(
+          session,
+          priority: SshExecPriority.low,
+          confirmInstall: (request) async {
+            request.bindApproval?.call(isCurrent);
+            return true;
+          },
+          reuseInstallation: null,
+          inBackground: true,
+        ),
+      );
+      if (isCurrent()) {
+        _setReadyUpdate(connectionId, installation.version);
+      }
+      return true;
+    } on Object catch (error) {
+      final lost = !isCurrent() || session.isClosing || session.client.isClosed;
+      DiagnosticsLogService.instance.warning(
+        'monkeymux.install',
+        'background_update_failed',
+        fields: {
+          'connectionId': connectionId,
+          'connectionLost': lost,
+          'errorType': error.runtimeType,
+        },
+      );
+      if (!lost) _failedUpdateHosts.add(session.hostId);
+      return lost;
+    } finally {
+      if (isCurrent()) _updates.remove(connectionId);
+    }
+  }
+
+  /// Stops offering the restart for the update installed on [connectionId].
+  void dismissReadyUpdate(int connectionId) =>
+      _setReadyUpdate(connectionId, null);
+
+  static void _setReadyUpdate(int connectionId, String? version) {
+    if (_readyUpdates.value[connectionId] == version) return;
+    _readyUpdates.value = Map.unmodifiable({
+      for (final entry in _readyUpdates.value.entries)
+        if (entry.key != connectionId) entry.key: entry.value,
+      connectionId: ?version,
+    });
+  }
 
   /// Installs the helper if needed and returns its executable path.
   ///
@@ -477,6 +554,8 @@ class MonkeyMuxInstallerService {
     _installCache.remove(connectionId);
     _installRequests.remove(connectionId);
     _passiveInstallFailures.remove(connectionId);
+    _updates.remove(connectionId);
+    _setReadyUpdate(connectionId, null);
     _setUploadProgress(connectionId, null);
   }
 
@@ -504,6 +583,7 @@ class MonkeyMuxInstallerService {
     required SshExecPriority priority,
     required MonkeyMuxInstallConfirmation? confirmInstall,
     required MonkeyMuxInstallation? Function()? reuseInstallation,
+    bool inBackground = false,
   }) async {
     final manifest = await _manifestFuture;
     final probe = await _probeHost(session, manifest, priority: priority);
@@ -693,19 +773,40 @@ class MonkeyMuxInstallerService {
         checkApproval();
         var installStage = 'upload';
         try {
-          await _remoteFileService.uploadBytes(
-            sftp: activeSftp,
-            remotePath: temporaryExecutablePath,
-            bytes: assetBytes,
-            beforeWrite: approved == null ? null : checkApproval,
-            onProgress: (uploadedBytes) => _setUploadProgress(
-              session.connectionId,
-              MonkeyMuxInstallProgress(
-                uploadedBytes: uploadedBytes,
-                totalBytes: assetBytes.length,
-              ),
+          void reportProgress(int uploadedBytes) => _setUploadProgress(
+            session.connectionId,
+            MonkeyMuxInstallProgress(
+              uploadedBytes: uploadedBytes,
+              totalBytes: assetBytes.length,
             ),
           );
+          if (inBackground) {
+            final upload = YieldingUpload(assetBytes);
+            // Its pieces are small. Move the progress line in steps of 2%.
+            final step = assetBytes.length ~/ 50;
+            var reported = 0;
+            await _remoteFileService.uploadStream(
+              sftp: activeSftp,
+              remotePath: temporaryExecutablePath,
+              stream: upload.stream,
+              beforeWrite: checkApproval,
+              onProgress: (uploadedBytes) {
+                upload.received(uploadedBytes);
+                if (uploadedBytes - reported >= step ||
+                    uploadedBytes == assetBytes.length) {
+                  reportProgress(reported = uploadedBytes);
+                }
+              },
+            );
+          } else {
+            await _remoteFileService.uploadBytes(
+              sftp: activeSftp,
+              remotePath: temporaryExecutablePath,
+              bytes: assetBytes,
+              beforeWrite: approved == null ? null : checkApproval,
+              onProgress: reportProgress,
+            );
+          }
           checkApproval();
           if (isWindows) {
             installStage = 'verify_upload';
@@ -832,6 +933,15 @@ class MonkeyMuxInstallerService {
             version: manifest.version,
             installedDuringCall: !reused,
           );
+      // The workspace still runs the old helper. The connection that restarts
+      // it points the launcher at the new one. On a signed Mac the launcher
+      // follows the newest install, whichever device made it.
+      if (inBackground) {
+        if (!reused) {
+          unawaited(_removeAbandonedUploads(session, installDirectory));
+        }
+        return installation;
+      }
       // A blocked launcher path may have stalled the probe. We have
       // independently verified the signed selection again. Do not touch
       // that path a second time under the install lock during this attach.
@@ -1504,6 +1614,31 @@ class MonkeyMuxInstallerService {
     '0x(800700e1|800700e2|80070002)',
     caseSensitive: false,
   );
+
+  /// Deletes what lost connections left of earlier uploads to [directory].
+  /// Another device may be uploading the same version, so recent files stay.
+  Future<void> _removeAbandonedUploads(
+    SshSession session,
+    String directory,
+  ) async {
+    try {
+      await _runRawRemoteCommand(
+        session,
+        'find ${shellEscapePosixArg(directory)} -maxdepth 1 '
+        "-name '.monkeymux.*.tmp' -mmin +60 -exec rm -f {} +",
+        priority: SshExecPriority.low,
+      );
+    } on Object catch (error) {
+      DiagnosticsLogService.instance.debug(
+        'monkeymux.install',
+        'abandoned_uploads_cleanup_failed',
+        fields: {
+          'connectionId': session.connectionId,
+          'errorType': error.runtimeType,
+        },
+      );
+    }
+  }
 
   Future<void> _removeRemoteTemporaryFile(
     SshSession session,

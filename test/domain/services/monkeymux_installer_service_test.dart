@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 // ignore_for_file: public_member_api_docs
 
@@ -95,7 +96,47 @@ class _FakeRemoteFileService extends RemoteFileService {
       await file.writeAsBytes(bytes);
     }
   }
+
+  @override
+  Future<void> uploadStream({
+    required SftpClient sftp,
+    required String remotePath,
+    required Stream<List<int>> stream,
+    bool applyPrivateMode = true,
+    bool createOnly = false,
+    ({int? owner})? staging,
+    SftpFileAttrs? replacing,
+    bool expectNew = false,
+    void Function()? beforeWrite,
+    void Function(Object? error)? onCleanupFailed,
+    FutureOr<void> Function(int uploadedBytes)? onProgress,
+  }) async {
+    uploadCount++;
+    uploadedPath = remotePath;
+    final received = BytesBuilder();
+    await for (final piece in stream) {
+      beforeWrite?.call();
+      received.add(piece);
+      await onProgress?.call(received.length);
+      if (uploadError case final error?) throw error;
+      await midUploadPause;
+    }
+    uploaded = true;
+    uploadedBytes = received.takeBytes();
+  }
 }
+
+/// Connects with an old helper, as a user who agreed to update it later.
+Future<MonkeyMuxInstallation> _connectWithOldHelper(_InstallHarness harness) =>
+    harness.installer.ensureInstalled(
+      harness.session,
+      confirmInstall: (_) async => false,
+      reuseInstallation: () => const MonkeyMuxInstallation(
+        executablePath: '/home/proof/.monkeyssh/bin/monkeymux/9.9.8/monkeymux',
+        platform: 'darwin-arm64',
+        version: '9.9.8',
+      ),
+    );
 
 void main() {
   for (final windows in [false, true]) {
@@ -788,6 +829,114 @@ void main() {
     // Reusing the helper must not change the managed launcher either.
     expect(harness.commands, hasLength(2));
     verify(harness.sftp.close).called(1);
+  });
+
+  test('a background update leaves the connection on the old helper', () async {
+    final harness = _InstallHarness(binaryBytes: Uint8List(300 * 1024));
+    final connectionId = harness.session.connectionId;
+    final old = await _connectWithOldHelper(harness);
+    harness.commands.clear();
+
+    expect(await harness.installer.updateInBackground(harness.session), isTrue);
+
+    expect(harness.remote.uploadedBytes, harness.binary);
+    expect(harness.installer.readyUpdates.value[connectionId], '9.9.9');
+    expect(harness.installer.uploadProgress.value, isEmpty);
+    expect(await harness.installer.ensureInstalled(harness.session), same(old));
+    // The launcher follows at the connection that runs the new helper.
+    expect(harness.commands.where((c) => c.contains('.local/bin')), isEmpty);
+    expect(harness.commands.where((c) => c.contains('prune-builds')), isEmpty);
+
+    harness.installer.dismissReadyUpdate(connectionId);
+    expect(harness.installer.readyUpdates.value, isEmpty);
+  });
+
+  test(
+    'a background update uploads nothing another device installed',
+    () async {
+      final harness = _InstallHarness();
+      await _connectWithOldHelper(harness);
+      harness.remote.uploaded = true;
+
+      expect(
+        await harness.installer.updateInBackground(harness.session),
+        isTrue,
+      );
+
+      expect(harness.remote.uploadCount, 0);
+      expect(
+        harness.installer.readyUpdates.value[harness.session.connectionId],
+        '9.9.9',
+      );
+    },
+  );
+
+  test('workspaces on one login upload an update once', () async {
+    final harness = _InstallHarness(binaryBytes: Uint8List(300 * 1024));
+    await _connectWithOldHelper(harness);
+    final first = harness.session;
+    final second = SshSession(
+      connectionId: _InstallHarness._nextConnectionId++,
+      hostId: first.hostId,
+      client: first.client,
+      config: first.config,
+    );
+    addTearDown(() => harness.installer.clearCache(second.connectionId));
+    final paused = Completer<void>();
+    harness.remote.midUploadPause = paused.future;
+
+    final updates = [
+      harness.installer.updateInBackground(first),
+      harness.installer.updateInBackground(second),
+    ];
+    await _waitUntil(() => harness.installer.uploadProgress.value.isNotEmpty);
+    paused.complete();
+
+    expect(await Future.wait(updates), [true, true]);
+    expect(harness.remote.uploadCount, 1);
+    expect(harness.installer.readyUpdates.value.keys, [
+      first.connectionId,
+      second.connectionId,
+    ]);
+  });
+
+  test('a lost connection ends a background update quietly', () async {
+    final harness = _InstallHarness(binaryBytes: Uint8List(300 * 1024));
+    await _connectWithOldHelper(harness);
+    final paused = Completer<void>();
+    harness.remote.midUploadPause = paused.future;
+    final update = harness.installer.updateInBackground(harness.session);
+    await _waitUntil(() => harness.installer.uploadProgress.value.isNotEmpty);
+
+    harness.installer.clearCache(harness.session.connectionId);
+    paused.complete();
+
+    expect(await update, isTrue);
+    expect(harness.remote.uploaded, isFalse);
+    expect(harness.commands.where((c) => c.contains('mv -f')), isEmpty);
+    expect(harness.installer.readyUpdates.value, isEmpty);
+    expect(harness.installer.uploadProgress.value, isEmpty);
+    expect(harness.installer.canUpdateInBackground(harness.session), isTrue);
+  });
+
+  test('a host that refuses a background update gets the next one before '
+      'connecting', () async {
+    final harness = _InstallHarness(
+      hostId: 4711,
+      remote: _FakeRemoteFileService(
+        uploadError: const SocketException('no more channels'),
+      ),
+    );
+    await _connectWithOldHelper(harness);
+    expect(harness.installer.canUpdateInBackground(harness.session), isTrue);
+
+    expect(
+      await harness.installer.updateInBackground(harness.session),
+      isFalse,
+    );
+
+    expect(harness.installer.readyUpdates.value, isEmpty);
+    expect(harness.installer.canUpdateInBackground(harness.session), isFalse);
   });
 
   for (final outcome in ['verified', 'upload-failure']) {
@@ -2312,6 +2461,7 @@ class _InstallHarness {
     String binaryText = 'monkeymux-binary',
     Uint8List? binaryBytes,
     Map<String, Uint8List>? assets,
+    int hostId = 1,
   }) : remote = remote ?? _FakeRemoteFileService(),
        binary = binaryBytes ?? Uint8List.fromList(utf8.encode(binaryText)) {
     bundle = _FakeAssetBundle(
@@ -2361,25 +2511,31 @@ class _InstallHarness {
     }
     addTearDown(dispose);
     when(sftp.close).thenAnswer((_) async {});
+    when(() => client.isClosed).thenReturn(false);
     when(() => sftp.remove(any())).thenAnswer((_) async {});
     when(client.sftp).thenAnswer((_) async => sftp);
-    when(() => client.execute(any(), pty: any(named: 'pty')))
-        .thenAnswer((invocation) async {
-          final command = invocation.positionalArguments.single as String;
-          commands.add(command);
-          return _execSession(
-            command.contains('mv -f') && finalize != null
-                ? await finalize!(command)
-                : _outputForCommand(
-                    command,
-                    expectedSha: digest,
-                    remoteFileService: this.remote,
-                  ),
-          );
-        });
+    when(
+      () => client.execute(
+        any(),
+        pty: any(named: 'pty'),
+        cancelled: any(named: 'cancelled'),
+      ),
+    ).thenAnswer((invocation) async {
+      final command = invocation.positionalArguments.single as String;
+      commands.add(command);
+      return _execSession(
+        command.contains('mv -f') && finalize != null
+            ? await finalize!(command)
+            : _outputForCommand(
+                command,
+                expectedSha: digest,
+                remoteFileService: this.remote,
+              ),
+      );
+    });
     session = SshSession(
       connectionId: _nextConnectionId++,
-      hostId: 1,
+      hostId: hostId,
       client: client,
       config: const SshConnectionConfig(
         hostname: 'example.com',
