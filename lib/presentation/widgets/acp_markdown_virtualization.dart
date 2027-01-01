@@ -756,9 +756,13 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         }
       }
     }
-    var line = originalLine;
-    while (line.isNotEmpty) {
-      if (fenceMarker == null &&
+    // Keep an offset instead of copying and scanning the whole remaining
+    // line for each chunk of a long log entry or minified JSON.
+    final line = originalLine;
+    var start = 0;
+    while (start < line.length) {
+      if (start == 0 &&
+          fenceMarker == null &&
           line.length > targetChars &&
           containsAcpMarkdownDataImage(line)) {
         // Parsing the data URI once is cheaper and correct; splitting it would
@@ -768,11 +772,10 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         chunks.add(line);
         starts.add(consumed);
         consumed += line.length;
-        line = '';
-        continue;
+        break;
       }
       final remaining = targetChars - current.length;
-      if (line.length > remaining) {
+      if (line.length - start > remaining) {
         if (fenceMarker != null &&
             currentStart != null &&
             currentStart! < fenceStart) {
@@ -795,22 +798,25 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         // A fence can exhaust a tiny budget. Still consume at least one
         // complete code point so every overflow iteration makes progress.
         final splitAt = fenceMarker == null
-            ? _inlineSafeSplit(line, remaining)
-            : _safeLineSplit(line, remaining);
-        writeSource(line.substring(0, splitAt));
+            ? _inlineSafeSplit(line, start, remaining)
+            : _safeLineSplit(line, start, remaining);
+        writeSource(line.substring(start, splitAt));
         hasPayload = true;
-        line = line.substring(splitAt);
-        if (fenceMarker != null && (line == '\n' || line == '\r\n')) {
-          writeSource(line);
-          line = '';
+        start = splitAt;
+        if (fenceMarker != null && line.length - start <= 2) {
+          final tail = line.substring(start);
+          if (tail == '\n' || tail == '\r\n') {
+            writeSource(tail);
+            break;
+          }
         }
-        if (line.isNotEmpty) flush(reopenFence: fenceMarker != null);
+        if (start < line.length) flush(reopenFence: fenceMarker != null);
         continue;
       }
 
-      writeSource(line);
+      writeSource(line.substring(start));
       hasPayload = true;
-      line = '';
+      start = line.length;
 
       if (current.length >= targetChars && fenceMarker == null) {
         flush();
@@ -891,14 +897,17 @@ final _inlineMarkers = RegExp(r'[`*_~!\[]');
 // A whitespace break may be inside a link label, emphasis or code span.
 // Look ahead by at most one more chunk: a longer span cannot fit in a
 // segment anyway. Never add markup or change offsets in the source.
-int _inlineSafeSplit(String line, int budget) {
-  final split = _safeLineSplit(line, budget);
-  if (!_inlineMarkers.hasMatch(line.substring(0, split))) return split;
+int _inlineSafeSplit(String line, int start, int budget) {
+  final split = _safeLineSplit(line, start, budget);
+  if (!_inlineMarkers.hasMatch(line.substring(start, split))) return split;
 
-  final probe = line.substring(0, (split + budget).clamp(0, line.length));
-  final span = _inlineAt(probe, split, budget);
+  final probe = line.substring(
+    start,
+    (split + budget).clamp(start, line.length),
+  );
+  final span = _inlineAt(probe, split - start, budget);
   if (span == null) return split;
-  return span.end <= budget ? span.end : span.start;
+  return start + (span.end <= budget ? span.end : span.start);
 }
 
 ({int start, int end})? _inlineAt(String probe, int split, int budget) {
@@ -930,17 +939,18 @@ int _inlineSafeSplit(String line, int budget) {
   return result;
 }
 
-int _safeLineSplit(String line, int preferred) {
-  final limit = preferred.clamp(1, line.length);
+int _safeLineSplit(String line, int start, int preferred) {
+  final limit = preferred.clamp(1, line.length - start);
   final searchStart = (limit ~/ 2).clamp(1, limit);
   for (var index = limit; index >= searchStart; index--) {
-    if (_isWhitespace(line.codeUnitAt(index - 1))) return index;
+    if (_isWhitespace(line.codeUnitAt(start + index - 1))) return start + index;
   }
   // Avoid separating a UTF-16 surrogate pair at an emergency hard boundary.
-  if (limit < line.length && _isHighSurrogate(line.codeUnitAt(limit - 1))) {
-    return limit == 1 ? 2 : limit - 1;
+  if (start + limit < line.length &&
+      _isHighSurrogate(line.codeUnitAt(start + limit - 1))) {
+    return start + (limit == 1 ? 2 : limit - 1);
   }
-  return limit;
+  return start + limit;
 }
 
 bool _isWhitespace(int codeUnit) =>

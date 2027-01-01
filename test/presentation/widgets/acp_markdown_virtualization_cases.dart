@@ -798,6 +798,29 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       expect(complete.chunks.last, 'After');
     });
 
+    test('keeps link and prompt offsets after many cuts in one line', () {
+      const budget = kAcpTextVirtualChunkChars;
+      const link = '[see this file](src/feature.dart)';
+      final prefix = 'x' * (budget * 120 + budget - 7);
+      final source = '$prefix $link🙂';
+      final split = splitAcpPromptForVirtualization(source);
+
+      expect(split.chunks.join(), source);
+      expect(split.chunks.last, '$link🙂');
+      expect(split.sourceStarts.last, prefix.length + 1);
+      for (final (index, chunk) in split.chunks.indexed) {
+        expect(source.startsWith(chunk, split.sourceStarts[index]), isTrue);
+      }
+    });
+
+    test('keeps a data image far beyond the first chunk intact', () {
+      const image = '![shot](data:image/png;base64,YWJj)';
+      final source = '${'x' * (kAcpTextVirtualChunkChars * 5)} $image';
+      final split = splitAcpPromptForVirtualization(source);
+      expect(split.chunks, [source]);
+      expect(split.sourceStarts, [0]);
+    });
+
     test('splits one giant line without breaking surrogate pairs', () {
       final source = List.filled(10000, '🙂 word').join(' ');
 
