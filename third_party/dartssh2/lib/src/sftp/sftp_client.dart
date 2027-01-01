@@ -128,14 +128,18 @@ class SftpClient {
 
   final SftpServerTraits _server;
 
+  final bool Function()? _downloadsLeaveRoom;
+
   SftpClient(
     this._channel, {
     this.printDebug,
     this.printTrace,
     SftpServerTraits? server,
+    bool Function()? downloadsLeaveRoom,
     int initialRequestId = 0,
   })  : _requestId = SftpRequestId(initial: initialRequestId),
-        _server = server ?? SftpServerTraits() {
+        _server = server ?? SftpServerTraits(),
+        _downloadsLeaveRoom = downloadsLeaveRoom {
     _liveStates[this] = _terminalState;
     _handshake.future.ignore();
     _channel.stream.listen(
@@ -177,7 +181,8 @@ class SftpClient {
 
   late final _uploads = _TransferWindow(_clock, 2 * 1024 * 1024);
 
-  late final _downloads = _TransferWindow(_clock, 8 * 1024 * 1024);
+  late final _downloads =
+      _TransferWindow(_clock, 8 * 1024 * 1024, _downloadsLeaveRoom);
 
   Future<void>? _closeFuture;
 
@@ -514,30 +519,43 @@ class SftpClient {
 
   /// Sends the [request] for [transfer] when it is its turn.
   ///
-  /// The limit on its reply already runs while it waits.
+  /// The limit on its reply already runs while it waits. It is in the queue once
+  /// this returns, so that the rest of a read follows its first piece.
   Future<SftpResponsePacket> _sendInTurn(
-    SftpRequestPacket request,
+    _Transfer transfer,
     _TransferWindow window,
-    SftpFile file,
-    int bytes,
+    Duration? timeout,
+    SftpRequestPacket Function() request,
   ) async {
-    final timeout = Zone.current[_requestTimeoutKey] as Duration?;
-    await _handshakeWithin(timeout);
-    file._mustNotBeClosed();
-    final id = request.requestId;
+    transfer.file._mustNotBeClosed();
+    final id = transfer.id;
     final reply = _waitReply(id);
-    final transfer = _Transfer(id, file, bytes);
-    window.add(transfer, () => _sendOrFail(request));
+    if (timeout != null) {
+      // Adding a request can immediately cut it into several pieces.
+      // Start its clock first so even those pieces inherit its progress.
+      transfer._timeout = timeout;
+      _movedUpAt[id] = _movedUpAt[transfer.restOf] ?? _clock.elapsed;
+    }
+    window.add(transfer, () => _sendOrFail(request()));
     try {
-      final answer = await (timeout == null
-          ? reply
-          : _replyWithin(timeout, id, reply));
+      final answer =
+          await (timeout == null ? reply : _replyWithin(timeout, id, reply));
       // A read can bring less than it asked for, or only the end of the file.
       final moved = identical(window, _uploads)
-          ? bytes
+          ? transfer.bytes
           : answer is SftpDataPacket
               ? answer.data.length
               : 0;
+      // A piece larger than requested could skip the next piece and its
+      // error while still fitting in the original read.
+      if (moved > transfer.bytes) {
+        Error.throwWithStackTrace(
+          SftpError(
+            'Received $moved bytes for a ${transfer.bytes}-byte read',
+          ),
+          StackTrace.current,
+        );
+      }
       window.answered(transfer, moved);
       return answer;
     } finally {
@@ -583,7 +601,7 @@ class SftpClient {
     int id,
     Future<SftpResponsePacket> reply,
   ) async {
-    _movedUpAt[id] = _clock.elapsed;
+    _movedUpAt[id] ??= _clock.elapsed;
     try {
       while (true) {
         // A listing that is done forgets the requests it still waited for.
@@ -633,13 +651,51 @@ class SftpClient {
     int offset,
     int length,
   ) async {
-    final request = SftpReadPacket(
-      requestId: _requestId.next,
-      handle: file._handle,
-      offset: offset,
-      length: length,
-    );
-    return await _sendInTurn(request, _downloads, file, length);
+    final timeout = Zone.current[_requestTimeoutKey] as Duration?;
+    await _handshakeWithin(timeout);
+    final zone = Zone.current;
+    // By offset. There are several if [_downloads] asks for less.
+    final pieces = <int, Future<SftpResponsePacket>>{};
+    void send(int offset, int length, {int? restOf}) {
+      final id = _requestId.next;
+      final transfer = _Transfer(
+        id,
+        file,
+        length,
+        restOf: restOf,
+        onCut: (bytes) => zone.run(
+          () => send(offset + bytes, length - bytes, restOf: id),
+        ),
+      );
+      pieces[offset] = _sendInTurn(
+        transfer,
+        _downloads,
+        timeout,
+        () => SftpReadPacket(
+          requestId: transfer.id,
+          handle: file._handle,
+          offset: offset,
+          length: transfer.bytes,
+        ),
+      )..ignore();
+    }
+
+    send(offset, length);
+    final data = BytesBuilder(copy: false);
+    SftpResponsePacket reply;
+    do {
+      reply = await pieces[offset + data.length]!;
+      if (reply is! SftpDataPacket || reply.data.isEmpty) {
+        final isEnd =
+            reply is SftpStatusPacket && reply.code == SftpStatusCode.eof;
+        if (data.isEmpty || !isEnd) return reply;
+        break;
+      }
+      data.add(reply.data);
+      file._received += reply.data.length;
+      // The caller asks again for what a short answer leaves out.
+    } while (pieces.containsKey(offset + data.length));
+    return SftpDataPacket(reply.requestId, data.takeBytes());
   }
 
   Future<SftpResponsePacket> _sendWrite(
@@ -647,13 +703,20 @@ class SftpClient {
     int offset,
     Uint8List data,
   ) async {
-    final request = SftpWritePacket(
-      requestId: _requestId.next,
-      handle: file._handle,
-      offset: offset,
-      data: data,
+    final timeout = Zone.current[_requestTimeoutKey] as Duration?;
+    await _handshakeWithin(timeout);
+    final transfer = _Transfer(_requestId.next, file, data.length);
+    return await _sendInTurn(
+      transfer,
+      _uploads,
+      timeout,
+      () => SftpWritePacket(
+        requestId: transfer.id,
+        handle: file._handle,
+        offset: offset,
+        data: data,
+      ),
     );
-    return await _sendInTurn(request, _uploads, file, data.length);
   }
 
   Future<SftpResponsePacket> _sendLStat(String path) async {

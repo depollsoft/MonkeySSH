@@ -314,6 +314,11 @@ class SSHClient {
   /// Defaults to [keepAliveInterval], which must be set for keepalives at all.
   final Duration Function()? currentKeepAliveInterval;
 
+  /// Whether somebody uses this connection for something else now. Long
+  /// downloads over SFTP then keep less under way, so that it needs no wait
+  /// behind them. They never do without this.
+  final bool Function()? downloadsLeaveRoom;
+
   /// Maximum time to wait for a keep-alive reply (or any inbound SSH packet)
   /// before counting the probe as missed. Set to null to disable reply
   /// timeouts.
@@ -397,6 +402,7 @@ class SSHClient {
     this.agentHandler,
     this.keepAliveInterval = const Duration(seconds: 10),
     this.currentKeepAliveInterval,
+    this.downloadsLeaveRoom,
     this.keepAliveTimeout = const Duration(seconds: 10),
     this.keepAliveCountMax = 3,
     this.handshakeTimeout,
@@ -1268,6 +1274,7 @@ class SSHClient {
       printDebug: printDebug,
       printTrace: printTrace,
       server: _sftpServer,
+      downloadsLeaveRoom: downloadsLeaveRoom,
     );
     unawaited(
       subsystemReply.then<void>(

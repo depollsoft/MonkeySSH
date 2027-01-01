@@ -24,6 +24,7 @@ class SlowSftpServer {
     this.disk, {
     required int bytesPerSecond,
     this.delay = const Duration(milliseconds: 25),
+    bool Function()? downloadsLeaveRoom,
     int initialRequestId = 0,
   }) {
     _up = _SlowLink(bytesPerSecond);
@@ -40,7 +41,11 @@ class SlowSftpServer {
         _up.send(message.data, delay, _receive);
       },
     );
-    client = SftpClient(_channel.channel, initialRequestId: initialRequestId);
+    client = SftpClient(
+      _channel.channel,
+      downloadsLeaveRoom: downloadsLeaveRoom,
+      initialRequestId: initialRequestId,
+    );
   }
 
   static const _packetSize = 32768;
@@ -60,8 +65,26 @@ class SlowSftpServer {
   /// Ends an outage: the server only gets on with its work after this.
   Future<void>? outage;
 
+  /// Answers a read in place of [disk].
+  SftpPacket Function(SftpReadPacket request)? answersRead;
+
+  /// How long the server works on each read and write, one after the other.
+  Duration? worksFor;
+
+  /// How long an answer is held back, for a server that mixes up their order.
+  Duration Function()? holdsBack;
+
   /// Whether the reply to a request that was carried out gets lost.
   bool Function(int packetType)? forgets;
+
+  /// The link carries only [bytesPerSecond] each way from now on.
+  void slowDown(int bytesPerSecond) {
+    _up.bytesPerSecond = bytesPerSecond;
+    _down.bytesPerSecond = bytesPerSecond;
+  }
+
+  /// What the server sends from now on waits for [time] longer.
+  void standStill(Duration time) => _down.standStill(time);
 
   /// Sends a success for request [id], whether it has arrived or not.
   void confirm(int id) => _reply(_status(id, SftpStatusCode.ok));
@@ -102,6 +125,10 @@ class SlowSftpServer {
     }
     final reader = SSHMessageReader(packet)..readUint8();
     final id = reader.readUint32();
+    if (packet[0]
+        case SftpReadPacket.packetType || SftpWritePacket.packetType) {
+      if (worksFor case final time?) await Future<void>.delayed(time);
+    }
     SftpPacket reply;
     try {
       reply =
@@ -109,7 +136,12 @@ class SlowSftpServer {
     } on SftpStatusError catch (error) {
       reply = _status(id, error.code);
     }
-    if (!(forgets?.call(packet[0]) ?? false)) _reply(reply);
+    if (forgets?.call(packet[0]) ?? false) return;
+    if (holdsBack case final time?) {
+      Timer(time(), () => _reply(reply));
+    } else {
+      _reply(reply);
+    }
   }
 
   /// Carries out a request. Null stands for success without a result.
@@ -141,6 +173,7 @@ class SlowSftpServer {
         return SftpHandlePacket(id, utf8.encode(handle));
       case SftpReadPacket.packetType:
         final request = SftpReadPacket.decode(packet);
+        if (answersRead case final answer?) return answer(request);
         final bytes = await _file(request.handle)
             .readBytes(length: request.length, offset: request.offset);
         return bytes.isEmpty
@@ -246,8 +279,13 @@ class SlowSftpServer {
 class _SlowLink {
   _SlowLink(this.bytesPerSecond);
 
-  final int bytesPerSecond;
+  int bytesPerSecond;
   DateTime _free = DateTime(0);
+
+  void standStill(Duration time) {
+    final now = clock.now();
+    _free = (_free.isBefore(now) ? now : _free).add(time);
+  }
 
   void send(
     Uint8List bytes,
