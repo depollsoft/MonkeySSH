@@ -101,6 +101,7 @@ import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handl
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
 import '../helpers/acp_test_fakes.dart' show FakeAcpTransport;
+import '../helpers/in_memory_sftp.dart';
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
 import '../helpers/prompt_rail.dart';
@@ -10874,6 +10875,147 @@ void registerAgentChatScreenTests({required int slice}) {
       );
     });
   });
+
+  for (final scenario in _UploadReconnect.values) {
+    testWidgets('SFTP opens during Send, ${scenario.name}', (tester) async {
+      final state = fakeAcpSession(
+        timeline: fakeAcpTimeline('working'),
+        capabilities: const AcpAgentCapabilities(
+          prompt: AcpPromptCapabilities(embeddedContext: true),
+        ),
+      );
+      final manager = FakeAcpSessionManager(sessions: [state]);
+      addTearDown(manager.dispose);
+      final ssh = MockSshService();
+      final waiting = Completer<SftpClient>();
+      final stale = InMemorySftpClient();
+      final reopened = InMemorySftpClient();
+      final other = InMemorySftpClient();
+      MockSshSession connection(int id, Future<SftpClient> sftp) {
+        final session = MockSshSession();
+        when(() => session.connectionId).thenReturn(id);
+        when(() => session.hostId).thenReturn(state.key.hostId);
+        when(() => session.remoteIsWindows).thenReturn(false);
+        when(session.sftp).thenAnswer((_) => sftp);
+        return session;
+      }
+
+      var current = connection(7, Future.value(stale));
+      when(() => ssh.getSessionsForHost(any())).thenAnswer((_) => [current]);
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          sshService: ssh,
+          overrides: [
+            settingsServiceProvider.overrideWithValue(MemorySettingsService()),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      final composer =
+          tester.widget<AcpComposer>(find.byType(AcpComposer)).controller
+            ..setText('Look at this');
+      if (scenario != _UploadReconnect.textOnly) {
+        final inline = scenario == _UploadReconnect.inlineAttachment;
+        composer.addAttachment(
+          AcpAttachmentCandidate.memory(
+            name: inline ? 'memo.txt' : 'clip.mp4',
+            mimeType: inline ? 'text/plain' : 'video/mp4',
+            bytes: Uint8List.fromList([65, 66, 67]),
+          ),
+        );
+      }
+      await tester.pumpAndSettle();
+      // Replace the initial connection before Send. Its successor still
+      // needs an SFTP channel when the user confirms Upload.
+      final reconnect = connection(8, waiting.future);
+      current = reconnect;
+      await tester.tap(findTooltip('Send'));
+      await tester.pumpAndSettle();
+      if (scenario == _UploadReconnect.textOnly ||
+          scenario == _UploadReconnect.inlineAttachment) {
+        expect(manager.sentPrompts, hasLength(1));
+        waiting.complete(reopened);
+        await tester.pumpAndSettle();
+        expect(reopened.files, isEmpty);
+        return;
+      }
+      final dialog = find.byType(AlertDialog);
+      await tester.tap(
+        find.descendant(
+          of: dialog,
+          matching: find.text(
+            scenario == _UploadReconnect.uploadDeclined ? 'Cancel' : 'Upload',
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(manager.sentPrompts, isEmpty);
+      verify(reconnect.sftp).called(1);
+      if (scenario != _UploadReconnect.uploadDeclined) {
+        expect(composer.error, isNull);
+        expect(composer.isEditable, isFalse);
+      }
+      switch (scenario) {
+        case _UploadReconnect.uploadsOnce:
+        case _UploadReconnect.openError:
+        case _UploadReconnect.textOnly:
+        case _UploadReconnect.inlineAttachment:
+        case _UploadReconnect.uploadDeclined:
+          break;
+        case _UploadReconnect.stopped:
+          await tester.tap(findTooltip('Stop active turn'));
+          await tester.pump();
+          expect(composer.isEditable, isTrue);
+          expect(composer.error, isNull);
+        case _UploadReconnect.otherConnection:
+          current = connection(9, Future.value(other));
+        case _UploadReconnect.sameIdDifferentSession:
+          current = connection(8, Future.value(other));
+        case _UploadReconnect.otherChat:
+          final key = fakeAcpKey(acpSessionId: 'other');
+          composer.rebindSession(key, session: fakeAcpSession(key: key));
+        case _UploadReconnect.openTimeout:
+          await tester.pump(const Duration(seconds: 11));
+          expect(composer.isEditable, isTrue);
+      }
+      // Even a late success must leave a canceled or superseded send alone.
+      if (scenario == _UploadReconnect.openError) {
+        waiting.completeError(StateError('SFTP closed'));
+      } else {
+        waiting.complete(reopened);
+      }
+      await tester.pumpAndSettle();
+      expect(stale.files, isEmpty);
+      expect(other.files, isEmpty);
+      if (scenario == _UploadReconnect.uploadsOnce) {
+        expect(reopened.files.values.single, [65, 66, 67]);
+        expect(manager.sentPrompts, hasLength(1));
+        expect(composer.error, isNull);
+      } else {
+        expect(reopened.files, isEmpty);
+        expect(manager.sentPrompts, isEmpty);
+        expect(composer.text, 'Look at this');
+        if (scenario != _UploadReconnect.uploadDeclined &&
+            scenario != _UploadReconnect.stopped) {
+          expect(composer.error?.message, 'Remote upload is unavailable.');
+        }
+      }
+    });
+  }
+}
+
+enum _UploadReconnect {
+  uploadsOnce,
+  stopped,
+  otherConnection,
+  sameIdDifferentSession,
+  otherChat,
+  openTimeout,
+  openError,
+  textOnly,
+  inlineAttachment,
+  uploadDeclined,
 }
 
 class _ArchiveAwareSessionManager extends FakeAcpSessionManager {
