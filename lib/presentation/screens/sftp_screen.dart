@@ -411,6 +411,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   bool _isBatchSelecting = false;
   List<RemoteFileSelection>? _movingFiles;
   SftpBatchProgress? _batchProgress;
+  // Individual downloads can overlap. Once Files closes, none can open
+  // the export sheet, so stop reading their files on the shared channel.
+  final _singleDownloads = RemoteFileDownloadCancelToken();
   int _batchWidth = sftpBatchWidth;
   final _markdownImageCache = _MarkdownImageCache();
   int _openEditorCount = 0;
@@ -494,6 +497,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     _connectionAttempt?.cancel();
     _shareReceipt?.dispose();
     _batchProgress?.cancel();
+    _singleDownloads.cancel();
     _flushPendingFilterSave();
     _folderRevision.dispose();
     _breadcrumbScrollController.dispose();
@@ -2948,6 +2952,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         sftp: sftp,
         remotePath: remotePath,
         localPath: localFile.path,
+        cancelToken: _singleDownloads,
       );
       if (!mounted) {
         return;
@@ -2971,6 +2976,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           duration: DateTime.now().difference(startedAt),
         ),
       );
+    } on RemoteFileDownloadCancelledException {
+      return;
     } on Object catch (e) {
       if (e is! Exception && !isExpectedSshOperationError(e)) {
         rethrow;

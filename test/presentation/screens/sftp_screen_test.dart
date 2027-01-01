@@ -3897,6 +3897,7 @@ void main() {
           sftp: sftp,
           remotePath: any(named: 'remotePath'),
           localPath: any(named: 'localPath'),
+          cancelToken: any(named: 'cancelToken'),
         ),
       ).thenAnswer((invocation) async {
         downloads.add(invocation.namedArguments[#remotePath] as String);
