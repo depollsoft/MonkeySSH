@@ -116,6 +116,49 @@ func TestPacedClientGetsTheRestOfAFrameWithABell(t *testing.T) {
 	expectQuiet(t, reads, 100*time.Millisecond)
 }
 
+func TestSelectReleasesOnlyTheRequestedReplay(t *testing.T) {
+	s, _, phone, output := newVisibilityTestServer(t)
+	control, _ := refreshReader(t, s)
+	other, _ := refreshReader(t, s)
+	tablet := registerTestAttachClient(t, s, &recordingConn{}, "tablet", s.width, s.height)
+	for _, client := range []*attachClient{phone, tablet} {
+		s.handleControlRequest(control, controlMessage{
+			Type: "client_visibility", ClientID: client.id, Hidden: true,
+			ParsingPaused: true, PaceMs: 120000,
+		})
+		client.noteWritten(time.Now())
+		client.enqueue([]byte("waiting"), false)
+	}
+	stillWaiting := func(client *attachClient) {
+		t.Helper()
+		client.queueMu.Lock()
+		defer client.queueMu.Unlock()
+		if len(client.queue) == 0 || client.pace.waitLocked(client.queuedBytes, time.Now()) == 0 {
+			t.Fatalf("%s released hidden output", client.id)
+		}
+	}
+	request := controlMessage{Type: "select_window", ClientID: phone.id, WindowID: "@1"}
+	s.handleControlRequest(control, request) // old client
+	stillWaiting(phone)
+	request.ReplayNow = true
+	request.WindowID = "@99"
+	s.handleControlRequest(control, request) // failed switch
+	stillWaiting(phone)
+	request.WindowID = "@1"
+	s.handleControlRequest(other, request) // another control connection
+	stillWaiting(phone)
+	request.SuppressReplay = true
+	s.handleControlRequest(control, request)
+	stillWaiting(phone)
+	request.SuppressReplay = false
+	request.WindowID = "@2"
+	s.handleControlRequest(control, request)
+	waitForAttachOutput(t, output, windowReplayTag(s.windows[1]))
+	stillWaiting(tablet)
+	phone.enqueue([]byte("later"), false)
+	stillWaiting(phone)
+}
+
 func TestSharedTickAfter(t *testing.T) {
 	minute := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for since, want := range map[int]int{0: 12, 5: 12, 6: 24, 11: 24, 12: 24, 55: 72} {

@@ -2493,6 +2493,45 @@ exit 17
       }
 
       for (final supported in [false, true]) {
+        test('only a switch from an active chat asks for its replay now '
+            '(select-replay-v1: $supported)', () async {
+          final level = UserEngagementMonitor.instance.level;
+          addTearDown(() => level.value = UserEngagement.interacting);
+          final (:service, :session, :server) = await start(
+            capabilities: [
+              'client-visibility',
+              'output-pace-v1',
+              if (supported) 'select-replay-v1',
+            ],
+            connectionId: 965,
+          );
+          final selections = <Object?>[];
+          server.selectionReplays = selections;
+          Future<void> select({bool suppress = false}) => service.selectWindow(
+            session,
+            'work',
+            1,
+            windowId: '@2',
+            suppressReplay: suppress,
+          );
+
+          await select();
+          service.setClientHidden(session, 'work', hidden: true);
+          await select();
+          session.setTerminalParsingPaused(paused: true);
+          service.setClientHidden(session, 'work', hidden: true);
+          await select();
+          await select(suppress: true);
+          level.value = UserEngagement.away;
+          await select();
+          expect(selections, [null, null, supported ? true : null, null, null]);
+          expect(server.paces, [null, 1000, 120000]);
+          expect(server.hidden, isTrue);
+          expect(server.paused.last, isTrue);
+        });
+      }
+
+      for (final supported in [false, true]) {
         test('asks for the titles of other windows while a list shows them '
             '(output-pace-v1: $supported)', () async {
           final viewers = ConnectionViewers();
@@ -5688,6 +5727,7 @@ class _FakeVisibilityServer {
   bool failVisibility = false;
   int failNextVisibility = 0;
   bool holdVisibility = false;
+  List<Object?>? selectionReplays;
   bool hidden = false;
 
   SSHSession connect() {
@@ -5711,7 +5751,10 @@ class _FakeVisibilityServer {
     when(() => control.write(any())).thenAnswer((invocation) {
       final data = invocation.positionalArguments.single as List<int>;
       final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
-      expect(request['type'], isNot('select_window'));
+      if (request['type'] == 'select_window') {
+        expect(selectionReplays, isNotNull);
+        selectionReplays!.add(request['replayNow']);
+      }
       if (request['type'] == 'view_acp_window') {
         views.add(request['bridgeId']! as String);
       }

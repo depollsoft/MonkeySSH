@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.407"
+	monkeyMuxVersion                  = "0.1.414"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -393,6 +393,7 @@ var capabilities = []string{
 	"push-v1",
 	"client-visibility",
 	attachPaceCapability,
+	"select-replay-v1",
 	"active-window-replay",
 	attachOutputDeliveryCapability,
 	acpControlStreamCapability,
@@ -700,6 +701,9 @@ type controlMessage struct {
 	// SuppressReplay selects a native ACP placeholder without redrawing it into
 	// the attached terminal because the app replaces that viewport natively.
 	SuppressReplay bool `json:"suppressReplay,omitempty"`
+	// ReplayNow releases the selecting client's queued replay while a
+	// native chat still covers its terminal. It never changes visibility.
+	ReplayNow bool `json:"replayNow,omitempty"`
 	// HaveImageSignatures maps a Kitty protocol image id (as a string) to the
 	// FNV-1a-32 signature of the base64-decoded payload the client already
 	// holds. Sent with select_window so the replay can skip re-transmitting
@@ -10384,6 +10388,9 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if err != nil {
 			client.sendError(request, err)
 			return
+		}
+		if request.ReplayNow && !request.SuppressReplay {
+			s.releaseSelectedReplay(client, request.ClientID, id)
 		}
 		client.send(controlResponse{ID: request.ID, Type: "window_selected", Status: "ok"})
 	case "replay_active_window":
