@@ -378,6 +378,19 @@ void main() {
         expect(_onScreen(tester, find.text('First paragraph.')), isFalse);
       });
 
+      testWidgets('scrolls to one far down a document of many blocks', (
+        tester,
+      ) async {
+        await _pumpViewer(
+          tester,
+          text:
+              '$_longDocument\n${'$_longDocument\n' * 10}\n## End\n\n$_filler',
+          initialFragment: 'end',
+        );
+
+        expect(_onScreen(tester, find.text('End')), isTrue);
+      });
+
       testWidgets('says so when the heading does not exist', (tester) async {
         await _pumpViewer(tester, text: _longDocument, initialFragment: 'nope');
 

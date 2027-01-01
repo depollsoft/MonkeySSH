@@ -524,7 +524,8 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
               SelectionContainer(
                 key: const ValueKey('output'),
                 delegate: _selection,
-                child: output,
+                // Scrolling moves the lines instead of painting them again.
+                child: RepaintBoundary(child: output),
               )
             else
               output,

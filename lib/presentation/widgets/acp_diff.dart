@@ -494,11 +494,14 @@ class _AcpDiffViewState extends State<AcpDiffView> {
                         ? constraints.maxWidth
                         : 0,
                   ),
-                  child: IntrinsicWidth(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      mainAxisSize: MainAxisSize.min,
-                      children: rows,
+                  // Scrolling moves the rows instead of painting them again.
+                  child: RepaintBoundary(
+                    child: IntrinsicWidth(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: rows,
+                      ),
                     ),
                   ),
                 ),

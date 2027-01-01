@@ -16,12 +16,17 @@ import 'acp_code_block.dart';
 import 'acp_diff.dart' show legibleDiffColor;
 import 'bounded_image_decode.dart';
 import 'cursor_block.dart';
+import 'gradual_column.dart';
 import 'markdown_document_syntax.dart';
 import 'svg_text_scale_normalizer.dart';
 
 /// Widest reading column: about 72 characters of 16px Inter, inside the
 /// 65 to 75 character measure DESIGN.md sets for body text.
 const markdownDocumentMaxColumnWidth = 640.0;
+
+/// Source length from which a document's text comes one frame after the rest
+/// of its screen: reading its headings alone fills the first frame.
+const _longDocumentLength = 32 * 1024;
 
 /// Loads the bytes of an image a document references, or null when the
 /// image is unavailable.
@@ -173,6 +178,10 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
   // The renderer calls the image builder once per image in document order;
   // this counts those calls so each one finds its outline entry.
   var _imageCursor = 0;
+  // A long document gets its blocks over several frames. All of them are
+  // built at once when something needs one that may be missing.
+  final _blocks = GradualColumnProgress();
+  late bool _showsBody = widget.data.length < _longDocumentLength;
   ScrollController? _ownedScrollController;
 
   ScrollController get _scrollController =>
@@ -188,6 +197,9 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
     // the headings are ready.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
+        if (!_showsBody) {
+          setState(() => _showsBody = true);
+        }
         widget.controller?._changed();
       }
     });
@@ -202,6 +214,11 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
     }
     if (oldWidget.imageGeneration != widget.imageGeneration) {
       _contentKey = GlobalKey();
+    }
+    if (oldWidget.imageGeneration != widget.imageGeneration ||
+        oldWidget.data != widget.data) {
+      // The reader may be further down than the first blocks reach.
+      unawaited(_blocks.showAll());
     }
     if (oldWidget.data != widget.data) {
       _readOutline();
@@ -218,6 +235,7 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
   @override
   void dispose() {
     widget.controller?._detach(this);
+    _blocks.dispose();
     _disposeHeadingRecognizers();
     _ownedScrollController?.dispose();
     super.dispose();
@@ -235,6 +253,15 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
   }
 
   Future<void> _scrollToHeading(int index) async {
+    if (index < 0 || index >= _outline.headings.length) {
+      return;
+    }
+    if (!_blocks.isComplete) {
+      await _blocks.showAll();
+      if (!mounted) {
+        return;
+      }
+    }
     final target = _headingElementAt(index);
     if (target == null) {
       return;
@@ -528,12 +555,10 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
     );
     final headingBuilder = _MarkdownHeadingBuilder(renderer);
     final container = _MarkdownContainerBuilder();
-    final body = MarkdownBody(
+    final blocks = _MarkdownDocumentBody(
       key: _contentKey,
+      blocks: _blocks,
       data: widget.data,
-      // Blocks span the reading column, so a short quote lines up with the
-      // code blocks around it.
-      fitContent: false,
       styleSheet: styleSheet,
       extensionSet: md.ExtensionSet.gitHubFlavored,
       blockSyntaxes: syntaxes.block,
@@ -556,6 +581,7 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
         'div': container,
       },
     );
+    final body = _showsBody ? blocks : const SizedBox.shrink();
 
     final mediaPadding = MediaQuery.paddingOf(context);
     final content = LayoutBuilder(
@@ -577,21 +603,25 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
             horizontal,
             widget.padding.bottom + mediaPadding.bottom,
           ),
-          child: MediaQuery.removePadding(
-            context: context,
-            removeBottom: true,
-            child: _MarkdownColumnWidth(
-              width: columnWidth,
-              child: SelectionArea(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (widget.header != null) widget.header!,
-                    if (widget.data.trim().isEmpty)
-                      const _MarkdownEmptyDocument()
-                    else
-                      body,
-                  ],
+          // Without its own layer the whole file is painted again on every
+          // scroll step.
+          child: RepaintBoundary(
+            child: MediaQuery.removePadding(
+              context: context,
+              removeBottom: true,
+              child: _MarkdownColumnWidth(
+                width: columnWidth,
+                child: SelectionArea(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (widget.header != null) widget.header!,
+                      if (widget.data.trim().isEmpty)
+                        const _MarkdownEmptyDocument()
+                      else
+                        body,
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -605,6 +635,33 @@ class _MarkdownDocumentViewState extends State<MarkdownDocumentView> {
     );
     return SafeArea(top: false, bottom: false, child: content);
   }
+}
+
+/// A [MarkdownBody] that spreads building a long document over several frames.
+class _MarkdownDocumentBody extends MarkdownWidget {
+  const _MarkdownDocumentBody({
+    required this.blocks,
+    required super.data,
+    required super.styleSheet,
+    required super.extensionSet,
+    required super.blockSyntaxes,
+    required super.inlineSyntaxes,
+    required super.onTapLink,
+    required super.imageBuilder,
+    required super.builders,
+    super.key,
+  }) : super(styleSheetTheme: null);
+
+  final GradualColumnProgress blocks;
+
+  @override
+  Widget build(BuildContext context, List<Widget>? children) => GradualColumn(
+    progress: blocks,
+    // Blocks span the reading column, so a short quote lines up with the
+    // code blocks around it.
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: children!,
+  );
 }
 
 class _MarkdownEmptyDocument extends StatelessWidget {
