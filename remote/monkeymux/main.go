@@ -1109,6 +1109,9 @@ type muxServer struct {
 	capabilityHint []byte
 	closed         bool
 	closeDone      chan struct{}
+	// Mirror closed for commands such as ping and cancel that need no
+	// server lock, even when another window is slow.
+	stopControlRequests atomic.Bool
 
 	// Single-flight background process metadata refresh state so attach,
 	// control connect, and window switches never stall on synchronous ps/lsof.
@@ -10116,7 +10119,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		// order without holding up a selection, ping or other request.
 		client.closingTerminals.Wait()
 	}
-	if s.isClosed() {
+	if s.stopControlRequests.Load() {
 		return
 	}
 	if request.Orchestrator {
@@ -21115,6 +21118,7 @@ func (s *muxServer) beginIdleShutdownLocked() func() {
 // for attach clients reach them before they close, for a session that ends
 // because its last window did.
 func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
+	s.stopControlRequests.Store(true)
 	s.closed = true
 	// A reboot may deliver SIGTERM before taking down the PTYs. Capture
 	// their final state before teardown marks them all closed. Explicit
