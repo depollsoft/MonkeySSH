@@ -368,6 +368,18 @@ class AttentionSortKey {
 
   /// Sort tier, lowest first.
   int get tier => reason?.tier ?? attentionQuietTier;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AttentionSortKey &&
+          index == other.index &&
+          reason == other.reason &&
+          active == other.active &&
+          lastActivity == other.lastActivity;
+
+  @override
+  int get hashCode => Object.hash(index, reason, active, lastActivity);
 }
 
 /// Orders rows by attention, then recency, then window number.

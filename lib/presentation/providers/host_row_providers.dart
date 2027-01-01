@@ -230,7 +230,8 @@ final secondaryMuxAttachmentsProvider = Provider.autoDispose<Set<int>>((ref) {
       secondary.add(id);
     }
   }
-  return Set.unmodifiable(secondary);
+  // Sets are equal only to themselves, and a new one rebuilds every row.
+  return secondary.isEmpty ? const {} : Set.unmodifiable(secondary);
 });
 
 /// Value-equal preview shared by host and connection rows. It is kept live only

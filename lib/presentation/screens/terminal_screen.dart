@@ -191,6 +191,7 @@ import '../widgets/terminal_text_style.dart';
 import '../widgets/terminal_theme_picker.dart';
 import '../widgets/tmux_alert_tracker.dart';
 import '../widgets/tmux_window_navigator.dart';
+import '../widgets/widget_memo.dart';
 import '../widgets/window_title_viewer.dart';
 import '../widgets/working_tree_changes_sheet.dart';
 import 'agent_chat_screen.dart';

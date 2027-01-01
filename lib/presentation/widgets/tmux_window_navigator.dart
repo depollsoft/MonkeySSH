@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'dart:ui' show SemanticsRole;
 
 import 'package:flutter/foundation.dart'
-    show ValueListenable, mapEquals, visibleForTesting;
+    show ValueListenable, listEquals, mapEquals, visibleForTesting;
 import 'package:flutter/rendering.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -45,6 +45,7 @@ import 'acp_native_badge.dart';
 import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
+import 'connection_window_status.dart';
 import 'keyboard_list_navigation.dart';
 import 'linked_artifacts_sheet.dart';
 import 'mux_inbox.dart';
@@ -55,6 +56,7 @@ import 'premium_badge.dart';
 import 'terminal_overlay_focus.dart';
 import 'tmux_window_policy.dart';
 import 'tmux_window_status_badge.dart';
+import 'widget_memo.dart';
 import 'window_title_viewer.dart';
 
 export 'mux_window_layout_controls.dart' show muxWindowRowKey;
@@ -2821,6 +2823,12 @@ String _windowActionTitle(String title, String? folder) =>
     folder == null ? title : '$title · $folder';
 
 /// The identity, activity and text rendered by either expanded window list.
+///
+/// Lists make one for each window whenever any window changes, only to find
+/// that most rows stay as they are. So it compares what it was made from, and
+/// works out the text, which takes a number of pattern searches, when a row is
+/// built.
+@immutable
 class MuxWindowPresentation {
   /// Projects a server window, optionally substituting store screenshot text.
   MuxWindowPresentation.window(
@@ -2833,26 +2841,9 @@ class MuxWindowPresentation {
     String? displayTitle,
     String? fallbackTitle,
   }) : index = window.index,
-       title =
-           displayTitle ??
-           (session == null
-               ? (window.agentSessionDisplayTitle ??
-                     _nonEmptyTrimmed(fallbackTitle) ??
-                     window.listTitle)
-               : acpSessionDisplayTitle(
-                   session,
-                   windowTitle: window.agentSessionDisplayTitle,
-                 )),
-       subtitle = displayTitle != null
-           ? null
-           : session == null
-           ? window.listSubtitle
-           : _nativeWindowDetail(session, folder),
-       progress = !showProgress
-           ? null
-           : session == null
-           ? window.activityProgress
-           : _nativeWindowProgress(session),
+       _showProgress = showProgress,
+       _displayTitle = displayTitle,
+       _fallbackTitle = fallbackTitle,
        linkedArtifacts = window.linkedArtifacts;
 
   /// Projects a tracked native session that has no server window.
@@ -2864,9 +2855,9 @@ class MuxWindowPresentation {
     this.folder,
     this.linkedArtifacts = const <WindowLinkedArtifact>[],
   }) : window = null,
-       title = acpSessionDisplayTitle(session),
-       subtitle = _nativeWindowDetail(session, folder),
-       progress = _nativeWindowProgress(session);
+       _showProgress = true,
+       _displayTitle = null,
+       _fallbackTitle = null;
 
   /// Server window, when one exists.
   final TmuxWindow? window;
@@ -2883,8 +2874,23 @@ class MuxWindowPresentation {
   /// Whether the parent currently selects this row.
   final bool isActive;
 
+  final bool _showProgress;
+  final String? _displayTitle;
+  final String? _fallbackTitle;
+
   /// Primary label.
-  final String title;
+  late final String title =
+      _displayTitle ??
+      switch (session) {
+        final session? => acpSessionDisplayTitle(
+          session,
+          windowTitle: window?.agentSessionDisplayTitle,
+        ),
+        null =>
+          window!.agentSessionDisplayTitle ??
+              _nonEmptyTrimmed(_fallbackTitle) ??
+              window!.listTitle,
+      };
 
   /// The title to announce for a specific row action or confirmation.
   String get actionTitle => _windowActionTitle(title, folder);
@@ -2893,10 +2899,18 @@ class MuxWindowPresentation {
   final String? folder;
 
   /// Optional secondary label.
-  final String? subtitle;
+  late final String? subtitle = _displayTitle != null
+      ? null
+      : session == null
+      ? window!.listSubtitle
+      : _nativeWindowDetail(session!, folder);
 
   /// Progress reported by native activity or the terminal.
-  final TerminalProgress? progress;
+  late final TerminalProgress? progress = !_showProgress
+      ? null
+      : session == null
+      ? window!.activityProgress
+      : _nativeWindowProgress(session!);
 
   /// Durable external artifacts (such as PRs) linked to this window.
   final List<WindowLinkedArtifact> linkedArtifacts;
@@ -2915,6 +2929,35 @@ class MuxWindowPresentation {
   AgentLaunchTool? get tool => session != null
       ? agentToolForBuiltinAcpProviderId(session!.key.providerId)
       : window?.displayAgentTool;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MuxWindowPresentation &&
+          window == other.window &&
+          session == other.session &&
+          bridge == other.bridge &&
+          index == other.index &&
+          isActive == other.isActive &&
+          folder == other.folder &&
+          _showProgress == other._showProgress &&
+          _displayTitle == other._displayTitle &&
+          _fallbackTitle == other._fallbackTitle &&
+          listEquals(linkedArtifacts, other.linkedArtifacts);
+
+  @override
+  int get hashCode => Object.hash(
+    window,
+    session,
+    bridge,
+    index,
+    isActive,
+    folder,
+    _showProgress,
+    _displayTitle,
+    _fallbackTitle,
+    Object.hashAll(linkedArtifacts),
+  );
 
   static String? _nonEmptyTrimmed(String? value) {
     final trimmed = value?.trim();
@@ -2947,7 +2990,7 @@ class MuxWindowRow extends StatefulWidget {
     required this.presentation,
     required this.onTap,
     required this.onClose,
-    this.connectionStatus,
+    this.connectionEntry,
     this.inBar = false,
     this.comfortable = false,
     this.autofocus = false,
@@ -2981,7 +3024,7 @@ class MuxWindowRow extends StatefulWidget {
 
   /// Connections use host-reported alerts and quota warnings in the same
   /// slot as the switcher's local status, with stable per-session keys.
-  final Widget? connectionStatus;
+  final ConnectionWindowEntry? connectionEntry;
 
   /// Uses the persistent bar's leading inset and window number size.
   final bool inBar;
@@ -3045,16 +3088,71 @@ class MuxWindowRow extends StatefulWidget {
   State<MuxWindowRow> createState() => _MuxWindowRowState();
 }
 
-class _MuxWindowRowState extends State<MuxWindowRow> {
-  final FocusNode _tileFocusNode = FocusNode();
+/// All that a [MuxWindowRow] shows. A row is built from this alone, so it
+/// stays as it is until one of these changes.
+typedef _MuxWindowRowView = ({
+  MuxWindowPresentation presentation,
+  ConnectionWindowEntry? connectionEntry,
+  bool inBar,
+  bool comfortable,
+  bool autofocus,
+  bool arranging,
+  bool canEditLayout,
+  bool hasMenuActions,
+  int? reorderIndex,
+  int? partitionPosition,
+  int? partitionLength,
+  bool canTogglePin,
+  bool canMoveEarlier,
+  bool canMoveLater,
+  bool canOpenLinkedArtifacts,
+});
+
+/// What a [MuxWindowRow] can do. Each looks up its callback when it is used.
+abstract interface class _MuxWindowRowActions {
+  FocusNode get tileFocusNode;
+  void tap();
+  void close();
+  void togglePin();
+  void moveEarlier();
+  void moveLater();
+  void openLinkedArtifacts();
+  KeyEventResult handleKeyEvent(FocusNode node, KeyEvent event);
+  Future<void> openContextMenu(BuildContext menuContext, {Offset? position});
+}
+
+class _MuxWindowRowState extends State<MuxWindowRow>
+    with MemoizedRow<MuxWindowRow>
+    implements _MuxWindowRowActions {
+  @override
+  final FocusNode tileFocusNode = FocusNode();
 
   @override
   void dispose() {
-    _tileFocusNode.dispose();
+    tileFocusNode.dispose();
     super.dispose();
   }
 
-  KeyEventResult _handleRowKeyEvent(FocusNode node, KeyEvent event) {
+  @override
+  void tap() => widget.onTap();
+
+  @override
+  void close() => widget.onClose();
+
+  @override
+  void togglePin() => widget.onTogglePin?.call();
+
+  @override
+  void moveEarlier() => widget.onMoveEarlier?.call();
+
+  @override
+  void moveLater() => widget.onMoveLater?.call();
+
+  @override
+  void openLinkedArtifacts() => widget.onOpenLinkedArtifacts?.call();
+
+  @override
+  KeyEventResult handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent || !widget.canEditLayout) {
       return KeyEventResult.ignored;
     }
@@ -3079,18 +3177,15 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     return KeyEventResult.ignored;
   }
 
-  Future<void> _openContextMenu(
+  @override
+  Future<void> openContextMenu(
     BuildContext menuContext, {
     Offset? position,
   }) async {
     final p = widget.presentation;
     final hasArtifacts =
         p.linkedArtifacts.isNotEmpty && widget.onOpenLinkedArtifacts != null;
-    final hasWindowActions =
-        p.window != null &&
-        (widget.canEditLayout ||
-            widget.promoteEligibility.showAction ||
-            widget.demoteEligibility.showAction);
+    final hasWindowActions = p.window != null && _hasMenuActions;
     if ((!hasArtifacts && !hasWindowActions) || widget.arranging) return;
     if (position == null) {
       unawaited(HapticFeedback.mediumImpact());
@@ -3142,7 +3237,12 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     }
   }
 
-  Widget _windowStatus(MuxWindowPresentation p) {
+  bool get _hasMenuActions =>
+      widget.canEditLayout ||
+      widget.promoteEligibility.showAction ||
+      widget.demoteEligibility.showAction;
+
+  static Widget _windowStatus(MuxWindowPresentation p) {
     final window = p.window;
     if (p.isNative) {
       // A preloaded session hasn't necessarily been viewed on this device.
@@ -3166,10 +3266,35 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
 
   @override
   Widget build(BuildContext context) {
+    final view = (
+      presentation: widget.presentation,
+      connectionEntry: widget.connectionEntry,
+      inBar: widget.inBar,
+      comfortable: widget.comfortable,
+      autofocus: widget.autofocus,
+      arranging: widget.arranging,
+      canEditLayout: widget.canEditLayout,
+      hasMenuActions: _hasMenuActions,
+      reorderIndex: widget.reorderIndex,
+      partitionPosition: widget.partitionPosition,
+      partitionLength: widget.partitionLength,
+      canTogglePin: widget.onTogglePin != null,
+      canMoveEarlier: widget.canMoveEarlier && widget.onMoveEarlier != null,
+      canMoveLater: widget.canMoveLater && widget.onMoveLater != null,
+      canOpenLinkedArtifacts: widget.onOpenLinkedArtifacts != null,
+    );
+    return memoizedRow(view, () => _buildRow(context, view, this));
+  }
+
+  static Widget _buildRow(
+    BuildContext context,
+    _MuxWindowRowView view,
+    _MuxWindowRowActions actions,
+  ) {
     final theme = Theme.of(context);
-    final p = widget.presentation;
+    final p = view.presentation;
     final orphan = p.window == null;
-    final connection = widget.connectionStatus != null;
+    final connection = view.connectionEntry != null;
     final connectionSession = connection && p.session != null;
     final (prefix, identity) = switch ((connection, orphan)) {
       (true, _) when p.session != null => (
@@ -3178,11 +3303,11 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       ),
       (true, _) => ('connection-window', p.window!.stableKey),
       (false, true) => (
-        widget.inBar ? 'monkeymux-acp' : 'native-acp',
+        view.inBar ? 'monkeymux-acp' : 'native-acp',
         p.session!.key.value,
       ),
       (false, false) => (
-        widget.inBar ? 'monkeymux-window' : 'tmux-window',
+        view.inBar ? 'monkeymux-window' : 'tmux-window',
         '${p.index}',
       ),
     };
@@ -3191,7 +3316,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         ? scheme.primaryContainer
         : connection
         ? theme.scaffoldBackgroundColor
-        : widget.inBar
+        : view.inBar
         ? scheme.surfaceContainerHighest
         : scheme.surface;
     final secondaryColor = legibleColor(
@@ -3201,11 +3326,11 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     final iconColor = p.isActive
         ? legibleColor(scheme.onPrimaryContainer, background: fill)
         : secondaryColor;
-    final numberFill = widget.inBar && !connection
+    final numberFill = view.inBar && !connection
         ? scheme.surfaceContainerHigh
         : scheme.surfaceContainerHighest;
-    final numberSize = widget.inBar ? 22.0 : 24.0;
-    final iconSize = widget.inBar && orphan ? 17.0 : 16.0;
+    final numberSize = view.inBar ? 22.0 : 24.0;
+    final iconSize = view.inBar && orphan ? 17.0 : 16.0;
     final icon = AgentToolIcon(
       key: ValueKey('$prefix-agent-icon-$identity'),
       tool: p.tool,
@@ -3217,31 +3342,38 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       (true, _) when connectionSession => '$prefix-indicator-$identity',
       (true, _) => 'connection-native-acp-window-indicator-$identity',
       (false, true) =>
-        '$prefix-${widget.inBar ? 'native' : 'indicator'}-$identity',
+        '$prefix-${view.inBar ? 'native' : 'indicator'}-$identity',
       (false, false) =>
-        '${widget.inBar ? 'monkeymux-native-badge' : 'native-acp-window-indicator'}-$identity',
+        '${view.inBar ? 'monkeymux-native-badge' : 'native-acp-window-indicator'}-$identity',
     };
     final progressKey = orphan || connection
         ? '$prefix-progress-$identity'
-        : '${widget.inBar ? 'monkeymux-window' : 'native-acp-window'}-progress-$identity';
+        : '${view.inBar ? 'monkeymux-window' : 'native-acp-window'}-progress-$identity';
     final minTouchTarget = muxNavigatorMinTouchTarget(theme.platform);
     final hasLinkedArtifacts =
-        p.linkedArtifacts.isNotEmpty && widget.onOpenLinkedArtifacts != null;
+        p.linkedArtifacts.isNotEmpty && view.canOpenLinkedArtifacts;
     final showContextMenu =
-        !widget.arranging &&
-        (hasLinkedArtifacts ||
-            (!orphan &&
-                (widget.canEditLayout ||
-                    widget.promoteEligibility.showAction ||
-                    widget.demoteEligibility.showAction)));
+        !view.arranging &&
+        (hasLinkedArtifacts || (!orphan && view.hasMenuActions));
 
+    final entry = view.connectionEntry;
+    final task = entry == null
+        ? muxTaskBadge(context, p.window, p.session, bridge: p.bridge)
+        : muxTaskBadge(
+            context,
+            entry.window,
+            entry.session,
+            reason: entry.reason,
+            bridge: entry.bridge,
+          );
     final status =
-        widget.connectionStatus ??
-        muxTaskBadge(context, p.window, p.session, bridge: p.bridge) ??
-        _windowStatus(p);
+        task ??
+        (entry == null
+            ? _windowStatus(p)
+            : ConnectionWindowStatusChip(entry: entry));
     // Only the controls change in Arrange. The number, title, status and
     // progress keep their original columns, including at large text sizes.
-    final showPin = widget.arranging && !orphan;
+    final showPin = view.arranging && !orphan;
     final identitySlot = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -3255,7 +3387,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
             background: numberFill,
           ),
         ),
-        SizedBox(width: widget.inBar ? 10 : 12),
+        SizedBox(width: view.inBar ? 10 : 12),
         SizedBox.square(
           dimension: iconSize,
           child: showPin
@@ -3288,7 +3420,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
               toggled: p.isPinned,
               child: InkWell(
                 key: ValueKey('mux-arrange-pin-${p.window!.stableKey}'),
-                onTap: widget.onTogglePin,
+                onTap: view.canTogglePin ? actions.togglePin : null,
                 borderRadius: BorderRadius.circular(8),
                 child: SizedBox(height: minTouchTarget, child: identitySlot),
               ),
@@ -3308,7 +3440,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
             null => identitySlot,
           };
     final Widget trailing;
-    if (widget.arranging) {
+    if (view.arranging) {
       if (orphan) {
         trailing = SizedBox.square(dimension: minTouchTarget);
       } else {
@@ -3316,7 +3448,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         final dragGlyph = Icon(
           Icons.drag_handle,
           size: 18,
-          color: widget.reorderIndex != null
+          color: view.reorderIndex != null
               ? secondaryColor
               : secondaryColor.withAlpha(64),
         );
@@ -3325,10 +3457,10 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
           dimension: minTouchTarget,
           child: Center(child: dragGlyph),
         );
-        trailing = widget.reorderIndex == null
+        trailing = view.reorderIndex == null
             ? ExcludeSemantics(child: dragHandle)
             : ReorderableDragStartListener(
-                index: widget.reorderIndex!,
+                index: view.reorderIndex!,
                 child: MouseRegion(
                   cursor: SystemMouseCursors.grab,
                   child: Tooltip(
@@ -3352,30 +3484,30 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         ),
         padding: EdgeInsets.zero,
         tooltip: 'Close window “${p.actionTitle}”',
-        onPressed: widget.onClose,
+        onPressed: actions.close,
       );
     }
 
-    final rowOwnsFocusNode = widget.arranging && !orphan;
+    final rowOwnsFocusNode = view.arranging && !orphan;
     Widget tile = Builder(
       builder: (tileContext) => ListTile(
         key: ValueKey(
           connection
               ? '$prefix-${connectionSession ? 'window' : 'row'}-$identity'
-              : orphan && !widget.inBar
+              : orphan && !view.inBar
               ? 'native-acp-session-$identity'
               : '$prefix-$identity',
         ),
-        focusNode: rowOwnsFocusNode ? null : _tileFocusNode,
-        autofocus: !rowOwnsFocusNode && widget.autofocus,
+        focusNode: rowOwnsFocusNode ? null : actions.tileFocusNode,
+        autofocus: !rowOwnsFocusNode && view.autofocus,
         visualDensity: VisualDensity.standard,
-        minVerticalPadding: widget.comfortable ? 2 : 0,
-        minTileHeight: muxWindowRowMinHeight + (widget.comfortable ? 4 : 0),
+        minVerticalPadding: view.comfortable ? 2 : 0,
+        minTileHeight: muxWindowRowMinHeight + (view.comfortable ? 4 : 0),
         titleAlignment: ListTileTitleAlignment.center,
         selected: p.isActive,
         selectedTileColor: scheme.primaryContainer,
         contentPadding: EdgeInsetsDirectional.only(
-          start: widget.inBar ? 12 : 16,
+          start: view.inBar ? 12 : 16,
           end: 4,
         ),
         horizontalTitleGap: 8,
@@ -3388,16 +3520,16 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
           title: p.title,
           subtitle: p.subtitle,
           folder: p.folder,
-          subtitleKey: !widget.inBar
+          subtitleKey: !view.inBar
               ? ValueKey('$prefix-subtitle-$identity')
               : null,
           pinned: p.isPinned,
-          showPinIndicator: !widget.arranging,
+          showPinIndicator: !view.arranging,
           pinKey: p.window == null
               ? null
               : ValueKey('$prefix-pin-indicator-${p.window!.stableKey}'),
           linkedArtifact: p.primaryLinkedArtifact,
-          showLinkedArtifactIndicator: !widget.arranging,
+          showLinkedArtifactIndicator: !view.arranging,
           linkedArtifactKey: p.primaryLinkedArtifact == null
               ? null
               : ValueKey('$prefix-artifact-indicator-$identity'),
@@ -3414,13 +3546,13 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
                       ? 'Native agent window: ${p.title}'
                       : p.isActive
                       ? null
-                      : '${widget.inBar ? 'MonkeyMux' : 'Terminal'} window ${p.index}: ${p.title}',
+                      : '${view.inBar ? 'MonkeyMux' : 'Terminal'} window ${p.index}: ${p.title}',
                 ),
         ),
         trailing: trailing,
-        onTap: widget.arranging ? null : widget.onTap,
+        onTap: view.arranging ? null : actions.tap,
         onLongPress: showContextMenu
-            ? () => unawaited(_openContextMenu(tileContext))
+            ? () => unawaited(actions.openContextMenu(tileContext))
             : null,
       ),
     );
@@ -3431,46 +3563,44 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         builder: (menuContext) => GestureDetector(
           behavior: HitTestBehavior.translucent,
           onSecondaryTapDown: (details) => unawaited(
-            _openContextMenu(menuContext, position: details.globalPosition),
+            actions.openContextMenu(
+              menuContext,
+              position: details.globalPosition,
+            ),
           ),
           child: innerTile,
         ),
       );
     }
 
+    final canEditLayout = !orphan && view.canEditLayout;
     final customActions = <CustomSemanticsAction, VoidCallback>{
       if (hasLinkedArtifacts)
         CustomSemanticsAction(
           label: 'Linked artifacts (${p.linkedArtifacts.length})',
-        ): widget.onOpenLinkedArtifacts!,
-      if (!orphan && widget.canEditLayout && widget.onTogglePin != null)
+        ): actions.openLinkedArtifacts,
+      if (canEditLayout && view.canTogglePin)
         CustomSemanticsAction(label: p.isPinned ? 'Unpin' : 'Pin to top'):
-            widget.onTogglePin!,
-      if (!orphan &&
-          widget.canEditLayout &&
-          widget.canMoveEarlier &&
-          widget.onMoveEarlier != null)
-        const CustomSemanticsAction(label: 'Move up'): widget.onMoveEarlier!,
-      if (!orphan &&
-          widget.canEditLayout &&
-          widget.canMoveLater &&
-          widget.onMoveLater != null)
-        const CustomSemanticsAction(label: 'Move down'): widget.onMoveLater!,
+            actions.togglePin,
+      if (canEditLayout && view.canMoveEarlier)
+        const CustomSemanticsAction(label: 'Move up'): actions.moveEarlier,
+      if (canEditLayout && view.canMoveLater)
+        const CustomSemanticsAction(label: 'Move down'): actions.moveLater,
     };
-    if (!orphan && widget.canEditLayout) {
+    if (canEditLayout) {
       final positionSummary =
-          widget.arranging &&
-              widget.partitionPosition != null &&
-              widget.partitionLength != null
+          view.arranging &&
+              view.partitionPosition != null &&
+              view.partitionLength != null
           ? '${p.title}, ${p.isPinned ? 'pinned' : 'unpinned'}, '
-                'position ${widget.partitionPosition} of ${widget.partitionLength}'
+                'position ${view.partitionPosition} of ${view.partitionLength}'
           : null;
       tile = Focus(
-        focusNode: rowOwnsFocusNode ? _tileFocusNode : null,
-        autofocus: rowOwnsFocusNode && widget.autofocus,
+        focusNode: rowOwnsFocusNode ? actions.tileFocusNode : null,
+        autofocus: rowOwnsFocusNode && view.autofocus,
         skipTraversal: !rowOwnsFocusNode,
         canRequestFocus: rowOwnsFocusNode,
-        onKeyEvent: _handleRowKeyEvent,
+        onKeyEvent: actions.handleKeyEvent,
         child: Semantics(
           label: positionSummary,
           customSemanticsActions: customActions.isEmpty ? null : customActions,
@@ -3481,7 +3611,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       tile = Semantics(customSemanticsActions: customActions, child: tile);
     }
 
-    if (widget.arranging && orphan) {
+    if (view.arranging && orphan) {
       return Opacity(opacity: 0.65, child: tile);
     }
     return tile;

@@ -22,6 +22,7 @@ import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/models/window_linked_artifact.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
@@ -46,6 +47,7 @@ import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
+import 'mux_window_row_cases.dart' show WatchedWindow, countRowBuilds;
 
 Finder _windowsHeader() => find.byWidgetPredicate(
   (widget) => widget is PanelHeader && widget.title == 'windows',
@@ -1643,6 +1645,131 @@ void main() {
       },
     );
   });
+
+  for (final (name, placement, expanded) in [
+    ('sidebar', TmuxBarPlacement.sidebar, true),
+    ('phone bar', TmuxBarPlacement.bottomOverlay, true),
+    ('rail', TmuxBarPlacement.sidebar, false),
+  ]) {
+    group('$name window rows', () {
+      late _FakeLayoutMuxService mux;
+      late _BarHostResult host;
+      Finder title(String text) =>
+          expanded ? find.text(text) : findTooltip('Switch to $text');
+
+      Future<void> pump(WidgetTester tester, List<TmuxWindow> windows) async {
+        mux = _FakeLayoutMuxService(windows);
+        addTearDown(mux.dispose);
+        host = await _pumpBarHost(
+          tester,
+          mux: mux,
+          placement: placement,
+          initiallyExpanded: expanded,
+        );
+      }
+
+      testWidgets('a new title builds only its own row', (tester) async {
+        var titles = 0;
+        final windows = [
+          _win('@0', 0, 'window 0', active: true),
+          for (var i = 1; i < 30; i++)
+            WatchedWindow(_win('@$i', i, 'window $i'), () => titles++),
+        ];
+        await pump(tester, windows);
+        expect(find.byType(AgentToolIcon), findsAtLeastNWidgets(30));
+        expect(titles, isPositive);
+        titles = 0;
+
+        final built = await countRowBuilds<AgentToolIcon>(() async {
+          mux.events.add(TmuxWindowSnapshotEvent(_win('@4', 4, 'compile')));
+          await tester.pumpAndSettle();
+        });
+        expect(built, 1);
+        expect(title('compile'), findsOneWidget);
+        expect(titles, 0, reason: 'other titles are not worked out again');
+      });
+
+      testWidgets('linked artifacts build only a row they are new to', (
+        tester,
+      ) async {
+        // Every snapshot comes with new windows and new lists of artifacts.
+        List<TmuxWindow> snapshot({
+          required int linked,
+          String last = 'last',
+        }) => [
+          _win('@0', 0, 'first', active: true),
+          for (var i = 1; i < 8; i++)
+            _win('@$i', i, 'window $i').copyWith(
+              linkedArtifacts: [
+                if (i <= linked)
+                  WindowLinkedArtifact(
+                    kind: LinkedArtifactKind.pullRequest,
+                    url: 'https://example.com/app/pull/$i',
+                    number: i,
+                  ),
+              ],
+            ),
+          _win('@8', 8, last),
+        ];
+
+        Future<int> rebuilds(List<TmuxWindow> windows) =>
+            countRowBuilds<AgentToolIcon>(() async {
+              mux.emitWindows(windows);
+              await tester.pumpAndSettle();
+            });
+
+        await pump(tester, snapshot(linked: 3));
+        // A narrow sidebar has no room for the icon, and the rail offers no
+        // artifacts at all.
+        final offers = find.byWidgetPredicate(
+          (widget) =>
+              widget is Semantics &&
+              (widget.properties.customSemanticsActions?.keys ?? const []).any(
+                (action) => action.label == 'Linked artifacts (1)',
+              ),
+        );
+        expect(offers, findsNWidgets(expanded ? 3 : 0));
+        expect(await rebuilds(snapshot(linked: 3)), 0);
+        expect(await rebuilds(snapshot(linked: 3, last: 'renamed')), 1);
+        expect(await rebuilds(snapshot(linked: 4, last: 'renamed')), 1);
+        expect(offers, findsNWidgets(expanded ? 4 : 0));
+      });
+
+      testWidgets('rows follow windows that close, move, open and rename', (
+        tester,
+      ) async {
+        await pump(tester, [
+          _win('@1', 0, 'one', active: true),
+          _win('@2', 1, 'two'),
+          _win('@3', 2, 'three'),
+          _win('@4', 3, 'four'),
+        ]);
+        // @2 closes, so the others are renumbered; @4 moves above @3 and is
+        // renamed, and @5 opens.
+        mux.emitWindows([
+          _win('@1', 0, 'one', active: true),
+          _win('@4', 1, 'fourth'),
+          _win('@3', 2, 'three'),
+          _win('@5', 3, 'five'),
+        ]);
+        await tester.pumpAndSettle();
+
+        expect(title('two'), findsNothing);
+        expect(title('four'), findsNothing);
+        final tops = [
+          for (final name in ['one', 'fourth', 'three', 'five'])
+            tester.getTopLeft(title(name)).dy,
+        ];
+        expect(tops, [...tops]..sort());
+
+        await tester.tap(title('fourth'));
+        await tester.pump();
+        final action = host.actions.single as TmuxSwitchWindowAction;
+        expect((action.windowIndex, action.windowId), (1, '@4'));
+        await tester.pumpAndSettle();
+      });
+    });
+  }
 
   group('Expandable bar & sidebar layout affordances', () {
     testWidgets(

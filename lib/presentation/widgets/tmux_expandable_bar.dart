@@ -2873,14 +2873,14 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
     );
   }
 
-  Color _railTileFill(ColorScheme scheme, bool selected) => Color.alphaBlend(
-    selected ? scheme.primaryContainer : scheme.surfaceContainerHigh,
-    scheme.surfaceContainerHighest,
-  );
+  static Color _railTileFill(ColorScheme scheme, bool selected) =>
+      Color.alphaBlend(
+        selected ? scheme.primaryContainer : scheme.surfaceContainerHigh,
+        scheme.surfaceContainerHighest,
+      );
 
-  Widget _buildCollapsedSidebarTile(
+  static Widget _buildCollapsedSidebarTile(
     ThemeData theme, {
-    required Key itemKey,
     required Key tapKey,
     required Key tileKey,
     required String tooltip,
@@ -2890,6 +2890,7 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
     required Widget indexBadge,
     required VoidCallback? onTap,
     required String semanticsLabel,
+    Key? itemKey,
     BoxBorder? border,
     Widget? topLeftBadge,
     Widget? topRightBadge,
@@ -2978,10 +2979,35 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
   Widget _buildCollapsedSidebarWindowButton(
     ThemeData theme,
     TmuxWindow window,
-  ) {
-    final isActive = _isWindowShown(window);
+  ) => _SidebarRailWindowButton(
+    key: ValueKey('tmux-sidebar-window-item-${window.stableKey}'),
+    theme: theme,
+    presentation: _windowPresentation(window),
+    onTap: () {
+      unawaited(HapticFeedback.selectionClick());
+      final targetKey = window.stableKey;
+      setState(() {
+        _pendingSelectedWindowKey = targetKey;
+      });
+      _startPendingSelectionTimer(targetKey);
+      unawaited(
+        widget.onAction(
+          window.isNativeAcp
+              ? _openNativeWindowAction(window)
+              : TmuxSwitchWindowAction(window.index, windowId: window.id),
+        ),
+      );
+    },
+  );
+
+  static Widget _buildRailWindowTile(
+    _SidebarRailWindowView view, {
+    required VoidCallback onTap,
+  }) {
+    final (:theme, :presentation) = view;
+    final window = presentation.window!;
+    final isActive = presentation.isActive;
     final windowTool = window.displayAgentTool;
-    final presentation = _windowPresentation(window);
     final progress = presentation.progress;
     final title = presentation.actionTitle;
     final scheme = theme.colorScheme;
@@ -2993,7 +3019,6 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
 
     return _buildCollapsedSidebarTile(
       theme,
-      itemKey: ValueKey('tmux-sidebar-window-item-${window.stableKey}'),
       tapKey: ValueKey('tmux-sidebar-window-tap-${window.stableKey}'),
       tileKey: ValueKey('tmux-sidebar-window-${window.index}'),
       tooltip: window.isPinned
@@ -3006,26 +3031,7 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
       border: window.hasAlert
           ? Border.all(color: theme.colorScheme.error, width: 2)
           : null,
-      onTap: isActive
-          ? null
-          : () {
-              unawaited(HapticFeedback.selectionClick());
-              final targetKey = window.stableKey;
-              setState(() {
-                _pendingSelectedWindowKey = targetKey;
-              });
-              _startPendingSelectionTimer(targetKey);
-              unawaited(
-                widget.onAction(
-                  window.isNativeAcp
-                      ? _openNativeWindowAction(window)
-                      : TmuxSwitchWindowAction(
-                          window.index,
-                          windowId: window.id,
-                        ),
-                ),
-              );
-            },
+      onTap: isActive ? null : onTap,
       fill: fill,
       centerIcon: (color) => AgentToolIcon(
         tool: windowTool,
@@ -3075,7 +3081,7 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
     );
   }
 
-  Widget _buildCollapsedSidebarWindowIndex(
+  static Widget _buildCollapsedSidebarWindowIndex(
     ThemeData theme,
     TmuxWindow window, {
     required bool isActive,
@@ -3651,6 +3657,46 @@ class _TmuxExpandableBarState extends ConsumerState<_TmuxExpandableBar>
                 ),
               );
             },
+    );
+  }
+}
+
+/// All that a window's button in the collapsed sidebar shows.
+typedef _SidebarRailWindowView = ({
+  ThemeData theme,
+  MuxWindowPresentation presentation,
+});
+
+/// A window's button in the collapsed sidebar, built anew only when its own
+/// window changes.
+class _SidebarRailWindowButton extends StatefulWidget {
+  const _SidebarRailWindowButton({
+    required this.theme,
+    required this.presentation,
+    required this.onTap,
+    super.key,
+  });
+
+  final ThemeData theme;
+  final MuxWindowPresentation presentation;
+  final VoidCallback onTap;
+
+  @override
+  State<_SidebarRailWindowButton> createState() =>
+      _SidebarRailWindowButtonState();
+}
+
+class _SidebarRailWindowButtonState extends State<_SidebarRailWindowButton>
+    with MemoizedRow<_SidebarRailWindowButton> {
+  @override
+  Widget build(BuildContext context) {
+    final view = (theme: widget.theme, presentation: widget.presentation);
+    return memoizedRow(
+      view,
+      () => _TmuxExpandableBarState._buildRailWindowTile(
+        view,
+        onTap: () => widget.onTap(),
+      ),
     );
   }
 }

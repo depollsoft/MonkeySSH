@@ -69,6 +69,21 @@ class ConnectionWindowEntry {
     final session? => 'session:${session.key.value}',
     null => 'window:${window?.stableKey ?? index}',
   };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ConnectionWindowEntry &&
+          index == other.index &&
+          window == other.window &&
+          session == other.session &&
+          bridge == other.bridge &&
+          isNative == other.isNative &&
+          sortKey == other.sortKey;
+
+  @override
+  int get hashCode =>
+      Object.hash(index, window, session, bridge, isNative, sortKey);
 }
 
 /// How long rows stay where they are after the last finger leaves the list.

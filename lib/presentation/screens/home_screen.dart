@@ -5689,15 +5689,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       key: ValueKey(entry.identity),
       inBar: true,
       presentation: presentation,
-      connectionStatus:
-          muxTaskBadge(
-            context,
-            window,
-            session,
-            reason: entry.reason,
-            bridge: entry.bridge,
-          ) ??
-          ConnectionWindowStatusChip(entry: entry),
+      connectionEntry: entry,
       canEditLayout: canEdit,
       onTogglePin: canEdit ? () => unawaited(_togglePin(window, owner)) : null,
       onOpenLinkedArtifacts: presentation.linkedArtifacts.isNotEmpty
