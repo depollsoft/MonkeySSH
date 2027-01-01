@@ -290,6 +290,7 @@ Widget _wrap(
   bool embedded = false,
   bool showChat = true,
   bool connectOnMount = true,
+  bool waitsForConnection = false,
   double? preferredFontSize,
   String? preferredFontFamily,
   ValueChanged<double>? onFontSizeCommitted,
@@ -339,6 +340,7 @@ Widget _wrap(
         (_, _) => const AcpComposerAttachmentActions(),
     embedded: embedded,
     connectOnMount: connectOnMount,
+    waitsForConnection: waitsForConnection,
     preferredFontSize: preferredFontSize,
     preferredFontFamily: preferredFontFamily,
     onFontSizeCommitted: onFontSizeCommitted,
@@ -5557,6 +5559,33 @@ void registerAgentChatScreenTests({required int slice}) {
 
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
     expect(manager.reconnects, isEmpty);
+  });
+
+  testWidgets('a chat kept on screen connects once the connection is back', (
+    tester,
+  ) async {
+    final manager =
+        FakeAcpSessionManager(
+            sessions: [fakeAcpSession(status: AcpConnectionStatus.detached)],
+          )
+          ..reconnectSessionResult = AcpSessionLaunchStarted(fakeAcpKey())
+          ..reconnectSessionState = fakeAcpSession();
+    Widget chat({required bool waits}) => _wrap(
+      manager,
+      embedded: true,
+      hasActiveSshSession: true,
+      waitsForConnection: waits,
+    );
+    await tester.pumpWidget(chat(waits: true));
+    await tester.pump(const Duration(seconds: 1));
+    expect(manager.reconnects, isEmpty);
+
+    await tester.pumpWidget(chat(waits: false));
+    await tester.pump(const Duration(seconds: 1));
+    expect(manager.reconnects, hasLength(1));
+    await tester.pumpWidget(chat(waits: false));
+    await tester.pump(const Duration(seconds: 1));
+    expect(manager.reconnects, hasLength(1));
   });
 
   testWidgets('adopts the replacement bridge key after resuming an expired '

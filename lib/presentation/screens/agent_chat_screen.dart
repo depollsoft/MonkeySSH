@@ -309,6 +309,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.embedded = false,
     this.connectionId,
     this.connectOnMount = true,
+    this.waitsForConnection = false,
     this.initialShare,
     this.preferredFontSize,
     this.preferredFontFamily,
@@ -374,6 +375,10 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   /// The terminal shell disables this while it already owns the same reconnect
   /// future, avoiding a duplicate attempt during an immediate native handoff.
   final bool connectOnMount;
+
+  /// Whether the enclosing terminal shell still brings back the connection
+  /// that this chat was on. The view connects once that is done.
+  final bool waitsForConnection;
 
   /// Owns only the automatic reconnect on first opening this share target.
   final ShareReconnect? initialShare;
@@ -684,15 +689,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _attachChatActions(widget.chatActions);
     _unread = AcpUnreadVisit(ref.read(acpLastSeenRegistryProvider))
       ..begin(_key);
-    if (widget.connectOnMount) {
-      final share = widget.initialShare;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(_ensureConnected(share: share));
-      });
-    }
+    _connectAfterFrame();
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => _consumePendingComposerContext(),
     );
+  }
+
+  void _connectAfterFrame() {
+    if (!widget.connectOnMount || widget.waitsForConnection) return;
+    final share = widget.initialShare;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_ensureConnected(share: share));
+    });
   }
 
   VoidCallback? _leaveSharedChat;
@@ -838,6 +846,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (!identical(oldWidget.chatActions, widget.chatActions)) {
       oldWidget.chatActions?.detach(this);
       _attachChatActions(widget.chatActions);
+    }
+    if (oldWidget.waitsForConnection && !widget.waitsForConnection) {
+      _connectAfterFrame();
     }
     // The shell moved this view to the key a new session's setup gave it.
     final widgetKey = AcpSessionKey.of(

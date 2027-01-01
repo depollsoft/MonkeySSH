@@ -1591,6 +1591,51 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// again.
   int? _waitingConnectGeneration;
 
+  /// Whether this connect brings back a connection that was lost while the app
+  /// was away. What was on screen then stays there meanwhile.
+  bool _isAutomaticReconnect = false;
+
+  /// Whether the window bar was there, so that its space stays free until it is
+  /// known whether the bar comes back. The text would move otherwise.
+  bool _keepsBarSpace = false;
+
+  bool _hasBarSpace(SshConnectionState connectionState) {
+    final isConnected = connectionState == SshConnectionState.connected;
+    return _showTmuxBar &&
+        (_isTmuxActive && isConnected ||
+            _keepsBarSpace && _error == null && (_isConnecting || isConnected));
+  }
+
+  /// The chat or the terminal that is on screen, if one of them is.
+  AcpSessionKey? _shownChat;
+  Terminal? _shownTerminal;
+
+  /// Whether an automatic reconnect goes on that returns to what is on screen.
+  /// The user may have chosen another window meanwhile.
+  bool get _returnsToShownView =>
+      _isAutomaticReconnect &&
+      (_isConnecting || _initialMonkeyMuxWindowWait != null) &&
+      _pendingInitialNativeAcpBridgeId == null &&
+      _pendingInitialTmuxWindowTarget == null &&
+      (_pendingInitialNativeAcpSessionKey == _shownChat ||
+          // The chat can be open again before the shell is.
+          _isConnecting &&
+              _pendingInitialNativeAcpSessionKey == null &&
+              _activeNativeAcpSessionKey == _shownChat);
+
+  bool get _returnsToShownChat => _shownChat != null && _returnsToShownView;
+
+  bool get _returnsToShownTerminal =>
+      _shownTerminal != null && _returnsToShownView;
+
+  /// Whether the terminal on screen is still the one from before a reconnect,
+  /// so that its rows are not those of [_terminal].
+  bool get _showsOldTerminal =>
+      _shownTerminal != null && _shownTerminal != _terminal;
+
+  bool get _showsChat =>
+      _activeNativeAcpSessionKey != null || _returnsToShownChat;
+
   /// Whether this screen's session ended through [_disconnect] rather than
   /// a dropped connection or an error.
   bool _sessionEndedCleanly = false;
@@ -4202,6 +4247,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           !_terminalScrollController.hasClients) {
         return;
       }
+      if (_showsOldTerminal) {
+        // It stays where the reader left it. The new terminal scrolls in the
+        // frame that shows it.
+        _queueTerminalScrollToBottom();
+        return;
+      }
 
       // Output can push a selection out of the scrollback without a word from
       // the controller, which would leave the view paused.
@@ -4840,6 +4891,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         !session.isClosing &&
         (_continuationTarget == null || _continuationCurrent);
     if (!stillOwnsSession()) return false;
+    final returnsToChat = _returnsToShownChat;
+    // Called once it is known which window there is.
+    void finishReturn() {
+      if (!stillOwnsSession()) return;
+      if (_keepsBarSpace) setState(() => _keepsBarSpace = false);
+      if (returnsToChat) _revealInitialMonkeyMuxWindow(session);
+    }
 
     _clearInitialMonkeyMuxWindowWait();
     final hasExplicitInitialTarget =
@@ -4951,7 +5009,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           }
         }
 
-        if (_continuationTarget != null) return true;
+        if (_continuationTarget != null) {
+          finishReturn();
+          return true;
+        }
 
         // Detect tmux on existing sessions too (may not have been detected
         // yet if the terminal was opened before tmux started). Reopening a
@@ -4967,7 +5028,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               session,
               skipDelay: !expectMuxOnReopen,
               isReopeningExistingTerminal: true,
-            ),
+            ).whenComplete(finishReturn),
           );
         }
         return true;
@@ -5091,6 +5152,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
       if (_continuationTarget != null) {
         _suppressRemoteMuxDetectionConnectionId = null;
+        finishReturn();
         return true;
       }
 
@@ -5120,6 +5182,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _suppressRemoteMuxDetectionConnectionId = null;
         _completePendingOrchestratorAttach(connectionId: session.connectionId);
         _activateWindowlessInitialNativeTargetIfNeeded(session);
+        finishReturn();
       } else {
         final hasExpectedMuxSession =
             _preferredTmuxSessionName(_host) != null ||
@@ -5130,7 +5193,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             skipDelay:
                 !hasExpectedMuxSession &&
                 _pendingInitialNativeAcpSessionKey != null,
-          ),
+          ).whenComplete(finishReturn),
         );
       }
       return true;
@@ -5238,16 +5301,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // A fresh MonkeyMux shell and the active-window report arrive on
     // separate channels. Leave the connecting view in place until the bar
     // chooses the initial surface. Do not block forwarding or detection.
-    if (!reusedTerminal &&
-        _isTmuxActive &&
-        _showTmuxBar &&
-        _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
-        _nativeAcpLaunchState == null &&
-        _activeNativeAcpSessionKey == null &&
-        activeTmuxWindow(_currentTmuxWindowsSnapshot ?? const []) == null) {
+    // A chat that is on screen stays until the search for its window is over.
+    final returnsToChat =
+        _returnsToShownChat && _activeNativeAcpSessionKey == null;
+    if (returnsToChat ||
+        !reusedTerminal &&
+            _isTmuxActive &&
+            _showTmuxBar &&
+            _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+            _nativeAcpLaunchState == null &&
+            _activeNativeAcpSessionKey == null &&
+            activeTmuxWindow(_currentTmuxWindowsSnapshot ?? const []) == null) {
       // A slow or unavailable watch must not strand a usable shell.
       _initialMonkeyMuxWindowWait = Timer(
-        const Duration(milliseconds: 350),
+        returnsToChat
+            ? const Duration(seconds: 12)
+            : const Duration(milliseconds: 350),
         () => _revealInitialMonkeyMuxWindow(session),
       );
     }
@@ -10132,10 +10201,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ThemeData theme,
     SshConnectionState connectionState,
   ) {
-    final showTmux =
-        _isTmuxActive &&
-        _showTmuxBar &&
-        connectionState == SshConnectionState.connected;
+    final showTmux = _hasBarSpace(connectionState);
     final configuredMuxExpected = _reserveMuxChromeBeforeActivation;
 
     return LayoutBuilder(
@@ -12885,7 +12951,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             tracked.status == AcpConnectionStatus.detached &&
             tracked.detachReason == AcpDetachReason.connectionLost &&
             tracked.remoteWriter == null &&
-            !tracked.timeline.isEmpty
+            (tracked.key == _shownChat || !tracked.timeline.isEmpty)
         ? tracked.key
         : null;
     if (retained != null) {
@@ -13770,6 +13836,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   void _selectTerminalViewport() {
     _activeSession()?.hasExplicitTerminalSelection = true;
+    if (_returnsToShownChat) {
+      // The connection that would open it again is still being made.
+      setState(() {
+        _shownChat = null;
+        _pendingInitialNativeAcpSessionKey = null;
+      });
+    }
     _showTerminalViewport();
   }
 
@@ -13976,6 +14049,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     AcpSessionKey key, {
     required bool hostsActivityInBottomBar,
     bool suppressStatusBanner = false,
+    bool isReconnecting = false,
   }) {
     final globalFontSize = ref.watch(fontSizeNotifierProvider);
     final fontSize = resolveTerminalFontSize(
@@ -14022,6 +14096,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           !initialContinue &&
           !_nativeAcpReconnectOwnedKeyValues.contains(key.value) &&
           key.acpSessionId.isNotEmpty,
+      waitsForConnection: isReconnecting,
       composerFocusController: _nativeComposerFocusController,
       chatActions: _nativeChatActions,
       hostsActivityInBottomBar: hostsActivityInBottomBar,
@@ -15374,7 +15449,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         !_isConnecting &&
         !suppressAutomaticReconnect &&
         (_sessionsNotifier?.wasLostWhileAway(connectionId) ?? false)) {
-      _reconnectAfterReturn();
+      unawaited(_reconnect(showProgressDialog: false));
       return;
     }
     if (_unconfirmedNotificationReuseConnectionId == connectionId &&
@@ -15450,14 +15525,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     setState(() => _isConnecting = false);
   }
 
-  /// Reconnects a terminal whose connection was lost while the app was away.
-  void _reconnectAfterReturn() {
-    if (widget.shareId == null || _shareHandoff?.isCurrent?.call() == true) {
-      _terminal.write('\r\n[reconnecting...]\r\n');
-    }
-    unawaited(_reconnect(showProgressDialog: false));
-  }
-
   int? get _connectionId => _currentConnectionId;
 
   /// Claims the connection for this screen. A lost one stays claimed while the
@@ -15492,6 +15559,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _clearOwnedTerminalCallbacks(dropHeldInput: true);
     _pathVerifier.disposeTerminalPathVerificationSftp();
     _sessionController.clearObservedSession(session: session);
+    _keepsBarSpace = _keepsBarSpace || _isTmuxActive;
     _clearTmuxState();
     _detectedSensitiveKeyboardPrompt = false;
   }
@@ -15705,6 +15773,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     _pendingShareReconnect = handoff?.reconnect;
+    // A share or a link stands for what it was opened for.
+    _isAutomaticReconnect =
+        !showProgressDialog &&
+        widget.shareId == null &&
+        !widget.openedFromShare &&
+        !widget.openedFromLink;
     final generation = ++_connectGeneration;
     bool current() =>
         mounted && !_connectionCancelled && generation == _connectGeneration;
@@ -15716,6 +15790,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _nativeAcpWindowRequestGeneration++;
     _nativeAcpLaunchGeneration++;
     _cancelNativeAcpWindowOpen(abandon: true);
+    _keepsBarSpace = _isAutomaticReconnect && (_isTmuxActive || _keepsBarSpace);
     if (mounted) {
       setState(() {
         _clearTmuxState();
@@ -15734,7 +15809,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     final previousConnectionId = _connectionId;
     _connectionId = null;
-    _clearAppThemeOverride();
+    // What stays on screen keeps its colors.
+    if (!_isAutomaticReconnect) _clearAppThemeOverride();
     _sessionController.clearObservedSession();
     _pathVerifier.disposeTerminalPathVerificationSftp();
     _suppressNextAutomaticReconnectConnectionId = null;
@@ -15944,7 +16020,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       if (_connectionLostWhileBackgrounded && mounted) {
         _connectionLostWhileBackgrounded = false;
-        _reconnectAfterReturn();
+        unawaited(_reconnect(showProgressDialog: false));
       } else if (session != null &&
           _activeNativeAcpSessionKey == null &&
           _nativeAcpLaunchState == null) {
@@ -16365,7 +16441,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ),
     menuChildren: [
       ...railOverflowMenuItems,
-      if (_activeNativeAcpSessionKey != null) ...[
+      if (_showsChat) ...[
         TerminalMenuStyles.sectionHeader(
           context,
           'chat',
@@ -16452,7 +16528,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         'workspace',
         first:
             railOverflowMenuItems.isEmpty &&
-            _activeNativeAcpSessionKey == null &&
+            !_showsChat &&
             !showsTerminalViewportMenuActions,
       ),
       // Always enabled: without a connection the sheet says why.
@@ -16616,8 +16692,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       terminalInputConnectionVisible:
           _terminalTextInputController.isKeyboardVisible,
       nativeComposerInputOwner:
-          _activeNativeAcpSessionKey != null &&
-          _nativeComposerFocusController.hasFocus,
+          _showsChat && _nativeComposerFocusController.hasFocus,
     );
     if (_isAndroidPlatform) {
       _logAndroidPredictiveBackDiagnostics(context, phase: 'build');
@@ -16652,8 +16727,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               .asData
               ?.value,
         ).isNotEmpty;
-    final showsNativeAgent =
-        _activeNativeAcpSessionKey != null || _nativeAcpLaunchState != null;
+    final showsNativeAgent = _showsChat || _nativeAcpLaunchState != null;
     final showsTerminalViewportMenuActions =
         resolveShowTerminalViewportMenuActions(
           nativeAgentActive: showsNativeAgent,
@@ -16742,10 +16816,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ),
     );
     final showsMuxNavigatorPage =
-        _isTmuxActive &&
-        _showTmuxBar &&
-        connectionState == SshConnectionState.connected &&
-        !showsDisconnectedOverlay;
+        _hasBarSpace(connectionState) && !showsDisconnectedOverlay;
     final terminalFoldLayout = resolveTerminalFoldLayout(
       displayFold,
       showsMuxNavigator: showsMuxNavigatorPage,
@@ -17091,10 +17162,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 // Switches the toolbar to the find field while that has
                 // focus.
                 listenable: Listenable.merge([findField]),
-                builder: (context, _) => _buildKeyboardToolbar(
-                  showsNativeAgent: showsNativeAgent,
-                  findField: (findField?.hasFocus ?? false) ? findField : null,
-                ),
+                builder: (context, _) {
+                  final field = (findField?.hasFocus ?? false)
+                      ? findField
+                      : null;
+                  return AbsorbPointer(
+                    absorbing: field == null && _returnsToShownTerminal,
+                    child: _buildKeyboardToolbar(
+                      showsNativeAgent: showsNativeAgent,
+                      findField: field,
+                    ),
+                  );
+                },
               )
             : null;
         switch (terminalFoldLayout) {
@@ -17686,7 +17765,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           .setVisible(visible: nextValue),
     );
     if (shouldRestoreSystemKeyboard) {
-      if (_activeNativeAcpSessionKey != null) {
+      if (_showsChat) {
         _nativeComposerFocusController.showKeyboard();
       } else {
         _restoreTerminalFocus(forceShowSystemKeyboard: true);
@@ -18279,6 +18358,64 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ],
   );
 
+  /// [child] from before the connection was lost, with a note that says so.
+  /// The note lies over it, so that nothing below it moves.
+  Widget _buildReconnectingView(Widget child) {
+    final theme = Theme.of(context);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        child,
+        SafeArea(
+          top: false,
+          bottom: false,
+          minimum: const EdgeInsets.all(8),
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: Semantics(
+              container: true,
+              liveRegion: true,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surface,
+                  borderRadius: BorderRadius.circular(FluttyTheme.radiusLg),
+                  border: Border.all(color: theme.colorScheme.outlineVariant),
+                ),
+                child: Padding(
+                  padding: const EdgeInsetsDirectional.only(start: 16),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          'reconnecting…',
+                          style: FluttyTheme.monoStyle.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: _isConnecting
+                            ? _cancelConnectionAttempt
+                            : null,
+                        icon: const Icon(Icons.close),
+                        label: const Text('Cancel'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// A terminal without a connection takes no input.
+  Widget _buildKeptTerminalView(Widget child) =>
+      _buildReconnectingView(ExcludeFocus(child: AbsorbPointer(child: child)));
+
   Widget _connectionProgress(
     bool isCancellingConnection, {
     bool resolvingWindow = false,
@@ -18346,7 +18483,29 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _activeNativeAcpSessionKey == null &&
         _nativeAcpLaunchState == null &&
         overlayMessage == null;
-    if (_isConnecting || resolvingWindow) {
+    final isConnecting =
+        _isConnecting ||
+        resolvingWindow ||
+        _returnsToShownChat && overlayMessage == null;
+    final keepsView =
+        isConnecting &&
+        _returnsToShownView &&
+        overlayMessage == null &&
+        !(connectionAttempt?.isCancelling ?? false);
+    if (keepsView && _shownChat != null) {
+      return _buildReconnectingView(
+        _buildEmbeddedNativeAgentView(
+          _shownChat!,
+          hostsActivityInBottomBar: hostsActivityInBottomBar,
+          suppressStatusBanner: true,
+          isReconnecting: true,
+        ),
+      );
+    }
+    final keptTerminal = keepsView ? _shownTerminal : null;
+    _shownChat = null;
+    _shownTerminal = null;
+    if (isConnecting && keptTerminal == null) {
       _logAndroidTerminalContentDiagnostics(
         context,
         branch: 'connecting',
@@ -18384,7 +18543,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
 
-    final nativeAcpLaunchState = _nativeAcpLaunchState;
+    final nativeAcpLaunchState = keptTerminal == null
+        ? _nativeAcpLaunchState
+        : null;
     if (nativeAcpLaunchState != null) {
       final startingView = _buildNativeAgentStartingView(nativeAcpLaunchState);
       return overlayMessage == null
@@ -18397,8 +18558,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             );
     }
 
-    final activeNativeAcpSessionKey = _activeNativeAcpSessionKey;
+    final activeNativeAcpSessionKey = keptTerminal == null
+        ? _activeNativeAcpSessionKey
+        : null;
     if (activeNativeAcpSessionKey != null) {
+      _shownChat = activeNativeAcpSessionKey;
       final nativeView = _buildEmbeddedNativeAgentView(
         activeNativeAcpSessionKey,
         hostsActivityInBottomBar: hostsActivityInBottomBar,
@@ -18419,6 +18583,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // terminal or explicitly opens this chat.
     final placeholder = _activeTerminalMuxWindow;
     if (overlayMessage == null &&
+        keptTerminal == null &&
         _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
         placeholder != null &&
         placeholder.isNativeAcp) {
@@ -18444,6 +18609,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ),
       );
     }
+
+    final terminal = _shownTerminal = keptTerminal ?? _terminal;
 
     // Use a session override when pinch-zoom has customized this connection.
     // Active pinch gestures preview via a GPU Transform.scale and commit on
@@ -18496,10 +18663,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ((_observedSession ?? _activeSession())
                 ?.monkeyMuxViewportClippingEnabled ??
             false);
-    _scrollbackSearch?.terminal = _terminal;
+    _scrollbackSearch?.terminal = terminal;
     Widget terminalView = MonkeyTerminalView(
       key: _terminalViewKey,
-      _terminal,
+      terminal,
       controller: _terminalController,
       scrollController: _terminalScrollController,
       scrollResetGeneration: _terminalScrollResetGeneration,
@@ -18522,11 +18689,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       bottomScrollClearance: _scrollbackSearchClearance,
       keyboardAppearance: keyboardAppearance,
       padding: terminalViewportPadding,
-      resizeTerminalToViewport: !clipsMonkeyMuxSharedGrid,
-      notifyPixelSizeChanges: !clipsMonkeyMuxSharedGrid,
+      resizeTerminalToViewport:
+          !clipsMonkeyMuxSharedGrid && keptTerminal == null,
+      notifyPixelSizeChanges: !clipsMonkeyMuxSharedGrid && keptTerminal == null,
       deleteDetection: !isMobile,
       autofocus: !isMobile,
-      readOnly: _isRestartingActiveTerminalWindow,
+      readOnly: _isRestartingActiveTerminalWindow || keptTerminal != null,
       hardwareKeyboardOnly: isMobile,
       // Let alt-buffer apps keep raw wheel events when they explicitly enable
       // mouse reporting, but fall back to synthetic arrows when they do not.
@@ -18632,6 +18800,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         hasOverlayMessage: overlayMessage != null,
         isMobile: isMobile,
       );
+      if (keptTerminal != null) return _buildKeptTerminalView(terminalView);
       return overlayMessage == null
           ? terminalView
           : _buildConnectionIssueOverlay(
@@ -18670,7 +18839,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     Widget terminalViewWithInput = TerminalTextInputHandler(
       key: _terminalInputKey,
-      terminal: _terminal,
+      terminal: terminal,
       focusNode: _terminalFocusNode,
       controller: _terminalTextInputController,
       keyboardAppearance: keyboardAppearance,
@@ -18694,6 +18863,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       readOnly:
           _isNativeSelectionMode ||
           overlayMessage != null ||
+          keptTerminal != null ||
           _isRestartingActiveTerminalWindow,
       tapToShowKeyboard:
           ref.watch(tapToShowKeyboardNotifierProvider) &&
@@ -18710,7 +18880,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ),
     );
 
-    if (overlayMessage != null) {
+    if (keptTerminal != null) {
+      terminalViewWithInput = _buildKeptTerminalView(terminalViewWithInput);
+    } else if (overlayMessage != null) {
       terminalViewWithInput = _buildConnectionIssueOverlay(
         theme: theme,
         child: terminalViewWithInput,
@@ -19481,7 +19653,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final anchorContext = _terminalOverflowMenuButtonKey.currentContext;
     await exportTerminalScrollback(
       context: context,
-      terminal: _terminal,
+      terminal: _shownTerminal ?? _terminal,
       sharePositionOrigin: anchorContext == null
           ? null
           : terminalShareOriginFromContext(anchorContext),
