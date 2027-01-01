@@ -1,6 +1,7 @@
 import '../base/observable_cases.dart';
 import '../terminal_cases.dart';
 import '../terminal_input_cases.dart';
+import '../utils/bounded_map_cases.dart';
 import '../utils/byte_consumer_cases.dart';
 import '../utils/circular_buffer_cases.dart';
 import '../utils/grapheme_cases.dart';
@@ -33,6 +34,7 @@ void main() {
   registerMouseReporterTests();
   registerTerminalInputTests();
   registerTerminalTests();
+  registerBoundedMapTests();
   registerByteConsumerTests();
   registerCircularBufferTests();
   registerGraphemeUtilsTests();
