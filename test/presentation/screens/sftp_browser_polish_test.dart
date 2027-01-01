@@ -17,6 +17,7 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_archive_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
@@ -882,6 +883,12 @@ void main() {
   testWidgets(
     'Back stops both individual downloads and clears their staging folders',
     (tester) async {
+      final log = DiagnosticsLogService(enabled: true);
+      DiagnosticsLogService.debugInstance = log;
+      addTearDown(() {
+        DiagnosticsLogService.debugInstance = null;
+        log.dispose();
+      });
       final temp = Directory.systemTemp.createTempSync('sftp-leave-');
       addTearDown(() => temp.deleteSync(recursive: true));
       const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -917,9 +924,14 @@ void main() {
       }
       await _systemBack(tester);
       expect(find.text('home page'), findsOneWidget);
-      gate.complete();
+      // A pending read may report a closed handle before checking the token.
+      gate.completeError(SftpError('File already closed'));
       await _waitForCleanup(tester, temp);
       expect(temp.listSync(), isEmpty);
+      expect(
+        log.snapshot().map((entry) => entry.message),
+        isNot(contains('download_failed')),
+      );
       for (final token in transfers.downloadTokens) {
         expect(
           () => token?.throwIfCancelled(),

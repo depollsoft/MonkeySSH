@@ -2979,6 +2979,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     } on RemoteFileDownloadCancelledException {
       return;
     } on Object catch (e) {
+      // Closing the handle on disposal can fail an outstanding read before
+      // the download loop gets to check its cancellation token.
+      if (!mounted && isExpectedSshOperationError(e)) return;
       if (e is! Exception && !isExpectedSshOperationError(e)) {
         rethrow;
       }
