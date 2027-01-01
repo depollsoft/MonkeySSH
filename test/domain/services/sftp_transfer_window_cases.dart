@@ -963,6 +963,57 @@ void registerDomainServicesSftpTransferWindowTests() {
         }
       });
 
+      test('does not split a fast upload into ever smaller writes when the '
+          'server takes 50 ms per write on a local link', () {
+        Duration time(bool touched) => fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 6 * _mib,
+            delay: const Duration(milliseconds: 1),
+            transfersLeaveRoom: () => touched,
+          )
+            ..worksFor = const Duration(milliseconds: 50)
+            ..answersWrite = _accept;
+          return server.time(() => server.upload(12 * _mib));
+        });
+        expect(time(true), lessThan(time(false) * 1.05));
+      });
+
+      test('reports the first of two distinct refusals in file order', () {
+        fakeAsync((async) {
+          const start = 2 * _mib;
+          var refusals = 0;
+          final server = _Server(
+            async,
+            bytesPerSecond: 128 * _kib,
+            transfersLeaveRoom: () => isUsed,
+          )..answersWrite = (request) {
+            if (request.offset < start) return null;
+            refusals++;
+            return _status(
+              request.requestId,
+              request.offset == start
+                  ? SftpStatusCode.permissionDenied
+                  : SftpStatusCode.failure,
+            );
+          };
+          Object? result;
+          Future<void> write() async {
+            final file = await server.client.createPrivateFile('/home/demo/a');
+            await file.writeBytes(Uint8List(start));
+            await file.writeBytes(Uint8List(_chunk), offset: start);
+          }
+          write().then<void>((_) {}, onError: (Object error) => result = error);
+          async.elapse(const Duration(minutes: 1));
+          expect(refusals, greaterThan(1));
+          expect(result, isA<SftpStatusError>().having(
+            (error) => error.code,
+            'code',
+            SftpStatusCode.permissionDenied,
+          ));
+        });
+      });
+
       for (final (which, isFirst) in [('first', true), ('last', false)]) {
         test('reports the refusal of the $which piece, not that another got no '
             'answer', () {

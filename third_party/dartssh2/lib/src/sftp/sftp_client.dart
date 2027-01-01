@@ -654,7 +654,9 @@ class SftpClient {
     SftpRequestPacket Function(int id, int offset, int length) request,
   ) {
     final zone = Zone.current;
-    final pieces = <int, Future<SftpResponsePacket>>{};
+    // A synchronous cut can add the rest before the first piece. Keep
+    // replies in file order even then, so the earliest refusal wins.
+    final pieces = SplayTreeMap<int, Future<SftpResponsePacket>>();
     void send(int offset, int length, {int? restOf}) {
       final id = _requestId.next;
       final transfer = _Transfer(

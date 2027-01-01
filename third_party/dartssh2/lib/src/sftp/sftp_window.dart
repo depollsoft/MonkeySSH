@@ -138,8 +138,6 @@ class _TransferWindow {
         (_bestRate * (_roundTrip! + _reserve).inMicroseconds).round(),
       );
 
-  /// Some servers need their time for each request, however small it is. A
-  /// quarter of the room keeps the link busy if that is no more than 60 ms.
   int get _piece => _roundTrip == null
       ? _smallestPiece
       : max(_smallestPiece, _roomForLong ~/ 4);
@@ -256,8 +254,14 @@ class _TransferWindow {
       final transfer = waiting.first;
       final leavesRoom = _leavesRoom?.call() ?? false;
       final isPiece = leavesRoom && file._moved >= _long;
+      // A server may spend most of the round trip on each request. If
+      // the link moves a whole request in that time and within the reserve,
+      // splitting could lower the rate and make the next piece smaller still.
+      final trip = _roundTrip;
+      final split = isPiece && (trip == null || transfer.bytes >
+          _bestRate * min(trip.inMicroseconds, _reserve.inMicroseconds));
       // Equal parts, because a small rest can take as long as a whole piece.
-      final parts = isPiece ? (transfer.bytes / _piece).round() : 1;
+      final parts = split ? (transfer.bytes / _piece).round() : 1;
       final bytes = transfer.bytes ~/ max(1, parts);
       final before = isPiece ? _longUnderWay : 0;
       // The more a piece brings, the less is under way after its answer. So
