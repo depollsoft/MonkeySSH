@@ -322,13 +322,17 @@ class MonkeyMuxInstallerService {
     required Future<MonkeyMuxManifest> manifestFuture,
     required RemoteFileService remoteFileService,
     AssetBundle? assetBundle,
+    @visibleForTesting Duration housekeepingDelay = const Duration(seconds: 3),
   }) : _manifestFuture = manifestFuture,
        _remoteFileService = remoteFileService,
-       _assetBundle = assetBundle;
+       _assetBundle = assetBundle,
+       _housekeepingDelay = housekeepingDelay;
 
   final Future<MonkeyMuxManifest> _manifestFuture;
   final RemoteFileService _remoteFileService;
   final AssetBundle? _assetBundle;
+  final Duration _housekeepingDelay;
+  static final _housekeeping = <int, Timer>{};
   static final _installCache = <int, MonkeyMuxInstallation>{};
   static final _installRequests = <int, _MonkeyMuxInstallInFlight>{};
   static final _passiveInstallFailures =
@@ -474,6 +478,7 @@ class MonkeyMuxInstallerService {
 
   /// Clears cached install state for a disconnected SSH connection.
   void clearCache(int connectionId) {
+    _housekeeping.remove(connectionId)?.cancel();
     _installCache.remove(connectionId);
     _installRequests.remove(connectionId);
     _passiveInstallFailures.remove(connectionId);
@@ -841,19 +846,29 @@ class MonkeyMuxInstallerService {
       // work: mac-launcher then holds the install lock that attach asks for,
       // and zsh retries a busy lock only once a second.
       final background = reused && !signedMac;
-      final launcher = _ensureDirectCommandLauncherBestEffort(
-        session,
-        cancelled: approved == null ? null : revoked,
-        homeDirectory: homeDirectory,
-        executablePath: executablePath,
-        installation: installation,
-        launcherCurrent: launcherCurrent,
-        priority: background ? SshExecPriority.low : priority,
-      );
-      if (background) {
-        unawaited(launcher);
-      } else {
-        await launcher;
+      Future<String?> refreshLauncher() =>
+          _ensureDirectCommandLauncherBestEffort(
+            session,
+            cancelled: approved == null ? null : revoked,
+            homeDirectory: homeDirectory,
+            executablePath: executablePath,
+            installation: installation,
+            launcherCurrent: launcherCurrent,
+            priority: background ? SshExecPriority.low : priority,
+          );
+      final cleanup = background ? null : await refreshLauncher();
+      if (background || cleanup != null) {
+        _afterAttach(session.connectionId, () async {
+          // Run once per verified install/reuse. The queue reserves a slot for
+          // user actions even during a slow scan.
+          final command = cleanup ?? await refreshLauncher();
+          if (command == null) return;
+          await _cleanupBuilds(
+            session,
+            command,
+            approved == null ? null : revoked,
+          );
+        });
       }
       return installation;
     } finally {
@@ -864,6 +879,19 @@ class MonkeyMuxInstallerService {
       }
       await sftp?.close();
     }
+  }
+
+  /// Runs [housekeeping] once the connection has had time to attach.
+  ///
+  /// The status check and the agent access setting come before the attach and
+  /// need both command slots. Housekeeping in one of them would make the two
+  /// run one after the other, which costs the user two round trips.
+  void _afterAttach(int connectionId, Future<void> Function() housekeeping) {
+    _housekeeping.remove(connectionId)?.cancel();
+    _housekeeping[connectionId] = Timer(_housekeepingDelay, () {
+      _housekeeping.remove(connectionId);
+      unawaited(housekeeping());
+    });
   }
 
   // Protocol 1 covers today's CLI, control messages and ACP bridge. The
@@ -932,7 +960,8 @@ class MonkeyMuxInstallerService {
     );
   }
 
-  Future<void> _ensureDirectCommandLauncherBestEffort(
+  /// Returns the command that deletes old builds, if they may be deleted.
+  Future<String?> _ensureDirectCommandLauncherBestEffort(
     SshSession session, {
     required String homeDirectory,
     required String executablePath,
@@ -942,7 +971,7 @@ class MonkeyMuxInstallerService {
     required bool Function()? cancelled,
   }) async {
     try {
-      final cleanup = await _ensureDirectCommandLauncher(
+      return await _ensureDirectCommandLauncher(
         session,
         homeDirectory: homeDirectory,
         executablePath: executablePath,
@@ -951,11 +980,6 @@ class MonkeyMuxInstallerService {
         priority: priority,
         cancelled: cancelled,
       );
-      if (cleanup != null) {
-        // Run once per verified install/reuse, outside the critical attach path.
-        // The queue reserves a slot for user actions even during a slow scan.
-        unawaited(_cleanupBuilds(session, cleanup, cancelled));
-      }
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
         'monkeymux.install',
@@ -966,6 +990,7 @@ class MonkeyMuxInstallerService {
           'errorType': error.runtimeType.toString(),
         },
       );
+      return null;
     }
   }
 
