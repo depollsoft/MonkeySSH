@@ -120,9 +120,8 @@ Future<TerminalTextMatches?> findTerminalLiteralMatches(
       : _MatchWindow(maxMatches, anchorLine, anchorOffset);
   final overlap = math.max(0, literalLength - 1);
   for (var lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    if (!await slicer.maybeYield(isCancelled)) {
-      return null;
-    }
+    if (slicer.shouldYield) await slicer.yieldNow();
+    if (isCancelled()) return null;
     final text = lines[lineIndex].text;
     if (text.isEmpty) {
       continue;
@@ -133,8 +132,9 @@ Future<TerminalTextMatches?> findTerminalLiteralMatches(
       chunkStart < text.length;
       chunkStart += scanChunk
     ) {
-      if (chunkStart > 0 && !await slicer.maybeYield(isCancelled)) {
-        return null;
+      if (chunkStart > 0) {
+        if (slicer.shouldYield) await slicer.yieldNow();
+        if (isCancelled()) return null;
       }
       final chunkEnd = math.min(text.length, chunkStart + scanChunk);
       final scanEnd = math.min(text.length, chunkEnd + overlap);
