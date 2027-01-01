@@ -645,17 +645,25 @@ void registerDomainServicesSftpTransferWindowTests() {
                       )
                       ..worksFor = const Duration(milliseconds: 50)
                       ..answersWrite = _accept;
+                Duration? latency;
                 if (isTouched) {
-                  Timer(const Duration(seconds: 12), () async {
-                    final start = async.elapsed;
-                    await server.client.stat('/home/demo');
-                    expect(
-                      async.elapsed - start,
-                      lessThan(Duration(milliseconds: stat)),
-                    );
-                  });
+                  // The fast download can finish before the slow one has
+                  // delivered its first MiB. Probe while each is still busy.
+                  Timer(
+                    Duration(seconds: bytesPerSecond >= _mib ? 4 : 12),
+                    () async {
+                      final start = async.elapsed;
+                      await server.client.stat('/home/demo');
+                      latency = async.elapsed - start;
+                    },
+                  );
                 }
-                return server.time(() => start(server));
+                final elapsed = server.time(() => start(server));
+                if (isTouched) {
+                  expect(latency, isNotNull);
+                  expect(latency, lessThan(Duration(milliseconds: stat)));
+                }
+                return elapsed;
               });
               final untouched = time(isTouched: false);
               expect(time(isTouched: true), lessThan(untouched * 1.05));
@@ -813,6 +821,43 @@ void registerDomainServicesSftpTransferWindowTests() {
             server.time(() => server.download('big')),
             lessThan(const Duration(seconds: 9)),
           );
+        });
+      });
+
+      test('a long read shares the limit with a second file', () {
+        fakeAsync((async) {
+          isUsed = false;
+          final server = _Server(
+            async,
+            bytesPerSecond: 128 * _mib,
+            transfersLeaveRoom: () => isUsed,
+          );
+          late SftpFile first;
+          late SftpFile second;
+          server.time(() async {
+            first = await server.client.open('/home/demo/big');
+            second = await server.client.open('/home/demo/big');
+            await first.readBytes();
+          });
+          var requested = 0;
+          server.answersRead = (request) {
+            requested += request.length;
+            return SftpDataPacket(request.requestId, Uint8List(request.length));
+          };
+          isUsed = true;
+          const chunk = 64 * _kib;
+          var finished = 0;
+          for (var i = 0; i < 128; i++) {
+            second
+                .readBytes(offset: i * chunk, length: chunk)
+                .then((_) => finished++);
+          }
+          first.readBytes(length: chunk).then((_) => finished++);
+          // All the requests have arrived, but no answer has come back yet.
+          async.elapse(const Duration(milliseconds: 35));
+          expect(requested, 8 * _mib);
+          async.elapse(const Duration(seconds: 2));
+          expect(finished, 129);
         });
       });
 

@@ -272,6 +272,9 @@ class _TransferWindow {
       // Equal parts, because a small rest can take as long as a whole piece.
       final parts = split ? (transfer.bytes / _piece).round() : 1;
       final bytes = transfer.bytes ~/ max(1, parts);
+      // Other files count towards the shared ceiling even while a long
+      // transfer is using its own, smaller window.
+      if (_underWay.isNotEmpty && _bytesUnderWay + bytes > _most) return;
       final before = isPiece ? _longUnderWay : 0;
       // The more a piece brings, the less is under way after its answer. So
       // large ones may exceed the room by up to a half of themselves.
