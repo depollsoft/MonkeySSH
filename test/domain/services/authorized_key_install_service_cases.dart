@@ -752,6 +752,7 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
         String? configuredFile,
         bool domainAccount = false,
         bool queryFails = false,
+        bool useDns = false,
       }) async {
         var script =
             decodeEncodedPowerShell(
@@ -776,6 +777,7 @@ function Test-Sshd {
   if (\$args.Count -eq 3) { throw 'default configuration unavailable' }
   if (\$args[1] -ne '-f' -or \$args[2] -ne '$config' -or \$args[4] -cnotlike 'user=$user,*') { exit 2 }
   \$global:LASTEXITCODE = ${queryFails ? 1 : 0}
+  'usedns ${useDns ? 'yes' : 'no'}'
   'authorizedkeysfile ${configuredFile ?? ''}'
 }
 ''';
@@ -857,6 +859,10 @@ function Test-Sshd {
         'respects the configured file and refuses unfamiliar paths',
         () async {
           expect(
+            await run(configuredFile: '.ssh/authorized_keys', useDns: true),
+            AuthorizedKeyInstallOutcome.customFile,
+          );
+          expect(
             await run(admin: true, configuredFile: 'custom/keys'),
             AuthorizedKeyInstallOutcome.customFile,
           );
@@ -892,6 +898,31 @@ function Test-Sshd {
         },
         tags: ['windows-ci'],
       );
+
+      test('refuses a shared file writable by an unrelated SID', () async {
+        shared
+          ..createSync(recursive: true)
+          ..writeAsStringSync('$_otherEd25519\n');
+        final setup =
+            '''
+\$path = ${powerShellSingleQuote(shared.path)}
+\$acl = [IO.File]::GetAccessControl(\$path)
+\$other = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-122333444-455566777-788899000-8765432')
+\$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(\$other, 'Write', 'Allow'))
+[IO.File]::SetAccessControl(\$path, \$acl)
+''';
+        final result = await Process.run('powershell.exe', [
+          '-NoProfile',
+          '-EncodedCommand',
+          encodePowerShellCommand(setup),
+        ]);
+        expect(result.stderr, isEmpty);
+        expect(
+          await run(admin: true, confirmed: true),
+          AuthorizedKeyInstallOutcome.fileNotWritable,
+        );
+        expect(shared.readAsStringSync(), '$_otherEd25519\n');
+      }, tags: ['windows-ci']);
 
       test('requires confirmation and protects the shared file', () async {
         expect(

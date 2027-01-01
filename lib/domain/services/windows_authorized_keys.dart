@@ -51,6 +51,9 @@ function configuredKeysFile($account) {
     $match = "user=$($user.ToLowerInvariant()),addr=$($peer[0]),host=$($peer[0]),laddr=$($peer[2]),lport=$($peer[3])"
     $settings = try { & $sshd -T @options -C $match 2>$null } catch { $null }
     if ($settings -and $LASTEXITCODE -eq 0) {
+      # The connection gives us an address, not the name sshd resolved for
+      # Match Host. An IP-only probe cannot reproduce that decision.
+      if ($settings -contains 'usedns yes') { result custom_file }
       $entry = @($settings) -like 'authorizedkeysfile *'
       if (!$entry) { result custom_file }
       return $entry -replace '^authorizedkeysfile ', ''
