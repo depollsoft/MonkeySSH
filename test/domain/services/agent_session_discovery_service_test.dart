@@ -195,6 +195,34 @@ SSHSession _buildStalledExecSession({String stdout = ''}) {
   return session;
 }
 
+/// A Windows host that answers each script of a shared PowerShell with
+/// [output], as `windowsAgentListHostScript` does.
+class _WindowsListHost extends MockSessionWithChannel {
+  _WindowsListHost(this.output) {
+    _stdout.add(utf8.encode('\n__flutty_agent_list_ready__\n'));
+  }
+
+  final String Function(String script) output;
+  final _stdout = StreamController<Uint8List>();
+
+  @override
+  Stream<Uint8List> get stdout => _stdout.stream;
+  @override
+  Stream<Uint8List> get stderr => const Stream.empty();
+  @override
+  Future<void> get done => _stdout.done;
+  @override
+  void close() => unawaited(_stdout.close());
+  @override
+  void write(Uint8List data) {
+    final [id, script] = utf8.decode(data).trim().split(' ');
+    final answer = utf8.encode(output(utf8.decode(base64.decode(script))));
+    _stdout.add(
+      Uint8List.fromList([...utf8.encode('$id ${answer.length}\n'), ...answer]),
+    );
+  }
+}
+
 void main() {
   tearDown(resetQueuedSshExecsForTesting);
 
@@ -229,7 +257,7 @@ void main() {
           completed = true;
         }),
       );
-      await tester.pump();
+      await tester.pump(Duration.zero);
       expect(calls, 1);
       expect(activeQueuedSshExecCountForTesting(session.connectionId), 1);
       var nextRan = false;
@@ -237,11 +265,19 @@ void main() {
         nextRan = true;
       }, priority: SshExecPriority.low);
       expect(pendingQueuedSshExecCountForTesting(session.connectionId), 1);
-      final deadline = Duration(seconds: kind == 'acp' ? 2 : 10);
+      final deadline = Duration(seconds: kind == 'acp' ? 2 : 5);
       await tester.pump(deadline - const Duration(milliseconds: 1));
       expect(completed, isFalse);
       expect(nextRan, isFalse);
       await tester.pump(const Duration(milliseconds: 1));
+      if (kind != 'acp') {
+        // Without the shared channel, the command runs on its own, after the
+        // job that already waits.
+        expect(nextRan, isTrue);
+        await tester.pump(const Duration(milliseconds: 9999));
+        expect(completed, isFalse);
+        await tester.pump(const Duration(milliseconds: 1));
+      }
       expect(completed, isTrue);
       final discovered = await result;
       if (kind == 'acp') {
@@ -258,7 +294,7 @@ void main() {
       final late = _buildExecSession();
       opening.complete(late);
       await tester.pump();
-      verify(late.channel.destroy).called(1);
+      verify(late.channel.destroy).called(kind == 'acp' ? 1 : 2);
     });
   }
 
@@ -2049,6 +2085,127 @@ cwd: /tmp/demo
       );
       expect(copilot, isNotEmpty);
       expect(copilot.first.summary, 'My session');
+    });
+
+    test('a Windows picker filters transcripts on the host and reads them '
+        'again only when they change', () async {
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      String path(int index) =>
+          'C:/Users/demo/.claude/projects/C--repo/session-$index.jsonl';
+      final reads = <String>[];
+      var size = 1000;
+      String row(int index, int size) =>
+          '${1780000000 - index}\t$size\t${path(index)}';
+      _stubDiscoveryExec(client, (command) async {
+        final script = decodeEncodedPowerShell(command);
+        if (!script.contains('.claude/projects')) return _buildExecSession();
+        if (!script.contains('[char]0x1f')) {
+          return _buildExecSession(
+            stdout: [
+              for (var index = 0; index < 48; index++)
+                row(index, index == 5 ? size : 1000),
+            ].join('\n'),
+          );
+        }
+        reads.add(script);
+        return _buildExecSession(
+          stdout: [
+            for (var index = 0; index < 48; index++)
+              if (script.contains("'${path(index)}'"))
+                _remoteSnapshotLine(
+                  path(index),
+                  '{"cwd":"C:\\\\repo","aiTitle":"Title $index $size"}\n',
+                ),
+          ].join(),
+        );
+      });
+      var now = DateTime(2026, 11, 29, 9);
+      final discovery = AgentSessionDiscoveryService(now: () => now);
+      final session = _buildDiscoverySession(client);
+      Future<List<ToolSessionInfo>> load() async =>
+          (await discovery
+                  .discoverSessionsStream(
+                    session,
+                    toolName: 'Claude Code',
+                    maxPerTool: 16,
+                  )
+                  .last)
+              .sessions;
+
+      final first = await load();
+      expect(first, hasLength(16));
+      expect(first[5].summary, 'Title 5 1000');
+      expect(first[5].workingDirectory, r'C:\repo');
+      expect(reads, hasLength(2), reason: '48 transcripts, 40 to a command');
+      for (final script in reads) {
+        expect(script, contains(r"""$l.Contains('"customTitle"')"""));
+      }
+
+      now = now.add(const Duration(minutes: 10));
+      expect((await load())[5].summary, 'Title 5 1000');
+      expect(reads, hasLength(2), reason: 'nothing changed');
+
+      now = now.add(const Duration(minutes: 10));
+      size = 2000;
+      expect((await load())[5].summary, 'Title 5 2000');
+      expect(reads, hasLength(3), reason: 'one transcript grew');
+      expect(reads.last, contains(path(5)));
+      expect(reads.last, isNot(contains(path(4))));
+    });
+
+    test('a Windows workspace starts all transcript reads together', () async {
+      const folder = 'C:/Users/demo/.claude/projects/C--repo';
+      final client = MockSshClient();
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final backends = _MockTerminalConnectionBackendService();
+      final backend = _MockTerminalConnectionBackend();
+      final reads = <Completer<TerminalClientCommandResult>>[];
+      final session = _buildDiscoverySession(client);
+      when(() => backends.resolve(session)).thenReturn(backend);
+      when(() => backend.capabilities).thenReturn(
+        const TerminalBackendCapabilities(
+          clientCommandsUseControlChannel: true,
+        ),
+      );
+      when(
+        () => backend.runClientCommand(any(), priority: any(named: 'priority')),
+      ).thenAnswer((call) async {
+        final script = decodeEncodedPowerShell(
+          call.positionalArguments.single as String,
+        );
+        if (script.contains('[char]0x1f')) {
+          reads.add(Completer());
+          return reads.last.future;
+        }
+        return TerminalClientCommandResult(
+          exitCode: 0,
+          output: [
+            if (script.contains('.claude/projects'))
+              for (var index = 0; index < 48; index++)
+                '${1780000000 - index}\t1000\t$folder/$index.jsonl',
+          ].join('\n'),
+        );
+      });
+      final done =
+          AgentSessionDiscoveryService(terminalBackendService: backends)
+              .discoverSessionsStream(
+                session,
+                toolName: 'Claude Code',
+                maxPerTool: 16,
+              )
+              .last;
+      await pumpEventQueue();
+
+      expect(reads, hasLength(2));
+      for (final read in reads) {
+        read.complete(
+          const TerminalClientCommandResult(output: '', exitCode: 0),
+        );
+      }
+      await done;
     });
 
     test(
@@ -5114,6 +5271,153 @@ HEAD b
       );
     }, skip: Platform.isWindows);
 
+    group('without a control channel', () {
+      const tools = [
+        AgentLaunchTool.claudeCode,
+        AgentLaunchTool.codex,
+        AgentLaunchTool.copilotCli,
+        AgentLaunchTool.cursorAgent,
+        AgentLaunchTool.pi,
+      ];
+      List<String> rows(DiscoveredSessionsResult result) => [
+        for (final s in result.sessions)
+          [
+            s.toolName,
+            s.sessionId,
+            s.summary,
+            s.workingDirectory,
+            s.lastActive,
+          ].join(' '),
+      ];
+
+      test(
+        'all agents of a Windows host are listed by one PowerShell',
+        () async {
+          const folder = 'C:/Users/demo/.copilot/session-state/abc';
+          String output(String script) => switch (script) {
+            final s when !s.contains('workspace.yaml') => '',
+            final s when s.contains('[char]0x1f') => _remoteSnapshotLine(
+              '$folder/workspace.yaml',
+              'id: abc\ncwd: C:\\proj\nsummary: My session\n'
+                  'updated_at: 2026-07-05T00:00:00Z\n',
+            ),
+            _ => '$folder/workspace.yaml\n',
+          };
+          Future<(List<String>, int)> list({
+            required bool sharesPowerShell,
+          }) async {
+            final client = MockSshClient();
+            when(() => client.remoteVersion)
+                .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+            var channels = 0;
+            _stubDecodedDiscoveryExec(client, (script) {
+              channels++;
+              return sharesPowerShell && script.contains('RunspacePool')
+                  ? _WindowsListHost(output)
+                  : _buildExecSession(stdout: output(script));
+            });
+            final result = await AgentSessionDiscoveryService()
+                .discoverSessionsStream(
+                  _buildDiscoverySession(client),
+                  workingDirectory: r'C:\proj',
+                  tools: tools,
+                )
+                .last;
+            return (rows(result), channels);
+          }
+
+          final (alone, channelsAlone) = await list(sharesPowerShell: false);
+          final (shared, channels) = await list(sharesPowerShell: true);
+          expect(shared, hasLength(1));
+          expect(shared, alone);
+          expect(channelsAlone, greaterThan(tools.length));
+          expect(channels, 1);
+        },
+      );
+
+      test('all agents of a POSIX host are listed by one sh', () async {
+        final home = await Directory.systemTemp.createTemp('agent-lists-');
+        addTearDown(() => home.delete(recursive: true));
+        void write(String path, String content) => File('${home.path}/$path')
+          ..createSync(recursive: true)
+          ..writeAsStringSync(content);
+        write(
+          '.copilot/session-state/abc/workspace.yaml',
+          "id: abc\ncwd: ${home.path}\nsummary: It's 100% größer\n"
+              'updated_at: 2026-07-05T00:00:00Z\n',
+        );
+        write(
+          '.claude/projects/${home.path.replaceAll(RegExp('[^a-zA-Z0-9]'), '-')}'
+              '/11111111-2222-4333-8444-555555555555.jsonl',
+          '${jsonEncode({
+            'type': 'user',
+            'message': {'role': 'user', 'content': 'Fix the build'},
+            'uuid': 'u',
+            'timestamp': '2026-07-05T00:00:00Z',
+            'cwd': home.path,
+            'sessionId': '11111111-2222-4333-8444-555555555555',
+          })}\n',
+        );
+        write(
+          '.pi/agent/sessions/${piEncodedSessionDirectoryName(home.path)}'
+              '/2026-07-05T00-00-00-000Z_pi-session.jsonl',
+          '${jsonEncode({'type': 'session', 'version': 3, 'id': 'pi-session', 'timestamp': '2026-07-05T00:00:00.000Z', 'cwd': home.path})}\n',
+        );
+        final environment = {
+          'HOME': home.path,
+          'PATH': '/usr/bin:/bin',
+          ...hostScriptShell,
+        };
+        Future<(List<String>, int)> list({required bool sharesShell}) async {
+          final client = MockSshClient();
+          var channels = 0;
+          _stubDiscoveryExec(client, (command) async {
+            channels++;
+            if (command.startsWith('exec sh -c ')) {
+              return ProcessExecSession(
+                await Process.start(
+                  'sh',
+                  ['-c', command],
+                  environment: environment,
+                  includeParentEnvironment: false,
+                ),
+              );
+            }
+            final result = await Process.run(
+              'sh',
+              ['-c', command],
+              environment: environment,
+              includeParentEnvironment: false,
+            );
+            return _buildExecSession(stdout: result.stdout as String);
+          }, sharesShell: sharesShell);
+          final discovery = _realProcessDiscovery();
+          final session = _buildDiscoverySession(client);
+          Future<List<String>> last({String? toolName}) async => rows(
+            await discovery
+                .discoverSessionsStream(
+                  session,
+                  workingDirectory: home.path,
+                  toolName: toolName,
+                  tools: toolName == null ? tools : null,
+                )
+                .last,
+          );
+          // Pi's own list reads labels too, with a node the PATH may not have.
+          return ([...await last(toolName: 'Pi'), ...await last()], channels);
+        }
+
+        final (alone, channelsAlone) = await list(sharesShell: false);
+        final (shared, channels) = await list(sharesShell: true);
+        expect(shared, hasLength(4));
+        expect(shared, alone);
+        expect(channelsAlone, greaterThan(tools.length));
+        // Each list has one, after those for the git worktrees and the login
+        // environment.
+        expect(channels, lessThanOrEqualTo(5));
+      }, skip: Platform.isWindows);
+    });
+
     test('toolName limits discovery to the requested provider', () async {
       final client = MockSshClient();
       final commands = <String>[];
@@ -7007,13 +7311,20 @@ branch refs/heads/main
   });
 }
 
+/// Answers the host's commands with [response]. The channel that a list's POSIX
+/// commands share gets no answer, unless the host [sharesShell], so that each
+/// command arrives on its own.
 void _stubDiscoveryExec(
   SSHClient client,
-  FutureOr<SSHSession> Function(String) response,
-) {
-  when(() => client.execute(any())).thenAnswer(
-    (call) async => response(call.positionalArguments.single as String),
-  );
+  FutureOr<SSHSession> Function(String) response, {
+  bool sharesShell = false,
+}) {
+  when(() => client.execute(any())).thenAnswer((call) async {
+    final command = call.positionalArguments.single as String;
+    return !sharesShell && command.startsWith('exec sh -c ')
+        ? _buildExecSession()
+        : response(command);
+  });
 }
 
 void _stubDecodedDiscoveryExec(

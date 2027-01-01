@@ -127,11 +127,16 @@ const String powerShellUtf8OutputPreamble =
     "'SilentlyContinue';"
     r'$__flOut=New-Object System.Text.StringBuilder;';
 
+/// The expression in [powerShellUtf8OutputEpilogue] that opens stdout.
+const String powerShellStandardOutput =
+    '[System.Console]::OpenStandardOutput()';
+
 /// PowerShell statements that flush the `$__flOut` buffer as UTF-8 bytes to the
 /// raw standard output stream.
 const String powerShellUtf8OutputEpilogue =
     r'$__flBytes=[System.Text.Encoding]::UTF8.GetBytes($__flOut.ToString());'
-    r'$__flStream=[System.Console]::OpenStandardOutput();'
+    r'$__flStream='
+    '$powerShellStandardOutput;'
     r'$__flStream.Write($__flBytes,0,$__flBytes.Length);'
     r'$__flStream.Flush();';
 

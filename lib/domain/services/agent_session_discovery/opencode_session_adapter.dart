@@ -271,6 +271,7 @@ final class _OpenCodeSessionDiscoveryAdapter
           scanLimit,
           workingDirectory: workingDirectory,
         ),
+        startsProgram: true,
       );
       if (_isOpenCodeSessionJson(cliOutput)) {
         try {
