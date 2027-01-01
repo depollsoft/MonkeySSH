@@ -820,8 +820,14 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       textDirection: textDirection,
       textScaler: textScaler,
     );
-    final currentOffset = _horizontalScrollController.offset;
-    final viewportEnd = currentOffset + _editorViewportWidth;
+    // The pane is padded inside the LayoutBuilder. Its actual viewport
+    // is narrower than the width available before that padding.
+    final position = _horizontalScrollController.position;
+    final viewportWidth = position.hasViewportDimension
+        ? position.viewportDimension
+        : _editorViewportWidth;
+    final currentOffset = position.pixels;
+    final viewportEnd = currentOffset + viewportWidth;
     const trailingSlack = _unwrappedEditorTrailingSlack;
     final caretLeadingEdge = caretX > trailingSlack
         ? caretX - trailingSlack
@@ -831,14 +837,11 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     if (caretLeadingEdge < currentOffset) {
       targetOffset = caretLeadingEdge;
     } else if (caretTrailingEdge > viewportEnd) {
-      targetOffset = caretTrailingEdge - _editorViewportWidth;
+      targetOffset = caretTrailingEdge - viewportWidth;
     } else {
       return;
     }
-    final clampedOffset = targetOffset.clamp(
-      0.0,
-      _horizontalScrollController.position.maxScrollExtent,
-    );
+    final clampedOffset = targetOffset.clamp(0.0, position.maxScrollExtent);
     if ((clampedOffset - currentOffset).abs() < 0.5) {
       return;
     }
@@ -1145,6 +1148,45 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
         _cachedCaretXExtentOffset == extentOffset) {
       return _cachedCaretX!;
     }
+    final caretX =
+        _laidOutCaretX(selection) ??
+        _measureCaretX(text, extentOffset, style, textDirection, textScaler);
+    _cachedCaretXText = text;
+    _cachedCaretXFontFamily = style.fontFamily;
+    _cachedCaretXFontSize = style.fontSize;
+    _cachedCaretXTextDirection = textDirection;
+    _cachedCaretXTextScale = textScale;
+    _cachedCaretXExtentOffset = extentOffset;
+    _cachedCaretX = caretX;
+    return caretX;
+  }
+
+  // The field already laid out the line this frame. Reuse its caret
+  // position when scrolling measures from the left edge.
+  double? _laidOutCaretX(TextSelection selection) {
+    if (_horizontalScrollController.position.axisDirection !=
+        AxisDirection.right) {
+      return null;
+    }
+    final field = _editorFocusNode.context
+        ?.findAncestorStateOfType<EditableTextState>();
+    if (field == null || field.widget.controller != widget.controller) {
+      return null;
+    }
+    final render = field.renderEditable;
+    if (!render.attached || !render.hasSize || render.selection != selection) {
+      return null;
+    }
+    return render.getLocalRectForCaret(selection.extent).left;
+  }
+
+  double _measureCaretX(
+    String text,
+    int extentOffset,
+    TextStyle style,
+    TextDirection textDirection,
+    TextScaler textScaler,
+  ) {
     if (!identical(_cachedText, text)) {
       _refreshCachedMetrics();
     }
@@ -1153,7 +1195,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       extentOffset,
     );
     final lineStartOffset = _cachedLineStartOffsets[lineIndex];
-    final caretX = lineStartOffset >= extentOffset
+    return lineStartOffset >= extentOffset
         ? 0.0
         : _measureLineSpanWidth(
             _lineSpanForRange(
@@ -1166,14 +1208,6 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
             textDirection: textDirection,
             textScaler: textScaler,
           );
-    _cachedCaretXText = text;
-    _cachedCaretXFontFamily = style.fontFamily;
-    _cachedCaretXFontSize = style.fontSize;
-    _cachedCaretXTextDirection = textDirection;
-    _cachedCaretXTextScale = textScale;
-    _cachedCaretXExtentOffset = extentOffset;
-    _cachedCaretX = caretX;
-    return caretX;
   }
 
   @override
