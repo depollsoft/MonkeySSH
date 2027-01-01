@@ -1238,6 +1238,10 @@ void main() {
             .thenAnswer((_) async => remoteFile);
         when(() => remoteFile.readBytes(length: any(named: 'length')))
             .thenAnswer((_) async => _onePixelPngBytes);
+        when(
+          () =>
+              remoteFile.readBytes(offset: _onePixelPngBytes.length, length: 1),
+        ).thenAnswer((_) async => Uint8List(0));
         when(remoteFile.close).thenAnswer((_) async {});
 
         await tester.pumpWidget(
@@ -1600,6 +1604,9 @@ void main() {
           .thenAnswer((_) async => remoteFile);
       when(() => remoteFile.readBytes(length: any(named: 'length')))
           .thenAnswer((_) async => _onePixelPngBytes);
+      when(
+        () => remoteFile.readBytes(offset: _onePixelPngBytes.length, length: 1),
+      ).thenAnswer((_) async => Uint8List(0));
       when(remoteFile.close).thenAnswer((_) async {});
 
       await tester.pumpWidget(
@@ -4916,6 +4923,91 @@ void main() {
         await _tearDownMarkdownBrowser(tester);
       },
     );
+
+    testWidgets('preview reads the listed size and checks the end together', (
+      tester,
+    ) async {
+      const text = '# Hello';
+      final host = await _pumpMarkdownBrowser(tester, readme: text);
+      final file = MockSftpFile();
+      final body = Completer<Uint8List>();
+      final end = Completer<Uint8List>();
+      final closed = Completer<void>();
+      when(() => host.sftp.open('/home/demo/README.md'))
+          .thenAnswer((_) async => file);
+      when(() => file.readBytes(length: text.length))
+          .thenAnswer((_) => body.future);
+      when(() => file.readBytes(offset: text.length, length: 1))
+          .thenAnswer((_) => end.future);
+      when(file.close).thenAnswer((_) => closed.future);
+
+      await tester.tap(find.text('README.md'));
+      await tester.pump();
+      verify(() => file.readBytes(length: text.length)).called(1);
+      verify(() => file.readBytes(offset: text.length, length: 1)).called(1);
+      end.complete(Uint8List(0));
+      await tester.pump();
+      expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
+      body.complete(utf8.encode(text));
+      await tester.pumpAndSettle();
+      verify(file.close).called(1);
+      expect(find.text('Hello'), findsOneWidget);
+      closed.completeError(SSHStateError('connection lost after reading'));
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('preview includes text added since the folder was opened', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(tester, readme: '# New');
+      host.file('/home/demo/README.md', utf8.encode('# New title'));
+      await _openReadme(tester);
+      expect(find.text('New title'), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('preview still enforces its limit when a file grows', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(tester, readme: '# New');
+      host.file('/home/demo/README.md', utf8.encode('# Large\n' * 140000));
+      await tester.tap(find.text('README.md'));
+      await tester.pumpAndSettle();
+      expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+      expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('preview accepts a file shorter than the listing', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(tester);
+      host.file('/home/demo/README.md', utf8.encode('# Short'));
+      await _openReadme(tester);
+      expect(find.text('Short'), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('a failed end check never shows a partial preview', (
+      tester,
+    ) async {
+      const text = '# Hello';
+      final host = await _pumpMarkdownBrowser(tester, readme: text);
+      final file = MockSftpFile();
+      when(() => host.sftp.open('/home/demo/README.md'))
+          .thenAnswer((_) async => file);
+      when(() => file.readBytes(length: text.length))
+          .thenAnswer((_) async => utf8.encode(text));
+      when(() => file.readBytes(offset: text.length, length: 1))
+          .thenAnswer((_) async => throw SSHStateError('lost connection'));
+      when(file.close).thenAnswer((_) async {});
+      await tester.tap(find.text('README.md'));
+      await tester.pumpAndSettle();
+      verify(file.close).called(1);
+      expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
+      expect(find.textContaining('Could not open "README.md"'), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
 
     testWidgets('opens large Markdown as paged source without rendering it', (
       tester,
