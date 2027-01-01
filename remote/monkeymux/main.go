@@ -1563,6 +1563,7 @@ type controlClient struct {
 	// allow its removal while another job is exiting. Guarded by s.mu.
 	cleaningTerminals int
 	closeReplies      []*terminalCloseReply
+	closeBatchUntil   time.Time
 
 	commandsMu   sync.Mutex
 	commands     map[string]context.CancelFunc
@@ -12185,8 +12186,13 @@ func (r *terminalCloseReply) send() {
 	r.client.send(controlResponse{ID: r.id, Type: "window_closed", Status: "ok"})
 }
 
-// Bound the replies retained if a client keeps closing terminals.
+// Bound both the replies retained and the time the first one waits.
+// Staggered closes must not keep extending a batch until the app times out.
 const maxPendingTerminalCloses = 16
+
+func (c *controlClient) closeBatchFull(now time.Time) bool {
+	return len(c.closeReplies) >= maxPendingTerminalCloses || !now.Before(c.closeBatchUntil)
+}
 
 func (s *muxServer) terminalCleanedUp(client *controlClient) {
 	s.mu.Lock()
@@ -12318,7 +12324,7 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 		}
 	}
 	if afterExit != nil && afterExit.client.cleaningTerminals > 0 && nativeAcpBridgeID == "" &&
-		(openCount <= 1 || window.proc == nil || len(afterExit.client.closeReplies) >= maxPendingTerminalCloses) {
+		(openCount <= 1 || window.proc == nil || afterExit.client.closeBatchFull(time.Now())) {
 		// Publishing an empty list can disconnect the app. Leave this
 		// window visible to shutdown while earlier replies finish, then
 		// recheck the ID through the ordinary synchronous close path.
@@ -12398,6 +12404,7 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 		afterExit.pending = true
 		client := afterExit.client
 		if client.cleaningTerminals == 0 {
+			client.closeBatchUntil = time.Now().Add(windowHangupGrace)
 			client.closingTerminals.Add(1)
 			s.closingTerminals.Add(1)
 		}

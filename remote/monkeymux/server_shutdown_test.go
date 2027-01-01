@@ -96,3 +96,20 @@ func TestSendServerShutdownWaitsForAcknowledgement(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminalCloseBatchLimits(t *testing.T) {
+	t.Parallel()
+	first := time.Unix(100, 0)
+	client := &controlClient{closeBatchUntil: first.Add(windowHangupGrace)}
+	client.closeReplies = make([]*terminalCloseReply, 2)
+	if client.closeBatchFull(first.Add(900 * time.Millisecond)) {
+		t.Fatal("second close within the first grace period should still overlap")
+	}
+	if !client.closeBatchFull(first.Add(windowHangupGrace)) {
+		t.Fatal("a staggered close extended the first reply's wait")
+	}
+	client.closeReplies = make([]*terminalCloseReply, maxPendingTerminalCloses)
+	if !client.closeBatchFull(first) {
+		t.Fatal("a burst of closes exceeded the reply limit")
+	}
+}
