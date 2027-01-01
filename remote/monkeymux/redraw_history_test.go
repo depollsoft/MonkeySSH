@@ -1165,3 +1165,36 @@ func TestActiveReplayTakesOriginModeFromTheModel(t *testing.T) {
 		t.Fatal("the replay left origin mode off, but the model has it on")
 	}
 }
+
+func TestForegroundReplaySkipsUnusedHistory(t *testing.T) {
+	server := newMuxServerWithSize("test", 80, 24)
+	window := &muxWindow{
+		id:                "@1",
+		foregroundCommand: "editor",
+		foregroundPid:     42,
+		inPlaceRedrawPid:  42,
+	}
+	server.windows = []*muxWindow{window}
+	server.activeID = window.id
+	if !window.usesForegroundRedrawReplayLocked() {
+		t.Fatal("expected the foreground app to redraw")
+	}
+
+	// Once the byte ring passes its replay limit, finding its tail scans
+	// the older part and allocates a copy of each complete OSC title.
+	// A redraw needs neither the tail nor that scan.
+	titles := bytes.Repeat([]byte("\x1b]2;progress\a"), maxNotificationOscComplete)
+	output := append(titles, bytes.Repeat([]byte("x"), windowFullReplayHistoryLimitBytes)...)
+	window.history = output[len(titles):]
+	want, _ := server.activeReplayWithImageFollowUpLocked()
+	replay := func() { server.activeReplayWithImageFollowUpLocked() }
+	short := testing.AllocsPerRun(5, replay)
+	window.history = output
+	long := testing.AllocsPerRun(5, replay)
+	if got, _ := server.activeReplayWithImageFollowUpLocked(); !bytes.Equal(got, want) {
+		t.Fatal("unused history changed the foreground replay")
+	}
+	if long >= short+maxNotificationOscComplete {
+		t.Fatalf("replay scanned discarded titles: %.0f allocations, up from %.0f", long, short)
+	}
+}

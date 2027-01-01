@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.407"
+	monkeyMuxVersion                  = "0.1.413"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -13222,8 +13222,10 @@ func (s *muxServer) replayBytesWithImagesLocked(
 	window *muxWindow,
 	clientHas map[string]uint32,
 ) ([]byte, []byte) {
-	history, historyStart := window.historyTailWithParserLocked()
+	// Finding the parser state at the start of the tail can scan 512 KiB.
+	// Only do it on the two paths that replay the raw output.
 	if window.retainsConPtyNormalScreenLocked() {
+		history, historyStart := window.historyTailWithParserLocked()
 		// Keep the full bounded screen history: differential updates may leave
 		// the composer untouched beyond the short shell scrollback limit.
 		start := advanceReplayStartToTerminalGround(history, 0, historyStart)
@@ -13278,6 +13280,7 @@ func (s *muxServer) replayBytesWithImagesLocked(
 				maxKittyImageRepairBytes-len(images)-mainImages,
 			)
 	}
+	history, historyStart := window.historyTailWithParserLocked()
 	history, images := window.shellReplayHistoryLocked(history, historyStart, clientHas)
 	history = stripTerminalQueriesFromReplay(history)
 	history = window.withheldAttachOscSuffixTrimmedLocked(history)
