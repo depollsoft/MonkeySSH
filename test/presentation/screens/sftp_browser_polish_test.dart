@@ -17,6 +17,7 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_archive_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
@@ -167,6 +168,7 @@ class _HostSftp extends Fake implements SftpClient {
 class _TransferService extends RemoteFileService {
   final downloadFailures = <String, Object>{};
   final downloads = <String>[];
+  final downloadTokens = <RemoteFileDownloadCancelToken?>[];
   final uploads = <String>[];
   final completedUploads = <String>[];
   Completer<void>? uploadGate;
@@ -185,9 +187,11 @@ class _TransferService extends RemoteFileService {
     RemoteFileDownloadCancelToken? cancelToken,
   }) async {
     downloads.add(remotePath);
+    downloadTokens.add(cancelToken);
     // ignore: only_throw_errors, dartssh2 models protocol errors this way.
     if (downloadFailures[remotePath] case final failure?) throw failure;
     await downloadGate?.future;
+    cancelToken?.throwIfCancelled();
     File(localPath).writeAsStringSync(remotePath);
     await onProgress?.call(remotePath.length);
   }
@@ -875,6 +879,67 @@ void main() {
     expect(find.text('Deleted 3 files'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets(
+    'Back stops both individual downloads and clears their staging folders',
+    (tester) async {
+      final log = DiagnosticsLogService(enabled: true);
+      DiagnosticsLogService.debugInstance = log;
+      addTearDown(() {
+        DiagnosticsLogService.debugInstance = null;
+        log.dispose();
+      });
+      final temp = Directory.systemTemp.createTempSync('sftp-leave-');
+      addTearDown(() => temp.deleteSync(recursive: true));
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger = tester.binding.defaultBinaryMessenger
+        ..setMockMethodCallHandler(channel, (_) async => temp.path);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final sftp = _HostSftp(files: {'$_home/a.txt': 1, '$_home/b.txt': 2});
+      final transfers = _TransferService();
+      final gate = transfers.downloadGate = Completer<void>();
+      await _pumpBrowserRoute(
+        tester,
+        _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
+      );
+      for (final name in ['a.txt', 'b.txt']) {
+        await tester.tap(findTooltip('More actions for $name'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Download'));
+        await tester.pumpAndSettle();
+      }
+      await tester.runAsync(() async {
+        for (var i = 0; i < 200 && transfers.downloads.length < 2; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+      });
+      expect(
+        transfers.downloads,
+        unorderedEquals(['$_home/a.txt', '$_home/b.txt']),
+      );
+      for (final token in transfers.downloadTokens) {
+        expect(() => token?.throwIfCancelled(), returnsNormally);
+      }
+      await _systemBack(tester);
+      expect(find.text('home page'), findsOneWidget);
+      // A pending read may report a closed handle before checking the token.
+      gate.completeError(SftpError('File already closed'));
+      await _waitForCleanup(tester, temp);
+      expect(temp.listSync(), isEmpty);
+      expect(
+        log.snapshot().map((entry) => entry.message),
+        isNot(contains('download_failed')),
+      );
+      for (final token in transfers.downloadTokens) {
+        expect(
+          () => token?.throwIfCancelled(),
+          throwsA(isA<RemoteFileDownloadCancelledException>()),
+        );
+      }
+    },
+  );
 
   testWidgets('several files download in one action with per-file results', (
     tester,
