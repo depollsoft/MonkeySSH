@@ -516,6 +516,7 @@ class _AcpSelectOptionPickerSheetState
   String? _openGroup;
   // Keep the focused header when expanding a group switches list layouts.
   final _groupKeys = <String, GlobalKey>{};
+  FocusNode? _toggleFocus;
 
   Widget _buildRadioTile(
     AcpQuickChoice choice, {
@@ -612,9 +613,12 @@ class _AcpSelectOptionPickerSheetState
                     color: scheme.onSurfaceVariant,
                   ),
                 ),
-                onTap: () => setState(
-                  () => _openGroup = group.name == openGroup ? '' : group.name,
-                ),
+                onTap: () => setState(() {
+                  _toggleFocus = AcpChoiceList.focusForToggle(
+                    _groupKeys[group.name],
+                  );
+                  _openGroup = group.name == openGroup ? '' : group.name;
+                }),
               ),
             ),
             if (group.name == openGroup)
@@ -641,7 +645,11 @@ class _AcpSelectOptionPickerSheetState
         groupValue: widget.currentValue,
         onChanged: (value) => Navigator.of(context).pop(value),
         child: rows.length > kAcpLongChoiceList
-            ? AcpChoiceList(rows: rows, selectedRadio: widget.currentValue)
+            ? AcpChoiceList(
+                rows: rows,
+                selectedRadio: widget.currentValue,
+                toggleFocus: _toggleFocus,
+              )
             : SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,

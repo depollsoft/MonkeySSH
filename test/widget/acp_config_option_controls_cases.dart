@@ -659,6 +659,10 @@ void registerAcpConfigOptionControlsTests() {
           );
           expect(Focus.of(tester.element(header)).hasFocus, isTrue);
         }
+        expect(
+          find.text('Anthropic model 100', skipOffstage: false),
+          findsOneWidget,
+        );
         await tester.tap(find.text('Anthropic model 3'));
         await tester.pumpAndSettle();
         expect(calls, [('model', 'anthropic/m3')]);

@@ -3055,6 +3055,23 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pumpAndSettle();
     expect(find.text('Scoped models'), findsOneWidget);
     expect(find.text('openai/GPT-5'), findsNothing);
+
+    final showAll = find.text('Show all models');
+    final showScoped = find.text('Show scoped models');
+    Focus.of(tester.element(showAll)).requestFocus();
+    await tester.pumpAndSettle();
+    for (final button in [showScoped, showAll, showScoped]) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(button, findsOneWidget);
+      expect(Focus.of(tester.element(button)).hasFocus, isTrue);
+      expect(button.hitTestable(), findsOneWidget);
+    }
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pumpAndSettle();
+    final last = find.text('Extra variant 74');
+    expect(Focus.of(tester.element(last)).hasFocus, isTrue);
+    expect(last.hitTestable(), findsOneWidget);
   });
 
   Future<FakeAcpSessionManager> openLargeModelMenu(WidgetTester tester) async {
@@ -3215,6 +3232,7 @@ void registerAgentChatScreenTests({required int slice}) {
         );
         expect(Focus.of(tester.element(header)).hasFocus, isTrue);
       }
+      expect(find.text('Codex model 100', skipOffstage: false), findsOneWidget);
       await tester.tap(find.text('Codex model 3'));
       await tester.pumpAndSettle();
       expect(manager.configOptionSets, [('model', 'codex/m3')]);

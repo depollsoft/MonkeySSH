@@ -10,13 +10,40 @@ const int kAcpLongChoiceList = 48;
 /// set of controls, including arrow-key wrapping at either end.
 class AcpChoiceList extends StatefulWidget {
   /// Creates a scrolling list of choices and their section headings.
-  const AcpChoiceList({required this.rows, this.selectedRadio, super.key});
+  const AcpChoiceList({
+    required this.rows,
+    this.selectedRadio,
+    this.toggleFocus,
+    super.key,
+  });
 
   /// The rows in display order.
   final List<Widget> rows;
 
   /// The value Tab should focus in a settings picker, if one is selected.
   final String? selectedRadio;
+
+  /// An already focused toggle may move here without a new focus event.
+  final FocusNode? toggleFocus;
+
+  /// When a keyboard user changes the list, keep the button visible even if
+  /// the new choices move it far down the list. A tap leaves focus alone.
+  static FocusNode? focusForToggle(GlobalKey? key) {
+    final target = FocusManager.instance.primaryFocus;
+    if (key == null || target == null) return null;
+    var focused = false;
+    target.context?.visitAncestorElements((element) {
+      focused = element.widget.key == key;
+      return !focused;
+    });
+    if (!focused) return null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (target.hasPrimaryFocus) {
+        target.context?.findRenderObject()?.showOnScreen();
+      }
+    });
+    return target;
+  }
 
   @override
   State<AcpChoiceList> createState() => _AcpChoiceListState();
@@ -26,7 +53,7 @@ class _AcpChoiceListState extends State<AcpChoiceList> {
   // The viewport doubles the cache extent and subtracts one side again.
   // Keep that arithmetic finite when we need every row for traversal.
   static const _allRows = ScrollCacheExtent.pixels(double.maxFinite / 2);
-  bool _hasFocus = false;
+  late bool _hasFocus = widget.toggleFocus?.hasPrimaryFocus ?? false;
 
   void _onFocusChange(bool focused) {
     setState(() => _hasFocus = focused);
