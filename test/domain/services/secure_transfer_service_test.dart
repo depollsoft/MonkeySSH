@@ -862,6 +862,22 @@ void main() {
         );
       });
 
+      test('the way the terminal draws stays on this device', () async {
+        final local = SettingsService(db);
+        await local.setBool(SettingKeys.terminalGlyphTexture, value: true);
+        final data = await transferService.createMigrationData();
+        final settings = data['settings']! as Map;
+        expect(settings.containsKey(SettingKeys.terminalGlyphTexture), isFalse);
+        settings[SettingKeys.terminalGlyphTexture] = 'false';
+        for (final mode in MigrationImportMode.values) {
+          await transferService.importMigrationData(data: data, mode: mode);
+          expect(
+            await SettingsService(db).getBool(SettingKeys.terminalGlyphTexture),
+            isTrue,
+          );
+        }
+      });
+
       test(
         'extended keyboard toolbar visibility stays on this device',
         () async {

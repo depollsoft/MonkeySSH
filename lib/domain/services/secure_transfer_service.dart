@@ -261,6 +261,7 @@ class SecureTransferService {
     ..._billingSettings,
     SettingKeys.desktopAutoUpdate,
     SettingKeys.desktopLastUpdateCheck,
+    SettingKeys.terminalGlyphTexture,
     SettingKeys.muxInboxView,
   };
 

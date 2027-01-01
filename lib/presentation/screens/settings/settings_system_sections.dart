@@ -15,6 +15,7 @@ import '../../../domain/services/diagnostics_log_service.dart';
 import '../../../domain/services/monetization_service.dart';
 import '../../../domain/services/nearby_sync_controller.dart';
 import '../../../domain/services/secure_transfer_service.dart';
+import '../../../domain/services/settings_service.dart';
 import '../../../domain/services/ssh_service.dart';
 import '../../providers/entity_list_providers.dart';
 import '../../widgets/cursor_block.dart';
@@ -386,6 +387,24 @@ class _DiagnosticsSettingsBodyState
             ),
           ],
         ),
+        if (ref.watch(terminalGlyphTextureSupportedProvider)) ...[
+          const SettingsSectionHeader(title: 'experiments'),
+          SettingsGroupCard(
+            children: [
+              SettingsSwitchRow(
+                key: const ValueKey('settings-terminal-glyph-texture'),
+                provider: terminalGlyphTextureNotifierProvider,
+                icon: Icons.speed_outlined,
+                title: 'Faster terminal drawing',
+                subtitle:
+                    'Copies characters from one image instead of drawing each '
+                    'line. The log above records frame times for both',
+                setEnabled: (notifier, {required enabled}) =>
+                    notifier.setEnabled(enabled: enabled),
+              ),
+            ],
+          ),
+        ],
       ],
     );
   }

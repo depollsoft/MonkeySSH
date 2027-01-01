@@ -19,6 +19,7 @@ FrameTiming _frame({required int buildMicros, required int rasterMicros}) {
     rasterStart: rasterStart,
     rasterFinish: rasterFinish,
     rasterFinishWallTime: rasterFinish,
+    frameNumber: PlatformDispatcher.instance.frameData.frameNumber,
   );
 }
 
@@ -58,6 +59,43 @@ void registerDomainServicesPerformanceDiagnosticsServiceTests() {
         expect(logger.events, hasLength(1));
         expect(logger.events.single.fields['bound'], 'raster');
         expect(logger.events.single.fields['rasterMs'], 900);
+      });
+
+      test('sums up frames that paint a terminal, by the way it draws', () {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        service.start();
+        logger.events.clear();
+        void frames(int count, {required ({int drawn, int left})? rows}) {
+          for (var i = 1; i <= count; i++) {
+            service
+              ..noteTerminalFrame(textureRows: rows)
+              ..handleTimings([_frame(buildMicros: i * 10, rasterMicros: i)]);
+          }
+        }
+
+        // Other frames do not count, nor does a sum that the switch cuts short.
+        for (var i = 0; i < 400; i++) {
+          service.handleTimings([_frame(buildMicros: 100, rasterMicros: 100)]);
+        }
+        frames(299, rows: null);
+        expect(logger.events, isEmpty);
+        // A blank screen has no rows to draw in either way.
+        frames(200, rows: (drawn: 0, left: 0));
+        frames(100, rows: (drawn: 27, left: 3));
+        frames(300, rows: null);
+
+        expect(logger.events, hasLength(2));
+        expect(logger.events.first.message, 'terminal');
+        expect(logger.events.first.fields, {
+          'glyphTexture': true,
+          'textureRowsPercent': 90,
+          'frames': 300,
+          'buildMedianUs': 760,
+          'buildP90Us': 1710,
+          'rasterMedianUs': 76,
+          'rasterP90Us': 171,
+        });
+        expect(logger.events.last.fields['glyphTexture'], isFalse);
       });
     });
   });

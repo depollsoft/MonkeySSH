@@ -10,6 +10,7 @@ import 'monkey_terminal_graphics_test_cases.dart';
 import 'port_forward_browser_screen_cases.dart';
 import 'snippets_screen_cases.dart';
 import 'system_bottom_inset_cases.dart';
+import 'terminal_glyph_texture_cases.dart';
 
 void main() {
   registerWidgetAcpRestoredDraftBannerTests();
@@ -22,4 +23,5 @@ void main() {
   registerWidgetPortForwardBrowserScreenTests();
   registerWidgetSnippetsScreenTests();
   registerWidgetSystemBottomInsetTests();
+  registerWidgetTerminalGlyphTextureTests();
 }
