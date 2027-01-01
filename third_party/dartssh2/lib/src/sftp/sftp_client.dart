@@ -529,9 +529,8 @@ class SftpClient {
     final transfer = _Transfer(id, file, bytes);
     window.add(transfer, () => _sendOrFail(request));
     try {
-      final answer = await (timeout == null
-          ? reply
-          : _replyWithin(timeout, id, reply));
+      final answer =
+          await (timeout == null ? reply : _replyWithin(timeout, id, reply));
       // A read can bring less than it asked for, or only the end of the file.
       final moved = identical(window, _uploads)
           ? bytes

@@ -119,8 +119,8 @@ class _TransferWindow {
     var before = _before;
     if (before != null && rate > before.rate * 1.25) before = _before = null;
     final quickest = _quickest;
-    var best = _quickest =
-        quickest == null || took < quickest ? took : quickest;
+    var best =
+        _quickest = quickest == null || took < quickest ? took : quickest;
     if (took - best < _late) {
       _lastQuick = now;
       _limit = min(_most, _limit + transfer.bytes);
