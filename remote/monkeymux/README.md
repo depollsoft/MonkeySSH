@@ -564,9 +564,13 @@ capability sends output in batches to a client that asks:
   the time of the last activity, and sends the latest ones when the app returns.
   `"titlesHidden":true` does the same for every window but the active one, while
   no list of windows is on screen.
-- `{"type":"acp_stream_pace", "paceMs":10000}` lets the text and tool updates
-  of the native chats on a control connection wait. Replies, permission
-  requests and all other messages go out at once, after the updates before them.
+- `{"type":"acp_stream_pace", "paceMs":10000, "promptPaceMs":120000}` lets the
+  text and tool updates of the native chats on a control connection wait.
+  Replies, permission requests and all other messages go out at once, after the
+  updates before them. `promptPaceMs` is for what an agent does while it works
+  on a prompt, whose end is one of those messages. The bridge says which
+  sessions do (`promptedSessionRefs` in its status). A line that waited a second
+  or more says so (`"heldMs"`), because the app times tools and messages.
 
 ### Agent handoff
 

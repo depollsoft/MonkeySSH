@@ -97,6 +97,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.inputSessionRef,
     this.activeSubagentCount = 0,
     this.inFlightSessionRefs,
+    this.promptedSessionRefs,
     this.writer,
     this.permissionPolicy,
   });
@@ -195,6 +196,16 @@ final class MonkeyMuxAcpBridgeMetadata {
     if (refs == null) return inFlightTurnCount > 0;
     return refs.contains(sessionRef(sessionId));
   }
+
+  /// The sessions whose agent works on a prompt, and their subagents, named
+  /// like [inFlightSessionRefs]. Null when there are none, or when the bridge
+  /// predates the list.
+  final Set<String>? promptedSessionRefs;
+
+  /// Whether the agent works on a prompt in [sessionId]. The bridge sends the
+  /// answer that ends it to every client.
+  bool worksOnPromptFor(String sessionId) =>
+      promptedSessionRefs?.contains(sessionRef(sessionId)) ?? false;
 
   /// Number of child sessions the agent last reported `running` or
   /// `requires_action` in a `subagent_update`, which keep working after the

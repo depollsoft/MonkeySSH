@@ -87,6 +87,8 @@ func acpPushSessionIDRef(id string) string {
 // initiated this running interval before its acknowledgment arrived.
 type acpActiveTurn struct {
 	boundPromptID string
+	// unprompted marks a turn that the agent began by itself.
+	unprompted bool
 }
 
 type acpObservedMessages struct {
@@ -327,9 +329,9 @@ func (p *acpBridgePushSignals) observeAsyncPromptAckLocked(id string, succeeded 
 	if p.activeTurns == nil {
 		p.activeTurns = map[string]acpActiveTurn{}
 	}
-	if _, active := p.activeTurns[sessionID]; !active {
-		p.activeTurns[sessionID] = acpActiveTurn{}
-	}
+	turn := p.activeTurns[sessionID]
+	turn.unprompted = false
+	p.activeTurns[sessionID] = turn
 }
 
 // observeStateUpdateLocked tracks ACP v2 state_update transitions for push
@@ -355,7 +357,7 @@ func (p *acpBridgePushSignals) observeStateUpdateLocked(
 		}
 		if _, active := p.activeTurns[sessionID]; !active {
 			boundID, _ := p.oldestUnsettledPromptLocked(sessionID, eventSeq, true)
-			p.activeTurns[sessionID] = acpActiveTurn{boundPromptID: boundID}
+			p.activeTurns[sessionID] = acpActiveTurn{boundPromptID: boundID, unprompted: boundID == ""}
 		}
 	case "idle":
 		if eventSeq > 0 {

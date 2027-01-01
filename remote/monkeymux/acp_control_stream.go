@@ -36,8 +36,9 @@ var (
 )
 
 type acpControlStream struct {
-	id     string
-	client *controlClient
+	id       string
+	bridgeID string
+	client   *controlClient
 
 	mu         sync.Mutex
 	cond       *sync.Cond
@@ -74,10 +75,10 @@ func (c *controlClient) openAcpControlStream(request controlMessage) {
 		c.sendError(request, errAcpControlStreamInvalid)
 		return
 	}
-	stream := &acpControlStream{id: request.Stream, client: c}
+	stream := &acpControlStream{id: request.Stream, bridgeID: request.BridgeID, client: c}
 	stream.cond = sync.NewCond(&stream.mu)
 	c.acpStreamsMu.Lock()
-	stream.pace.interval = c.acpStreamPace
+	stream.pace.interval, stream.pace.promptInterval = c.acpStreamPace, c.acpStreamPromptPace
 	switch {
 	case c.acpStreamsClosed:
 		c.acpStreamsMu.Unlock()
@@ -292,7 +293,7 @@ func (s *acpControlStream) close() bool {
 	s.input = nil
 	s.inputBytes = 0
 	s.pace.stopTimerLocked()
-	s.pace.pending = nil
+	s.pace.emptyLocked()
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	if conn != nil {

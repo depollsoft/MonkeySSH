@@ -50,6 +50,33 @@ void registerDomainModelsAcpTimelineTimesTests() {
       );
     });
 
+    test('a tool ran as long as on the host, however late the app hears', () {
+      builder
+        ..apply(
+          AcpSessionUpdate.fromJson(const {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'tool',
+            'title': 'Run tests',
+            'status': 'pending',
+          }),
+          heldFor: const Duration(seconds: 100),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson(const {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'tool',
+            'status': 'completed',
+          }),
+          heldFor: const Duration(seconds: 10),
+        )
+        ..apply(_chunk('agent_message_chunk', 'a1', 'All passed'));
+      final timeline = builder.snapshot();
+      final tool = timeline.entries.whereType<AcpToolCallEntry>().single;
+      expect(tool.startedAt, now.subtract(const Duration(seconds: 100)));
+      expect(tool.completedAt, now.subtract(const Duration(seconds: 10)));
+      expect(_message(timeline, 'a1').startedAt, now);
+    });
+
     test('replayed history gets no time', () {
       builder
         ..apply(

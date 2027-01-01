@@ -3934,12 +3934,15 @@ touch "$HOME/installed"
               ..._metadata(nextSequence: 26),
               'inFlightTurnCount': 1,
               'inFlightSessionRefs': [sessionRef],
+              'promptedSessionRefs': [sessionRef],
             },
           }),
         );
         expect((await status).inFlightTurnCount, 1);
         expect((await status).hasTurnInFlightFor('s'), isTrue);
         expect((await status).hasTurnInFlightFor('another chat'), isFalse);
+        expect((await status).worksOnPromptFor('s'), isTrue);
+        expect((await status).worksOnPromptFor('another chat'), isFalse);
         expect((await concurrentPoll).nextSequence, 26);
         expect(
           channel.writes
@@ -4913,6 +4916,35 @@ touch "$HOME/installed"
       'third',
     ]);
     expect(transport.lastDeliveredSequence, 3);
+  });
+
+  test('an update says how long MonkeyMux held it back', () async {
+    final (:transport, :channel) = await _openHistoryTransport(
+      _DecodeDiagnostics(),
+    );
+    final received = transport.incomingFrames.take(2).toList();
+    final update = _historyOutput(1, {
+      'jsonrpc': '2.0',
+      'method': 'session/update',
+      'params': {
+        'sessionId': 's',
+        'update': {'sessionUpdate': 'agent_message_chunk'},
+        '_meta': {'agent': 1},
+      },
+    });
+    channel.addText(
+      '{"heldMs":5500,${update.substring(1)}'
+      '${update.replaceFirst('"sequence":1', '"sequence":2')}',
+    );
+    final [held, live] = [
+      for (final frame in await received)
+        AcpSessionNotification.fromJson(
+          frame.message['params']! as Map<String, Object?>,
+        ),
+    ];
+    expect(held.heldFor, const Duration(milliseconds: 5500));
+    expect(held.meta['agent'], 1);
+    expect(live.heldFor, Duration.zero);
   });
 
   test('EOF during paused decoding drains the complete frame first', () async {
@@ -6573,7 +6605,10 @@ touch "$HOME/installed"
         h.mux.syncWhatIsShown();
         await pumpEventQueue();
         expect(framesOfType(h.streamFrames, 'acp_stream_pace'), [
-          containsPair('paceMs', 10000),
+          allOf(
+            containsPair('paceMs', 10000),
+            containsPair('promptPaceMs', 120000),
+          ),
         ]);
         h.streamFrames.clear();
 

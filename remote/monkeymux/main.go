@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.407"
+	monkeyMuxVersion                  = "0.1.411"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -726,6 +726,9 @@ type controlMessage struct {
 	// client_visibility (attach_pace.go), chat updates in acp_stream_pace
 	// (acp_stream_pace.go). Zero, or an older app, streams it live.
 	PaceMs int `json:"paceMs,omitempty"`
+	// PromptPaceMs, in acp_stream_pace, is the pace of what an agent does for a
+	// prompt, whose end is sent at once.
+	PromptPaceMs int `json:"promptPaceMs,omitempty"`
 	// Away, in client_visibility, tells that the whole app is off screen, and
 	// TitlesHidden that it shows no window's title but the active one's.
 	Away         bool `json:"away,omitempty"`
@@ -1554,10 +1557,11 @@ type controlClient struct {
 	closed       bool
 	deliveryOnly atomic.Bool
 
-	acpStreamsMu     sync.Mutex
-	acpStreams       map[string]*acpControlStream
-	acpStreamsClosed bool
-	acpStreamPace    time.Duration
+	acpStreamsMu        sync.Mutex
+	acpStreams          map[string]*acpControlStream
+	acpStreamsClosed    bool
+	acpStreamPace       time.Duration
+	acpStreamPromptPace time.Duration
 
 	// Updates that only refresh a window are withheld while the client's app
 	// does not show it; see attach_pace.go. Guarded by the server's mu.

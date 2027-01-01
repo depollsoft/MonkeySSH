@@ -2606,6 +2606,7 @@ class AcpTimelineBuilder {
   final _toolCallPositions = <String, int>{};
   final Map<String, AcpToolCallEntry> _toolCallDefaults;
   DateTime Function() _clock;
+  Duration _heldFor = Duration.zero;
   final bool _recordTimestamps;
   final _queuedPrompts = <String, AcpMessageEntry>{};
   int _nextOrder;
@@ -3602,6 +3603,8 @@ class AcpTimelineBuilder {
     return snapshot();
   }
 
+  DateTime _sentAt() => _clock().subtract(_heldFor);
+
   /// Applies [update], returning an immutable snapshot when the timeline
   /// changed, or `null` when [update] does not affect the timeline.
   ///
@@ -3609,13 +3612,16 @@ class AcpTimelineBuilder {
   /// false and call [snapshot] once at its publication boundary. This avoids
   /// copying the growing bounded entry list for every historical wire chunk.
   /// Set [recordTimestamps] to false during history replay so historical tool
-  /// calls do not receive synthetic live durations.
+  /// calls do not receive synthetic live durations. [heldFor] is how long the
+  /// update was on its way; see [AcpSessionNotification.heldFor].
   AcpTimeline? apply(
     AcpSessionUpdate update, {
     bool createSnapshot = true,
     String? childSessionId,
     bool? recordTimestamps,
+    Duration heldFor = Duration.zero,
   }) {
+    _heldFor = heldFor;
     if (childSessionId == null &&
         update is AcpStateUpdate &&
         update.state == AcpSessionExecutionState.idle &&
@@ -3645,7 +3651,7 @@ class AcpTimelineBuilder {
         _applyToolCall(
           update,
           child: childSessionId,
-          timestamp: (recordTimestamps ?? _recordTimestamps) ? _clock() : null,
+          timestamp: (recordTimestamps ?? _recordTimestamps) ? _sentAt() : null,
         );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
@@ -3653,7 +3659,7 @@ class AcpTimelineBuilder {
         _applyToolCallContentChunk(
           update,
           child: childSessionId,
-          timestamp: (recordTimestamps ?? _recordTimestamps) ? _clock() : null,
+          timestamp: (recordTimestamps ?? _recordTimestamps) ? _sentAt() : null,
         );
         _enforceLimits();
         return createSnapshot ? snapshot() : null;
@@ -4418,7 +4424,7 @@ class AcpTimelineBuilder {
         order: _nextOrder++,
         messageId: messageId,
         parentToolCallId: parentToolCallId,
-        startedAt: live ? _clock() : null,
+        startedAt: live ? _sentAt() : null,
         content: [block],
       ),
     );
@@ -4948,7 +4954,7 @@ class AcpTimelineBuilder {
         messageId: messageId,
         parentToolCallId: parentToolCallId,
         isWhole: update.hasContent,
-        startedAt: live ? _clock() : null,
+        startedAt: live ? _sentAt() : null,
         content: update.hasContent ? update.content : const <AcpContentBlock>[],
       ),
     );

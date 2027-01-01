@@ -14773,7 +14773,7 @@ class _SessionController {
         when !notification.isReplay &&
             !_isActivelyLoadingSession &&
             !_isRewoundChild(notification.sessionId)) {
-      _recordLiveTool(notification.sessionId, update);
+      _recordLiveTool(notification.sessionId, update, notification.heldFor);
     }
     // A turn can end while the connection is broken. The end is then replayed.
     final isLive =
@@ -15148,7 +15148,11 @@ class _SessionController {
     return value.length > 256 ? '${utf16Prefix(value, 255)}…' : value;
   }
 
-  void _recordLiveTool(String sessionId, AcpToolCallUpdate update) {
+  void _recordLiveTool(
+    String sessionId,
+    AcpToolCallUpdate update,
+    Duration heldFor,
+  ) {
     if (update.toolCallId.isEmpty) return;
     final id = acpScopedToolId(_childScope(sessionId), update.toolCallId);
     final previous = _state.liveTools[id];
@@ -15183,7 +15187,7 @@ class _SessionController {
       title: _activityTitle(update.title) ?? previous?.title ?? 'Tool call',
       status: status!,
       terminalIds: terminalIds,
-      startedAt: previous?.startedAt ?? _manager._clock(),
+      startedAt: previous?.startedAt ?? _manager._clock().subtract(heldFor),
     );
     if (previous == next) return;
     final tools = Map.of(_state.liveTools);
@@ -15612,6 +15616,7 @@ class _SessionController {
     createSnapshot: false,
     // Only live output gets a time; replayed history carries none.
     recordTimestamps: _historicalNotifications[notification] != true,
+    heldFor: notification.heldFor,
   );
 
   /// Whether [update] can only come from a load: the agent sends what the user
@@ -20968,7 +20973,10 @@ class _SessionController {
     return true;
   }
 
-  void _scheduleDetachedTurnStatusPoll(int generation) {
+  void _scheduleDetachedTurnStatusPoll(
+    int generation, {
+    bool answerPassesBy = false,
+  }) {
     if (_disposed ||
         generation != _detachedTurnMonitorGeneration ||
         !_holdsAttachment ||
@@ -20979,7 +20987,11 @@ class _SessionController {
     _detachedTurnStatusTimer?.cancel();
     _detachedTurnStatusTimer = EngagementTimer(
       interval: _detachedTurnPollInterval,
-      away: _detachedTurnPollInterval * 5,
+      // The answer that ends a prompt is followed by a check at once, so while
+      // nobody looks the poll is only there in case it gets lost.
+      away:
+          _detachedTurnPollInterval *
+          (answerPassesBy && _hintedTurnChecks < _maxHintedTurnChecks ? 40 : 5),
       onTick: () {
         // The next poll waits for this one's answer.
         _detachedTurnStatusTimer?.cancel();
@@ -21010,7 +21022,10 @@ class _SessionController {
       if (_disposed || generation != _detachedTurnMonitorGeneration) return;
       // Another chat on this bridge may be busy; that is not this one's.
       if (status.hasTurnInFlightFor(_key.acpSessionId)) {
-        _scheduleDetachedTurnStatusPoll(generation);
+        _scheduleDetachedTurnStatusPoll(
+          generation,
+          answerPassesBy: status.worksOnPromptFor(_key.acpSessionId),
+        );
         return;
       }
       if (_promptActive) {

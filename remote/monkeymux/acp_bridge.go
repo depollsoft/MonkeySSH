@@ -240,6 +240,9 @@ type acpBridgeInfo struct {
 	// chat is not kept busy by another on the same bridge. It is null when
 	// there are too many to list, and from a bridge that predates it.
 	InFlightSessionRefs []string `json:"inFlightSessionRefs"`
+	// PromptedSessionRefs names the same way the sessions that work on a prompt,
+	// and their subagents; see acp_stream_pace.go.
+	PromptedSessionRefs []string `json:"promptedSessionRefs,omitempty"`
 	// WorkingSessionRefs names in the same way the sessions whose prompt the
 	// agent or its subagents work on. It leaves out a prompt that has ended but
 	// is not answered yet, which an ACP v2 agent may do late.
@@ -5399,6 +5402,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		ActiveChildren:   b.activeSubagentCountLocked(now),
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
+		PromptedSessionRefs: b.promptedSessionRefsLocked(),
 		WorkingSessionRefs:  b.push.workingSessionRefsLocked(),
 
 		PermissionRequests: b.push.permissionRequests,

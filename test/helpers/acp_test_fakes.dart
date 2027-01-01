@@ -30,6 +30,7 @@ MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
   int inFlightTurnCount = 0,
   int nextSequence = 1,
   Set<String>? inFlightSessionRefs,
+  Set<String>? promptedSessionRefs,
   MonkeyMuxAcpLeaseHolder? writer,
 }) => MonkeyMuxAcpBridgeMetadata(
   id: bridgeId,
@@ -40,6 +41,7 @@ MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
   pendingRequestCount: pendingRequestCount,
   inFlightTurnCount: inFlightTurnCount,
   inFlightSessionRefs: inFlightSessionRefs,
+  promptedSessionRefs: promptedSessionRefs,
   lastActivity: DateTime.now(),
   startedAt: DateTime.now(),
   nextSequence: nextSequence,

@@ -17,6 +17,7 @@ import '../models/acp_json.dart';
 import '../models/acp_permission_policy.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_timeline.dart';
+import '../models/acp_updates.dart' show AcpSessionNotification;
 import '../models/acp_writer_lease.dart';
 import '../models/agent_catalog.dart';
 import '../models/command_names.dart';
@@ -5380,6 +5381,15 @@ _PreparedWireFrame _prepareWireFrame(Uint8List bytes) {
   final data = message['data'];
   if ((message['type'] == 'output' || message['type'] == 'pending') &&
       data is Map) {
+    if ((message['heldMs'], data['params']) case (
+      final int held,
+      final Map<String, Object?> params,
+    )) {
+      params['_meta'] = {
+        ...?AcpJson.object(params['_meta']),
+        AcpSessionNotification.heldMsMetaKey: held,
+      };
+    }
     final immutable = AcpJson.immutableObject(AcpJson.object(data)!);
     // The wire frame bounds the ACP payload it wraps, so its length is a
     // safe upper bound without re-encoding the payload.
@@ -5523,6 +5533,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     pendingRequestCount: pendingCount,
     inFlightTurnCount: inFlightCount,
     inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
+    promptedSessionRefs: _readSessionRefs(map['promptedSessionRefs']),
     openSessionIds: _readOpenSessionIds(map['openSessionIds']),
     recoveryPending: map['recoveryPending'] == true,
     recoveryMode: switch (map['recoveryMode']) {
