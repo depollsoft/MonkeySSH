@@ -7546,6 +7546,87 @@ void registerTerminalScreenTests({
         await tester.pump();
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+      for (final (scenario, index, switched, keepSending) in [
+        ('keeps a snippet in the new window running', 0, true, true),
+        ('keeps a snippet running after an inactive close', 1, false, true),
+        ('stops a snippet without an expected switch', 0, false, false),
+      ]) {
+        testWidgets('a late MonkeyMux close reply $scenario', (tester) async {
+          final mux = _MockMonkeyMuxService();
+          final closed = Completer<void>();
+          var windows = const [
+            TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
+            TmuxWindow(index: 1, id: '@1', name: 'logs', isActive: false),
+          ];
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          final fixture = createMuxFixture(_MockTmuxService(), mux, 'work')
+            ..stubPrefetch()
+            ..stubForegroundClient()
+            ..stubWindows(() => windows)
+            ..stubWindowEvents()
+            ..stubPaneContext()
+            ..stubThemeRefresh();
+          when(
+            () => mux.killWindow(
+              session,
+              'work',
+              index,
+              windowId: '@$index',
+              extraFlags: any(named: 'extraFlags'),
+            ),
+          ).thenAnswer((_) => closed.future);
+          await SnippetRepository(db).insert(
+            SnippetsCompanion.insert(
+              name: 'Slow keys',
+              command: '{key:ctrl+c}{delay:5000}{key:shift+tab}',
+            ),
+          );
+          await fixture.pump(tester);
+          await _settle(tester);
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+          await tester.tap(findTooltip(RegExp('^Close window “')).at(index));
+          await _settle(tester);
+          await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
+          await tester.pump();
+          verify(
+            () => mux.killWindow(
+              session,
+              'work',
+              index,
+              windowId: '@$index',
+              extraFlags: any(named: 'extraFlags'),
+            ),
+          ).called(1);
+
+          // If the active window closed, the server normally selects its
+          // replacement before the old process exits. Without that event the
+          // destination is uncertain and the reply must still stop the keys.
+          if (switched) {
+            windows = const [
+              TmuxWindow(index: 0, id: '@1', name: 'logs', isActive: true),
+            ];
+            fixture.windowEvents.add(TmuxWindowListEvent(windows));
+          }
+          await _settle(tester);
+          shellWrites.clear();
+          await runSnippetFromSheet(tester, 'Slow keys');
+          expect(shellOutput(), '\x03');
+          closed.complete();
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 6));
+          await tester.pump();
+          expect(shellOutput().contains('\x1b[Z'), keepSending);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }
+
       testWidgets('a snippet key sequence stops while a window is closed', (
         tester,
       ) async {

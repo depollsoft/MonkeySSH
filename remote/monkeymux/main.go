@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.407"
+	monkeyMuxVersion                  = "0.1.415"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -10042,6 +10042,7 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 	var windowOps chan controlMessage
 	var pendingWindowOps atomic.Int32
 	var worker sync.WaitGroup
+	var closing pendingTerminalClose
 	defer func() {
 		// Release subscriptions and cancel commands immediately, even if a
 		// pending launch is blocked. A half-closed peer can still read replies.
@@ -10051,6 +10052,7 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 			close(windowOps)
 			worker.Wait()
 		}
+		closing.wait()
 		client.closeOutput()
 	}()
 
@@ -10059,12 +10061,22 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 	for scanner.Scan() {
 		var request controlMessage
 		if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+			closing.wait()
 			client.send(controlResponse{
 				Type:   "error",
 				Status: "error",
 				Error:  err.Error(),
 			})
 			continue
+		}
+		// Only a selection by stable ID on this attachment can pass a
+		// pending close. All other commands still wait for cleanup and reply.
+		if closing.done != nil {
+			_, byID := parseWindowIDNumber(request.WindowID)
+			if request.Type != "select_window" || !byID || request.ID == "" ||
+				request.Orchestrator || request.ClientID != closing.clientID {
+				closing.wait()
+			}
 		}
 		// Starting a PTY may wait on the filesystem or on activation.
 		// Serialize launches and subsequent window edits on this connection
@@ -10093,11 +10105,29 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 				continue
 			}
 		}
-		s.handleControlRequest(client, request)
+		s.handleControlWithClose(client, request, &closing)
+	}
+}
+
+// Only the control reader uses this slot. Queued launches and their edits
+// keep running in order on their existing worker.
+type pendingTerminalClose struct {
+	clientID string
+	done     <-chan struct{}
+}
+
+func (c *pendingTerminalClose) wait() {
+	if c.done != nil {
+		<-c.done
+		c.done = nil
 	}
 }
 
 func (s *muxServer) handleControlRequest(client *controlClient, request controlMessage) {
+	s.handleControlWithClose(client, request, nil)
+}
+
+func (s *muxServer) handleControlWithClose(client *controlClient, request controlMessage, closing *pendingTerminalClose) {
 	if request.Orchestrator {
 		if err := s.orchestratorAccess(); err != nil {
 			client.sendError(request, err)
@@ -10425,12 +10455,29 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if terminal {
 			s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		}
-		shouldShutdown, err := s.closeWindowWithHandoff(id, request.KeepRecovery)
+		var wait func()
+		var allowSelect *func()
+		if closing != nil && terminal && request.Type == "close_window" &&
+			request.ClientID != "" && request.ID != "" && !request.Orchestrator && !request.KeepRecovery {
+			allowSelect = &wait
+		}
+		shouldShutdown, err := s.closeWindowAndHangup(id, request.KeepRecovery, nil, allowSelect)
 		if err != nil {
 			client.sendError(request, err)
 			return
 		}
-		client.send(controlResponse{ID: request.ID, Type: "window_closed", Status: "ok"})
+		reply := controlResponse{ID: request.ID, Type: "window_closed", Status: "ok"}
+		if wait != nil {
+			done := make(chan struct{})
+			closing.clientID, closing.done = request.ClientID, done
+			go func() {
+				defer close(done)
+				wait()
+				client.send(reply)
+			}()
+			return
+		}
+		client.send(reply)
 		if shouldShutdown {
 			go s.closeIfIdle()
 		}
@@ -12124,6 +12171,10 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 }
 
 func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *taskExpiry) (bool, error) {
+	return s.closeWindowAndHangup(windowID, handoff, expiry, nil)
+}
+
+func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *taskExpiry, allowSelect *func()) (bool, error) {
 	var replay []byte
 	var imageFollowUp []byte
 	var activeChanged bool
@@ -12357,7 +12408,14 @@ func (s *muxServer) closeWindowIfCurrent(windowID string, handoff bool, expiry *
 		_ = window.closePty(windowPty)
 	}
 	if foregroundGroups != nil {
-		killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
+		wait := func() {
+			killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
+		}
+		if allowSelect != nil && !shouldShutdown && nativeAcpBridgeID == "" {
+			*allowSelect = wait
+		} else {
+			wait()
+		}
 	}
 	startBackgroundBridgeWait()
 	return shouldShutdown, nil

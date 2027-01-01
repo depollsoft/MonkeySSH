@@ -14857,6 +14857,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       await _handleMuxSessionEnded(session, sessionName);
     }
 
+    String? activeWindowId() =>
+        activeTmuxWindow(_currentTmuxWindowsSnapshot ?? const [])?.id;
+    final activeBeforeClose =
+        _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+            windowId != null &&
+            isValidTmuxWindowId(windowId)
+        ? activeWindowId()
+        : null;
+    final activeWindowEventsBeforeClose = _monkeyMuxActiveWindowChangeEvents;
     try {
       try {
         await _activeTerminalConnectionBackend(session)
@@ -14889,6 +14898,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       releaseSessionEnd();
     }
     final isMonkeyMux = _activeMuxBackend == RemoteMuxBackend.monkeyMux;
+    if (isMonkeyMux) {
+      // The event already prepared the new terminal. An inactive close needs
+      // no reset either if the same window is still active. Resetting on the
+      // late reply can stop a snippet started while the old process exited.
+      final handled =
+          _monkeyMuxActiveWindowChangeEvents != activeWindowEventsBeforeClose;
+      final stayedActive =
+          activeBeforeClose != null &&
+          activeBeforeClose != windowId &&
+          activeWindowId() == activeBeforeClose;
+      if (handled || stayedActive) return;
+    }
     _prepareTerminalForMuxWindowChange(clearTerminalProgress: !isMonkeyMux);
     if (isMonkeyMux) {
       _refreshTerminalAfterMonkeyMuxWindowChange(session);
