@@ -911,6 +911,56 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
         expect(asked, isEmpty);
       });
 
+      for (final restartBeforeOpening in [false, true]) {
+        test(
+          'recovers a picture after detaching during the '
+          '${restartBeforeOpening ? 'last piece and restarting' : 'first piece'}',
+          () async {
+            sendsPicture();
+            final paused = Completer<void>();
+            final release = Completer<void>();
+            host.pictures = (request) async {
+              final reply = await answer(request);
+              final wanted = request['picture']! as Map<String, Object?>;
+              final offset = wanted['offset']! as int;
+              final end = offset + (wanted['limit']! as int);
+              if (!paused.isCompleted &&
+                  (restartBeforeOpening ? end == data.length : offset == 0)) {
+                paused.complete();
+                await release.future;
+              }
+              return reply;
+            };
+            await open();
+            show();
+            await paused.future;
+            await manager.detachSession(key);
+            release.complete();
+
+            if (restartBeforeOpening) {
+              // A late answer can reach memory after the copy was saved.
+              await until(() => image().data.isNotEmpty);
+              await restart();
+              await manager.loadSavedChats(1);
+              expect(showSaved()?.key, key);
+              expect(conversation(), ['agent: There it is']);
+              if (image().data.isEmpty) show();
+            }
+            host.pictures = answer;
+            await open();
+            await until(() => image().data.isNotEmpty);
+            expect(image().data, data);
+            expect(conversation(), ['agent: There it is']);
+
+            // The next saved copy includes the recovered bytes.
+            await restart();
+            await manager.loadSavedChats(1);
+            expect(showSaved()?.key, key);
+            expect(image().data, data);
+          },
+        );
+      }
+
       test('nothing is asked for in a chat that is not on screen', () async {
         sendsPicture();
         host.pictures = answer;
