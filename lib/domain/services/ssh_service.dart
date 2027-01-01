@@ -8339,10 +8339,17 @@ class SshSession {
   }
 
   Future<void> _cancelRemoteForwardBestEffort(
-    SSHRemoteForward remoteForward,
-  ) async {
+    SSHRemoteForward remoteForward, {
+    bool closingTransport = false,
+  }) async {
     try {
-      await remoteForward.cancelBounded(timeout: remoteForwardCancelTimeout);
+      if (closingTransport) {
+        // Stop accepting connections and send the cancel. The SSH transport
+        // closes next, so the server drops the listener even without a reply.
+        remoteForward.close();
+      } else {
+        await remoteForward.cancelBounded(timeout: remoteForwardCancelTimeout);
+      }
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
         'ssh.forward',
@@ -8495,7 +8502,12 @@ class SshSession {
             await server.close();
           },
         if (!remoteForwardCancelled && tunnel.remoteForward != null)
-          () => _cancelRemoteForwardBestEffort(tunnel.remoteForward!),
+          () => _cancelRemoteForwardBestEffort(
+            tunnel.remoteForward!,
+            // Another project can keep this transport and reuse the port.
+            closingTransport:
+                _isClosing && (_projectTransport?.owners ?? 1) == 1,
+          ),
         () async {
           await Future.wait(tunnel.connections);
         },
