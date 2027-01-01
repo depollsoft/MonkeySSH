@@ -196,6 +196,36 @@ func rawFrames(frames []json.RawMessage) [][]byte {
 	return raw
 }
 
+func TestAcpHistoryPageBudgetsPictureMarks(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	// A single message cannot be split across pages. Its images together
+	// exceed the wire budget, but their marks easily fit.
+	const count = 14
+	picture := func(i int) string { return strings.Repeat(string(rune('A'+i)), 900*1024) }
+	for i := range count {
+		publishTranscriptTest(t, bridge, historyTestUpdate("root", "user_message_chunk",
+			fmt.Sprintf(`"messageId":"pictures","content":{"type":"image","mimeType":"image/png","data":%q}`, picture(i))))
+	}
+	attach := attachHistoryTest(t, bridge, acpLatePicturesCapability)
+	epoch := attach.request(acpHistoryRequest{Op: "index", SessionID: "root"}).Epoch
+	page := attach.request(acpHistoryRequest{Op: "page", SessionID: "root", Epoch: epoch})
+	data := bytes.Join(rawFrames(page.Frames), nil)
+	marks := latePictureTestMarks(t, data)
+	if len(marks) != count || bytes.Contains(data, []byte(acpHistoryLeftOutNote)) || len(data) > acpHistoryPageMaxBytes {
+		t.Fatalf("page of %d bytes has %d of %d marks", len(data), len(marks), count)
+	}
+	for i, mark := range marks {
+		if mark.Hash != acpPictureHash(picture(i)) {
+			t.Fatalf("wrong mark for picture %d", i)
+		}
+	}
+	for _, i := range []int{0, count - 1} {
+		if got := latePictureTestLoad(t, attach, marks[i], acpLatePicturePieceBytes); got != picture(i) {
+			t.Errorf("could not restore picture %d, got %d bytes", i, len(got))
+		}
+	}
+}
+
 func TestAcpPictureSentTwiceComesOnce(t *testing.T) {
 	picture, other := latePictureTestImage(t, 1, 130, 90), latePictureTestImage(t, 2, 130, 90)
 	data := historyTestUpdate("root", "tool_call_update", fmt.Sprintf(

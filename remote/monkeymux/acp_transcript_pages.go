@@ -768,7 +768,20 @@ func (b *acpBridge) historyPage(request acpHistoryRequest, latePictures bool) ac
 	left := acpHistoryPageMaxBytes
 	fits := make([]bool, len(frames))
 	for index := len(frames) - 1; index >= 0; index-- {
-		if size := len(frames[index].data) + frames[index].spilled.length; size <= left {
+		frame := &frames[index]
+		data := frame.data
+		size := len(data) + frame.spilled.length
+		if latePictures {
+			// Count the marks the view receives. A single message can hold
+			// more pictures than fit inline, and cannot span two pages.
+			if frame.spilled.file != nil {
+				data, _ = frame.spilled.read()
+			}
+			data = acpWithPicturesLate(data, frame.sequence, false)
+			size = len(data)
+		}
+		if size <= left {
+			frame.data = data
 			fits[index], left = true, left-size
 		}
 	}
@@ -776,7 +789,9 @@ func (b *acpBridge) historyPage(request acpHistoryRequest, latePictures bool) ac
 	noted := map[string]bool{}
 	standIns := 0
 	for index, frame := range frames {
-		if frame.spilled.file != nil {
+		// Keep only a page of file data in memory. For an oversized frame
+		// read it again here to make the stand-in in chronological order.
+		if frame.spilled.file != nil && (!latePictures || !fits[index]) {
 			frame.data, _ = frame.spilled.read()
 		}
 		if !fits[index] {
@@ -791,8 +806,6 @@ func (b *acpBridge) historyPage(request acpHistoryRequest, latePictures bool) ac
 			if standIns += len(frame.data); standIns > acpHistoryStandInsMaxBytes {
 				continue
 			}
-		} else if latePictures {
-			frame.data = acpWithPicturesLate(frame.data, frame.sequence, false)
 		}
 		if frame.data != nil {
 			reply.Frames = append(reply.Frames, frame.data)
