@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cross_file/cross_file.dart';
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -101,9 +102,9 @@ void registerPresentationScreensSftpBrowserLogicTests() {
     test('scrolls upward when the highlighted file is above the viewport', () {
       expect(
         resolveSftpHighlightedFileScrollOffset(
-          highlightedIndex: 2,
+          rowTop: 128,
+          rowHeight: 64,
           currentOffset: 300,
-          itemExtentEstimate: 64,
           viewportExtent: 240,
           maxScrollExtent: 2000,
         ),
@@ -116,9 +117,9 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       () {
         expect(
           resolveSftpHighlightedFileScrollOffset(
-            highlightedIndex: 12,
+            rowTop: 768,
+            rowHeight: 64,
             currentOffset: 120,
-            itemExtentEstimate: 64,
             viewportExtent: 240,
             maxScrollExtent: 2000,
           ),
@@ -132,9 +133,9 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       () {
         expect(
           resolveSftpHighlightedFileScrollOffset(
-            highlightedIndex: 4,
+            rowTop: 256,
+            rowHeight: 64,
             currentOffset: 180,
-            itemExtentEstimate: 64,
             viewportExtent: 240,
             maxScrollExtent: 2000,
           ),
@@ -142,6 +143,40 @@ void registerPresentationScreensSftpBrowserLogicTests() {
         );
       },
     );
+
+    test('shows the start of a highlighted file taller than the viewport', () {
+      expect(
+        resolveSftpHighlightedFileScrollOffset(
+          rowTop: 1200,
+          rowHeight: 120,
+          currentOffset: 0,
+          viewportExtent: 80,
+          maxScrollExtent: 2000,
+        ),
+        1184,
+      );
+    });
+
+    test('measures file names by every character beyond ASCII', () {
+      String? tallest(List<String> names, {int limit = 250}) =>
+          tallestSftpName([
+            for (final name in names)
+              SftpName(filename: name, longname: '', attr: SftpFileAttrs()),
+          ], limit: limit);
+
+      expect(tallest([]), 'Ag-');
+      expect(tallest(['plain.txt', 'a b_c']), 'Ag-');
+      // ∂ and ∀ are neighbors in Unicode, but few fonts have both.
+      expect(tallest(['∂-été.txt', 'plain', '∀-été']), 'Ag-∂-é-∀-');
+      // What is shown as one character needs one font.
+      expect(
+        tallest(['e\u0301', '\u2764\ufe0f.jpg', '1\ufe0f\u20e3']),
+        'Ag-e\u0301-\u2764\ufe0f-1\ufe0f\u20e3-',
+      );
+      expect(tallest(['äöü'], limit: 3), 'Ag-ä-ö-ü-');
+      expect(tallest(['äö', 'üß'], limit: 3), isNull);
+      expect(tallest(['one\u2028two']), isNull);
+    });
 
     test('detects previewable image file names including svg', () {
       expect(isPreviewableImageFileName('screenshot.png'), isTrue);

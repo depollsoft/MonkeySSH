@@ -50,6 +50,7 @@ import '../widgets/host_projects.dart';
 import '../widgets/image_viewer_screen.dart';
 import '../widgets/incoming_share.dart';
 import '../widgets/markdown_document_view.dart';
+import '../widgets/measured_row_list.dart';
 import '../widgets/syntax_highlight_controller.dart';
 import '../widgets/syntax_highlight_language.dart';
 import '../widgets/syntax_highlight_theme.dart';
@@ -71,7 +72,6 @@ part 'sftp_screen_batch_actions.dart';
 part 'sftp_screen_markdown.dart';
 
 const _requestedPathLookupTimeout = Duration(seconds: 5);
-const _sftpFileRowExtentEstimate = 64.0;
 const _sftpScrollAnimationDuration = Duration(milliseconds: 220);
 const _videoPreviewCacheDirectoryName = 'monkeyssh-sftp-video-preview';
 // Update the download dialog at most this often / this many bytes so streaming
@@ -359,12 +359,21 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   int? _connectionId;
   final ScrollController _breadcrumbScrollController = ScrollController();
   final ScrollController _fileListScrollController = ScrollController();
+  final _fileListKey = GlobalKey<MeasuredRowListState>();
   String _currentPath = '/';
   int _directoryRequest = 0;
   int _entryTap = 0;
   final _folderRevision = ValueNotifier<int>(0);
   ({String path, Route<Object?> route})? _folderPreview;
   List<SftpName> _files = [];
+
+  /// Names as tall as any folder's and any file's in [_files], null where that
+  /// isn't known.
+  ({String? folder, String? file}) _tallestNames = (folder: null, file: null);
+
+  /// Counts the times the user scrolled the list, which ends a search for the
+  /// highlighted file.
+  int _userScrolls = 0;
   bool _isLoading = true;
 
   /// A refresh of the directory on screen is in flight; its rows stay up.
@@ -919,6 +928,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         // according to `_viewSettings`, avoiding a redundant O(N log N) pass.
         _files = items
           ..removeWhere((e) => e.filename == '.' || e.filename == '..');
+        _tallestNames = (
+          folder: tallestSftpName(_files.where((e) => e.attr.isDirectory)),
+          file: tallestSftpName(_files.where((e) => !e.attr.isDirectory)),
+        );
         if (nextHistory != null) {
           _pathHistory
             ..clear()
@@ -1626,9 +1639,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     unawaited(_openFallbackDirectory(preferredPath: _currentPath));
   }
 
-  void _queueScrollHighlightedFileIntoView() {
+  void _queueScrollHighlightedFileIntoView({int steps = 30}) {
+    final userScrolls = _userScrolls;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
+          userScrolls != _userScrolls ||
           _highlightedDirectoryPath != _currentPath ||
           _highlightedFileName == null ||
           !_fileListScrollController.hasClients) {
@@ -1641,16 +1656,31 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (highlightedIndex < 0) {
         return;
       }
+      final row = _fileListKey.currentState?.placeOf(highlightedIndex);
+      if (row == null) {
+        return;
+      }
 
       final position = _fileListScrollController.position;
       final targetOffset = resolveSftpHighlightedFileScrollOffset(
-        highlightedIndex: highlightedIndex,
-        currentOffset: _fileListScrollController.offset,
-        itemExtentEstimate: _sftpFileRowExtentEstimate,
-        viewportExtent: position.viewportDimension,
+        rowTop: row.top,
+        rowHeight: row.height,
+        currentOffset: position.pixels,
+        // The Add button and the system's own bar cover the end of the list.
+        viewportExtent: position.viewportDimension - _fileListBottomPadding,
         maxScrollExtent: position.maxScrollExtent,
       );
-      if ((targetOffset - _fileListScrollController.offset).abs() < 0.5) {
+      if (!row.exact) {
+        // Go where the row should be and look again from there. Each step
+        // leaves fewer rows to guess at.
+        if (steps > 0) {
+          position.jumpTo(targetOffset);
+          _queueScrollHighlightedFileIntoView(steps: steps - 1);
+          WidgetsBinding.instance.ensureVisualUpdate();
+        }
+        return;
+      }
+      if ((targetOffset - position.pixels).abs() < 0.5) {
         return;
       }
 
@@ -2261,22 +2291,32 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     final showHiddenFooter = !_viewSettings.showHidden && hiddenCount > 0;
     final highlightQuery = _filterQuery.trim();
+    // Folders always come first.
+    final folderCount = visibleFiles
+        .takeWhile((file) => file.attr.isDirectory)
+        .length;
     return RefreshIndicator(
       onRefresh: () async {
         _clearHighlightedFile();
         await _loadDirectory(_currentPath, showRefreshProgress: false);
       },
-      child: ListView.builder(
+      child: MeasuredRowList(
+        key: _fileListKey,
         controller: _fileListScrollController,
-        // The last row's actions must clear the Add button, including in
-        // landscape and with edge-to-edge system navigation.
-        padding: EdgeInsets.only(
-          bottom:
-              MediaQuery.paddingOf(context).bottom +
-              (_canAddToFolder && !_useToolbarAdd ? 88 : 8),
-        ),
+        onUserScroll: () => _userScrolls++,
+        bottomPadding: _fileListBottomPadding,
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        itemCount: visibleFiles.length + (showHiddenFooter ? 1 : 0),
+        runs: [
+          (count: folderCount, prototype: _prototypeRow(isDirectory: true)),
+          (
+            count: visibleFiles.length - folderCount,
+            // The reasons a picker gives take one line or two.
+            prototype: _activeSelectionConstraints?.mayDisableFiles ?? false
+                ? null
+                : _prototypeRow(isDirectory: false),
+          ),
+          (count: showHiddenFooter ? 1 : 0, prototype: null),
+        ],
         itemBuilder: (context, index) {
           if (showHiddenFooter && index == visibleFiles.length) {
             return _HiddenItemsFooter(
@@ -2335,6 +2375,34 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           );
         },
       ),
+    );
+  }
+
+  /// The last row's actions must clear the Add button, including in landscape
+  /// and with edge-to-edge system navigation.
+  double get _fileListBottomPadding =>
+      MediaQuery.paddingOf(context).bottom +
+      (_canAddToFolder && !_useToolbarAdd ? 88 : 8);
+
+  /// A row as tall as the tallest of its kind in this folder. Rows only differ
+  /// by the fonts of their names.
+  Widget? _prototypeRow({required bool isDirectory}) {
+    final name = isDirectory ? _tallestNames.folder : _tallestNames.file;
+    if (name == null) return null;
+    return _FileListTile(
+      file: SftpName(
+        filename: name,
+        longname: '',
+        attr: SftpFileAttrs(
+          mode: SftpFileMode.value(isDirectory ? 1 << 14 : 1 << 15),
+        ),
+      ),
+      showWholeName: true,
+      onTap: () {},
+      onShowOptions: _selectionActive ? null : () {},
+      trailingIcon: _selectionActive && !isDirectory
+          ? Icons.radio_button_unchecked
+          : null,
     );
   }
 
@@ -4576,6 +4644,7 @@ class _FileListTile extends StatelessWidget {
     required this.file,
     required this.onTap,
     this.highlightQuery = '',
+    this.showWholeName = false,
     this.onLongPress,
     this.onShowOptions,
     this.isHighlighted = false,
@@ -4588,6 +4657,9 @@ class _FileListTile extends StatelessWidget {
 
   final SftpName file;
   final String highlightQuery;
+
+  /// Whether a name too long for the row runs on instead of being cut off.
+  final bool showWholeName;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final VoidCallback? onShowOptions;
@@ -4686,7 +4758,8 @@ class _FileListTile extends StatelessWidget {
         ? Text(
             file.filename,
             maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+            softWrap: !showWholeName,
+            overflow: showWholeName ? TextOverflow.clip : TextOverflow.ellipsis,
             style: filenameStyle,
           )
         : Text.rich(

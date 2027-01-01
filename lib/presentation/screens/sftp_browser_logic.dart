@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -131,25 +132,58 @@ List<String> popSftpPathHistory(List<String> history) {
   return List<String>.from(history)..removeLast();
 }
 
+/// A name as tall as the tallest of [files], or null when they have more than
+/// [limit] different characters beyond ASCII to look at.
+///
+/// Characters that the app's font lacks come from fonts with taller lines. A
+/// character is given a font together with its neighbors, so each one stands
+/// between two hyphens, where it gets its own.
+String? tallestSftpName(Iterable<SftpName> files, {int limit = 250}) {
+  final characters = <String>{};
+  for (final file in files) {
+    final name = file.filename;
+    if (_isAscii(name)) continue;
+    for (final character in name.characters) {
+      if (_isAscii(character) || !characters.add(character)) continue;
+      // After a line break the rest would not count.
+      if (characters.length > limit || _lineBreak.hasMatch(character)) {
+        return null;
+      }
+    }
+  }
+  return ['Ag', ...characters, ''].join('-');
+}
+
+bool _isAscii(String text) {
+  for (var i = 0; i < text.length; i++) {
+    if (text.codeUnitAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+final _lineBreak = RegExp('[\u0085\u2028\u2029]');
+
 /// Resolves the list offset needed to reveal a highlighted file row.
 double resolveSftpHighlightedFileScrollOffset({
-  required int highlightedIndex,
+  required double rowTop,
+  required double rowHeight,
   required double currentOffset,
-  required double itemExtentEstimate,
   required double viewportExtent,
   required double maxScrollExtent,
   double padding = _sftpHighlightedFileScrollPadding,
 }) {
-  final itemTop = highlightedIndex * itemExtentEstimate;
-  final itemBottom = itemTop + itemExtentEstimate;
+  final rowBottom = rowTop + rowHeight;
   final viewportTop = currentOffset;
   final viewportBottom = currentOffset + viewportExtent;
 
-  if (itemTop - padding < viewportTop) {
-    return (itemTop - padding).clamp(0.0, maxScrollExtent);
+  if (rowTop - padding < viewportTop) {
+    return (rowTop - padding).clamp(0.0, maxScrollExtent);
   }
-  if (itemBottom + padding > viewportBottom) {
-    return (itemBottom + padding - viewportExtent).clamp(0.0, maxScrollExtent);
+  if (rowBottom + padding > viewportBottom) {
+    // Where there is no room for the whole row, its start matters most.
+    return math
+        .min(rowTop - padding, rowBottom + padding - viewportExtent)
+        .clamp(0.0, maxScrollExtent);
   }
   return currentOffset.clamp(0.0, maxScrollExtent);
 }
@@ -739,6 +773,11 @@ class RemoteFilePickerConstraints {
   /// Return null to allow selection, or a short explanation to keep the file
   /// visible but disabled.
   final RemoteFileSelectionAvailability? selectionAvailability;
+
+  /// Whether some files may be listed with a reason they can't be selected.
+  bool get mayDisableFiles =>
+      selectionAvailability != null ||
+      (allowMultiple && maxSelectionCount != null);
 }
 
 /// Toggles a remote file selection while preserving selection order.
