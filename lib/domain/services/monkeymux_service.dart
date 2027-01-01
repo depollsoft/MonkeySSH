@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:math' show min;
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
@@ -5135,6 +5135,9 @@ class _MonkeyMuxWindowChangeObserver {
   // out. Keep only request IDs until the replies arrive or the channel ends.
   final _unansweredWindowOps = <String>{};
   final _acpStreams = <String, _MonkeyMuxAcpControlStream>{};
+  late final _acpInput = _AcpInputPacer(
+    (frame) => _controlSession!.write(utf8.encode('${jsonEncode(frame)}\n')),
+  );
   var _pacesAcpStreams = false;
   ({SSHSession connection, Duration pace})? _acpStreamPace;
   var _nextAcpStreamId = 0;
@@ -5591,6 +5594,12 @@ class _MonkeyMuxWindowChangeObserver {
     _lastLineAt = DateTime.now();
     final response = _MonkeyMuxControlResponse.tryParse(line);
     if (response == null) return;
+    try {
+      if (_acpInput.arrived(response.id)) return;
+    } on Object catch (error, stackTrace) {
+      _handleError(error, stackTrace);
+      return;
+    }
     if (response.type == 'command_chunk') {
       final pendingCommand = _pendingCommands[response.id];
       if (pendingCommand != null) {
@@ -5778,6 +5787,7 @@ class _MonkeyMuxWindowChangeObserver {
 
   Future<void> _cleanup() async {
     _unansweredWindowOps.clear();
+    _acpInput.reset();
     confirmStatusWindows(null);
     _endAcpStreams();
     _connectionStatus = null;
@@ -5850,7 +5860,9 @@ class _MonkeyMuxWindowChangeObserver {
   Duration _nextReconnectDelay() {
     final away =
         UserEngagementMonitor.instance.level.value == UserEngagement.away;
-    return Duration(milliseconds: 250 << min(_reconnectAttempts, away ? 6 : 4));
+    return Duration(
+      milliseconds: 250 << math.min(_reconnectAttempts, away ? 6 : 4),
+    );
   }
 
   Future<void> dispose() => _disposeFuture ??= _dispose();
