@@ -10052,9 +10052,9 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 			close(windowOps)
 			worker.Wait()
 		}
+		closing.wait()
 		client.closeOutput()
 	}()
-	defer closing.wait()
 
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 0, 64*1024), controlMaxFrameBytes)

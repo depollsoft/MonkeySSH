@@ -85,6 +85,11 @@ func checkHangupIgnoringWindow(t *testing.T, individual bool) {
 
 func TestSwitchWhileClosedTerminalCleansUp(t *testing.T) {
 	t.Parallel()
+	t.Run("half-close", func(t *testing.T) { checkSwitchDuringClose(t, false) })
+	t.Run("ping", func(t *testing.T) { checkSwitchDuringClose(t, true) })
+}
+
+func checkSwitchDuringClose(t *testing.T, ping bool) {
 	s := newMuxServer("closing-terminal")
 	t.Cleanup(s.close)
 	dir := t.TempDir()
@@ -117,16 +122,20 @@ while :; do sleep 0.01; done`},
 	registerTestAttachClient(t, s, &recordingConn{}, "phone", 80, 24)
 	server, phone := net.Pipe()
 	defer phone.Close()
-	// EOF immediately after the requests simulates a half-closed peer:
-	// the phone can still read the replies. Only the select may pass the close.
+	// Without a ping the server sees EOF immediately after the selection.
+	// With a ping, the ping must wait behind the close.
 	var commands bytes.Buffer
 	enc, dec := json.NewEncoder(&commands), json.NewDecoder(phone)
 	for _, message := range []controlMessage{
 		{ID: "close", Type: "close_window", ClientID: "phone", WindowID: child.id},
 		{ID: "switch", Type: "select_window", ClientID: "phone", WindowID: target.id},
-		{ID: "ping", Type: "ping"},
 	} {
 		if err := enc.Encode(message); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ping {
+		if err := enc.Encode(controlMessage{ID: "ping", Type: "ping"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -138,6 +147,15 @@ while :; do sleep 0.01; done`},
 	if got := readControlResponseByID(t, dec, phone, "switch", 3*time.Second); got.Type != "window_selected" {
 		t.Fatalf("select: %+v", got)
 	}
+	if !ping {
+		// The reader must unsubscribe on EOF even while the child is still
+		// waiting. The half-closed peer can still read the close reply.
+		waitUntil(t, 2*time.Second, time.Millisecond, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return len(s.controls) == 0
+		}, func() { t.Fatal("control client still subscribed after EOF") })
+	}
 	if err := os.WriteFile(filepath.Join(dir, "selected"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -147,8 +165,10 @@ while :; do sleep 0.01; done`},
 	if _, err := os.Stat(filepath.Join(dir, "finished")); err != nil {
 		t.Fatal("close reply arrived before the child finished cleanup")
 	}
-	if got := readControlResponseByID(t, dec, phone, "ping", 3*time.Second); got.Type != "pong" {
-		t.Fatalf("ping: %+v", got)
+	if ping {
+		if got := readControlResponseByID(t, dec, phone, "ping", 3*time.Second); got.Type != "pong" {
+			t.Fatalf("ping: %+v", got)
+		}
 	}
 	<-done
 	s.close()
