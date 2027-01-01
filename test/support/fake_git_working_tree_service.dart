@@ -47,6 +47,13 @@ class FakeGitWorkingTreeService extends GitWorkingTreeService {
     throw StateError('unexpected snapshot $next');
   }
 
+  /// The files in [snapshots] already carry their counts.
+  @override
+  Future<Map<String, GitLineCounts>> loadTrackedCounts(
+    GitWorkingTreeSnapshot snapshot,
+    List<GitChangedFile> files,
+  ) async => const {};
+
   @override
   Future<Map<String, GitLineCounts>> loadUntrackedCounts(
     String repositoryRoot,

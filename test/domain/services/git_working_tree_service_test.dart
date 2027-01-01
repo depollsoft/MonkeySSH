@@ -91,11 +91,17 @@ class _FakeSshClient extends Fake implements SSHClient {}
 class _RecordingSshSession extends Fake implements SshSession {
   _RecordingSshSession(this.reply);
 
-  /// Builds stdout for a script.
-  final String Function(String script) reply;
+  /// Builds stdout for a script, or null for a command that never ends.
+  final String? Function(String script) reply;
   final commandLines = <String>[];
   final scripts = <String>[];
   final priorities = <SshExecPriority>[];
+
+  /// When set, queued jobs start only once it completes.
+  Completer<void>? gate;
+
+  /// When set, channels open only once it completes.
+  Completer<void>? opening;
 
   @override
   SSHClient get client => _FakeSshClient();
@@ -106,12 +112,20 @@ class _RecordingSshSession extends Fake implements SshSession {
     SshExecPriority priority = SshExecPriority.normal,
   }) {
     priorities.add(priority);
-    return operation();
+    final gate = this.gate;
+    return gate == null
+        ? runQueuedSshExec(
+            identityHashCode(this),
+            operation,
+            priority: priority,
+          )
+        : gate.future.then((_) => operation());
   }
 
   @override
   Future<SSHSession> execute(String command, {SSHPtyConfig? pty}) async {
     commandLines.add(command);
+    await opening?.future;
     final exec = MockSessionWithChannel();
     // Closed by the code under test once the script is written.
     // ignore: close_sinks
@@ -124,7 +138,9 @@ class _RecordingSshSession extends Fake implements SshSession {
       onDone: () {
         final script = utf8.decode(received.takeBytes());
         scripts.add(script);
-        stdout.add(Uint8List.fromList(utf8.encode(reply(script))));
+        final output = reply(script);
+        if (output == null) return;
+        stdout.add(Uint8List.fromList(utf8.encode(output)));
         unawaited(stdout.close());
         done.complete();
       },
@@ -137,6 +153,20 @@ class _RecordingSshSession extends Fake implements SshSession {
     when(exec.channel.destroy).thenReturn(null);
     return exec;
   }
+}
+
+/// Answers the status and counts scripts for one changed file.
+String _trackedChangeReply(String script) {
+  final marker = RegExp(
+    r"^m='([^']+)'$",
+    multiLine: true,
+  ).firstMatch(script)!.group(1)!;
+  return script.contains('--porcelain')
+      ? '$marker:root\n/srv/x\n$marker:status\n'
+            '1 .M N... 100644 100644 100644 a a model.bin\u0000'
+            '\n$marker:status-exit:0\n'
+      : '\n$marker:unstaged\n7\t2\tmodel.bin\u0000\n$marker:unstaged-end\n'
+            '\n$marker:staged\n\n$marker:staged-end\n';
 }
 
 Future<void> _git(Directory repo, List<String> args) async {
@@ -336,8 +366,7 @@ void main() {
 
     test('reports a failing git status with its exit code', () {
       final snapshot = parseGitWorkingTreeOutput(
-        '$_marker:root\n/r\n$_marker:unstaged\n\n$_marker:staged\n\n'
-        '$_marker:status\n\n$_marker:status-exit:128\n',
+        '$_marker:root\n/r\n$_marker:status\n\n$_marker:status-exit:128\n',
         marker: _marker,
         outputTruncated: false,
         refreshedAt: at,
@@ -357,36 +386,10 @@ void main() {
       expect(snapshot.exitCode, 69);
     });
 
-    test('drops a cut-off numstat path instead of misattributing it', () {
-      const oid = '0000000000000000000000000000000000000000';
-      final snapshot = parseGitWorkingTreeOutput(
-        [
-          '$_marker:root\n/r\n',
-          '$_marker:status\n',
-          '1 .M N... 100644 100644 100644 $oid $oid src/a\u0000',
-          '1 .M N... 100644 100644 100644 $oid $oid src/ab\u0000',
-          '\n$_marker:status-exit:0\n',
-          // The cap cut `src/ab` short, leaving a name that matches `src/a`.
-          '$_marker:unstaged\n1\t1\tsrc/a\u00009\t9\tsrc/a',
-        ].join(),
-        marker: _marker,
-        outputTruncated: true,
-        refreshedAt: at,
-      );
-      expect(snapshot.state, GitWorkingTreeState.ready);
-      expect(snapshot.truncated, isTrue);
-      final counts = {
-        for (final file in snapshot.files) file.path: file.counts,
-      };
-      expect(counts['src/a'], const GitLineCounts(added: 1, removed: 1));
-      expect(counts['src/ab'], isNull);
-    });
-
     test('is truncated when the status section never finished', () {
       final snapshot = parseGitWorkingTreeOutput(
         [
-          '$_marker:root\n/r\n$_marker:unstaged\n1\t0\ta\u0000\n',
-          '$_marker:staged\n\n$_marker:status\n# branch.head main\u0000',
+          '$_marker:root\n/r\n$_marker:status\n# branch.head main\u0000',
           '1 .M N... 100644 100644 100644 x y a\u0000? b',
         ].join(),
         marker: _marker,
@@ -396,10 +399,64 @@ void main() {
       expect(snapshot.state, GitWorkingTreeState.ready);
       expect(snapshot.truncated, isTrue);
       expect(snapshot.repositoryRoot, '/r');
-      expect(
-        snapshot.files.single.counts,
-        const GitLineCounts(added: 1, removed: 0),
+      expect(snapshot.files.single.path, 'a');
+    });
+  });
+
+  group('parseGitTrackedCounts', () {
+    const conflicted = GitChangedFile(
+      path: 'a',
+      group: GitChangeGroup.conflicted,
+      kind: GitChangeKind.conflicted,
+    );
+    const staged = GitChangedFile(
+      path: 'a',
+      group: GitChangeGroup.staged,
+      kind: GitChangeKind.modified,
+    );
+    const branch = GitChangedFile(
+      path: 'b',
+      group: GitChangeGroup.branch,
+      kind: GitChangeKind.modified,
+    );
+
+    test('counts only the diffs that the listed files need', () {
+      List<String> compared(List<GitChangedFile> files) => [
+        for (final diff in gitDiffsToCount(files, baseCommit: 'abc'))
+          diff.compare,
+      ];
+      expect(compared([staged]), ['--cached']);
+      expect(compared([conflicted, staged]), ['', '--cached']);
+      expect(compared([conflicted, branch, _untracked('u')]), ['', "'abc' --"]);
+      expect(compared([_untracked('u')]), isEmpty);
+    });
+
+    test('gives each group the counts of its own diff', () {
+      final counts = parseGitTrackedCounts(
+        '\n$_marker:unstaged\n1\t2\ta\u0000\n$_marker:unstaged-end\n'
+        '\n$_marker:staged\n3\t4\ta\u0000\n$_marker:staged-end\n',
+        marker: _marker,
+        diffs: gitDiffsToCount([conflicted, staged]),
       );
+      const unstaged = {'a': GitLineCounts(added: 1, removed: 2)};
+      expect(counts, {
+        GitChangeGroup.unstaged: unstaged,
+        GitChangeGroup.conflicted: unstaged,
+        GitChangeGroup.staged: const {'a': GitLineCounts(added: 3, removed: 4)},
+      });
+    });
+
+    test('drops a cut-off path instead of misattributing it', () {
+      final counts = parseGitTrackedCounts(
+        // The cap cut `src/ab` short, leaving a name that matches `src/a`.
+        '\n$_marker:unstaged\n1\t1\tsrc/a\u00009\t9\tsrc/a',
+        marker: _marker,
+        diffs: gitDiffsToCount([conflicted, staged]),
+      );
+      expect(counts[GitChangeGroup.unstaged], const {
+        'src/a': GitLineCounts(added: 1, removed: 1),
+      });
+      expect(counts[GitChangeGroup.staged], isEmpty);
     });
   });
 
@@ -588,6 +645,41 @@ void main() {
         throwsA(isA<TimeoutException>()),
       );
       verify(() => exec.channel.destroy()).called(1);
+      verifyNever(() => exec.kill(SSHSignal.TERM));
+    });
+
+    test('ends the command on the host when stopped', () async {
+      final stop = Completer<void>();
+      final result = collectCappedSshExecOutput(
+        exec,
+        maxBytes: 64,
+        timeout: const Duration(seconds: 5),
+        stop: stop.future,
+      );
+      await pumpEventQueue();
+      verifyNever(() => exec.channel.destroy());
+      stop.complete();
+      await expectLater(result, throwsA(isA<SshExecStoppedException>()));
+      verifyInOrder([
+        () => exec.kill(SSHSignal.TERM),
+        () => exec.channel.destroy(),
+      ]);
+    });
+
+    test('ends a command that can be stopped when it times out', () async {
+      await expectLater(
+        collectCappedSshExecOutput(
+          exec,
+          maxBytes: 5,
+          timeout: const Duration(milliseconds: 10),
+          stop: Completer<void>().future,
+        ),
+        throwsA(isA<TimeoutException>()),
+      );
+      verifyInOrder([
+        () => exec.kill(SSHSignal.TERM),
+        () => exec.channel.destroy(),
+      ]);
     });
   });
 
@@ -638,6 +730,119 @@ void main() {
       }
     });
 
+    test('reads the list without counts, then those at low priority', () async {
+      final session = _RecordingSshSession(_trackedChangeReply);
+      final service = GitWorkingTreeService.ssh(session);
+
+      final list = await service.loadStatus('/srv/x');
+      expect(list.files.single.counts, isNull);
+      expect(session.scripts.single, isNot(contains('--numstat')));
+
+      final counts = await service.loadTrackedCounts(list, list.files);
+      expect(counts, {
+        list.files.single.id: const GitLineCounts(added: 7, removed: 2),
+      });
+      expect(session.priorities, [SshExecPriority.normal, SshExecPriority.low]);
+    });
+
+    test('keeps the last list for as long as the connection', () async {
+      final session = _RecordingSshSession(_trackedChangeReply);
+      final service = GitWorkingTreeService.ssh(session);
+      expect(service.recentStatus('/srv/x'), isNull);
+      final list = await service.loadStatus('/srv/x');
+      await service.loadStatus('/srv/y', baseRef: 'release');
+
+      final reopened = GitWorkingTreeService.ssh(session);
+      expect(reopened.recentStatus('/srv/x'), same(list));
+      // A sheet opens on the base branch the host detects, never on this one.
+      expect(reopened.recentStatus('/srv/y'), isNull);
+      final reconnected = GitWorkingTreeService.ssh(
+        _RecordingSshSession(_trackedChangeReply),
+      );
+      expect(reconnected.recentStatus('/srv/x'), isNull);
+    });
+
+    test('shares a status read that is still under way', () async {
+      final session = _RecordingSshSession(_trackedChangeReply)
+        ..gate = Completer<void>();
+      final first = GitWorkingTreeService.ssh(session).loadStatus('/srv/x');
+      final second = GitWorkingTreeService.ssh(session).loadStatus('/srv/x');
+      final others = [
+        GitWorkingTreeService.ssh(session).loadStatus('/srv/y'),
+        GitWorkingTreeService.ssh(session)
+            .loadStatus('/srv/x', baseRef: 'release'),
+      ];
+      session.gate!.complete();
+      expect(await second, same(await first));
+      await Future.wait(others);
+      expect(session.scripts, hasLength(3));
+
+      await GitWorkingTreeService.ssh(session).loadStatus('/srv/x');
+      expect(session.scripts, hasLength(4));
+    });
+
+    test('a stopped count never starts, and the next one does', () async {
+      final session = _RecordingSshSession(_trackedChangeReply);
+      final service = GitWorkingTreeService.ssh(session);
+      final list = await service.loadStatus('/srv/x');
+
+      session.gate = Completer<void>();
+      final stopped = service.loadTrackedCounts(list, list.files);
+      service.stopCounts();
+      final next = service.loadTrackedCounts(list, list.files);
+      session.gate!.complete();
+      await expectLater(stopped, throwsA(isA<SshExecStoppedException>()));
+      expect(await next, isNotEmpty);
+      expect(session.scripts, hasLength(2));
+    });
+
+    test('a count stopped halfway makes room for the next at once', () async {
+      var answers = false;
+      final session = _RecordingSshSession(
+        (script) => answers || script.contains('--porcelain')
+            ? _trackedChangeReply(script)
+            : null,
+      );
+      final service = GitWorkingTreeService.ssh(session);
+      final list = await service.loadStatus('/srv/x');
+
+      final stopped = expectLater(
+        service.loadTrackedCounts(list, list.files),
+        throwsA(isA<SshExecStoppedException>()),
+      );
+      await pumpEventQueue();
+      expect(session.scripts, hasLength(2));
+      service.stopCounts();
+      answers = true;
+      // The host never closes the first channel, and one command at a time
+      // runs at low priority.
+      final next = service.loadTrackedCounts(list, list.files);
+      expect(await next.timeout(const Duration(seconds: 2)), isNotEmpty);
+      await stopped;
+    });
+
+    test('a count stopped while its channel opens is never sent', () async {
+      final session = _RecordingSshSession(_trackedChangeReply);
+      final service = GitWorkingTreeService.ssh(session);
+      final list = await service.loadStatus('/srv/x');
+
+      final opening = session.opening = Completer<void>();
+      final stopped = expectLater(
+        service.loadTrackedCounts(list, list.files),
+        throwsA(isA<SshExecStoppedException>()),
+      );
+      await pumpEventQueue();
+      expect(session.commandLines, hasLength(2));
+      service.stopCounts();
+      session.opening = null;
+      final next = service.loadTrackedCounts(list, list.files);
+      expect(await next.timeout(const Duration(seconds: 2)), isNotEmpty);
+      await stopped;
+      opening.complete();
+      await pumpEventQueue();
+      expect(session.scripts, hasLength(2));
+    });
+
     test('reads untracked line counts at low priority', () async {
       final session = _RecordingSshSession((script) {
         final marker = RegExp(
@@ -661,6 +866,76 @@ void main() {
         SshExecPriority.low,
       ]);
       expect(counts, {'-': const GitLineCounts(added: 2, removed: 0)});
+    });
+  });
+
+  group('the lists a connection keeps', () {
+    late Map<String, String> status;
+    late GitWorkingTreeService service;
+
+    /// Status output for [files] changed files in a repository at `/r`.
+    String changes(int files) => [
+      '$_marker:root\n/r\n$_marker:status\n',
+      for (var i = 0; i < files; i++)
+        '1 .M N... 100644 100644 100644 a a f$i\u0000',
+      '\n$_marker:status-exit:0\n',
+    ].join();
+
+    setUp(() {
+      status = {};
+      service = GitWorkingTreeService((
+        script, {
+        required maxBytes,
+        required timeout,
+      }) async {
+        final directory = status.keys.firstWhere(
+          (path) => script.contains('cd ${gitShellPathArgument(path)} '),
+        );
+        return GitCommandOutput(stdout: status[directory]!, truncated: false);
+      }, markerFactory: () => _marker);
+    });
+
+    test('are those of the last directories read', () async {
+      final directories = [
+        for (var i = 0; i <= kGitKeptStatusLimit; i++) '/d$i',
+      ];
+      for (final directory in directories) {
+        status[directory] = changes(1);
+      }
+      for (final directory in directories.take(kGitKeptStatusLimit)) {
+        await service.loadStatus(directory);
+      }
+      // Reading the first again makes the second the oldest.
+      await service.loadStatus(directories.first);
+      await service.loadStatus(directories.last);
+      expect(
+        [
+          for (final directory in directories)
+            if (service.recentStatus(directory) == null) directory,
+        ],
+        ['/d1'],
+      );
+    });
+
+    test('hold a limited number of files', () async {
+      for (final directory in ['/a', '/b', '/c']) {
+        status[directory] = changes(kGitKeptStatusMaxFiles ~/ 3 + 1);
+        await service.loadStatus(directory);
+      }
+      expect(service.recentStatus('/a'), isNull);
+      expect(service.recentStatus('/b'), isNotNull);
+      expect(service.recentStatus('/c'), isNotNull);
+    });
+
+    test('go once the directory has no changes to list', () async {
+      for (final empty in [changes(0), '$_marker:not-repo\n']) {
+        status['/a'] = changes(1);
+        await service.loadStatus('/a');
+        expect(service.recentStatus('/a'), isNotNull);
+        status['/a'] = empty;
+        await service.loadStatus('/a');
+        expect(service.recentStatus('/a'), isNull);
+      }
     });
   });
 
@@ -706,6 +981,12 @@ void main() {
       expect(snapshot.state, GitWorkingTreeState.ready);
       expect(snapshot.branch, 'main');
       expect(snapshot.files, isNotEmpty);
+      // The list has its counts already; asking for them fails nothing.
+      await service.loadTrackedCounts(snapshot, snapshot.files);
+      expect([
+        for (final file in snapshot.files)
+          if (file.group != GitChangeGroup.untracked) file.counts,
+      ], allOf(isNotEmpty, everyElement(isNotNull)));
       for (final file in snapshot.files) {
         final diff = await service.loadDiff(snapshot.repositoryRoot!, file);
         expect(diff.failed, isFalse, reason: file.path);
@@ -814,24 +1095,25 @@ void main() {
         _file(snapshot, GitChangeGroup.staged, 'renamed.txt').originalPath,
         'sp ace.txt',
       );
+      final tracked = await service.loadTrackedCounts(snapshot, snapshot.files);
       expect(
-        _file(snapshot, GitChangeGroup.staged, 'renamed.txt').counts,
+        tracked[_file(snapshot, GitChangeGroup.staged, 'renamed.txt').id],
         const GitLineCounts(added: 0, removed: 0),
       );
       expect(
-        _file(snapshot, GitChangeGroup.staged, 'st.txt').counts,
+        tracked[_file(snapshot, GitChangeGroup.staged, 'st.txt').id],
         const GitLineCounts(added: 1, removed: 0),
       );
       expect(
-        _file(snapshot, GitChangeGroup.unstaged, 'st.txt').counts,
+        tracked[_file(snapshot, GitChangeGroup.unstaged, 'st.txt').id],
         const GitLineCounts(added: 1, removed: 0),
       );
       expect(
-        _file(snapshot, GitChangeGroup.unstaged, 'f1.txt').counts,
+        tracked[_file(snapshot, GitChangeGroup.unstaged, 'f1.txt').id],
         const GitLineCounts(added: 2, removed: 1),
       );
       expect(
-        _file(snapshot, GitChangeGroup.unstaged, 'gone.txt').counts,
+        tracked[_file(snapshot, GitChangeGroup.unstaged, 'gone.txt').id],
         const GitLineCounts(added: 0, removed: 1),
       );
 
@@ -859,6 +1141,7 @@ void main() {
       final beforeModified = index.lastModifiedSync();
 
       final snapshot = await service.loadStatus(repo.path);
+      await service.loadTrackedCounts(snapshot, snapshot.files);
       for (final file in snapshot.files) {
         await service.loadDiff(snapshot.repositoryRoot!, file);
       }
@@ -1100,6 +1383,7 @@ void main() {
       await _git(repo, ['config', 'core.fsmonitor', hook.path]);
 
       final snapshot = await service.loadStatus(repo.path);
+      await service.loadTrackedCounts(snapshot, snapshot.files);
       await service.loadDiff(
         snapshot.repositoryRoot!,
         _file(snapshot, GitChangeGroup.unstaged, 'f1.txt'),
@@ -1116,8 +1400,6 @@ void main() {
     test('keeps the file list when line counts overflow the cap', () async {
       final big = Directory('${temp.path}/big')..createSync();
       await _git(big, ['init', '-q']);
-      // Long names and both staged and unstaged edits make numstat larger
-      // than status, so a cap between them drops only counts.
       final names = [for (var i = 0; i < 60; i++) '${'n' * 180}_$i.txt'];
       for (final name in names) {
         _write(big, name, 'a\n');
@@ -1133,23 +1415,40 @@ void main() {
       }
 
       final runner = _localRunner(home: temp.path);
+      Future<GitWorkingTreeSnapshot> list() => GitWorkingTreeService(
+        runner,
+        markerFactory: () => _marker,
+      ).loadStatus(big.path);
       final full = await runner(
-        buildGitWorkingTreeStatusScript(big.path, marker: _marker),
+        buildGitTrackedCountsScript(
+          big.path,
+          marker: _marker,
+          diffs: gitDiffsToCount((await list()).files),
+        ),
         maxBytes: kGitStatusMaxBytes,
         timeout: const Duration(seconds: 20),
       );
       expect(full.truncated, isFalse);
       final capped = GitWorkingTreeService(
-        _capped(runner, full.stdout.length ~/ 2),
+        runner,
+        backgroundRun: _capped(runner, full.stdout.length * 3 ~/ 4),
         markerFactory: () => _marker,
       );
 
       final snapshot = await capped.loadStatus(big.path);
+      final counts = await capped.loadTrackedCounts(snapshot, snapshot.files);
 
-      expect(snapshot.state, GitWorkingTreeState.ready);
-      expect(snapshot.truncated, isTrue);
+      expect(snapshot.truncated, isFalse);
       expect(snapshot.files, hasLength(names.length * 2));
-      expect(snapshot.files.where((file) => file.counts == null), isNotEmpty);
+      for (final file in snapshot.filesIn(GitChangeGroup.unstaged)) {
+        expect(counts[file.id], const GitLineCounts(added: 1, removed: 0));
+      }
+      final staged = [
+        for (final file in snapshot.filesIn(GitChangeGroup.staged))
+          counts[file.id],
+      ];
+      expect(staged.nonNulls, isNotEmpty);
+      expect(staged, contains(isNull));
     });
 
     test('recognises an untrusted repository in any locale', () async {
@@ -1296,7 +1595,27 @@ void main() {
       final keepBranch = snapshot.baseFiles.singleWhere(
         (f) => f.path == 'keep.txt',
       );
-      expect(keepBranch.counts, const GitLineCounts(added: 2, removed: 1));
+      final branchCounts = await service.loadTrackedCounts(
+        snapshot,
+        snapshot.baseFiles,
+      );
+      expect(
+        {for (final f in snapshot.baseFiles) f.path: branchCounts[f.id]},
+        {
+          'added.txt': const GitLineCounts(added: 1, removed: 0),
+          'drop.txt': const GitLineCounts(added: 0, removed: 1),
+          'keep.txt': const GitLineCounts(added: 2, removed: 1),
+          'moved.txt': const GitLineCounts(added: 0, removed: 0),
+          'scratch.txt': null,
+        },
+      );
+      final uncommittedCounts = await service.loadTrackedCounts(
+        snapshot,
+        snapshot.files,
+      );
+      expect(uncommittedCounts, {
+        snapshot.files.first.id: const GitLineCounts(added: 1, removed: 0),
+      });
       final movedBranch = snapshot.baseFiles.singleWhere(
         (f) => f.path == 'moved.txt',
       );
@@ -1609,9 +1928,6 @@ void main() {
         '$marker:base-refs\norigin/main',
         '$marker:base-raw\n',
         '$marker:base-raw-exit:128',
-        '$marker:unstaged\n1\t0\ta.dart\u0000',
-        '$marker:staged\n',
-        '$marker:end',
       ].join('\n');
       final failed = parseGitWorkingTreeOutput(
         failedOut,
@@ -1635,10 +1951,6 @@ void main() {
         '$marker:base-refs\norigin/main',
         '$marker:base-raw\n',
         '$marker:base-raw-exit:0',
-        '$marker:unstaged\n',
-        '$marker:staged\n',
-        '$marker:base-numstat\n',
-        '$marker:end',
       ].join('\n');
       final capped = parseGitWorkingTreeOutput(
         cappedUntrackedOut,
