@@ -549,6 +549,9 @@ class MonkeyMuxServerStatus {
   /// for native chats.
   bool get supportsOutputPace => capabilities.contains('output-pace-v1');
 
+  /// Whether a selection can release its replay before the terminal is visible.
+  bool get supportsSelectReplay => capabilities.contains('select-replay-v1');
+
   /// Whether chat views and push attendance are independent of the terminal.
   bool get supportsChatViews => capabilities.contains('view-acp-window');
 
@@ -1843,6 +1846,8 @@ class MonkeyMuxService
       _renderAppReviewDemoWindow(session, window);
       return;
     }
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final server = _states[key]?.serverStatus;
     await _runControlCommand(session, sessionName, {
       'type': 'select_window',
       'clientId': session.monkeyMuxClientId,
@@ -1851,6 +1856,13 @@ class MonkeyMuxService
       else
         'windowIndex': windowIndex,
       if (suppressReplay) 'suppressReplay': true,
+      if (!suppressReplay &&
+          session.terminalViewHidden &&
+          session.terminalParsingPaused &&
+          UserEngagementMonitor.instance.level.value ==
+              UserEngagement.interacting &&
+          (server?.supportsSelectReplay ?? false))
+        'replayNow': true,
       if (clientImageSignatures != null && clientImageSignatures.isNotEmpty)
         'haveImageSignatures': {
           for (final entry in clientImageSignatures.entries)

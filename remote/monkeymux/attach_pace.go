@@ -240,6 +240,33 @@ func (s *muxServer) setClientPaceLocked(id string, interval time.Duration, owner
 	}
 }
 
+// releaseSelectedReplay releases just the batch already queued for the
+// selecting phone. Its terminal is paused behind chat until the selection
+// succeeds. Waiting for the phone to tell us it is visible adds a round trip.
+// Leave any later output paced, even if the phone never comes to the front.
+func (s *muxServer) releaseSelectedReplay(owner *controlClient, clientID, windowID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hidden := s.hiddenClientIDs[clientID]
+	if owner == nil || s.activeID != windowID || s.clientPaces[clientID].owner != owner ||
+		hidden.owner != owner || !hidden.paused {
+		return
+	}
+	c := s.attachClientByIDLocked(clientID)
+	if c == nil {
+		return
+	}
+	c.queueMu.Lock()
+	c.pace.releasing = len(c.queue)
+	// While the writer is blocked, a later write could otherwise coalesce
+	// with the last one in this batch and escape pacing.
+	if n := len(c.queue); n != 0 {
+		c.queue[n-1].replayEnd = true
+	}
+	c.queueMu.Unlock()
+	c.wakePacedWriter()
+}
+
 // setClientRefreshesLocked says which updates that only refresh a window the
 // client's app shows: none while it is away, and with titlesHidden only those
 // of the active window. Callers hold s.mu.
