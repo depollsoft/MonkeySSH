@@ -258,6 +258,11 @@ func (s *muxServer) releaseSelectedReplay(owner *controlClient, clientID, window
 	}
 	c.queueMu.Lock()
 	c.pace.releasing = len(c.queue)
+	// While the writer is blocked, a later write could otherwise coalesce
+	// with the last one in this batch and escape pacing.
+	if n := len(c.queue); n != 0 {
+		c.queue[n-1].replayEnd = true
+	}
 	c.queueMu.Unlock()
 	c.wakePacedWriter()
 }

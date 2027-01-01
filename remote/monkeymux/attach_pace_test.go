@@ -159,6 +159,36 @@ func TestSelectReleasesOnlyTheRequestedReplay(t *testing.T) {
 	stillWaiting(phone)
 }
 
+func TestSelectReplayBoundaryWhileWriterIsBlocked(t *testing.T) {
+	s := newMuxServer("blocked")
+	s.activeID = "@1"
+	conn := &stalledWriteConn{release: make(chan struct{})}
+	defer close(conn.release)
+	phone := registerTestAttachClient(t, s, conn, "phone", 80, 24)
+	phone.enqueue([]byte("first"), false)
+	waitForAttachOutput(t, &conn.recordingConn, "first")
+
+	control := &controlClient{}
+	s.mu.Lock()
+	s.setClientPaceLocked(phone.id, time.Minute, control)
+	s.hiddenClientIDs = map[string]hiddenClientState{phone.id: {owner: control, paused: true}}
+	s.mu.Unlock()
+
+	phone.enqueue([]byte("re"), false)
+	phone.enqueue([]byte("play"), false)
+	s.releaseSelectedReplay(control, phone.id, "@1")
+	phone.enqueue([]byte("lat"), false)
+	phone.enqueue([]byte("er"), false)
+
+	// Output still coalesces on either side of the release, never across it.
+	phone.queueMu.Lock()
+	defer phone.queueMu.Unlock()
+	if phone.pace.releasing != 1 || len(phone.queue) != 2 ||
+		string(phone.queue[0].data) != "replay" || string(phone.queue[1].data) != "later" {
+		t.Fatalf("releasing %d writes from %+v", phone.pace.releasing, phone.queue)
+	}
+}
+
 func TestSharedTickAfter(t *testing.T) {
 	minute := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for since, want := range map[int]int{0: 12, 5: 12, 6: 24, 11: 24, 12: 24, 55: 72} {

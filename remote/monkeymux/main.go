@@ -1589,6 +1589,7 @@ type attachWrite struct {
 	responseWindowID string
 	responseCount    int
 	gate             *attachWriteGate
+	replayEnd        bool
 }
 
 type attachWriteGate struct {
@@ -8100,7 +8101,7 @@ func (c *attachClient) enqueueWrite(
 	queueWasEmpty := len(c.queue) == 0
 	if attachWritesCanCoalesce(write) && len(c.queue) > 0 {
 		last := &c.queue[len(c.queue)-1]
-		if attachWritesCanCoalesce(*last) &&
+		if !last.replayEnd && attachWritesCanCoalesce(*last) &&
 			len(last.data)+len(write.data) <= attachWriteChunkBytes {
 			last.data = append(last.data, write.data...)
 			last.reservedBytes += write.reservedBytes
