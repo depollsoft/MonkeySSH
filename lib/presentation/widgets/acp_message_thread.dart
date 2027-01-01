@@ -319,6 +319,7 @@ final class AcpThreadHistory {
     this.hasEarlier = false,
     this.hasLater = false,
     this.waitsForConnection = false,
+    this.onAskAgain,
     this.opened,
   });
 
@@ -336,6 +337,9 @@ final class AcpThreadHistory {
 
   /// Whether what is missing can only be loaded once the chat is connected.
   final bool waitsForConnection;
+
+  /// Asks for what is missing again. Null while that happens by itself.
+  final VoidCallback? onAskAgain;
 
   /// The prompt that [onOpenPrompt] brought last. The thread goes there when
   /// the serial changes.
@@ -1852,12 +1856,19 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// What stands below the last entry.
   Widget? get _footer =>
       !widget.shrinkWrap && (widget.history?.hasLater ?? false)
-      ? _LoadingMessagesRow(
-          widget.history!.waitsForConnection
-              ? 'Later messages load once connected'
-              : 'Loading later messages',
-        )
+      ? _missingMessagesRow(widget.history!, 'later')
       : widget.footer;
+
+  Widget _missingMessagesRow(AcpThreadHistory history, String which) {
+    if (history.waitsForConnection) {
+      final start = which[0].toUpperCase() + which.substring(1);
+      return _LoadingMessagesRow('$start messages load once connected');
+    }
+    if (history.onAskAgain case final onAskAgain?) {
+      return _LoadMessagesButton('Load $which messages', onAskAgain);
+    }
+    return _LoadingMessagesRow('Loading $which messages');
+  }
 
   bool get _hasEarlierChildren =>
       _earlierChildren.isNotEmpty || _earlierNextEntryIndex > 0;
@@ -3818,11 +3829,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final startRow = earlierMessages != null
         ? _EarlierMessagesRow(earlierMessages)
         : history != null && history.hasEarlier
-        ? _LoadingMessagesRow(
-            history.waitsForConnection
-                ? 'Earlier messages load once connected'
-                : 'Loading earlier messages',
-          )
+        ? _missingMessagesRow(history, 'earlier')
         : null;
     final hasFooterRow =
         _footer != null &&
@@ -4374,13 +4381,10 @@ class _EarlierMessagesRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (!earlier.loading) {
-      return Center(
-        child: TextButton.icon(
-          key: const ValueKey('acp-load-earlier-messages'),
-          onPressed: earlier.onLoad,
-          icon: const Icon(Icons.history, size: 18),
-          label: const Text('Load earlier messages'),
-        ),
+      return _LoadMessagesButton(
+        'Load earlier messages',
+        earlier.onLoad,
+        key: const ValueKey('acp-load-earlier-messages'),
       );
     }
     return Semantics(
@@ -4393,6 +4397,22 @@ class _EarlierMessagesRow extends StatelessWidget {
       ),
     );
   }
+}
+
+class _LoadMessagesButton extends StatelessWidget {
+  const _LoadMessagesButton(this.label, this.onLoad, {super.key});
+
+  final String label;
+  final VoidCallback? onLoad;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: TextButton.icon(
+      onPressed: onLoad,
+      icon: const Icon(Icons.history, size: 18),
+      label: Text(label),
+    ),
+  );
 }
 
 /// Says at an end of a thread that the conversation goes on there.

@@ -394,6 +394,7 @@ Host _buildHost({
   agentHandoff: false,
   agentOrchestrator: false,
   connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 Snippet _buildSnippet({

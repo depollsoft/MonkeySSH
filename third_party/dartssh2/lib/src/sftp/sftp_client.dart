@@ -115,6 +115,11 @@ class SftpClient {
   static bool isClientClosed(SftpClient client) =>
       _liveStates[client]?.isTerminated ?? false;
 
+  /// How long the server has sent nothing to [client], without the time in
+  /// which there was nothing to answer. Null for mock/fake implementations.
+  static Duration? silenceOf(SftpClient client) =>
+      isRealClient(client) ? client._silence.elapsed : null;
+
   final SSHChannel _channel;
 
   final SSHPrintHandler? printDebug;
@@ -175,6 +180,12 @@ class SftpClient {
   late final _downloads = _TransferWindow(_clock, 8 * 1024 * 1024);
 
   Future<void>? _closeFuture;
+
+  final _silence = clock.stopwatch()..start();
+
+  /// Whether the server had answered everything that anyone still waited for
+  /// when it last sent something.
+  var _idle = true;
 
   /// The handshake information received from the server.
   Future<SftpHandsake> get handshake => _handshake.future;
@@ -468,6 +479,8 @@ class SftpClient {
       _channel.destroy();
       throw error;
     }
+    if (_idle) _silence.reset();
+    _idle = false;
     printTrace?.call('-> $_channel: $packet');
     final writer = SSHMessageWriter();
     writer.writeUint32(data.length);
@@ -773,6 +786,7 @@ class SftpClient {
 
   void _handleData(SSHChannelData data) {
     if (_terminalState.isTerminated) return;
+    _silence.reset();
     try {
       _buffer.add(data.bytes);
       _handlePackets();
@@ -799,6 +813,7 @@ class SftpClient {
       final packet = _buffer.consume(lengthHeader + length);
       final payload = Uint8List.sublistView(packet, lengthHeader);
       _handlePacket(payload);
+      _idle = _replyWaiters.isEmpty;
     }
   }
 

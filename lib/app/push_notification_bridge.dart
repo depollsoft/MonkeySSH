@@ -190,9 +190,16 @@ bool pushClosedStateMatchesLocalNotification(
 
 @immutable
 class _PushTap {
-  const _PushTap(this.target, {this.sourcePage});
+  const _PushTap(
+    this.target, {
+    this.sourcePage,
+    this.waiting,
+    this.activityGeneration,
+  });
 
   final PushNavigationTarget? target;
+  final WaitingNavigation? waiting;
+  final int? activityGeneration;
 
   /// Only the in-app Open button can reuse the terminal it was tapped on.
   final LocalKey? sourcePage;
@@ -200,7 +207,7 @@ class _PushTap {
 
 /// Wires Firebase push messages to navigation, reports app visibility to the
 /// push controller, and removes notifications for what the user opens
-/// without tapping them. Builds without push support get only the last.
+/// without tapping them. Local iOS Live Activities also work without push.
 class PushNotificationBridge extends ConsumerStatefulWidget {
   /// Creates the bridge around [child].
   const PushNotificationBridge({required this.child, super.key});
@@ -216,7 +223,8 @@ class PushNotificationBridge extends ConsumerStatefulWidget {
 class _LiveActivityTapObserver with WidgetsBindingObserver {
   _LiveActivityTapObserver(this._openLiveActivity);
 
-  final Future<void> Function(String) _openLiveActivity;
+  final Future<void> Function(String? digest, {required bool waiting})
+  _openLiveActivity;
 
   // Registered before the general link handler. An external URL is never
   // trusted as a push payload. Only a match still in Notification Center can
@@ -227,8 +235,17 @@ class _LiveActivityTapObserver with WidgetsBindingObserver {
     if (uri.scheme != 'monkeyssh' || uri.host != 'activity') {
       return super.didPushRouteInformation(routeInformation);
     }
-    if (RegExp(r'^/[a-f0-9]{64}$').hasMatch(uri.path)) {
-      unawaited(_openLiveActivity(uri.path.substring(1)));
+    if (uri.userInfo.isNotEmpty ||
+        uri.hasPort ||
+        uri.hasQuery ||
+        uri.hasFragment) {
+      return SynchronousFuture(true);
+    }
+    if (uri.path == '/waiting') {
+      unawaited(_openLiveActivity(null, waiting: true));
+    } else if (RegExp(r'^/(waiting/)?([a-f0-9]{64})$').firstMatch(uri.path)
+        case final match?) {
+      unawaited(_openLiveActivity(match[2], waiting: match[1] != null));
     }
     return SynchronousFuture(true);
   }
@@ -237,6 +254,7 @@ class _LiveActivityTapObserver with WidgetsBindingObserver {
 class _PushNotificationBridgeState
     extends ConsumerState<PushNotificationBridge> {
   _LiveActivityTapObserver? _activityTaps;
+  int _activityTapGeneration = 0;
   AppLifecycleListener? _lifecycle;
   StreamSubscription<PushRemoteMessage>? _foregroundMessages;
   StreamSubscription<PushRemoteMessage>? _openedMessages;
@@ -285,6 +303,17 @@ class _PushNotificationBridgeState
       return mounted && auth != AuthState.unknown && auth != AuthState.locked;
     },
     open: (tap) {
+      // Unlocking can flush a queued tap during a newer activity lookup.
+      if (tap.activityGeneration != null &&
+          tap.activityGeneration != _activityTapGeneration) {
+        return;
+      }
+      if (tap.waiting case final waiting?) {
+        ref
+            .read(routerProvider)
+            .go(buildTmuxAlertHomeLocation(), extra: waiting);
+        return;
+      }
       final page = tap.sourcePage;
       final target = tap.target;
       if (page != null &&
@@ -324,15 +353,22 @@ class _PushNotificationBridgeState
         .read(monkeyMuxSessionWindowStatesProvider)
         .listen(_handleWindowState);
     WidgetsBinding.instance.addPostFrameCallback((_) => _reportVisibility());
-    if (!ref.read(pushNotificationsAvailableProvider)) return;
-    _active = true;
-    // Builds the controller, which loads settings and starts host sync.
-    ref.read(pushNotificationControllerProvider);
+    _active = ref.read(pushNotificationsAvailableProvider);
     if (defaultTargetPlatform == TargetPlatform.iOS) {
       final observer = _activityTaps = _LiveActivityTapObserver(
         _openLiveActivity,
       );
       WidgetsBinding.instance.addObserver(observer);
+    }
+    if (!_active && _activityTaps == null) return;
+    _authSubscription = ref.listenManual<AuthState>(
+      authStateProvider,
+      (_, _) => _navigation.flush(),
+    );
+    if (!_active) return;
+    // Builds the controller, which loads settings and starts host sync.
+    ref.read(pushNotificationControllerProvider);
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
       ref.listenManual(
         pushNotificationControllerProvider.select(
           (state) =>
@@ -364,10 +400,6 @@ class _PushNotificationBridgeState
       (payload) => unawaited(_handleOpenedMessage(_localPushMessage(payload))),
     );
     unawaited(_handleLaunchPush(notifications));
-    _authSubscription = ref.listenManual<AuthState>(
-      authStateProvider,
-      (_, _) => _navigation.flush(),
-    );
   }
 
   @override
@@ -377,15 +409,15 @@ class _PushNotificationBridgeState
     _focus?.close();
     _router?.routerDelegate.removeListener(_reportVisibility);
     unawaited(_windowStates?.cancel());
+    _authSubscription?.close();
+    if (_activityTaps case final observer?) {
+      WidgetsBinding.instance.removeObserver(observer);
+      if (_active) unawaited(BackgroundSshService.setLiveActivityPush(null));
+    }
     if (_active) {
-      if (_activityTaps case final observer?) {
-        WidgetsBinding.instance.removeObserver(observer);
-        unawaited(BackgroundSshService.setLiveActivityPush(null));
-      }
       unawaited(_foregroundMessages?.cancel());
       unawaited(_openedMessages?.cancel());
       unawaited(_localPushTaps?.cancel());
-      _authSubscription?.close();
     }
     super.dispose();
   }
@@ -718,24 +750,71 @@ class _PushNotificationBridgeState
         controller.shouldSuppressInForeground(target);
   }
 
-  Future<void> _openLiveActivity(String digest) async {
+  Future<void> _openLiveActivity(
+    String? digest, {
+    required bool waiting,
+  }) async {
+    final generation = ++_activityTapGeneration;
+    if (digest == null) {
+      _navigation.add(
+        _PushTap(
+          null,
+          waiting: WaitingNavigation.openSingle,
+          activityGeneration: generation,
+        ),
+      );
+      return;
+    }
+
+    // Each activity link is a new user action, independent of the duplicate
+    // FCM callbacks tracked in _openedPayloads. A cancelled tap can be retried.
+    final payload = await _deliveredActivityPayload(digest);
+    if (!mounted || generation != _activityTapGeneration) return;
+    if (payload == null && !waiting) return;
+    final target = payload == null
+        ? null
+        : await ref
+              .read(pushNotificationControllerProvider.notifier)
+              .resolve(_localPushMessage(payload));
+    if (!mounted ||
+        generation != _activityTapGeneration ||
+        target?.kind == PushEventKind.clear) {
+      return;
+    }
+    // A bridge can serve multiple forks. Without the reference, following
+    // the bridge would pick whichever conversation happened to load first.
+    final exact =
+        target != null &&
+        (target.bridgeId == null
+            ? target.hasWindow
+            : target.acpSessionRef != null);
+    _navigation.add(
+      _PushTap(
+        target,
+        waiting: waiting && !exact ? WaitingNavigation.showList : null,
+        activityGeneration: generation,
+      ),
+    );
+  }
+
+  Future<String?> _deliveredActivityPayload(String digest) async {
+    if (!_active) return null;
     final List<DeliveredNotification> delivered;
     try {
       delivered = await ref
           .read(localNotificationServiceProvider)
           .deliveredNotifications();
     } on Object {
-      return;
+      return null;
     }
-    if (!mounted) return;
     for (final notification in delivered) {
       final payload = notification.pushPayload;
       if (payload != null &&
           sha256.convert(utf8.encode(payload)).toString() == digest) {
-        await _handleOpenedMessage(_localPushMessage(payload));
-        return;
+        return payload;
       }
     }
+    return null;
   }
 
   Future<void> _handleInitialMessage(PushMessagingGateway gateway) async {

@@ -79,7 +79,8 @@ typedef ProjectOverview = ({
   /// Hosts without a saved project, in the user's order.
   List<Host> hosts,
 
-  /// Connections without a project, on hosts not in [hosts].
+  /// Connections without a project. A host row normally stands in for its
+  /// default workspace unless a search needs its individual windows.
   List<ProjectConnection> connections,
 });
 
@@ -101,6 +102,7 @@ ProjectOverview groupByProject({
   required List<Host> hosts,
   required List<ProjectConnection> connections,
   Set<String> pinned = const {},
+  bool includeDefaultWorkspaces = false,
 }) {
   final hostById = {for (final host in hosts) host.id: host};
   final savedByHost = {
@@ -180,7 +182,10 @@ ProjectOverview groupByProject({
     ],
     hosts: withoutProject,
     connections: [
-      ...loose.where((connection) => !listed.contains(connection.hostId)),
+      for (final connection in loose)
+        if (!listed.contains(connection.hostId) ||
+            includeDefaultWorkspaces && connection.project != null)
+          connection,
     ],
   );
 }
@@ -194,12 +199,22 @@ bool hostMatchesQuery(Host host, String query) => [
   ?host.tags,
 ].any((text) => text.toLowerCase().contains(query));
 
+/// The host row for a connection without a project.
+ProjectHostEntry unassignedEntry(ProjectConnection connection, Host? host) =>
+    ProjectHostEntry(
+      hostId: connection.hostId,
+      host: host,
+      project: const HostProject(name: '', directory: ''),
+      connectionIds: [connection.id],
+    );
+
 /// Narrows [overview] of [hosts] to [query]. A matching project keeps all its
-/// hosts, and a matching host or directory keeps only its own entries.
+/// hosts. Otherwise look for a host or directory before checking its windows.
 ProjectOverview filterProjects(
   ProjectOverview overview,
   String query, {
   required List<Host> hosts,
+  bool Function(ProjectHostEntry)? matchesWindow,
 }) {
   if (query.isEmpty) return overview;
   List<ProjectGroup> filter(List<ProjectGroup> groups) => [
@@ -209,23 +224,29 @@ ProjectOverview filterProjects(
       else if (group.hosts.where((entry) {
             final host = entry.host;
             return entry.project.directory.toLowerCase().contains(query) ||
-                host != null && hostMatchesQuery(host, query);
+                host != null && hostMatchesQuery(host, query) ||
+                (matchesWindow?.call(entry) ?? false);
           }).toList()
           case final hosts when hosts.isNotEmpty)
         ProjectGroup(name: group.name, hosts: hosts),
   ];
+  final hostById = {for (final host in hosts) host.id: host};
+  final listed = {for (final host in overview.hosts) host.id};
+  bool matchesConnection(ProjectConnection connection) {
+    final host = hostById[connection.hostId];
+    if (host != null && hostMatchesQuery(host, query)) {
+      return !listed.contains(host.id);
+    }
+    return connection.project != null &&
+        matchesWindow != null &&
+        matchesWindow(unassignedEntry(connection, host));
+  }
+
   return (
     pinned: filter(overview.pinned),
     open: filter(overview.open),
     saved: filter(overview.saved),
     hosts: [...overview.hosts.where((host) => hostMatchesQuery(host, query))],
-    connections: [
-      ...overview.connections.where(
-        (connection) => hosts.any(
-          (host) =>
-              host.id == connection.hostId && hostMatchesQuery(host, query),
-        ),
-      ),
-    ],
+    connections: [...overview.connections.where(matchesConnection)],
   );
 }

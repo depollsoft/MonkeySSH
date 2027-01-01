@@ -47,6 +47,349 @@ enum LinkedArtifactKind {
   };
 }
 
+/// Semantic file type inferred from a local `file` artifact's filename.
+///
+/// Drives file-type-specific glyphs in `LinkedArtifactIcon` as well as
+/// human-readable category labels in the linked-artifacts sheet and
+/// accessibility announcements.
+enum LinkedArtifactFileType {
+  /// Markdown documentation (`.md`, `.markdown`, `.mdx`, ...).
+  markdown('Markdown'),
+
+  /// Raster or vector image (`.png`, `.jpg`, `.svg`, `.webp`, ...).
+  image('Image'),
+
+  /// Video recording or clip (`.mp4`, `.mov`, `.webm`, ...).
+  video('Video'),
+
+  /// HTML page or web report (`.html`, `.htm`, `.xhtml`).
+  html('HTML'),
+
+  /// PDF document (`.pdf`).
+  pdf('PDF'),
+
+  /// Audio recording or clip (`.mp3`, `.wav`, `.flac`, `.m4a`, ...).
+  audio('Audio'),
+
+  /// Source code or build definition (`.dart`, `.go`, `.py`, `Dockerfile`, ...).
+  code('Code'),
+
+  /// Structured data or config (`.json`, `.yaml`, `.toml`, `.xml`, `.env`, ...).
+  data('Data'),
+
+  /// Tabular data or spreadsheet (`.csv`, `.tsv`, `.xlsx`, ...).
+  spreadsheet('Spreadsheet'),
+
+  /// Shell or command script (`.sh`, `.bash`, `.zsh`, `.ps1`, `.bat`, ...).
+  shell('Shell'),
+
+  /// Unified diff or patch file (`.diff`, `.patch`).
+  diff('Diff'),
+
+  /// Compressed archive or package (`.zip`, `.tar`, `.gz`, `.7z`, ...).
+  archive('Archive'),
+
+  /// Plain text, log, or prose document (`.txt`, `.log`, `.rst`, `README`, ...).
+  text('Text'),
+
+  /// Unclassified file fallback.
+  generic('File');
+
+  const LinkedArtifactFileType(this.displayLabel);
+
+  /// Human-readable file category label shown in the linked-artifacts sheet
+  /// and screen-reader announcements.
+  final String displayLabel;
+
+  /// Classifies a remote [path] (POSIX or Windows) into a
+  /// [LinkedArtifactFileType] by extracting its basename once, falling back
+  /// to [generic] when unrecognized.
+  static LinkedArtifactFileType fromPath(String path) =>
+      fromFileName(_extractArtifactFileName(path));
+
+  /// Classifies an already-extracted [fileName] basename into a
+  /// [LinkedArtifactFileType], falling back to [generic] when unrecognized.
+  ///
+  /// Does not re-parse path separators or strip meaningful basename
+  /// whitespace; pass full paths to [fromPath] instead.
+  static LinkedArtifactFileType fromFileName(String fileName) {
+    if (fileName.isEmpty) return LinkedArtifactFileType.generic;
+    final lowerName = fileName.toLowerCase();
+
+    final exactMatch = _exactFileNames[lowerName];
+    if (exactMatch != null) return exactMatch;
+
+    if (lowerName.startsWith('.env.')) return LinkedArtifactFileType.data;
+    if (lowerName.startsWith('dockerfile.') ||
+        lowerName.startsWith('containerfile.')) {
+      return LinkedArtifactFileType.code;
+    }
+
+    final dot = lowerName.lastIndexOf('.');
+    if (dot <= 0 || dot == lowerName.length - 1) {
+      return LinkedArtifactFileType.generic;
+    }
+    final ext = lowerName.substring(dot);
+    return _extensionFileTypes[ext] ?? LinkedArtifactFileType.generic;
+  }
+
+  static const _exactFileNames = <String, LinkedArtifactFileType>{
+    'dockerfile': LinkedArtifactFileType.code,
+    'containerfile': LinkedArtifactFileType.code,
+    'makefile': LinkedArtifactFileType.code,
+    'gnumakefile': LinkedArtifactFileType.code,
+    'cmakelists.txt': LinkedArtifactFileType.code,
+    'gemfile': LinkedArtifactFileType.code,
+    'rakefile': LinkedArtifactFileType.code,
+    'vagrantfile': LinkedArtifactFileType.code,
+    'podfile': LinkedArtifactFileType.code,
+    'fastfile': LinkedArtifactFileType.code,
+    'appfile': LinkedArtifactFileType.code,
+    'matchfile': LinkedArtifactFileType.code,
+    'brewfile': LinkedArtifactFileType.code,
+    'justfile': LinkedArtifactFileType.code,
+    'procfile': LinkedArtifactFileType.code,
+    '.bashrc': LinkedArtifactFileType.shell,
+    '.bash_profile': LinkedArtifactFileType.shell,
+    '.zshrc': LinkedArtifactFileType.shell,
+    '.zprofile': LinkedArtifactFileType.shell,
+    '.profile': LinkedArtifactFileType.shell,
+    '.kshrc': LinkedArtifactFileType.shell,
+    '.env': LinkedArtifactFileType.data,
+    '.gitignore': LinkedArtifactFileType.data,
+    '.gitattributes': LinkedArtifactFileType.data,
+    '.editorconfig': LinkedArtifactFileType.data,
+    '.dockerignore': LinkedArtifactFileType.data,
+    '.npmrc': LinkedArtifactFileType.data,
+    '.prettierrc': LinkedArtifactFileType.data,
+    '.eslintrc': LinkedArtifactFileType.data,
+    'readme': LinkedArtifactFileType.text,
+    'license': LinkedArtifactFileType.text,
+    'licence': LinkedArtifactFileType.text,
+    'changelog': LinkedArtifactFileType.text,
+    'changes': LinkedArtifactFileType.text,
+    'notice': LinkedArtifactFileType.text,
+    'authors': LinkedArtifactFileType.text,
+    'contributing': LinkedArtifactFileType.text,
+    'todo': LinkedArtifactFileType.text,
+    'copying': LinkedArtifactFileType.text,
+  };
+
+  static const _extensionFileTypes = <String, LinkedArtifactFileType>{
+    // Markdown
+    '.md': LinkedArtifactFileType.markdown,
+    '.markdown': LinkedArtifactFileType.markdown,
+    '.mdown': LinkedArtifactFileType.markdown,
+    '.mkd': LinkedArtifactFileType.markdown,
+    '.mkdn': LinkedArtifactFileType.markdown,
+    '.mdx': LinkedArtifactFileType.markdown,
+
+    // Images
+    '.png': LinkedArtifactFileType.image,
+    '.jpg': LinkedArtifactFileType.image,
+    '.jpeg': LinkedArtifactFileType.image,
+    '.gif': LinkedArtifactFileType.image,
+    '.webp': LinkedArtifactFileType.image,
+    '.bmp': LinkedArtifactFileType.image,
+    '.svg': LinkedArtifactFileType.image,
+    '.avif': LinkedArtifactFileType.image,
+    '.heic': LinkedArtifactFileType.image,
+    '.heif': LinkedArtifactFileType.image,
+    '.ico': LinkedArtifactFileType.image,
+    '.tif': LinkedArtifactFileType.image,
+    '.tiff': LinkedArtifactFileType.image,
+
+    // Video
+    '.mp4': LinkedArtifactFileType.video,
+    '.mov': LinkedArtifactFileType.video,
+    '.m4v': LinkedArtifactFileType.video,
+    '.webm': LinkedArtifactFileType.video,
+    '.mkv': LinkedArtifactFileType.video,
+    '.avi': LinkedArtifactFileType.video,
+    '.ogv': LinkedArtifactFileType.video,
+    '.wmv': LinkedArtifactFileType.video,
+    '.flv': LinkedArtifactFileType.video,
+    '.3gp': LinkedArtifactFileType.video,
+
+    // HTML
+    '.html': LinkedArtifactFileType.html,
+    '.htm': LinkedArtifactFileType.html,
+    '.xhtml': LinkedArtifactFileType.html,
+    '.mhtml': LinkedArtifactFileType.html,
+
+    // PDF
+    '.pdf': LinkedArtifactFileType.pdf,
+
+    // Audio
+    '.mp3': LinkedArtifactFileType.audio,
+    '.wav': LinkedArtifactFileType.audio,
+    '.flac': LinkedArtifactFileType.audio,
+    '.m4a': LinkedArtifactFileType.audio,
+    '.aac': LinkedArtifactFileType.audio,
+    '.ogg': LinkedArtifactFileType.audio,
+    '.opus': LinkedArtifactFileType.audio,
+    '.weba': LinkedArtifactFileType.audio,
+    '.aiff': LinkedArtifactFileType.audio,
+    '.aif': LinkedArtifactFileType.audio,
+    '.wma': LinkedArtifactFileType.audio,
+
+    // Code
+    '.dart': LinkedArtifactFileType.code,
+    '.go': LinkedArtifactFileType.code,
+    '.py': LinkedArtifactFileType.code,
+    '.js': LinkedArtifactFileType.code,
+    '.mjs': LinkedArtifactFileType.code,
+    '.cjs': LinkedArtifactFileType.code,
+    '.jsx': LinkedArtifactFileType.code,
+    '.ts': LinkedArtifactFileType.code,
+    '.tsx': LinkedArtifactFileType.code,
+    '.rs': LinkedArtifactFileType.code,
+    '.c': LinkedArtifactFileType.code,
+    '.h': LinkedArtifactFileType.code,
+    '.cpp': LinkedArtifactFileType.code,
+    '.cxx': LinkedArtifactFileType.code,
+    '.cc': LinkedArtifactFileType.code,
+    '.hpp': LinkedArtifactFileType.code,
+    '.hxx': LinkedArtifactFileType.code,
+    '.m': LinkedArtifactFileType.code,
+    '.mm': LinkedArtifactFileType.code,
+    '.java': LinkedArtifactFileType.code,
+    '.kt': LinkedArtifactFileType.code,
+    '.kts': LinkedArtifactFileType.code,
+    '.scala': LinkedArtifactFileType.code,
+    '.groovy': LinkedArtifactFileType.code,
+    '.gradle': LinkedArtifactFileType.code,
+    '.clj': LinkedArtifactFileType.code,
+    '.cs': LinkedArtifactFileType.code,
+    '.fs': LinkedArtifactFileType.code,
+    '.vb': LinkedArtifactFileType.code,
+    '.swift': LinkedArtifactFileType.code,
+    '.rb': LinkedArtifactFileType.code,
+    '.pl': LinkedArtifactFileType.code,
+    '.pm': LinkedArtifactFileType.code,
+    '.lua': LinkedArtifactFileType.code,
+    '.r': LinkedArtifactFileType.code,
+    '.php': LinkedArtifactFileType.code,
+    '.tcl': LinkedArtifactFileType.code,
+    '.ex': LinkedArtifactFileType.code,
+    '.exs': LinkedArtifactFileType.code,
+    '.erl': LinkedArtifactFileType.code,
+    '.hrl': LinkedArtifactFileType.code,
+    '.hs': LinkedArtifactFileType.code,
+    '.lhs': LinkedArtifactFileType.code,
+    '.ml': LinkedArtifactFileType.code,
+    '.mli': LinkedArtifactFileType.code,
+    '.jl': LinkedArtifactFileType.code,
+    '.nim': LinkedArtifactFileType.code,
+    '.css': LinkedArtifactFileType.code,
+    '.scss': LinkedArtifactFileType.code,
+    '.sass': LinkedArtifactFileType.code,
+    '.less': LinkedArtifactFileType.code,
+    '.sql': LinkedArtifactFileType.code,
+    '.proto': LinkedArtifactFileType.code,
+    '.graphql': LinkedArtifactFileType.code,
+    '.gql': LinkedArtifactFileType.code,
+    '.vue': LinkedArtifactFileType.code,
+    '.svelte': LinkedArtifactFileType.code,
+    '.astro': LinkedArtifactFileType.code,
+    '.zig': LinkedArtifactFileType.code,
+    '.v': LinkedArtifactFileType.code,
+    '.asm': LinkedArtifactFileType.code,
+    '.s': LinkedArtifactFileType.code,
+    '.cmake': LinkedArtifactFileType.code,
+    '.mk': LinkedArtifactFileType.code,
+    '.dockerfile': LinkedArtifactFileType.code,
+    '.tf': LinkedArtifactFileType.code,
+    '.tfvars': LinkedArtifactFileType.code,
+    '.hcl': LinkedArtifactFileType.code,
+    '.nix': LinkedArtifactFileType.code,
+    '.sol': LinkedArtifactFileType.code,
+    '.glsl': LinkedArtifactFileType.code,
+    '.wgsl': LinkedArtifactFileType.code,
+    '.metal': LinkedArtifactFileType.code,
+
+    // Data / config
+    '.json': LinkedArtifactFileType.data,
+    '.jsonc': LinkedArtifactFileType.data,
+    '.jsonl': LinkedArtifactFileType.data,
+    '.ndjson': LinkedArtifactFileType.data,
+    '.yaml': LinkedArtifactFileType.data,
+    '.yml': LinkedArtifactFileType.data,
+    '.toml': LinkedArtifactFileType.data,
+    '.xml': LinkedArtifactFileType.data,
+    '.xsl': LinkedArtifactFileType.data,
+    '.xsd': LinkedArtifactFileType.data,
+    '.plist': LinkedArtifactFileType.data,
+    '.ini': LinkedArtifactFileType.data,
+    '.cfg': LinkedArtifactFileType.data,
+    '.conf': LinkedArtifactFileType.data,
+    '.properties': LinkedArtifactFileType.data,
+    '.env': LinkedArtifactFileType.data,
+    '.lock': LinkedArtifactFileType.data,
+
+    // Spreadsheets / tables
+    '.csv': LinkedArtifactFileType.spreadsheet,
+    '.tsv': LinkedArtifactFileType.spreadsheet,
+    '.xls': LinkedArtifactFileType.spreadsheet,
+    '.xlsx': LinkedArtifactFileType.spreadsheet,
+    '.ods': LinkedArtifactFileType.spreadsheet,
+    '.numbers': LinkedArtifactFileType.spreadsheet,
+    '.parquet': LinkedArtifactFileType.spreadsheet,
+
+    // Shell / scripts
+    '.sh': LinkedArtifactFileType.shell,
+    '.bash': LinkedArtifactFileType.shell,
+    '.zsh': LinkedArtifactFileType.shell,
+    '.fish': LinkedArtifactFileType.shell,
+    '.ksh': LinkedArtifactFileType.shell,
+    '.csh': LinkedArtifactFileType.shell,
+    '.ps1': LinkedArtifactFileType.shell,
+    '.psm1': LinkedArtifactFileType.shell,
+    '.bat': LinkedArtifactFileType.shell,
+    '.cmd': LinkedArtifactFileType.shell,
+
+    // Diffs / patches
+    '.diff': LinkedArtifactFileType.diff,
+    '.patch': LinkedArtifactFileType.diff,
+
+    // Archives / packages
+    '.zip': LinkedArtifactFileType.archive,
+    '.tar': LinkedArtifactFileType.archive,
+    '.gz': LinkedArtifactFileType.archive,
+    '.tgz': LinkedArtifactFileType.archive,
+    '.bz2': LinkedArtifactFileType.archive,
+    '.tbz2': LinkedArtifactFileType.archive,
+    '.xz': LinkedArtifactFileType.archive,
+    '.txz': LinkedArtifactFileType.archive,
+    '.zst': LinkedArtifactFileType.archive,
+    '.7z': LinkedArtifactFileType.archive,
+    '.rar': LinkedArtifactFileType.archive,
+    '.dmg': LinkedArtifactFileType.archive,
+    '.pkg': LinkedArtifactFileType.archive,
+    '.apk': LinkedArtifactFileType.archive,
+    '.ipa': LinkedArtifactFileType.archive,
+    '.deb': LinkedArtifactFileType.archive,
+    '.rpm': LinkedArtifactFileType.archive,
+    '.whl': LinkedArtifactFileType.archive,
+    '.jar': LinkedArtifactFileType.archive,
+    '.war': LinkedArtifactFileType.archive,
+
+    // Plain text / prose documents
+    '.txt': LinkedArtifactFileType.text,
+    '.log': LinkedArtifactFileType.text,
+    '.rst': LinkedArtifactFileType.text,
+    '.rtf': LinkedArtifactFileType.text,
+    '.adoc': LinkedArtifactFileType.text,
+    '.asciidoc': LinkedArtifactFileType.text,
+    '.tex': LinkedArtifactFileType.text,
+    '.org': LinkedArtifactFileType.text,
+    '.doc': LinkedArtifactFileType.text,
+    '.docx': LinkedArtifactFileType.text,
+    '.odt': LinkedArtifactFileType.text,
+    '.pages': LinkedArtifactFileType.text,
+  };
+}
+
 /// Known agent-reported status values across artifact kinds.
 enum LinkedArtifactStatus {
   /// Open PR or issue.
@@ -102,6 +445,8 @@ class WindowLinkedArtifact {
     this.ref,
     this.status,
     this.rawStatus,
+    this.pinned,
+    this.order,
     this.createdAtEpochSeconds,
     this.updatedAtEpochSeconds,
     this.sessionId,
@@ -118,6 +463,14 @@ class WindowLinkedArtifact {
     final number = rawNumber is num && rawNumber.toInt() > 0
         ? rawNumber.toInt()
         : null;
+    final rawOrder = value['order'];
+    final order = rawOrder is num && rawOrder.toInt() > 0
+        ? rawOrder.toInt()
+        : null;
+    final rawPinned = value['pinned'];
+    final pinned = rawPinned is bool
+        ? rawPinned
+        : (order != null ? false : null);
     final rawCreatedAt = value['createdAt'];
     final createdAt = rawCreatedAt is num && rawCreatedAt.toInt() > 0
         ? rawCreatedAt.toInt()
@@ -141,6 +494,8 @@ class WindowLinkedArtifact {
         ref: _trimmedOrNull(value['ref']),
         status: LinkedArtifactStatus.tryParse(rawStatus),
         rawStatus: rawStatus,
+        pinned: pinned,
+        order: order,
         createdAtEpochSeconds: createdAt,
         updatedAtEpochSeconds: updatedAt,
         sessionId: sessionId,
@@ -161,6 +516,8 @@ class WindowLinkedArtifact {
       ref: _trimmedOrNull(value['ref']),
       status: LinkedArtifactStatus.tryParse(rawStatus),
       rawStatus: rawStatus,
+      pinned: pinned,
+      order: order,
       createdAtEpochSeconds: createdAt,
       updatedAtEpochSeconds: updatedAt,
       sessionId: sessionId,
@@ -218,6 +575,13 @@ class WindowLinkedArtifact {
   /// Original lowercased wire status string.
   final String? rawStatus;
 
+  /// Whether MonkeyMux has pinned this artifact ahead of unpinned items, or
+  /// `null` when reported by an older helper that does not track pin state.
+  final bool? pinned;
+
+  /// 1-based display position supplied by MonkeyMux, or `null` when absent.
+  final int? order;
+
   /// Unix epoch seconds when the artifact was first reported.
   final int? createdAtEpochSeconds;
 
@@ -263,17 +627,18 @@ class WindowLinkedArtifact {
   }
 
   /// Basename of [path] for local file artifacts.
-  String get fileName {
-    final raw = path?.trim() ?? '';
-    if (raw.isEmpty) return '';
-    final isWindows = _isWindowsArtifactPath(raw);
-    final normalized = isWindows ? raw.replaceAll(r'\', '/') : raw;
-    final trimmed = normalized.endsWith('/')
-        ? normalized.substring(0, normalized.length - 1)
-        : normalized;
-    final slash = trimmed.lastIndexOf('/');
-    return slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
-  }
+  String get fileName => _extractArtifactFileName(path ?? '');
+
+  /// Semantic file type inferred from [path] for local file artifacts, or
+  /// `null` for non-file artifacts (PRs, issues, links).
+  LinkedArtifactFileType? get fileType =>
+      isLocalFile ? LinkedArtifactFileType.fromPath(path!) : null;
+
+  /// Human-readable category label reflecting the specific [fileType] for
+  /// local files (e.g. `Markdown`, `Image`, `Video`, `HTML`) or the artifact
+  /// [kind] for PRs, issues, and links.
+  String get categoryDisplayLabel =>
+      fileType?.displayLabel ?? kind.displayLabel;
 
   /// Tail-preserving compact path for sheet display (e.g.
   /// `…/docs/reconnect-spec.md`) so the filename and parent directory stay
@@ -357,7 +722,7 @@ class WindowLinkedArtifact {
 
   /// Secondary repository/reference line shown in the linked-artifacts sheet.
   String? get referenceLabel {
-    if (isLocalFile) return kind.displayLabel;
+    if (isLocalFile) return categoryDisplayLabel;
     if (repo != null && repo!.isNotEmpty && number != null && number! > 0) {
       return '$repo$compactLabel';
     }
@@ -455,6 +820,8 @@ class WindowLinkedArtifact {
       if (number != null && number! > 0) 'number': number,
       if (ref != null && ref!.isNotEmpty) 'ref': ref,
       if (wireStatus != null && wireStatus.isNotEmpty) 'status': wireStatus,
+      if (pinned != null) 'pinned': pinned,
+      if (order != null && order! > 0) 'order': order,
       if (createdAtEpochSeconds != null && createdAtEpochSeconds! > 0)
         'createdAt': createdAtEpochSeconds,
       if (updatedAtEpochSeconds != null && updatedAtEpochSeconds! > 0)
@@ -477,6 +844,8 @@ class WindowLinkedArtifact {
           ref == other.ref &&
           status == other.status &&
           rawStatus == other.rawStatus &&
+          pinned == other.pinned &&
+          order == other.order &&
           createdAtEpochSeconds == other.createdAtEpochSeconds &&
           updatedAtEpochSeconds == other.updatedAtEpochSeconds &&
           sessionId == other.sessionId;
@@ -493,6 +862,8 @@ class WindowLinkedArtifact {
     ref,
     status,
     rawStatus,
+    pinned,
+    order,
     createdAtEpochSeconds,
     updatedAtEpochSeconds,
     sessionId,
@@ -503,6 +874,18 @@ class WindowLinkedArtifact {
     final trimmed = raw.trim();
     return trimmed.isEmpty ? null : trimmed;
   }
+}
+
+String _extractArtifactFileName(String raw) {
+  final trimmedRaw = raw.trim();
+  if (trimmedRaw.isEmpty) return '';
+  final isWindows = _isWindowsArtifactPath(trimmedRaw);
+  final normalized = isWindows ? trimmedRaw.replaceAll(r'\', '/') : trimmedRaw;
+  final trimmed = normalized.endsWith('/')
+      ? normalized.substring(0, normalized.length - 1)
+      : normalized;
+  final slash = trimmed.lastIndexOf('/');
+  return slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
 }
 
 bool _isWindowsArtifactPath(String p) {
@@ -588,20 +971,28 @@ String? normalizeSafeHttpsArtifactUrl(String raw) {
       '${rawNormalized.substring(pathEnd)}';
 }
 
-int _artifactPriorityGroup(WindowLinkedArtifact artifact) {
-  if (artifact.isActivePullRequest) return 0;
-  if (artifact.isOpenIssue) return 1;
-  if (artifact.isLocalFile) return 2;
-  if (artifact.kind == LinkedArtifactKind.pullRequest ||
-      artifact.kind == LinkedArtifactKind.issue) {
-    return 3;
-  }
-  return 4;
+int _compareFallbackArtifactOrder(
+  WindowLinkedArtifact a,
+  WindowLinkedArtifact b,
+) {
+  final aSticky = a.pinned ?? a.isActivePullRequest;
+  final bSticky = b.pinned ?? b.isActivePullRequest;
+  if (aSticky != bSticky) return aSticky ? -1 : 1;
+  final aRecent = a.updatedAtEpochSeconds ?? a.createdAtEpochSeconds ?? 0;
+  final bRecent = b.updatedAtEpochSeconds ?? b.createdAtEpochSeconds ?? 0;
+  if (aRecent != bRecent) return bRecent.compareTo(aRecent);
+  final aCreated = a.createdAtEpochSeconds ?? 0;
+  final bCreated = b.createdAtEpochSeconds ?? 0;
+  if (aCreated != bCreated) return bCreated.compareTo(aCreated);
+  return a.canonicalKey.compareTo(b.canonicalKey);
 }
 
-/// Sorts [artifacts] with active PRs first, then open issues, then local files,
-/// then merged/closed PRs and issues. Within each group, the most recently
-/// created artifact leads so status updates never reshuffle equivalent items.
+/// Sorts [artifacts] for display.
+///
+/// Honors MonkeyMux's explicit 1-based [WindowLinkedArtifact.order] when
+/// present so agent ordering decisions (`pinned` and `placement`) stay intact.
+/// For older helpers without explicit order, keeps pinned items and active pull
+/// requests first and orders the rest most-recent-first.
 List<WindowLinkedArtifact> sortWindowLinkedArtifacts(
   Iterable<WindowLinkedArtifact> artifacts,
 ) {
@@ -609,13 +1000,13 @@ List<WindowLinkedArtifact> sortWindowLinkedArtifacts(
   if (list.length <= 1) return list;
   final sorted = List<WindowLinkedArtifact>.of(list)
     ..sort((a, b) {
-      final groupDiff = _artifactPriorityGroup(a)
-          .compareTo(_artifactPriorityGroup(b));
-      if (groupDiff != 0) return groupDiff;
-      final aCreated = a.createdAtEpochSeconds ?? 0;
-      final bCreated = b.createdAtEpochSeconds ?? 0;
-      if (aCreated != bCreated) return bCreated.compareTo(aCreated);
-      return a.canonicalKey.compareTo(b.canonicalKey);
+      if (a.order != null || b.order != null) {
+        if (a.order == null) return 1;
+        if (b.order == null) return -1;
+        final orderDiff = a.order!.compareTo(b.order!);
+        if (orderDiff != 0) return orderDiff;
+      }
+      return _compareFallbackArtifactOrder(a, b);
     });
   return List<WindowLinkedArtifact>.unmodifiable(sorted);
 }

@@ -28,6 +28,7 @@ import 'acp_history_load_worker.dart';
 import 'acp_transport.dart';
 import 'background_ingest_pace.dart';
 import 'diagnostics_log_service.dart';
+import 'monkeymux_acp_input_log.dart';
 import 'monkeymux_installer_service.dart';
 import 'monkeymux_service.dart';
 import 'shell_quoting.dart';
@@ -2207,6 +2208,7 @@ final class MonkeyMuxAcpTransport
         AcpDecodedTransport,
         AcpDecodedOutputTransport,
         AcpHistoryTransport,
+        AcpResendingTransport,
         AcpAuthBrowserTransport {
   MonkeyMuxAcpTransport._({
     required MonkeyMuxInstallerService installer,
@@ -2306,8 +2308,22 @@ final class MonkeyMuxAcpTransport
   static const _maxPendingInputFrames = 32;
   static const _maxPendingInputBytes = monkeyMuxAcpBridgeMaxFrameBytes;
 
-  final _pendingInputFrames = Queue<_InputFrame>();
+  final _pendingInputFrames = Queue<MonkeyMuxAcpInputFrame>();
   var _pendingInputBytes = 0;
+  // What was written and may be lost if the channel drops.
+  final _inputLog = MonkeyMuxAcpInputLog();
+  AcpOpenRequests? _openRequests;
+  // Set after a reconnect until everything the chat missed is here. Only then
+  // is it known which of the input still means what the user meant by it.
+  var _holdsInput = false;
+  // Changes to a queue of prompts that came in meanwhile. The bridge may send
+  // a prompt from it at once, ahead of the input held back.
+  final _heldQueueOps = <Map<String, Object?>>[];
+  // For each status request on this channel, oldest first: the input frames
+  // written before it, whether somebody waits for the status itself, and the
+  // lost prompts of unknown fate that the bridge had said it has no turn for.
+  final _statusRequests =
+      Queue<({int inputs, bool awaited, Set<Object> withoutTurn})>();
   // Unanswered prompts written on this transport keyed by JSON-RPC request ID,
   // so a lost lease can tell which overlapping prompts the bridge accepted.
   final _sentPrompts = <Object, _SentPrompt>{};
@@ -2349,6 +2365,7 @@ final class MonkeyMuxAcpTransport
   var _historyBytes = 0;
   var _mostHistoryBytes = 0;
   final _sinceHistoryGrew = clock.stopwatch();
+  final _sinceBytes = clock.stopwatch();
   static const _historyStall = Duration(seconds: 30);
   var _retryImmediatelyOnFailure = false;
   late int _lastDeliveredSequence;
@@ -2426,6 +2443,9 @@ final class MonkeyMuxAcpTransport
   }
 
   void _noteHistory(int bytes) {
+    _sinceBytes
+      ..reset()
+      ..start();
     if (!_awaitsHistory) return;
     _historyBytes += bytes;
     if (_historyBytes <= _mostHistoryBytes) return;
@@ -2622,6 +2642,10 @@ final class MonkeyMuxAcpTransport
     if (!_connected || !_bridgeSharesQueue || _closed || _terminalFailure) {
       return false;
     }
+    if (_holdsInput) {
+      _heldQueueOps.add(op);
+      return true;
+    }
     try {
       _sendWire({
         'version': monkeyMuxAcpBridgeProtocolVersion,
@@ -2651,8 +2675,8 @@ final class MonkeyMuxAcpTransport
   /// Asks the bridge for the list of a conversation's prompts or for a page of
   /// it, and completes with the body of the answer: gzipped JSON in base64.
   ///
-  /// Fails when the channel drops or the bridge does not answer. Asking again
-  /// does no harm.
+  /// Fails when the channel drops or the bridge falls silent. Asking again does
+  /// no harm, but the bridge then sends the whole answer once more.
   Future<String> requestHistory(Map<String, Object?> request) {
     if (!_connected || !_bridgePagesHistory || _closed || _terminalFailure) {
       return Future.error(
@@ -2670,12 +2694,34 @@ final class MonkeyMuxAcpTransport
     } on Object catch (error) {
       _handleChannelLoss(_generation, error);
     }
-    return answer.future
-        .timeout(_historyRequestTimeout)
-        .whenComplete(() => _historyRequests.remove(ref));
+    return _awaitHistory(
+      answer,
+      clock.stopwatch()..start(),
+      _historySilence,
+    ).whenComplete(() => _historyRequests.remove(ref));
   }
 
-  static const _historyRequestTimeout = Duration(seconds: 30);
+  Future<String> _awaitHistory(
+    Completer<String> answer,
+    Stopwatch asked,
+    Duration wait,
+  ) => answer.future.timeout(
+    wait,
+    onTimeout: () {
+      // A page with a picture can take a slow link minutes, and may be behind
+      // other output.
+      final left = _historySilence - _sinceBytes.elapsed;
+      if (left <= Duration.zero || asked.elapsed >= _historyLimit) {
+        throw TimeoutException('The bridge sent no history', asked.elapsed);
+      }
+      return _awaitHistory(answer, asked, left);
+    },
+  );
+
+  static const _historySilence = Duration(seconds: 30);
+
+  /// Ends the wait for an answer that never comes while the agent goes on.
+  static const _historyLimit = Duration(minutes: 10);
 
   void _handleHistory(Map<String, Object?> message) {
     final data = message['data'];
@@ -2775,6 +2821,21 @@ final class MonkeyMuxAcpTransport
     if (!_connected && !withHello) return;
     if (_statusWaiter == null || _statusRequested) return;
     _statusRequested = true;
+    _sendStatusRequest(awaited: true);
+  }
+
+  /// The bridge reads in order and answers a status request itself, so the
+  /// answer also tells that it has all input written before the request.
+  void _sendStatusRequest({
+    bool awaited = false,
+    Set<Object> withoutTurn = const {},
+  }) {
+    _statusRequests.add((
+      inputs: _channelInputCount,
+      awaited: awaited,
+      withoutTurn: withoutTurn,
+    ));
+    _inputLog.askedForConfirmation();
     try {
       _sendWire({
         'version': monkeyMuxAcpBridgeProtocolVersion,
@@ -2822,7 +2883,7 @@ final class MonkeyMuxAcpTransport
         'The ACP bridge transport is closed.',
       );
     }
-    _enqueuePendingInput(prepared as _InputFrame);
+    _enqueuePendingInput(prepared as MonkeyMuxAcpInputFrame);
     _flushPendingInput();
   }
 
@@ -3052,6 +3113,8 @@ final class MonkeyMuxAcpTransport
       // costs no round trip of its own. A bridge that refuses the hello reads
       // no further.
       _requestStatus(withHello: true);
+      // What this chat missed also decides over the input the last channel lost.
+      if (_statusRequests.isEmpty && _mayHoldInput) _sendStatusRequest();
       _helloSessions = _openSessions;
       _declaredSessions = null;
       // The bridge may act on this hello even if its reply is lost, so a
@@ -3758,12 +3821,18 @@ final class MonkeyMuxAcpTransport
                 : MonkeyMuxAcpTransportStatus.connecting,
             providerState: metadata.state,
           );
-          if (_statusRequested) {
+          final request = _statusRequests.isEmpty
+              ? null
+              : _statusRequests.removeFirst();
+          if (request != null) _inputLog.confirmed(request.inputs);
+          if (_statusRequested && (request?.awaited ?? true)) {
             _markReplayComplete();
             _statusRequested = false;
             _statusWaiter?.complete(metadata);
             _statusWaiter = null;
           }
+          _releaseHeldInput(metadata);
+          _endPromptsWithoutTurn(metadata, request?.withoutTurn ?? const {});
         case 'error':
           _handleBridgeError(message);
         case 'lease':
@@ -3852,6 +3921,7 @@ final class MonkeyMuxAcpTransport
     _handshakeTimer?.cancel();
     _handshakeTimer = null;
     _connected = true;
+    _holdsInput = _mayHoldInput;
     _handshakeMetadata = metadata;
     _reconnectAttempt = 0;
     _connectionFirstSequence = _lastDeliveredSequence;
@@ -3974,6 +4044,7 @@ final class MonkeyMuxAcpTransport
     if (directReplay) _finishDirectReplayIfComplete();
     if (!pendingOnly && !directReplay) _flushPendingInput();
     _requestStatus();
+    if (_holdsInput && _statusRequests.isEmpty) _sendStatusRequest();
     // The hello said so already unless it named no session, or the set has
     // changed since.
     if (_helloSessions.isNotEmpty) _declaredSessions = _helloSessions;
@@ -4127,6 +4198,7 @@ final class MonkeyMuxAcpTransport
     }
     if (!_sequenceIsAcceptable(sequence)) return;
     _commitSequence(sequence);
+    _noteForUnsentInput(data);
     _forgetAnsweredPrompt(data);
     if (_absorbedHistory case final absorbed?) {
       if (sequence > absorbed.through) {
@@ -4213,8 +4285,35 @@ final class MonkeyMuxAcpTransport
   /// cannot inherit the delivery of the turn before it.
   void _forgetAnsweredPrompt(Map<Object?, Object?> data) {
     final id = data['id'];
-    if (id == null || data.containsKey('method')) return;
-    _sentPrompts.remove(id);
+    final isAnswer = id != null && !data.containsKey('method');
+    if (isAnswer) _sentPrompts.remove(id);
+    // That turn may be why the bridge was busy when last asked.
+    if (_hasPromptOfUnknownFate && (isAnswer || isAcpIdleUpdate(data))) {
+      _sendStatusRequest();
+    }
+  }
+
+  /// Tells the input that may have to be sent again what [data] changes.
+  void _noteForUnsentInput(Map<Object?, Object?> data) {
+    if (_inputLog.isEmpty && !_holdsInput) return;
+    final sent = data.containsKey('method') ? null : _sentPrompts[data['id']];
+    final sessionId = sent?.sessionId;
+    final result = data['result'];
+    // Without it the prompt was only taken, and its turn runs.
+    final hasStopReason = result is Map && result.containsKey('stopReason');
+    _inputLog.observe(
+      data,
+      waiting: _pendingInputFrames,
+      endedSession: sessionId,
+      endedTurn: sessionId == null
+          // Another device's turn, or one from before this attachment.
+          ? hasStopReason
+          : (hasStopReason || data['error'] != null) &&
+                _sentPrompts.values
+                        .where((prompt) => prompt.sessionId == sessionId)
+                        .length ==
+                    1,
+    );
   }
 
   void _handlePending(Map<String, Object?> message, AcpDecodedFrame? output) {
@@ -4383,6 +4482,7 @@ final class MonkeyMuxAcpTransport
     if (highWater > _lastDeliveredSequence) {
       _replayWindowRetainedFrom = retainedFrom;
       _replayWindowHighWaterSequence = highWater;
+      _inputLog.missedEvents(_pendingInputFrames);
     }
     const error = MonkeyMuxAcpBridgeException(
       MonkeyMuxAcpBridgeErrorKind.replayOverflow,
@@ -4411,15 +4511,18 @@ final class MonkeyMuxAcpTransport
 
   /// Whether the unanswered prompt for [sessionId] (or specific JSON-RPC
   /// [requestId] when overlapping prompts are in flight) reached the agent,
-  /// once this transport is [MonkeyMuxAcpTransportStatus.heldElsewhere].
+  /// once this transport is [MonkeyMuxAcpTransportStatus.heldElsewhere]. For a
+  /// [requestId] also whether it did so before the channel last dropped.
   ///
   /// A prompt the transport never received counts as not sent, including one
   /// sent after an earlier prompt of the session was answered.
   AcpInputDelivery promptDelivery(String sessionId, {Object? requestId}) {
     if (requestId != null) {
       final byRequest = _promptDeliveriesByRequestId;
-      if (byRequest == null) return AcpInputDelivery.unknown;
-      return byRequest[requestId] ??
+      if (_sentPrompts[requestId] case final sent? when byRequest == null) {
+        return sent.settled ?? AcpInputDelivery.unknown;
+      }
+      return byRequest?[requestId] ??
           (_evictedSentPrompts
               ? AcpInputDelivery.unknown
               : AcpInputDelivery.notSent);
@@ -4490,7 +4593,7 @@ final class MonkeyMuxAcpTransport
   /// [acceptedInputs]: the bridge's count of input frames it took from that
   /// connection, reported in the next hello.
   void _settleDroppedChannel(int? acceptedInputs) {
-    if (acceptedInputs == null) return;
+    _inputLog.channelSettled(acceptedInputs);
     for (final requestId in _sentPrompts.keys.toList(growable: false)) {
       final sent = _sentPrompts[requestId]!;
       if (sent.generation != _lastWriterGeneration || sent.settled != null) {
@@ -4500,10 +4603,109 @@ final class MonkeyMuxAcpTransport
         generation: sent.generation,
         index: sent.index,
         sessionId: sent.sessionId,
-        settled: sent.index < acceptedInputs
+        settled: acceptedInputs == null
+            ? AcpInputDelivery.unknown
+            : sent.index < acceptedInputs
             ? AcpInputDelivery.delivered
             : AcpInputDelivery.notSent,
       );
+    }
+  }
+
+  @override
+  set openRequests(AcpOpenRequests requests) => _openRequests = requests;
+
+  /// Whether input has to wait after a reconnect until all the chat missed is
+  /// here. Lost input goes first. A Stop, steer or rewind can belong to
+  /// an earlier turn even when no input was lost.
+  bool get _mayHoldInput =>
+      !_inputLog.isEmpty ||
+      _pendingInputFrames.any(
+        (frame) => frame.dependsOnTurn && frame.prompt == null,
+      ) ||
+      _hasPromptOfUnknownFate;
+
+  bool get _hasPromptOfUnknownFate => _sentPrompts.values.any(
+    (sent) => sent.settled == AcpInputDelivery.unknown,
+  );
+
+  /// Sends what the last channel lost, then what came in since. [metadata] is
+  /// from a status behind everything the chat missed.
+  void _releaseHeldInput(MonkeyMuxAcpBridgeMetadata metadata) {
+    if (!_holdsInput || (_handshakeMetadata?.drainingExit ?? false)) return;
+    _holdsInput = false;
+    final lostCount = _inputLog.untakenCount;
+    var droppedCount = 0;
+    final frames = _inputLog.release(
+      _pendingInputFrames,
+      isWaiting: (id) => _openRequests?.isWaiting(id) ?? true,
+      maySendAgain: (id) => _openRequests?.maySendAgain(id) ?? true,
+      hasOpenTurn: (sessionId) =>
+          metadata.hasTurnInFlightFor(sessionId) ||
+          _sentPrompts.values.any(
+            (sent) =>
+                sent.sessionId == sessionId &&
+                sent.settled == AcpInputDelivery.delivered,
+          ),
+      onDropped: (id) {
+        droppedCount += 1;
+        _reportLost(id, maybeDelivered: false);
+      },
+    );
+    // A queued prompt that goes next is named to the bridge after the prompts
+    // before it, and before the turn it waits for is stopped.
+    final stops = [...frames.reversed.takeWhile((frame) => frame.isCancel)];
+    _pendingInputFrames
+      ..clear()
+      ..addAll(frames.take(frames.length - stops.length));
+    _pendingInputBytes = frames.fold(0, (sum, frame) => sum + frame.byteLength);
+    if (lostCount > 0) {
+      _diagnostics.info(
+        'acp.transport',
+        'lost_input_sent_again',
+        fields: {
+          'providerHash': _providerHash,
+          'bridgeId': _bridgeId,
+          'lostCount': lostCount,
+          'droppedRequestCount': droppedCount,
+        },
+      );
+    }
+    _flushPendingInput();
+    final queueOps = [..._heldQueueOps];
+    _heldQueueOps.clear();
+    queueOps.forEach(sendQueueOp);
+    _pendingInputFrames.addAll(stops.reversed);
+    _flushPendingInput();
+  }
+
+  void _reportLost(Object requestId, {required bool maybeDelivered}) {
+    _sentPrompts.remove(requestId);
+    _openRequests?.lost(requestId, maybeDelivered: maybeDelivered);
+  }
+
+  /// Ends the prompts a dropped channel carried when the bridge could not say
+  /// whether it took them, once it has no turn for them. Nothing else would:
+  /// an answer that did not come with the replay does not come any more.
+  ///
+  /// [knownWithoutTurn] are those it had already said so of when [metadata] was
+  /// asked for.
+  void _endPromptsWithoutTurn(
+    MonkeyMuxAcpBridgeMetadata metadata,
+    Set<Object> knownWithoutTurn,
+  ) {
+    final idle = {
+      for (final MapEntry(key: id, value: sent) in _sentPrompts.entries)
+        if (sent.settled == AcpInputDelivery.unknown &&
+            !metadata.hasTurnInFlightFor(sent.sessionId))
+          id,
+    };
+    for (final id in idle.intersection(knownWithoutTurn)) {
+      _reportLost(id, maybeDelivered: true);
+    }
+    // The turn may have ended this moment, with its answer right behind.
+    if (idle.any((id) => !knownWithoutTurn.contains(id))) {
+      _sendStatusRequest(withoutTurn: idle);
     }
   }
 
@@ -4736,7 +4938,10 @@ final class MonkeyMuxAcpTransport
     }
   }
 
-  void _enqueuePendingInput(_InputFrame frame, {bool first = false}) {
+  void _enqueuePendingInput(
+    MonkeyMuxAcpInputFrame frame, {
+    bool first = false,
+  }) {
     if (_pendingInputFrames.length >= _maxPendingInputFrames ||
         _pendingInputBytes + frame.byteLength > _maxPendingInputBytes) {
       throw const MonkeyMuxAcpBridgeException(
@@ -4752,7 +4957,7 @@ final class MonkeyMuxAcpTransport
     _pendingInputBytes += frame.byteLength;
   }
 
-  _InputFrame _removePendingInput() {
+  MonkeyMuxAcpInputFrame _removePendingInput() {
     final frame = _pendingInputFrames.removeFirst();
     _pendingInputBytes -= frame.byteLength;
     return frame;
@@ -4761,6 +4966,7 @@ final class MonkeyMuxAcpTransport
   void _flushPendingInput() {
     if ((_handshakeMetadata?.drainingExit ?? false) ||
         _directReplayInProgress ||
+        _holdsInput ||
         !_connected ||
         _channel == null ||
         _closed ||
@@ -4794,8 +5000,10 @@ final class MonkeyMuxAcpTransport
           _evictedSentPrompts = true;
         }
       }
+      _inputLog.wrote(frame, _channelInputCount);
       _channelInputCount += 1;
     }
+    if (_connected && _inputLog.wantsConfirmation) _sendStatusRequest();
   }
 
   void _sendWire(Map<String, Object?> message) {
@@ -4817,6 +5025,9 @@ final class MonkeyMuxAcpTransport
     _failHistoryRequests();
     _replayComplete = false;
     _statusRequested = false;
+    _statusRequests.clear();
+    _holdsInput = false;
+    _heldQueueOps.clear();
     _stopHeartbeat();
     _discardWireInput();
     _handshakeHighWaterSequence = null;
@@ -4896,6 +5107,7 @@ final class MonkeyMuxAcpTransport
     if (_closed || _terminalFailure) return;
     _terminalFailure = true;
     _connected = false;
+    _inputLog.abandon((id) => _reportLost(id, maybeDelivered: false));
     _completePendingOrchestratorHandshake();
     if (_historyLoad case final load?) _finishHistoryLoad(load);
     _failStatusWait(error);
@@ -4953,6 +5165,7 @@ final class MonkeyMuxAcpTransport
     _outgoingFrame.clear();
     _pendingInputFrames.clear();
     _pendingInputBytes = 0;
+    _inputLog.abandon((_) {});
     if (!_incoming.isClosed) unawaited(_incoming.close());
     if (!_errors.isClosed) unawaited(_errors.close());
     if (!_states.isClosed) unawaited(_states.close());
@@ -5139,15 +5352,6 @@ final class _HistoryLoad implements AcpHistoryLoad {
   }
 }
 
-/// One input frame for the bridge, with the session and JSON-RPC request id
-/// of the prompt it carries, if any.
-typedef _InputFrame = ({
-  Uint8List? bytes,
-  String? text,
-  int byteLength,
-  ({String sessionId, Object requestId})? prompt,
-});
-
 /// An unanswered prompt for [sessionId] written as input frame [index] of
 /// channel [generation], and its fate once a later hello settled it.
 typedef _SentPrompt = ({
@@ -5321,6 +5525,13 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
     openSessionIds: _readOpenSessionIds(map['openSessionIds']),
     recoveryPending: map['recoveryPending'] == true,
+    recoveryMode: switch (map['recoveryMode']) {
+      'auto' => 'auto',
+      'accept-edits' => 'accept-edits',
+      'plan' => 'plan',
+      'default' => 'default',
+      _ => null,
+    },
     drainingExit: map['drainingExit'] == true && stateValue == 'exited',
     activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(
@@ -5530,21 +5741,7 @@ int _utf8EncodedByteLength(String text) {
   return length;
 }
 
-({String sessionId, Object requestId})? _extractPromptMetadata(
-  Map<Object?, Object?> decoded,
-) {
-  final params = decoded['params'];
-  final sessionId = params is Map ? params['sessionId'] : null;
-  final requestId = decoded['id'];
-  if (decoded['method'] == 'session/prompt' &&
-      requestId != null &&
-      sessionId is String) {
-    return (sessionId: sessionId, requestId: requestId);
-  }
-  return null;
-}
-
-_InputFrame? _prepareAcpInputMessage(
+MonkeyMuxAcpInputFrame? _prepareAcpInputMessage(
   AcpJsonMap message, {
   required int maxPayloadBytes,
   int maxBytes = monkeyMuxAcpBridgeMaxFrameBytes,
@@ -5560,15 +5757,10 @@ _InputFrame? _prepareAcpInputMessage(
       'The bridge frame exceeded the protocol limit.',
     );
   }
-  return (
-    bytes: null,
-    text: text,
-    byteLength: totalBytes,
-    prompt: _extractPromptMetadata(message),
-  );
+  return MonkeyMuxAcpInputFrame(message, text: text, byteLength: totalBytes);
 }
 
-_InputFrame _prepareAcpInputFrame(
+MonkeyMuxAcpInputFrame _prepareAcpInputFrame(
   List<int> frame, {
   int maxBytes = monkeyMuxAcpBridgeMaxFrameBytes,
 }) {
@@ -5592,11 +5784,10 @@ _InputFrame _prepareAcpInputFrame(
     'type': 'input',
     'data': decoded,
   }, maxBytes: maxBytes);
-  return (
+  return MonkeyMuxAcpInputFrame(
+    decoded,
     bytes: encoded,
-    text: null,
     byteLength: encoded.length,
-    prompt: _extractPromptMetadata(decoded),
   );
 }
 

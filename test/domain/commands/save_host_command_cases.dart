@@ -129,6 +129,7 @@ void registerDomainCommandsSaveHostCommandTests() {
             tmuxExtraFlags: '-f ~/.tmux.conf',
             autoForwardPorts: true,
             connectOnLaunch: true,
+            requirePostQuantum: true,
             portProxyName: 'database',
           );
           final id = await command.execute(input: input);
@@ -145,6 +146,7 @@ void registerDomainCommandsSaveHostCommandTests() {
           expect(host.tmuxExtraFlags, '-f ~/.tmux.conf');
           expect(host.autoForwardPorts, isTrue);
           expect(host.connectOnLaunch, isTrue);
+          expect(host.requirePostQuantum, isTrue);
           expect(host.portProxyName, 'database');
         });
 

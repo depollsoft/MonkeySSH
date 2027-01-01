@@ -14,6 +14,9 @@ class PendingRequests<K, V> {
   /// The keys that currently have a waiter.
   Iterable<K> get keys => _completers.keys.toList(growable: false);
 
+  /// Whether nobody waits for a reply.
+  bool get isEmpty => _completers.isEmpty;
+
   /// Whether [key] currently has a waiter.
   bool isWaiting(K key) => _completers.containsKey(key);
 
