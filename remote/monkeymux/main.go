@@ -1099,6 +1099,7 @@ type muxServer struct {
 	// redraw. Reset wherever pendingResizeSyntheticRedraw is.
 	pendingResizeThemeWindowID string
 	controls                   map[*controlClient]struct{}
+	drainingControls           map[*controlClient]struct{} // unsubscribed at EOF, still writing replies
 	themeHint                  []byte
 	// capabilityHint holds the attached client's replies to static terminal
 	// capability queries (device attributes, XTVERSION, DSR), keyed by query.
@@ -10060,6 +10061,10 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 		}
 		client.closingTerminals.Wait()
 		client.closeOutput()
+		<-client.finished
+		s.mu.Lock()
+		delete(s.drainingControls, client)
+		s.mu.Unlock()
 	}()
 
 	scanner := bufio.NewScanner(reader)
@@ -10106,6 +10111,14 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 }
 
 func (s *muxServer) handleControlRequest(client *controlClient, request controlMessage) {
+	if request.Type == "close_window" || request.Type == "kill_window" {
+		// The last close can disconnect the app. Keep close replies in
+		// order without holding up a selection, ping or other request.
+		client.closingTerminals.Wait()
+	}
+	if s.isClosed() {
+		return
+	}
 	if request.Orchestrator {
 		if err := s.orchestratorAccess(); err != nil {
 			client.sendError(request, err)
@@ -10699,10 +10712,17 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		}
 	case "shutdown":
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
 		s.discardRecovery = !request.KeepRecovery
+		// Stop admitting commands before the peer can see the reply,
+		// even if pending closes keep its output connection open.
+		teardown := s.beginShutdownLocked(false)
 		s.mu.Unlock()
 		client.send(controlResponse{ID: request.ID, Type: "shutdown", Status: "ok"})
-		go s.close()
+		go teardown()
 	case "push_register", "push_unregister", "push_presence", "push_test", "push_test_targeted", "push_orchestrator_notify":
 		s.handlePushControl(client, request)
 	default:
@@ -10714,6 +10734,12 @@ func (s *muxServer) removeControl(client *controlClient) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.controls, client)
+	if !s.closed && client.conn != nil {
+		if s.drainingControls == nil {
+			s.drainingControls = make(map[*controlClient]struct{})
+		}
+		s.drainingControls[client] = struct{}{}
+	}
 	s.releaseClientVisibilityLocked(client)
 	s.releaseClientPacesLocked(client)
 }
@@ -21117,8 +21143,11 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 	}
 	s.attachConn = nil
 	s.attachClients = map[net.Conn]*attachClient{}
-	controls := make([]*controlClient, 0, len(s.controls))
+	controls := make([]*controlClient, 0, len(s.controls)+len(s.drainingControls))
 	for control := range s.controls {
+		controls = append(controls, control)
+	}
+	for control := range s.drainingControls {
 		controls = append(controls, control)
 	}
 	windows := append([]*muxWindow(nil), s.windows...)

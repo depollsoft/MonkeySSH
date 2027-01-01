@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -85,6 +86,11 @@ func checkHangupIgnoringWindow(t *testing.T, individual bool) {
 
 func TestSwitchWhileClosedTerminalCleansUp(t *testing.T) {
 	t.Parallel()
+	t.Run("shutdown", func(t *testing.T) { checkCloseReplyOrder(t, false) })
+	t.Run("last-window", func(t *testing.T) { checkCloseReplyOrder(t, true) })
+}
+
+func checkCloseReplyOrder(t *testing.T, closeRest bool) {
 	s := newMuxServer("closing-terminal")
 	t.Cleanup(s.close)
 	dir := t.TempDir()
@@ -111,7 +117,8 @@ while :; do sleep 0.01; done`},
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.createWindow(createWindowOptions{cwd: dir, args: []string{"/bin/cat"}}); err != nil {
+	other, err := s.createWindow(createWindowOptions{cwd: dir, args: []string{"/bin/cat"}})
+	if err != nil {
 		t.Fatal(err)
 	}
 	registerTestAttachClient(t, s, &recordingConn{}, "phone", 80, 24)
@@ -121,10 +128,17 @@ while :; do sleep 0.01; done`},
 	// the phone can still read both replies.
 	var commands bytes.Buffer
 	enc, dec := json.NewEncoder(&commands), json.NewDecoder(phone)
-	for _, message := range []controlMessage{
+	requests := []controlMessage{
 		{ID: "close", Type: "close_window", ClientID: "phone", WindowID: child.id},
 		{ID: "switch", Type: "select_window", ClientID: "phone", WindowID: target.id},
-	} {
+	}
+	if closeRest {
+		requests = append(requests,
+			controlMessage{ID: "next", Type: "close_window", ClientID: "phone", WindowID: other.id},
+			controlMessage{ID: "last", Type: "close_window", ClientID: "phone", WindowID: target.id},
+		)
+	}
+	for _, message := range requests {
 		if err := enc.Encode(message); err != nil {
 			t.Fatal(err)
 		}
@@ -137,6 +151,17 @@ while :; do sleep 0.01; done`},
 	if got := readControlResponseByID(t, dec, phone, "switch", 3*time.Second); got.Type != "window_selected" {
 		t.Fatalf("select: %+v", got)
 	}
+	if !closeRest {
+		// EOF releases the subscription, but shutdown must still drain
+		// this writer while the child finishes its cleanup.
+		waitUntil(t, 3*time.Second, time.Millisecond, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return len(s.controls) == 0 && len(s.drainingControls) == 1
+		}, func() { t.Fatal("half-closed writer lost") })
+		go s.close()
+		waitUntil(t, 3*time.Second, time.Millisecond, s.isClosed, func() { t.Fatal("shutdown did not start") })
+	}
 	if err := os.WriteFile(filepath.Join(dir, "selected"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -146,9 +171,38 @@ while :; do sleep 0.01; done`},
 	if _, err := os.Stat(filepath.Join(dir, "finished")); err != nil {
 		t.Fatal("close reply arrived before the child finished cleanup")
 	}
+	if closeRest {
+		for _, id := range []string{"next", "last"} {
+			if got := readControlResponseByID(t, dec, phone, id, 3*time.Second); got.Type != "window_closed" {
+				t.Fatalf("%s: %+v", id, got)
+			}
+		}
+	}
 	<-done
 	s.close()
 	if processIDAlive(pid) {
 		t.Fatal("closed child survived shutdown")
 	}
+}
+
+func TestShutdownStopsRequestsWhileAReplyIsPending(t *testing.T) {
+	t.Parallel()
+	s := newMuxServer("control-shutdown")
+	server, phone := net.Pipe()
+	defer phone.Close()
+	client := newControlClient(server)
+	s.controls[client] = struct{}{}
+	client.closingTerminals.Add(1)
+	s.handleControlRequest(client, controlMessage{ID: "shutdown", Type: "shutdown"})
+	s.handleControlRequest(client, controlMessage{ID: "late", Type: "ping"})
+	client.closingTerminals.Done()
+	dec := json.NewDecoder(phone)
+	if got := readControlResponseByID(t, dec, phone, "shutdown", 3*time.Second); got.Type != "shutdown" {
+		t.Fatalf("shutdown: %+v", got)
+	}
+	var extra controlResponse
+	if err := dec.Decode(&extra); err != io.EOF {
+		t.Fatalf("after shutdown got %+v, %v", extra, err)
+	}
+	s.close()
 }
