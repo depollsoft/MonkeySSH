@@ -189,31 +189,38 @@ class RemoteFileEditSession {
   bool get isNewFile => _isNewFile;
 
   /// Reads at most [maxBytes] of the file along with the version they came
-  /// from.
+  /// from. Cancelling [cancelToken] closes just this read's handle.
   ///
   /// The handle's attributes are read before its content, so a change between
   /// the two shows as a changed file at save time rather than going
   /// unnoticed. The result only becomes the baseline through [accept].
-  Future<RemoteFileSnapshot> read(SftpClient sftp, {required int maxBytes}) =>
-      _withOpenFile(sftp, (file) async {
-        SftpFileAttrs? attrs;
-        try {
-          attrs = await file.stat();
-        } on SftpStatusError {
-          // Without fstat the content hash alone identifies the version. A
-          // path stat still gives the permissions and group that a
-          // recreated file or a copy should get.
-          attrs = await _accessOf(sftp);
-        }
-        Uint8List? bytes;
-        final size = attrs?.size;
-        // A size of 0 may be a file that does not report one, as in /proc.
-        if (size != null && size > 0 && size < maxBytes) {
-          bytes = await _readWhole(file, size);
-        }
-        bytes ??= await file.readBytes(length: maxBytes);
-        return RemoteFileSnapshot(bytes, RemoteFileVersion.of(bytes, attrs));
-      });
+  Future<RemoteFileSnapshot> read(
+    SftpClient sftp, {
+    required int maxBytes,
+    RemoteFileDownloadCancelToken? cancelToken,
+  }) => _withOpenFile(sftp, (file) async {
+    SftpFileAttrs? attrs;
+    try {
+      attrs = await file.stat();
+    } on SftpStatusError {
+      cancelToken?.throwIfCancelled();
+      // Without fstat the content hash alone identifies the version. A
+      // path stat still gives the permissions and group that a
+      // recreated file or a copy should get.
+      attrs = await _accessOf(sftp);
+    }
+    cancelToken?.throwIfCancelled();
+    Uint8List? bytes;
+    final size = attrs?.size;
+    // A size of 0 may be a file that does not report one, as in /proc.
+    if (size != null && size > 0 && size < maxBytes) {
+      bytes = await _readWhole(file, size);
+      cancelToken?.throwIfCancelled();
+    }
+    bytes ??= await file.readBytes(length: maxBytes);
+    cancelToken?.throwIfCancelled();
+    return RemoteFileSnapshot(bytes, RemoteFileVersion.of(bytes, attrs));
+  }, cancelToken: cancelToken);
 
   /// Runs [action] on the file opened for reading, then closes it.
   ///
@@ -221,13 +228,20 @@ class RemoteFileEditSession {
   /// already read, and a dropped connection fails the next request too.
   Future<T> _withOpenFile<T>(
     SftpClient sftp,
-    Future<T> Function(SftpFile file) action,
-  ) async {
+    Future<T> Function(SftpFile file) action, {
+    RemoteFileDownloadCancelToken? cancelToken,
+  }) async {
+    cancelToken?.throwIfCancelled();
     final file = await sftp.open(remotePath);
+    Future<void>? closing;
+    void close() => (closing ??= Future.sync(file.close)).ignore();
+    final stopListening = cancelToken?.onCancel(close);
     try {
+      cancelToken?.throwIfCancelled();
       return await action(file);
     } finally {
-      file.close().ignore();
+      stopListening?.call();
+      close();
     }
   }
 
