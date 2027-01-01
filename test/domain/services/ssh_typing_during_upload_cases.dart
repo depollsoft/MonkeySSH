@@ -29,9 +29,13 @@ const _upload = 24 * 1024 * 1024;
 final _bytes = () {
   final random = Random(7);
   final block = List.generate(1021, (_) => random.nextInt(256));
-  return Uint8List.fromList([
-    for (var i = 0; i < _upload; i += block.length) ...block,
-  ]);
+  final bytes = Uint8List(
+    ((_upload + block.length - 1) ~/ block.length) * block.length,
+  );
+  for (var i = 0; i < bytes.length; i += block.length) {
+    bytes.setRange(i, i + block.length, block);
+  }
+  return bytes;
 }();
 
 /// A TCP connection to a peer that reads nothing until [read].
@@ -220,6 +224,20 @@ void registerDomainServicesSshTypingDuringUploadTests() {
         }
       });
       expect(uncaught, isEmpty);
+    });
+
+    test('a half-closed jump channel ends a blocked inner upload', () async {
+      final outer = _channel((_) {}, window: _packet).channel;
+      addTearDown(outer.destroy);
+      final tunnel = SSHForwardChannel(outer);
+      final client = _client(tunnel);
+      final upload = _open(client, 1)..addData(Uint8List(4 * _packet));
+      await _pause();
+      expect(outer.pendingOutputBytes, greaterThan(0));
+      expect(upload.pendingOutputBytes, greaterThan(0));
+      unawaited(tunnel.close());
+      await upload.done.timeout(const Duration(seconds: 2));
+      expect(client.isClosed, isTrue);
     });
 
     test('an upload stays behind during a key exchange', () async {
@@ -462,7 +480,11 @@ void registerDomainServicesSshTypingDuringUploadTests() {
       await flushed;
       expect(SSHPacedSink.drained(socket.sink), isNull);
       await socket.close();
-      expect(await received, [1, ..._bytes, 2]);
+      final data = await received;
+      expect(data.length, _bytes.length + 2);
+      expect(data.first, 1);
+      expect(data.last, 2);
+      expect(Uint8List.sublistView(data, 1, data.length - 1), _bytes);
       expect(() => socket.sink.add([3]), throwsStateError);
     });
 
