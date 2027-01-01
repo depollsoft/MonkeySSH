@@ -35934,8 +35934,9 @@ class _TerminalFakeAuthorizedKeyInstallService
   @override
   Future<AuthorizedKeyInstallOutcome> installKey(
     SshSession session,
-    SshKey key,
-  ) async {
+    SshKey key, {
+    bool forAdministrators = false,
+  }) async {
     installedSessions.add(session);
     installedKeyIds.add(key.id);
     return AuthorizedKeyInstallOutcome.added;

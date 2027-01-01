@@ -20,8 +20,11 @@ import 'package:monkeyssh/domain/services/authorized_key_install_service.dart';
 import 'package:monkeyssh/domain/services/host_key_prompt_handler_provider.dart';
 import 'package:monkeyssh/domain/services/interactive_auth_prompt.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/windows_authorized_keys.dart';
+import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/powershell_test_helpers.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
 
 const _ed25519 =
@@ -727,6 +730,166 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
       });
     }, skip: shells.isEmpty ? 'No POSIX shell available' : null);
 
+    group('Windows OpenSSH installer', () {
+      late Directory root;
+      late File personal;
+      late File shared;
+
+      setUp(() async {
+        root = await Directory.systemTemp.createTemp('authorized keys ');
+        addTearDown(() => root.delete(recursive: true));
+        personal = File('${root.path}/.ssh/authorized_keys');
+        shared = File('${root.path}/ssh/administrators_authorized_keys');
+      });
+
+      // Run the real Windows PowerShell 5.1 command with temporary roots and
+      // deterministic group membership. Never query or modify the local sshd.
+      Future<AuthorizedKeyInstallOutcome> run({
+        bool admin = false,
+        bool confirmed = false,
+        bool powershell = false,
+        String key = _ed25519,
+        String? configuredFile,
+      }) async {
+        var script =
+            decodeEncodedPowerShell(
+              windowsAuthorizedKeyCommand(forAdministrators: confirmed),
+            ).replaceFirst(
+              RegExp(r'  \$admin = .*'),
+              admin ? r'  $admin = $true' : r'  $admin = $false',
+            );
+        if (configuredFile != null) {
+          script = script.replaceFirst(
+            r'$configured = configuredKeysFile',
+            '\$configured = ${powerShellSingleQuote(configuredFile)}',
+          );
+        }
+        final path = powerShellSingleQuote(root.path);
+        final command = buildCompactWindowsPowerShellCommand(
+          '\$env:USERPROFILE = $path\n'
+          '\$env:ProgramData = $path\n'
+          '\$env:SSH_CONNECTION = \$null\n'
+          '$script',
+        );
+        final batch = File('${root.path}/install.cmd');
+        if (!powershell) {
+          await batch.writeAsString('@echo off\r\n$command\r\n');
+        }
+        final process = powershell
+            ? await Process.start('powershell.exe', [
+                '-NoProfile',
+                '-NonInteractive',
+                '-Command',
+                command,
+              ])
+            : await Process.start('cmd.exe', ['/d', '/c', batch.path]);
+        final stdout = process.stdout.transform(utf8.decoder).join();
+        final stderr = process.stderr.transform(utf8.decoder).join();
+        process.stdin.writeln('$key Phone-key');
+        await process.stdin.close();
+        expect(await process.exitCode, 0, reason: await stderr);
+        return parseAuthorizedKeyInstallOutput(await stdout);
+      }
+
+      test(
+        'creates a personal file and keeps existing entries byte-for-byte',
+        () async {
+          expect(await run(), AuthorizedKeyInstallOutcome.added);
+          expect(personal.readAsStringSync(), '$_ed25519 Phone-key\r\n');
+          const original = '# $_ed25519\r\n$_otherEd25519 previous';
+          personal.writeAsStringSync(original);
+          expect(
+            await run(powershell: true),
+            AuthorizedKeyInstallOutcome.added,
+          );
+          expect(
+            personal.readAsStringSync(),
+            '$original\r\n$_ed25519 Phone-key\r\n',
+          );
+          personal.writeAsStringSync('$_ed25519 different comment');
+          expect(await run(), AuthorizedKeyInstallOutcome.alreadyPresent);
+          expect(personal.readAsStringSync(), '$_ed25519 different comment');
+          expect(shared.existsSync(), isFalse);
+        },
+        tags: ['windows-ci'],
+      );
+
+      test(
+        'does not bypass restrictions or write with changed scope',
+        () async {
+          const original = 'command="backup now" $_ed25519\r\n';
+          personal
+            ..createSync(recursive: true)
+            ..writeAsStringSync(original);
+          expect(await run(), AuthorizedKeyInstallOutcome.restrictedCopy);
+          expect(
+            await run(confirmed: true),
+            AuthorizedKeyInstallOutcome.customFile,
+          );
+          expect(personal.readAsStringSync(), original);
+        },
+        tags: ['windows-ci'],
+      );
+
+      test(
+        'respects the configured file and refuses unfamiliar paths',
+        () async {
+          expect(
+            await run(admin: true, configuredFile: 'custom/keys'),
+            AuthorizedKeyInstallOutcome.customFile,
+          );
+          expect(shared.existsSync(), isFalse);
+          expect(personal.existsSync(), isFalse);
+          expect(
+            await run(admin: true, configuredFile: '.ssh/authorized_keys'),
+            AuthorizedKeyInstallOutcome.added,
+          );
+          expect(personal.readAsStringSync(), '$_ed25519 Phone-key\r\n');
+          expect(shared.existsSync(), isFalse);
+        },
+        tags: ['windows-ci'],
+      );
+
+      test('requires confirmation and protects the shared file', () async {
+        expect(
+          await run(admin: true),
+          AuthorizedKeyInstallOutcome.confirmAdministrators,
+        );
+        expect(shared.existsSync(), isFalse);
+        expect(personal.existsSync(), isFalse);
+        // Let the installer secure the new file. An arbitrary temp directory
+        // may grant write access to users outside the Administrators group.
+        expect(
+          await run(admin: true, confirmed: true, key: _otherEd25519),
+          AuthorizedKeyInstallOutcome.added,
+        );
+        expect(
+          await run(admin: true, confirmed: true),
+          AuthorizedKeyInstallOutcome.added,
+        );
+        expect(
+          shared.readAsStringSync(),
+          '$_otherEd25519 Phone-key\r\n$_ed25519 Phone-key\r\n',
+        );
+        final check =
+            '''
+\$acl = [IO.File]::GetAccessControl(${powerShellSingleQuote(shared.path)})
+\$acl.AreAccessRulesProtected
+\$acl.GetAccessRules(\$true, \$true, [Security.Principal.SecurityIdentifier]).IdentityReference.Value
+''';
+        final result = await Process.run('powershell.exe', [
+          '-NoProfile',
+          '-EncodedCommand',
+          encodePowerShellCommand(check),
+        ]);
+        expect(result.stderr, isEmpty);
+        expect(
+          (result.stdout as String).trim().split(RegExp(r'\s+')),
+          unorderedEquals(['True', 'S-1-5-18', 'S-1-5-32-544']),
+        );
+      }, tags: ['windows-ci']);
+    }, skip: !Platform.isWindows);
+
     group('AuthorizedKeyInstallService', () {
       late AppDatabase db;
       late HostRepository hosts;
@@ -857,12 +1020,27 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
         verifyNever(() => session.execute(any()));
       });
 
-      test('refuses Windows hosts without running anything', () async {
-        when(() => session.remoteIsWindows).thenReturn(true);
-        final outcome = await service.installKey(session, _key());
-        expect(outcome, AuthorizedKeyInstallOutcome.unsupportedPlatform);
-        verifyNever(() => session.execute(any()));
-      });
+      test(
+        'Windows sends only the public key over stdin to PowerShell',
+        () async {
+          when(() => session.remoteIsWindows).thenReturn(true);
+          String? command;
+          stubExec(
+            'banner\r\n$authorizedKeyInstallMarker=added\r\n',
+            onCommand: (value) => command = value,
+          );
+          final outcome = await service.installKey(session, _key());
+          expect(outcome, AuthorizedKeyInstallOutcome.added);
+          expect(command, startsWith('powershell -NoProfile -NonInteractive'));
+          expect(decodeEncodedPowerShell(command!), isNot(contains(_ed25519)));
+          expect(command!.length, lessThan(windowsCommandMaxLength));
+          expect(utf8.decode(stdinBytes).trim(), '$_ed25519 Phone-key');
+          expect(
+            diagnostics.events.single.searchableText,
+            isNot(contains('AAAA')),
+          );
+        },
+      );
 
       MockSshClient connectedClient({required String output}) {
         final client = MockSshClient();
@@ -878,6 +1056,38 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
         ).thenAnswer((_) async => Uint8List.fromList(utf8.encode(output)));
         return client;
       }
+
+      test('Windows cannot remove the connection key', () async {
+        when(() => session.remoteIsWindows).thenReturn(true);
+        when(() => session.authenticatedPublicKey).thenReturn(_otherEd25519);
+        expect(
+          await service.replaceConnectionKey(session, _key(), verified: false),
+          AuthorizedKeyInstallOutcome.cannotReplace,
+        );
+        verifyNever(() => session.execute(any()));
+      });
+
+      test('Windows recognizes ConPTY decoration but not a title alone', () async {
+        when(() => session.remoteIsWindows).thenReturn(true);
+        for (final (text, success) in [
+          (
+            '\x1b[?25l\x1b[2J\x1b]0;cmd.exe\x07\x1b[H$keyLoginVerifiedMarker\r\n\x1b[?25h',
+            true,
+          ),
+          ('\x1b]0;$keyLoginVerifiedMarker\x07backup only\r\n', false),
+        ]) {
+          nextResult = SshConnectionResult(
+            success: true,
+            client: connectedClient(output: text),
+          );
+          final result = await service.verifyKeyOnlyLogin(
+            session,
+            _key(),
+            savedHost: _savedHost(),
+          );
+          expect(result.success, success);
+        }
+      });
 
       test('a key that refuses a pty fails verification', () async {
         final client = MockSshClient();
