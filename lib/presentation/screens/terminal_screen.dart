@@ -4297,10 +4297,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       hostId: widget.hostId,
       connectionId: widget.continueTarget == null
           ? validWidgetConnectionId
-          : null,
+          : widget.continueTarget?.connection?.id,
     );
     if (!mounted) return;
     if (widget.continueTarget case final target?) {
+      // A live bookmark can only open its original shell. If its probe
+      // detached it, Continue may now adopt a different connection.
+      if (target.connection != null &&
+          ref.read(lastSessionProvider) == target.detached) {
+        await sessions.waitForResumeLivenessProbe(hostId: widget.hostId);
+        if (!mounted) return;
+      }
       await _continueSession(target, sessions);
       return;
     }
