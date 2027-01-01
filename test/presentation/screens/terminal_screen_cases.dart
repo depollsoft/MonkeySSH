@@ -800,6 +800,7 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   );
   final imageReplayFutures = <Future<MonkeyMuxImageReplayResult>>[];
   final controlOperations = <String>[];
+  Completer<void>? resizeGate;
   final resizeTerminalCalls =
       <({String sessionName, int columns, int rows, bool redraw})>[];
   final focusClientCalls = <({String sessionName, int columns, int rows})>[];
@@ -889,6 +890,7 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
       rows: rows,
       redraw: redraw,
     ));
+    await resizeGate?.future;
   }
 
   @override
@@ -10378,6 +10380,74 @@ void registerTerminalScreenTests({
                 'frame it never received, instead of waiting for the user to '
                 'open the keyboard',
           );
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
+        'MonkeyMux waits once for a pending resize before forcing a redraw',
+        (tester) async {
+          final mux = _MockMonkeyMuxService();
+          const sessionName = 'work';
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: sessionName,
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          final fixture = createMuxFixture(_MockTmuxService(), mux, sessionName)
+            ..stubPrefetch()
+            ..stubForegroundClient()
+            ..stubWindows(
+              () => const [
+                TmuxWindow(index: 0, name: 'agent', isActive: true, id: '@0'),
+              ],
+            )
+            ..stubWindowEvents()
+            ..stubPaneContext()
+            ..stubThemeRefresh();
+          await fixture.pump(tester);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump();
+          mux.resizeTerminalCalls.clear();
+
+          final terminal = session.terminal!;
+          final width = terminal.viewWidth;
+          final height = terminal.viewHeight;
+          void resize(int rows) =>
+              terminal.onResize!(width, rows, width * 10, rows * 20);
+          int redraws() =>
+              mux.resizeTerminalCalls.where((call) => call.redraw).length;
+
+          // A slow link brings the normal repaint after the first check.
+          final slow = Completer<void>();
+          mux.resizeGate = slow;
+          resize(height - 1);
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(mux.resizeTerminalCalls, isNotEmpty);
+          expect(redraws(), 0);
+          shellStdoutController.add(utf8.encode('repaint'));
+          slow.complete();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(redraws(), 0);
+
+          // The keyboard changes the size again during the extra wait.
+          // Cancel the old check and force just one redraw if no reply comes.
+          final lost = Completer<void>();
+          mux.resizeGate = lost;
+          resize(height - 2);
+          await tester.pump(const Duration(milliseconds: 250));
+          resize(height - 3);
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(redraws(), 0);
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(redraws(), 1);
+          lost.complete();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(redraws(), 1);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
