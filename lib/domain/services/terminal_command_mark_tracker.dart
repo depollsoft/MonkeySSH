@@ -1024,7 +1024,9 @@ class TerminalCommandMarkTracker {
     final lineCount = buffer.lines.length;
     if (lineCount == 0 || startRow > endRowInclusive) return '';
     final clampedEnd = math.min(endRowInclusive, lineCount - 1);
-    final lines = <String>[];
+    // A single output line can wrap across the whole scrollback. Appending
+    // to a string would copy its entire prefix once per row.
+    final lines = <StringBuffer>[];
     for (var row = startRow; row <= clampedEnd; row++) {
       final line = buffer.lines[row];
       var text = terminalRowText(line);
@@ -1043,12 +1045,12 @@ class TerminalCommandMarkTracker {
             : '';
       }
       if (row > startRow && line.isWrapped && lines.isNotEmpty) {
-        lines[lines.length - 1] += text;
+        lines.last.write(text);
       } else {
-        lines.add(text);
+        lines.add(StringBuffer(text));
       }
     }
-    while (lines.isNotEmpty && lines.last.trim().isEmpty) {
+    while (lines.isNotEmpty && lines.last.toString().trim().isEmpty) {
       lines.removeLast();
     }
     return lines.join('\n');
