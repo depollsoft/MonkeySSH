@@ -8,6 +8,7 @@ import '../../domain/models/acp_session_state.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../models/acp_provider_chat_adapter.dart';
 import '../models/acp_select_choice_groups.dart';
+import 'acp_choice_list.dart';
 
 /// Sets a generic session configuration option by id.
 typedef AcpConfigOptionSetter = Future<void> Function(
@@ -513,6 +514,9 @@ class _AcpSelectOptionPickerSheet extends StatefulWidget {
 class _AcpSelectOptionPickerSheetState
     extends State<_AcpSelectOptionPickerSheet> {
   String? _openGroup;
+  // Keep the focused header when expanding a group switches list layouts.
+  final _groupKeys = <String, GlobalKey>{};
+  FocusNode? _toggleFocus;
 
   Widget _buildRadioTile(
     AcpQuickChoice choice, {
@@ -570,88 +574,89 @@ class _AcpSelectOptionPickerSheetState
             .firstOrNull
             ?.group
             ?.trim();
+    final rows = <Widget>[
+      Padding(
+        padding: const EdgeInsets.fromLTRB(
+          FluttyTheme.spacingMd,
+          FluttyTheme.spacingSm,
+          FluttyTheme.spacingMd,
+          FluttyTheme.spacingSm,
+        ),
+        child: Text(widget.title, style: theme.textTheme.titleMedium),
+      ),
+      for (final choice in sections.ungrouped) _buildRadioTile(choice),
+      if (sections.groups.isNotEmpty) ...[
+        if (sections.ungrouped.isNotEmpty)
+          Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+        if (sections.collapsible)
+          for (final group in sections.groups) ...[
+            Semantics(
+              key: _groupKeys.putIfAbsent(group.name, GlobalKey.new),
+              expanded: group.name == openGroup,
+              child: ListTile(
+                key: ValueKey<String>('acp-config-group-${group.name}'),
+                leading: Icon(
+                  group.name == openGroup
+                      ? Icons.expand_more
+                      : Icons.chevron_right,
+                  size: 20,
+                ),
+                title: Text(
+                  group.name,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                trailing: Text(
+                  '${group.choices.length}',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                onTap: () => setState(() {
+                  _toggleFocus = AcpChoiceList.focusForToggle(
+                    _groupKeys[group.name],
+                  );
+                  _openGroup = group.name == openGroup ? '' : group.name;
+                }),
+              ),
+            ),
+            if (group.name == openGroup)
+              for (final choice in group.choices)
+                _buildRadioTile(choice, inGroup: true, indented: true),
+          ]
+        else
+          for (final (index, group) in sections.groups.indexed) ...[
+            if (index > 0)
+              Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+            _buildGroupHeader(
+              group.name,
+              theme,
+              firstSection: index == 0 && sections.ungrouped.isEmpty,
+            ),
+            for (final choice in group.choices)
+              _buildRadioTile(choice, inGroup: true),
+          ],
+      ],
+    ];
     return SafeArea(
       top: false,
-      child: SingleChildScrollView(
-        child: RadioGroup<String>(
-          groupValue: widget.currentValue,
-          onChanged: (value) => Navigator.of(context).pop(value),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(
-                  FluttyTheme.spacingMd,
-                  FluttyTheme.spacingSm,
-                  FluttyTheme.spacingMd,
-                  FluttyTheme.spacingSm,
+      child: RadioGroup<String>(
+        groupValue: widget.currentValue,
+        onChanged: (value) => Navigator.of(context).pop(value),
+        child: rows.length > kAcpLongChoiceList
+            ? AcpChoiceList(
+                rows: rows,
+                selectedRadio: widget.currentValue,
+                toggleFocus: _toggleFocus,
+              )
+            : SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: rows,
                 ),
-                child: Text(widget.title, style: theme.textTheme.titleMedium),
               ),
-              for (final choice in sections.ungrouped) _buildRadioTile(choice),
-              if (sections.groups.isNotEmpty) ...[
-                if (sections.ungrouped.isNotEmpty)
-                  Divider(
-                    height: 1,
-                    thickness: 1,
-                    color: scheme.outlineVariant,
-                  ),
-                if (sections.collapsible)
-                  for (final group in sections.groups) ...[
-                    Semantics(
-                      expanded: group.name == openGroup,
-                      child: ListTile(
-                        key: ValueKey<String>('acp-config-group-${group.name}'),
-                        leading: Icon(
-                          group.name == openGroup
-                              ? Icons.expand_more
-                              : Icons.chevron_right,
-                          size: 20,
-                        ),
-                        title: Text(
-                          group.name,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        trailing: Text(
-                          '${group.choices.length}',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                        onTap: () => setState(
-                          () => _openGroup = group.name == openGroup
-                              ? ''
-                              : group.name,
-                        ),
-                      ),
-                    ),
-                    if (group.name == openGroup)
-                      for (final choice in group.choices)
-                        _buildRadioTile(choice, inGroup: true, indented: true),
-                  ]
-                else
-                  for (final (index, group) in sections.groups.indexed) ...[
-                    if (index > 0)
-                      Divider(
-                        height: 1,
-                        thickness: 1,
-                        color: scheme.outlineVariant,
-                      ),
-                    _buildGroupHeader(
-                      group.name,
-                      theme,
-                      firstSection: index == 0 && sections.ungrouped.isEmpty,
-                    ),
-                    for (final choice in group.choices)
-                      _buildRadioTile(choice, inGroup: true),
-                  ],
-              ],
-            ],
-          ),
-        ),
       ),
     );
   }

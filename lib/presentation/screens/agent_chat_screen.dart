@@ -101,6 +101,7 @@ import '../widgets/acp_agent_work_sheet.dart';
 import '../widgets/acp_auth_accounts.dart';
 import '../widgets/acp_auth_method_sheet.dart';
 import '../widgets/acp_chat_typography.dart';
+import '../widgets/acp_choice_list.dart';
 import '../widgets/acp_composer.dart';
 import '../widgets/acp_concurrency_choice.dart';
 import '../widgets/acp_config_option_controls.dart';
@@ -7011,6 +7012,10 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
   /// The group the user opened in a sectioned menu, `''` once they closed
   /// every group, or `null` to show the current value's group.
   String? _openGroup;
+  // Keep the focused header when expanding a group switches list layouts.
+  final _groupKeys = <String, GlobalKey>{};
+  final _scopeKey = GlobalKey();
+  FocusNode? _toggleFocus;
   AcpComposerSelectorScope? _selectorScope;
 
   AcpQuickSelectorData get selector => widget.selector;
@@ -7052,6 +7057,8 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     if (!_menuOpen) return;
     _menuOpen = false;
     _openGroup = null;
+    _groupKeys.clear();
+    _toggleFocus = null;
     _selectorScope?.onSelectorClosed();
   }
 
@@ -7101,6 +7108,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
     ButtonStyle itemStyle, {
     required bool open,
   }) => TextFieldTapRegion(
+    key: _groupKeys.putIfAbsent(group, GlobalKey.new),
     child: MenuItemButton(
       key: ValueKey<String>('acp-quick-selector-group-$group'),
       closeOnActivate: false,
@@ -7123,7 +7131,10 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
           color: theme.colorScheme.onSurfaceVariant,
         ),
       ),
-      onPressed: () => setState(() => _openGroup = open ? '' : group),
+      onPressed: () => setState(() {
+        _toggleFocus = AcpChoiceList.focusForToggle(_groupKeys[group]);
+        _openGroup = open ? '' : group;
+      }),
       child: Semantics(
         expanded: open,
         child: Text(
@@ -7227,6 +7238,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
       TerminalMenuStyles.screenMargin +
           math.max(mediaQuery.padding.bottom, mediaQuery.viewInsets.bottom),
     );
+    final menuHeight = mediaQuery.size.height - reservedPadding.vertical;
     // Ink paints on its nearest Material, clipped only to that Material. A
     // Material of the pill's own keeps the background and splash inside the
     // selector row's viewport; with the screen's, a pill scrolled out of view
@@ -7247,7 +7259,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
           minimumSize: Size(minMenuWidth, 0),
           maximumSize: Size(maxMenuWidth, double.infinity),
         ).copyWith(alignment: AlignmentDirectional.bottomStart),
-        menuChildren: <Widget>[
+        menuChildren: _menuRows(maxMenuWidth, menuHeight, <Widget>[
           TextFieldTapRegion(
             child: Padding(
               padding: EdgeInsets.fromLTRB(
@@ -7321,6 +7333,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
           if (hasScope) ...[
             Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
             TextFieldTapRegion(
+              key: _scopeKey,
               child: MenuItemButton(
                 closeOnActivate: false,
                 requestFocusOnHover: false,
@@ -7329,7 +7342,10 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                   _showAll ? Icons.unfold_less : Icons.unfold_more,
                   size: 18,
                 ),
-                onPressed: () => setState(() => _showAll = !_showAll),
+                onPressed: () => setState(() {
+                  _toggleFocus = AcpChoiceList.focusForToggle(_scopeKey);
+                  _showAll = !_showAll;
+                }),
                 child: Text(
                   _showAll ? 'Show scoped models' : 'Show all models',
                   maxLines: 1,
@@ -7383,7 +7399,7 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
                 ),
               ),
           ],
-        ],
+        ]),
         builder: (context, menuController, _) => _buildPill(
           context,
           theme,
@@ -7395,6 +7411,19 @@ class _AcpQuickSelectorState extends State<_AcpQuickSelector> {
         ),
       ),
     );
+  }
+
+  // MenuAnchor lays out its children in a single column, even when most
+  // are off screen. Give a long menu one bounded viewport instead.
+  List<Widget> _menuRows(double width, double height, List<Widget> rows) {
+    if (rows.length <= kAcpLongChoiceList) return rows;
+    return [
+      SizedBox(
+        width: width,
+        height: height.clamp(0, rows.length * TerminalMenuStyles.itemHeight),
+        child: AcpChoiceList(rows: rows, toggleFocus: _toggleFocus),
+      ),
+    ];
   }
 
   Widget _buildPill(

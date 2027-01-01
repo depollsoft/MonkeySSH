@@ -1,10 +1,12 @@
 // ignore_for_file: public_member_api_docs
 
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/presentation/widgets/acp_choice_list.dart';
 import 'package:monkeyssh/presentation/widgets/acp_config_option_controls.dart';
 
 import '../support/fake_acp_session_manager.dart';
@@ -438,6 +440,133 @@ void registerAcpConfigOptionControlsTests() {
       },
     );
 
+    Future<List<Object>> openModelSetting(
+      WidgetTester tester, {
+      String current = '0',
+    }) async {
+      final selected = <Object>[];
+      await _pump(
+        tester,
+        AcpConfigOptionControls(
+          options: [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: current,
+              options: [
+                for (var i = 0; i < 100; i++)
+                  AcpConfigValue(value: '$i', name: 'Variant $i'),
+              ],
+            ),
+          ],
+          onSetConfigOption: (id, value) async => selected.add(value),
+        ),
+      );
+      await tester.tap(find.widgetWithText(ListTile, 'Model'));
+      await tester.pumpAndSettle();
+      return selected;
+    }
+
+    testWidgets(
+      'large model setting builds only nearby options and can select the last',
+      (tester) async {
+        final selected = await openModelSetting(tester);
+        expect(find.text('Variant 1'), findsOneWidget);
+        expect(find.text('Variant 99', skipOffstage: false), findsNothing);
+        final state = Scrollable.of(tester.element(find.text('Variant 1')));
+        await tester.scrollUntilVisible(
+          find.text('Variant 99'),
+          520,
+          scrollable: find.byElementPredicate((e) => e == state.context),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Variant 99'));
+        await tester.pump();
+        expect(find.text('Variant 50', skipOffstage: false), findsNothing);
+        await tester.pumpAndSettle();
+        expect(selected, ['99']);
+      },
+    );
+
+    testWidgets(
+      'large model setting tabs to the current radio and wraps past the last',
+      (tester) async {
+        final selected = await openModelSetting(tester, current: '99');
+        expect(find.text('Variant 50', skipOffstage: false), findsNothing);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+        expect(
+          find
+              .widgetWithText(RadioListTile<String>, 'Variant 99')
+              .hitTestable(),
+          findsOneWidget,
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        expect(selected, ['0']);
+      },
+    );
+
+    testWidgets(
+      'large model setting can wrap to the last radio from the first',
+      (tester) async {
+        final selected = await openModelSetting(tester);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.pumpAndSettle();
+        expect(selected, ['99']);
+      },
+    );
+
+    testWidgets(
+      'large model setting keeps all radios for accessible navigation',
+      (tester) async {
+        tester.binding.platformDispatcher.accessibilityFeaturesTestValue =
+            const FakeAccessibilityFeatures(accessibleNavigation: true);
+        addTearDown(
+          tester.binding.platformDispatcher.clearAccessibilityFeaturesTestValue,
+        );
+        await openModelSetting(tester);
+        expect(
+          find.byType(RadioListTile<String>, skipOffstage: false),
+          findsNWidgets(100),
+        );
+      },
+    );
+
+    testWidgets('large model lists skip dividers in the announced order', (
+      tester,
+    ) async {
+      await _pump(
+        tester,
+        const AcpChoiceList(
+          selectedRadio: '2',
+          rows: [
+            Text('First'),
+            Divider(),
+            RadioListTile<String>(value: '2', title: Text('Selected')),
+            Divider(),
+            Text('Last'),
+          ],
+        ),
+      );
+      final list = find.byType(CustomScrollView);
+      expect(tester.widget<CustomScrollView>(list).semanticChildCount, 3);
+      expect(
+        tester
+            .widgetList<IndexedSemantics>(
+              find.descendant(
+                of: list,
+                matching: find.byType(IndexedSemantics),
+              ),
+            )
+            .map((row) => row.index),
+        [0, 1, 2],
+      );
+    });
+
     testWidgets('collapses large multi-group select pickers consistently', (
       tester,
     ) async {
@@ -446,7 +575,7 @@ void registerAcpConfigOptionControlsTests() {
         id: id,
         name: name,
         options: [
-          for (var i = 1; i <= 7; i++)
+          for (var i = 1; i <= (id == 'anthropic' ? 100 : 7); i++)
             AcpConfigValue(value: '$id/m$i', name: '$name model $i'),
         ],
       );
@@ -513,6 +642,27 @@ void registerAcpConfigOptionControlsTests() {
           isSemantics(hasExpandedState: true, isExpanded: true),
         );
 
+        expect(
+          find.text('Anthropic model 100', skipOffstage: false),
+          findsNothing,
+        );
+        // Collapsing and reopening the same group changes the list layout.
+        final header = find.text('Anthropic');
+        Focus.of(tester.element(header)).requestFocus();
+        await tester.pumpAndSettle();
+        for (final open in [false, true]) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+          await tester.pumpAndSettle();
+          expect(
+            find.text('Anthropic model 3'),
+            open ? findsOneWidget : findsNothing,
+          );
+          expect(Focus.of(tester.element(header)).hasFocus, isTrue);
+        }
+        expect(
+          find.text('Anthropic model 100', skipOffstage: false),
+          findsOneWidget,
+        );
         await tester.tap(find.text('Anthropic model 3'));
         await tester.pumpAndSettle();
         expect(calls, [('model', 'anthropic/m3')]);
