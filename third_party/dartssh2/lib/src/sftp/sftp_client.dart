@@ -552,12 +552,19 @@ class SftpClient {
   /// answer end as well. They would take up room for good.
   void _endTransfers(SftpFile file, {required bool confirmed}) {
     for (final window in [_uploads, _downloads]) {
-      for (final transfer in [
-        ...window.dropWaiting(file),
-        if (confirmed) ...window.underWay(file),
-      ]) {
+      for (final transfer in window.dropWaiting(file)) {
         _replyWaiters.fail(transfer.id, SftpError('File is closed'));
       }
+      if (!confirmed) continue;
+      var freedRoom = false;
+      for (final transfer in window.underWay(file).toList()) {
+        if (_replyWaiters.fail(transfer.id, SftpError('File is closed'))) {
+          freedRoom = true;
+        }
+      }
+      // CLOSE can be the only reply we get for these transfers. It was
+      // sent after them, so _dispatchReply may not count it as progress.
+      if (freedRoom) _advanceWaiting(window, _clock.elapsed);
     }
   }
 
@@ -751,6 +758,12 @@ class SftpClient {
     return await _sendRequest(request);
   }
 
+  void _advanceWaiting(_TransferWindow window, Duration now) {
+    for (final id in window.waitingIds) {
+      if (_movedUpAt.containsKey(id)) _movedUpAt[id] = now;
+    }
+  }
+
   bool _dispatchReply(SftpResponsePacket packet) {
     final place = _places[packet.requestId];
     // Nobody waits for it any more, or it was not even sent.
@@ -760,9 +773,7 @@ class SftpClient {
     for (final window in [_uploads, _downloads]) {
       // What waits for room moves up with the data under way.
       if ((_places[window.newestId] ?? -1) < place) continue;
-      for (final id in window.waitingIds) {
-        if (_movedUpAt.containsKey(id)) _movedUpAt[id] = now;
-      }
+      _advanceWaiting(window, now);
     }
     _places.remove(packet.requestId);
     return _replyWaiters.complete(packet.requestId, packet);

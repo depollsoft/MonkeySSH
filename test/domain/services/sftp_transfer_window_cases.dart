@@ -303,6 +303,46 @@ void registerDomainServicesSftpTransferWindowTests() {
       });
     });
 
+    for (final freesRoom in [false, true]) {
+      test('a confirmed close counts as progress for queued reads '
+          'only when it frees room (frees room: $freesRoom)', () {
+        fakeAsync((async) {
+          final server = _Server(
+            async,
+            bytesPerSecond: 8 * _mib,
+            delay: const Duration(milliseconds: 50),
+          );
+          late final SftpFile stuck;
+          late final SftpFile picture;
+          late final SftpFile idle;
+          server.client.open('/home/demo/big').then((f) => stuck = f);
+          server.client.open('/home/demo/picture').then((f) => picture = f);
+          server.client.open('/home/demo/empty').then((f) => idle = f);
+          async.elapse(const Duration(seconds: 1));
+          // Fill the first window with a read whose reply never arrives.
+          server.forgets = (type) => type == SftpReadPacket.packetType;
+          stuck.readChunk(_mib).ignore();
+          async.elapse(const Duration(milliseconds: 200));
+          server.forgets = null;
+          Object? result;
+          SftpClient.withRequestTimeout(
+            const Duration(seconds: 1),
+            () => picture.readChunk(_kib),
+          ).then<void>(
+            (bytes) => result = bytes?.length,
+            onError: (Object error) => result = error,
+          );
+          // The close is confirmed at 950 ms. A newly sent read needs
+          // another 100 ms, so its reply arrives after the original limit.
+          async.elapse(const Duration(milliseconds: 850));
+          expect(result, isNull);
+          (freesRoom ? stuck : idle).close().ignore();
+          async.elapse(const Duration(milliseconds: 350));
+          expect(result, freesRoom ? _kib : isA<TimeoutException>());
+        });
+      });
+    }
+
     test('gives its room back once a file is closed although no answer to it '
         'ever comes', () {
       fakeAsync((async) {
