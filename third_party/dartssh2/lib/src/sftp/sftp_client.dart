@@ -530,11 +530,16 @@ class SftpClient {
     transfer.file._mustNotBeClosed();
     final id = transfer.id;
     final reply = _waitReply(id);
+    if (timeout != null) {
+      // Adding a request can immediately cut it into several pieces.
+      // Start its clock first so even those pieces inherit its progress.
+      transfer._timeout = timeout;
+      _movedUpAt[id] = _movedUpAt[transfer.restOf] ?? _clock.elapsed;
+    }
     window.add(transfer, () => _sendOrFail(request()));
     try {
-      final answer = await (timeout == null
-          ? reply
-          : _replyWithin(timeout, id, reply));
+      final answer =
+          await (timeout == null ? reply : _replyWithin(timeout, id, reply));
       // A read can bring less than it asked for, or only the end of the file.
       final moved = identical(window, _uploads)
           ? transfer.bytes
@@ -586,7 +591,7 @@ class SftpClient {
     int id,
     Future<SftpResponsePacket> reply,
   ) async {
-    _movedUpAt[id] = _clock.elapsed;
+    _movedUpAt[id] ??= _clock.elapsed;
     try {
       while (true) {
         // A listing that is done forgets the requests it still waited for.
@@ -641,14 +646,15 @@ class SftpClient {
     final zone = Zone.current;
     // By offset. There are several if [_downloads] asks for less.
     final pieces = <int, Future<SftpResponsePacket>>{};
-    void send(int offset, int length, {bool isRest = false}) {
+    void send(int offset, int length, {int? restOf}) {
+      final id = _requestId.next;
       final transfer = _Transfer(
-        _requestId.next,
+        id,
         file,
         length,
-        isRest: isRest,
+        restOf: restOf,
         onCut: (bytes) => zone.run(
-          () => send(offset + bytes, length - bytes, isRest: true),
+          () => send(offset + bytes, length - bytes, restOf: id),
         ),
       );
       pieces[offset] = _sendInTurn(

@@ -756,6 +756,56 @@ void registerDomainServicesSftpTransferWindowTests() {
         }
       });
 
+      test('does not send the rest of an expired split read', () {
+        fakeAsync((async) {
+          const limit = Duration(seconds: 5);
+          const chunk = 256 * _kib;
+          final server = _Server(
+            async,
+            bytesPerSecond: 512 * _kib,
+            downloadsLeaveRoom: () => true,
+          );
+          late final SftpFile file;
+          server.time(() async {
+            file = await server.client.open('/home/demo/big');
+            await file.readBytes(length: 2 * _mib);
+          });
+          Future<void> transfer(int offset, int length) => file
+              .read(offset: offset, length: length, chunkSize: chunk)
+              .drain<void>();
+          var packets = 0;
+          server.forgets = (_) {
+            packets++;
+            return true;
+          };
+          // Free enough room at the deadline to cut a queued request
+          // several times in the same turn.
+          Object? result;
+          Duration? ended;
+          final start = async.elapsed;
+          SftpClient.withRequestTimeout(limit, () {
+            transfer(2 * _mib, 64 * _kib).ignore();
+            return transfer(3 * _mib, chunk);
+          }).then<void>(
+            (_) => result = 'success',
+            onError: (Object error) {
+              result = error;
+              ended = async.elapsed - start;
+            },
+          );
+          async.elapse(limit - const Duration(milliseconds: 1));
+          final initial = packets;
+          expect(result, isNull);
+          expect(initial, greaterThan(0));
+          async.elapse(limit * 2);
+          expect(result, isA<TimeoutException>());
+          expect(ended, limit);
+          expect(packets, initial);
+          server.forgets = null;
+          expect(server.time(() => transfer(4 * _mib, _kib)), lessThan(limit));
+        });
+      });
+
       test('ends with its file, in the middle of a read', () {
         for (var moment = 0; moment < 10; moment++) {
           fakeAsync((async) {

@@ -3,7 +3,7 @@ part of 'sftp_client.dart';
 /// A read or write of file data that waits for its turn in a
 /// [_TransferWindow].
 class _Transfer {
-  _Transfer(this.id, this.file, this.bytes, {this.isRest = false, this.onCut});
+  _Transfer(this.id, this.file, this.bytes, {this.restOf, this.onCut});
 
   final int id;
 
@@ -11,14 +11,17 @@ class _Transfer {
 
   int bytes;
 
-  /// Whether it is the rest of a read whose first piece is being sent.
-  final bool isRest;
+  /// The id of the first piece, which is being sent, if this is the rest.
+  final int? restOf;
 
   /// Asks for the rest of a read that is sent for its first [bytes] only.
   final void Function(int bytes)? onCut;
 
   /// Whether it was sent as a piece of a long download that leaves room.
   var _isPiece = false;
+
+  /// How long this request can wait without progress, including in the queue.
+  Duration? _timeout;
 
   late final void Function() _send;
 
@@ -184,7 +187,7 @@ class _TransferWindow {
     // What came before a pause says nothing about the link now.
     if (_underWay.isEmpty) _lastQuick = _clock.elapsed;
     final queue = _waiting[transfer.file] ??= Queue();
-    if (transfer.isRest) {
+    if (transfer.restOf != null) {
       queue.addFirst(transfer);
     } else {
       queue.add(transfer);
@@ -281,6 +284,13 @@ class _TransferWindow {
                       max(2 * _piece, _roomForLong)
           : _underWay.isEmpty || _bytesUnderWay + bytes <= _limit;
       if (!hasRoom) return;
+      // Another timeout can free room before this request's own timer
+      // runs. Leave it for that timer to remove instead of sending it
+      // or giving the remainder a new timeout.
+      if (transfer._timeout case final limit?) {
+        final at = file._client._movedUpAt[transfer.id];
+        if (at == null || _clock.elapsed - at >= limit) return;
+      }
       waiting.removeFirst();
       _waiting.remove(file);
       if (waiting.isNotEmpty) _waiting[file] = waiting;
