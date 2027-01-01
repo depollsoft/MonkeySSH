@@ -34,6 +34,17 @@ class AcpRemoteImageCache {
   var _retainedBytes = 0;
   final _downloads = <String, _Download>{};
 
+  var _disposed = false;
+
+  /// Stops loading images once the chat and its viewer have closed.
+  /// Requests already sent to the host can still finish.
+  void dispose() {
+    _disposed = true;
+    _downloads.clear();
+    _images.clear();
+    _retainedBytes = 0;
+  }
+
   /// The bytes of the file at [path], or null when it cannot be read or holds
   /// more than [maxBytes].
   Future<Uint8List?> read(
@@ -41,8 +52,10 @@ class AcpRemoteImageCache {
     String path, {
     required int maxBytes,
   }) async {
+    if (_disposed) return null;
     try {
       final stat = await sftp.stat(path);
+      if (_disposed) return null;
       final size = stat.size;
       if (size != null && size > maxBytes) return null;
 
@@ -78,6 +91,7 @@ class AcpRemoteImageCache {
         latest = identical(_downloads[path]?.bytes, download.bytes);
         if (latest) _downloads.remove(path);
       }
+      if (_disposed) return null;
       final modifyTime = stat.modifyTime;
       // A length other than the one just reported means that the file changed
       // while it was read.
@@ -93,7 +107,7 @@ class AcpRemoteImageCache {
     }
   }
 
-  static Future<Uint8List?> _download(
+  Future<Uint8List?> _download(
     SftpClient sftp,
     String path,
     int maxBytes,
@@ -101,7 +115,9 @@ class AcpRemoteImageCache {
     final file = await sftp.open(path);
     final builder = BytesBuilder(copy: false);
     try {
+      if (_disposed) return null;
       await for (final chunk in file.read()) {
+        if (_disposed) return null;
         builder.add(chunk);
         // The reported size can be missing or wrong.
         if (builder.length > maxBytes) return null;
@@ -109,7 +125,7 @@ class AcpRemoteImageCache {
     } finally {
       await file.close();
     }
-    return builder.takeBytes();
+    return _disposed ? null : builder.takeBytes();
   }
 
   void _add(String path, _CachedImage image) {

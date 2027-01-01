@@ -4761,6 +4761,80 @@ void registerAgentChatScreenTests({required int slice}) {
     expect((zoomDecode.width, zoomDecode.height), (2048, 128));
   });
 
+  for (final viewer in [false, true]) {
+    testWidgets(
+      viewer
+          ? 'the full-screen image keeps loading if its chat is removed'
+          : 'removing a chat stops its remote image download',
+      (tester) async {
+        const path = '/tmp/preview.png';
+        final png = buildTestPng(80, 40);
+        final ready = Completer<void>();
+        var askedForMore = false;
+        Stream<Uint8List> chunks() async* {
+          await ready.future;
+          yield png;
+          askedForMore = true;
+        }
+
+        final sftp = MockSftpClient();
+        final file = MockSftpFile();
+        when(() => sftp.stat(path))
+            .thenAnswer((_) async => SftpFileAttrs(size: png.length));
+        when(() => sftp.open(path)).thenAnswer((_) async => file);
+        when(file.read).thenAnswer((_) => chunks());
+        when(file.close).thenAnswer((_) async {});
+        final session = fakeAcpSession(
+          timeline: AcpTimeline(
+            entries: [
+              AcpMessageEntry(
+                role: AcpMessageRole.user,
+                order: 0,
+                content: const [
+                  AcpImageContent(data: '', mimeType: 'image/png', uri: path),
+                ],
+              ),
+            ],
+          ),
+        );
+        final manager = FakeAcpSessionManager(sessions: [session]);
+        Widget host({required bool showChat}) => _wrap(
+          manager,
+          embedded: true,
+          showChat: showChat,
+          hasActiveSshSession: true,
+          sftpClient: sftp,
+        );
+        await tester.pumpWidget(host(showChat: true));
+        await tester.pump();
+        verify(file.read).called(1);
+        if (viewer) {
+          await tester.tap(find.byType(AcpInlineImage));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(find.byType(ImageViewerScreen), findsOneWidget);
+        }
+        await tester.pumpWidget(host(showChat: false));
+        expect(find.byType(AgentChatScreen, skipOffstage: false), findsNothing);
+        ready.complete();
+        await tester.pumpAndSettle();
+        expect(askedForMore, viewer);
+        verify(() => sftp.open(path)).called(1);
+        verify(file.close).called(1);
+        verifyNever(sftp.close);
+        if (viewer) {
+          expect(
+            find.descendant(
+              of: find.byType(ImageViewerScreen),
+              matching: find.byType(Image),
+            ),
+            findsOneWidget,
+          );
+        }
+      },
+    );
+  }
+
   testWidgets('file image URI preserves a literal colon suffix over SFTP', (
     tester,
   ) async {

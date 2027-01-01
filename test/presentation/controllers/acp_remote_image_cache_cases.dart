@@ -91,6 +91,16 @@ void registerPresentationControllersAcpRemoteImageCacheTests() {
     Future<Uint8List?> read(String path) =>
         cache.read(host, path, maxBytes: 80);
 
+    test('does not open an image after the chat closes during stat', () async {
+      host.write('/a', 40);
+      final loading = read('/a');
+      cache.dispose();
+      expect(await loading, isNull);
+      expect(await read('/a'), isNull);
+      expect(host.stats, 1);
+      expect(host.downloads, isEmpty);
+    });
+
     test('downloads an unchanged image once', () async {
       host.write('/shot.png', 35);
       final first = await read('/shot.png');

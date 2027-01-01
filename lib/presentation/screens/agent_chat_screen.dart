@@ -1321,6 +1321,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   @override
   void dispose() {
+    if (_imageViewers == 0) _remoteImages.dispose();
     _leaveSharedChat?.call();
     _detachHistory();
     _openChats.remove(_key, _isOnScreen);
@@ -2276,12 +2277,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// image byte cap. Oversized files (declared or streamed) resolve to `null`
   /// so a hostile path can never force an unbounded read into memory.
   Future<Uint8List?> _readRemoteImageBytes(String path) async {
+    if (!mounted) return null;
     final sftp = await _ensureSftpClient();
     if (sftp == null) return null;
     return _remoteImages.read(sftp, path, maxBytes: kAcpMaxInlineImageBytes);
   }
 
+  // A server-driven window switch can remove this chat under the viewer.
+  int _imageViewers = 0;
+
   void _openImageViewer(ui.AcpImageContent image) {
+    _imageViewers++;
     unawaited(
       ImageViewerScreen.open(
         context,
@@ -2296,7 +2302,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             showFrame: false,
           ),
         ),
-      ),
+      ).whenComplete(() {
+        _imageViewers--;
+        if (!mounted && _imageViewers == 0) _remoteImages.dispose();
+      }),
     );
   }
 
