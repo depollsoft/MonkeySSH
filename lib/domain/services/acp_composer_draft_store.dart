@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/acp_attachment.dart';
 import '../models/acp_composer_draft.dart';
+import 'acp_photo_copies.dart';
 import 'acp_session_manager.dart';
 import 'diagnostics_log_service.dart';
 import 'serial_task_queue.dart';
@@ -578,6 +579,7 @@ class AcpComposerDraftStore {
         :final path,
         :final stamp,
         :final mimeType,
+        :final photo,
         :final fallback,
       ):
         AcpDraftFileStamp? current;
@@ -595,6 +597,7 @@ class AcpComposerDraftStore {
           localPath: path,
         );
         _fileStamps[candidate] = stamp;
+        if (photo) unawaited(AcpPhotoCopies.make(candidate));
         return AcpAttachmentDraft(candidate: candidate, fallback: fallback);
       case AcpSavedRemoteFile(
         :final name,
@@ -670,6 +673,7 @@ class AcpComposerDraftStore {
                   path: localPath,
                   stamp: stamp,
                   mimeType: candidate.mimeType,
+                  photo: AcpPhotoCopies.workOn(candidate) != null,
                   fallback: draftAttachment.fallback,
                   addedAt: addedAt,
                 );

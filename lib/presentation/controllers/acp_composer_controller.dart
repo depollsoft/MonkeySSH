@@ -19,6 +19,7 @@ import '../../domain/models/acp_updates.dart';
 import '../../domain/models/acp_writer_lease.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/services/acp_attachment_service.dart';
+import '../../domain/services/acp_photo_copies.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../models/acp_slash_command.dart';
 import '../widgets/acp_markdown_virtualization.dart'
@@ -164,8 +165,12 @@ class AcpComposerAttachment {
   /// User-visible file name.
   String get name => candidate.name;
 
+  /// What is sent: the smaller copy of a photo once it is there, else
+  /// [candidate].
+  AcpAttachmentCandidate get sent => AcpPhotoCopies.current(candidate);
+
   /// Whether this attachment resolves to an image, for thumbnail rendering.
-  bool get isImage => (candidate.mimeType ?? '').startsWith('image/');
+  bool get isImage => (sent.mimeType ?? '').startsWith('image/');
 
   /// Whether this attachment looks like audio, from its MIME type or name.
   bool get isAudio =>
@@ -624,6 +629,9 @@ class AcpComposerController extends ChangeNotifier {
           fallback: attachment.fallback,
         ),
     ]);
+    for (final attachment in draft.attachments.take(room)) {
+      _showPhotoCopy(attachment.candidate);
+    }
     if (notice != null) {
       final dropped = draft.attachments.skip(room);
       _restoredDraftNotice = AcpRestoredDraftNotice(
@@ -641,6 +649,12 @@ class AcpComposerController extends ChangeNotifier {
     notifyListeners();
     return true;
   }
+
+  /// Shows the smaller copy of a photo as soon as it is there.
+  void _showPhotoCopy(AcpAttachmentCandidate photo) =>
+      AcpPhotoCopies.workOn(photo)?.then((_) {
+        if (!_disposed) notifyListeners();
+      });
 
   /// Hides the restored-draft notice, keeping the draft.
   void dismissRestoredDraftNotice() {
@@ -809,10 +823,13 @@ class AcpComposerController extends ChangeNotifier {
         _clientCommandForDraft(_text) != null) {
       return 'Finish the current command first.';
     }
+    // An agent that takes no pictures gets a photo as it is, as a file.
+    AcpAttachmentCandidate sent(AcpComposerAttachment item) =>
+        promptCapabilities.image ? item.sent : item.candidate;
     if (file != null) {
       final used = _attachments.fold<int>(
         0,
-        (sum, item) => sum + (item.candidate.sizeBytes ?? 0),
+        (sum, item) => sum + (sent(item).sizeBytes ?? 0),
       );
       if (!canAddAttachment ||
           file.bytes.length > limits.maxFileBytes ||
@@ -830,7 +847,7 @@ class AcpComposerController extends ChangeNotifier {
         'This draft would be too large to send. Shorten it or remove an attachment.';
     if (remaining < 0) return tooLarge;
     for (final (candidate, fallback) in [
-      for (final item in _attachments) (item.candidate, item.fallback),
+      for (final item in _attachments) (sent(item), item.fallback),
       if (file != null) (file, AcpAttachmentFallback.reject),
     ]) {
       try {
@@ -877,7 +894,7 @@ class AcpComposerController extends ChangeNotifier {
   /// command mode. There is deliberately no send or queue operation here.
   bool appendShare(String text, AcpMemoryAttachmentCandidate? file) {
     if (sharedDraftProblem(file, text: text) != null) return false;
-    if (file != null && !addAttachment(file.asInlineOnly())) {
+    if (file != null && !addAttachment(file.asInlineOnly(), photo: true)) {
       return false;
     }
     if (text.isNotEmpty) setText(_textWithShare(text));
@@ -889,7 +906,10 @@ class AcpComposerController extends ChangeNotifier {
   /// Obvious oversize selections (whose reported size already exceeds the
   /// per-file limit) and count-limit violations are rejected here, before the
   /// UI accepts them, and surface a content-free [error].
-  bool addAttachment(AcpAttachmentCandidate candidate) {
+  ///
+  /// With [photo], work on a smaller copy starts at once if [candidate] is a
+  /// photo. Leave it out where the user chose a file to be sent as it is.
+  bool addAttachment(AcpAttachmentCandidate candidate, {bool photo = false}) {
     if (!isEditable) {
       return false;
     }
@@ -918,6 +938,10 @@ class AcpComposerController extends ChangeNotifier {
         candidate: candidate,
       ),
     );
+    if (photo) {
+      unawaited(AcpPhotoCopies.make(candidate));
+      _showPhotoCopy(candidate);
+    }
     _error = null;
     notifyListeners();
     return true;

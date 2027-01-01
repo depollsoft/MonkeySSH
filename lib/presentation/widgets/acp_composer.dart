@@ -7,6 +7,7 @@ import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:mime/mime.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../app/theme.dart';
@@ -950,7 +951,9 @@ class _AcpComposerState extends State<AcpComposer>
 
   void _addPastedImage(Uint8List bytes, {required String mimeType}) {
     if (!_controller.isEditable || bytes.isEmpty) return;
-    final extension = switch (mimeType.toLowerCase()) {
+    // The clipboard calls every picture a PNG.
+    final type = lookupMimeType('', headerBytes: bytes) ?? mimeType;
+    final extension = switch (type.toLowerCase()) {
       'image/jpeg' || 'image/jpg' => 'jpg',
       'image/gif' => 'gif',
       'image/webp' => 'webp',
@@ -960,8 +963,9 @@ class _AcpComposerState extends State<AcpComposer>
       AcpAttachmentCandidate.memory(
         name: 'Pasted image.$extension',
         bytes: bytes,
-        mimeType: mimeType,
+        mimeType: type,
       ),
+      photo: true,
     );
     _focusNode.requestFocus();
   }
@@ -1042,7 +1046,7 @@ class _AcpComposerState extends State<AcpComposer>
       case _AcpAddAction.sideChat:
         await _controller.onSideChat?.call('');
       case _AcpAddAction.photos:
-        await _addAttachments(actions.pickPhotos);
+        await _addAttachments(actions.pickPhotos, photos: true);
       case _AcpAddAction.files:
         await _addAttachments(actions.pickFiles);
       case _AcpAddAction.audio:
@@ -1054,7 +1058,10 @@ class _AcpComposerState extends State<AcpComposer>
     }
   }
 
-  Future<void> _addAttachments(AcpAttachmentPick? source) async {
+  Future<void> _addAttachments(
+    AcpAttachmentPick? source, {
+    bool photos = false,
+  }) async {
     if (source == null || !_controller.canAddAttachment) {
       return;
     }
@@ -1078,7 +1085,7 @@ class _AcpComposerState extends State<AcpComposer>
       return;
     }
     for (final candidate in candidates) {
-      if (!_controller.addAttachment(candidate)) {
+      if (!_controller.addAttachment(candidate, photo: photos)) {
         break;
       }
     }

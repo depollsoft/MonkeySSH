@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_composer_draft.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/services/acp_composer_draft_store.dart';
+import 'package:monkeyssh/domain/services/acp_photo_copies.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import '../../helpers/recording_diagnostics_logger.dart';
@@ -213,6 +214,24 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
       final remote =
           draft.attachments[2].candidate as AcpRemoteFileAttachmentCandidate;
       expect(remote.remotePath, '/home/dev/notes.md');
+    });
+
+    test('only a photo is made smaller again after a restart', () async {
+      final photo = _localFile();
+      await AcpPhotoCopies.make(photo.candidate);
+      await store().save(
+        _identity,
+        AcpComposerDraftSnapshot(text: '', attachments: [photo, _localFile()]),
+      );
+
+      final draft = (await store().open(_identity)).draft;
+      expect(
+        [
+          for (final attachment in draft.attachments)
+            AcpPhotoCopies.workOn(attachment.candidate) != null,
+        ],
+        [true, false],
+      );
     });
 
     test('drafts are kept per session', () async {

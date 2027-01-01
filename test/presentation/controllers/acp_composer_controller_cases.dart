@@ -1,9 +1,11 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -758,6 +760,48 @@ void registerPresentationControllersAcpComposerControllerTests() {
       expect(controller.canCancel, isTrue);
       await controller.cancel();
       expect(manager.cancelCount, 1);
+    });
+
+    test('a photo goes out smaller even when sent at once, a chosen file as '
+        'it is', () async {
+      final manager = RecordingAcpSessionManager();
+      final controller = _controller(manager, session: _session(image: true));
+      addTearDown(controller.dispose);
+      final bytes = img.encodeJpg(
+        img.Image(width: 700, height: 700)..clear(img.ColorRgb8(9, 99, 200)),
+      );
+      final large = Uint8List(400000)..setAll(0, bytes);
+      AcpAttachmentCandidate photo() =>
+          AcpAttachmentCandidate.memory(name: 'a.jpg', bytes: large);
+
+      controller
+        ..addAttachment(photo(), photo: true)
+        ..addAttachment(photo());
+      expect(await controller.send(), isTrue);
+
+      final [small, whole] = manager.prompts.single.cast<AcpImageContent>();
+      expect(small.data.length, lessThan(large.length ~/ 4));
+      expect(base64Decode(whole.data), large);
+    });
+
+    test('shows the smaller copy of a photo as soon as it is there', () async {
+      final controller = _controller(RecordingAcpSessionManager());
+      addTearDown(controller.dispose);
+      final candidate = AcpAttachmentCandidate.memory(
+        name: 'a.jpg',
+        bytes: Uint8List(400000)
+          ..setAll(0, img.encodeJpg(img.Image(width: 700, height: 700))),
+      );
+      controller.addAttachment(candidate, photo: true);
+      expect(controller.attachments.single.sent, same(candidate));
+
+      final shown = Completer<void>();
+      controller.addListener(shown.complete);
+      await shown.future;
+      final attachment = controller.attachments.single;
+      expect(attachment.sent.sizeBytes, lessThan(100000));
+      expect(attachment.isImage, isTrue);
+      expect(attachment.candidate, same(candidate));
     });
 
     test('rejects oversize and over-count attachments before accepting', () {

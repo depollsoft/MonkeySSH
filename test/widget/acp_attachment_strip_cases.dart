@@ -1,12 +1,16 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
+import 'package:monkeyssh/domain/services/acp_photo_copies.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/widgets/acp_attachment_strip.dart';
+import 'package:monkeyssh/presentation/widgets/acp_resource_chip.dart';
 
 import '../helpers/tooltip_finder.dart';
 
@@ -81,6 +85,35 @@ void registerAcpAttachmentStripTests() {
       expect(find.text('log.txt'), findsOneWidget);
       expect(find.byType(Image), findsOneWidget);
       expect(find.byIcon(Icons.cloud_outlined), findsOneWidget);
+    });
+
+    testWidgets('shows a picked photo and its size once it is smaller', (
+      tester,
+    ) async {
+      final folder = Directory.systemTemp.createTempSync('photo');
+      addTearDown(() => folder.deleteSync(recursive: true));
+      final file = File('${folder.path}/a.jpg')
+        ..writeAsBytesSync(
+          Uint8List(400000)
+            ..setAll(0, img.encodeJpg(img.Image(width: 700, height: 700))),
+        );
+      final photo = AcpAttachmentCandidate.localFile(
+        name: 'a.jpg',
+        openRead: file.openRead,
+        sizeBytes: 400000,
+        localPath: file.path,
+      );
+      final attachment = _attachment(id: 'a', candidate: photo);
+      await _pump(tester, attachments: [attachment]);
+      expect(find.byType(Image), findsNothing);
+
+      await tester.runAsync(() => AcpPhotoCopies.make(photo));
+      await _pump(tester, attachments: [attachment]);
+      expect(find.byType(Image), findsOneWidget);
+      expect(
+        find.text(formatResourceSize(attachment.sent.sizeBytes!)),
+        findsOneWidget,
+      );
     });
 
     testWidgets('shows a progress bar while uploading', (tester) async {
