@@ -14,6 +14,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/incoming_share_bridge.dart';
@@ -5439,6 +5441,59 @@ void main() {
       }
       await _tearDownMarkdownBrowser(tester);
     });
+
+    for (final webFirst in [true, false]) {
+      final first = webFirst ? 'web' : 'SFTP';
+      testWidgets(
+        'Markdown starts both image sources with four slots ($first first)',
+        (tester) async {
+          final release = Completer<void>();
+          final web = <String>[];
+          final remote = <String>[];
+          const base = 'https://images.example.org';
+          final badges = [
+            for (var i = 1; i <= 5; i++) '![badge]($base/$i.png)',
+          ];
+          final shots = [for (var i = 1; i <= 5; i++) '![shot](s$i.png)'];
+          final images = webFirst
+              ? [...badges, ...shots]
+              : [...shots, ...badges];
+          await http.runWithClient(
+            () async {
+              final host = await _pumpMarkdownBrowser(
+                tester,
+                readme: images.join(' '),
+              );
+              for (var i = 1; i <= 5; i++) {
+                when(() => host.sftp.open('/home/demo/s$i.png'))
+                    .thenAnswer((_) async {
+                      remote.add('$i.png');
+                      await release.future;
+                      return host.sftp.open('/home/demo/docs/shot.png');
+                    });
+              }
+              await _openReadme(tester);
+              expect(webFirst ? web : remote, ['1.png', '2.png', '3.png']);
+              expect(webFirst ? remote : web, ['1.png']);
+              release.complete();
+              await tester.pumpAndSettle();
+              expect(find.byType(Image), findsNWidgets(10));
+              expect(web, remote);
+              await _tearDownMarkdownBrowser(tester);
+            },
+            () => MockClient((request) async {
+              web.add(request.url.pathSegments.last);
+              await release.future;
+              return http.Response.bytes(
+                _decodablePngBytes,
+                200,
+                headers: {'content-type': 'image/png'},
+              );
+            }),
+          );
+        },
+      );
+    }
 
     testWidgets('a stalled image read gives its load slot back', (
       tester,
