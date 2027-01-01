@@ -2524,7 +2524,13 @@ exit 17
           await select(suppress: true);
           level.value = UserEngagement.away;
           await select();
-          expect(selections, [null, null, supported ? true : null, null, null]);
+          expect(selections, [
+            null,
+            null,
+            if (supported) true else null,
+            null,
+            null,
+          ]);
           expect(server.paces, [null, 1000, 120000]);
           expect(server.hidden, isTrue);
           expect(server.paused.last, isTrue);

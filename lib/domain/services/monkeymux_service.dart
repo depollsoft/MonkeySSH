@@ -549,6 +549,7 @@ class MonkeyMuxServerStatus {
   /// for native chats.
   bool get supportsOutputPace => capabilities.contains('output-pace-v1');
 
+  /// Whether a selection can release its replay before the terminal is visible.
   bool get supportsSelectReplay => capabilities.contains('select-replay-v1');
 
   /// Whether chat views and push attendance are independent of the terminal.
