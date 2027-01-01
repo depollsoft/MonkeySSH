@@ -6148,7 +6148,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _scheduleMonkeyMuxResizeSync(session, columns: columns, rows: rows);
   }
 
-  void _scheduleMonkeyMuxResizeRedrawFollowUp(SshSession session) {
+  void _scheduleMonkeyMuxResizeRedrawFollowUp(
+    SshSession session, {
+    bool canWait = true,
+  }) {
     if (!_isMonkeyMuxSession(session)) {
       return;
     }
@@ -6175,6 +6178,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           // another redraw would make it lay out and re-emit its whole frame a
           // second time for nothing, which on a long agent transcript is
           // hundreds of kilobytes over the wire.
+          return;
+        }
+        // The first check can beat even the resize reply on a slow link.
+        // Give the normal repaint one more interval to arrive, but still
+        // recover a blank pane if the reply never comes.
+        if (canWait && _monkeyMuxResizeSyncInFlight) {
+          _scheduleMonkeyMuxResizeRedrawFollowUp(session, canWait: false);
           return;
         }
         unawaited(
