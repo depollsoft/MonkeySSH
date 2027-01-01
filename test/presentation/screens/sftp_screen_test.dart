@@ -4998,8 +4998,9 @@ void main() {
           .thenAnswer((_) async => file);
       when(() => file.readBytes(length: text.length))
           .thenAnswer((_) async => utf8.encode(text));
-      when(() => file.readBytes(offset: text.length, length: 1))
-          .thenAnswer((_) async => throw SSHStateError('lost connection'));
+      when(() => file.readBytes(offset: text.length, length: 1)).thenAnswer(
+        (_) => Future<Uint8List>.error(SSHStateError('lost connection')),
+      );
       when(file.close).thenAnswer((_) async {});
       await tester.tap(find.text('README.md'));
       await tester.pumpAndSettle();
