@@ -11305,19 +11305,16 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     return probe;
   }
 
-  /// Waits for any in-flight resume liveness probe targeting [hostId] (or
-  /// [connectionId] when provided) so callers do not attach to a session that
-  /// is about to be disconnected as unresponsive.
+  /// Waits for the selected connection's resume probe. When choosing among
+  /// a host's connections, omit [connectionId] to wait for all candidates.
   Future<void> waitForResumeLivenessProbe({
     required int hostId,
     int? connectionId,
   }) async {
     final matching = <Future<void>>[
       for (final entry in _resumeLivenessProbesByConnection.entries)
-        if ((connectionId != null &&
-                entry.key == connectionId &&
-                entry.value.hostId == hostId) ||
-            entry.value.hostId == hostId)
+        if (entry.value.hostId == hostId &&
+            (connectionId == null || entry.key == connectionId))
           entry.value.future,
     ];
     if (matching.isEmpty) {

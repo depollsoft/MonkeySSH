@@ -136,13 +136,17 @@ class _Sessions extends TestActiveSessionsNotifier {
   }
 
   Completer<void>? probe;
+  Completer<void>? otherProbes;
+  final probeTargets = <int?>[];
 
   @override
   Future<void> waitForResumeLivenessProbe({
     required int hostId,
     int? connectionId,
   }) async {
+    probeTargets.add(connectionId);
     await probe?.future;
+    if (connectionId == null) await otherProbes?.future;
   }
 
   @override
@@ -789,10 +793,15 @@ void main() {
       expect(container.read(lastSessionProvider)?.connection?.id, 4);
       router.pop();
       await tester.pumpAndSettle();
+      sessions.probeTargets.clear();
+      sessions.otherProbes = Completer<void>();
       await tester.tap(find.text(_title));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       await tester.pump(const Duration(seconds: 1));
+      expect(sessions.probeTargets, [first.connectionId]);
+      expect(find.byType(MonkeyTerminalView), findsOneWidget);
+      sessions.otherProbes!.complete();
       expect(first.commands, [null]);
       expect(second.commands, isEmpty);
       verifyNever(() => first.shell.write(any()));
@@ -828,6 +837,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
       await tester.pump(const Duration(seconds: 1));
       final chat = tester.widget<AgentChatScreen>(find.byType(AgentChatScreen));
+      expect(sessions.probeTargets, [first.connectionId]);
       expect(chat.embedded, isTrue);
       expect(chat.hostId, selected.hostId);
       expect(chat.providerId, selected.providerId);
@@ -886,6 +896,38 @@ void main() {
       expect(find.text(_title), findsNothing);
     },
   );
+
+  testWidgets('Continue waits for other probes after losing its shell', (
+    tester,
+  ) async {
+    rememberWindow();
+    sessions
+      ..probe = Completer<void>()
+      ..otherProbes = Completer<void>();
+    await pumpHome(tester);
+    await tester.tap(find.text(_title));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 480));
+    expect(sessions.probeTargets, [first.connectionId]);
+
+    first.lost = true;
+    sessions.close(first.connectionId);
+    sessions.probe!.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 480));
+    expect(container.read(lastSessionProvider)?.connection, isNull);
+    expect(sessions.probeTargets, [first.connectionId, null]);
+    expect(find.byType(TerminalScreen), findsOneWidget);
+    expect(find.byType(MonkeyTerminalView), findsNothing);
+    expect(sessions.attempts, 0);
+
+    sessions.close(second.connectionId);
+    sessions.otherProbes!.complete();
+    await tester.pumpAndSettle();
+    expect(sessions.attempts, 1);
+    expect(second.commands, isEmpty);
+    expect(find.byType(TerminalScreen), findsNothing);
+  });
 
   testWidgets('locking during a liveness check prevents any shell handoff', (
     tester,
@@ -1962,6 +2004,7 @@ void main() {
         for (var i = 0; i < 12; i++) {
           await tester.pump(const Duration(milliseconds: 100));
         }
+        expect(sessions.probeTargets, [null]);
         expect(remote.commands.single, contains('--existing'));
         expect(remote.loginFallbacks, [false]);
         verifyNever(() => mux.recoveryOffer(remote, any(), _workspace));

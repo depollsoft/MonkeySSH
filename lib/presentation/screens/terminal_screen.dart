@@ -4295,10 +4295,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         : null;
     await sessions.waitForResumeLivenessProbe(
       hostId: widget.hostId,
-      connectionId: validWidgetConnectionId,
+      connectionId: widget.continueTarget == null
+          ? validWidgetConnectionId
+          : widget.continueTarget?.connection?.id,
     );
     if (!mounted) return;
     if (widget.continueTarget case final target?) {
+      // A live bookmark can only open its original shell. If its probe
+      // detached it, Continue may now adopt a different connection.
+      if (target.connection != null &&
+          ref.read(lastSessionProvider) == target.detached) {
+        await sessions.waitForResumeLivenessProbe(hostId: widget.hostId);
+        if (!mounted) return;
+      }
       await _continueSession(target, sessions);
       return;
     }
@@ -4321,6 +4330,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       if (preferredSession == null ||
           !isReusableLiveSession(preferredSession)) {
+        // Falling back can select a different connection to this host.
+        // Its resume probe may still be running.
+        await sessions.waitForResumeLivenessProbe(hostId: widget.hostId);
+        if (!mounted) return;
         connectionId = null;
       }
     }
