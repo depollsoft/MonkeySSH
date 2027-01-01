@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/services.dart';
-import 'package:highlight/highlight.dart' show highlight;
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -90,11 +89,10 @@ List<TextSpan> buildAcpHighlightSpans(
   }
   try {
     debugOnAcpCodeBlockHighlightParse?.call();
-    final nodes = highlight.parse(code, language: language).nodes;
-    if (nodes == null || nodes.isEmpty) {
-      return [TextSpan(text: code)];
-    }
-    return convertHighlightNodes(nodes, theme);
+    final nodes = parseHighlightNodes(code, language: language);
+    return nodes == null
+        ? [TextSpan(text: code)]
+        : convertHighlightNodes(nodes, theme);
   } on Object {
     return [TextSpan(text: code)];
   }
