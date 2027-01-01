@@ -1689,15 +1689,17 @@ final _terminalFilePathLineSuffixPattern = RegExp(
 
 // A wrapped `L360:430` range only follows an extension (`main.dartL360:430`);
 // a bare `L12` belongs to the name (`/data/MODEL12`).
+// Check for a complete L suffix before looking back for an extension.
+// Otherwise every L in a long token scans back through the same letters.
 final _terminalFilePathStackTraceSuffixPattern = RegExp(
-  r'(?:(?<=\.[A-Za-z0-9]+)L\d+(?::\d+)?|:\d+(?::\d+)?)$',
+  r'(?:(?=L\d+(?::\d+)?$)(?<=\.[A-Za-z0-9]+)L|:)\d+(?::\d+)?$',
 );
 
 final _terminalFilePathShellOperatorSuffixPattern = RegExp(
   r'(?:&&|\|\||[&;|])+$',
 );
 
-final _terminalWrappedCountSuffixPattern = RegExp(r'\d+$');
+final _terminalWrappedCountSuffixPattern = RegExp(r'\)\d+$');
 
 final _terminalStandalonePathMetadataPattern = RegExp(
   r'^(?:L\d+(?::\d+)?|:\d+(?::\d+)?)(?:\s|\(|$)',
@@ -1946,14 +1948,9 @@ String trimTerminalFilePathCandidate(String text) {
 
 String _trimWrappedTerminalFilePathCountSuffix(String text) {
   final match = _terminalWrappedCountSuffixPattern.firstMatch(text);
-  if (match == null || match.start == 0) {
-    return text;
-  }
+  if (match == null) return text;
 
-  final prefix = text.substring(0, match.start);
-  if (!prefix.endsWith(')')) {
-    return text;
-  }
+  final prefix = text.substring(0, match.start + 1);
 
   final openParenCount = '('.allMatches(prefix).length;
   final closeParenCount = ')'.allMatches(prefix).length;
