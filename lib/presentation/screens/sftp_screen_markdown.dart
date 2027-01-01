@@ -319,7 +319,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
   Future<Uint8List?> _loadMarkdownImage(
     MarkdownImageSource source,
     _MarkdownView view,
-  ) => _markdownImageCache.load(source.cacheKey, view, (wanted) async {
+  ) => _markdownImageCache.load(source, view, (wanted) async {
     switch (source) {
       case MarkdownRemoteImageSource():
         return _readMarkdownRemoteImage(source, wanted);
@@ -441,16 +441,18 @@ class _MarkdownImageCache {
   var _retainedBytes = 0;
   var _deliveredBytes = 0;
   var _activeLoads = 0;
+  var _webLoads = 0;
   var _generation = 0;
 
-  /// Loads the image [key] for [view], unless it is there or on its way.
+  /// Loads the image [source] for [view], unless it is there or on its way.
   ///
   /// [fetch] is given a function that tells whether anyone still waits.
   Future<Uint8List?> load(
-    String key,
+    MarkdownImageSource source,
     _MarkdownView view,
     Future<Uint8List?> Function(bool Function() wanted) fetch,
   ) {
+    final key = source.cacheKey;
     final existing = _entries[key];
     if (existing != null) {
       existing.views.add(view);
@@ -459,7 +461,8 @@ class _MarkdownImageCache {
     final generation = _generation;
     final views = {view};
     bool wanted() => views.any((view) => view.wantsImages);
-    final future = _limited(fetch, wanted).then<Uint8List?>(
+    final web = source is MarkdownWebImageSource;
+    final future = _limited(fetch, wanted, web: web).then<Uint8List?>(
       (bytes) {
         if (generation != _generation) {
           return bytes;
@@ -519,25 +522,36 @@ class _MarkdownImageCache {
 
   Future<Uint8List?> _limited(
     Future<Uint8List?> Function(bool Function() wanted) fetch,
-    bool Function() wanted,
-  ) async {
+    bool Function() wanted, {
+    required bool web,
+  }) async {
+    // A row of web badges can take all four slots before the document's
+    // first screenshot gets a turn, or vice versa. Give the other source
+    // the last slot if it asks during the same build. Otherwise start the
+    // next image in a microtask, without waiting for a download to finish.
+    final sameSource = web ? _webLoads : _activeLoads - _webLoads;
+    var yieldSlot = sameSource == _maxConcurrentLoads - 1;
     while (true) {
       if (!wanted()) {
         _wakeNext();
         return null;
       }
       if (_activeLoads < _maxConcurrentLoads) {
-        break;
+        if (!yieldSlot) break;
+        if (_waiting.isEmpty) scheduleMicrotask(_wakeNext);
       }
+      yieldSlot = false;
       final turn = Completer<void>();
       _waiting.add(turn);
       await turn.future;
     }
     _activeLoads++;
+    if (web) _webLoads++;
     try {
       return await fetch(wanted);
     } finally {
       _activeLoads--;
+      if (web) _webLoads--;
       _wakeNext();
     }
   }
