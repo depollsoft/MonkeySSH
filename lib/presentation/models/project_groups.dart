@@ -76,28 +76,18 @@ typedef ProjectOverview = ({
   /// The other projects, by name.
   List<ProjectGroup> saved,
 
-  /// Hosts without a saved project, in the user's order.
+  /// Default host shortcuts in the user's order, unless already shown live.
   List<Host> hosts,
 
-  /// Connections without a project. A host row normally stands in for its
-  /// default workspace unless a search needs its individual windows.
+  /// Connections without a project. Hosts without saved projects show their
+  /// own connections unless a search needs individual windows.
   List<ProjectConnection> connections,
 });
 
-/// Whether [connection] shows the workspace that [host] opens by itself.
-bool _showsDefault(ProjectConnection connection, Host? host) =>
-    connection.project == connection.agentWorkspace ||
-    host != null &&
-        connection.project ==
-            resolvePreferredTmuxSessionName(
-              structuredSessionName: host.tmuxSessionName,
-              autoConnectCommand: host.autoConnectCommand,
-            );
-
 /// Groups [hosts] and [connections] by project name.
 ///
-/// Projects whose key is in [pinned] come first, then open ones. A host's default workspace is no project: it is
-/// usually named after the host, and opening the host opens it.
+/// Pinned projects come first, then open ones. A host's default workspace
+/// belongs under no project, where the host itself opens it.
 ProjectOverview groupByProject({
   required List<Host> hosts,
   required List<ProjectConnection> connections,
@@ -110,13 +100,27 @@ ProjectOverview groupByProject({
   };
   final live = <(int, String), List<int>>{};
   final loose = <ProjectConnection>[];
+  final openDefaults = <int>{};
   for (final connection in connections) {
     final (:hostId, :project, id: _, agentWorkspace: _) = connection;
-    final isSaved =
-        savedByHost[hostId]?.any((saved) => saved.name == project) ?? false;
+    final host = hostById[hostId];
+    final saved = savedByHost[hostId];
+    final isSaved = saved?.any((entry) => entry.name == project) ?? false;
+    final workspace = resolvePreferredTmuxSessionName(
+      structuredSessionName: host?.tmuxSessionName,
+      autoConnectCommand: host?.autoConnectCommand,
+    );
     if (project == null ||
-        !isSaved && _showsDefault(connection, hostById[hostId])) {
-      loose.add(connection);
+        !isSaved &&
+            (project == workspace || project == connection.agentWorkspace)) {
+      // A host without projects already shows its own connections, except
+      // when a search needs to look inside their windows.
+      if (saved == null || saved.isNotEmpty) {
+        loose.add(connection);
+        if (project == workspace) openDefaults.add(hostId);
+      } else if (includeDefaultWorkspaces && project != null) {
+        loose.add(connection);
+      }
     } else {
       (live[(hostId, project)] ??= []).add(connection.id);
     }
@@ -126,7 +130,7 @@ ProjectOverview groupByProject({
   void add(ProjectHostEntry entry) =>
       (groups[projectKey(entry.project.name)] ??= []).add(entry);
 
-  final withoutProject = <Host>[];
+  final shortcuts = <Host>[];
   for (final host in hosts) {
     final saved = savedByHost[host.id]!;
     for (final project in saved) {
@@ -151,7 +155,9 @@ ProjectOverview groupByProject({
         ),
       );
     }
-    if (saved.isEmpty) withoutProject.add(host);
+    // Hosts with projects have separate rows for live default connections.
+    // A detached shell or an agent in another workspace cannot open the default.
+    if (!openDefaults.contains(host.id)) shortcuts.add(host);
   }
   for (final MapEntry(:key, :value) in live.entries) {
     add(
@@ -171,7 +177,6 @@ ProjectOverview groupByProject({
         hosts: groups[name]!,
       ),
   ];
-  final listed = {for (final host in withoutProject) host.id};
   return (
     pinned: [...sorted.where((group) => pinned.contains(group.key))],
     open: [
@@ -180,13 +185,8 @@ ProjectOverview groupByProject({
     saved: [
       ...sorted.where((group) => !group.isOpen && !pinned.contains(group.key)),
     ],
-    hosts: withoutProject,
-    connections: [
-      for (final connection in loose)
-        if (!listed.contains(connection.hostId) ||
-            includeDefaultWorkspaces && connection.project != null)
-          connection,
-    ],
+    hosts: shortcuts,
+    connections: loose,
   );
 }
 
@@ -231,11 +231,10 @@ ProjectOverview filterProjects(
         ProjectGroup(name: group.name, hosts: hosts),
   ];
   final hostById = {for (final host in hosts) host.id: host};
-  final listed = {for (final host in overview.hosts) host.id};
   bool matchesConnection(ProjectConnection connection) {
     final host = hostById[connection.hostId];
     if (host != null && hostMatchesQuery(host, query)) {
-      return !listed.contains(host.id);
+      return host.additionalProjects.isNotEmpty;
     }
     return connection.project != null &&
         matchesWindow != null &&

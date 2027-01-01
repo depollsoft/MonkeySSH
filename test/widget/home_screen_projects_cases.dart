@@ -411,7 +411,11 @@ void registerHomeProjectsCases() {
         'api': ['Studio', 'Linux'],
         'docs': ['Linux'],
       });
-      expect(overview.hosts.single.label, 'Router');
+      expect(overview.hosts.map((host) => host.label), [
+        'Studio',
+        'Linux',
+        'Router',
+      ]);
       expect(overview.open.single.hosts.single.connectionIds, [7]);
     });
 
@@ -563,6 +567,11 @@ void registerHomeProjectsCases() {
   group('projects view', () {
     setUpAll(() => registerFallbackValue(_pullRequest));
 
+    Finder inProject(String project, String text) => find.descendant(
+      of: find.byKey(ValueKey('project-$project')),
+      matching: find.text(text),
+    );
+
     final defaultHosts = [
       projectHost(
         1,
@@ -680,8 +689,8 @@ void registerHomeProjectsCases() {
     testWidgets('nests each host and its windows under the project', (
       tester,
     ) async {
-      await pump(tester);
-      double top(String text) => tester.getTopLeft(find.text(text)).dy;
+      await pump(tester, size: const Size(390, 1100));
+      double top(String text) => tester.getTopLeft(find.text(text).first).dy;
       final order = [
         'open',
         'app',
@@ -721,8 +730,8 @@ void registerHomeProjectsCases() {
       tester,
     ) async {
       final home = await pump(tester);
-      Future<void> open(String text) async {
-        await tester.tap(find.text(text));
+      Future<void> open(Finder row) async {
+        await tester.tap(row);
         await tester.pumpAndSettle();
         expect(find.text('terminal page'), findsOneWidget);
         GoRouter.of(tester.element(find.text('terminal page'))).pop();
@@ -731,11 +740,11 @@ void registerHomeProjectsCases() {
         expect(find.text('open'), findsOneWidget);
       }
 
-      await open('Studio');
+      await open(inProject('app', 'Studio'));
       expect(home.routes.last, '/terminal/1?connectionId=1');
-      await open('Linux');
+      await open(inProject('app', 'Linux'));
       expect(home.routes.last, '/terminal/2?project=app');
-      await open('docs');
+      await open(find.text('docs'));
       expect(home.routes.last, '/terminal/1?project=docs');
       await tester.pumpWidget(const SizedBox());
     });
@@ -744,7 +753,7 @@ void registerHomeProjectsCases() {
       tester,
     ) async {
       final home = await pump(tester);
-      await tester.longPress(find.text('Studio'));
+      await tester.longPress(inProject('app', 'Studio'));
       await tester.pumpAndSettle();
       expect(find.text('Edit host'), findsOneWidget);
       await tester.tap(find.text('Disconnect project'));
@@ -768,7 +777,7 @@ void registerHomeProjectsCases() {
           LiveProject(2, 'app', [], assigned: null, attached: null),
         ],
       );
-      await tester.tap(find.text('Linux'));
+      await tester.tap(inProject('app', 'Linux'));
       await tester.pumpAndSettle();
       expect(home.routes.last, '/terminal/2?connectionId=2');
       await tester.pumpWidget(const SizedBox());
@@ -1041,13 +1050,49 @@ void registerHomeProjectsCases() {
           LiveProject(1, 'app', [_window(0, 'shell')], isAssigned: false),
         ],
       );
-      await tester.longPress(find.text('Studio'));
+      await tester.longPress(inProject('app', 'Studio'));
       await tester.pumpAndSettle();
       home.sessions.detach(1);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Disconnect project'));
       await tester.pumpAndSettle();
       expect(home.sessions.disconnected, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('no project opens the default alongside a live project', (
+      tester,
+    ) async {
+      final home = await pump(tester, hosts: [defaultHosts.first]);
+      final row = find.byKey(const ValueKey('project-host-1'));
+      expect(row, findsOneWidget);
+      expect(
+        tester.getTopLeft(row).dy,
+        greaterThan(tester.getTopLeft(find.text('no project')).dy),
+      );
+      expect(find.text('app'), findsOneWidget);
+      expect(find.text('docs'), findsOneWidget);
+      await tester.tap(find.descendant(of: row, matching: find.text('Studio')));
+      await tester.pumpAndSettle();
+      expect(home.routes, ['/terminal/1?project=studio']);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a plain host opens its first project from no project', (
+      tester,
+    ) async {
+      final home = await pump(
+        tester,
+        hosts: [
+          projectHost(1, 'Linux', projects: [project('web'), project('api')]),
+        ],
+        live: const [],
+      );
+      expect(find.text('web'), findsOneWidget);
+      expect(find.text('api'), findsOneWidget);
+      await tester.tap(find.text('Linux'));
+      await tester.pumpAndSettle();
+      expect(home.routes, ['/terminal/1?project=web']);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -1063,6 +1108,7 @@ void registerHomeProjectsCases() {
       expect(find.text('studio'), findsNothing);
       expect(find.text('shell'), findsNothing);
       expect(top('no project'), lessThan(top('Connection #1')));
+      expect(find.byKey(const ValueKey('project-host-1')), findsNothing);
       // It lines up with the host rows it sits among.
       double left(String text) => tester.getTopLeft(find.text(text)).dx;
       expect(left('Connection #1'), left('Router'));
@@ -1096,7 +1142,7 @@ void registerHomeProjectsCases() {
 
     testWidgets('a detached terminal leaves its saved project', (tester) async {
       final home = await pump(tester);
-      await tester.longPress(find.text('Studio'));
+      await tester.longPress(inProject('app', 'Studio'));
       await tester.pumpAndSettle();
       home.sessions.detach(1);
       await tester.pumpAndSettle();
@@ -1105,6 +1151,8 @@ void registerHomeProjectsCases() {
       expect(home.sessions.disconnected, isEmpty);
       expect(find.text('open'), findsNothing);
       expect(find.text('window 0'), findsNothing);
+      expect(find.text('Connection #1'), findsOneWidget);
+      expect(find.byKey(const ValueKey('project-host-1')), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -1187,7 +1235,7 @@ void registerHomeProjectsCases() {
             LiveProject(1, 'app', [_window(0, 'shell')], isAssigned: false),
         ],
       );
-      await tester.longPress(find.text('Studio'));
+      await tester.longPress(inProject('app', 'Studio'));
       await tester.pumpAndSettle();
       home.sessions.switchTo(2, 'scratch');
       await tester.pumpAndSettle();
@@ -1389,8 +1437,9 @@ void registerHomeProjectsCases() {
       await tester.tap(header);
       await tester.pumpAndSettle();
       expect(find.text('window 0'), findsNothing);
-      expect(find.text('Studio'), findsNothing);
-      expect(find.text('Linux'), findsNothing);
+      // Collapsing leaves the default host shortcuts under no project.
+      expect(find.text('Studio'), findsOneWidget);
+      expect(find.text('Linux'), findsOneWidget);
       expect(find.text('2 hosts'), findsOneWidget);
       expect(tester.getSemantics(header), isSemantics(isExpanded: false));
       expect(home.routes, isEmpty);
@@ -1399,7 +1448,7 @@ void registerHomeProjectsCases() {
       await tester.tap(header);
       await tester.pumpAndSettle();
       expect(find.text('window 0'), findsOneWidget);
-      expect(find.text('Linux'), findsOneWidget);
+      expect(find.text('Linux'), findsNWidgets(2));
       expect(await saved(), isNull);
       await tester.pumpWidget(const SizedBox());
     });
@@ -1577,7 +1626,10 @@ void registerHomeProjectsCases() {
         collapsed: ['docs', 'app'],
       );
       final docs = tester.getCenter(find.text('docs')).dy;
-      expect(tester.getCenter(find.text('Studio')).dy, closeTo(docs, 2));
+      expect(
+        tester.getCenter(inProject('docs', 'Studio')).dy,
+        closeTo(docs, 2),
+      );
       expect(find.text('shell'), findsNothing);
       // A saved project on two hosts collapses too.
       expect(find.text('app'), findsOneWidget);
@@ -2071,7 +2123,7 @@ void registerHomeProjectsCases() {
     testWidgets('pins from the header and from the menu of a saved project', (
       tester,
     ) async {
-      final home = await pump(tester);
+      final home = await pump(tester, size: const Size(390, 1100));
       Future<String?> saved() =>
           SettingsService(home.db).getString(SettingKeys.homePinnedProjects);
       double top(String text) => tester.getTopLeft(find.text(text)).dy;
@@ -2166,7 +2218,8 @@ void registerHomeProjectsCases() {
       const names = ['alpha', 'omega'];
       await pump(
         tester,
-        size: const Size(390, 500),
+        // Leave room for the default host below the collapsed header.
+        size: const Size(390, 600),
         hosts: [
           projectHost(
             1,

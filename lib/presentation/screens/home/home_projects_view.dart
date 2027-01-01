@@ -252,6 +252,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
                   key: ValueKey('project-host-${host.id}'),
                   host: host,
                   reorderHandle: null,
+                  showProjects: false,
                 ),
             ],
           ),
