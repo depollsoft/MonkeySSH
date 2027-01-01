@@ -42,6 +42,14 @@ class NotificationsSettingsBody extends ConsumerWidget {
 
     return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+      cardRows:
+          hosts.whenOrNull(
+            data: (hosts) => [
+              for (final host in hosts)
+                _HostAlertTile(key: ValueKey(host.id), host: host),
+            ],
+          ) ??
+          const [],
       children: [
         const SettingsSectionHeader(title: 'in-session alerts', topPadding: 12),
         SettingsGroupCard(
@@ -77,7 +85,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
           alertHeader.forSetting(SettingsControl.hostAlerts)
         else
           alertHeader,
-        hosts.when(
+        ?hosts.when(
           data: (hosts) => hosts.isEmpty
               ? Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -86,12 +94,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
                     style: Theme.of(context).textTheme.bodyMedium,
                   ),
                 )
-              : SettingsGroupCard(
-                  children: [
-                    for (final host in hosts)
-                      _HostAlertTile(key: ValueKey(host.id), host: host),
-                  ],
-                ),
+              : null,
           loading: () => const LinearProgressIndicator(),
           error: (_, _) => SettingsGroupCard(
             children: [
@@ -118,8 +121,29 @@ class _HostAlertTile extends ConsumerStatefulWidget {
   ConsumerState<_HostAlertTile> createState() => _HostAlertTileState();
 }
 
-class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
+class _HostAlertTileState extends ConsumerState<_HostAlertTile>
+    with AutomaticKeepAliveClientMixin {
   Host get host => widget.host;
+
+  bool _expanded = false;
+
+  /// Changes that are being saved. The row has to be there when one fails.
+  int _saving = 0;
+
+  // A host stays open, and can still be undone, while it is scrolled away.
+  @override
+  bool get wantKeepAlive => _expanded || _undo != null || _saving > 0;
+
+  Future<void> _keptAlive(Future<void> Function() save) async {
+    _saving++;
+    updateKeepAlive();
+    try {
+      await save();
+    } finally {
+      _saving--;
+      if (mounted) updateKeepAlive();
+    }
+  }
 
   // One local action per host. Preset changes replace it instead of queuing
   // indistinguishable Undo actions behind other hosts or agent requests.
@@ -153,6 +177,7 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final undo = _undo;
     final sessionKind = _sessionKind();
     final prefs = HostNotificationPrefs.fromHost(host);
@@ -184,6 +209,10 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
         size: 22,
         color: settingsSecondaryColor(context),
       ),
+      onExpansionChanged: (expanded) {
+        _expanded = expanded;
+        updateKeepAlive();
+      },
       shape: const Border(),
       collapsedShape: const Border(),
       textColor: scheme.onSurface,
@@ -278,7 +307,7 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
     return 'Waiting for workspace registration';
   }
 
-  Future<void> _setPush({required bool enabled}) async {
+  Future<void> _setPush({required bool enabled}) => _keptAlive(() async {
     try {
       await ref
           .read(pushNotificationControllerProvider.notifier)
@@ -286,33 +315,36 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
     } on Object {
       if (mounted) _showError(context, 'push');
     }
-  }
+  });
 
-  Future<void> _save(HostAlertEdit edit, {bool offerUndo = false}) async {
-    final repository = ref.read(hostRepositoryProvider);
-    late HostNotificationPrefs previous;
-    late HostNotificationPrefs applied;
-    try {
-      final saved = await repository.updateAlertPreferences(host.id, (current) {
-        previous = current;
-        return applied = edit(current);
+  Future<void> _save(HostAlertEdit edit, {bool offerUndo = false}) =>
+      _keptAlive(() async {
+        final repository = ref.read(hostRepositoryProvider);
+        late HostNotificationPrefs previous;
+        late HostNotificationPrefs applied;
+        try {
+          final saved = await repository.updateAlertPreferences(host.id, (
+            current,
+          ) {
+            previous = current;
+            return applied = edit(current);
+          });
+          if (!mounted) return;
+          if (!saved) {
+            _showError(context, 'alert');
+            return;
+          }
+        } on Object {
+          if (mounted) _showError(context, 'alert');
+          return;
+        }
+        if (previous == applied) return;
+        if (offerUndo) {
+          setState(() => _undo = (before: previous, after: applied.preset));
+        } else if (_undo != null && previous.preset != applied.preset) {
+          setState(() => _undo = null);
+        }
       });
-      if (!mounted) return;
-      if (!saved) {
-        _showError(context, 'alert');
-        return;
-      }
-    } on Object {
-      if (mounted) _showError(context, 'alert');
-      return;
-    }
-    if (previous == applied) return;
-    if (offerUndo) {
-      setState(() => _undo = (before: previous, after: applied.preset));
-    } else if (_undo != null && previous.preset != applied.preset) {
-      setState(() => _undo = null);
-    }
-  }
 
   void _showError(BuildContext context, String setting) {
     ScaffoldMessenger.of(context).showSnackBar(

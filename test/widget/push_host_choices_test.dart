@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -63,10 +66,11 @@ Future<AppDatabase> _pump(
   WidgetTester tester,
   Widget body, {
   bool blocked = false,
+  List<String> labels = const ['OpenClaw', 'Plain shell'],
 }) async {
   final db = AppDatabase.forTesting(NativeDatabase.memory());
   addTearDown(db.close);
-  for (final label in ['OpenClaw', 'Plain shell']) {
+  for (final label in labels) {
     await db
         .into(db.hosts)
         .insert(
@@ -193,6 +197,242 @@ Future<void> _checkChoices(
 }
 
 void main() {
+  group('with many hosts', () {
+    final labels = [for (var i = 1; i <= 200; i++) 'Host $i'];
+    int built() =>
+        find.byType(ExpansionTile, skipOffstage: false).evaluate().length;
+    Future<void> show(WidgetTester tester, String text, double step) async {
+      await tester.scrollUntilVisible(
+        find.text(text),
+        step,
+        scrollable: find.byType(Scrollable).first,
+        maxScrolls: 200,
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('builds only the hosts near the screen', (tester) async {
+      final db = await _pump(
+        tester,
+        const NotificationsSettingsBody(),
+        labels: labels,
+      );
+      expect(built(), inInclusiveRange(1, 30));
+      await show(tester, 'Host 200', 2000);
+      expect(built(), inInclusiveRange(1, 30));
+      await (db.update(db.hosts)..where((h) => h.id.equals(200))).write(
+        const HostsCompanion(label: Value('Renamed')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Renamed'), findsOneWidget);
+    });
+
+    testWidgets('an open host is as it was after scrolling away', (
+      tester,
+    ) async {
+      final db = await _pump(
+        tester,
+        const NotificationsSettingsBody(),
+        labels: labels,
+      );
+      await show(tester, 'Host 1', 100);
+      await tester.tap(find.text('Host 1'));
+      await tester.pumpAndSettle();
+      await show(tester, 'Host 100', 600);
+      expect(find.text('Off'), findsNothing);
+      await show(tester, 'Off', -500);
+      await tester.ensureVisible(find.text('Off'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Off'));
+      await tester.pumpAndSettle();
+      expect(find.text('Undo'), findsOneWidget);
+
+      await show(tester, 'Host 150', 600);
+      expect(find.text('Undo'), findsNothing);
+      // Another host moves to the top, so the open one moves down a place.
+      await (db.update(db.hosts)..where((h) => h.id.equals(200))).write(
+        const HostsCompanion(sortOrder: Value(-1)),
+      );
+      await tester.pumpAndSettle();
+      await show(tester, 'Undo', -500);
+      await tester.ensureVisible(find.text('Undo'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Undo'));
+      await tester.pumpAndSettle();
+      final host = await (db.select(
+        db.hosts,
+      )..where((h) => h.id.equals(1))).getSingle();
+      expect(host.notifyAgentAttention, isTrue);
+    });
+
+    testWidgets('a host closed during its Undo is let go off screen', (
+      tester,
+    ) async {
+      await _pump(tester, const NotificationsSettingsBody(), labels: labels);
+      await show(tester, 'Host 1', 100);
+      await tester.tap(find.text('Host 1'));
+      await tester.pumpAndSettle();
+      await show(tester, 'Off', 50);
+      await tester.tap(find.text('Off'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Undo'));
+      await tester.pumpAndSettle();
+      final title = find.ancestor(
+        of: find.text('Host 1', skipOffstage: false),
+        matching: find.byType(ListTile, skipOffstage: false),
+      );
+      await tester.tap(find.text('Undo'));
+      tester.widget<ListTile>(title.first).onTap!();
+      await tester.pumpAndSettle();
+      expect(find.text('Undo', skipOffstage: false), findsNothing);
+
+      await show(tester, 'Host 100', 600);
+      expect(find.text('Host 1', skipOffstage: false), findsNothing);
+    });
+
+    testWidgets('a save that fails off screen is reported', (tester) async {
+      final db = await _pump(
+        tester,
+        const NotificationsSettingsBody(),
+        labels: labels,
+      );
+      await show(tester, 'Host 1', 100);
+      await tester.tap(find.text('Host 1'));
+      await tester.pumpAndSettle();
+      await show(tester, 'Off', 50);
+      final title = find.ancestor(
+        of: find.text('Host 1', skipOffstage: false),
+        matching: find.byType(ListTile, skipOffstage: false),
+      );
+      // Holds the save back, and makes it fail once it gets its turn.
+      final busy = Completer<void>();
+      final other = db.transaction(() async {
+        await db.customStatement(
+          'CREATE TRIGGER refuse BEFORE UPDATE ON hosts '
+          "BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        );
+        await busy.future;
+      });
+      await tester.tap(find.text('Off'));
+      tester.widget<ListTile>(title.first).onTap!();
+      await tester.pumpAndSettle();
+      await show(tester, 'Host 100', 600);
+      expect(find.text('Host 1', skipOffstage: false), findsOneWidget);
+
+      busy.complete();
+      await other;
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Could not save alert settings for Host 1. Try again.'),
+        findsOneWidget,
+      );
+      await show(tester, 'Host 150', 600);
+      expect(find.text('Host 1', skipOffstage: false), findsNothing);
+    });
+
+    testWidgets('search shows the first hosts under their header', (
+      tester,
+    ) async {
+      await _pump(
+        tester,
+        const SettingsSelection(
+          target: SettingsControl.hostAlerts,
+          child: NotificationsSettingsBody(),
+        ),
+        labels: labels,
+      );
+      final header = tester.getRect(find.text('alerts by host'));
+      expect(header.top, inInclusiveRange(0, 810 * .4));
+      expect(
+        tester.getTopLeft(find.text('Host 1')).dy,
+        greaterThan(header.bottom),
+      );
+      expect(built(), inInclusiveRange(1, 30));
+    });
+
+    for (final target in [null, SettingsControl.hostAlerts]) {
+      testWidgets('a screen reader hears where it is in the list '
+          '(${target == null ? "menu" : "search"})', (tester) async {
+        final semantics = tester.ensureSemantics();
+        await _pump(
+          tester,
+          SettingsSelection(
+            target: target,
+            child: const NotificationsSettingsBody(),
+          ),
+          labels: labels,
+        );
+        SemanticsData list() => find.semantics
+            .byPredicate(
+              (node) => node.getSemanticsData().scrollChildCount != null,
+            )
+            .evaluate()
+            .single
+            .getSemanticsData();
+        // Two headers, the in-session alerts and the background push.
+        const groups = 4;
+        expect(list().scrollChildCount, groups + labels.length);
+        await show(tester, 'in-session alerts', -200);
+        await tester.drag(find.byType(Scrollable).first, const Offset(0, 500));
+        await tester.pumpAndSettle();
+        expect(list().scrollIndex, 0);
+        await show(tester, 'Host 100', 600);
+        expect(list().scrollIndex, inInclusiveRange(groups + 80, groups + 100));
+        semantics.dispose();
+      });
+    }
+  });
+
+  testWidgets('a long card looks the same as a short one', (tester) async {
+    List<Widget> rows(int count) => [
+      for (var i = 0; i < count; i++)
+        ListTile(
+          key: ValueKey(i),
+          title: Text('Row $i'),
+          tileColor: Colors.amber,
+          onTap: () {},
+        ),
+    ];
+    Future<List<int>> look(Widget sliver) async {
+      final key = GlobalKey();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.light,
+          home: RepaintBoundary(
+            key: key,
+            child: Scaffold(
+              body: CustomScrollView(
+                slivers: [
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+                    sliver: sliver,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      return (await tester.runAsync(() async {
+        final image =
+            await (key.currentContext!.findRenderObject()!
+                    as RenderRepaintBoundary)
+                .toImage();
+        final bytes = await image.toByteData();
+        image.dispose();
+        return bytes!.buffer.asUint8List();
+      }))!;
+    }
+
+    for (final count in [1, 2, 5, 40]) {
+      final short = await look(
+        SliverToBoxAdapter(child: SettingsGroupCard(children: rows(count))),
+      );
+      final long = await look(SliverSettingsGroupCard(children: rows(count)));
+      expect(long, short, reason: '$count rows');
+    }
+  });
+
   for (final embedded in [false, true]) {
     testWidgets(
       'saved host choices survive ${embedded ? "onboarding placement" : "standalone placement"}',

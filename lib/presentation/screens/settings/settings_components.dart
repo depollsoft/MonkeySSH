@@ -143,13 +143,9 @@ class SettingsGroupCard extends StatelessWidget {
     final dividerColor = colorScheme.outlineVariant;
 
     return DecoratedBox(
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: colorScheme.outline),
-      ),
+      decoration: _groupCardDecoration(colorScheme),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(13),
+        borderRadius: const BorderRadius.all(_groupCardClip),
         child: Material(
           type: MaterialType.transparency,
           child: Column(
@@ -169,6 +165,77 @@ class SettingsGroupCard extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+const _groupCardClip = Radius.circular(13);
+
+BoxDecoration _groupCardDecoration(ColorScheme colorScheme) => BoxDecoration(
+  color: colorScheme.surfaceContainerHighest,
+  borderRadius: BorderRadius.circular(14),
+  border: Border.all(color: colorScheme.outline),
+);
+
+/// A [SettingsGroupCard] whose rows are only built near the screen, for a
+/// group that has one row per saved host.
+///
+/// Rows with a key keep their state when they change places. A row that must
+/// also keep it while it is off screen has to ask for that, with an
+/// [AutomaticKeepAliveClientMixin].
+class SliverSettingsGroupCard extends StatelessWidget {
+  /// Creates a [SliverSettingsGroupCard].
+  const SliverSettingsGroupCard({
+    required this.children,
+    this.semanticIndexOffset = 0,
+    super.key,
+  });
+
+  /// Rows to render inside the card.
+  final List<Widget> children;
+
+  /// How many items the scroll view has before the first row.
+  final int semanticIndexOffset;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return DecoratedSliver(
+      decoration: _groupCardDecoration(colorScheme),
+      sliver: SliverList(
+        delegate: SliverChildListDelegate([
+          for (final (index, row) in children.indexed)
+            ClipRRect(
+              key: row.key,
+              clipBehavior: index == 0 || index == children.length - 1
+                  ? Clip.antiAlias
+                  : Clip.none,
+              borderRadius: BorderRadius.vertical(
+                top: index == 0 ? _groupCardClip : Radius.zero,
+                bottom: index == children.length - 1
+                    ? _groupCardClip
+                    : Radius.zero,
+              ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (index > 0)
+                      Divider(
+                        height: 1,
+                        thickness: 1,
+                        indent: 16,
+                        color: colorScheme.outlineVariant,
+                      ),
+                    row,
+                  ],
+                ),
+              ),
+            ),
+        ], semanticIndexOffset: semanticIndexOffset),
       ),
     );
   }
