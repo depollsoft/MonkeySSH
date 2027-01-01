@@ -36,9 +36,12 @@ const Duration nativeAcpPreloadPause = Duration(milliseconds: 250);
 /// control connection.
 const int nativeAcpConcurrentAttaches = 4;
 
-/// How long windows that attach at once let a chat the user is opening go
-/// first.
-const Duration nativeAcpForegroundHeadStart = Duration(milliseconds: 500);
+/// How long windows that attach at once wait for a chat the user is opening.
+///
+/// They share its connection, and on a slow one their histories would make the
+/// user wait several times as long. The limit is for a chat that does not open:
+/// its agent hangs, or the user has to sign in first.
+const Duration nativeAcpForegroundHeadStart = Duration(seconds: 30);
 
 /// How long one bridge list serves the attaches of a pass.
 const Duration _bridgeListLifetime = Duration(seconds: 3);
@@ -117,8 +120,8 @@ class NativeAcpWindowPreloader {
   /// attach; while it is false, nothing starts. [foregroundOpen] returns the
   /// native window open in progress, if any, and [foregroundBridgeId] the
   /// bridge it opens: a lone attach waits for it to finish, and attaches that
-  /// run together leave that window to it. [concurrentAttaches] says how many
-  /// may run at once on a connection.
+  /// run together wait for up to [foregroundHeadStart] and leave that window
+  /// to it. [concurrentAttaches] says how many may run at once on a connection.
   NativeAcpWindowPreloader({
     required AcpSessionManager manager,
     required bool Function(int connectionId) canPreload,
@@ -517,7 +520,7 @@ class NativeAcpWindowPreloader {
     return done.future;
   }
 
-  /// Waits for [opening], but not for long: opening a chat can take as long as
+  /// Waits for [opening], but not for ever: opening a chat can take as long as
   /// its agent takes to load it, or the user to sign in.
   Future<void> _giveHeadStart(Future<void> opening) {
     final paused = _pauseFor(_foregroundHeadStart);

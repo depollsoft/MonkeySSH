@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
@@ -542,6 +543,55 @@ void registerPresentationControllersNativeAcpWindowPreloaderTests() {
         await pumpEventQueue();
         expect(attached(), ['b', 'c', 'a']);
         finish('a');
+      });
+
+      test('lets the chat the user opens load alone, but not for ever', () {
+        for (final (opensAfter, othersAfter) in [
+          // Its history takes a while on a slow connection.
+          (const Duration(seconds: 12), const Duration(seconds: 12)),
+          // Its agent never answers.
+          (null, const Duration(seconds: 30)),
+        ]) {
+          fakeAsync((async) {
+            final manager = _FlakyBridgesManager()
+              ..remoteBridges = [_bridge('a'), _bridge('b')]
+              ..reconnectOutcomes['a'] = Completer()
+              ..reconnectOutcomes['b'] = Completer();
+            final opening = Completer<void>();
+            final preloader =
+                NativeAcpWindowPreloader(
+                  manager: manager,
+                  canPreload: (_) => true,
+                  autoApprovePermissions: () => true,
+                  foregroundOpen: () =>
+                      opening.isCompleted ? null : opening.future,
+                  foregroundBridgeId: () => opening.isCompleted ? null : 'a',
+                  concurrentAttaches: (_) => nativeAcpConcurrentAttaches,
+                  waitForFrame: () async {},
+                  deviceLabel: () => 'iPhone',
+                  diagnostics: const NoopDiagnosticsLogger(),
+                )..update(
+                  hostId: _hostId,
+                  connectionId: 1,
+                  windows: [_nativeWindow(1, 'a'), _nativeWindow(2, 'b')],
+                  fallbackWorkingDirectory: '/fallback',
+                );
+            if (opensAfter != null) Timer(opensAfter, opening.complete);
+
+            async.elapse(othersAfter - const Duration(milliseconds: 1));
+            expect(manager.reconnects, isEmpty);
+            async.elapse(const Duration(milliseconds: 1));
+            expect(
+              manager.reconnects.map((call) => call.bridgeId),
+              contains('b'),
+            );
+
+            preloader.dispose();
+            manager.dispose();
+            async.flushMicrotasks();
+            expect(async.pendingTimers, isEmpty);
+          });
+        }
       });
 
       test('gives the user no head start they do not need', () async {
