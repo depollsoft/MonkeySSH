@@ -1258,15 +1258,74 @@ void registerPresentationControllersAcpComposerControllerTests() {
         final future = controller.send();
         await Future<void>.delayed(Duration.zero);
         await controller.cancel();
-        gate.complete();
-
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.isEditable, isTrue);
         expect(await future, isFalse);
         expect(controller.text, 'draft');
         expect(controller.attachments, hasLength(1));
         expect(controller.error, isNull);
+        await controller.cancel();
+        expect(manager.cancelCount, 0);
         expect(manager.prompts, isEmpty);
+        // Retrying cannot start a pile of uploads while this one is stuck.
+        for (var i = 0; i < 3; i++) {
+          expect(await controller.send(), isFalse);
+        }
+        controller.removeAttachment(controller.attachments.single.id);
+        controller.setText('next');
+        expect(controller.canSend, isTrue);
+        controller.addAttachment(
+          AcpAttachmentCandidate.memory(
+            name: 'second.txt',
+            bytes: Uint8List.fromList([65]),
+            mimeType: 'text/plain',
+          ),
+        );
+        expect(controller.canSend, isFalse);
+        gate.completeError(StateError('late upload failure'));
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.error, isNull);
+        expect(controller.text, 'next');
+        expect(controller.attachments.single.candidate.name, 'second.txt');
+        expect(await controller.send(), isTrue);
+        expect(manager.prompts, hasLength(1));
       },
     );
+
+    test('stop waiting for a local file without sending it later', () async {
+      final manager = RecordingAcpSessionManager();
+      final controller = _controller(
+        manager,
+        session: _session(embeddedContext: true),
+      )..setText('keep this');
+      addTearDown(controller.dispose);
+      final source = StreamController<List<int>>();
+      controller.addAttachment(
+        AcpAttachmentCandidate.localFile(
+          name: 'notes.txt',
+          openRead: () => source.stream,
+          sizeBytes: 4,
+          mimeType: 'text/plain',
+        ),
+      );
+      final pending = controller.send();
+      source.add('test'.codeUnits);
+      await Future<void>.delayed(Duration.zero);
+      await controller.cancel();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isEditable, isTrue);
+      expect(await pending, isFalse);
+      controller.removeAttachment(controller.attachments.single.id);
+      controller.setText('new message');
+      expect(await controller.send(), isTrue);
+      await source.close();
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        (manager.prompts.single.single as AcpTextContent).text,
+        'new message',
+      );
+      expect(controller.error, isNull);
+    });
 
     test(
       'accepts a new draft while the submitted snapshot is active',

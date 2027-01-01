@@ -489,6 +489,60 @@ void registerWidgetAcpComposerTests() {
       );
     }
 
+    testWidgets('Stop releases the field before the upload closes', (
+      tester,
+    ) async {
+      final started = Completer<void>();
+      final gate = Completer<void>();
+      final manager = RecordingAcpSessionManager();
+      final controller =
+          AcpComposerController(
+              manager: manager,
+              sessionKey: _key(),
+              initialSession: _session(),
+              uploaderBuilder: () => _UploadStub(gate: gate, started: started),
+            )
+            ..setText('with a file')
+            ..addAttachment(
+              AcpAttachmentCandidate.memory(
+                name: 'notes.txt',
+                bytes: Uint8List.fromList('abc'.codeUnits),
+                mimeType: 'text/plain',
+              ),
+            )
+            ..enableRemoteUploadFallback();
+      addTearDown(controller.dispose);
+      await _pump(tester, controller);
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Send'));
+      await tester.pump();
+      expect(started.isCompleted, isTrue);
+      expect(tester.widget<TextField>(find.byType(TextField)).readOnly, isTrue);
+      await tester.tap(findTooltip('Stop active turn'));
+      await tester.pump();
+      final field = find.byType(TextField);
+      expect(tester.widget<TextField>(field).readOnly, isFalse);
+      await tester.tap(field);
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Remove notes.txt'));
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'send this');
+      await tester.pump();
+      await tester.tap(findTooltip('Send'));
+      await tester.pump();
+      expect(manager.promptCount, 1);
+      await tester.enterText(field, 'new draft');
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(manager.promptCount, 1);
+      expect(
+        (manager.prompts.single.single as AcpTextContent).text,
+        'send this',
+      );
+      expect(controller.text, 'new draft');
+      expect(controller.error, isNull);
+    });
+
     testWidgets('streaming with an empty draft uses one primary Stop control', (
       tester,
     ) async {
