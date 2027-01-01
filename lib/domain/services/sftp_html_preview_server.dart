@@ -299,10 +299,7 @@ class SftpHtmlPreviewServer {
         // Validate the entire response before exposing any executable
         // content. Sizes may be absent or stale. Keep the original chunks
         // so a large gallery needs no second contiguous copy.
-        await for (final chunk in file.read(
-          length: limit + 1,
-          maxPendingRequests: 16,
-        )) {
+        await for (final chunk in _readAsset(file, attrs.size, limit)) {
           if (cancelled()) return;
           length += chunk.length;
           if (length > limit) break;
@@ -349,6 +346,24 @@ class SftpHtmlPreviewServer {
       response.contentLength = length;
       chunks.forEach(response.add);
     }
+  }
+
+  // Ask for a small file and a single byte past it in the same round trip.
+  // A file that grew after stat still has to pass the normal size check.
+  Stream<Uint8List> _readAsset(SftpFile file, int? size, int limit) async* {
+    var offset = 0;
+    if (size != null && size > 0 && size <= 64 * 1024) {
+      await for (final chunk in file.read(length: size + 1, chunkSize: size)) {
+        offset += chunk.length;
+        yield chunk;
+      }
+      if (offset <= size || offset > limit) return;
+    }
+    yield* file.read(
+      offset: offset,
+      length: limit + 1 - offset,
+      maxPendingRequests: 16,
+    );
   }
 
   // A page can request itself repeatedly. Let only one request per SFTP
