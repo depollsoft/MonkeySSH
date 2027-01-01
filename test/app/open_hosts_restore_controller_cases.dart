@@ -23,10 +23,12 @@ import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/app_review_demo_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/host_key_verification.dart';
+import 'package:monkeyssh/domain/services/lost_connection_retry.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../helpers/fake_networks.dart';
 import '../helpers/mocks.dart';
 
 class _TestAuthStateNotifier extends AuthStateNotifier {
@@ -536,6 +538,7 @@ void registerOpenHostsRestoreControllerTests() {
         SshConnectionCancellationToken? token,
       )?
       onConnect,
+      FakeNetworks? networks,
     }) {
       late _FakeActiveSessionsNotifier sessions;
       late _TestAuthStateNotifier auth;
@@ -553,6 +556,8 @@ void registerOpenHostsRestoreControllerTests() {
           activeSessionsProvider.overrideWith(
             () => sessions = _FakeActiveSessionsNotifier(onConnect: onConnect),
           ),
+          if (networks != null)
+            networkInterfacesProvider.overrideWithValue(networks.list),
         ],
       );
       final controller = container.read(openHostsRestoreControllerProvider);
@@ -1121,6 +1126,7 @@ void registerOpenHostsRestoreControllerTests() {
         )
         body, {
         SshConnectionResult result = unreachable,
+        FakeNetworks? networks,
       }) {
         fakeAsync((async) {
           final lab = _RestoreLab(async, db, hostRepo);
@@ -1131,6 +1137,7 @@ void registerOpenHostsRestoreControllerTests() {
               attempts.add(async.elapsed.inSeconds);
               return result;
             },
+            networks: networks,
           );
           async.elapse(Duration.zero);
           final id = run.sessions.simulateConnect(
@@ -1172,6 +1179,20 @@ void registerOpenHostsRestoreControllerTests() {
             isNull,
           );
         });
+      });
+
+      test('tries at once when there is a network again', () {
+        final networks = FakeNetworks();
+        retrying((async, host, attempts, run) {
+          async.elapse(const Duration(minutes: 5));
+          expect(attempts, [0, 3, 13, 43, 103]);
+          networks.addresses = {'en0': '192.168.1.20'};
+          async.elapse(const Duration(seconds: 2));
+          expect(attempts, hasLength(6));
+          // Without a network it had not given up on the host. Now it does.
+          async.elapse(const Duration(minutes: 10));
+          expect(attempts, hasLength(10));
+        }, networks: networks);
       });
 
       test('pauses off screen and starts over on return', () {
@@ -1474,6 +1495,44 @@ void registerOpenHostsRestoreControllerTests() {
           ..settleAfterReturn();
         await run.controller.flushForTesting();
         expect(calls(run.sessions), [host.id]);
+      });
+
+      test('connect once there is a network, one attempt at a time', () {
+        fakeAsync((async) {
+          final lab = _RestoreLab(async, db, hostRepo);
+          final host = lab.wait(
+            insertHost(label: 'A', hostname: 'a.local', connectOnLaunch: true),
+          );
+          final networks = FakeNetworks();
+          var running = 0;
+          final run = createHarness(
+            onConnect: (_, _) async {
+              expect(++running, 1);
+              await Future<void>.delayed(const Duration(seconds: 1));
+              running--;
+              return networks.addresses.isEmpty
+                  ? const SshConnectionResult(success: false, unreachable: true)
+                  : const SshConnectionResult(success: true, connectionId: 7);
+            },
+            networks: networks,
+          );
+          async.elapse(const Duration(minutes: 5));
+          final attempts = run.sessions.connectCalls.length;
+          expect(attempts, 5);
+
+          // The user tries it too. Only that attempt runs, also when the
+          // network comes back meanwhile.
+          run.sessions.simulateManualAttemptStarted(host.id);
+          networks.addresses = {'en0': '192.168.1.20'};
+          async.elapse(const Duration(minutes: 2));
+          expect(calls(run.sessions), hasLength(attempts));
+          run.sessions.simulateManualAttemptSettled(host.id, unreachable: true);
+          async.elapse(const Duration(seconds: 3));
+          expect(calls(run.sessions), hasLength(attempts + 1));
+          async.elapse(const Duration(minutes: 5));
+          expect(calls(run.sessions), hasLength(attempts + 1));
+          run.container.dispose();
+        });
       });
 
       test('connect when Reconnect open hosts is off', () async {

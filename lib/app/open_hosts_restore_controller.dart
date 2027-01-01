@@ -11,6 +11,7 @@ import '../domain/models/monetization.dart';
 import '../domain/services/app_review_demo_service.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/diagnostics_log_service.dart';
+import '../domain/services/lost_connection_retry.dart';
 import '../domain/services/monetization_service.dart';
 import '../domain/services/serial_task_queue.dart';
 import '../domain/services/settings_service.dart';
@@ -67,6 +68,11 @@ class _TrackedConnection {
 
 /// The connections of one host that the app brings back.
 class _LostHost {
+  _LostHost(this.retry);
+
+  /// The pauses after attempts that could not reach the host.
+  final LostConnectionRetry retry;
+
   final connections = <_TrackedConnection>[];
 
   /// Whether to bring them back now. False while the app is away and until the
@@ -79,10 +85,6 @@ class _LostHost {
 
   /// Whether a reconnect waits for its turn.
   bool queued = false;
-
-  /// Attempts since the app came back that could not reach the host.
-  int failures = 0;
-  Timer? retry;
 
   /// Whether the user or a terminal is connecting to this host. What is still
   /// missing afterwards comes back then.
@@ -287,9 +289,7 @@ class OpenHostsRestoreController {
     for (final lost in _lost.values) {
       lost
         ..ready = false
-        ..retry?.cancel()
-        ..retry = null
-        ..failures = 0;
+        ..retry.reset();
     }
   }
 
@@ -331,7 +331,7 @@ class OpenHostsRestoreController {
   void _forgetLost(int hostId) {
     final lost = _lost.remove(hostId);
     if (lost == null) return;
-    lost.retry?.cancel();
+    lost.retry.cancel();
     if (!_connectedConnectionsByHost.containsKey(hostId)) {
       _trackedHostOrder.remove(hostId);
     }
@@ -340,7 +340,7 @@ class OpenHostsRestoreController {
 
   void _forgetAllLost() {
     for (final lost in _lost.values) {
-      lost.retry?.cancel();
+      lost.retry.cancel();
     }
     _lost.clear();
   }
@@ -378,7 +378,7 @@ class OpenHostsRestoreController {
     final lost = _lost[hostId];
     if (lost == null ||
         lost.queued ||
-        lost.retry != null ||
+        lost.retry.isWaiting ||
         _inFlightRestores.containsKey(hostId) ||
         !_canRestore(hostId, lost)) {
       return;
@@ -426,22 +426,20 @@ class OpenHostsRestoreController {
   }
 
   void _takeOver(_LostHost lost) => lost
-    ..retry?.cancel()
-    ..retry = null
+    ..retry.cancel()
     ..takenOver = true
     ..takenOverByTerminal = lost.connections.any(_isInOpenTerminal);
 
+  _LostHost _newLostHost() =>
+      _LostHost(LostConnectionRetry(_ref.read(networkInterfacesProvider)));
+
   /// Tries an unreachable host again later, or gives up on it.
   void _retryLater(int hostId, _LostHost lost) {
-    if (lost.failures >= lostConnectionRetryDelays.length) {
-      _forgetLost(hostId);
-      return;
-    }
     if (_isOffScreen) return;
-    lost.retry = Timer(lostConnectionRetryDelays[lost.failures++], () {
-      lost.retry = null;
-      _restoreLost(hostId);
-    });
+    lost.retry.schedule(
+      () => _restoreLost(hostId),
+      onGiveUp: () => _forgetLost(hostId),
+    );
   }
 
   /// Marks an explicit whole-app close, cancelling in-flight restores
@@ -585,7 +583,7 @@ class OpenHostsRestoreController {
             removed != null &&
             !removed.forwardingHeld &&
             !_hasLiveCounterpart(hostId, removed)) {
-          (_lost[hostId] ??= _LostHost())
+          (_lost[hostId] ??= _newLostHost())
             ..connections.add(removed)
             ..ready = false;
         }
@@ -879,7 +877,7 @@ class OpenHostsRestoreController {
     if (_ref.read(autoReconnectOpenHostsNotifierProvider)) {
       for (final entry in stored) {
         if (isTaken(entry.hostId)) continue;
-        _lost[entry.hostId] = _LostHost()
+        _lost[entry.hostId] = _newLostHost()
           ..ready = true
           ..connections.addAll([
             for (final String? project
@@ -895,7 +893,7 @@ class OpenHostsRestoreController {
     for (final host in onLaunch) {
       if (isTaken(host.id) || isAppReviewDemoHost(host)) continue;
       final identity = computeOpenHostRestoreIdentity(host);
-      final lost = (_lost[host.id] ??= _LostHost())
+      final lost = (_lost[host.id] ??= _newLostHost())
         ..ready = true
         ..onLaunch = true
         // What was open before the host was edited leads somewhere else.

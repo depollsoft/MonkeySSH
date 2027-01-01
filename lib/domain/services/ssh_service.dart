@@ -9094,15 +9094,6 @@ final windowTitleViewersProvider = Provider((_) => ConnectionViewers());
 /// counts until the screen has another connection or closes.
 final openTerminalsProvider = Provider((_) => ConnectionViewers());
 
-/// The pauses before new attempts to bring back a host that cannot be reached.
-/// A phone often needs a moment to join a network again.
-const lostConnectionRetryDelays = [
-  Duration(seconds: 3),
-  Duration(seconds: 10),
-  Duration(seconds: 30),
-  Duration(minutes: 1),
-];
-
 /// Provider for tracking active SSH sessions.
 final activeSessionsProvider =
     NotifierProvider<ActiveSessionsNotifier, Map<int, SshConnectionState>>(
