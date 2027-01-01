@@ -94,31 +94,42 @@ func checkCloseReplyOrder(t *testing.T, closeRest bool) {
 	s := newMuxServer("closing-terminal")
 	t.Cleanup(s.close)
 	dir := t.TempDir()
-	// This child can finish its cleanup only once the same client has
-	// selected another window. Waiting for it in the command loop would
-	// force a kill at the end of the grace period.
-	child, err := s.createWindow(createWindowOptions{
-		cwd: dir,
-		args: []string{"/bin/sh", "-c", `
-trap 'trap "" HUP; while [ ! -f selected ]; do sleep 0.01; done; echo done > finished; exit' HUP
-echo ready > ready
-while :; do sleep 0.01; done`},
-	})
-	if err != nil {
-		t.Fatal(err)
+	// Jobs in the same directory may finish in either order. Release
+	// the first only after a successful selection on this connection.
+	job := func(name string) *muxWindow {
+		t.Helper()
+		window, err := s.createWindow(createWindowOptions{
+			cwd: dir,
+			args: []string{"/bin/sh", "-c", `
+trap 'trap "" HUP; while [ ! -f "$1.release" ]; do sleep 0.01; done; echo done > "$1.finished"; exit' HUP
+echo ready > "$1.ready"
+while :; do sleep 0.01; done`, "sh", name},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 3*time.Second, time.Millisecond, func() bool {
+			_, err := os.Stat(filepath.Join(dir, name+".ready"))
+			return err == nil
+		}, func() { t.Fatal("child did not start") })
+		return window
 	}
+	release := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name+".release"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child := job("first")
 	pid := child.proc.Pid()
-	waitUntil(t, 3*time.Second, time.Millisecond, func() bool {
-		_, err := os.Stat(filepath.Join(dir, "ready"))
-		return err == nil
-	}, func() { t.Fatal("child did not start") })
-
 	target, err := s.createWindow(createWindowOptions{cwd: dir, args: []string{"/bin/cat"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := s.createWindow(createWindowOptions{cwd: dir, args: []string{"/bin/cat"}})
-	if err != nil {
+	var other *muxWindow
+	if closeRest {
+		other = job("second")
+	} else if _, err := s.createWindow(createWindowOptions{cwd: dir, args: []string{"/bin/cat"}}); err != nil {
 		t.Fatal(err)
 	}
 	registerTestAttachClient(t, s, &recordingConn{}, "phone", 80, 24)
@@ -180,14 +191,33 @@ while :; do sleep 0.01; done`},
 		go s.close()
 		waitUntil(t, 3*time.Second, time.Millisecond, s.isClosed, func() { t.Fatal("shutdown did not start") })
 	}
-	if err := os.WriteFile(filepath.Join(dir, "selected"), nil, 0600); err != nil {
-		t.Fatal(err)
+	release("first")
+	if closeRest {
+		// The first job has exited, but its close reply could allow
+		// removal of the directory that the second still uses.
+		waitUntil(t, 3*time.Second, time.Millisecond, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			for client := range s.controls {
+				if client.cleaningTerminals == 1 {
+					if len(client.closeReplies) != 2 {
+						t.Fatal("first reply sent while the second job still needs the directory")
+					}
+					return true
+				}
+			}
+			return false
+		}, func() { t.Fatal("first job did not finish") })
+		release("second")
 	}
 	readReply("close", "window_closed")
-	if _, err := os.Stat(filepath.Join(dir, "finished")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "first.finished")); err != nil {
 		t.Fatal("close reply arrived before the child finished cleanup")
 	}
 	if closeRest {
+		if _, err := os.Stat(filepath.Join(dir, "second.finished")); err != nil {
+			t.Fatal("close reply arrived before the other child finished cleanup")
+		}
 		readReply("next", "window_closed")
 		readReply("last", "window_closed")
 	}

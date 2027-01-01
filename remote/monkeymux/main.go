@@ -1559,9 +1559,10 @@ type controlClient struct {
 	// A peer can close its input and keep reading replies. Add is guarded
 	// by the server lock and !s.closed, like muxServer.closingTerminals.
 	closingTerminals sync.WaitGroup
-	// Window edits on this connection are serial. Each async close
-	// waits for this previous reply before sending its own.
-	lastCloseReply <-chan struct{}
+	// Overlapping closes can share a worktree. No close reply should
+	// allow its removal while another job is exiting. Guarded by s.mu.
+	cleaningTerminals int
+	closeReplies      []*terminalCloseReply
 
 	commandsMu   sync.Mutex
 	commands     map[string]context.CancelFunc
@@ -12184,6 +12185,24 @@ func (r *terminalCloseReply) send() {
 	r.client.send(controlResponse{ID: r.id, Type: "window_closed", Status: "ok"})
 }
 
+// Bound the replies retained if a client keeps closing terminals.
+const maxPendingTerminalCloses = 16
+
+func (s *muxServer) terminalCleanedUp(client *controlClient) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	client.cleaningTerminals--
+	if client.cleaningTerminals != 0 {
+		return
+	}
+	for _, reply := range client.closeReplies {
+		reply.send()
+	}
+	client.closeReplies = nil
+	client.closingTerminals.Done()
+	s.closingTerminals.Done()
+}
+
 func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *taskExpiry, afterExit *terminalCloseReply) (bool, error) {
 	var replay []byte
 	var imageFollowUp []byte
@@ -12298,8 +12317,8 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 			openCount++
 		}
 	}
-	if afterExit != nil && afterExit.client.lastCloseReply != nil && nativeAcpBridgeID == "" &&
-		(openCount <= 1 || window.proc == nil) {
+	if afterExit != nil && afterExit.client.cleaningTerminals > 0 && nativeAcpBridgeID == "" &&
+		(openCount <= 1 || window.proc == nil || len(afterExit.client.closeReplies) >= maxPendingTerminalCloses) {
 		// Publishing an empty list can disconnect the app. Leave this
 		// window visible to shutdown while earlier replies finish, then
 		// recheck the ID through the ordinary synchronous close path.
@@ -12377,8 +12396,13 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 	if afterExit != nil && foregroundGroups != nil && nativeAcpBridgeID == "" &&
 		!shouldShutdown && !s.closed {
 		afterExit.pending = true
-		afterExit.client.closingTerminals.Add(1)
-		s.closingTerminals.Add(1)
+		client := afterExit.client
+		if client.cleaningTerminals == 0 {
+			client.closingTerminals.Add(1)
+			s.closingTerminals.Add(1)
+		}
+		client.cleaningTerminals++
+		client.closeReplies = append(client.closeReplies, afterExit)
 	}
 	s.mu.Unlock()
 	if activeChanged {
@@ -12434,18 +12458,9 @@ func (s *muxServer) closeWindowAndHangup(windowID string, handoff bool, expiry *
 		_ = window.closePty(windowPty)
 	}
 	if afterExit != nil && afterExit.pending {
-		previous := afterExit.client.lastCloseReply
-		done := make(chan struct{})
-		afterExit.client.lastCloseReply = done
 		go func() {
-			defer s.closingTerminals.Done()
-			defer afterExit.client.closingTerminals.Done()
-			defer close(done)
 			killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
-			if previous != nil {
-				<-previous
-			}
-			afterExit.send()
+			s.terminalCleanedUp(afterExit.client)
 		}()
 	} else if foregroundGroups != nil {
 		killSurvivingWindowProcesses([]*muxWindow{window}, foregroundGroups, windowHangupGrace)
