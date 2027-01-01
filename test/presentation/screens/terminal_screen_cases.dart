@@ -800,7 +800,7 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   );
   final imageReplayFutures = <Future<MonkeyMuxImageReplayResult>>[];
   final controlOperations = <String>[];
-  Future<void>? resizeReply;
+  Completer<void>? resizeGate;
   final resizeTerminalCalls =
       <({String sessionName, int columns, int rows, bool redraw})>[];
   final focusClientCalls = <({String sessionName, int columns, int rows})>[];
@@ -890,7 +890,7 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
       rows: rows,
       redraw: redraw,
     ));
-    if (!redraw) await resizeReply;
+    await resizeGate?.future;
   }
 
   @override
@@ -10422,7 +10422,7 @@ void registerTerminalScreenTests({
 
           // A slow link brings the normal repaint after the first check.
           final slow = Completer<void>();
-          mux.resizeReply = slow.future;
+          mux.resizeGate = slow;
           resize(height - 1);
           await tester.pump(const Duration(milliseconds: 250));
           expect(mux.resizeTerminalCalls, isNotEmpty);
@@ -10436,7 +10436,7 @@ void registerTerminalScreenTests({
           // The keyboard changes the size again during the extra wait.
           // Cancel the old check and force just one redraw if no reply comes.
           final lost = Completer<void>();
-          mux.resizeReply = lost.future;
+          mux.resizeGate = lost;
           resize(height - 2);
           await tester.pump(const Duration(milliseconds: 250));
           resize(height - 3);
