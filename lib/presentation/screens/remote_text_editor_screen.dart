@@ -1128,8 +1128,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     return measuredWidth;
   }
 
-  /// Returns the caret's horizontal pixel position, caching the result when
-  /// text identity, style, direction, scale, and extent offset are unchanged.
+  /// Uses the current caret, caching only the fallback width measurement.
   double _resolveCaretX({
     required TextSelection selection,
     required TextStyle style,
@@ -1139,7 +1138,11 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     final text = widget.controller.text;
     final textScale = textScaler.scale(1);
     final extentOffset = selection.extentOffset.clamp(0, text.length);
-    if (_cachedCaretX != null &&
+    // At a bidirectional boundary, the caret can move when only its
+    // affinity changes. Ask the field even if the offset is unchanged.
+    final laidOut = _laidOutCaretX(selection);
+    if (laidOut == null &&
+        _cachedCaretX != null &&
         identical(_cachedCaretXText, text) &&
         _cachedCaretXFontFamily == style.fontFamily &&
         _cachedCaretXFontSize == style.fontSize &&
@@ -1149,9 +1152,9 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       return _cachedCaretX!;
     }
     final caretX =
-        _laidOutCaretX(selection) ??
+        laidOut ??
         _measureCaretX(text, extentOffset, style, textDirection, textScaler);
-    _cachedCaretXText = text;
+    _cachedCaretXText = laidOut == null ? text : null;
     _cachedCaretXFontFamily = style.fontFamily;
     _cachedCaretXFontSize = style.fontSize;
     _cachedCaretXTextDirection = textDirection;

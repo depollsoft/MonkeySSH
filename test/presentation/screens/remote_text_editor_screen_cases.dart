@@ -379,6 +379,40 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         }
       });
 
+      testWidgets('caret follows affinity at a bidirectional boundary', (
+        tester,
+      ) async {
+        const text = 'hello אבג world';
+        final controller = TextEditingController(text: text);
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(buildEditor(controller: controller));
+        final field = tester.state<EditableTextState>(
+          find.byType(EditableText),
+        );
+        field.widget.focusNode.requestFocus();
+        await tester.pumpAndSettle();
+        final state = tester.state(
+          find.byType(RemoteTextEditorScreen),
+        ) as State<RemoteTextEditorScreen>;
+        final positions = <double>{};
+        for (final affinity in TextAffinity.values) {
+          controller.selection = TextSelection.collapsed(
+            offset: text.indexOf('א'),
+            affinity: affinity,
+          );
+          await tester.pump();
+          final caret = field.renderEditable.getLocalRectForCaret(
+            controller.selection.extent,
+          );
+          positions.add(caret.left);
+          expect(
+            cachedRemoteEditorSelectionCaretX(state),
+            closeTo(caret.left, 1),
+          );
+        }
+        expect(positions, hasLength(2));
+      });
+
       testWidgets('cache miss: caretX updates when extent offset changes', (
         tester,
       ) async {
