@@ -3654,12 +3654,42 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
   }
 
-  Future<Uint8List> _readFileBytes(String remotePath, int length) async {
+  Future<Uint8List> _readFileBytes(
+    String remotePath,
+    int limit, {
+    required int? listedSize,
+  }) async {
     final file = await _sftp!.open(remotePath);
     try {
-      return await file.readBytes(length: length);
+      if (listedSize == null || listedSize <= 0 || listedSize >= limit) {
+        return await file.readBytes(length: limit);
+      }
+
+      // Ask for the end at the same time as the contents. Reading up to
+      // the preview limit instead sends speculative reads past a small file
+      // and needs another round trip to finish a short last chunk.
+      final [bytes, beyond] = await Future.wait([
+        file.readBytes(length: listedSize),
+        file.readBytes(offset: listedSize, length: 1),
+      ], eagerError: true);
+      if (beyond.isEmpty) return bytes;
+
+      // The file grew. Use the extra byte only if it follows the bytes
+      // we got. A short read can leave a gap if the file changed again.
+      final result = BytesBuilder(copy: false)..add(bytes);
+      if (bytes.length == listedSize) result.add(beyond);
+      if (result.length < limit) {
+        result.add(
+          await file.readBytes(
+            offset: result.length,
+            length: limit - result.length,
+          ),
+        );
+      }
+      return result.takeBytes();
     } finally {
-      await file.close();
+      // As in the editor, closing a read-only handle need not delay display.
+      file.close().ignore();
     }
   }
 
@@ -3813,7 +3843,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     final remotePath = joinRemotePath(directory ?? _currentPath, file.filename);
     try {
-      final bytes = await _readFileBytes(remotePath, maxSftpPreviewBytes + 1);
+      final bytes = await _readFileBytes(
+        remotePath,
+        maxSftpPreviewBytes + 1,
+        listedSize: file.attr.size,
+      );
 
       final loadedMessage = resolveSftpImagePreviewBlockMessage(
         byteCount: bytes.length,

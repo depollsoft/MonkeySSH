@@ -88,7 +88,11 @@ extension _SftpScreenMarkdown on _SftpScreenState {
     if (preflight != null) {
       throw _MarkdownTooLarge(preflight);
     }
-    final bytes = await _readFileBytes(remotePath, maxSftpWholeTextBytes + 1);
+    final bytes = await _readFileBytes(
+      remotePath,
+      maxSftpWholeTextBytes + 1,
+      listedSize: knownSize,
+    );
     final blocked = resolveSftpMarkdownViewBlockMessage(
       byteCount: bytes.length,
       loadedBytes: bytes,
