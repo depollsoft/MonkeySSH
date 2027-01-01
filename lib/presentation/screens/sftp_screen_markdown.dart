@@ -324,7 +324,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       case MarkdownRemoteImageSource():
         return _readMarkdownRemoteImage(source, wanted);
       case MarkdownWebImageSource(:final uri):
-        return fetchWebImageBytes(uri);
+        return fetchWebImageBytes(uri, wanted: wanted);
       case MarkdownDataImageSource(:final uri):
         try {
           return uri.data?.contentAsBytes();
