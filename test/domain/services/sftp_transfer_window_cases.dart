@@ -623,9 +623,13 @@ void registerDomainServicesSftpTransferWindowTests() {
         });
       });
 
-      for (final (link, bytesPerSecond, stat) in [
-        ('a fast', 6 * _mib, 250),
-        ('a slow', 128 * _kib, 300),
+      // Probe once the file has passed its first MiB, while even the
+      // faster of the two transfers is still busy.
+      for (final (link, bytesPerSecond, work, probe, stat, limit) in [
+        ('a fast', 6 * _mib, 50, 4, 250, 1.05),
+        ('a slow', 128 * _kib, 50, 12, 300, 1.05),
+        ('a fast', 6 * _mib, 100, 8, 350, 1.05),
+        ('a fast', 6 * _mib, 500, 40, 1200, 1.15),
       ]) {
         for (final (direction, start) in [
           ('down', (_Server server) => server.download('big')),
@@ -633,7 +637,7 @@ void registerDomainServicesSftpTransferWindowTests() {
         ]) {
           test(
             'is enough on $link link on the way $direction for a server that '
-            'needs 50 ms for each request',
+            'needs $work ms for each request',
             () {
               Duration time({required bool isTouched}) => fakeAsync((async) {
                 isUsed = isTouched;
@@ -643,20 +647,15 @@ void registerDomainServicesSftpTransferWindowTests() {
                         bytesPerSecond: bytesPerSecond,
                         transfersLeaveRoom: () => isUsed,
                       )
-                      ..worksFor = const Duration(milliseconds: 50)
+                      ..worksFor = Duration(milliseconds: work)
                       ..answersWrite = _accept;
                 Duration? latency;
                 if (isTouched) {
-                  // The fast download can finish before the slow one has
-                  // delivered its first MiB. Probe while each is still busy.
-                  Timer(
-                    Duration(seconds: bytesPerSecond >= _mib ? 4 : 12),
-                    () async {
-                      final start = async.elapsed;
-                      await server.client.stat('/home/demo');
-                      latency = async.elapsed - start;
-                    },
-                  );
+                  Timer(Duration(seconds: probe), () async {
+                    final start = async.elapsed;
+                    await server.client.stat('/home/demo');
+                    latency = async.elapsed - start;
+                  });
                 }
                 final elapsed = server.time(() => start(server));
                 if (isTouched) {
@@ -666,7 +665,7 @@ void registerDomainServicesSftpTransferWindowTests() {
                 return elapsed;
               });
               final untouched = time(isTouched: false);
-              expect(time(isTouched: true), lessThan(untouched * 1.05));
+              expect(time(isTouched: true), lessThan(untouched * limit));
             },
           );
         }

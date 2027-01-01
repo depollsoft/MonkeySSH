@@ -142,6 +142,24 @@ class _TransferWindow {
       ? _smallestPiece
       : max(_smallestPiece, _roomForLong ~/ 4);
 
+  bool _shouldSplit(int bytes) {
+    final trip = _roundTrip;
+    if (trip == null) return true;
+
+    // If a small piece took almost as long as the quickest ordinary
+    // request, splitting may just multiply the work on a slow server.
+    // Keep the request whole only if it fits in the current window.
+    final quick = _quickest;
+    if (trip > _reserve &&
+        quick != null &&
+        quick >= trip &&
+        quick - trip <= _reserve) {
+      return bytes > _roomForLong;
+    }
+    return bytes >
+        _bestRate * min(trip.inMicroseconds, _reserve.inMicroseconds);
+  }
+
   /// Learns from the answer to a piece of a long transfer.
   void _answeredPiece(_Transfer piece, Duration now, Duration took) {
     final known = _roundTrip;
@@ -260,17 +278,10 @@ class _TransferWindow {
       final transfer = waiting.first;
       final leavesRoom = _leavesRoom?.call() ?? false;
       final isPiece = leavesRoom && file._moved >= _long;
-      // A server may spend most of the round trip on each request. If
-      // the link moves a whole request in that time and within the reserve,
-      // splitting could lower the rate and make the next piece smaller still.
-      final trip = _roundTrip;
-      final split = isPiece &&
-          (trip == null ||
-              transfer.bytes >
-                  _bestRate *
-                      min(trip.inMicroseconds, _reserve.inMicroseconds));
       // Equal parts, because a small rest can take as long as a whole piece.
-      final parts = split ? (transfer.bytes / _piece).round() : 1;
+      final parts = isPiece && _shouldSplit(transfer.bytes)
+          ? (transfer.bytes / _piece).round()
+          : 1;
       final bytes = transfer.bytes ~/ max(1, parts);
       // Other files count towards the shared ceiling even while a long
       // transfer is using its own, smaller window.
